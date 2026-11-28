@@ -174,9 +174,10 @@ pub fn run(
     // previous-release comparison is a mixed-version cluster, where head must
     // execute exactly as the previous release. `event_gateway_runtime`
     // replays the post-latch corpus in the same-release cells. The previous
-    // release has no such switch; the CI script strips
-    // `determinism:head-only` lines from its copy.
-    engine.set_event_gateway_runtime(opts.event_gateway_runtime); // determinism:head-only
+    // release may lack the switch; the CI script strips
+    // head-only-marked lines (see scripts/determinism-ci.sh) from its copy
+    // only when it lacks the named fn (#2097).
+    engine.set_event_gateway_runtime(opts.event_gateway_runtime); // determinism:head-only(set_event_gateway_runtime)
     if opts.canary {
         canary_permute(&mut entries);
     }
