@@ -17,6 +17,8 @@
 #   scripts/determinism-ci.sh compare DIGEST_FILE...
 #   scripts/determinism-ci.sh canary OUTDIR
 #   scripts/determinism-ci.sh prev-release OUTDIR [TAG]
+#   scripts/determinism-ci.sh prev-tag
+#   scripts/determinism-ci.sh strip-head-only RUNNER_RS PREV_ENGINE_DIR
 set -euo pipefail
 # Bash clears errexit inside $(...) by default, so a failing producer inside a
 # command substitution would be masked by a later successful command (e.g. the
@@ -141,12 +143,43 @@ cmd_canary() {
   echo "canary non-determinism detected (gate is live)"
 }
 
+# prev_tag — the newest release tag that does NOT contain HEAD (#2097). On a
+# release commit the newest tag points at HEAD itself; picking it compared the
+# release against itself (with the head-only lines stripped from one side),
+# which is not the previous-release check and produced a phantom divergence.
+prev_tag() {
+  git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname --no-contains HEAD | head -1
+}
+
+# strip_head_only RUNNER_RS PREV_ENGINE_DIR — prints RUNNER_RS for the previous
+# release's build. A line marked `determinism:head-only(SYMBOL)` calls engine
+# API the previous release may lack; it is dropped ONLY when PREV_ENGINE_DIR/src
+# does not define `fn SYMBOL`. Stripping a switch the previous release DOES have
+# silently flips its behaviour against head's (#2097). A marker without a
+# symbol fails closed.
+strip_head_only() {
+  local runner="$1" prev="$2" line sym
+  while IFS= read -r line || [ -n "$line" ]; do
+    case "$line" in
+      *determinism:head-only*)
+        sym=$(printf '%s' "$line" | sed -n 's/.*determinism:head-only(\([A-Za-z_][A-Za-z0-9_]*\)).*/\1/p')
+        if [ -z "$sym" ]; then
+          echo "::error::head-only marker without a symbol (use determinism:head-only(fn_name)): $line" >&2
+          return 1
+        fi
+        if grep -rqE "fn ${sym}\b" "$prev/src"; then printf '%s\n' "$line"; fi
+        ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done <"$runner"
+}
+
 cmd_prev_release() {
   local out="$1" tag="${2:-}"
   mkdir -p "$out"
   if [ -z "$tag" ]; then
     git -C "$ROOT" fetch --quiet --tags origin || true
-    tag=$(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname | head -1)
+    tag=$(prev_tag)
   fi
   [ -n "$tag" ] || { echo "::error::no previous release tag found"; exit 1; }
   echo "previous release: $tag"
@@ -162,9 +195,10 @@ cmd_prev_release() {
   # against the previous release's engine.
   mkdir -p "$PREV_SRC/engine-core/examples/determinism"
   cp "$ENGINE/examples/determinism_replay.rs" "$PREV_SRC/engine-core/examples/"
-  # Lines tagged `determinism:head-only` call head-only engine API (e.g. a
-  # feature-gate switch, #2004) the previous release does not have.
-  grep -v 'determinism:head-only' "$ENGINE/examples/determinism/runner.rs" \
+  # Lines tagged `determinism:head-only(SYMBOL)` call engine API (e.g. a
+  # feature-gate switch, #2004) the previous release may not have; they are
+  # kept when it does (#2097).
+  strip_head_only "$ENGINE/examples/determinism/runner.rs" "$PREV_SRC/engine-core" \
     >"$PREV_SRC/engine-core/examples/determinism/runner.rs"
   # Build the previous release into an ISOLATED target dir, never the shared
   # one: under an absolute CARGO_TARGET_DIR (#1716) HEAD and the previous
@@ -219,5 +253,7 @@ case "${1:-}" in
   compare) shift; cmd_compare "$@" ;;
   canary) shift; cmd_canary "$@" ;;
   prev-release) shift; cmd_prev_release "$@" ;;
-  *) sed -n '2,20p' "$0"; exit 2 ;;
+  prev-tag) prev_tag ;;
+  strip-head-only) shift; strip_head_only "$@" ;;
+  *) sed -n '2,22p' "$0"; exit 2 ;;
 esac
