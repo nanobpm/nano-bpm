@@ -2544,6 +2544,7 @@ impl Journal {
         };
         match store.try_get_cold(key) {
             Ok(Some(snapshot)) => {
+                let parent = snapshot.instance.parent_process_instance_key;
                 self.engine.rehydrate_instance(snapshot);
                 if let Some(cold) = self.cold.as_mut() {
                     cold.index.remove(key);
@@ -2558,6 +2559,18 @@ impl Journal {
                         "cold rehydration: instance restored but its cold row could not \
                          be forgotten (latched for retry)"
                     );
+                }
+                // #2087: a call-activity child never comes back without its
+                // calling parent. Whatever the command does to the child may
+                // complete it, and the completion releases the parent's call
+                // activity through a RESIDENT lookup — a parent left cold would
+                // be silently skipped and wedge on its call activity forever.
+                // An unreadable ancestor fails the rehydration closed (the
+                // child itself is resident; the caller retries).
+                if let Some(parent) = parent
+                    && self.rehydrate_cold(parent) == ColdRehydration::Unreadable
+                {
+                    return ColdRehydration::Unreadable;
                 }
                 ColdRehydration::Restored
             }
@@ -6225,6 +6238,69 @@ mod tests {
         assert_eq!(down.get(&top_job), Some(&7_100));
         let up = journal.resolve_cascade_terminal_deadlines(&Command::complete_job(leaf_job));
         assert_eq!(up.get(&top_job), Some(&7_100));
+    }
+
+    /// #2087: a call-activity parent parked on its (still-working) child is
+    /// dormant from its own point of view, so the cold-spill sweep used to lift
+    /// it out of hot state. When the child then completed, the engine's
+    /// resident-only parent lookup found nothing and the parent's call activity
+    /// was silently never released — the parent wedged ACTIVE forever with no
+    /// job, incident or subscription. Exercised across a mid-flight redeploy of
+    /// both definitions (the reported trigger window) and both residency
+    /// shapes of the child (hot with a locked job, and cold itself).
+    #[test]
+    fn child_completion_releases_a_parent_across_cold_spill_and_redeploy() {
+        fn child(job: &str) -> nanobpmn_engine_core::ProcessDefinition {
+            ProcessBuilder::new("ic")
+                .start_event("s")
+                .service_task("work", job)
+                .exclusive_gateway("gw")
+                .service_task("esc", "esc-job")
+                .end_event("ic_end")
+                .connect("s", "work")
+                .connect("work", "gw")
+                .connect_default("gw", "esc")
+                .connect_when("gw", "ic_end", "=true")
+                .connect("esc", "ic_end")
+                .build()
+                .unwrap()
+        }
+        let parent = ProcessBuilder::new("feature")
+            .start_event("start")
+            .call_activity("implement", "ic")
+            .service_task("after", "after-job")
+            .end_event("end")
+            .connect("start", "implement")
+            .connect("implement", "after")
+            .connect("after", "end")
+            .build()
+            .unwrap();
+        for lock_child_job in [true, false] {
+            let mut journal = cold_journal();
+            let _ = journal.apply_synced(Command::DeployProcess(child("work"))).unwrap();
+            let _ = journal.apply_synced(Command::DeployProcess(parent.clone())).unwrap();
+            let _ = journal.apply_synced(Command::create_instance("feature")).unwrap();
+            let job_key = if lock_child_job {
+                Some(journal.activate_jobs("work", "w", 1, 60_000, 0)[0].key)
+            } else {
+                None
+            };
+            // Redeploy both definitions while the child is in flight.
+            let _ = journal.apply_synced(Command::DeployProcess(child("work"))).unwrap();
+            let _ = journal.apply_synced(Command::DeployProcess(parent.clone())).unwrap();
+            let _ = journal.force_cold_spill_all();
+            let job_key = match job_key {
+                Some(k) => k,
+                None => journal.activate_jobs("work", "w", 1, 60_000, 0)[0].key,
+            };
+            let _ = journal.apply_synced(Command::complete_job(job_key)).unwrap();
+            let after = journal.activate_jobs("after-job", "w", 1, 60_000, 0);
+            assert_eq!(
+                after.len(),
+                1,
+                "parent must resume after its child completes (child job locked: {lock_child_job})"
+            );
+        }
     }
 
     #[test]

@@ -865,6 +865,17 @@ impl Engine {
             .filter(|s| s.resume_pending)
             .map(|s| s.instance_key)
             .collect();
+        // #2087: a call-activity parent parked on a live resident child. The
+        // child's completion releases the parent through a RESIDENT lookup
+        // (`call_activity_completion_step`); a cold parent would be missed and
+        // stay wedged on its call activity forever. Keep it hot until the
+        // child finishes (a parent of a *cold* child is paged back in with
+        // the child by the host: see the journal's ancestor rehydration).
+        for parent in self.state.children_by_parent.keys() {
+            if self.has_live_resident_child(*parent) {
+                pinned.insert(*parent);
+            }
+        }
         if !self.state.event_gateway_runtime_latched {
             for (key, instance) in &self.state.instances {
                 if self.state.is_legacy_event_gateway_blocker(instance) {
@@ -907,6 +918,12 @@ impl Engine {
             .values()
             .any(|s| s.resume_pending && s.instance_key == key)
         {
+            return None;
+        }
+        // #2087: never lift a parent out from under a live resident child —
+        // the child's completion could not find it to release the call
+        // activity (same predicate as `resume_pinned_instances`).
+        if self.has_live_resident_child(key) {
             return None;
         }
 
