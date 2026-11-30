@@ -164,6 +164,26 @@ impl ColdIndex {
         }
     }
 
+    /// Cold call-activity children with no wait state of their own (no live
+    /// job, open subscription, armed timer or open user task), ascending: the
+    /// only cold shapes that can hold stranded-completion evidence (#2087 /
+    /// #2145) — a child resting on its end event, or a completed child whose
+    /// parent was never released. Nothing else will ever page them in, so the
+    /// stranded sweep must, or a tree spilled by a pre-pin binary wedges.
+    pub fn stranded_child_suspects(&self) -> Vec<Key> {
+        self.instances
+            .iter()
+            .filter(|(_, f)| {
+                f.parent.is_some()
+                    && f.activatable_job_types.is_empty()
+                    && f.messages.is_empty()
+                    && f.timers.is_empty()
+                    && f.user_tasks.is_empty()
+            })
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
     /// Cold instances called by `parent` (direct call-activity children),
     /// ascending.
     pub fn children_of(&self, parent: Key) -> Vec<Key> {

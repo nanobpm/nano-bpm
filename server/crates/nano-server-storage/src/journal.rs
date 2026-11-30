@@ -3455,6 +3455,26 @@ impl Journal {
         spilled
     }
 
+    /// Test hook (#2145): spills `key` the way a pre-pin binary did — ignoring
+    /// the #2087 spill pin — so a test can reproduce a legacy cold layout.
+    #[cfg(test)]
+    pub(crate) fn legacy_spill_unpinned(&mut self, key: Key) -> bool {
+        let Some(store) = self.cold.as_ref().map(|c| Arc::clone(&c.store)) else {
+            return false;
+        };
+        let Some(snapshot) = self.engine.snapshot_instance_unpinned(key) else {
+            return false;
+        };
+        if store.put_cold(key, &snapshot).is_err() {
+            self.engine.rehydrate_instance(snapshot);
+            return false;
+        }
+        if let Some(cold) = self.cold.as_mut() {
+            cold.index.insert(&snapshot);
+        }
+        true
+    }
+
     /// Test hook: rehydrates every cold instance back into hot state through the
     /// production rehydration path, returning `(restored, failed)` where `failed`
     /// counts instances that were absent or unreadable. Lets a replica-parity
@@ -4778,6 +4798,18 @@ impl Journal {
             // parent may sit under a cold grandparent the cascade reaches.
             for parent in parents {
                 let _ = self.rehydrate_ancestor_chain(Some(parent));
+            }
+            // #2145: a stranded child a pre-pin binary spilled is cold itself,
+            // so the resident scan above never sees it. Page in every cold
+            // child that could hold the evidence (its ancestors come first,
+            // via `rehydrate_cold`); an unreadable row is retried next sweep.
+            let suspects = self
+                .cold
+                .as_ref()
+                .map(|cold| cold.index.stranded_child_suspects())
+                .unwrap_or_default();
+            for child in suspects {
+                let _ = self.rehydrate_cold(child);
             }
         }
         let keys = self.engine.stranded_completion_candidates();
@@ -8059,6 +8091,110 @@ mod tests {
                 .is_empty(),
             "the cold sibling must be terminated with its ended parent"
         );
+    }
+
+    /// #2145 (mixed-version rollout): stranded-completion evidence is
+    /// retained (the child rests on its end event), a pre-pin binary evicts
+    /// the tree to cold (`legacy_spill_unpinned`), and the cluster is then
+    /// upgraded before the repair runs. The production sweep alone — no test
+    /// paging — must find the cold child, release the parent with the child's
+    /// output, and produce identical events and state on every replica.
+    #[test]
+    fn stranded_repair_after_legacy_cold_eviction_preserves_output_on_every_replica() {
+        use std::collections::BTreeMap;
+
+        use nanobpmn_engine_core::Value;
+        let child = ProcessBuilder::new("ic")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("ic_end")
+            .connect("s", "work")
+            .connect("work", "ic_end")
+            .build()
+            .unwrap();
+        let parent = ProcessBuilder::new("feature")
+            .start_event("start")
+            .call_activity_with_propagation("implement", "ic", true, true)
+            .service_task("after", "after-job")
+            .end_event("end")
+            .connect("start", "implement")
+            .connect("implement", "after")
+            .connect("after", "end")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        for def in [child, parent] {
+            log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        }
+        log.extend(
+            engine
+                .apply_command(Command::create_instance_with(
+                    "feature",
+                    BTreeMap::from([("result".to_string(), Value::Str("legacy".into()))]),
+                ))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine
+            .state()
+            .jobs
+            .values()
+            .find(|j| j.job_type == "work")
+            .unwrap()
+            .key;
+        let ic = engine.state().jobs[&job].instance_key;
+        let pk = engine.state().instances[&ic]
+            .parent_process_instance_key
+            .unwrap();
+        let tail = engine
+            .apply_command(Command::complete_job_with(
+                job,
+                BTreeMap::from([("result".to_string(), Value::Int(42))]),
+            ))
+            .unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| {
+                matches!(e, Event::ElementActivated { instance_key, element_id, .. }
+                if *instance_key == ic && element_id == "ic_end")
+            })
+            .unwrap();
+        log.extend(tail.into_iter().take(cut + 1));
+
+        let spills: [&[Key]; 4] = [&[], &[ic], &[pk], &[ic, pk]];
+        let mut reference: Option<(Vec<Event>, String)> = None;
+        for spilled in spills {
+            let mut journal = Journal::in_memory_from_events(0, log.clone());
+            let store =
+                Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+            journal.set_cold_spill(store, 1, 0);
+            for &k in spilled {
+                assert!(journal.legacy_spill_unpinned(k), "legacy spill {k}");
+                assert!(journal.instance(k).is_none(), "{k} still resident");
+            }
+            let (events, commit) = journal
+                .recover_stranded_completions(1_000)
+                .unwrap_or_else(|| panic!("{spilled:?}: the sweep missed the cold evidence"));
+            commit.blocking_wait();
+            let jobs = journal.activate_jobs("after-job", "w", 1, 60_000, 0);
+            assert_eq!(jobs.len(), 1, "{spilled:?}: parent not released");
+            assert_eq!(jobs[0].instance_key, pk);
+            let result = journal
+                .instance(pk)
+                .and_then(|i| i.variables.get("result").cloned());
+            assert_eq!(result, Some(Value::Int(42)), "{spilled:?}: output dropped");
+            let state = format!("{:?}", journal.instance(pk).map(|i| &i.variables));
+            let run = (events.as_ref().clone(), state);
+            match &reference {
+                None => reference = Some(run),
+                Some(r) => assert_eq!(&run, r, "{spilled:?}: replica diverged"),
+            }
+        }
     }
 
     #[test]

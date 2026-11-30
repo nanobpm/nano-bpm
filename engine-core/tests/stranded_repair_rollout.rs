@@ -473,7 +473,10 @@ fn mixed_version_replicas_converge_before_and_after_the_rollout() {
 /// path); the previous-release BINARY cannot run the repair, so the harness
 /// replay does not apply here. The upgrade is a snapshot restart through the
 /// determinism runner, with the cold snapshots round-tripped through JSON as
-/// they would be on disk and paged back in before the repair entry.
+/// they would be on disk and paged back in before the repair entry. That
+/// paging is done by hand here; the production sweep finding the cold child
+/// itself is pinned by the storage test
+/// `stranded_repair_after_legacy_cold_eviction_preserves_output_on_every_replica`.
 ///
 /// Every replica, whatever the legacy binary spilled, must release the parent
 /// with the child's output (`result = 42`, replacing `legacy`) and agree byte
