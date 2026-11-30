@@ -134,6 +134,9 @@ impl Engine {
             | Command::CorrelateMessageSubscription { .. }
             | Command::ActivateAdHocActivities { .. }
             | Command::CompleteJob { .. }
+            // #2087: a replayed completion runs the parent onward, which can
+            // reach a terminate end event like any other completion.
+            | Command::RecoverStrandedCompletions { .. }
             | Command::FailJob { .. }
             | Command::ThrowJobError { .. }
             | Command::CompleteUserTask { .. }

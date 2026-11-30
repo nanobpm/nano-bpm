@@ -989,7 +989,17 @@ fn tree_with_cold_intermediate() -> (Engine, Key, Key, Key, Key) {
     let (top_key, mid_key) = (key_of(&e, "cold_top"), key_of(&e, "cold_mid"));
     let top_job = e.activate_jobs("top_work", "w", 1, 7_000, 100)[0].key;
     let leaf_job = e.activate_jobs("leaf_work", "w", 1, 3_000, 100)[0].key;
+    // Since #2087 a parent with a live resident child is never spilled, so
+    // build the legacy (pre-pin) shape the deadline walk must still handle:
+    // lift the leaf out, spill `mid`, then put the leaf back resident.
+    let leaf_key = key_of(&e, "cold_leaf");
+    assert!(
+        e.snapshot_instance(mid_key).is_none(),
+        "mid is pinned by its live leaf"
+    );
+    let leaf = e.snapshot_instance(leaf_key).expect("leaf lifts out");
     assert!(e.snapshot_instance(mid_key).is_some(), "mid spills cold");
+    e.rehydrate_instance(leaf);
     assert!(!e.state().instances.contains_key(&mid_key));
     (e, top_key, mid_key, top_job, leaf_job)
 }

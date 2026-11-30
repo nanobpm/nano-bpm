@@ -54,6 +54,7 @@ ALL_HARNESSES=(
   step_guard_total_and_exact
   event_gateway_trigger_first_wins
   mi_start_total_and_sound
+  stranded_completion_total_and_sound
 )
 # `--list` prints the canonical harness list (one per line) and exits; the
 # nightly workflow derives its matrix and failure report from it.

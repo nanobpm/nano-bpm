@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{
     ActivatedJob, Command, Engine, EngineError, Event, Incident, Key, OrphanKind, ProcessInstance,
-    State, Value, encode_record_json,
+    ProcessInstanceState, State, Value, encode_record_json,
 };
 use tokio::sync::oneshot;
 
@@ -505,6 +505,10 @@ pub struct Journal {
     /// (SQLite/IO error or an undecodable row, #1388). The row and routing entry
     /// are kept for a retry; this makes each such failure observable.
     offheap_read_failures: AtomicU64,
+    /// When the stranded-completion safety net (#2087) last scanned this
+    /// partition (engine millis); `None` until the first scan, so the first
+    /// tick after startup always scans.
+    stranded_sweep_at: Option<u64>,
     /// Instances whose off-heap payload aborted the latest snapshot fold, and
     /// log-dedupe state for them (#1385). Surfaced on `/health` so an operator
     /// can name what blocks compaction instead of grepping a per-tick ERROR.
@@ -687,6 +691,11 @@ const VAR_SPILL_MIN_RELIEF_DIVISOR: u64 = 8;
 /// hold; successive ticks resume shedding where the last left off, so relief is
 /// spread across ticks instead of one multi-hundred-ms stall. Bounded intake
 /// (admission control) keeps the backlog from outrunning the per-tick shed.
+/// How often the stranded-completion safety net (#2087) rescans a partition
+/// after its first (startup) scan. The scan walks every resident instance, so
+/// it runs on this coarse cadence rather than every tick.
+pub const STRANDED_SWEEP_INTERVAL_MS: u64 = 60_000;
+
 const SPILL_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// The background journal writer: blocks for the next request, drains every
@@ -1314,6 +1323,7 @@ impl Journal {
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
+            stranded_sweep_at: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1353,6 +1363,7 @@ impl Journal {
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
+            stranded_sweep_at: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1679,6 +1690,7 @@ impl Journal {
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
+            stranded_sweep_at: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1727,6 +1739,7 @@ impl Journal {
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
+            stranded_sweep_at: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1783,6 +1796,7 @@ impl Journal {
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
+            stranded_sweep_at: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1833,6 +1847,7 @@ impl Journal {
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
+            stranded_sweep_at: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -2726,6 +2741,21 @@ impl Journal {
         for key in targets {
             if self.rehydrate_cold(key) == ColdRehydration::Unreadable {
                 unavailable.get_or_insert(key);
+            }
+        }
+        // #2087: the stranded-completion replay may release a named child's
+        // parent — page a cold parent of a RESIDENT named child in too (a
+        // cold named child brings its ancestors along in `rehydrate_cold`).
+        if let Command::RecoverStrandedCompletions { instance_keys } = command {
+            let parents: Vec<Key> = instance_keys
+                .iter()
+                .filter_map(|k| self.engine.state().instances.get(k))
+                .filter_map(|i| i.parent_process_instance_key)
+                .collect();
+            for parent in parents {
+                if self.rehydrate_cold(parent) == ColdRehydration::Unreadable {
+                    unavailable.get_or_insert(parent);
+                }
             }
         }
         // Instance-wide teardown/restructuring commands also reach the
@@ -4228,6 +4258,78 @@ impl Journal {
     /// on hot timers alone strands a partition whose every due timer is
     /// cold-spilled (the command that would rehydrate and fire them is never
     /// proposed), so the check must cover the cold routing index too.
+    /// The stranded-completion safety net (#2087): at startup and then at
+    /// most every [`STRANDED_SWEEP_INTERVAL_MS`], returns the resident
+    /// instances whose completion cascade was lost — a child token resting on
+    /// a plain end event with nothing pending, or a completed child whose
+    /// parent's call activity was never released — for the caller to replay
+    /// as [`Command::RecoverStrandedCompletions`] (applied locally on a
+    /// single-replica journal, proposed through the log by a Raft leader).
+    /// Empty when not due or nothing is stranded.
+    ///
+    /// Before scanning it pages in the cold parent of every live resident
+    /// call-activity child (a pure residency op, safe on any replica): a
+    /// parent spilled before the #2087 spill pin existed would otherwise be
+    /// invisible to the child's completion and wedge.
+    pub fn stranded_completions_due(&mut self, now: u64) -> Vec<Key> {
+        if self
+            .stranded_sweep_at
+            .is_some_and(|at| now.saturating_sub(at) < STRANDED_SWEEP_INTERVAL_MS)
+        {
+            return Vec::new();
+        }
+        self.stranded_sweep_at = Some(now);
+        if let Some(cold) = self.cold.as_ref() {
+            let cold_parents: BTreeSet<Key> = self
+                .engine
+                .state()
+                .instances
+                .values()
+                .filter(|i| {
+                    matches!(
+                        i.state,
+                        ProcessInstanceState::Active
+                            | ProcessInstanceState::Suspended
+                            | ProcessInstanceState::Terminating
+                    )
+                })
+                .filter_map(|i| i.parent_process_instance_key)
+                .filter(|p| cold.index.contains(*p))
+                .collect();
+            for parent in cold_parents {
+                let _ = self.rehydrate_cold(parent);
+            }
+        }
+        let keys = self.engine.stranded_completion_candidates();
+        if !keys.is_empty() {
+            tracing::warn!(
+                instances = ?keys,
+                "stranded-completion safety net: replaying lost completion steps (#2087)"
+            );
+        }
+        keys
+    }
+
+    /// Single-replica form of the stranded-completion safety net (#2087):
+    /// scans when due (see [`Journal::stranded_completions_due`]) and applies
+    /// the replay command locally. A Raft journal must propose instead.
+    pub fn recover_stranded_completions(&mut self, now: u64) -> Option<(Arc<Vec<Event>>, Commit)> {
+        if self.strict_cold_reads() {
+            return None;
+        }
+        let instance_keys = self.stranded_completions_due(now);
+        if instance_keys.is_empty() {
+            return None;
+        }
+        match self.apply_command_at(Command::RecoverStrandedCompletions { instance_keys }, now) {
+            Ok(applied) => Some(applied),
+            Err(err) => {
+                tracing::error!(error = %err, "stranded-completion safety net: replay rejected");
+                None
+            }
+        }
+    }
+
     pub fn has_due_timers(&self, now: u64) -> bool {
         // Mirror the engine's own due filter (`TriggerTimers` fires only
         // `Created` timers — fired ones are retained so they never re-fire).
@@ -6228,8 +6330,17 @@ mod tests {
         let mid_key = key_of(&journal, "cold_mid");
         let top_job = journal.activate_jobs("top_work", "w", 1, 7_000, 100)[0].key;
         let leaf_job = journal.activate_jobs("leaf_work", "w", 1, 3_000, 100)[0].key;
-        // Only `mid` is dormant (top and leaf hold activation locks).
-        assert_eq!(journal.force_cold_spill_all(), 1);
+        // `mid` is dormant but pinned by its live leaf (#2087), so nothing
+        // spills; build the legacy (pre-pin) shape the walk must still handle
+        // by spilling `mid` under the leaf at the engine level.
+        assert_eq!(journal.force_cold_spill_all(), 0);
+        let leaf_key = key_of(&journal, "cold_leaf");
+        let leaf_snapshot = journal.engine.snapshot_instance(leaf_key).unwrap();
+        let mid_snapshot = journal.engine.snapshot_instance(mid_key).unwrap();
+        journal.engine.rehydrate_instance(leaf_snapshot);
+        let cold = journal.cold.as_mut().unwrap();
+        cold.store.put_cold(mid_key, &mid_snapshot).unwrap();
+        cold.index.insert(&mid_snapshot);
         assert!(journal.instance(mid_key).is_none(), "mid is cold");
 
         let cancel_top = Command::cancel_instance(top_key);
@@ -6277,23 +6388,35 @@ mod tests {
             .unwrap();
         for lock_child_job in [true, false] {
             let mut journal = cold_journal();
-            let _ = journal.apply_synced(Command::DeployProcess(child("work"))).unwrap();
-            let _ = journal.apply_synced(Command::DeployProcess(parent.clone())).unwrap();
-            let _ = journal.apply_synced(Command::create_instance("feature")).unwrap();
+            let _ = journal
+                .apply_synced(Command::DeployProcess(child("work")))
+                .unwrap();
+            let _ = journal
+                .apply_synced(Command::DeployProcess(parent.clone()))
+                .unwrap();
+            let _ = journal
+                .apply_synced(Command::create_instance("feature"))
+                .unwrap();
             let job_key = if lock_child_job {
                 Some(journal.activate_jobs("work", "w", 1, 60_000, 0)[0].key)
             } else {
                 None
             };
             // Redeploy both definitions while the child is in flight.
-            let _ = journal.apply_synced(Command::DeployProcess(child("work"))).unwrap();
-            let _ = journal.apply_synced(Command::DeployProcess(parent.clone())).unwrap();
+            let _ = journal
+                .apply_synced(Command::DeployProcess(child("work")))
+                .unwrap();
+            let _ = journal
+                .apply_synced(Command::DeployProcess(parent.clone()))
+                .unwrap();
             let _ = journal.force_cold_spill_all();
             let job_key = match job_key {
                 Some(k) => k,
                 None => journal.activate_jobs("work", "w", 1, 60_000, 0)[0].key,
             };
-            let _ = journal.apply_synced(Command::complete_job(job_key)).unwrap();
+            let _ = journal
+                .apply_synced(Command::complete_job(job_key))
+                .unwrap();
             let after = journal.activate_jobs("after-job", "w", 1, 60_000, 0);
             assert_eq!(
                 after.len(),
@@ -6301,6 +6424,86 @@ mod tests {
                 "parent must resume after its child completes (child job locked: {lock_child_job})"
             );
         }
+    }
+
+    /// #2087 safety net: a journal recovered from a history whose child
+    /// completion cascade was cut short after the child's terminal record
+    /// (the parent's call activity never released) is repaired by the
+    /// startup scan, and the scan then rate-limits itself.
+    #[test]
+    fn stranded_completion_net_releases_a_wedged_parent_on_startup() {
+        let child = ProcessBuilder::new("ic")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("ic_end")
+            .connect("s", "work")
+            .connect("work", "ic_end")
+            .build()
+            .unwrap();
+        let parent = ProcessBuilder::new("feature")
+            .start_event("start")
+            .call_activity("implement", "ic")
+            .service_task("after", "after-job")
+            .end_event("end")
+            .connect("start", "implement")
+            .connect("implement", "after")
+            .connect("after", "end")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        log.extend(engine.apply_command(Command::DeployProcess(child)).unwrap());
+        log.extend(
+            engine
+                .apply_command(Command::DeployProcess(parent))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::create_instance("feature"))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine
+            .state()
+            .jobs
+            .values()
+            .find(|j| j.job_type == "work")
+            .unwrap()
+            .key;
+        let tail = engine.apply_command(Command::complete_job(job)).unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| matches!(e, Event::ProcessInstanceCompleted { .. }))
+            .unwrap();
+        log.extend(tail.into_iter().take(cut + 1));
+
+        let mut journal = Journal::in_memory_from_events(0, log);
+        assert!(
+            journal
+                .activate_jobs("after-job", "w", 1, 60_000, 0)
+                .is_empty()
+        );
+        let (events, commit) = journal
+            .recover_stranded_completions(1_000)
+            .expect("the startup scan replays the lost release");
+        commit.blocking_wait();
+        assert!(!events.is_empty());
+        assert_eq!(
+            journal.activate_jobs("after-job", "w", 1, 60_000, 0).len(),
+            1
+        );
+        // Rate-limited until the interval elapses, and nothing is left.
+        assert!(journal.stranded_completions_due(2_000).is_empty());
+        assert!(
+            journal
+                .stranded_completions_due(1_000 + STRANDED_SWEEP_INTERVAL_MS)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -6558,10 +6761,21 @@ mod tests {
         // intermediate.
         let leaf_jobs = journal.activate_jobs("demo-work", "w", 1, 1_000, 0);
         assert_eq!(leaf_jobs.len(), 1, "leaf parked on its job");
+        // The leaf is pinned by its live `demo` child since #2087; lift the
+        // child out around the spill to build the shape under test.
+        let demo_key = journal
+            .state()
+            .instances
+            .values()
+            .find(|i| i.parent_process_instance_key == Some(leaf_key))
+            .map(|i| i.key)
+            .expect("demo instance");
+        let demo_snapshot = journal.engine.snapshot_instance(demo_key).unwrap();
         let leaf_snapshot = journal
             .engine
             .snapshot_instance(leaf_key)
             .expect("leaf is active and spillable");
+        journal.engine.rehydrate_instance(demo_snapshot);
         let cold = journal.cold.as_mut().expect("cold spill configured");
         cold.store
             .put_cold(leaf_key, &leaf_snapshot)

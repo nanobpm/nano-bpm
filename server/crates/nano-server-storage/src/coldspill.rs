@@ -244,6 +244,9 @@ impl ColdIndex {
                     targets.push(*instance_key);
                 }
             }
+            Command::RecoverStrandedCompletions { instance_keys } => {
+                targets.extend(instance_keys.iter().copied().filter(|k| self.contains(*k)));
+            }
             Command::CorrelateMessage {
                 message_name,
                 correlation_key,

@@ -23304,6 +23304,11 @@ impl ServerImpl {
                         )
                         .expect("expiry cannot reject");
                     lease_commit.detach();
+                    // #2087 stranded-completion safety net: at startup and
+                    // then periodically, replay any lost completion step.
+                    if let Some((_, stranded_commit)) = journal.recover_stranded_completions(now) {
+                        stranded_commit.detach();
+                    }
                     let expired = journal.expire_jobs(now);
                     // Shed to disk if hot RAM is over the high-water mark
                     // (cheap no-op below it / when unset): active-backlog
@@ -23375,7 +23380,7 @@ impl ServerImpl {
             .await;
         // One read on the leader: variable/cold spill + what (if anything) is due
         // now. Only the leader runs this gate; followers never propose, so safe.
-        let (timers_due, jobs_due, lenient_now) = handle
+        let (timers_due, jobs_due, lenient_now, stranded) = handle
             .with(move |journal| {
                 // The tick pre-check gate runs on the single-writer engine actor
                 // every tick per led partition; profiled here to attribute its
@@ -23406,11 +23411,14 @@ impl ServerImpl {
                         .and_then(|j| j.deadline)
                         .is_some_and(|d| d <= now)
                 });
+                // #2087 stranded-completion safety net (rate-limited inside).
+                let stranded = journal.stranded_completions_due(now);
                 cmd_profile::finish(timer, "tick_precheck");
                 (
                     timers_due,
                     jobs_due,
                     journal.engine().replicated_lenient_completion(),
+                    stranded,
                 )
             })
             .await;
@@ -23419,6 +23427,31 @@ impl ServerImpl {
 
         let mut produced = false;
         let mut routable: Vec<Event> = Vec::new();
+        // Rolling-upgrade gate (#2087): only once every peer decodes the
+        // replay command; until then the scan simply retries next interval.
+        if !stranded.is_empty()
+            && self
+                .peers
+                .all_peers_support(
+                    nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY,
+                )
+                .await
+            && let Ok(resp) = part
+                .propose_result(
+                    Command::RecoverStrandedCompletions {
+                        instance_keys: stranded,
+                    },
+                    now,
+                )
+                .await
+            && resp.error.is_none()
+            && !resp.events.is_empty()
+        {
+            produced = true;
+            if multi_partition {
+                routable.extend(resp.events.iter().filter(|e| e.is_routable()).cloned());
+            }
+        }
         if timers_due
             && let Ok(resp) = part
                 .propose_result(Command::TriggerTimers { now }, now)

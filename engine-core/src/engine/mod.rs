@@ -39,6 +39,8 @@ mod migration;
 mod modify;
 mod resolve;
 mod step_guard;
+pub(crate) mod stranded_completion;
+mod stranded_repair;
 pub(crate) mod timer_cycle;
 #[cfg(any(test, kani))]
 mod token_flow;
@@ -7406,6 +7408,9 @@ impl Engine {
             }
             Command::QuarantineColdOrphan { instance_key } => {
                 self.process_quarantine_cold_orphan(&mut log, instance_key);
+            }
+            Command::RecoverStrandedCompletions { instance_keys } => {
+                self.process_recover_stranded_completions(&mut queue, &instance_keys);
             }
             Command::SetLenientCompletion { lenient } => {
                 // One-way (#1661): lenience can only be enabled. A `false`

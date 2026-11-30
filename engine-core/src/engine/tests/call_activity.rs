@@ -2328,7 +2328,7 @@ fn call_activity_child_completes_at_merge_end_event_after_mid_flight_redeploy() 
     fn child(v: &str) -> crate::model::ProcessDefinition {
         ProcessBuilder::new("ic")
             .start_event("s")
-            .service_task("work", &format!("work-{v}"))
+            .service_task("work", format!("work-{v}"))
             .exclusive_gateway("gw")
             .service_task("esc", "esc-job")
             .service_task("rec", "rec-job")
@@ -2373,4 +2373,166 @@ fn call_activity_child_completes_at_merge_end_event_after_mid_flight_redeploy() 
         .pending_jobs()
         .iter()
         .any(|j| j.job_type == "after-job"));
+}
+
+/// #2087 safety net: a journal whose child completion cascade was cut short —
+/// replayed through the real applier up to a chosen point — leaves either a
+/// child token resting on its plain end event, or a completed child whose
+/// parent's call activity was never released. Both wedge with nothing to act
+/// on; `RecoverStrandedCompletions` must detect and replay the lost step.
+mod stranded_completion_net {
+    use super::*;
+
+    fn models() -> (
+        crate::model::ProcessDefinition,
+        crate::model::ProcessDefinition,
+    ) {
+        let child = ProcessBuilder::new("ic")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("ic_end")
+            .connect("s", "work")
+            .connect("work", "ic_end")
+            .build()
+            .unwrap();
+        let parent = ProcessBuilder::new("feature")
+            .start_event("start")
+            .call_activity("implement", "ic")
+            .service_task("after", "after-job")
+            .end_event("end")
+            .connect("start", "implement")
+            .connect("implement", "after")
+            .connect("after", "end")
+            .build()
+            .unwrap();
+        (child, parent)
+    }
+
+    /// The full event history of a run up to and including the child's job
+    /// completion, plus the index of the cut point chosen by `cut_after`.
+    fn history(cut_after: impl Fn(&Event, Key) -> bool) -> (Vec<Event>, Key, Key) {
+        let (child, parent) = models();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        log.extend(engine.apply_command(Command::DeployProcess(child)).unwrap());
+        log.extend(
+            engine
+                .apply_command(Command::DeployProcess(parent))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::create_instance("feature"))
+                .unwrap(),
+        );
+        let child_key = engine
+            .state
+            .instances
+            .values()
+            .find(|i| i.process_id == "ic")
+            .unwrap()
+            .key;
+        let parent_key = engine
+            .state
+            .instances
+            .values()
+            .find(|i| i.process_id == "feature")
+            .unwrap()
+            .key;
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine
+            .state
+            .jobs
+            .values()
+            .find(|j| j.job_type == "work")
+            .unwrap()
+            .key;
+        let tail = engine.apply_command(Command::complete_job(job)).unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| cut_after(e, child_key))
+            .expect("cut point present");
+        log.extend(tail.into_iter().take(cut + 1));
+        (log, child_key, parent_key)
+    }
+
+    fn replayed(log: Vec<Event>) -> Engine {
+        let mut engine = Engine::new();
+        engine.apply_replayed_events(log);
+        engine
+    }
+
+    fn assert_recovers(mut engine: Engine, child_key: Key, parent_key: Key) {
+        assert!(
+            !engine
+                .pending_jobs()
+                .iter()
+                .any(|j| j.job_type == "after-job"),
+            "precondition: the parent is wedged"
+        );
+        let candidates = engine.stranded_completion_candidates();
+        assert_eq!(candidates, vec![child_key]);
+        engine
+            .apply_command(Command::RecoverStrandedCompletions {
+                instance_keys: candidates,
+            })
+            .unwrap();
+        assert!(engine.is_completed(child_key));
+        assert!(engine
+            .pending_jobs()
+            .iter()
+            .any(|j| j.job_type == "after-job" && j.instance_key == parent_key));
+        // Idempotent: nothing is stranded any more, and a replay is a no-op.
+        assert!(engine.stranded_completion_candidates().is_empty());
+        let events = engine
+            .apply_command(Command::RecoverStrandedCompletions {
+                instance_keys: vec![child_key],
+            })
+            .unwrap();
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
+    fn replays_a_child_token_parked_on_its_plain_end_event() {
+        let (log, child, parent) = history(|e, child| {
+            matches!(e, Event::ElementActivated { instance_key, element_id, .. }
+                if *instance_key == child && element_id == "ic_end")
+        });
+        assert_recovers(replayed(log), child, parent);
+    }
+
+    #[test]
+    fn releases_the_parent_of_a_completed_child() {
+        let (log, child, parent) = history(
+            |e, child| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == child),
+        );
+        assert_recovers(replayed(log), child, parent);
+    }
+
+    #[test]
+    fn healthy_and_working_instances_are_never_candidates() {
+        let (child, parent) = models();
+        let mut engine = Engine::new();
+        engine.apply_command(Command::DeployProcess(child)).unwrap();
+        engine
+            .apply_command(Command::DeployProcess(parent))
+            .unwrap();
+        engine
+            .apply_command(Command::create_instance("feature"))
+            .unwrap();
+        assert!(engine.stranded_completion_candidates().is_empty());
+        complete_one(&mut engine, "work");
+        assert!(engine.stranded_completion_candidates().is_empty());
+        let keys: Vec<Key> = engine.state.instances.keys().copied().collect();
+        let events = engine
+            .apply_command(Command::RecoverStrandedCompletions {
+                instance_keys: keys,
+            })
+            .unwrap();
+        assert!(events.is_empty(), "{events:?}");
+    }
 }
