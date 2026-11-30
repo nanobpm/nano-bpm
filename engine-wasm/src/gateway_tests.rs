@@ -1014,3 +1014,31 @@ fn rest_parity_fixtures_match_the_native_gateway_expectations() {
         );
     }
 }
+
+/// Review on https://github.com/nanobpm/nano-bpm/pull/2153: native
+/// `OptionalJson` treats only a zero-byte body as absent, so a
+/// whitespace-only JSON body is a syntax rejection (400) before any mutation
+/// — never an absent body that lets the command through.
+#[test]
+fn whitespace_only_optional_body_is_rejected_before_mutation() {
+    let mut eng = TestEngine::new();
+    deploy(&mut eng);
+    let key = create(&mut eng).process_instance_key.0;
+    let headers = json!({ "Content-Type": "application/json" }).to_string();
+    let path = format!("/v2/process-instances/{key}/cancellation");
+    for ws in [" ", "\n", " \t\r\n "] {
+        let res = eng.handle_request("POST", &path, &headers, ws);
+        assert_eq!(res.status, 400, "{ws:?}: {}", res.body);
+        assert!(
+            json_body(&res)["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .starts_with("Failed to parse the request body as JSON: "),
+            "{ws:?}: {}",
+            res.body
+        );
+    }
+    // The instance was not cancelled: a zero-byte body cancels it now.
+    let res = eng.handle_request("POST", &path, &headers, "");
+    assert_eq!(res.status, 204, "{}", res.body);
+}

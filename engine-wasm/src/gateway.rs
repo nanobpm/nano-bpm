@@ -540,14 +540,16 @@ const INVALID_BOUNDARY_REJECTION: &str = "Invalid `boundary` for `multipart/form
 
 /// Parse a JSON request body into the generated model with the gateway's
 /// strict decoder (an undefined property is rejected, never ignored) and the
-/// generated validation. `Ok(None)` for an absent (empty / `null`) body.
+/// generated validation. `Ok(None)` for an absent (zero-byte / `null`) body.
 fn body<T>(raw: &str) -> Result<Option<T>, Problem>
 where
     T: serde::de::DeserializeOwned + Serialize + nanobpmn_search::validator::Validate,
 {
     // A body that is not JSON at all is rejected with axum's own `Json`
-    // extractor text, exactly as the native gateway answers it (#2034).
-    if !raw.trim().is_empty() {
+    // extractor text, exactly as the native gateway answers it (#2034). Only
+    // a zero-byte body is absent, as in native `OptionalJson`: whitespace is a
+    // syntax error, never an absent body that lets the command through.
+    if !raw.is_empty() {
         if let Err(e) = serde_json::from_str::<serde_json::Value>(raw) {
             return Err(Problem::invalid(format!(
                 "{JSON_SYNTAX_REJECTION_PREFIX}{e}"
