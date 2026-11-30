@@ -15,6 +15,7 @@ mod console_api;
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
 mod consumers;
+mod error_parity;
 mod falcon;
 mod mcp;
 #[cfg(test)]
@@ -32421,6 +32422,10 @@ async fn main() {
     // deliberately outside its scope. Off/lenient/strict via
     // NANOBPM_RESPONSE_VALIDATION (default: strict).
     app = app.layer(axum::middleware::from_fn(response_contract::guard));
+    // Camunda-shaped problem details for every `/v2` error the extractors,
+    // router or body limit answer before a handler runs (#1799). Outside the
+    // contract guard so it also covers the guard's own pass-through errors.
+    app = error_parity::layer(app);
     // Retry-After on every 503 lacking one (#1869): the generated 503 variants
     // carry no headers, so the publication-gate 503s (#1604/#1866) and the
     // rest of the class would otherwise give clients no retry hint.

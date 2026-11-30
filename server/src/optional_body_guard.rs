@@ -39,6 +39,13 @@ fn spec_dir() -> PathBuf {
 /// `(METHOD, /v2-path-with-placeholders-filled, operationId)` for every
 /// operation whose `requestBody` is not `required: true`.
 fn optional_body_operations() -> Vec<(Method, String, String)> {
+    spec_operations(true)
+}
+
+/// `(METHOD, /v2-path-with-placeholders-filled, operationId)` for every spec
+/// operation; with `only_optional_body`, just those whose `requestBody`
+/// exists and is not `required: true`. Shared with `error_parity` (#1799).
+pub(crate) fn spec_operations(only_optional_body: bool) -> Vec<(Method, String, String)> {
     let mut ops = Vec::new();
     let mut files: Vec<_> = std::fs::read_dir(spec_dir())
         .expect("read build/spec")
@@ -61,10 +68,14 @@ fn optional_body_operations() -> Vec<(Method, String, String)> {
                 let Some(method) = method.as_str() else {
                     continue;
                 };
-                let Some(body) = op.get("requestBody") else {
-                    continue;
-                };
-                if body.get("required").and_then(Value::as_bool) == Some(true) {
+                if only_optional_body {
+                    let Some(body) = op.get("requestBody") else {
+                        continue;
+                    };
+                    if body.get("required").and_then(Value::as_bool) == Some(true) {
+                        continue;
+                    }
+                } else if !matches!(method, "get" | "post" | "put" | "patch" | "delete") {
                     continue;
                 }
                 let method: Method = method.to_uppercase().parse().expect("http method");
@@ -82,7 +93,7 @@ fn optional_body_operations() -> Vec<(Method, String, String)> {
 
 /// Replaces each `{param}` with a syntactically plausible key (a numeric
 /// string satisfies both the numeric-key and free-string patterns).
-fn fill_placeholders(path: &str) -> String {
+pub(crate) fn fill_placeholders(path: &str) -> String {
     let mut out = String::new();
     let mut in_param = false;
     for c in path.chars() {

@@ -1,0 +1,198 @@
+//! Error-parity guards (#1799): the exact Camunda answer for the reported
+//! case, and a derived guard over every spec operation × malformed-request
+//! shape that fails if any error body is not a problem detail or leaks
+//! extractor / Rust text.
+
+use axum::Router;
+use axum::body::Body;
+use axum::extract::DefaultBodyLimit;
+use axum::http::{Method, Request, StatusCode};
+use axum::routing::post;
+use tower::ServiceExt;
+
+use super::*;
+use crate::optional_body_guard::spec_operations;
+use crate::{Journal, ServerImpl, build_server_in_memory, cluster};
+
+fn app() -> Router {
+    let server: ServerImpl =
+        build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    layer(nanobpm_gateway_rest::server::new::<
+        ServerImpl,
+        ServerImpl,
+        (),
+        (),
+    >(server))
+}
+
+struct Answer {
+    status: StatusCode,
+    content_type: String,
+    allow: Option<String>,
+    body: String,
+}
+
+async fn send(app: &Router, method: Method, path: &str, ct: Option<&str>, body: Body) -> Answer {
+    let mut req = Request::builder()
+        .method(method)
+        .header("host", "localhost")
+        .uri(path);
+    if let Some(ct) = ct {
+        req = req.header("content-type", ct);
+    }
+    let res = app
+        .clone()
+        .oneshot(req.body(body).expect("request"))
+        .await
+        .expect("router responds");
+    let status = res.status();
+    let header = |name| {
+        res.headers()
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let content_type = header("content-type").unwrap_or_default();
+    let allow = header("allow");
+    let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .expect("body");
+    Answer {
+        status,
+        content_type,
+        allow,
+        body: String::from_utf8_lossy(&bytes).into_owned(),
+    }
+}
+
+fn problem(a: &Answer) -> serde_json::Value {
+    assert_eq!(a.content_type, PROBLEM_JSON, "{}", a.body);
+    serde_json::from_str(&a.body).expect("problem json")
+}
+
+#[tokio::test]
+async fn create_process_instance_with_empty_body_matches_camunda() {
+    let a = send(
+        &app(),
+        Method::POST,
+        "/v2/process-instances",
+        Some("application/json"),
+        Body::from("{}"),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    let p = problem(&a);
+    assert_eq!(p["title"], "INVALID_ARGUMENT");
+    assert_eq!(p["status"], 400);
+    assert_eq!(p["type"], "about:blank");
+    assert_eq!(p["instance"], "/v2/process-instances");
+    assert_eq!(
+        p["detail"],
+        "At least one of [processDefinitionId, processDefinitionKey] is required."
+    );
+}
+
+#[tokio::test]
+async fn unknown_route_and_wrong_method_are_problem_details() {
+    let app = app();
+    let a = send(&app, Method::GET, "/v2/no-such-thing", None, Body::empty()).await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND);
+    assert_eq!(problem(&a)["title"], "NOT_FOUND");
+
+    let a = send(&app, Method::DELETE, "/v2/topology", None, Body::empty()).await;
+    assert_eq!(a.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(problem(&a)["title"], "Method Not Allowed");
+    assert!(a.allow.is_some(), "405 keeps its Allow header");
+}
+
+#[tokio::test]
+async fn oversized_body_is_a_problem_detail() {
+    let small = layer(
+        Router::new()
+            .route("/v2/echo", post(|body: String| async move { body }))
+            .layer(DefaultBodyLimit::max(8)),
+    );
+    let a = send(
+        &small,
+        Method::POST,
+        "/v2/echo",
+        Some("text/plain"),
+        Body::from("x".repeat(64)),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(problem(&a)["title"], "Payload Too Large");
+}
+
+#[test]
+fn sanitizer_removes_rust_type_names() {
+    assert_eq!(
+        sanitize_detail(
+            "Failed to deserialize the JSON body into the target type: missing field `elementId` at line 1 column 2"
+        ),
+        "No elementId provided."
+    );
+    let d = sanitize_detail(
+        "Failed to deserialize the JSON body into the target type: invalid type: string \"x\", expected struct FooRequest at line 1 column 3",
+    );
+    assert!(!d.contains("FooRequest") && !d.contains("struct"), "{d}");
+    let d = sanitize_detail("Invalid URL: Cannot parse `abc` to a `u64`");
+    assert!(!d.contains("u64"), "{d}");
+}
+
+#[tokio::test]
+async fn every_operation_answers_malformed_requests_with_clean_problem_details() {
+    let ops = spec_operations(false);
+    assert!(ops.len() >= 150, "derived only {} operations", ops.len());
+    let app = app();
+    let mut failures = Vec::new();
+    let mut seen_errors = 0usize;
+    for (method, path, op_id) in &ops {
+        let bad_key_path = path.replace("2251799813685249", "not-a-key");
+        let cases: Vec<(&str, String, Option<&str>, &str)> = vec![
+            (
+                "malformed json",
+                path.clone(),
+                Some("application/json"),
+                "{",
+            ),
+            ("wrong type", path.clone(), Some("application/json"), "[1]"),
+            ("empty object", path.clone(), Some("application/json"), "{}"),
+            ("wrong content type", path.clone(), Some("text/plain"), "{}"),
+            ("bad path parameter", bad_key_path, None, ""),
+        ];
+        for (case, uri, ct, body) in cases {
+            let a = send(&app, method.clone(), &uri, ct, Body::from(body)).await;
+            if !(a.status.is_client_error() || a.status.is_server_error()) {
+                continue;
+            }
+            seen_errors += 1;
+            if a.status == StatusCode::UNPROCESSABLE_ENTITY {
+                failures.push(format!("{op_id} {case}: 422 (Camunda answers 400)"));
+            }
+            let is_json_error = a.content_type.starts_with("application/json");
+            if !is_json_error && a.content_type != PROBLEM_JSON {
+                failures.push(format!(
+                    "{op_id} {case}: {} with content-type {:?}: {}",
+                    a.status, a.content_type, a.body
+                ));
+            }
+            if a.status == StatusCode::BAD_REQUEST && a.content_type == PROBLEM_JSON {
+                let p: serde_json::Value = serde_json::from_str(&a.body).unwrap_or_default();
+                if p["title"] != "INVALID_ARGUMENT" {
+                    failures.push(format!("{op_id} {case}: 400 title {}", p["title"]));
+                }
+            }
+            if let Some(leak) = LEAK_MARKERS.iter().find(|l| a.body.contains(*l)) {
+                failures.push(format!("{op_id} {case}: leaks {leak:?}: {}", a.body));
+            }
+        }
+    }
+    assert!(seen_errors > ops.len(), "guard exercised too few errors");
+    assert!(
+        failures.is_empty(),
+        "{} error response(s) break Camunda parity:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
