@@ -6230,7 +6230,7 @@ fn peer_transport_failure<R>(
         timeout(problem("Gateway timeout", status, e.to_string()))
     } else {
         tracing::warn!(node, job_key, error = %e, "job command forward to peer failed; returning retryable 503");
-        unavailable(problem("Service unavailable", status, e.to_string()))
+        unavailable(rejection(ProblemKind::Unavailable, e.to_string()))
     }
 }
 
@@ -6243,6 +6243,24 @@ fn problem(title: &str, status: u16, detail: String) -> models::ProblemDetail {
 /// per-endpoint literal, so native and wasm titles cannot drift.
 fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
     problem(kind.title(), kind.status(), detail)
+}
+
+#[cfg(test)]
+mod peer_transport_failure_title_tests {
+    use nano_server_raft::peer::PeerError;
+
+    use super::*;
+
+    /// A pre-send job-forward failure is the retryable 503 and must carry the
+    /// same canonical title as every other forwarded 503 (no title drift).
+    #[test]
+    fn pre_send_forward_failure_uses_canonical_unavailable_title() {
+        for e in [PeerError::NotSent, PeerError::Connect("x".into())] {
+            let p = peer_transport_failure(1, 2, &e, |p| p, |_| panic!("expected 503 path"));
+            assert_eq!(p.status, ProblemKind::Unavailable.status());
+            assert_eq!(p.title, ProblemKind::Unavailable.title());
+        }
+    }
 }
 
 /// Builds the `ProblemDetail` for a **deployment** rejection with Zeebe/C8
@@ -13963,9 +13981,8 @@ impl ServerImpl {
             }
             Err((s, m)) => {
                 return if s == 503 {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                        "Service unavailable",
-                        s,
+                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                        ProblemKind::Unavailable,
                         m,
                     ))
                 } else {
@@ -14048,9 +14065,8 @@ impl ServerImpl {
             }
             Err((s, m)) => {
                 return if s == 503 {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                        "Service unavailable",
-                        s,
+                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                        ProblemKind::Unavailable,
                         m,
                     ))
                 } else {
@@ -14123,9 +14139,8 @@ impl ServerImpl {
             }
             Err((s, m)) => {
                 return if s == 503 {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                        "Service unavailable",
-                        s,
+                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                        ProblemKind::Unavailable,
                         m,
                     ))
                 } else {
