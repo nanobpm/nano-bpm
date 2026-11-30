@@ -257,7 +257,7 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         },
         // Proposed by the host's stranded-completion safety net (#2087),
         // never by a worker/JS caller.
-        Command::RecoverStrandedCompletions { .. } => Surface::NotSurfaced {
+        Command::RecoverStrandedCompletions { .. } | Command::MarkStrandedRepairBoundary => Surface::NotSurfaced {
             reason: "host-internal recovery command proposed by the storage layer's stranded-completion safety net, not a public worker/JS API",
         },
         // Proposed by a clustered host's partition leader (#1661) to flip the

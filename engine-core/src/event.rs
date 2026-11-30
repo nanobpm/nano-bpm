@@ -1722,6 +1722,13 @@ pub enum Event {
     /// the same log index, a snapshot carries it and a journal replay restores
     /// it. Additive variant (old journals never contain it).
     LenientCompletionSet { lenient: bool },
+    /// The stranded-repair upgrade boundary was crossed (#2145) by a
+    /// replicated [`crate::Command::MarkStrandedRepairBoundary`]. From this
+    /// record on, `RecoverStrandedCompletions` applies the leader-decided
+    /// semantics; before it, the previous release's. Engine state: a snapshot
+    /// carries it and a journal replay restores it at the same position.
+    /// Additive variant (old journals never contain it).
+    StrandedRepairBoundaryMarked,
     RaftEntryApplied {
         index: u64,
         raft_state: String,
@@ -2590,6 +2597,7 @@ impl Event {
             | Event::ProcessStartTimerFired { .. }
             | Event::RaftEntryApplied { .. }
             | Event::LenientCompletionSet { .. }
+            | Event::StrandedRepairBoundaryMarked
             | Event::RoutedDeliveryRecorded { .. }
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }

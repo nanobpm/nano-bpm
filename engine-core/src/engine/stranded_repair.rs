@@ -78,11 +78,16 @@ impl Engine {
             // the parent's stale values instead of the child's. Fail
             // closed; the healthy path (and the end-event replay,
             // where the child still holds its variables) is unaffected.
+            //
+            // Only past the upgrade boundary entry: before it, the previous
+            // release's semantics apply, so a retained pre-boundary log
+            // replays to exactly the state that release produced.
+            let boundary = self.state.stranded_repair_boundary;
             facts.parent_call_owns_work = self.element_owns_pending_work(parent, call_eik)
                 || self.state.instances.get(&parent).is_some_and(|p| {
                     p.active.get(&call_eik).is_some_and(|id| {
                         self.has_execution_listeners(parent, id)
-                            || self.call_consumes_child_output(parent, id)
+                            || (boundary && self.call_consumes_child_output(parent, id))
                     })
                 });
         }
@@ -254,6 +259,11 @@ impl Engine {
     /// or `None` when nothing is stranded. A lost release is named by its
     /// PARENT's call activity, so a follower whose cache no longer holds the
     /// completed child still applies the same release.
+    ///
+    /// Until the upgrade boundary is in the log, the decision is the boundary
+    /// itself ([`crate::Command::MarkStrandedRepairBoundary`]): the repair is
+    /// proposed only after every replica has switched semantics at that one
+    /// log index.
     pub fn stranded_completion_command(&self) -> Option<crate::Command> {
         let mut instance_keys = Vec::new();
         let mut call_releases = Vec::new();
@@ -275,6 +285,9 @@ impl Engine {
         call_releases.dedup();
         if instance_keys.is_empty() && call_releases.is_empty() {
             return None;
+        }
+        if !self.state.stranded_repair_boundary {
+            return Some(crate::Command::MarkStrandedRepairBoundary);
         }
         Some(crate::Command::RecoverStrandedCompletions {
             instance_keys,
@@ -333,6 +346,11 @@ impl Engine {
                     }
                 }
             }
+        }
+        // Before the upgrade boundary the previous release ignored
+        // `call_releases` (it never wrote them); apply exactly as it did.
+        if !self.state.stranded_repair_boundary {
+            return;
         }
         let mut releases = call_releases.to_vec();
         releases.sort_unstable();

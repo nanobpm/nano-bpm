@@ -4874,7 +4874,21 @@ impl Journal {
         if self.strict_cold_reads() {
             return None;
         }
-        let command = self.stranded_completions_due(now)?;
+        let mut command = self.stranded_completions_due(now)?;
+        if matches!(command, Command::MarkStrandedRepairBoundary) {
+            // #2145: cross the upgrade boundary, then repair in the same call.
+            match self.apply_command_at(command, now) {
+                // Durability rides with the repair's commit that follows,
+                // exactly as the caller treats the repair's own commit.
+                Ok((_, commit)) => commit.detach(),
+                Err(err) => {
+                    tracing::error!(error = %err, "stranded-completion safety net: boundary rejected");
+                    return None;
+                }
+            }
+            self.stranded_sweep_at = None;
+            command = self.stranded_completions_due(now)?;
+        }
         match self.apply_command_at(command, now) {
             Ok(applied) => Some(applied),
             Err(err) => {
@@ -8015,8 +8029,11 @@ mod tests {
             .unwrap();
         log.extend(tail.into_iter().take(cut + 1));
 
-        // #2145: the LEADER decides once, from its own all-resident state;
-        // every replica below applies that one logged entry.
+        // #2145: the upgrade boundary entry is already in the log, so every
+        // replica applies the leader-decided semantics. The LEADER decides
+        // once, from its own all-resident state; every replica below applies
+        // that one logged entry.
+        log.push(Event::StrandedRepairBoundaryMarked);
         let command = Journal::in_memory_from_events(0, log.clone())
             .engine
             .stranded_completion_command()

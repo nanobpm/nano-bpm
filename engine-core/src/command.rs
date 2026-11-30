@@ -1018,6 +1018,18 @@ pub enum Command {
         #[cfg_attr(feature = "serde", serde(default))]
         call_releases: Vec<(Key, Key)>,
     },
+    /// The stranded-repair upgrade boundary (#2145): the ONE log entry that
+    /// switches [`Command::RecoverStrandedCompletions`] from the previous
+    /// release's apply semantics to the leader-decided ones (parent-addressed
+    /// `call_releases`, output-consuming calls fail closed). Emits
+    /// [`crate::Event::StrandedRepairBoundaryMarked`] once; idempotent.
+    ///
+    /// Every replica switches at the same log index whatever binary it runs
+    /// or whatever it holds in cache, so replaying a retained pre-boundary log
+    /// reproduces exactly the state the previous release produced. Proposed by
+    /// a leader (via [`crate::Engine::stranded_completion_command`]) only once
+    /// every member runs a binary that understands it. Additive variant.
+    MarkStrandedRepairBoundary,
 }
 
 /// Which off-heap tier lost an orphan's payload (#1447).
@@ -1447,6 +1459,7 @@ impl Command {
             | Command::QuarantineOffheapOrphan { instance_key, .. }
             | Command::QuarantineColdOrphan { instance_key } => h.key(*instance_key),
             Command::SetLenientCompletion { lenient } => h.str(if *lenient { "1" } else { "0" }),
+            Command::MarkStrandedRepairBoundary => {}
             Command::RecoverStrandedCompletions {
                 instance_keys,
                 call_releases,
@@ -1568,6 +1581,7 @@ impl Command {
             Command::QuarantineColdOrphan { .. } => "quarantine_cold_orphan",
             Command::SetLenientCompletion { .. } => "set_lenient_completion",
             Command::RecoverStrandedCompletions { .. } => "recover_stranded_completions",
+            Command::MarkStrandedRepairBoundary => "mark_stranded_repair_boundary",
         }
     }
 

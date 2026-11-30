@@ -573,6 +573,9 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                     FEATURE_PROCESS_INSTANCE_HISTORY_DELETION
                 }
                 Command::RecoverStrandedCompletions { .. } => FEATURE_STRANDED_COMPLETION_RECOVERY,
+                // #2145: the stranded-repair upgrade boundary is a variant
+                // older binaries cannot decode.
+                Command::MarkStrandedRepairBoundary => FEATURE_STRANDED_COMPLETION_RECOVERY_V2,
                 _ => continue,
             };
             if !required.contains(&feature) {
@@ -795,6 +798,11 @@ mod codec_tests {
                 nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY_V2,
                 nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY,
             ]
+        );
+        // #2145: the upgrade boundary entry never ships to a pre-boundary peer.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::MarkStrandedRepairBoundary)])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY_V2]
         );
         // #2145: the legacy shape (no parent-addressed releases) stays v1, so
         // a retained pre-#2145 entry still ships to a v1 peer.

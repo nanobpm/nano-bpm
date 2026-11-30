@@ -7448,6 +7448,12 @@ impl Engine {
                     self.emit(&mut log, Event::LenientCompletionSet { lenient });
                 }
             }
+            Command::MarkStrandedRepairBoundary => {
+                // One-way and idempotent (#2145): the boundary is crossed once.
+                if !self.state.stranded_repair_boundary {
+                    self.emit(&mut log, Event::StrandedRepairBoundaryMarked);
+                }
+            }
         }
 
         Ok((log, queue))

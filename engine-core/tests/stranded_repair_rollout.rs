@@ -22,9 +22,13 @@
 //!    the previous release already decodes, and the state (variables included)
 //!    it leaves is exactly what the healthy, never-stranded run produces. A
 //!    legacy reader therefore sees the same output it would have seen had the
-//!    completion never been lost: no upgrade boundary is needed.
+//!    completion never been lost.
 //! 3. **Eviction independence** — completed-instance eviction and cold spill,
 //!    forced before and after the repair, never change its outcome.
+//! 4. **One upgrade boundary in the log** — the repair's apply semantics
+//!    switch only at the `MarkStrandedRepairBoundary` entry. A retained
+//!    pre-boundary log replays with the previous release's semantics, and
+//!    replicas that upgrade at any log position apply identical events.
 
 #![cfg(feature = "serde")]
 #![allow(
@@ -69,7 +73,7 @@ fn parent_model(propagate_child_output: bool) -> ProcessDefinition {
 }
 
 /// Where the child's completion cascade was cut (#2087's two stranded shapes).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Cut {
     /// The child's token rests on its plain end event.
     ChildOnEndEvent,
@@ -193,8 +197,24 @@ fn parent_released(engine: &Engine, parent: Key) -> bool {
         .any(|j| j.job_type == "after-job" && j.instance_key == parent)
 }
 
+/// Crosses the stranded-repair upgrade boundary (#2145): the one log entry
+/// that switches every replica to the leader-decided repair semantics.
+fn cross_boundary(engine: &mut Engine) {
+    engine
+        .apply_command(Command::MarkStrandedRepairBoundary)
+        .unwrap();
+}
+
+/// The leader's repair decision past the boundary (crossing it first).
+fn repair_command(engine: &mut Engine) -> Command {
+    if engine.stranded_completion_command() == Some(Command::MarkStrandedRepairBoundary) {
+        cross_boundary(engine);
+    }
+    engine.stranded_completion_command().unwrap()
+}
+
 fn recover(engine: &mut Engine) -> Vec<Event> {
-    let command = engine.stranded_completion_command().unwrap();
+    let command = repair_command(engine);
     engine.apply_command(command).unwrap()
 }
 
@@ -208,6 +228,17 @@ fn call_eik(engine: &Engine, child: Key) -> Key {
 
 fn state_json(engine: &Engine) -> serde_json::Value {
     serde_json::to_value(engine.snapshot()).unwrap()
+}
+
+/// `state_json` minus the upgrade-boundary flag, for comparing a run that
+/// crossed the boundary with one that never needed to.
+fn without_boundary(mut v: serde_json::Value) -> serde_json::Value {
+    let state = v.get_mut("state").expect("snapshot carries its state");
+    let removed = state
+        .as_object_mut()
+        .and_then(|m| m.remove("stranded_repair_boundary"));
+    assert!(removed.is_some(), "the boundary flag is engine state");
+    v
 }
 
 // ---- 3. eviction independence ---------------------------------------------
@@ -256,7 +287,7 @@ fn repair_is_independent_of_eviction_after_it() {
     for (cut, propagate) in CUTS {
         let h = history(cut, propagate);
         let mut engine = replica(&h);
-        let command = engine.stranded_completion_command().unwrap();
+        let command = repair_command(&mut engine);
         engine.apply_command(command.clone()).unwrap();
         // Evicting right after the repair cannot undo it, and nothing is
         // re-detected (no double release on a later scan).
@@ -367,6 +398,12 @@ fn leader_log(h: &History, all_members_current: bool) -> String {
             leader.apply_command_at(c.clone(), *now).unwrap();
         }
         assert_eq!(leader.stranded_completion_candidates(), vec![h.child]);
+        // #2145: the leader's first decision is the upgrade boundary; the
+        // repair follows it in the log.
+        let boundary = leader.stranded_completion_command().unwrap();
+        assert_eq!(boundary, Command::MarkStrandedRepairBoundary);
+        leader.apply_command_at(boundary.clone(), 2_500).unwrap();
+        lines.push((2_500, boundary));
         lines.push((3_000, leader.stranded_completion_command().unwrap()));
     }
     let mut out = String::new();
@@ -623,8 +660,8 @@ fn replicas_with_different_layouts_apply_the_leaders_repair_identically() {
     for (cut, propagate) in CUTS {
         let h = history(cut, propagate);
         // The leader decides once, from its own (fully resident) state.
-        let leader = replica(&h);
-        let command = leader.stranded_completion_command().unwrap();
+        let mut leader = replica(&h);
+        let command = repair_command(&mut leader);
         let mut finals = Vec::new();
         for layout in layouts {
             let ctx = format!("{cut:?} {layout:?}");
@@ -633,6 +670,7 @@ fn replicas_with_different_layouts_apply_the_leaders_repair_identically() {
             for snapshot in cold {
                 engine.rehydrate_instance(snapshot);
             }
+            cross_boundary(&mut engine);
             engine
                 .apply_command_at(command.clone(), 3_000)
                 .unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
@@ -808,7 +846,11 @@ fn repair_output_matches_the_healthy_run_in_legacy_vocabulary() {
         }
         // The output the release overwrites (`result`) and everything else
         // ends up exactly as the never-stranded run left it.
-        assert_eq!(state_json(&repaired), state_json(&healthy), "{cut:?}");
+        assert_eq!(
+            without_boundary(state_json(&repaired)),
+            without_boundary(state_json(&healthy)),
+            "{cut:?}"
+        );
     }
 }
 
@@ -821,6 +863,7 @@ fn repair_output_matches_the_healthy_run_in_legacy_vocabulary() {
 fn a_lost_release_that_would_drop_child_output_fails_closed() {
     let h = history(Cut::ChildCompletedParentParked, true);
     let mut engine = replica(&h);
+    cross_boundary(&mut engine);
     assert!(engine.stranded_completion_candidates().is_empty());
     let events = engine
         .apply_command(Command::RecoverStrandedCompletions {
@@ -864,11 +907,16 @@ fn a_legacy_shaped_entry_releases_the_parent_as_the_previous_release_did() {
             parent_released(&legacy_applied, h.parent),
             "{cut:?}: legacy entry no longer releases the parent"
         );
-        // Same end state as the current leader's own entry.
+        // Same end state as the current leader's own entry, but for the
+        // boundary flag the current leader's log crossed first.
         let mut current = replica(&h);
-        let c = current.stranded_completion_command().unwrap();
+        let c = repair_command(&mut current);
         current.apply_command_at(c, 3_000).unwrap();
-        assert_eq!(state_json(&legacy_applied), state_json(&current), "{cut:?}");
+        assert_eq!(
+            without_boundary(state_json(&legacy_applied)),
+            without_boundary(state_json(&current)),
+            "{cut:?}"
+        );
     }
 }
 
@@ -879,6 +927,7 @@ fn a_release_named_both_ways_is_applied_once() {
     let h = history(Cut::ChildCompletedParentParked, false);
     let mut engine = replica(&h);
     let eik = call_eik(&engine, h.child);
+    cross_boundary(&mut engine);
     engine
         .apply_command_at(
             Command::RecoverStrandedCompletions {
@@ -889,7 +938,222 @@ fn a_release_named_both_ways_is_applied_once() {
         )
         .unwrap();
     let mut current = replica(&h);
-    let c = current.stranded_completion_command().unwrap();
+    let c = repair_command(&mut current);
     current.apply_command_at(c, 3_000).unwrap();
     assert_eq!(state_json(&engine), state_json(&current));
+}
+
+// ---- 4. one upgrade boundary in the log ------------------------------------
+
+/// Runs `log` on `engine` through the determinism harness, restarting from a
+/// snapshot after `upgrade_at` entries when given — the point where this
+/// replica's binary is replaced. State is checkpointed after every entry.
+fn run_log(mut engine: Engine, log: &str, upgrade_at: Option<u64>) -> (String, Engine) {
+    let opts = runner::RunOptions {
+        state_every: 1,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    match upgrade_at {
+        None => {
+            runner::run(
+                &mut engine,
+                runner::read_corpus(log.as_bytes()).unwrap(),
+                &opts,
+                &mut out,
+            )
+            .unwrap();
+        }
+        Some(at) => {
+            let first = runner::RunOptions {
+                stop_after: Some(at),
+                state_every: 1,
+                ..Default::default()
+            };
+            runner::run(
+                &mut engine,
+                runner::read_corpus(log.as_bytes()).unwrap(),
+                &first,
+                &mut out,
+            )
+            .unwrap();
+            engine = runner::load_snapshot(&runner::save_snapshot(&engine).unwrap()).unwrap();
+            let rest = runner::RunOptions {
+                start_at: at,
+                ..opts
+            };
+            runner::run(
+                &mut engine,
+                runner::read_corpus(log.as_bytes()).unwrap(),
+                &rest,
+                &mut out,
+            )
+            .unwrap();
+        }
+    }
+    (String::from_utf8(out).unwrap(), engine)
+}
+
+fn log_of(lines: &[(u64, Command)]) -> String {
+    let mut out = String::new();
+    for (now, command) in lines {
+        out.push_str(&serde_json::json!({ "now": now, "command": command }).to_string());
+        out.push('\n');
+    }
+    out
+}
+
+/// The previous release's wire shape of its one repair entry: the completed
+/// child named in `instance_keys`, no `call_releases` field.
+fn legacy_entry(child: Key) -> Command {
+    serde_json::from_value(serde_json::json!({
+        "RecoverStrandedCompletions": { "instance_keys": [child] }
+    }))
+    .unwrap()
+}
+
+fn boundary_crossed(engine: &Engine) -> bool {
+    state_json(engine)["state"]["stranded_repair_boundary"] == serde_json::json!(true)
+}
+
+/// #2145 review: a retained pre-boundary log (written by previous-release
+/// leaders, no boundary entry) replays on the new binary to exactly the state
+/// the previous release produced — whatever the new binary would decide past
+/// the boundary. The sharpest shape is a lost release under an
+/// output-consuming call activity: the previous release released the parent
+/// (keeping its stale `result`), while past the boundary the net fails
+/// closed. The replay must reproduce the release, identically across a
+/// snapshot restart at every entry and through the event journal.
+#[test]
+fn a_retained_pre_boundary_log_replays_with_the_previous_release_semantics() {
+    for (cut, propagate) in CUTS {
+        let ctx = format!("{cut:?} propagate={propagate}");
+        let h = history(cut, propagate);
+        let child = h.child;
+        let lines = [
+            (1_000, Command::activate_jobs("work", "w", 1, 60_000, 1_000)),
+            (2_000, legacy_entry(child)),
+            (2_500, legacy_entry(child)),
+        ];
+        let log = log_of(&lines);
+        let (reference, engine) = run_log(replica(&h), &log, None);
+        assert!(!boundary_crossed(&engine), "{ctx}");
+        assert!(
+            parent_released(&engine, h.parent),
+            "{ctx}: previous release released it"
+        );
+        // The previous release's output: on the parked shape the child's
+        // variables were already gone, so the parent keeps its own value.
+        let expected = if propagate && cut == Cut::ChildOnEndEvent {
+            Value::Int(42)
+        } else {
+            Value::Str("legacy".into())
+        };
+        assert_eq!(
+            engine
+                .instance(h.parent)
+                .and_then(|i| i.variables.get("result").cloned()),
+            Some(expected),
+            "{ctx}"
+        );
+        for at in 0..=3 {
+            let (out, _) = run_log(replica(&h), &log, Some(at));
+            assert_eq!(out, reference, "{ctx}: restart after {at} entries diverged");
+        }
+        // The journal replay of the same history lands on the same state.
+        let mut live = replica(&h);
+        let mut events = h.events.clone();
+        for (now, command) in &lines {
+            events.extend(live.apply_command_at(command.clone(), *now).unwrap());
+        }
+        let mut replayed = Engine::new();
+        replayed.apply_replayed_events(events);
+        assert_eq!(
+            state_json(&replayed)["state"],
+            state_json(&live)["state"],
+            "{ctx}"
+        );
+        assert_eq!(state_json(&live), state_json(&engine), "{ctx}");
+    }
+}
+
+/// #2145 review: the SAME legacy-shaped entry applies differently before and
+/// after the boundary entry — the switch is a position in the log, not the
+/// binary that applies it.
+#[test]
+fn the_boundary_entry_alone_switches_the_repair_semantics() {
+    let h = history(Cut::ChildCompletedParentParked, true);
+    let before = log_of(&[(2_000, legacy_entry(h.child))]);
+    let after = log_of(&[
+        (2_000, Command::MarkStrandedRepairBoundary),
+        (2_500, legacy_entry(h.child)),
+    ]);
+    let (_, pre) = run_log(replica(&h), &before, None);
+    let (_, post) = run_log(replica(&h), &after, None);
+    assert!(
+        parent_released(&pre, h.parent),
+        "pre-boundary: previous release semantics"
+    );
+    assert!(
+        !parent_released(&post, h.parent),
+        "post-boundary: output-consuming call fails closed"
+    );
+    assert!(!boundary_crossed(&pre) && boundary_crossed(&post));
+}
+
+/// #2145 review: a rolling upgrade where the leader and followers switch
+/// binaries at different log positions. The log holds a previous-release
+/// leader's repair entry, then (once every member is current) the new
+/// leader's boundary entry and its repair. Every replica — the leader and a
+/// follower upgrading after each possible entry — applies the same events
+/// and ends byte-identical, with the state checkpointed after every entry.
+#[test]
+fn mixed_leader_follower_upgrade_applies_identical_events_around_the_boundary() {
+    for (cut, propagate) in CUTS {
+        let ctx = format!("{cut:?} propagate={propagate}");
+        // The old leader repairs the lost step with its own entry; traffic
+        // continues; then the new leader crosses the boundary and sweeps.
+        let first = history(cut, propagate);
+        let mut leader = replica(&first);
+        let mut lines = vec![(2_000, legacy_entry(first.child))];
+        leader.apply_command_at(lines[0].1.clone(), 2_000).unwrap();
+        lines.push((
+            2_200,
+            Command::create_instance_with(
+                "feature",
+                BTreeMap::from([("result".to_string(), Value::Str("second".into()))]),
+            ),
+        ));
+        leader.apply_command_at(lines[1].1.clone(), 2_200).unwrap();
+        // The new leader's sweep: the boundary first, then its decision.
+        if let Some(c) = leader.stranded_completion_command() {
+            assert_eq!(c, Command::MarkStrandedRepairBoundary, "{ctx}");
+        }
+        lines.push((2_500, Command::MarkStrandedRepairBoundary));
+        leader
+            .apply_command_at(Command::MarkStrandedRepairBoundary, 2_500)
+            .unwrap();
+        if let Some(c) = leader.stranded_completion_command() {
+            leader.apply_command_at(c.clone(), 3_000).unwrap();
+            lines.push((3_000, c));
+        }
+        // A replayed legacy entry past the boundary takes the new semantics.
+        lines.push((3_500, legacy_entry(first.child)));
+        let log = log_of(&lines);
+        let (reference, end) = run_log(replica(&first), &log, None);
+        assert!(boundary_crossed(&end), "{ctx}");
+        assert!(parent_released(&end, first.parent), "{ctx}");
+        for at in 0..=lines.len() as u64 {
+            let (out, follower) = run_log(replica(&first), &log, Some(at));
+            assert_eq!(
+                out, reference,
+                "{ctx}: follower upgrading after {at} entries diverged"
+            );
+            assert_eq!(
+                runner::save_snapshot(&follower).unwrap(),
+                runner::save_snapshot(&end).unwrap(),
+                "{ctx}: snapshot of follower upgrading after {at} entries"
+            );
+        }
+    }
 }

@@ -1316,6 +1316,10 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // A healthy corpus has nothing stranded, so the replay of every current
     // instance key (and an unknown one) is a deterministic no-op.
     g.scenario("recover-stranded-completions");
+    // #2145: the upgrade boundary — before the replay it switches to the
+    // leader-decided semantics, and a second mark is an idempotent no-op.
+    g.push(Command::MarkStrandedRepairBoundary);
+    g.push(Command::MarkStrandedRepairBoundary);
     g.push(Command::RecoverStrandedCompletions {
         instance_keys: vec![sc_instance, u64::MAX],
         call_releases: vec![(sc_instance, u64::MAX), (u64::MAX, u64::MAX)],

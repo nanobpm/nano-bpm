@@ -710,19 +710,26 @@ cluster that mixes the previous release and the current build.
 The automatic repair of call-activity children stuck at their end event
 (`stranded-completion-recovery-v2`, #2087 and #2145) is safe to roll:
 
-- **Mixed versions.** The leader decides the repair and proposes it only once
-  every member advertises `stranded-completion-recovery-v2`; followers apply
-  the leader's decision rather than re-deriving it. A member that advertises
-  only `stranded-completion-recovery-v1` (the #2087 release) does not count,
-  so a cluster that mixes v1 and v2 binaries proposes no repair: the stuck
-  instances stay stuck on every replica until every member runs v2. Repair
-  entries written by a v1 leader before the upgrade still replay with their
-  original meaning.
-- **No upgrade boundary.** The repair writes only event types the previous
-  release already reads (element and instance completion, variable updates,
-  job creation). It leaves the same state, variables included, that a
-  completion that was never lost would have left. Exporters and read models
-  need no change.
+- **Mixed versions.** The leader proposes the repair only once every member
+  advertises `stranded-completion-recovery-v2`; followers apply the leader's
+  decision rather than re-deriving it. A member that advertises only
+  `stranded-completion-recovery-v1` (the #2087 release) does not count, so a
+  cluster that mixes v1 and v2 binaries proposes no repair: the stuck
+  instances stay stuck on every replica until every member runs v2.
+- **One upgrade boundary, in the log.** The first thing an all-v2 leader
+  proposes is a single upgrade boundary entry (`MarkStrandedRepairBoundary`).
+  Every repair entry before it applies with the v1 meaning, and every entry
+  after it with the v2 meaning, on every replica, whichever binary applies
+  it and whenever that replica upgraded. A retained pre-boundary log,
+  replayed by a v2 binary, therefore rebuilds exactly the state the v1
+  release produced, and a follower that upgrades mid-log applies the same
+  events as the leader. The boundary is engine state: snapshots carry it and
+  journal replay restores it.
+- **Output vocabulary.** Apart from the one boundary record, the repair writes
+  only event types the previous release already reads (element and instance
+  completion, variable updates, job creation). It leaves the same state,
+  variables included, that a completion that was never lost would have left.
+  Exporters and read models need no change; they ignore the boundary record.
 - **Output is never silently replaced.** When the child is still resting on
   its end event, its variables are retained (also when an older binary evicted
   the instance to cold storage before the upgrade), and the repair releases

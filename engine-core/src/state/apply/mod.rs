@@ -169,6 +169,10 @@ pub fn apply(state: &mut State, event: &Event) {
         Event::LenientCompletionSet { lenient } => {
             state.lenient_completion |= *lenient;
         }
+        // The stranded-repair upgrade boundary (#2145): one-way.
+        Event::StrandedRepairBoundaryMarked => {
+            state.stranded_repair_boundary = true;
+        }
     }
 }
 
