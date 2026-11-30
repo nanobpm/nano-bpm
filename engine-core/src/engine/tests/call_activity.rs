@@ -2318,3 +2318,59 @@ fn multi_instance_call_activity_child_output_mapping_propagates_to_siblings() {
         Some(&Value::List(vec![Value::Int(85), Value::Int(86)]))
     );
 }
+
+/// #2087 investigation pin: a call-activity child whose definition (and its
+/// caller's) is redeployed while the child is parked on a job must still
+/// complete through an exclusive gateway into a multi-incoming plain end event,
+/// and release the parent. Does not reproduce the 0.0.28 wedge on `main`.
+#[test]
+fn call_activity_child_completes_at_merge_end_event_after_mid_flight_redeploy() {
+    fn child(v: &str) -> crate::model::ProcessDefinition {
+        ProcessBuilder::new("ic")
+            .start_event("s")
+            .service_task("work", &format!("work-{v}"))
+            .exclusive_gateway("gw")
+            .service_task("esc", "esc-job")
+            .service_task("rec", "rec-job")
+            .end_event("ic_end")
+            .connect("s", "work")
+            .connect("work", "gw")
+            .connect_default("gw", "esc")
+            .connect_when("gw", "ic_end", "=true")
+            .connect("esc", "rec")
+            .connect("rec", "ic_end")
+            .build()
+            .unwrap()
+    }
+    let parent = ProcessBuilder::new("feature")
+        .start_event("start")
+        .call_activity("implement", "ic")
+        .service_task("after", "after-job")
+        .end_event("end")
+        .connect("start", "implement")
+        .connect("implement", "after")
+        .connect("after", "end")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(child("a")))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(parent.clone()))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance("feature"))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(child("b")))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(parent))
+        .unwrap();
+    complete_one(&mut engine, "work-a");
+    assert!(engine
+        .pending_jobs()
+        .iter()
+        .any(|j| j.job_type == "after-job"));
+}
