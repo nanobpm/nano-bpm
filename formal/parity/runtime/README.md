@@ -174,6 +174,13 @@ report on `main`, not a PR gate. Each run:
    the usual Camunda skip into a failure, so the job can never be a green run
    that compared nothing.
 
+The same job also runs `camunda-observation.live.test.mjs` (#2143), an
+integration test of the Camunda adapter's message-start observation path against
+the live runtime: root resolution when the first activated job belongs to a
+called child, and final-variable readiness (variables are reported only after the
+root completed). Its fixtures are in `live/`. Without `CAMUNDA_REST_ADDRESS` it
+skips; the daily job sets `CAMUNDA_LIVE_REQUIRED=1` so it cannot skip there.
+
 Run it locally the same way:
 
 ```bash

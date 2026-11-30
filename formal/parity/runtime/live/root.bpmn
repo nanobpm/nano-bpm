@@ -1,0 +1,58 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="Definitions_live-obs-root" targetNamespace="http://bpmn.io/schema/bpmn" exporter="nano parity live test" exporterVersion="1.0.0">
+  <bpmn:message id="Message_Root" name="parity-live-obs-root-start" />
+  <bpmn:process id="parity-live-obs-root" name="Message-started root calling a child" isExecutable="true">
+    <bpmn:startEvent id="StartEvent_M" name="M">
+      <bpmn:outgoing>Flow_s_ca</bpmn:outgoing>
+      <bpmn:messageEventDefinition id="StartEvent_M_def" messageRef="Message_Root" />
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow id="Flow_s_ca" sourceRef="StartEvent_M" targetRef="Call_Child" />
+    <bpmn:callActivity id="Call_Child" name="Call child">
+      <bpmn:extensionElements>
+        <zeebe:calledElement processId="parity-live-obs-child" propagateAllChildVariables="true" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_s_ca</bpmn:incoming>
+      <bpmn:outgoing>Flow_ca_t</bpmn:outgoing>
+    </bpmn:callActivity>
+    <bpmn:sequenceFlow id="Flow_ca_t" sourceRef="Call_Child" targetRef="Task_Tail" />
+    <bpmn:serviceTask id="Task_Tail" name="Root tail">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="live-obs-root-tail" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_ca_t</bpmn:incoming>
+      <bpmn:outgoing>Flow_t_e</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="Flow_t_e" sourceRef="Task_Tail" targetRef="EndEvent_R" />
+    <bpmn:endEvent id="EndEvent_R">
+      <bpmn:incoming>Flow_t_e</bpmn:incoming>
+    </bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_1">
+    <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="parity-live-obs-root">
+      <bpmndi:BPMNShape id="StartEvent_M_di" bpmnElement="StartEvent_M">
+        <dc:Bounds x="172" y="102" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Call_Child_di" bpmnElement="Call_Child">
+        <dc:Bounds x="260" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_Tail_di" bpmnElement="Task_Tail">
+        <dc:Bounds x="410" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndEvent_R_di" bpmnElement="EndEvent_R">
+        <dc:Bounds x="562" y="102" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="Flow_s_ca_di" bpmnElement="Flow_s_ca">
+        <di:waypoint x="208" y="120" />
+        <di:waypoint x="260" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_ca_t_di" bpmnElement="Flow_ca_t">
+        <di:waypoint x="360" y="120" />
+        <di:waypoint x="410" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_t_e_di" bpmnElement="Flow_t_e">
+        <di:waypoint x="510" y="120" />
+        <di:waypoint x="562" y="120" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>
