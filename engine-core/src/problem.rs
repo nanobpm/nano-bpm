@@ -187,7 +187,36 @@ impl EngineError {
     /// The canonical ProblemDetail for this rejection — the ONE mapping the
     /// server and the wasm `TestEngine` share (#1937).
     pub fn problem(&self) -> EngineProblem {
-        let kind = self.problem_kind();
+        self.problem_with_kind(self.problem_kind())
+    }
+
+    /// The rejection class of this error as reported by the command of kind
+    /// `command_kind` ([`crate::Command::kind`]). A few errors are
+    /// status-polymorphic across endpoints (#1308, #1981): on `complete_job`
+    /// an unknown/contradictory ad-hoc activation target and an invalid
+    /// business id are invalid request data (400) and a business-id conflict
+    /// is a 409 — whereas `AdHocUnknownElement` is a 404 on
+    /// `ActivateAdHocActivities`. Every other command uses [`Self::problem_kind`].
+    pub fn problem_kind_for(&self, command_kind: &str) -> ProblemKind {
+        use EngineError as E;
+        if command_kind == "complete_job" {
+            // The shared classes already give the other ad-hoc/business-id
+            // rejections their `complete_job` status (400/409); only the
+            // unknown activation target differs (404 elsewhere).
+            if let E::AdHocUnknownElement { .. } = self {
+                return ProblemKind::InvalidArgument;
+            }
+        }
+        self.problem_kind()
+    }
+
+    /// [`Self::problem`] as reported by the command of kind `command_kind`
+    /// (see [`Self::problem_kind_for`]).
+    pub fn problem_for(&self, command_kind: &str) -> EngineProblem {
+        self.problem_with_kind(self.problem_kind_for(command_kind))
+    }
+
+    fn problem_with_kind(&self, kind: ProblemKind) -> EngineProblem {
         let detail = match self {
             EngineError::ProcessNotFound { process_id } => {
                 format!("No deployed process with id '{process_id}'.")
@@ -212,6 +241,30 @@ impl EngineError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #1981: the per-command override lives in the shared mapping. On
+    /// `complete_job` an unknown ad-hoc activation target is invalid data
+    /// (400); elsewhere it is not found (404). Other errors (e.g. the
+    /// retryable UNAVAILABLE class) are unaffected by the command kind.
+    #[test]
+    fn problem_for_complete_job_override() {
+        let unknown = EngineError::AdHocUnknownElement {
+            instance_key: 1,
+            element_id: "x".into(),
+        };
+        assert_eq!(unknown.problem_for("complete_job").status, 400);
+        assert_eq!(
+            unknown.problem_for("complete_job").title,
+            "INVALID_ARGUMENT"
+        );
+        assert_eq!(unknown.problem_for("activate_ad_hoc").status, 404);
+        assert_eq!(unknown.problem_for("activate_ad_hoc"), unknown.problem());
+        let unavailable = EngineError::InstanceUnavailable { instance_key: 7 };
+        for kind in ["complete_job", "create_instance", "assign_user_task"] {
+            assert_eq!(unavailable.problem_for(kind), unavailable.problem());
+            assert_eq!(unavailable.problem_for(kind).status, 503);
+        }
+    }
 
     /// The class table: status, title and retryability (Zeebe: only the
     /// transient `UNAVAILABLE` class is retryable).
