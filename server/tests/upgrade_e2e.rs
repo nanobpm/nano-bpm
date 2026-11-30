@@ -1160,7 +1160,7 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
         let applied_at_checkpoint = raft_status(&c, id).expect("node answers /debug/raft");
         grow_tail_past_checkpoint(&c, id, &checkpoint, &applied_at_checkpoint, &mut keys);
         let before = log_heads(&c);
-        c.kill(id);
+        kill_and_await_reelection(&mut c, id);
         c.start(id, Bin::New);
         wait_ready(&c, id);
         assert_recovered_from_checkpoint(&c, id, &checkpoint);
