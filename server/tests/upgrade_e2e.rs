@@ -557,6 +557,36 @@ fn log_heads(c: &Cluster) -> Vec<Vec<u64>> {
         .collect()
 }
 
+/// Crash member `id` and wait until every surviving member reports, on every
+/// partition, a leader that is NOT `id` — i.e. the peers' election timers fired
+/// and they elected among themselves while `id` was down.
+///
+/// This pins the restart into the window that stalled the cluster in #2063
+/// (and diverged it in #2054): the restarted member boots into a group whose
+/// leadership has already moved on, so its tick runs before its Raft registry
+/// is populated. Restarting immediately only hits that window when the host is
+/// slow (macOS fsync), which made the defect look intermittent; waiting for the
+/// re-election makes every upgrade and recovery step exercise it.
+fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
+    c.kill(id);
+    let survivors: Vec<usize> = (0..NODES)
+        .filter(|&j| j != id && c.members[j].child.is_some())
+        .collect();
+    wait_for(
+        &format!("the peers of node {id} to elect a leader without it"),
+        Duration::from_secs(60),
+        || {
+            survivors.iter().all(|&j| {
+                raft_status(c, j).is_some_and(|s| {
+                    s.iter()
+                        .all(|&(leader, _)| leader >= 0 && leader != id as i128)
+                })
+            })
+        },
+        c,
+    );
+}
+
 /// One member's `/debug/raft` view: per partition, `(leader, applied)` —
 /// the member's current leader (-1 if unknown) and its locally applied index
 /// (-1 if none). `None` while the member does not answer.
@@ -1059,7 +1089,7 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
                 |d, p, applied| raft_items(d, p).iter().any(|i| i.index <= applied),
             );
         }
-        c.kill(id);
+        kill_and_await_reelection(&mut c, id);
         if id + 1 == NODES {
             for (p, b) in barrier.iter_mut().enumerate() {
                 *b = c
@@ -1085,7 +1115,7 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
                 tail(&c.all_logs())
             );
             // Recovery BEFORE the latch: crash + restart the upgraded member.
-            c.kill(id);
+            kill_and_await_reelection(&mut c, id);
             c.start(id, Bin::New);
             wait_ready(&c, id);
             keys.extend(create_instances(&c, (id + 1) % NODES, 2));
