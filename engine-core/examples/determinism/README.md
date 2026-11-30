@@ -89,6 +89,16 @@ ignored silently:
    release; upgrading the remaining members afterwards does not undo a
    divergence a mixed-version window already wrote.**"
 
+   Release-note line for the #2108 entry (`forked-parallel-multi-instance`,
+   next release after v0.15.0): "**Behaviour change at the upgrade boundary:
+   a parallel multi-instance activity now activates its instances through a
+   batch step, as Zeebe does, so a branch forked alongside it can activate
+   before the first instance and the same command assigns its element and job
+   keys to different elements than the previous release did
+   (https://github.com/nanobpm/nano-bpm/issues/2108). Raft members re-execute
+   committed commands, so do NOT roll this release across the cluster.
+   Upgrade only with the cluster quiesced and ALL members on this release.**"
+
    An entry **expires** (must be removed) once the
    previous release is at or past `introduced_in`, and a **stale** entry —
    one the run never needs — fails too, so the file cannot drift. The

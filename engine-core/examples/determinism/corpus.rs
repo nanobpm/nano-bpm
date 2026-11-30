@@ -1134,6 +1134,60 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         vars(&[("decision", Value::Int(10))]),
     ));
 
+    // ---- Forked parallel multi-instance (#2108) ----------------------------
+    // A parallel MI body now activates its children through a batch hop
+    // (Zeebe's ProcessInstanceBatch ACTIVATE), so a task one hop behind a
+    // sibling branch forked alongside it (fork -> route -> sibling, the
+    // fuzz-2330299 shape) activates BEFORE the first MI child; the previous release
+    // activated the child first. The same command mints the same keys for
+    // different elements — an upgrade-boundary behavioural change ratified in
+    // `divergence-allowlist.json` (reorder + remint_keys). Deploy + create
+    // only, so the command count is release-independent. The tasks are plain
+    // (no job), so the instance runs to completion inside the create entry
+    // and no differently-bound key survives into durable state: later state
+    // checkpoints keep comparing strictly (job records are retained after
+    // completion, so job-backed tasks would leave a state difference the
+    // reorder normalization cannot reconcile).
+    g.scenario("forked-parallel-multi-instance");
+    let mi_fork = ProcessBuilder::new("mi_fork")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .task("each")
+        .with_multi_instance(
+            "each",
+            nanobpmn_engine_core::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                // The BPMN default, so the previous release's lossy decode
+                // keeps the deployment (see `multi-instance-user-tasks`).
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .exclusive_gateway("route")
+        .task("sibling")
+        .parallel_gateway("join")
+        .end_event("end")
+        .connect("start", "fork")
+        // Flow order matters: the fork activates `each` before `route`, so
+        // `route` completes and queues `sibling` before the batch hop runs.
+        .connect("fork", "route")
+        .connect("fork", "each")
+        .connect("route", "sibling")
+        .connect("each", "join")
+        .connect("sibling", "join")
+        .connect("join", "end")
+        .build()
+        .expect("mi_fork");
+    g.push(Command::DeployProcess(mi_fork));
+    g.push(create(
+        "mi_fork",
+        vars(&[("items", Value::List(vec![Value::Int(1), Value::Int(2)]))]),
+    ));
+
     // ---- Newest log variants last (see module doc) ------------------------
     g.scenario("newest-variants");
     g.push_json(json!({"CreateClusterVariable": {

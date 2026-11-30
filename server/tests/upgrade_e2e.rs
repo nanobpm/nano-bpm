@@ -394,6 +394,24 @@ fn assert_visible_everywhere(c: &mut Cluster, keys: &[String]) {
     }
 }
 
+/// Waits until every member reports a known leader on every partition.
+/// `/v2/topology` answers before a member's raft groups exist (each forming
+/// member waits out a settle grace first), so `wait_ready` alone lets the
+/// harness kill node 0 before it has formed partition 0 — leaving no group
+/// its peers could re-elect in.
+fn wait_all_partitions_led(c: &Cluster) {
+    wait_for(
+        "every member to see a leader on every partition",
+        Duration::from_secs(90),
+        || {
+            (0..NODES).all(|j| {
+                raft_status(c, j).is_some_and(|s| s.iter().all(|&(leader, _)| leader >= 0))
+            })
+        },
+        c,
+    );
+}
+
 fn wait_ready(c: &Cluster, id: usize) {
     let port = c.port(id);
     wait_for(
@@ -1066,6 +1084,7 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
     for id in 0..NODES {
         wait_ready(&c, id);
     }
+    wait_all_partitions_led(&c);
     let mut keys = create_instances(&c, 0, 6);
     assert_visible_everywhere(&mut c, &keys);
 
