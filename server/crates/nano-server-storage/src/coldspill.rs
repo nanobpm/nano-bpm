@@ -301,8 +301,17 @@ impl ColdIndex {
                     targets.push(*instance_key);
                 }
             }
-            Command::RecoverStrandedCompletions { instance_keys } => {
+            Command::RecoverStrandedCompletions {
+                instance_keys,
+                call_releases,
+            } => {
                 targets.extend(instance_keys.iter().copied().filter(|k| self.contains(*k)));
+                targets.extend(
+                    call_releases
+                        .iter()
+                        .map(|(parent, _)| *parent)
+                        .filter(|k| self.contains(*k)),
+                );
             }
             Command::CorrelateMessage {
                 message_name,

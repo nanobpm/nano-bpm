@@ -780,7 +780,8 @@ mod codec_tests {
         // cannot decode it.
         assert_eq!(
             required_features_for(&req(vec![entry(Command::RecoverStrandedCompletions {
-                instance_keys: vec![1]
+                instance_keys: vec![1],
+                call_releases: vec![(2, 3)],
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY]
         );

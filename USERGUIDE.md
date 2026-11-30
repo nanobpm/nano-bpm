@@ -723,6 +723,11 @@ The automatic repair of call-activity children stuck at their end event
   activity propagates child variables or has output mappings, the repair
   leaves the parent waiting on the call activity rather than continuing it
   with stale values. Resolve such an instance by hand.
+- **Replicas never diverge.** The partition leader decides the repair and
+  writes that decision into the replicated log, naming a lost release by the
+  parent's call activity. Every replica applies the logged decision; none
+  re-derives it from its own cache, so a replica whose older binary evicted or
+  spilled the evidence ends in exactly the same state as the leader.
 - **Cache eviction.** A stranded instance, and a completed child still waiting
   to release its parent, are never evicted or spilled to cold storage, so
   every replica finds and repairs the same instances. This includes a

@@ -3002,9 +3002,13 @@ impl Journal {
             // #2087 review: recovery completes each named instance and runs
             // the completion cascade into its ancestors (output mappings,
             // parent continuation), so every one of them needs real variables.
-            Command::RecoverStrandedCompletions { instance_keys } => {
+            Command::RecoverStrandedCompletions {
+                instance_keys,
+                call_releases,
+            } => {
                 let mut keys = Vec::new();
-                for key in instance_keys {
+                let parents = call_releases.iter().map(|(parent, _)| parent);
+                for key in instance_keys.iter().chain(parents) {
                     let mut hops = BTreeSet::new();
                     let mut cur = Some(*key);
                     while let Some(k) = cur {
@@ -3190,7 +3194,21 @@ impl Journal {
         // #2087: the stranded-completion replay may release a named child's
         // parent — page a cold parent of a RESIDENT named child in too (a
         // cold named child brings its ancestors along in `rehydrate_cold`).
-        if let Command::RecoverStrandedCompletions { instance_keys } = command {
+        if let Command::RecoverStrandedCompletions {
+            instance_keys,
+            call_releases,
+        } = command
+        {
+            // #2145: a leader-decided release names the parent itself; page
+            // it, its ancestors and its whole call tree (live children
+            // included) in, so the parent-side re-check reads the same state
+            // on every replica whatever its residency.
+            let released: Vec<Key> = call_releases.iter().map(|(parent, _)| *parent).collect();
+            for parent in &released {
+                if let Some(key) = self.rehydrate_ancestor_chain(Some(*parent)) {
+                    unavailable.get_or_insert(key);
+                }
+            }
             // The WHOLE ancestor chain, through any residency mix (#2104).
             let parents: Vec<Key> = instance_keys
                 .iter()
@@ -3202,7 +3220,8 @@ impl Journal {
                     unavailable.get_or_insert(key);
                 }
             }
-            if let Some(key) = self.rehydrate_trees_of(instance_keys) {
+            let trees: Vec<Key> = instance_keys.iter().copied().chain(released).collect();
+            if let Some(key) = self.rehydrate_trees_of(&trees) {
                 unavailable.get_or_insert(key);
             }
         }
@@ -4769,24 +4788,26 @@ impl Journal {
     /// cold-spilled (the command that would rehydrate and fire them is never
     /// proposed), so the check must cover the cold routing index too.
     /// The stranded-completion safety net (#2087): at startup and then at
-    /// most every [`STRANDED_SWEEP_INTERVAL_MS`], returns the resident
-    /// instances whose completion cascade was lost — a child token resting on
-    /// a plain end event with nothing pending, or a completed child whose
-    /// parent's call activity was never released — for the caller to replay
-    /// as [`Command::RecoverStrandedCompletions`] (applied locally on a
-    /// single-replica journal, proposed through the log by a Raft leader).
-    /// Empty when not due or nothing is stranded.
+    /// most every [`STRANDED_SWEEP_INTERVAL_MS`], returns the leader's
+    /// [`Command::RecoverStrandedCompletions`] decision for every lost
+    /// completion step — a child token resting on a plain end event with
+    /// nothing pending, or a parent call activity a completed child never
+    /// released (named by the parent, #2145) — applied locally on a
+    /// single-replica journal, proposed through the log by a Raft leader.
+    /// `None` when not due or nothing is stranded. The scan (and its cold
+    /// cursor) only decides WHAT the leader proposes; followers apply the
+    /// logged decision and never run it.
     ///
     /// Before scanning it pages in the cold parent of every live or completed
     /// resident call-activity child (a pure residency op, safe on any replica): a
     /// parent spilled before the #2087 spill pin existed would otherwise be
     /// invisible to the child's completion and wedge.
-    pub fn stranded_completions_due(&mut self, now: u64) -> Vec<Key> {
+    pub fn stranded_completions_due(&mut self, now: u64) -> Option<Command> {
         if self
             .stranded_sweep_at
             .is_some_and(|at| now.saturating_sub(at) < STRANDED_SWEEP_INTERVAL_MS)
         {
-            return Vec::new();
+            return None;
         }
         self.stranded_sweep_at = Some(now);
         if self.cold.is_some() {
@@ -4836,14 +4857,14 @@ impl Journal {
                 let _ = self.rehydrate_cold(child);
             }
         }
-        let keys = self.engine.stranded_completion_candidates();
-        if !keys.is_empty() {
+        let command = self.engine.stranded_completion_command();
+        if let Some(command) = &command {
             tracing::warn!(
-                instances = ?keys,
+                ?command,
                 "stranded-completion safety net: replaying lost completion steps (#2087)"
             );
         }
-        keys
+        command
     }
 
     /// Single-replica form of the stranded-completion safety net (#2087):
@@ -4853,11 +4874,8 @@ impl Journal {
         if self.strict_cold_reads() {
             return None;
         }
-        let instance_keys = self.stranded_completions_due(now);
-        if instance_keys.is_empty() {
-            return None;
-        }
-        match self.apply_command_at(Command::RecoverStrandedCompletions { instance_keys }, now) {
+        let command = self.stranded_completions_due(now)?;
+        match self.apply_command_at(command, now) {
             Ok(applied) => Some(applied),
             Err(err) => {
                 tracing::error!(error = %err, "stranded-completion safety net: replay rejected");
@@ -7034,11 +7052,11 @@ mod tests {
             1
         );
         // Rate-limited until the interval elapses, and nothing is left.
-        assert!(journal.stranded_completions_due(2_000).is_empty());
+        assert!(journal.stranded_completions_due(2_000).is_none());
         assert!(
             journal
                 .stranded_completions_due(1_000 + STRANDED_SWEEP_INTERVAL_MS)
-                .is_empty()
+                .is_none()
         );
     }
 
@@ -7997,10 +8015,24 @@ mod tests {
             .unwrap();
         log.extend(tail.into_iter().take(cut + 1));
 
-        let mut reference: Option<Vec<Event>> = None;
-        for mask in 0u8..4 {
+        // #2145: the LEADER decides once, from its own all-resident state;
+        // every replica below applies that one logged entry.
+        let command = Journal::in_memory_from_events(0, log.clone())
+            .engine
+            .stranded_completion_command()
+            .expect("the leader sees the lost release");
+        let mut reference: Option<(Vec<Event>, Vec<u8>)> = None;
+        // Bit 0/1: `mid`/`top` cold-spilled by a pre-pin binary. Bit 2: the
+        // completed `leaf` evicted by a pre-pin binary (the release evidence
+        // is gone on that replica), so its own scan would find nothing.
+        for mask in 0u8..8 {
             let cold = [false, mask & 1 != 0, mask & 2 != 0];
+            let leaf_evicted = mask & 4 != 0;
             let mut journal = Journal::in_memory_from_events(0, log.clone());
+            if leaf_evicted {
+                assert!(journal.engine.evict_instance_unpinned(leaf));
+                assert!(journal.engine.stranded_completion_command().is_none());
+            }
             let store =
                 Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
             journal.set_cold_spill(store, 1, 0);
@@ -8008,25 +8040,29 @@ mod tests {
             // #2145 review: the post-adoption completed sweep runs before the
             // recovery scan rehydrates a cold parent; it must keep the leaf.
             journal.evict_completed();
-            assert!(
+            assert_eq!(
                 journal.instance(leaf).is_some(),
+                !leaf_evicted,
                 "mix {cold:?}: leaf evicted"
             );
-            let events = journal
-                .apply_synced(Command::RecoverStrandedCompletions {
-                    instance_keys: vec![leaf],
-                })
-                .unwrap()
-                .to_vec();
+            let events = journal.apply_synced(command.clone()).unwrap().to_vec();
             assert!(!events.is_empty(), "mix {cold:?}: the release is replayed");
             assert_eq!(
                 journal.activate_jobs("after-job", "w", 1, 60_000, 0).len(),
                 1,
                 "mix {cold:?}: the release must reach the top"
             );
+            // Byte-identical durable state once every layout is settled the
+            // same way (cold paged back, completed history evicted).
+            assert_eq!(journal.rehydrate_all_cold().1, 0, "mix {cold:?}");
+            journal.evict_completed();
+            let state = serde_json::to_vec(&journal.engine.snapshot()).unwrap();
             match &reference {
-                None => reference = Some(events),
-                Some(r) => assert_eq!(&events, r, "mix {cold:?} diverges from all-resident"),
+                None => reference = Some((events, state)),
+                Some((r_events, r_state)) => {
+                    assert_eq!(&events, r_events, "mix {mask:#b} events diverge");
+                    assert!(&state == r_state, "mix {mask:#b} state diverges");
+                }
             }
         }
     }

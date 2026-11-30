@@ -194,11 +194,15 @@ fn parent_released(engine: &Engine, parent: Key) -> bool {
 }
 
 fn recover(engine: &mut Engine) -> Vec<Event> {
-    let candidates = engine.stranded_completion_candidates();
+    let command = engine.stranded_completion_command().unwrap();
+    engine.apply_command(command).unwrap()
+}
+
+/// The call-activity element instance `child` was spawned from.
+fn call_eik(engine: &Engine, child: Key) -> Key {
     engine
-        .apply_command(Command::RecoverStrandedCompletions {
-            instance_keys: candidates,
-        })
+        .instance(child)
+        .and_then(|i| i.parent_element_instance_key)
         .unwrap()
 }
 
@@ -252,7 +256,8 @@ fn repair_is_independent_of_eviction_after_it() {
     for (cut, propagate) in CUTS {
         let h = history(cut, propagate);
         let mut engine = replica(&h);
-        recover(&mut engine);
+        let command = engine.stranded_completion_command().unwrap();
+        engine.apply_command(command.clone()).unwrap();
         // Evicting right after the repair cannot undo it, and nothing is
         // re-detected (no double release on a later scan).
         let cold = force_eviction(&mut engine);
@@ -269,11 +274,7 @@ fn repair_is_independent_of_eviction_after_it() {
         );
         assert!(parent_released(&engine, h.parent), "{cut:?}");
         // A replayed repair after eviction is a no-op.
-        let again = engine
-            .apply_command(Command::RecoverStrandedCompletions {
-                instance_keys: vec![h.child, h.parent],
-            })
-            .unwrap();
+        let again = engine.apply_command(command).unwrap();
         assert!(again.is_empty(), "{cut:?}: {again:?}");
     }
 }
@@ -365,14 +366,8 @@ fn leader_log(h: &History, all_members_current: bool) -> String {
         for (now, c) in &lines {
             leader.apply_command_at(c.clone(), *now).unwrap();
         }
-        let stranded = leader.stranded_completion_candidates();
-        assert_eq!(stranded, vec![h.child]);
-        lines.push((
-            3_000,
-            Command::RecoverStrandedCompletions {
-                instance_keys: stranded,
-            },
-        ));
+        assert_eq!(leader.stranded_completion_candidates(), vec![h.child]);
+        lines.push((3_000, leader.stranded_completion_command().unwrap()));
     }
     let mut out = String::new();
     for (now, command) in lines {
@@ -567,6 +562,109 @@ fn legacy_eviction_then_upgrade(cut: Cut, propagate: bool) {
     }
 }
 
+/// One replica's cache layout before the repair entry applies (#2145).
+#[derive(Clone, Copy, Debug)]
+enum Layout {
+    /// Everything resident: the leader that decides the repair.
+    Resident,
+    /// A previous-release binary evicted the completed child (no #2145 pin)
+    /// and restarted from its own snapshot: the release evidence is gone.
+    ChildEvicted,
+    /// The child was lifted to cold storage by a pre-pin binary.
+    ChildCold,
+    /// The parent was lifted to cold storage by a pre-pin binary.
+    ParentCold,
+    /// Both of the above eviction shapes at once.
+    ChildEvictedParentCold,
+}
+
+/// Builds a replica of `h` in `layout`. Returns the engine and the cold
+/// snapshots its host would page back in before applying the repair entry.
+fn replica_in(h: &History, layout: Layout) -> (Engine, Vec<InstanceSnapshot>) {
+    let mut engine = replica(h);
+    let mut cold = Vec::new();
+    let evict_child = matches!(
+        layout,
+        Layout::ChildEvicted | Layout::ChildEvictedParentCold
+    );
+    if evict_child && engine.evict_instance_unpinned(h.child) {
+        engine = runner::load_snapshot(&runner::save_snapshot(&engine).unwrap()).unwrap();
+        // The release evidence is really gone from this replica.
+        assert!(engine.instance(h.child).is_none(), "{layout:?}");
+        assert!(engine.stranded_completion_command().is_none(), "{layout:?}");
+    }
+    let spill: &[Key] = match layout {
+        Layout::ChildCold => &[h.child],
+        Layout::ParentCold | Layout::ChildEvictedParentCold => &[h.parent],
+        Layout::Resident | Layout::ChildEvicted => &[],
+    };
+    for &k in spill {
+        if let Some(snapshot) = engine.snapshot_instance_unpinned(k) {
+            cold.push(snapshot);
+        }
+    }
+    (engine, cold)
+}
+
+/// #2145: replicas with different resident/cold layouts apply the leader's
+/// ONE repair entry and end byte-identical. The repair is decided on the
+/// leader and carried in the log; a follower never re-derives it from
+/// evidence its own cache history may have dropped (a legacy-evicted
+/// completed child), so it cannot no-op where the leader released.
+#[test]
+fn replicas_with_different_layouts_apply_the_leaders_repair_identically() {
+    let layouts = [
+        Layout::Resident,
+        Layout::ChildEvicted,
+        Layout::ChildCold,
+        Layout::ParentCold,
+        Layout::ChildEvictedParentCold,
+    ];
+    for (cut, propagate) in CUTS {
+        let h = history(cut, propagate);
+        // The leader decides once, from its own (fully resident) state.
+        let leader = replica(&h);
+        let command = leader.stranded_completion_command().unwrap();
+        let mut finals = Vec::new();
+        for layout in layouts {
+            let ctx = format!("{cut:?} {layout:?}");
+            let (mut engine, cold) = replica_in(&h, layout);
+            // The follower host pages the named trees in before apply.
+            for snapshot in cold {
+                engine.rehydrate_instance(snapshot);
+            }
+            engine
+                .apply_command_at(command.clone(), 3_000)
+                .unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
+            assert!(parent_released(&engine, h.parent), "{ctx}: not released");
+            assert_eq!(
+                engine
+                    .instance(h.parent)
+                    .and_then(|i| i.variables.get("result").cloned()),
+                Some(if propagate {
+                    Value::Int(42)
+                } else {
+                    Value::Str("legacy".into())
+                }),
+                "{ctx}: child output not preserved"
+            );
+            // Settle the cache identically: a released child is ordinary
+            // completed history on every replica.
+            engine.evict_completed();
+            finals.push((ctx, runner::save_snapshot(&engine).unwrap()));
+        }
+        let (ref_ctx, reference) = &finals[0];
+        for (ctx, bytes) in &finals[1..] {
+            assert!(
+                bytes == reference,
+                "{ctx} diverged from {ref_ctx}:\n{}\n---\n{}",
+                String::from_utf8_lossy(bytes),
+                String::from_utf8_lossy(reference)
+            );
+        }
+    }
+}
+
 // ---- 2. legacy output preservation -----------------------------------------
 
 /// Event variant names in a golden fixture (`{"Variant": …}` objects).
@@ -643,6 +741,7 @@ fn a_lost_release_that_would_drop_child_output_fails_closed() {
     let events = engine
         .apply_command(Command::RecoverStrandedCompletions {
             instance_keys: vec![h.child],
+            call_releases: vec![(h.parent, call_eik(&engine, h.child))],
         })
         .unwrap();
     assert!(events.is_empty(), "{events:?}");

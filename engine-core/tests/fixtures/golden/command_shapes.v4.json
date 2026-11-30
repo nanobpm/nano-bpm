@@ -308,6 +308,7 @@
   "QuarantineOffheapOrphan.stamp",
   "QuarantineOffheapOrphan.terminal_epoch",
   "RecoverStrandedCompletions",
+  "RecoverStrandedCompletions.call_releases",
   "RecoverStrandedCompletions.instance_keys",
   "Resident",
   "ResolveIncident",

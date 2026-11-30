@@ -1318,6 +1318,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.scenario("recover-stranded-completions");
     g.push(Command::RecoverStrandedCompletions {
         instance_keys: vec![sc_instance, u64::MAX],
+        call_releases: vec![(sc_instance, u64::MAX), (u64::MAX, u64::MAX)],
     });
 
     // ---- Unarmable boundary timer (#1917) ----------------------------------

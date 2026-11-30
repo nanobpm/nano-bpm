@@ -7430,8 +7430,15 @@ impl Engine {
             Command::QuarantineColdOrphan { instance_key } => {
                 self.process_quarantine_cold_orphan(&mut log, instance_key);
             }
-            Command::RecoverStrandedCompletions { instance_keys } => {
-                self.process_recover_stranded_completions(&mut queue, &instance_keys);
+            Command::RecoverStrandedCompletions {
+                instance_keys,
+                call_releases,
+            } => {
+                self.process_recover_stranded_completions(
+                    &mut queue,
+                    &instance_keys,
+                    &call_releases,
+                );
             }
             Command::SetLenientCompletion { lenient } => {
                 // One-way (#1661): lenience can only be enabled. A `false`

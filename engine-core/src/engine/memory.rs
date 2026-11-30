@@ -317,6 +317,24 @@ impl Engine {
         self.evict_instances_with(keys, &|_| false)
     }
 
+    /// Evicts a terminal `key` WITHOUT the #2145 release pin — exactly what a
+    /// previous-release binary's [`Engine::evict_instance`] did. Exists only so
+    /// test fixtures can reproduce the hot cache an older binary left behind
+    /// (a completed child evicted while its parent was still parked);
+    /// production code must use `evict_instance`.
+    #[doc(hidden)]
+    pub fn evict_instance_unpinned(&mut self, key: Key) -> bool {
+        let terminal = matches!(
+            self.state.instances.get(&key).map(|i| i.state),
+            Some(ProcessInstanceState::Completed | ProcessInstanceState::Terminated)
+        );
+        if !terminal {
+            return false;
+        }
+        self.remove_instance_set(&BTreeSet::from([key]), &|_| false);
+        true
+    }
+
     /// [`Engine::evict_instances`] for a host with a cold tier: `parent_is_cold`
     /// answers whether an instance key is cold-spilled (not resident), so a
     /// completed child whose parent is cold is retained (#2145, see

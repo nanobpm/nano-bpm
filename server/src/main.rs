@@ -23655,7 +23655,11 @@ impl ServerImpl {
         let mut routable: Vec<Event> = Vec::new();
         // Rolling-upgrade gate (#2087): only once every peer decodes the
         // replay command; until then the scan simply retries next interval.
-        if !stranded.is_empty()
+        // This gates only WHEN the leader proposes; the first repair entry in
+        // the log is the single upgrade boundary. Apply never consults
+        // capabilities or replica-local residency: the entry carries the
+        // leader's decision and every replica applies it (#2145).
+        if let Some(stranded) = stranded
             && self
                 .peers
                 .all_peers_support(
@@ -23663,12 +23667,7 @@ impl ServerImpl {
                 )
                 .await
             && let Ok(resp) = part
-                .propose_result(
-                    Command::RecoverStrandedCompletions {
-                        instance_keys: stranded,
-                    },
-                    now,
-                )
+                .propose_result(stranded, now)
                 .await
             && resp.error.is_none()
             && !resp.events.is_empty()
