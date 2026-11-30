@@ -552,7 +552,9 @@ fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) 
                 &s(&body["errorCode"]),
                 &s(&body["errorMessage"]),
                 None,
-                body.get("variables").map(J::to_string),
+                body.get("variables")
+                    .filter(|v| !v.is_null())
+                    .map(J::to_string),
             ),
             "updateRetries" => eng.update_retries(
                 &param("jobKey"),
