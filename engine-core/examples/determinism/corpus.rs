@@ -1164,6 +1164,45 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::cancel_instance(sc_instance));
     g.push(Command::cancel_instance_including_suspended(sc_instance));
 
+    // ---- Call-activity child activation is a queued follow-up (#2107) ------
+    // Zeebe creates a call activity's child instance as a FOLLOW-UP command
+    // (`createChildProcessInstance`): it takes its FIFO turn behind every
+    // activation already queued, and its `ACTIVATE_ELEMENT` guard rejects a
+    // child whose call activity was torn down first. Here the fork queues the
+    // terminate end before the child's turn, so HEAD spawns no child, where the
+    // previous release created it inline and then terminated it — a ratified
+    // upgrade-boundary divergence (`divergence-allowlist.json`). It runs at the
+    // end: the previous release mints keys for the child it spawns, so every
+    // key minted after it shifts; only `unarmable-boundary-timer` follows, and
+    // it already expects re-minted keys (`remint_keys`).
+    g.scenario("call-activity-child-activation");
+    let ca_callee = ProcessBuilder::new("ca-callee")
+        .start_event("cs")
+        .message_intermediate_catch_event("cwait", "ca-wait", "=key")
+        .end_event("ce")
+        .connect("cs", "cwait")
+        .connect("cwait", "ce")
+        .build()
+        .expect("ca-callee");
+    g.push(Command::DeployProcess(ca_callee));
+    let ca_parent = ProcessBuilder::new("ca-parent")
+        .start_event("ps")
+        .parallel_gateway("split")
+        .call_activity("call", "ca-callee")
+        .end_event("call_end")
+        .terminate_end_event("stop")
+        .connect("ps", "split")
+        .connect("split", "call")
+        .connect("split", "stop")
+        .connect("call", "call_end")
+        .build()
+        .expect("ca-parent");
+    g.push(Command::DeployProcess(ca_parent));
+    g.push(create(
+        "ca-parent",
+        vars(&[("key", Value::Str("ca".into()))]),
+    ));
+
     // ---- Unarmable boundary timer (#1917) ----------------------------------
     // A host whose boundary timer cannot be armed now fails its whole
     // activation (Zeebe `CatchEventBehavior.subscribeToEvents`): an incident

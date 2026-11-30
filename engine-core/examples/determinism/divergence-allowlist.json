@@ -33,6 +33,63 @@
       "issue": "#1917",
       "upgrade": "upgrade-boundary",
       "rationale": "upgrade-boundary: Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a mixed-version cluster would journal different events for the same host activation — the new build fails the activation with no job when a boundary timer cannot be armed, where the old build created the job — so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
+    },
+    {
+      "scenario": "call-activity-child-activation",
+      "expected": {
+        "only_in_prev": [
+          {
+            "variant": "ProcessInstanceCreated",
+            "process_id": "ca-callee"
+          },
+          {
+            "variant": "ElementActivating",
+            "element_id": "cs"
+          },
+          {
+            "variant": "ElementActivated",
+            "element_id": "cs"
+          },
+          {
+            "variant": "ElementCompleting",
+            "element_id": "cs"
+          },
+          {
+            "variant": "ElementCompleted",
+            "element_id": "cs"
+          },
+          {
+            "variant": "SequenceFlowTaken",
+            "from": "cs"
+          },
+          {
+            "variant": "ElementActivating",
+            "element_id": "cwait"
+          },
+          {
+            "variant": "ElementActivated",
+            "element_id": "cwait"
+          },
+          {
+            "variant": "MessageSubscriptionCreated",
+            "element_id": "cwait"
+          },
+          {
+            "variant": "MessageSubscriptionCanceled",
+            "element_id": "cwait"
+          },
+          {
+            "variant": "ProcessInstanceTerminated"
+          }
+        ],
+        "unbalanced": {
+          "reason": "Zeebe parity (#2107): a call activity's child process activation is a queued follow-up (createChildProcessInstance), so a fork that queues a terminate end ahead of it tears the call activity down before the child's turn and the ACTIVATE_ELEMENT guard spawns no child. The previous release created the child inline, ran it to its message catch and then terminated it; head emits none of those child events, so prev's events have no head counterpart."
+        }
+      },
+      "introduced_in": "v0.16.0",
+      "issue": "#2107",
+      "upgrade": "upgrade-boundary",
+      "rationale": "upgrade-boundary: Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a mixed-version cluster would journal different events (and mint different keys) for the same create-instance command — the new build queues a call activity's child activation behind already-queued siblings and spawns no child for a torn-down call activity, where the old build spawned it inline — so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
     }
   ]
 }

@@ -30,7 +30,8 @@
     {
       "version": "0.16.0",
       "entries": [
-        "unarmable-boundary-timer (#1917)"
+        "unarmable-boundary-timer (#1917)",
+        "call-activity-child-activation (#2107)"
       ]
     }
   ]
