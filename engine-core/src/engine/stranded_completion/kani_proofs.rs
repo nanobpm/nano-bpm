@@ -20,6 +20,7 @@ fn stranded_completion_total_and_sound() {
         parent_call_parked: kani::any(),
         live_children_on_call: kani::any(),
         parent_call_owns_work: kani::any(),
+        last_step_completed_end: kani::any(),
     };
     match decide(f) {
         Repair::CompleteEndEvents => {
@@ -28,6 +29,13 @@ fn stranded_completion_total_and_sound() {
             assert!(f.lifecycle == Lifecycle::Active);
             assert!(f.tokens > 0 && f.plain_end_tokens == f.tokens && !f.owns_work);
             kani::cover!(true, "complete end events reachable");
+        }
+        Repair::CompleteInstance => {
+            // Only a drained running instance whose last step completed a
+            // plain end event, with nothing pending (#2165).
+            assert!(f.lifecycle == Lifecycle::Active);
+            assert!(f.tokens == 0 && f.last_step_completed_end && !f.owns_work);
+            kani::cover!(true, "complete instance reachable");
         }
         Repair::ReleaseParent => {
             // Only a completed child, never while a sibling is still live or

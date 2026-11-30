@@ -7431,7 +7431,7 @@ impl Engine {
                 self.process_quarantine_cold_orphan(&mut log, instance_key);
             }
             Command::RecoverStrandedCompletions { instance_keys } => {
-                self.process_recover_stranded_completions(&mut queue, &instance_keys);
+                self.process_recover_stranded_completions(&mut log, &mut queue, &instance_keys);
             }
             Command::SetLenientCompletion { lenient } => {
                 // One-way (#1661): lenience can only be enabled. A `false`
@@ -19634,20 +19634,30 @@ impl Engine {
 
         let mut followups = Vec::new();
         for instance_key in finished {
-            // A completing call-activity child releases its parent's parked token.
-            // Captured before `ProcessInstanceCompleted` drops the child's
-            // variables so the call activity's output mappings still see them.
-            if let Some(step) = self.call_activity_completion_step(instance_key) {
+            if let Some(step) = self.finish_instance(instance_key, log) {
                 followups.push(step);
             }
-            // The process scope completes: disarm its event sub-process
-            // start-event triggers (#1555).
-            for event in self.disarm_event_subprocess_events(instance_key, 0) {
-                self.emit(log, event);
-            }
-            self.emit(log, Event::ProcessInstanceCompleted { instance_key });
         }
         followups
+    }
+
+    /// Completes the drained `instance_key`: disarms its process-level event
+    /// sub-process triggers and emits `ProcessInstanceCompleted`. Returns the
+    /// step that releases a calling parent, if any. The single completion path
+    /// shared by the post-command sweep and the stranded-completion net
+    /// (#2165).
+    fn finish_instance(&mut self, instance_key: Key, log: &mut Vec<Event>) -> Option<Step> {
+        // A completing call-activity child releases its parent's parked token.
+        // Captured before `ProcessInstanceCompleted` drops the child's
+        // variables so the call activity's output mappings still see them.
+        let step = self.call_activity_completion_step(instance_key);
+        // The process scope completes: disarm its event sub-process
+        // start-event triggers (#1555).
+        for event in self.disarm_event_subprocess_events(instance_key, 0) {
+            self.emit(log, event);
+        }
+        self.emit(log, Event::ProcessInstanceCompleted { instance_key });
+        step
     }
 
     /// Re-attempts the child-process spawn for a `callActivity` ad-hoc tool
@@ -20970,6 +20980,7 @@ mod decompose_scaling {
                 activating: Default::default(),
                 gateway_routes: BTreeMap::new(),
                 races: BTreeMap::new(),
+                last_root_completed: None,
                 gateway_subscriptions: BTreeMap::new(),
                 gateway_triggers: BTreeMap::new(),
                 latched_activations: Default::default(),

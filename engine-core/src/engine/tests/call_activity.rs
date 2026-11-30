@@ -2880,12 +2880,23 @@ mod stranded_completion_net {
                 );
                 assert!(leader.stranded_completion_candidates().is_empty());
             } else {
-                // Not stranded: the replayed prefix keeps a pending
-                // activation/step that the normal path resumes. Never a
-                // child that is done yet keeps the parent parked.
+                // Not a candidate: never a child that is done, nor one whose
+                // last step completed its end event (#2165 — that drained
+                // shape must be repaired). Only cuts that would skip an
+                // element (before `ic_end` activates) stay out of scope and
+                // fail closed.
                 assert!(
                     !leader.is_completed(child),
                     "cut {cut}: completed child left its parent parked"
+                );
+                let c = leader.state.instances.get(&child).unwrap();
+                assert!(
+                    c.last_root_completed.as_deref() != Some("ic_end"),
+                    "cut {cut}: drained child past its end event not repaired"
+                );
+                assert!(
+                    !c.active.values().any(|id| id == "ic_end"),
+                    "cut {cut}: end-event token not repaired"
                 );
                 continue;
             }
@@ -2920,7 +2931,10 @@ mod stranded_completion_net {
                 "cut {cut}: replica-identical child state"
             );
         }
-        assert!(stranded_cuts >= 2, "both stranded shapes exercised");
+        assert!(
+            stranded_cuts >= 5,
+            "end-token and drained shapes exercised: {stranded_cuts}"
+        );
     }
 
     #[test]

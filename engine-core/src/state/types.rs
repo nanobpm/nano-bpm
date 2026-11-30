@@ -1009,6 +1009,19 @@ pub struct ProcessInstance {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub races: BTreeMap<Key, Key>,
+    /// The element id of the instance's most recent journaled step when that
+    /// step completed a **root-scope** element (#2165): set by a root-scope
+    /// `ElementCompleted`, cleared by any later activation, termination or
+    /// taken flow of the instance. The stranded-completion net reads it to
+    /// prove a zero-token `Active` instance is safe to finish (its last step
+    /// completed an end event, so no activation was cut away). Derived in
+    /// `apply_event`, hence replica-identical. `serde(default)` and omitted
+    /// when `None`: older snapshots decode unchanged (and fail closed).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub last_root_completed: Option<ElementId>,
     /// Gateway-owned event subscriptions (#1963 slice i, #2003): event-based
     /// gateway element instance -> the target catch element ids it holds a
     /// subscription for, in outgoing-flow (document) order. This is the Zeebe
