@@ -657,7 +657,9 @@ fn volatile(field: &str) -> bool {
         // server, the virtual clock (epoch at start) in wasm.
         || field.ends_with("Time")
         || field == "deadline"
+        // Opaque lease tokens; agent history items carry theirs as `jobLease`.
         || field == "jobLeaseToken"
+        || field == "jobLease"
         || field.ends_with("Cursor")
 }
 

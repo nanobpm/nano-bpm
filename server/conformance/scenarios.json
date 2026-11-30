@@ -314,7 +314,7 @@
         { "id": "update-agent", "op": "updateAgentInstance", "params": { "agentInstanceKey": "${agent}" }, "body": { "elementInstanceKey": "${ei}", "jobKey": "${job}", "jobLeaseToken": "${lease}", "status": "THINKING", "history": [{ "historyItemId": "turn-1", "loopIteration": 1, "role": "USER", "content": [{ "contentType": "TEXT", "text": "hello" }], "producedAt": "2026-01-01T00:00:01Z" }] }, "compare": "body" },
         { "id": "get-agent", "op": "getAgentInstance", "params": { "agentInstanceKey": "${agent}" }, "compare": "body" },
         { "id": "search-agents", "op": "searchAgentInstances", "body": { "filter": { "processInstanceKey": "${pi}" } }, "compare": "body" },
-        { "id": "search-agent-history", "op": "searchAgentInstanceHistory", "params": { "agentInstanceKey": "${agent}" }, "body": { }, "compare": "body" },
+        { "id": "search-agent-history", "op": "searchAgentInstanceHistory", "params": { "agentInstanceKey": "${agent}" }, "body": { "filter": { "commitStatus": { "$in": ["PENDING", "COMMITTED"] } } }, "capture": { "history_item": ["/items/1/historyItemKey"] }, "compare": "body" },
         { "id": "cancel", "op": "cancelProcessInstance", "params": { "processInstanceKey": "${pi}" }, "compare": "status" }
       ]
     },
