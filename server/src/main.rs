@@ -16572,16 +16572,16 @@ impl ServerImpl {
                 // an empty definition id / key would be malformed Zeebe-parity
                 // output. Surfacing the correlation only once its instance join
                 // resolves keeps the row atomic.
+                // The instance join gates visibility on its own (retention
+                // eviction hides the row) independent of definition attribution.
+                let inst = by_instance.get(&row.instance_key)?;
                 let (process_definition_id, process_definition_key) =
                     match snapshots.get(&(row.message_key, row.subscription_key)) {
                         Some(key) => ((*definition_ids.get(key)?).to_owned(), key.clone()),
-                        None => {
-                            let inst = by_instance.get(&row.instance_key)?;
-                            (
-                                inst.process_definition_id.clone(),
-                                inst.process_definition_key.clone(),
-                            )
-                        }
+                        None => (
+                            inst.process_definition_id.clone(),
+                            inst.process_definition_key.clone(),
+                        ),
                     };
                 Some(CorrEntry {
                     message_key: row.message_key,

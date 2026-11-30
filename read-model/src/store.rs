@@ -2243,7 +2243,13 @@ fn prune_oldest_terminal(conn: &mut Connection, batch: usize) -> rusqlite::Resul
         tx.commit()?;
         return Ok(0);
     }
-    for table in ["variables", "jobs", "incidents", "user_tasks"] {
+    for table in [
+        "variables",
+        "jobs",
+        "incidents",
+        "user_tasks",
+        "message_correlation_definitions",
+    ] {
         tx.execute(
             &format!("DELETE FROM {table} WHERE instance_key IN (SELECT key FROM _evict)"),
             [],
@@ -3034,6 +3040,7 @@ impl ReadStore {
             "incidents",
             "user_tasks",
             "element_instances",
+            "message_correlation_definitions",
         ] {
             tx.execute(
                 &format!("DELETE FROM {table} WHERE instance_key IN (SELECT key FROM _evict)"),
@@ -14494,6 +14501,56 @@ mod element_instance_tests {
             vec![(9, 4001, source.clone()), (10, 4001, "600".to_string())]
         );
         assert_eq!(store.correlated_message_subscriptions().len(), 2);
+    }
+
+    #[test]
+    fn retention_pruning_drops_correlation_definition_snapshots() {
+        // #2045 review: both retention modes must evict an instance's
+        // consumption-time snapshots with it, or they accumulate orphaned.
+        for adaptive in [false, true] {
+            let store = ReadStore::open(None).unwrap();
+            store
+                .export(&[
+                    &deploy(),
+                    &created(),
+                    &consumed(7_000_001, 42),
+                    &Event::ProcessInstanceCompleted { instance_key: INST },
+                ])
+                .unwrap();
+            assert_eq!(store.message_correlation_definitions().len(), 1);
+            let evicted = if adaptive {
+                let mut conn = store.conn.lock().unwrap();
+                super::prune_oldest_terminal(&mut conn, 10).unwrap()
+            } else {
+                // keep 1 newest terminal: add a newer completed instance.
+                let newer = match created() {
+                    Event::ProcessInstanceCreated { .. } => Event::ProcessInstanceCreated {
+                        instance_key: INST + 1_000,
+                        process_id: "p".to_string(),
+                        variables: BTreeMap::new(),
+                        created_at: 2,
+                        tags: Vec::new(),
+                        business_id: None,
+                        process_definition_key: 0,
+                        version: 0,
+                        parent_process_instance_key: None,
+                        parent_element_instance_key: None,
+                    },
+                    other => other,
+                };
+                let done = Event::ProcessInstanceCompleted {
+                    instance_key: INST + 1_000,
+                };
+                store.export(&[&newer, &done]).unwrap();
+                store.prune_terminal_instances(1, 0).unwrap()
+            };
+            assert!(evicted >= 1);
+            assert!(store.process_instance(INST).is_none());
+            assert!(
+                store.message_correlation_definitions().is_empty(),
+                "adaptive={adaptive}"
+            );
+        }
     }
 
     #[test]
