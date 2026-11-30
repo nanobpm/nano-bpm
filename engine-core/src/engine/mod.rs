@@ -34,6 +34,7 @@ mod flow_scope;
 pub(crate) mod gateway_route;
 pub(crate) mod join_guard;
 mod memory;
+mod mi_start;
 mod migration;
 mod modify;
 mod resolve;
@@ -22657,23 +22658,21 @@ fn first_mi_step(
     total: usize,
     sequential: bool,
 ) -> Step {
-    if total == 0 {
-        Step::CompleteMiBody {
+    match mi_start::mi_start(total, sequential) {
+        mi_start::MiStart::Complete => Step::CompleteMiBody {
             instance_key,
             body_key,
-        }
-    } else if sequential {
-        Step::ActivateMiChild {
+        },
+        mi_start::MiStart::FirstChild => Step::ActivateMiChild {
             instance_key,
             element_id,
             body_key,
             index: 0,
-        }
-    } else {
-        Step::ActivateMiBatch {
+        },
+        mi_start::MiStart::Batch => Step::ActivateMiBatch {
             instance_key,
             element_id,
             body_key,
-        }
+        },
     }
 }
