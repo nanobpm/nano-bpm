@@ -35303,8 +35303,8 @@ mod clustered_startup_tests {
                     continue;
                 }
                 let in_predicate = code.starts_with("self.raft_configured ||");
-                let marked = (i.saturating_sub(2)..i)
-                    .any(|j| lines[j].contains("raft-registry-occupancy:"));
+                let marked =
+                    (i.saturating_sub(2)..i).any(|j| lines[j].contains("raft-registry-occupancy:"));
                 let in_test_assert = code.starts_with("node.raft.is_empty()")
                     || code.starts_with("assert!(node.raft.is_empty()");
                 if !(in_predicate || marked || in_test_assert) {
