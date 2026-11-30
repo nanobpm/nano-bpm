@@ -299,3 +299,27 @@ async fn plain_json_error_becomes_problem_detail_keeping_fields() {
     assert_eq!(p["error"], "response_contract_violation");
     assert_eq!(p["violations"], serde_json::json!([1]));
 }
+
+#[tokio::test]
+async fn plain_json_error_extensions_never_leak_extractor_text() {
+    // Regression: only the derived `detail` was sanitized; the original
+    // `message` / `error` and nested strings were kept verbatim as extensions.
+    let router: Router = layer(Router::new().route(
+        "/v2/leak",
+        post(|| async {
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                [("content-type", "application/json")],
+                r#"{"message":"Failed to deserialize the JSON body into the target type: missing field `x`","error":"untagged enum Foo","nested":{"list":["invalid type: `u64`","ok"]}}"#,
+            )
+        }),
+    ));
+    let a = send(&router, Method::POST, "/v2/leak", None, Body::empty()).await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST);
+    for m in LEAK_MARKERS {
+        assert!(!a.body.contains(m), "leaked {m:?}: {}", a.body);
+    }
+    let p = problem(&a);
+    assert_eq!(p["detail"], "No x provided.");
+    assert_eq!(p["nested"]["list"][1], "ok");
+}

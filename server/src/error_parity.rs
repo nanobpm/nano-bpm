@@ -293,8 +293,8 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     if is_problem_json(&res) {
         return scrub_problem(res, &path).await;
     }
-    // A JSON error that is not a problem detail is a handler's own contract;
-    // only rewrite bodies that are empty, plain text, or an extractor message.
+    // A plain JSON error (not a problem detail) becomes a problem detail that
+    // keeps its fields as extensions, with every leaky string sanitized.
     let is_plain_json = res
         .headers()
         .get(CONTENT_TYPE)
@@ -388,6 +388,9 @@ async fn json_error_to_problem(res: Response, method: &Method, path: &str) -> Re
                 .unwrap_or("The request could not be processed.")
                 .to_string()
         });
+    for value in object.values_mut() {
+        scrub_leaks(value);
+    }
     object.insert("type".into(), "about:blank".into());
     object.insert("title".into(), title_for_status(status.as_u16()).into());
     object.insert("status".into(), status.as_u16().into());
@@ -396,6 +399,25 @@ async fn json_error_to_problem(res: Response, method: &Method, path: &str) -> Re
     let mut res = problem_response(status, "", path, Some(&template));
     *res.body_mut() = Body::from(serde_json::Value::Object(object).to_string());
     res
+}
+
+/// Sanitizes, recursively, every string in `value` that carries a
+/// [`LEAK_MARKERS`] entry; a string still leaky after sanitizing is replaced
+/// by a generic message, so no marker can survive.
+fn scrub_leaks(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) if LEAK_MARKERS.iter().any(|m| s.contains(m)) => {
+            let clean = sanitize_detail(s);
+            *s = if LEAK_MARKERS.iter().any(|m| clean.contains(m)) {
+                "The request could not be processed.".to_string()
+            } else {
+                clean
+            };
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(scrub_leaks),
+        serde_json::Value::Object(map) => map.values_mut().for_each(scrub_leaks),
+        _ => {}
+    }
 }
 
 /// Extractor / Rust text that must never reach a client in an error body.
