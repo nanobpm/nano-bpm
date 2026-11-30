@@ -11,15 +11,18 @@ fn all_facts() -> Vec<Facts> {
                     for parent_call_parked in [false, true] {
                         for live_children_on_call in 0..2 {
                             for parent_call_owns_work in [false, true] {
-                                out.push(Facts {
-                                    lifecycle,
-                                    tokens,
-                                    plain_end_tokens,
-                                    owns_work,
-                                    parent_call_parked,
-                                    live_children_on_call,
-                                    parent_call_owns_work,
-                                });
+                                for last_step_completed_end in [false, true] {
+                                    out.push(Facts {
+                                        lifecycle,
+                                        tokens,
+                                        plain_end_tokens,
+                                        owns_work,
+                                        parent_call_parked,
+                                        live_children_on_call,
+                                        parent_call_owns_work,
+                                        last_step_completed_end,
+                                    });
+                                }
                             }
                         }
                     }
@@ -36,6 +39,9 @@ fn repairs_exactly_the_stranded_shapes() {
         let expected = match f.lifecycle {
             Lifecycle::Active if f.tokens > 0 && f.plain_end_tokens == f.tokens && !f.owns_work => {
                 Repair::CompleteEndEvents
+            }
+            Lifecycle::Active if f.tokens == 0 && f.last_step_completed_end && !f.owns_work => {
+                Repair::CompleteInstance
             }
             Lifecycle::Completed
                 if f.parent_call_parked
@@ -73,6 +79,22 @@ fn a_call_activity_parked_on_its_own_work_is_never_released() {
     for f in all_facts() {
         if f.parent_call_owns_work {
             assert_ne!(decide(f), Repair::ReleaseParent, "{f:?}");
+        }
+    }
+}
+
+#[test]
+fn a_drained_instance_is_completed_only_after_its_end_event() {
+    for f in all_facts() {
+        if decide(f) == Repair::CompleteInstance {
+            assert!(f.lifecycle == Lifecycle::Active, "{f:?}");
+            assert!(
+                f.tokens == 0 && f.last_step_completed_end && !f.owns_work,
+                "{f:?}"
+            );
+        }
+        if f.lifecycle == Lifecycle::Active && f.tokens == 0 && !f.last_step_completed_end {
+            assert_eq!(decide(f), Repair::None, "{f:?}");
         }
     }
 }

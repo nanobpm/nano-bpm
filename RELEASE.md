@@ -112,6 +112,19 @@ orphan report straddling the upgrade together raise **one extra, resolvable
 `VariablesLost` incident** for that instance. Data is never lost. Resolve the
 incident as usual.
 
+### 1c. Upgrade note: snapshot format v5, root-completion evidence (#2165)
+
+Call this out in the release notes of the v0.16.0 upgrade boundary
+(https://github.com/nanobpm/nano-bpm/issues/2165). `SNAPSHOT_FORMAT_VERSION` is
+now 5: snapshots record root-scope completion evidence
+(`ProcessInstance::last_root_completed`) for the stranded-completion net. A
+pre-v5 snapshot that holds a drained active instance (a candidate the net cannot
+judge without that evidence) is refused at load with the typed, migratable
+`SnapshotLoadError::MissingRootCompletionEvidence`, so recovery rebuilds the
+engine by journal replay (#1071) and every replica derives the same evidence.
+A pre-v5 snapshot with no such instance loads unchanged. This is part of the
+single v0.16.0 boundary: no rolling upgrade across it, and no capability latch.
+
 ### 2. Tag every bumped train from the merge commit
 
 ```bash
