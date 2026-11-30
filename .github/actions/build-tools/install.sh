@@ -31,7 +31,7 @@ apt_install() {
   local parts
   parts=$(mktemp -d)
   "$(dirname "${BASH_SOURCE[0]}")/apt-sources.sh" /etc/apt/sources.list.d "$parts"
-  local scope=(-o "Dir::Etc::SourceParts=$parts")
+  local scope=(-o "Dir::Etc::SourceParts=$parts" -o "Dir::Etc::SourceList=/dev/null")
   # Error-Mode=any: a failed index fetch (e.g. DNS) fails `update`, so the
   # bounded retry actually re-runs it instead of installing from stale indexes.
   retry 4 sudo apt-get "${scope[@]}" -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update

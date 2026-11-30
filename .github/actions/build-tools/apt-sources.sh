@@ -7,7 +7,8 @@
 # every attempt and the job dies before any code runs — even though every
 # package we install comes from the Ubuntu archive. So apt only ever sees the
 # distro sources: this copies the distro source files from <parts-dir> into
-# <out-dir>, which install.sh passes as Dir::Etc::SourceParts. Error-Mode=any
+# <out-dir>, which install.sh passes as Dir::Etc::SourceParts (with
+# Dir::Etc::SourceList=/dev/null, so sources.list is ignored). Error-Mode=any
 # still fails closed on a real archive outage (retried, #1546).
 #
 # Usage: apt-sources.sh <parts-dir> <out-dir>

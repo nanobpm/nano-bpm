@@ -75,6 +75,8 @@ test('every build-tools apt-get call is scoped to the distro sources', () => {
   assert.ok(calls.length > 0);
   for (const c of calls) assert.match(c, /"\$\{scope\[@\]\}"/, `unscoped apt-get: ${c.trim()}`);
   assert.match(sh, /Dir::Etc::SourceParts=/);
+  // sources.list is read independently of SourceParts; it must be disabled too.
+  assert.match(sh, /Dir::Etc::SourceList=\/dev\/null/);
 });
 
 test('apt-sources.sh keeps only the distro archive sources', async () => {
