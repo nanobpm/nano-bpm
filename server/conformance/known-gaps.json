@@ -1,6 +1,6 @@
 {
   "message-signal-variables/search-task": {
-    "issue": "https://github.com/nanobpm/nano-bpm/issues/1957",
+    "issue": "https://github.com/nanobpm/nano-bpm/issues/2168",
     "diffs": [
       "/items: server [], wasm [{\"assignee\":null,\"businessId\":null,\"candidateGroups\":[],\"candidateUsers\":[],\"completionDate\":null,\"creationDate\":\"<volatile:string>\",\"customHeaders\":{},\"dueDate\":null,\"elementId\":\"review\",\"elementInstanceKey\":\"<volatile:string>\",\"externalFormReference\":null,\"followUpDate\":null,\"formKey\":null,\"name\":null,\"priority\":50,\"processDefinitionId\":\"conformance-events\",\"processDefinitionKey\":\"<volatile:string>\",\"processDefinitionVersion\":1,\"processInstanceKey\":\"<volatile:string>\",\"processName\":null,\"rootProcessInstanceKey\":\"<volatile:string>\",\"state\":\"CREATED\",\"tags\":[],\"tenantId\":\"<default>\",\"userTaskKey\":\"<volatile:string>\"}]",
       "/page/endCursor: server null, wasm \"<volatile:string>\"",
@@ -9,14 +9,14 @@
     ]
   },
   "message-signal-variables/search-variables": {
-    "issue": "https://github.com/nanobpm/nano-bpm/issues/1957",
+    "issue": "https://github.com/nanobpm/nano-bpm/issues/2168",
     "diffs": [
       "/items: server [{\"isTruncated\":false,\"name\":\"note\",\"processInstanceKey\":\"<volatile:string>\",\"rootProcessInstanceKey\":null,\"scopeKey\":\"<volatile:string>\",\"tenantId\":\"<default>\",\"value\":\"\\\"checked\\\"\",\"variableKey\":\"<volatile:string>\"},{\"isTruncated\":false,\"name\":\"orderId\",\"processInstanceKey\":\"<volatile:string>\",\"rootProcessInstanceKey\":null,\"scopeKey\":\"<volatile:string>\",\"tenantId\":\"<default>\",\"value\":\"\\\"o-7\\\"\",\"variableKey\":\"<volatile:string>\"},{\"isTruncated\":false,\"name\":\"paid\",\"processInstanceKey\":\"<volatile:string>\",\"rootProcessInstanceKey\":null,\"scopeKey\":\"<volatile:string>\",\"tenantId\":\"<default>\",\"value\":\"true\",\"variableKey\":\"<volatile:string>\"}], wasm [{\"isTruncated\":false,\"name\":\"go\",\"processInstanceKey\":\"<volatile:string>\",\"rootProcessInstanceKey\":null,\"scopeKey\":\"<volatile:string>\",\"tenantId\":\"<default>\",\"value\":\"1\",\"variableKey\":\"<volatile:string>\"},{\"isTruncated\":false,\"name\":\"note\",\"processInstanceKey\":\"<volatile:string>\",\"rootProcessInstanceKey\":null,\"scopeKey\":\"<volatile:string>\",\"tenantId\":\"<default>\",\"value\":\"\\\"checked\\\"\",\"variableKey\":\"<volatile:string>\"},{\"isTruncated\":false,\"name\":\"orderId\",\"processInstanceKey\":\"<volatile:string>\",\"rootProcessInstanceKey\":null,\"scopeKey\":\"<volatile:string>\",\"tenantId\":\"<default>\",\"value\":\"\\\"o-7\\\"\",\"variableKey\":\"<volatile:string>\"},{\"isTruncated\":false,\"name\":\"paid\",\"processInstanceKey\":\"<volatile:string>\",\"rootProcessInstanceKey\":null,\"scopeKey\":\"<volatile:string>\",\"tenantId\":\"<default>\",\"value\":\"true\",\"variableKey\":\"<volatile:string>\"}]",
       "/page/totalItems: server 3, wasm 4"
     ]
   },
   "message-signal-variables/signal": {
-    "issue": "https://github.com/nanobpm/nano-bpm/issues/1957",
+    "issue": "https://github.com/nanobpm/nano-bpm/issues/2168",
     "diffs": [
       "outcome: server Rejected { status: Some(501), title: None }, wasm Accepted(Object {\"signalKey\": String(\"10\"), \"tenantId\": String(\"<default>\")})"
     ]
