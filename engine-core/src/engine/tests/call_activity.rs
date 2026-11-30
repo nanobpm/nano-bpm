@@ -1192,6 +1192,49 @@ fn call_activity_propagate_all_child_false_still_applies_output_mappings() {
     );
 }
 
+/// #2109 (fuzz signature ff0901cc0573): a call-activity output mapping whose
+/// source names a variable the child never set resolves through the call
+/// activity's own scope chain (Zeebe `applyOutputMappings` evaluates in the
+/// call activity's element-instance scope with the child's variables layered
+/// on top), not to `null` against the child document alone.
+#[test]
+fn call_activity_output_mapping_falls_back_to_call_activity_scope_chain() {
+    let io = crate::model::IoMapping {
+        inputs: Vec::new(),
+        outputs: vec![
+            crate::model::Mapping {
+                source: "=result".to_string(),
+                target: "o19".to_string(),
+            },
+            crate::model::Mapping {
+                source: "=childOnly".to_string(),
+                target: "echoed".to_string(),
+            },
+        ],
+    };
+    // Neither direction propagates wholesale, so the child never holds `result`.
+    let mut engine = deploy_native_call_with_propagation(io, propagating_child(), false, false);
+    let created = engine
+        .apply_command(Command::create_instance_with(
+            "orch",
+            vars(&[("orderId", Value::Int(42)), ("result", Value::Int(96))]),
+        ))
+        .unwrap();
+    let parent_key = parent_key_of(&created, "orch");
+
+    assert!(engine.is_completed(parent_key));
+    assert_eq!(
+        parent_var_after(&created, parent_key, "o19"),
+        Some(&Value::Int(96)),
+        "an unresolved child name falls through to the call activity's scope chain"
+    );
+    // The child's variables still shadow the parent's on the overlay.
+    assert_eq!(
+        parent_var_after(&created, parent_key, "echoed"),
+        Some(&Value::Int(99))
+    );
+}
+
 #[test]
 fn call_activity_input_mapping_failure_raises_io_mapping_and_respawns_on_resolve() {
     // #946 item 1 (call-activity input): an input `zeebe:ioMapping` on a call

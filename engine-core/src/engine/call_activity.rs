@@ -500,6 +500,28 @@ impl Engine {
     /// (isolated scopes). Completes the element, disarms its boundary events and
     /// takes its outgoing flow. A no-op if the element instance is no longer
     /// active (a boundary event interrupted the wait before the child finished).
+    /// The context a call activity's `zeebe:output` mappings evaluate in (#2109):
+    /// the variables visible from the call activity's own element-instance scope
+    /// (its locals, then every ancestor up to the root) with the child's
+    /// variables layered on top. Zeebe's `CallActivityProcessor.onComplete` ->
+    /// `BpmnVariableMappingBehavior.applyOutputMappings` evaluates there, so a
+    /// name the child never set falls through to the parent scope chain instead
+    /// of resolving to `null` against the child document alone. The single
+    /// canonical builder for every call-activity completion route (ordinary,
+    /// multi-instance child, ad-hoc tool).
+    pub(super) fn call_activity_output_context(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+        child_variables: &BTreeMap<String, Value>,
+    ) -> BTreeMap<String, Value> {
+        let mut context = (*self.variables_for_element(instance_key, element_instance_key)).clone();
+        for (name, value) in child_variables {
+            context.insert(name.clone(), value.clone());
+        }
+        context
+    }
+
     pub(super) fn complete_call_activity(
         &mut self,
         instance_key: Key,
@@ -573,7 +595,14 @@ impl Engine {
             }
             let outputs = self.io_outputs(instance_key, &element_id);
             if !outputs.is_empty() {
-                match self.eval_io_mappings_in(&child_variables, &outputs) {
+                match self.eval_io_mappings_in(
+                    &self.call_activity_output_context(
+                        instance_key,
+                        element_instance_key,
+                        &child_variables,
+                    ),
+                    &outputs,
+                ) {
                     Ok(updates) => overlay.extend(updates),
                     Err(failure) => {
                         // Same halt-on-mapping-failure semantics as the ordinary
@@ -663,7 +692,14 @@ impl Engine {
             ));
         }
         if !outputs.is_empty() {
-            match self.eval_io_mappings_in(&child_variables, &outputs) {
+            match self.eval_io_mappings_in(
+                &self.call_activity_output_context(
+                    instance_key,
+                    element_instance_key,
+                    &child_variables,
+                ),
+                &outputs,
+            ) {
                 Ok(updates) => {
                     if !updates.is_empty() {
                         events.extend(self.propagated_updates(
