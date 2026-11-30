@@ -754,3 +754,58 @@ fn a_lost_release_that_would_drop_child_output_fails_closed() {
     );
     assert!(engine.instance(h.parent).is_some(), "parent spilled away");
 }
+
+/// Replay compatibility of the already-shipped command shape (#2145
+/// adversarial review): a `RecoverStrandedCompletions` entry written by the
+/// previous release carries no `call_releases` field and names the completed
+/// CHILD in `instance_keys` to mean "release its parent". The current binary
+/// must decode that exact wire shape and apply it as the previous release
+/// did, so a pre-upgrade journal replays to the same state and an entry from
+/// a not-yet-upgraded leader applies identically on upgraded followers.
+#[test]
+fn a_legacy_shaped_entry_releases_the_parent_as_the_previous_release_did() {
+    for (cut, propagate) in CUTS {
+        let h = history(cut, propagate);
+        // Both shapes are named by the child's key in the legacy entry.
+        let legacy_key = h.child;
+        // The previous release's wire shape: no `call_releases` field.
+        let json = serde_json::json!({
+            "RecoverStrandedCompletions": { "instance_keys": [legacy_key] }
+        })
+        .to_string();
+        let command: Command = serde_json::from_str(&json).unwrap();
+        let mut legacy_applied = replica(&h);
+        legacy_applied.apply_command_at(command, 3_000).unwrap();
+        assert!(
+            parent_released(&legacy_applied, h.parent),
+            "{cut:?}: legacy entry no longer releases the parent"
+        );
+        // Same end state as the current leader's own entry.
+        let mut current = replica(&h);
+        let c = current.stranded_completion_command().unwrap();
+        current.apply_command_at(c, 3_000).unwrap();
+        assert_eq!(state_json(&legacy_applied), state_json(&current), "{cut:?}");
+    }
+}
+
+/// A mixed entry naming the same lost release both ways (legacy child key and
+/// explicit `call_releases`) releases the call exactly once.
+#[test]
+fn a_release_named_both_ways_is_applied_once() {
+    let h = history(Cut::ChildCompletedParentParked, false);
+    let mut engine = replica(&h);
+    let eik = call_eik(&engine, h.child);
+    engine
+        .apply_command_at(
+            Command::RecoverStrandedCompletions {
+                instance_keys: vec![h.child],
+                call_releases: vec![(h.parent, eik)],
+            },
+            3_000,
+        )
+        .unwrap();
+    let mut current = replica(&h);
+    let c = current.stranded_completion_command().unwrap();
+    current.apply_command_at(c, 3_000).unwrap();
+    assert_eq!(state_json(&engine), state_json(&current));
+}

@@ -295,20 +295,42 @@ impl Engine {
         let mut keys = instance_keys.to_vec();
         keys.sort_unstable();
         keys.dedup();
+        // Calls already released by a legacy-shaped key, so a mixed entry
+        // never queues the same release twice.
+        let mut released: Vec<(Key, Key)> = Vec::new();
         for key in keys {
-            // Only the end-event shape is decided per instance: a lost
-            // release travels as an explicit `call_releases` entry, never as
-            // a child key whose presence would be replica-local.
-            if self.stranded_completion_repair(key) != Repair::CompleteEndEvents {
-                continue;
-            }
-            if let Some(instance) = self.state.instances.get(&key) {
-                for (eik, element_id) in &instance.active {
-                    queue.push_back(Step::Complete {
-                        instance_key: key,
-                        element_instance_key: *eik,
-                        element_id: element_id.clone(),
-                    });
+            match self.stranded_completion_repair(key) {
+                Repair::None => {}
+                Repair::CompleteEndEvents => {
+                    if let Some(instance) = self.state.instances.get(&key) {
+                        for (eik, element_id) in &instance.active {
+                            queue.push_back(Step::Complete {
+                                instance_key: key,
+                                element_instance_key: *eik,
+                                element_id: element_id.clone(),
+                            });
+                        }
+                    }
+                }
+                // Legacy entry shape (#2145 replay compatibility): a log
+                // entry written by the previous release names a completed
+                // child in `instance_keys` to mean "release its parent".
+                // Current leaders never do — they put releases in
+                // `call_releases` — but an old journal or a not-yet-upgraded
+                // leader's entry must apply exactly as the previous release
+                // applied it.
+                Repair::ReleaseParent => {
+                    if let Some(step) = self.call_activity_completion_step(key) {
+                        if let Step::CompleteCallActivity {
+                            instance_key,
+                            element_instance_key,
+                            ..
+                        } = &step
+                        {
+                            released.push((*instance_key, *element_instance_key));
+                        }
+                        queue.push_back(step);
+                    }
                 }
             }
         }
@@ -316,6 +338,9 @@ impl Engine {
         releases.sort_unstable();
         releases.dedup();
         for (parent, call_eik) in releases {
+            if released.contains(&(parent, call_eik)) {
+                continue;
+            }
             if !self.parent_call_release_allowed(parent, call_eik) {
                 continue;
             }
