@@ -4726,6 +4726,25 @@ fn mint_variable_key(conn: &Connection, scope_key: Key, name: &str) -> rusqlite:
 /// (the v22 migration, #1939), in the stored key order so probing is
 /// deterministic. Rows are re-inserted so a new key may take an old key's slot.
 fn rekey_variables(conn: &Connection) -> rusqlite::Result<()> {
+    // The re-key DELETEs durable rows and re-inserts them from a TEMP copy, so
+    // it must be all-or-nothing: a failure part-way would otherwise lose rows
+    // that `exported_position` stops the journal from replaying. A SAVEPOINT
+    // nests inside any caller transaction and rolls the whole re-key back.
+    conn.execute_batch("SAVEPOINT rekey_variables;")?;
+    match rekey_variables_inner(conn) {
+        Ok(()) => conn.execute_batch("RELEASE rekey_variables;"),
+        Err(e) => {
+            // Best effort: the original error is the one worth surfacing.
+            let _ = conn.execute_batch(
+                "ROLLBACK TO rekey_variables; RELEASE rekey_variables; \
+                 DROP TABLE IF EXISTS temp.__variables_rekey;",
+            );
+            Err(e)
+        }
+    }
+}
+
+fn rekey_variables_inner(conn: &Connection) -> rusqlite::Result<()> {
     let rows: Vec<(i64, i64, String)> = {
         let mut stmt = conn.prepare("SELECT key, scope_key, name FROM variables ORDER BY key")?;
         stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -4734,8 +4753,12 @@ fn rekey_variables(conn: &Connection) -> rusqlite::Result<()> {
     if rows.is_empty() {
         return Ok(());
     }
+    // `CREATE TABLE ... AS SELECT` copies no index, so key the TEMP copy
+    // explicitly: each re-insert below looks a row up by its old key.
     conn.execute_batch(
-        "CREATE TEMP TABLE __variables_rekey AS SELECT * FROM variables; DELETE FROM variables;",
+        "CREATE TEMP TABLE __variables_rekey AS SELECT * FROM variables; \
+         CREATE UNIQUE INDEX temp.__variables_rekey_key ON __variables_rekey(key); \
+         DELETE FROM variables;",
     )?;
     for (old, scope_key, name) in rows {
         let new = mint_variable_key(conn, scope_key as Key, &name)?;
@@ -12488,6 +12511,38 @@ mod definition_xml_tests {
         assert_eq!(rows[0].value, "1");
         drop(store);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1939: a re-key that fails part-way rolls back, so no durable variable
+    /// row is lost (the journal will not replay them below `exported_position`).
+    #[test]
+    fn interrupted_variable_rekey_loses_no_rows() {
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        conn.execute_batch(
+            "INSERT INTO variables (key, instance_key, scope_key, name, value, \
+             process_definition_id, process_definition_key) VALUES \
+             (1, 9, 9, 'a', '1', 'p', '1'), (2, 9, 9, 'b', '2', 'p', '1'); \
+             CREATE TEMP TRIGGER fail_b BEFORE INSERT ON main.variables \
+             WHEN NEW.name = 'b' BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+        )
+        .unwrap();
+        assert!(super::rekey_variables(&conn).is_err());
+        let rows: Vec<(i64, String)> = conn
+            .prepare("SELECT key, name FROM variables ORDER BY key")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, vec![(1, "a".to_string()), (2, "b".to_string())]);
+        // The TEMP copy is gone, so a retried migration starts clean.
+        conn.execute_batch("DROP TRIGGER fail_b;").unwrap();
+        super::rekey_variables(&conn).unwrap();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM variables", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 2);
     }
 
     #[test]
