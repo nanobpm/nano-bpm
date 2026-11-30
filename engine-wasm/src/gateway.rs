@@ -26,6 +26,7 @@ use nanobpmn_engine_core::{
     bpmn::parse_bpmn, form_id_of, Command, DeploymentBundle, EngineError, Event, FormResource,
     GenericResource, JobActivationOptions, ProblemKind, UserTaskChangeset, Value,
 };
+use nanobpmn_request_diagnostics::public_detail;
 use nanobpmn_search::{models, types};
 use serde::Serialize;
 
@@ -558,11 +559,15 @@ where
     // syntax error, never an absent body that lets the command through.
     if !raw.is_empty() {
         if let Err(e) = serde_json::from_str::<serde_json::Value>(raw) {
-            return Err(Problem::invalid(e.to_string()));
+            return Err(Problem::invalid(public_detail(&format!(
+                "{JSON_SYNTAX_REJECTION_PREFIX}{e}"
+            ))));
         }
     }
+    // The decoder's diagnostic becomes the public detail through the ONE
+    // formatter the gateway's error-parity layer uses (#2173).
     let parsed = nanobpmn_search::strict::decode_strict::<T>(raw.as_bytes())
-        .map_err(|e| Problem::invalid(format!("invalid request body: {e}")))?;
+        .map_err(|e| Problem::invalid(public_detail(&e)))?;
     // The in-browser engine has no audit-record execution path, so a caller's
     // `operationReference` would be silently lost. Reject it on every route,
     // before any mutation, rather than accept-and-drop.
