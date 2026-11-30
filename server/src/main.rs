@@ -40515,8 +40515,13 @@ mod clustered_startup_tests {
         let mut names = std::collections::HashMap::new();
         names.insert("waiter".to_string(), "waiter.bpmn".to_string());
         names.insert("waiter2".to_string(), "waiter2.bpmn".to_string());
+        // Take each definition key from its own deployment result: the
+        // read-model projection is asynchronous, so resolving keys through
+        // `store.process_definitions()` right after deploying races the
+        // exporter.
+        let mut keys = Vec::new();
         for id in ["waiter", "waiter2"] {
-            server
+            let (result, _events) = server
                 .deploy_resources_locally(
                     vec![shape(id)],
                     &names,
@@ -40526,18 +40531,19 @@ mod clustered_startup_tests {
                 )
                 .await
                 .expect("deploy succeeds");
+            let key = result
+                .deployments
+                .iter()
+                .find_map(|m| match &m.process_definition {
+                    nanobpm_gateway_rest::types::Nullable::Present(p) => {
+                        Some(p.process_definition_key.0.clone())
+                    }
+                    nanobpm_gateway_rest::types::Nullable::Null => None,
+                })
+                .expect("deployment reports the process definition");
+            keys.push(key);
         }
-        let def_key = |id: &str| {
-            server
-                .store
-                .process_definitions()
-                .into_iter()
-                .find(|d| d.process_id == id)
-                .expect("deployed")
-                .key
-                .to_string()
-        };
-        let (source_key, target_key) = (def_key("waiter"), def_key("waiter2"));
+        let (source_key, target_key) = (keys[0].clone(), keys[1].clone());
 
         let mut vars = std::collections::BTreeMap::new();
         vars.insert("orderId".to_string(), Value::Str("A1".to_string()));

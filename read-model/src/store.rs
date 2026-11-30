@@ -1008,8 +1008,16 @@ fn rebuild_schema_preserving_retractions(conn: &Connection) -> rusqlite::Result<
     let body = (|| -> rusqlite::Result<()> {
         // A meta table that cannot be read (legacy/corrupt) has no outbox to keep.
         let pending = pending_archive_retractions(conn).unwrap_or_default();
+        // #2045: a consumption-time definition snapshot is an immutable fact the
+        // engine state does not carry, so a reseed from the engine snapshot
+        // cannot rebuild it. Its correlation row may live on (and survive in)
+        // another shard, so dropping it here would re-attribute that past
+        // correlation to the instance's current, post-migration definition.
+        // Unreadable (legacy/corrupt) tables have nothing to keep.
+        let snapshots = correlation_definition_snapshots(conn).unwrap_or_default();
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
+        restore_correlation_definition_snapshots(conn, &snapshots)?;
         #[cfg(test)]
         if FAIL_SCHEMA_REBUILD.with(|f| f.get()) {
             return Err(rusqlite::Error::InvalidQuery);
@@ -1023,6 +1031,42 @@ fn rebuild_schema_preserving_retractions(conn: &Connection) -> rusqlite::Result<
             Err(e)
         }
     }
+}
+
+/// Every `(message_key, subscription_key, instance_key, process_definition_key)`
+/// consumption-time snapshot on `conn` (#2045), read so a schema rebuild can
+/// carry them over.
+fn correlation_definition_snapshots(
+    conn: &Connection,
+) -> rusqlite::Result<Vec<(i64, i64, i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT message_key, subscription_key, instance_key, process_definition_key \
+         FROM message_correlation_definitions",
+    )?;
+    let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+    rows.collect()
+}
+
+/// Re-inserts snapshots read by [`correlation_definition_snapshots`] into the
+/// freshly created schema (first write wins, like projection).
+fn restore_correlation_definition_snapshots(
+    conn: &Connection,
+    snapshots: &[(i64, i64, i64, String)],
+) -> rusqlite::Result<()> {
+    let mut stmt = conn.prepare(
+        "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
+         instance_key, process_definition_key) VALUES (?1, ?2, ?3, ?4) \
+         ON CONFLICT(message_key, subscription_key) DO NOTHING",
+    )?;
+    for (message_key, subscription_key, instance_key, definition_key) in snapshots {
+        stmt.execute(params![
+            message_key,
+            subscription_key,
+            instance_key,
+            definition_key
+        ])?;
+    }
+    Ok(())
 }
 
 /// Retracts ONE deleted instance's history tree (#1948) from the LIVE store on
@@ -14454,6 +14498,39 @@ mod element_instance_tests {
             variables: BTreeMap::new(),
             boundary_element_id: None,
         }
+    }
+
+    #[test]
+    fn correlation_definition_snapshot_survives_a_shard_reset() {
+        // #2045: a below-floor recovery resets the instance shard and reseeds it
+        // from engine state, which does not carry consumption-time definitions.
+        // The correlation row may survive on another (message) shard, so the
+        // snapshot must survive the reset or the old consumption is
+        // re-attributed to the post-migration definition.
+        use nanobpmn_engine_core::MessageSubscriptionKind;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &created(),
+                &Event::MessageSubscriptionCreated {
+                    subscription_key: 4001,
+                    instance_key: INST,
+                    element_instance_key: TASK_EI,
+                    element_id: "await".to_string(),
+                    message_name: "OrderPlaced".to_string(),
+                    correlation_key: "A1".to_string(),
+                    kind: MessageSubscriptionKind::NonInterruptingBoundary {
+                        boundary_element_id: "b".to_string(),
+                    },
+                },
+                &consumed(4001, 9),
+            ])
+            .unwrap();
+        let before = store.message_correlation_definitions();
+        assert_eq!(before.len(), 1);
+        store.reset().unwrap();
+        assert_eq!(store.message_correlation_definitions(), before);
     }
 
     #[test]
