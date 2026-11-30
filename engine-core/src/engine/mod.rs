@@ -4997,7 +4997,15 @@ impl Engine {
                                     scope,
                                 })
                             }
-                            // MI body output aggregation: re-run body completion.
+                            // Legacy, replay-compat only: since #1999 no incident
+                            // carries this redrive (body completion applies no
+                            // output mappings, so it cannot fail there). It still
+                            // decodes from pre-#1999 journals/snapshots; its
+                            // re-drive completes the body (aggregate only, no
+                            // body-level output mappings). No dedicated test: the
+                            // current engine cannot raise such an incident, and the
+                            // re-drive is the ordinary `CompleteMiBody` step the MI
+                            // body tests already cover.
                             Some(state::IoMappingRedrive::MiBodyCompletion) => {
                                 Some(Step::CompleteMiBody {
                                     instance_key,
@@ -13156,7 +13164,6 @@ impl Engine {
         // propagation, #1982); `MultiInstanceBodyProcessor.onComplete` only
         // propagates the `outputCollection`. Re-evaluating them here against the
         // body view emitted an extra `VARIABLE UPDATED` Zeebe never writes.
-        let output_updates: BTreeMap<String, Value> = BTreeMap::new();
 
         // The body is now committed to completing: mark it dead for this drain so
         // a still-queued parallel sibling activation (`ActivateMiChild`, chained
@@ -13277,10 +13284,6 @@ impl Engine {
             if let Some(map) = &collection_map {
                 listener_vars.extend(map.clone());
             }
-            // Zeebe runs `end` listeners after output mappings, so the first
-            // listener sees the mapped values — consistent with subsequent
-            // listeners, which re-read the scope after the propagation below.
-            listener_vars.extend(output_updates.clone());
             if let Some(job) = self.begin_end_listener_chain(
                 instance_key,
                 body_key,
@@ -13288,15 +13291,6 @@ impl Engine {
                 scope,
                 &listener_vars,
             ) {
-                if !output_updates.is_empty() {
-                    events.extend(self.propagated_updates(
-                        instance_key,
-                        scope,
-                        output_updates,
-                        false,
-                        &events,
-                    ));
-                }
                 events.push(job);
                 return (events, Vec::new());
             }
@@ -13320,19 +13314,6 @@ impl Engine {
         // Review r4478383154: this routing runs BEFORE any subscription
         // registration — a handler body is undo work, so it records nothing
         // compensable (mirrors the leaf-activity routing order in `complete`).
-        // Review r4478697236: output mappings, however, are NOT registration —
-        // they propagate to the parent (flow) scope first, so a handler body's
-        // mapped result is visible before its throw resumes (matching the
-        // end-listener path, which propagated them when the body parked).
-        if !output_updates.is_empty() {
-            events.extend(self.propagated_updates(
-                instance_key,
-                scope,
-                output_updates,
-                false,
-                &events,
-            ));
-        }
         if let Some(throw_eik) = self
             .pending_compensation_handler_by_instance(instance_key, body_key)
             .or_else(|| self.pending_compensation_handler_by_id(instance_key, &element_id, scope))

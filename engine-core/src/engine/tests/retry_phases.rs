@@ -265,7 +265,7 @@ fn mi_body_end_listener_retry_uses_body_completion() {
 // (its view of `results` before its own slot was collected) and the restart
 // leaves it untouched, while the aggregated `results` still reaches the root.
 #[test]
-fn mi_body_end_listener_retry_overlays_aggregated_collection() {
+fn mi_body_end_listener_retry_leaves_activity_outputs_untouched() {
     let def = parse(
         r#"<bpmn:process id="mib" isExecutable="true">
           <bpmn:startEvent id="s" />
@@ -295,7 +295,7 @@ fn mi_body_end_listener_retry_overlays_aggregated_collection() {
     assert!(summary_before.is_some(), "per-child mapping wrote summary");
     // The shadowing body-local collection: `results` defined in the BODY scope
     // (so a body-level read sees it) but nowhere the restart's projection would
-    // propagate it to. The aggregate overlay must win over this stale local.
+    // propagate it to. The restart must not re-map `summary` from it.
     engine
         .apply_command(Command::set_variables_scoped(
             incident.element_instance_key,
