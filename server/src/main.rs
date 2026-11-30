@@ -8225,6 +8225,15 @@ impl From<(u16, String)> for CreateRejection {
     }
 }
 
+/// Maps a peer's forwarded business-ID conflict (409) to the generated create
+/// conflict variant, shared by plain forwarding and placement rerouting so a
+/// conflict never depends on which node received the request (#1981 review).
+fn forwarded_create_conflict(
+    detail: String,
+) -> apis::process_instance::CreateProcessInstanceResponse {
+    create_instance_rejection_response(CreateRejection::from((409, detail)))
+}
+
 /// Maps a create rejection to its generated `CreateProcessInstance` response
 /// variant by status (#1981). The create endpoint has no 404 variant: a
 /// not-found selector/definition is invalid request data (400).
@@ -8295,6 +8304,24 @@ mod create_instance_rejection_tests {
                     assert_eq!((status, title.as_str()), (400, "INVALID_ARGUMENT"));
                 }
                 _ => assert_eq!((status, title.as_str()), (kind.status(), kind.title())),
+            }
+        }
+    }
+
+    /// #1981 review: a peer's forwarded business-ID conflict is the same 409
+    /// variant, with the same title, as the local engine rejection, so the
+    /// response never depends on which node received the create.
+    #[test]
+    fn forwarded_create_conflict_matches_local_rejection() {
+        let e = EngineError::BusinessIdAlreadyAssigned { instance_key: 7 };
+        let local = create_instance_rejection_response(CreateRejection::from(e.problem()));
+        let forwarded = forwarded_create_conflict(e.problem().detail);
+        for r in [local, forwarded] {
+            match r {
+                Resp::Status409_TheProcessInstanceCreationWasRejectedDueToABusinessIDUniquenessConflict(p) => {
+                    assert_eq!((p.status, p.title.as_str()), (409, ProblemKind::InvalidState.title()));
+                }
+                other => panic!("expected 409, got {other:?}"),
             }
         }
     }
@@ -8971,9 +8998,8 @@ impl ServerImpl {
                 ))
             }
             CancelInstanceOutcome::Unavailable(detail) => {
-                Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                    "Service unavailable",
-                    503,
+                Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
                     detail,
                 ))
             }
@@ -9023,11 +9049,7 @@ impl ServerImpl {
                     ))
                 }
                 TransitionInstanceOutcome::Unavailable(d) => {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                        "Service unavailable",
-                        503,
-                        d,
-                    ))
+                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(ProblemKind::Unavailable, d))
                 }
                 TransitionInstanceOutcome::Internal(d) => {
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
@@ -9224,9 +9246,8 @@ impl ServerImpl {
                 ))
             }
             TransitionInstanceOutcome::Unavailable(detail) => {
-                Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                    "Service unavailable",
-                    503,
+                Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
                     detail,
                 ))
             }
@@ -9282,9 +9303,8 @@ impl ServerImpl {
                 ))
             }
             TransitionInstanceOutcome::Unavailable(detail) => {
-                Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                    "Service unavailable",
-                    503,
+                Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
                     detail,
                 ))
             }
@@ -9375,9 +9395,8 @@ impl ServerImpl {
                     ))
                 }
                 MigrateInstanceOutcome::Unavailable(detail) => {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                        "Service unavailable",
-                        503,
+                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                        ProblemKind::Unavailable,
                         detail,
                     ))
                 }
@@ -9443,9 +9462,8 @@ impl ServerImpl {
                     )
                 }
                 ModifyInstanceOutcome::Unavailable(detail) => {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                        "Service unavailable",
-                        503,
+                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                        ProblemKind::Unavailable,
                         detail,
                     ))
                 }
@@ -9606,7 +9624,7 @@ impl ServerImpl {
                     // Preserve the retryable 503 (handoff pause / leadership race)
                     // per spec/jobs.yaml; only genuinely untyped errors fall to 500.
                     Err((503, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(
-                        problem("Service unavailable", 503, detail),
+                        rejection(ProblemKind::Unavailable, detail),
                     ),
                     Err((_, detail)) => {
                         Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
@@ -9813,7 +9831,7 @@ impl ServerImpl {
                     // Preserve the retryable 503 (handoff pause / leadership race)
                     // per spec/jobs.yaml; only genuinely untyped errors fall to 500.
                     Err((503, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(
-                        problem("Service unavailable", 503, detail),
+                        rejection(ProblemKind::Unavailable, detail),
                     ),
                     Err((_, detail)) => {
                         Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
@@ -10010,7 +10028,7 @@ impl ServerImpl {
                     // Preserve the retryable 503 (handoff pause / leadership race)
                     // per spec/jobs.yaml; only genuinely untyped errors fall to 500.
                     Err((503, detail)) => Resp::Status503_TheServiceIsCurrentlyUnavailable(
-                        problem("Service unavailable", 503, detail),
+                        rejection(ProblemKind::Unavailable, detail),
                     ),
                     Err((_, detail)) => {
                         Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
@@ -10629,7 +10647,10 @@ impl ServerImpl {
         // Map a by-key update failure (u16 status + detail) to the right
         // response variant, shared by the local and forwarded paths.
         let to_resp = |status: u16, detail: String| match status {
-            400 => Resp::Status400_TheProvidedDataIsNotValid(problem("Invalid data", 400, detail)),
+            400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            )),
             404 => Resp::Status404_TheJobWithTheJobKeyIsNotFound(rejection(
                 ProblemKind::NotFound,
                 detail,
@@ -10641,9 +10662,8 @@ impl ServerImpl {
             // Preserve the retryable 503 (handoff pause / leadership race) that
             // `update_job_core` propagates from the propose path, per
             // spec/jobs.yaml:291-292 — a transient election is not a 500 fault.
-            503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "Service unavailable",
-                503,
+            503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                ProblemKind::Unavailable,
                 detail,
             )),
             // Any other status (e.g. 502 when a peer is unreachable) has no
@@ -11274,9 +11294,8 @@ impl ServerImpl {
                     ))
                 }
                 ResolveIncidentOutcome::Unavailable(detail) => {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                        "Service unavailable",
-                        503,
+                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                        ProblemKind::Unavailable,
                         detail,
                     ))
                 }
@@ -11337,9 +11356,8 @@ impl ServerImpl {
                     ))
                 }
                 SetVariablesOutcome::Unavailable(detail) => {
-                    Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                        "Service unavailable",
-                        503,
+                    Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                        ProblemKind::Unavailable,
                         detail,
                     ))
                 }
@@ -13807,12 +13825,12 @@ impl ServerImpl {
             return Ok(match status {
                 204 => Resp::Status204_TheAd,
                 404 => Resp::Status404_TheAd(rejection(ProblemKind::NotFound, detail)),
-                400 => {
-                    Resp::Status400_TheProvidedDataIsNotValid(problem("Invalid data", 400, detail))
-                }
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                    "Service unavailable",
-                    503,
+                400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
+                    detail,
+                )),
+                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
                     detail,
                 )),
                 s => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
@@ -13980,11 +13998,9 @@ impl ServerImpl {
             // Preserve the owner's retryable 503 (handoff pause / leadership
             // race) so a non-leader gateway forwards it intact per
             // spec/jobs.yaml; only genuinely untyped errors fall to 500.
-            Ok(r) if r.status == 503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "Service unavailable",
-                503,
-                peer_detail(&r),
-            )),
+            Ok(r) if r.status == 503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(
+                rejection(ProblemKind::Unavailable, peer_detail(&r)),
+            ),
             // A re-forwarding owner (leadership change) whose own downstream
             // outcome is unknown answers 504: relay it intact, never as 500
             // (#2093 review).
@@ -14056,11 +14072,9 @@ impl ServerImpl {
             ),
             // Preserve the owner's retryable 503 (handoff pause / leadership
             // race) per spec/jobs.yaml; only untyped errors fall to 500.
-            Ok(r) if r.status == 503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "Service unavailable",
-                503,
-                peer_detail(&r),
-            )),
+            Ok(r) if r.status == 503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(
+                rejection(ProblemKind::Unavailable, peer_detail(&r)),
+            ),
             // A re-forwarding owner (leadership change) whose own downstream
             // outcome is unknown answers 504: relay it intact, never as 500
             // (#2093 review).
@@ -14139,11 +14153,9 @@ impl ServerImpl {
             }
             // Preserve the owner's retryable 503 (handoff pause / leadership
             // race) per spec/jobs.yaml; only untyped errors fall to 500.
-            Ok(r) if r.status == 503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "Service unavailable",
-                503,
-                peer_detail(&r),
-            )),
+            Ok(r) if r.status == 503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(
+                rejection(ProblemKind::Unavailable, peer_detail(&r)),
+            ),
             // A re-forwarding owner (leadership change) whose own downstream
             // outcome is unknown answers 504: relay it intact, never as 500
             // (#2093 review).
@@ -14548,21 +14560,20 @@ impl ServerImpl {
             ForwardCreateOutcome::Reject400(detail) => Resp::Status400_TheProvidedDataIsNotValid(
                 rejection(ProblemKind::InvalidArgument, detail),
             ),
+            ForwardCreateOutcome::Conflict409(detail) => forwarded_create_conflict(detail),
             // Without placement protection a peer never placement-sheds, so this
             // is only reached defensively; surface it as a retryable error.
             ForwardCreateOutcome::Shed(detail) | ForwardCreateOutcome::Unreachable(detail) => {
-                Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                    "Service unavailable",
-                    503,
+                Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
                     detail,
                 ))
             }
             // A retryable peer status (incl. a transport failure classified by
             // `PeerError::http_status`, #1931) stays retryable end to end.
             ForwardCreateOutcome::Error(503, detail) => {
-                Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                    "Service unavailable",
-                    503,
+                Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
                     detail,
                 ))
             }
@@ -14628,6 +14639,9 @@ impl ServerImpl {
                 }
             }
             Ok(r) if r.status == 400 => ForwardCreateOutcome::Reject400(peer_detail(&r)),
+            // A business-ID uniqueness conflict is deterministic: preserve the
+            // 409 end to end, never collapse it into a 500 (#1981 review).
+            Ok(r) if r.status == 409 => ForwardCreateOutcome::Conflict409(peer_detail(&r)),
             // The peer self-protected and shed this create back for rerouting
             // (ADR 0014): a 503 tagged with the placement-shed marker.
             Ok(r) if r.status == 503 => {
@@ -14751,10 +14765,12 @@ impl ServerImpl {
                         detail,
                     )));
                 }
+                ForwardCreateOutcome::Conflict409(detail) => {
+                    return Some(forwarded_create_conflict(detail));
+                }
                 ForwardCreateOutcome::Error(503, detail) => {
-                    return Some(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                        "Service unavailable",
-                        503,
+                    return Some(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                        ProblemKind::Unavailable,
                         detail,
                     )));
                 }
@@ -15650,9 +15666,8 @@ impl ServerImpl {
                 commit.wait().await;
                 Ok(Resp::Status204_TheDecisionInstanceIsMarkedForDeletion)
             }
-            Err((503, detail)) => Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "Service unavailable",
-                503,
+            Err((503, detail)) => Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                ProblemKind::Unavailable,
                 detail,
             ))),
             Err((_, detail)) => Ok(
@@ -17710,9 +17725,8 @@ impl ServerImpl {
                 409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
                     rejection(ProblemKind::InvalidState, detail),
                 ),
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                    "Service unavailable",
-                    503,
+                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
                     detail,
                 )),
                 504 => Resp::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(problem(
@@ -17812,9 +17826,8 @@ impl ServerImpl {
                 409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
                     rejection(ProblemKind::InvalidState, detail),
                 ),
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                    "Service unavailable",
-                    503,
+                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
                     detail,
                 )),
                 504 => Resp::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(problem(
@@ -18146,9 +18159,8 @@ impl ServerImpl {
                 409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
                     rejection(ProblemKind::InvalidState, detail),
                 ),
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                    "Service unavailable",
-                    503,
+                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
                     detail,
                 )),
                 504 => Resp::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(problem(
@@ -18244,9 +18256,8 @@ impl ServerImpl {
                 409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
                     rejection(ProblemKind::InvalidState, detail),
                 ),
-                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                    "Service unavailable",
-                    503,
+                503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
                     detail,
                 )),
                 504 => Resp::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(problem(
@@ -18730,9 +18741,8 @@ impl ServerImpl {
         };
         let failed = |status: u16, detail: String| match status {
             404 => Resp::Status404_TheDecisionIsNotFound(rejection(ProblemKind::NotFound, detail)),
-            503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "Service unavailable",
-                503,
+            503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                ProblemKind::Unavailable,
                 detail,
             )),
             _ => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
@@ -26833,11 +26843,7 @@ impl ServerImpl {
                     400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(ProblemKind::InvalidArgument,
                         detail,
                     )),
-                    503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                        "Service unavailable",
-                        503,
-                        detail,
-                    )),
+                    503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(ProblemKind::Unavailable, detail)),
                     _ => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Internal error", 500, detail),
                     ),
@@ -28487,6 +28493,9 @@ enum ForwardCreateOutcome {
     Created(models::CreateProcessInstanceResult),
     /// The peer rejected the request as invalid (400) — deterministic, no reroute.
     Reject400(String),
+    /// The peer rejected the create with a business-ID conflict (409) —
+    /// deterministic, no reroute.
+    Conflict409(String),
     /// The peer self-protected and shed this create for rerouting.
     Shed(String),
     /// The peer could not be reached (link/transport error) — reroute to another.
