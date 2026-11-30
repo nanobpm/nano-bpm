@@ -3008,6 +3008,34 @@ impl Journal {
                 }
                 keys
             }
+            // #2126 review: a name-routed trigger resumes its subscribers
+            // without job activation, so a subscriber (or an ancestor the
+            // completion cascades into) whose root variables are spilled
+            // must be restored first, or it advances — gateways, output
+            // mappings — against the empty spill placeholder. The recipient
+            // set is derived from the replicated subscription state, so
+            // every replica restores the same instances; an unreadable row
+            // rejects the command (fail closed) rather than advancing.
+            Command::BroadcastSignal { .. } | Command::CorrelateMessage { .. } => {
+                let mut keys = Vec::new();
+                for key in self.resident_trigger_instances(command) {
+                    let mut hops = BTreeSet::new();
+                    let mut cur = Some(key);
+                    while let Some(k) = cur {
+                        if !hops.insert(k) {
+                            break;
+                        }
+                        keys.push(k);
+                        cur = self
+                            .engine
+                            .state()
+                            .instances
+                            .get(&k)
+                            .and_then(|i| i.parent_process_instance_key);
+                    }
+                }
+                keys
+            }
             _ => return Ok(()),
         };
         for instance_key in instance_keys {
@@ -9047,6 +9075,85 @@ mod tests {
             .expect("new boundary subscription opened");
         assert_eq!(key, "k1", "correlation key evaluated against restored root");
         assert!(!journal.engine.is_variables_spilled(inst), "rehydrated");
+    }
+
+    /// #2126 review: a signal-boundary subscriber whose root variables are
+    /// spilled (a snapshot from a build that still spilled signal waiters)
+    /// is woken by a broadcast. No job activation happens, so the journal
+    /// must restore the spilled root BEFORE the broadcast advances it, or
+    /// the downstream gateway routes on missing variables.
+    #[test]
+    fn broadcast_restores_a_spilled_signal_subscribers_variables_before_advancing() {
+        use nanobpmn_engine_core::{Event, ProcessBuilder, Value};
+
+        let def = ProcessBuilder::new("sigroute")
+            .start_event("start")
+            .service_task("task", "work")
+            .signal_boundary_event("sb", "task", "go")
+            .exclusive_gateway("gw")
+            .end_event("end")
+            .end_event("end_a")
+            .service_task("after_b", "downstream")
+            .end_event("end_b")
+            .connect("start", "task")
+            .connect("task", "end")
+            .connect("sb", "gw")
+            .connect_when("gw", "end_a", "=route = \"a\"")
+            .connect_when("gw", "after_b", "=route = \"b\"")
+            .connect("after_b", "end_b")
+            .build()
+            .expect("valid");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_spill(Arc::clone(&store), 0);
+        let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("route".to_string(), Value::Str("b".into()));
+        let inst = journal
+            .apply_synced(Command::create_instance_with("sigroute", vars))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        // The spill sweep never sheds a signal waiter any more; shed it by
+        // hand exactly as the sweep would, to model a legacy spilled row.
+        journal.force_spill_scan();
+        assert!(!journal.engine.is_variables_spilled(inst), "guarded");
+        let payload = journal.engine.spill_variables(inst).expect("spillable");
+        store.put(inst, &payload).expect("row written");
+        assert!(journal.engine.is_variables_spilled(inst), "spilled");
+
+        let events = journal
+            .apply_synced(Command::BroadcastSignal {
+                signal_key: None,
+                signal_name: "go".into(),
+                variables: Default::default(),
+            })
+            .unwrap();
+        let ended: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                Event::ElementCompleted { element_id, .. } => Some(element_id.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(ended.iter().any(|e| e == "gw"), "gateway routed: {ended:?}");
+        assert!(!ended.iter().any(|e| e == "end_a"), "{ended:?}");
+        // Downstream: the worker on the routed branch sees the restored root.
+        let jobs = journal.activate_jobs("downstream", "w", 1, 60_000, 0);
+        assert_eq!(jobs.len(), 1, "routed onto the `route = b` branch");
+        assert_eq!(
+            jobs[0].variables.get("route"),
+            Some(&Value::Str("b".into())),
+            "variables present on the downstream job"
+        );
+        assert!(!journal.engine.is_variables_spilled(inst), "rehydrated");
+        let inst_state = journal.engine.instance(inst).expect("instance");
+        assert_eq!(
+            inst_state.variables.get("route"),
+            Some(&Value::Str("b".into())),
+            "variables present downstream"
+        );
     }
 
     #[test]
