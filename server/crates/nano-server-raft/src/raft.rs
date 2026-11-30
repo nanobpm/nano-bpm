@@ -5161,12 +5161,6 @@ impl RaftPartition {
     }
 }
 
-/// The set of Raft groups this node hosts, keyed by partition id. A node hosts a
-/// group for every partition it is a replica of; the falcon handler looks
-/// up the target partition here to feed it an inbound RPC, and the write path
-/// looks up the partition to propose through its leader. Empty by default — only
-/// populated when per-partition Raft is enabled — so the non-Raft path is
-/// untouched.
 /// Log marker a node writes when its FIRST Raft partition is registered
 /// ([`RaftRegistry::insert`] on an empty registry). The mixed-binary upgrade
 /// harness (#2116) orders it against [`FIRST_TICK_LOG`] in a restarted
@@ -5178,6 +5172,12 @@ pub const FIRST_REGISTRATION_LOG: &str = "raft registry: first partition registe
 /// asserts a Raft node's mid-bootstrap tick took the Raft path (#2054).
 pub const FIRST_TICK_LOG: &str = "clock tick: first tick";
 
+/// The set of Raft groups this node hosts, keyed by partition id. A node hosts a
+/// group for every partition it is a replica of; the falcon handler looks
+/// up the target partition here to feed it an inbound RPC, and the write path
+/// looks up the partition to propose through its leader. Empty by default — only
+/// populated when per-partition Raft is enabled — so the non-Raft path is
+/// untouched.
 #[derive(Default)]
 pub struct RaftRegistry {
     partitions: Mutex<BTreeMap<u64, Arc<RaftPartition>>>,
