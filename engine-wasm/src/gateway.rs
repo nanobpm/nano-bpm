@@ -860,7 +860,15 @@ impl TestEngine {
                 Ok(None)
             }
             Op::UpdateJob => {
-                let job_key = path_key("jobKey", param(0))?;
+                // As the server's `update_job_impl`: an unparseable key (e.g. a
+                // negative LongKey) is a missing job (404), and zero reaches
+                // the engine, which reports it missing.
+                let job_key = param(0).parse::<u64>().map_err(|_| {
+                    Problem::of(
+                        ProblemKind::NotFound,
+                        format!("Job with key '{}' not found", param(0)),
+                    )
+                })?;
                 let req = required_body::<models::JobUpdateRequest>(raw)?;
                 // A changeset may carry `retries`, `timeout`, both or neither;
                 // an explicit `null` leaves the attribute unchanged (as on the

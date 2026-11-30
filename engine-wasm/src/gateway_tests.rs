@@ -1077,6 +1077,19 @@ fn update_job_applies_the_changeset() {
     );
     assert_eq!(res.status, 404, "{}", res.body);
     assert_eq!(json_body(&res)["title"], "NOT_FOUND");
+
+    // Key boundaries match the server: a negative or zero key is a missing
+    // job (404), not a malformed request.
+    for key in ["-1", "0"] {
+        let res = call(
+            &mut eng,
+            "PATCH",
+            &format!("/v2/jobs/{key}"),
+            &json!({ "changeset": { "retries": 1 } }),
+        );
+        assert_eq!(res.status, 404, "key {key}: {}", res.body);
+        assert_eq!(json_body(&res)["title"], "NOT_FOUND");
+    }
 }
 
 /// #1957: `POST /messages/correlation` that matches no subscription is a 404
