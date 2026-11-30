@@ -1217,7 +1217,12 @@ fn call_activity_output_mapping_falls_back_to_call_activity_scope_chain() {
     let created = engine
         .apply_command(Command::create_instance_with(
             "orch",
-            vars(&[("orderId", Value::Int(42)), ("result", Value::Int(96))]),
+            vars(&[
+                ("orderId", Value::Int(42)),
+                ("result", Value::Int(96)),
+                // Same name as the child's binding: the child (99) must win.
+                ("childOnly", Value::Int(7)),
+            ]),
         ))
         .unwrap();
     let parent_key = parent_key_of(&created, "orch");
@@ -1228,10 +1233,11 @@ fn call_activity_output_mapping_falls_back_to_call_activity_scope_chain() {
         Some(&Value::Int(96)),
         "an unresolved child name falls through to the call activity's scope chain"
     );
-    // The child's variables still shadow the parent's on the overlay.
+    // The child's variables shadow the parent's same-named binding (7).
     assert_eq!(
         parent_var_after(&created, parent_key, "echoed"),
-        Some(&Value::Int(99))
+        Some(&Value::Int(99)),
+        "the child's binding must take precedence over the parent's"
     );
 }
 
