@@ -2733,6 +2733,206 @@ mod stranded_completion_net {
         assert!(engine.stranded_completion_candidates().is_empty());
     }
 
+    /// #2165: a legacy child (written by a binary without the net) that owns a
+    /// process-level message subscription — a message event sub-process armed
+    /// on the child's process scope — when its completion cascade was cut.
+    /// For every cut point in the cascade, the recovery must leave the tree
+    /// moving (child completed, parent released) with the subscription closed,
+    /// never stuck; and two replicas replaying the same log must emit the same
+    /// events and land on the same state.
+    fn esp_child(interrupting: bool) -> crate::model::ProcessDefinition {
+        ProcessBuilder::new("ic")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("ic_end")
+            .connect("s", "work")
+            .connect("work", "ic_end")
+            .event_sub_process(
+                "esp",
+                "esp_start",
+                crate::model::EventSubProcessTrigger::Message {
+                    message_name: "m".into(),
+                    correlation_key: "orderId".into(),
+                },
+                interrupting,
+            )
+            .start_event("esp_start")
+            .service_task("esp_work", "esp")
+            .end_event("esp_end")
+            .connect("esp_start", "esp_work")
+            .connect("esp_work", "esp_end")
+            .contained_in("esp_start", "esp")
+            .contained_in("esp_work", "esp")
+            .contained_in("esp_end", "esp")
+            .build()
+            .unwrap()
+    }
+
+    /// The child's history up to its job completion, plus that completion's
+    /// cascade (which closes the ESP subscription).
+    fn esp_history(interrupting: bool) -> (Vec<Event>, Vec<Event>, Key, Key) {
+        let (_, parent) = models();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        log.extend(
+            engine
+                .apply_command(Command::DeployProcess(esp_child(interrupting)))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::DeployProcess(parent))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::create_instance_with(
+                    "feature",
+                    vars(&[("orderId", Value::Int(7))]),
+                ))
+                .unwrap(),
+        );
+        let key_of = |engine: &Engine, id: &str| {
+            engine
+                .state
+                .instances
+                .values()
+                .find(|i| i.process_id == id)
+                .unwrap()
+                .key
+        };
+        let (child_key, parent_key) = (key_of(&engine, "ic"), key_of(&engine, "feature"));
+        assert_eq!(open_subscriptions(&engine, child_key), 1, "ESP armed");
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine
+            .state
+            .jobs
+            .values()
+            .find(|j| j.job_type == "work")
+            .unwrap()
+            .key;
+        let tail = engine.apply_command(Command::complete_job(job)).unwrap();
+        (log, tail, child_key, parent_key)
+    }
+
+    fn open_subscriptions(engine: &Engine, instance: Key) -> usize {
+        use crate::state::MessageSubscriptionState as S;
+        engine
+            .state
+            .message_subscriptions
+            .values()
+            .filter(|x| x.instance_key == instance && matches!(x.state, S::Open | S::Opening))
+            .count()
+    }
+
+    fn esp_cut_recovers(interrupting: bool) {
+        let (prefix, tail, child, parent) = esp_history(interrupting);
+        let mut stranded_cuts = 0;
+        for cut in 0..tail.len() {
+            let mut log = prefix.clone();
+            log.extend(tail.iter().take(cut + 1).cloned());
+            let mut leader = replayed(log.clone());
+            let mut follower = replayed(log);
+            // The net owns the child's completion cascade: cuts after the
+            // parent's call activity has left `implement` are parent-side
+            // flow cuts, outside this guard.
+            let parked = leader
+                .state
+                .instances
+                .get(&parent)
+                .is_some_and(|p| p.active.values().any(|id| id == "implement"));
+            if !parked {
+                break;
+            }
+            let candidates = leader.stranded_completion_candidates();
+            assert_eq!(
+                candidates,
+                follower.stranded_completion_candidates(),
+                "cut {cut}: replica-identical candidates"
+            );
+            if leader.is_completed(child)
+                && leader
+                    .pending_jobs()
+                    .iter()
+                    .any(|j| j.job_type == "after-job" && j.instance_key == parent)
+            {
+                // The cascade already went through: nothing to repair.
+                assert!(candidates.is_empty(), "cut {cut}: {candidates:?}");
+            } else if !candidates.is_empty() {
+                stranded_cuts += 1;
+                let cmd = Command::RecoverStrandedCompletions {
+                    instance_keys: candidates,
+                };
+                let a = leader.apply_command(cmd.clone()).unwrap();
+                let b = follower.apply_command(cmd).unwrap();
+                assert_eq!(a, b, "cut {cut}: replica-identical repair events");
+                assert!(leader.is_completed(child), "cut {cut}: child completed");
+                assert!(
+                    leader
+                        .pending_jobs()
+                        .iter()
+                        .any(|j| j.job_type == "after-job" && j.instance_key == parent),
+                    "cut {cut}: parent released"
+                );
+                assert!(leader.stranded_completion_candidates().is_empty());
+            } else {
+                // Not stranded: the replayed prefix keeps a pending
+                // activation/step that the normal path resumes. Never a
+                // child that is done yet keeps the parent parked.
+                assert!(
+                    !leader.is_completed(child),
+                    "cut {cut}: completed child left its parent parked"
+                );
+                continue;
+            }
+            assert_eq!(
+                open_subscriptions(&leader, child),
+                0,
+                "cut {cut}: ESP subscription closed with the child"
+            );
+            // A late message for the closed subscription starts nothing.
+            let late = leader
+                .apply_command(Command::CorrelateMessage {
+                    message_name: "m".into(),
+                    correlation_key: "7".into(),
+                    variables: Default::default(),
+                    business_id: None,
+                    message_key: None,
+                    time_to_live: None,
+                    message_id: None,
+                })
+                .unwrap();
+            assert!(
+                !late.iter().any(|e| matches!(e,
+                    Event::ElementActivated { instance_key, .. } if *instance_key == child)),
+                "cut {cut}: message reopened the completed child: {late:?}"
+            );
+            assert_eq!(
+                format!("{:?}", leader.state.instances.get(&child).map(|i| &i.state)),
+                format!(
+                    "{:?}",
+                    follower.state.instances.get(&child).map(|i| &i.state)
+                ),
+                "cut {cut}: replica-identical child state"
+            );
+        }
+        assert!(stranded_cuts >= 2, "both stranded shapes exercised");
+    }
+
+    #[test]
+    fn a_legacy_child_with_a_non_interrupting_message_esp_is_recovered() {
+        esp_cut_recovers(false);
+    }
+
+    #[test]
+    fn a_legacy_child_with_an_interrupting_message_esp_is_recovered() {
+        esp_cut_recovers(true);
+    }
+
     #[test]
     fn healthy_and_working_instances_are_never_candidates() {
         let (child, parent) = models();
