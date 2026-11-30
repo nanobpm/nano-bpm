@@ -3467,3 +3467,55 @@ fn late_gateway_delivery_is_released_by_the_ack_not_lost() {
         );
     }
 }
+
+/// A call activity torn down before its queued child activation takes its turn
+/// spawns no child (#2107) — and must leave no unjournaled key reservation
+/// behind: the live allocator has to equal the one journal replay rebuilds, or
+/// every later command mints different keys after a recovery.
+#[test]
+fn dropped_child_activation_keeps_live_and_replayed_allocators_equal() {
+    let orch = ProcessBuilder::new("orch")
+        .start_event("start")
+        .parallel_gateway("split")
+        .call_activity("c1", "await-payment")
+        .end_event("c1_end")
+        .terminate_end_event("stop")
+        .connect("start", "split")
+        .connect("split", "c1")
+        .connect("split", "stop")
+        .connect("c1", "c1_end")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    let mut journal = Vec::new();
+    journal.extend(
+        engine
+            .apply_command(Command::DeployProcess(process_with_message_catch()))
+            .unwrap(),
+    );
+    journal.extend(engine.apply_command(Command::DeployProcess(orch)).unwrap());
+    let created = engine
+        .apply_command_at(Command::create_instance("orch"), 2_000)
+        .unwrap();
+    assert_eq!(
+        created
+            .iter()
+            .filter(|e| matches!(e, Event::ProcessInstanceCreated { .. }))
+            .count(),
+        1,
+        "the torn-down call activity spawned no child: {created:?}"
+    );
+    journal.extend(created);
+    let mut replayed = Engine::replay(journal);
+    assert_eq!(
+        replayed.next_local, engine.next_local,
+        "live allocator ran ahead of its journal"
+    );
+    let next_live = engine
+        .apply_command_at(Command::create_instance("orch"), 3_000)
+        .unwrap();
+    let next_replayed = replayed
+        .apply_command_at(Command::create_instance("orch"), 3_000)
+        .unwrap();
+    assert_eq!(next_live, next_replayed);
+}

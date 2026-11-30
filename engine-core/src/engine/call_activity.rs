@@ -470,15 +470,16 @@ impl Engine {
                 Vec::new(),
             );
         };
-        let child_key = self.mint_key();
         // Zeebe parity (#2107): the child PROCESS activation is a queued
-        // follow-up, not inline — see [`Step::ActivateCalledProcess`].
+        // follow-up, not inline — see [`Step::ActivateCalledProcess`]. Its key
+        // is minted when that step runs, never here: a step the terminal-scope
+        // guard drops must not leave an unjournaled key reservation behind, or
+        // the live allocator runs ahead of the one journal replay rebuilds.
         (
             Vec::new(),
             vec![Step::ActivateCalledProcess {
                 instance_key: parent_instance,
                 call_element_instance_key: call_eik,
-                child_key,
                 process_id: called,
                 variables: child_seed,
                 process_definition_key,
