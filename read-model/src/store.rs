@@ -804,7 +804,28 @@ fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Instance-scoped dependent tables copied alongside a terminal
 /// `process_instances` row (keyed by `instance_key`).
-const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 3] = ["user_tasks", "variables", "decision_instances"];
+///
+/// `message_correlation_definitions` (#2144): a consumption-time definition
+/// snapshot is an immutable fact that a correlation history row on ANOTHER
+/// (message) shard still references after retention prunes the instance here.
+/// Without it, an archive recovery restores the instance (with its current,
+/// possibly post-migration definition) but not the snapshot, and search
+/// re-attributes the past correlation.
+const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 4] = [
+    "user_tasks",
+    "variables",
+    "decision_instances",
+    "message_correlation_definitions",
+];
+
+/// Version of the one-time terminal-archive backfill (stored as the value of
+/// the `terminal_archive_backfilled` meta key). Bump it whenever the archived
+/// table set ([`TERMINAL_ARCHIVE_DEP_TABLES`]) grows, so a store already
+/// backfilled under the smaller set re-runs the (idempotent, `INSERT OR
+/// IGNORE`) copy and archives the new table for previously completed
+/// instances. v1: #831 (`process_instances` + 3 deps); v2: #2144
+/// (`message_correlation_definitions`).
+const TERMINAL_ARCHIVE_BACKFILL_VERSION: i64 = 2;
 
 /// Attaches the terminal-audit archive database at `archive` to `conn` under the
 /// schema name `terminal_archive`. The filename is bound as a parameter so no
@@ -2837,7 +2858,7 @@ impl ReadStore {
             .optional()
             .unwrap_or(None)
             .unwrap_or(0);
-        if done != 0 {
+        if done >= TERMINAL_ARCHIVE_BACKFILL_VERSION {
             return;
         }
         let result = (|| -> rusqlite::Result<()> {
@@ -2869,9 +2890,9 @@ impl ReadStore {
             let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
             copy?;
             conn.execute(
-                "INSERT INTO meta (k, v) VALUES ('terminal_archive_backfilled', 1) \
+                "INSERT INTO meta (k, v) VALUES ('terminal_archive_backfilled', ?1) \
                  ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                [],
+                params![TERMINAL_ARCHIVE_BACKFILL_VERSION],
             )?;
             Ok(())
         })();
@@ -14647,6 +14668,133 @@ mod element_instance_tests {
     }
 
     #[test]
+    fn pruned_correlation_snapshot_is_restored_from_the_archive_across_shards() {
+        // #2144: the correlation history row of a cross-shard consumption lives
+        // on the message shard (B), its consumption-time definition snapshot on
+        // the instance shard (A). Retention pruning on A evicts the terminal
+        // instance with its snapshot; a later archive recovery restores the
+        // instance (post-migration definition) but must also restore the
+        // snapshot, or search re-attributes the past correlation to the
+        // migration target.
+        use nanobpmn_engine_core::MessageSubscriptionKind;
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("nanobpm-2144-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&base).unwrap();
+        let (sub_key, msg_key) = (7_000_001, 42);
+
+        // Shard A: the instance consumes, migrates, then completes.
+        let shard_a = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        shard_a
+            .export(&[&deploy(), &created(), &consumed(sub_key, msg_key)])
+            .unwrap();
+        let source = shard_a
+            .process_instance(INST)
+            .unwrap()
+            .process_definition_key;
+        let migration = migrate_to(600);
+        shard_a
+            .export(&migration.iter().collect::<Vec<_>>())
+            .unwrap();
+        shard_a
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: INST }])
+            .unwrap();
+
+        // Shard B: the message shard records the correlation history row.
+        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard_b
+            .export(&[
+                &Event::MessageSubscriptionCreated {
+                    subscription_key: sub_key,
+                    instance_key: INST,
+                    element_instance_key: TASK_EI,
+                    element_id: "await".to_string(),
+                    message_name: "OrderPlaced".to_string(),
+                    correlation_key: "A1".to_string(),
+                    kind: MessageSubscriptionKind::NonInterruptingBoundary {
+                        boundary_element_id: "b".to_string(),
+                    },
+                },
+                &Event::RemoteMessageCorrelation {
+                    subscription_key: sub_key,
+                    message_key: msg_key,
+                    instance_key: INST,
+                    element_instance_key: TASK_EI,
+                    element_id: "await".to_string(),
+                    kind: MessageSubscriptionKind::NonInterruptingBoundary {
+                        boundary_element_id: "b".to_string(),
+                    },
+                    variables: BTreeMap::new(),
+                    delivery_key: 0,
+                    ack_partition: None,
+                },
+            ])
+            .unwrap();
+        assert_eq!(shard_b.correlated_message_subscriptions().len(), 1);
+
+        // Prune on shard A: keep only a newer terminal instance.
+        let newer = Event::ProcessInstanceCreated {
+            instance_key: INST + 1_000,
+            process_id: "p".to_string(),
+            variables: BTreeMap::new(),
+            created_at: 2,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let done = Event::ProcessInstanceCompleted {
+            instance_key: INST + 1_000,
+        };
+        shard_a.export(&[&newer, &done]).unwrap();
+        assert!(shard_a.prune_terminal_instances(1, 0).unwrap() >= 1);
+        assert!(shard_a.process_instance(INST).is_none());
+        assert!(shard_a.message_correlation_definitions().is_empty());
+
+        // Archive recovery (below-floor reseed, #732/#831) of shard A; shard B
+        // keeps its correlation history row.
+        shard_a.reset_for_reseed().unwrap();
+        assert_eq!(shard_a.replay_terminal_archive().unwrap(), 2);
+
+        // The search join (server `search_correlated_message_subscriptions_impl`):
+        // the history row on B resolves its definition from A's snapshot, with
+        // the instance's current row only as the legacy fallback.
+        let shards = [&shard_a, &shard_b];
+        let snapshots: Vec<(Key, Key, String)> = shards
+            .iter()
+            .flat_map(|s| s.message_correlation_definitions())
+            .collect();
+        let rows: Vec<_> = shards
+            .iter()
+            .flat_map(|s| s.correlated_message_subscriptions())
+            .collect();
+        assert_eq!(rows.len(), 1, "the history row survives on shard B");
+        let current = shards
+            .iter()
+            .find_map(|s| s.process_instance(INST))
+            .expect("the archive restores the instance")
+            .process_definition_key;
+        assert_eq!(current, "600", "the restored instance is post-migration");
+        let reported = snapshots
+            .iter()
+            .find(|(m, s, _)| (*m, *s) == (rows[0].message_key, rows[0].subscription_key))
+            .map(|(_, _, d)| d.clone())
+            .unwrap_or(current);
+        assert_eq!(
+            reported, source,
+            "search reports the consumption-time definition after prune + recovery"
+        );
+
+        drop(shard_a);
+        drop(shard_b);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn retention_pruning_drops_correlation_definition_snapshots() {
         // #2045 review: both retention modes must evict an instance's
         // consumption-time snapshots with it, or they accumulate orphaned.
@@ -14694,6 +14842,79 @@ mod element_instance_tests {
                 "adaptive={adaptive}"
             );
         }
+    }
+
+    #[test]
+    fn upgrade_backfill_archives_snapshots_of_already_backfilled_stores() {
+        // #2144 review: a store backfilled by an older binary (marker = 1, before
+        // `message_correlation_definitions` was archived) must still archive the
+        // snapshots of instances that completed before the upgrade, or prune +
+        // archive recovery loses their consumption-time definition.
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-backfill-v2-{}-{}.sqlite",
+            std::process::id(),
+            n
+        ));
+        let archive = path.with_file_name(format!(
+            "{}.terminal-archive.sqlite",
+            path.file_stem().unwrap().to_string_lossy()
+        ));
+        let cleanup = |p: &std::path::Path| {
+            let _ = std::fs::remove_file(p);
+            let _ = std::fs::remove_file(p.with_extension("sqlite-wal"));
+            let _ = std::fs::remove_file(p.with_extension("sqlite-shm"));
+        };
+        cleanup(&path);
+        cleanup(&archive);
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export(&[
+                    &deploy(),
+                    &created(),
+                    &consumed(7_000_001, 42),
+                    &Event::ProcessInstanceCompleted { instance_key: INST },
+                ])
+                .unwrap();
+            // Simulate the pre-#2144 state: the snapshot never reached the
+            // archive, and the old binary's backfill marker is set.
+            let conn = store.conn.lock().unwrap();
+            super::attach_archive(&conn, &archive).unwrap();
+            conn.execute(
+                "DELETE FROM terminal_archive.message_correlation_definitions",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("DETACH DATABASE terminal_archive")
+                .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = 1 WHERE k = 'terminal_archive_backfilled'",
+                [],
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let expected = store.message_correlation_definitions();
+        assert_eq!(expected.len(), 1);
+        {
+            let mut conn = store.conn.lock().unwrap();
+            assert!(super::prune_oldest_terminal(&mut conn, 10).unwrap() >= 1);
+        }
+        assert!(store.message_correlation_definitions().is_empty());
+        store.reset().unwrap();
+        store.replay_terminal_archive().unwrap();
+        assert_eq!(
+            store.message_correlation_definitions(),
+            expected,
+            "upgrade backfill archived the pre-existing snapshot"
+        );
+        drop(store);
+        cleanup(&path);
+        cleanup(&archive);
     }
 
     #[test]
