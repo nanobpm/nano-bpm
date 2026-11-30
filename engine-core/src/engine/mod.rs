@@ -5491,10 +5491,18 @@ impl Engine {
             Command::BroadcastSignal {
                 signal_name,
                 variables,
+                signal_key,
             } => {
                 // Mint a signal key (returned to the host; carried on the
                 // SignalBroadcast event it restores the key generator on replay).
-                let signal_key = self.mint_key();
+                // A key pre-minted by another partition of the same broadcast
+                // (#2168) is reused, so the whole fan-out shares one identity;
+                // a foreign key never advances this partition's allocator (the
+                // replay fold is partition-scoped).
+                let signal_key = match signal_key {
+                    Some(k) => k,
+                    None => self.mint_key(),
+                };
                 self.emit(
                     &mut log,
                     Event::SignalBroadcast {

@@ -7097,6 +7097,7 @@ mod tests {
                 "signal",
                 |b| b.signal_intermediate_catch_event("wait", "sig"),
                 Command::BroadcastSignal {
+                    signal_key: None,
                     signal_name: "sig".into(),
                     variables: Default::default(),
                 },
@@ -7106,12 +7107,6 @@ mod tests {
             let mut reference: Option<Vec<Event>> = None;
             for mask in 0u8..8 {
                 let cold = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
-                // A COLD signal subscriber is not reachable at all yet: the
-                // cold index does not index signal subscriptions (separate
-                // gap, https://github.com/nanobpm/nano-bpm/issues/2126).
-                if name == "signal" && cold[0] {
-                    continue;
-                }
                 let [_, mid_def, top_def] = three_level_chain();
                 let leaf_def = wait(ProcessBuilder::new("lf").start_event("s"))
                     .end_event("lf_end")
@@ -7534,6 +7529,7 @@ mod tests {
             .apply_synced(Command::create_instance("sg"))
             .unwrap();
         let cast = Command::BroadcastSignal {
+            signal_key: None,
             signal_name: "go".into(),
             variables: BTreeMap::new(),
         };

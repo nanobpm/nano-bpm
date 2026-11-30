@@ -2043,3 +2043,46 @@ fn timer_hold_skips_one_instance_for_one_tick() {
     let _ = engine.trigger_timers(1_000);
     assert!(!armed(&engine, held), "the hold lasts one tick only");
 }
+
+/// #2168: a cluster broadcast applies one `BroadcastSignal` on every
+/// partition. A partition handed the broadcast's already-minted `signal_key`
+/// reuses it on every record (one broadcast, one identity); with no key it
+/// mints one.
+#[test]
+fn broadcast_signal_reuses_a_pre_minted_signal_key() {
+    let mut minting = Engine::with_partition(0);
+    let mut reusing = Engine::with_partition(1);
+    for engine in [&mut minting, &mut reusing] {
+        engine
+            .apply_command(Command::DeployProcess(process_with_signal_catch()))
+            .unwrap();
+        engine
+            .apply_command(Command::create_instance("await-signal"))
+            .unwrap();
+    }
+    let broadcast = |signal_key| Command::BroadcastSignal {
+        signal_name: "all-clear".into(),
+        variables: BTreeMap::new(),
+        signal_key,
+    };
+    let minted = minting.apply_command(broadcast(None)).unwrap();
+    let key = minted
+        .iter()
+        .find_map(|e| match e {
+            Event::SignalBroadcast { signal_key, .. } => Some(*signal_key),
+            _ => None,
+        })
+        .unwrap();
+
+    let reused = reusing.apply_command(broadcast(Some(key))).unwrap();
+    let keys: Vec<Key> = reused
+        .iter()
+        .filter_map(|e| match e {
+            Event::SignalBroadcast { signal_key, .. }
+            | Event::SignalCorrelated { signal_key, .. } => Some(*signal_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(keys.len(), 2, "one broadcast + one correlation: {reused:?}");
+    assert!(keys.iter().all(|k| *k == key), "{keys:?} != {key}");
+}

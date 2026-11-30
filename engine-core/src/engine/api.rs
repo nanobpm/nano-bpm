@@ -919,6 +919,7 @@ impl Engine {
     ) -> Vec<Event> {
         self.apply_command_at(
             Command::BroadcastSignal {
+                signal_key: None,
                 signal_name: signal_name.into(),
                 variables,
             },

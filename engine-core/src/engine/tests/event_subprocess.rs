@@ -528,6 +528,7 @@ fn fire(engine: &mut Engine, inst: Key, t: T, due: u64) -> Vec<Event> {
         T::Timer => engine.trigger_timers(due),
         T::Signal => engine
             .apply_command(Command::BroadcastSignal {
+                signal_key: None,
                 signal_name: "sig".into(),
                 variables: vars(&[("payload", Value::Int(42))]),
             })
@@ -871,6 +872,7 @@ fn boundary_interruption_of_the_host_disarms_event_subprocess_triggers() {
         );
         engine
             .apply_command(Command::BroadcastSignal {
+                signal_key: None,
                 signal_name: "kill".into(),
                 variables: BTreeMap::new(),
             })
@@ -1857,6 +1859,7 @@ fn one_signal_broadcast_seeds_every_concurrent_host_scopes_start_payload() {
     let (_inst, _) = start_xml(&mut engine, &esp_payload_xml(true, true, "", ""));
     let events = engine
         .apply_command(Command::BroadcastSignal {
+            signal_key: None,
             signal_name: "sig".into(),
             variables: vars(&[("payload", Value::Int(42))]),
         })

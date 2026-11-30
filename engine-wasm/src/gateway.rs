@@ -854,6 +854,7 @@ impl TestEngine {
             Op::BroadcastSignal => {
                 let req = required_body::<models::SignalBroadcastRequest>(raw)?;
                 let events = self.exec(Command::BroadcastSignal {
+                    signal_key: None,
                     signal_name: req.signal_name.clone(),
                     variables: variables(req.variables.as_ref()),
                 })?;

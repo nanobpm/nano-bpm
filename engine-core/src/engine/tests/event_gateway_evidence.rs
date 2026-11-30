@@ -422,6 +422,7 @@ fn one_broadcast_matching_two_gateway_catches_correlates_once() {
     let inst = run.create("cc", 1_000);
     let events = run.apply(
         Command::BroadcastSignal {
+            signal_key: None,
             signal_name: "go".into(),
             variables: BTreeMap::new(),
         },
