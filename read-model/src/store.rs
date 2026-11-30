@@ -1003,7 +1003,10 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
 /// (SQLite DDL is transactional): the outbox lives only in `meta`, so a crash
 /// between dropping `meta` and re-enqueuing would otherwise lose the durable
 /// deletion record and let archive replay restore deleted history.
-fn rebuild_schema_preserving_retractions(conn: &Connection) -> rusqlite::Result<()> {
+fn rebuild_schema_preserving_retractions(
+    conn: &Connection,
+    keep_correlation_snapshots: bool,
+) -> rusqlite::Result<()> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let body = (|| -> rusqlite::Result<()> {
         // A meta table that cannot be read (legacy/corrupt) has no outbox to keep.
@@ -1014,7 +1017,16 @@ fn rebuild_schema_preserving_retractions(conn: &Connection) -> rusqlite::Result<
         // another shard, so dropping it here would re-attribute that past
         // correlation to the instance's current, post-migration definition.
         // Unreadable (legacy/corrupt) tables have nothing to keep.
-        let snapshots = correlation_definition_snapshots(conn).unwrap_or_default();
+        //
+        // Only a rebuild that is NOT followed by a full journal replay keeps
+        // them: when the journal is replayed (store ahead of a truncated log),
+        // the replay is the source of truth and may reissue the same keys for a
+        // different consumption, which a stale first-write-wins row would shadow.
+        let snapshots = if keep_correlation_snapshots {
+            correlation_definition_snapshots(conn).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         restore_correlation_definition_snapshots(conn, &snapshots)?;
@@ -2489,7 +2501,7 @@ impl ReadStore {
                  version; rebuilding from scratch (live instances are recovered by the \
                  engine-snapshot reprojection, issue #732/#831)"
             );
-            rebuild_schema_preserving_retractions(conn)?;
+            rebuild_schema_preserving_retractions(conn, true)?;
             return Ok(());
         }
         // Stamp version monotonically (never downgrade a database written by a
@@ -2666,7 +2678,20 @@ impl ReadStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // #1948: a queued archive retraction survives the reset, so the archive
         // replay that typically follows still honours the deletion.
-        rebuild_schema_preserving_retractions(&conn)
+        // #2045: a replay-from-journal rebuild re-derives every correlation
+        // snapshot, so stale ones must not survive to shadow the replayed rows.
+        rebuild_schema_preserving_retractions(&conn, false)
+    }
+
+    /// Like [`ReadStore::reset`], but keeps the consumption-time correlation
+    /// definition snapshots (#2045). For the below-floor reseed (#732) only: the
+    /// engine snapshot it reseeds from cannot rebuild those immutable facts, and
+    /// no journal replay re-derives them. Never use it before a replay from the
+    /// journal start — see [`ReadStore::reset`].
+    pub fn reset_for_reseed(&self) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        rebuild_schema_preserving_retractions(&conn, true)
     }
 
     /// Projects a batch of consecutive journal `events` into the store in one
@@ -14529,8 +14554,49 @@ mod element_instance_tests {
             .unwrap();
         let before = store.message_correlation_definitions();
         assert_eq!(before.len(), 1);
-        store.reset().unwrap();
+        store.reset_for_reseed().unwrap();
         assert_eq!(store.message_correlation_definitions(), before);
+    }
+
+    #[test]
+    fn replay_reset_drops_correlation_snapshots_so_replayed_definition_wins() {
+        // #2045: `reset` precedes a full journal replay (store ahead of a
+        // truncated log). A truncated journal can reissue the same keys for a
+        // different consumption; a snapshot kept across the reset would win
+        // (first write wins) over the replayed one.
+        use nanobpmn_engine_core::MessageSubscriptionKind;
+        let store = ReadStore::open(None).unwrap();
+        let sub = Event::MessageSubscriptionCreated {
+            subscription_key: 4001,
+            instance_key: INST,
+            element_instance_key: TASK_EI,
+            element_id: "await".to_string(),
+            message_name: "OrderPlaced".to_string(),
+            correlation_key: "A1".to_string(),
+            kind: MessageSubscriptionKind::NonInterruptingBoundary {
+                boundary_element_id: "b".to_string(),
+            },
+        };
+        store
+            .export(&[&deploy(), &created(), &sub, &consumed(4001, 9)])
+            .unwrap();
+        // Plant a stale pre-truncation definition for the same keys.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE message_correlation_definitions SET process_definition_key = 'stale'",
+                [],
+            )
+            .unwrap();
+        }
+        store.reset().unwrap();
+        assert!(store.message_correlation_definitions().is_empty());
+        store
+            .export(&[&deploy(), &created(), &sub, &consumed(4001, 9)])
+            .unwrap();
+        let after = store.message_correlation_definitions();
+        assert_eq!(after.len(), 1);
+        assert_ne!(after[0].2, "stale");
     }
 
     #[test]
