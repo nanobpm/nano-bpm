@@ -478,67 +478,92 @@ fn mixed_version_replicas_converge_before_and_after_the_rollout() {
 /// itself is pinned by the storage test
 /// `stranded_repair_after_legacy_cold_eviction_preserves_output_on_every_replica`.
 ///
-/// Every replica, whatever the legacy binary spilled, must release the parent
-/// with the child's output (`result = 42`, replacing `legacy`) and agree byte
-/// for byte with the never-evicted reference.
+/// Every repairable stranded shape is covered, with the legacy spill both
+/// before and across an old-binary snapshot restart. Every replica, whatever
+/// the legacy binary spilled, must release the parent with the child's output
+/// preserved (`result = 42` replacing `legacy` when the call activity consumes
+/// it) and agree byte for byte with the never-evicted reference.
 #[test]
 fn repair_after_legacy_eviction_and_upgrade_preserves_child_output_on_every_replica() {
-    let h = history(Cut::ChildOnEndEvent, true);
+    for (cut, propagate) in CUTS {
+        legacy_eviction_then_upgrade(cut, propagate);
+    }
+}
+
+fn legacy_eviction_then_upgrade(cut: Cut, propagate: bool) {
+    let h = history(cut, propagate);
     let upgraded = leader_log(&h, true);
     let reference = replica_run(&h, &upgraded, false, false);
+    // The value the parent must hold once released: the child's output when
+    // the call activity consumes it, else the parent's own untouched value.
+    let expected = if propagate {
+        Value::Int(42)
+    } else {
+        Value::Str("legacy".into())
+    };
 
-    // Which instances the previous-release binary spilled before the upgrade.
-    let legacy_spills: [&[Key]; 4] = [&[], &[h.child], &[h.parent], &[h.child, h.parent]];
-    for spilled in legacy_spills {
-        // Old binary: evidence retained (the child sits on its end event),
-        // then evicted from the hot cache by the unpinned legacy spill.
-        let mut old = replica(&h);
-        let mut cold = Vec::new();
-        for &k in spilled {
-            let snapshot = old
-                .snapshot_instance_unpinned(k)
-                .unwrap_or_else(|| panic!("legacy spill of {k} ({spilled:?})"));
-            cold.push(serde_json::to_string(&snapshot).unwrap());
-        }
-        for &k in spilled {
-            assert!(
-                old.instance(k).is_none(),
-                "{k} still resident after legacy spill"
+    // Which instances the previous-release binary spilled before the upgrade,
+    // and whether the old binary restarted from its own snapshot after the
+    // spill (so the evidence crosses a legacy restart while cold).
+    // A completed child is not a live tree, so it never cold-spills: for the
+    // parked shape the legacy eviction is the parent's spill.
+    let legacy_spills: &[&[Key]] = match cut {
+        Cut::ChildCompletedParentParked => &[&[], &[h.parent]],
+        _ => &[&[], &[h.child], &[h.parent], &[h.child, h.parent]],
+    };
+    for &spilled in legacy_spills {
+        for legacy_restart in [false, true] {
+            let ctx = format!("{cut:?} spilled={spilled:?} legacy_restart={legacy_restart}");
+            // Old binary: evidence retained, then evicted from the hot cache
+            // by the unpinned legacy spill.
+            let mut old = replica(&h);
+            let mut cold = Vec::new();
+            for &k in spilled {
+                let snapshot = old
+                    .snapshot_instance_unpinned(k)
+                    .unwrap_or_else(|| panic!("{ctx}: legacy spill of {k}"));
+                cold.push(serde_json::to_string(&snapshot).unwrap());
+            }
+            for &k in spilled {
+                assert!(old.instance(k).is_none(), "{ctx}: {k} still resident");
+            }
+            if legacy_restart {
+                old = runner::load_snapshot(&runner::save_snapshot(&old).unwrap()).unwrap();
+            }
+
+            // Upgrade: the new binary boots from the old binary's snapshot
+            // and pages the cold trees back in before the durable repair.
+            let mut new = runner::load_snapshot(&runner::save_snapshot(&old).unwrap()).unwrap();
+            for json in cold {
+                new.rehydrate_instance(serde_json::from_str(&json).unwrap());
+            }
+            assert_eq!(
+                new.stranded_completion_candidates(),
+                vec![h.child],
+                "{ctx}: the legacy spill hid the evidence from the upgraded scan"
+            );
+
+            let entries = runner::read_corpus(upgraded.as_bytes()).unwrap();
+            let opts = runner::RunOptions {
+                state_every: 1,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            runner::run(&mut new, entries, &opts, &mut out).unwrap();
+            assert_eq!(
+                String::from_utf8(out).unwrap(),
+                reference,
+                "{ctx}: replica diverged after legacy eviction + upgrade"
+            );
+            assert!(parent_released(&new, h.parent), "{ctx}");
+            assert!(new.is_completed(h.child), "{ctx}");
+            assert_eq!(
+                new.instance(h.parent)
+                    .and_then(|i| i.variables.get("result").cloned()),
+                Some(expected.clone()),
+                "{ctx}: the repair dropped or rewrote the child's output"
             );
         }
-
-        // Upgrade: the new binary boots from the old binary's snapshot and
-        // pages the cold trees back in before the durable repair runs.
-        let mut new = runner::load_snapshot(&runner::save_snapshot(&old).unwrap()).unwrap();
-        for json in cold {
-            new.rehydrate_instance(serde_json::from_str(&json).unwrap());
-        }
-        assert_eq!(
-            new.stranded_completion_candidates(),
-            vec![h.child],
-            "{spilled:?}: the legacy spill hid the evidence from the upgraded scan"
-        );
-
-        let entries = runner::read_corpus(upgraded.as_bytes()).unwrap();
-        let opts = runner::RunOptions {
-            state_every: 1,
-            ..Default::default()
-        };
-        let mut out = Vec::new();
-        runner::run(&mut new, entries, &opts, &mut out).unwrap();
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            reference,
-            "{spilled:?}: replica diverged after legacy eviction + upgrade"
-        );
-        assert!(parent_released(&new, h.parent), "{spilled:?}");
-        assert!(new.is_completed(h.child), "{spilled:?}");
-        assert_eq!(
-            new.instance(h.parent)
-                .and_then(|i| i.variables.get("result").cloned()),
-            Some(Value::Int(42)),
-            "{spilled:?}: the repair dropped the child's output"
-        );
     }
 }
 
