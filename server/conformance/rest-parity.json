@@ -101,12 +101,7 @@
       "body": "",
       "status": 404,
       "instancesAfter": 0,
-      "compare": [],
-      "titleGap": {
-        "issue": "https://github.com/nanobpm/nano-bpm/issues/2026",
-        "native": "Job not found",
-        "wasm": "NOT_FOUND"
-      }
+      "compare": []
     },
     {
       "name": "complete-job-body-text-plain",

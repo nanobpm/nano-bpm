@@ -80,6 +80,7 @@ pub(crate) use nano_server_storage::varspill;
 pub(crate) use nano_server_storage::varstore;
 use nanobpm_gateway_rest::{apis, models, types};
 use nanobpmn_engine_core as agent_model;
+use nanobpmn_engine_core::ProblemKind;
 use nanobpmn_engine_core::bpmn::parse_bpmn;
 use nanobpmn_engine_core::{
     ActivatedJob, AdHocActivateElement, AdHocJobResult, Command, EngineError, Event, IncidentKind,
@@ -967,9 +968,8 @@ fn cluster_variable_metadata(
     let metadata = metadata.clone().unwrap_or_default();
     let size = serde_json::to_vec(&metadata).map_or(usize::MAX, |b| b.len());
     if size > CLUSTER_VARIABLE_MAX_METADATA_BYTES {
-        return Err(problem(
-            "INVALID_ARGUMENT",
-            400,
+        return Err(rejection(
+            ProblemKind::InvalidArgument,
             format!(
                 "The provided metadata exceeds the maximum serialized size of \
                  {CLUSTER_VARIABLE_MAX_METADATA_BYTES} bytes"
@@ -1006,9 +1006,8 @@ impl ServerImpl {
                 cluster_variable_result(&stored),
             )),
             Err((409, _)) => Ok(Resp::Status409_AClusterVariableWithThisNameAlreadyExists(
-                problem(
-                    "ALREADY_EXISTS",
-                    409,
+                rejection(
+                    ProblemKind::AlreadyExists,
                     format!(
                         "A global cluster variable named '{}' already exists.",
                         body.name
@@ -1047,9 +1046,8 @@ impl ServerImpl {
             )),
             Err((409, _)) => Ok(
                 Resp::Status409_AClusterVariableWithThisNameAlreadyExistsForTheGivenTenant(
-                    problem(
-                        "ALREADY_EXISTS",
-                        409,
+                    rejection(
+                        ProblemKind::AlreadyExists,
                         format!(
                             "A cluster variable named '{}' already exists for tenant '{tenant}'.",
                             body.name
@@ -1085,9 +1083,8 @@ impl ServerImpl {
             Ok(stored) => Ok(Resp::Status200_ClusterVariableUpdatedSuccessfully(
                 cluster_variable_result(&stored),
             )),
-            Err((404, _)) => Ok(Resp::Status404_ClusterVariableNotFound(problem(
-                "Cluster variable not found",
-                404,
+            Err((404, _)) => Ok(Resp::Status404_ClusterVariableNotFound(rejection(
+                ProblemKind::NotFound,
                 format!("No global cluster variable named '{}'.", path_params.name),
             ))),
             Err(e) => Ok(
@@ -1120,9 +1117,8 @@ impl ServerImpl {
             Ok(stored) => Ok(Resp::Status200_ClusterVariableUpdatedSuccessfully(
                 cluster_variable_result(&stored),
             )),
-            Err((404, _)) => Ok(Resp::Status404_ClusterVariableNotFound(problem(
-                "Cluster variable not found",
-                404,
+            Err((404, _)) => Ok(Resp::Status404_ClusterVariableNotFound(rejection(
+                ProblemKind::NotFound,
                 format!(
                     "No cluster variable named '{}' for tenant '{tenant}'.",
                     path_params.name
@@ -1147,9 +1143,8 @@ impl ServerImpl {
             Some(v) => Ok(Resp::Status200_ClusterVariableFound(
                 cluster_variable_result(&v),
             )),
-            None => Ok(Resp::Status404_ClusterVariableNotFound(problem(
-                "Cluster variable not found",
-                404,
+            None => Ok(Resp::Status404_ClusterVariableNotFound(rejection(
+                ProblemKind::NotFound,
                 format!("No global cluster variable named '{}'.", path_params.name),
             ))),
         }
@@ -1170,9 +1165,8 @@ impl ServerImpl {
             Some(v) => Ok(Resp::Status200_ClusterVariableFound(
                 cluster_variable_result(&v),
             )),
-            None => Ok(Resp::Status404_ClusterVariableNotFound(problem(
-                "Cluster variable not found",
-                404,
+            None => Ok(Resp::Status404_ClusterVariableNotFound(rejection(
+                ProblemKind::NotFound,
                 format!(
                     "No cluster variable named '{}' for tenant '{tenant}'.",
                     path_params.name
@@ -1190,9 +1184,8 @@ impl ServerImpl {
         use apis::cluster_variable::DeleteGlobalClusterVariableResponse as Resp;
         match self.cluster_variable_delete(None, &path_params.name).await {
             Ok(()) => Ok(Resp::Status204_ClusterVariableDeletedSuccessfully),
-            Err((404, _)) => Ok(Resp::Status404_ClusterVariableNotFound(problem(
-                "Cluster variable not found",
-                404,
+            Err((404, _)) => Ok(Resp::Status404_ClusterVariableNotFound(rejection(
+                ProblemKind::NotFound,
                 format!("No global cluster variable named '{}'.", path_params.name),
             ))),
             Err(e) => Ok(
@@ -1216,9 +1209,8 @@ impl ServerImpl {
             .await
         {
             Ok(()) => Ok(Resp::Status204_ClusterVariableDeletedSuccessfully),
-            Err((404, _)) => Ok(Resp::Status404_ClusterVariableNotFound(problem(
-                "Cluster variable not found",
-                404,
+            Err((404, _)) => Ok(Resp::Status404_ClusterVariableNotFound(rejection(
+                ProblemKind::NotFound,
                 format!(
                     "No cluster variable named '{}' for tenant '{tenant}'.",
                     path_params.name
@@ -6246,6 +6238,13 @@ fn problem(title: &str, status: u16, detail: String) -> models::ProblemDetail {
     models::ProblemDetail::new(title.to_string(), status, detail, String::new())
 }
 
+/// A ProblemDetail for an engine rejection of class `kind`: status and title
+/// are derived from the shared engine-core mapping (#1937, #2026), never a
+/// per-endpoint literal, so native and wasm titles cannot drift.
+fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
+    problem(kind.title(), kind.status(), detail)
+}
+
 /// Builds the `ProblemDetail` for a **deployment** rejection with Zeebe/C8
 /// parity (Magikcraft/nano-bpm#793).
 ///
@@ -8838,9 +8837,8 @@ impl ServerImpl {
         let instance_key: u64 = match path_params.process_instance_key.parse() {
             Ok(k) => k,
             Err(_) => {
-                return Ok(Resp::Status404_TheProcessInstanceIsNotFound(problem(
-                    "Process instance not found",
-                    404,
+                return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!(
                         "Process instance key '{}' is not a valid key.",
                         path_params.process_instance_key
@@ -8859,9 +8857,8 @@ impl ServerImpl {
         Ok(match outcome {
             CancelInstanceOutcome::Canceled => Resp::Status204_TheProcessInstanceIsCanceled,
             CancelInstanceOutcome::NotFound(detail) => {
-                Resp::Status404_TheProcessInstanceIsNotFound(problem(
-                    "Process instance not found",
-                    404,
+                Resp::Status404_TheProcessInstanceIsNotFound(rejection(
+                    ProblemKind::NotFound,
                     detail,
                 ))
             }
@@ -8892,9 +8889,8 @@ impl ServerImpl {
     ) -> Result<apis::process_instance::DeleteProcessInstanceResponse, ()> {
         use apis::process_instance::DeleteProcessInstanceResponse as Resp;
         let Ok(instance_key) = path_params.process_instance_key.parse::<u64>() else {
-            return Ok(Resp::Status404_TheProcessInstanceIsNotFound(problem(
-                "Process instance not found",
-                404,
+            return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
+                ProblemKind::NotFound,
                 format!(
                     "Process instance key '{}' is not a valid key.",
                     path_params.process_instance_key
@@ -8910,13 +8906,11 @@ impl ServerImpl {
                 TransitionInstanceOutcome::Ok => Resp::Status204_TheProcessInstanceIsMarkedForDeletion,
                 TransitionInstanceOutcome::Conflict(d) => {
                     Resp::Status409_TheProcessInstanceIsNotInACompletedOrTerminatedStateAndCannotBeDeleted(
-                        problem("Invalid state", 409, d),
+                        rejection(ProblemKind::InvalidState, d),
                     )
                 }
                 TransitionInstanceOutcome::NotFound(d) => {
-                    Resp::Status404_TheProcessInstanceIsNotFound(problem(
-                        "Process instance not found",
-                        404,
+                    Resp::Status404_TheProcessInstanceIsNotFound(rejection(ProblemKind::NotFound,
                         d,
                     ))
                 }
@@ -9112,13 +9106,12 @@ impl ServerImpl {
             TransitionInstanceOutcome::Ok => Resp::Status204_TheProcessInstanceIsSuspended,
             TransitionInstanceOutcome::Conflict(detail) => {
                 Resp::Status409_TheProcessInstanceIsNotInTheACTIVEStateAndCannotBeSuspended(
-                    problem("Invalid transition", 409, detail),
+                    rejection(ProblemKind::InvalidState, detail),
                 )
             }
             TransitionInstanceOutcome::NotFound(detail) => {
-                Resp::Status404_TheProcessInstanceIsNotFound(problem(
-                    "Process instance not found",
-                    404,
+                Resp::Status404_TheProcessInstanceIsNotFound(rejection(
+                    ProblemKind::NotFound,
                     detail,
                 ))
             }
@@ -9171,13 +9164,12 @@ impl ServerImpl {
             TransitionInstanceOutcome::Ok => Resp::Status204_TheProcessInstanceIsResumed,
             TransitionInstanceOutcome::Conflict(detail) => {
                 Resp::Status409_TheProcessInstanceIsNotInTheSUSPENDEDStateAndCannotBeResumed(
-                    problem("Invalid transition", 409, detail),
+                    rejection(ProblemKind::InvalidState, detail),
                 )
             }
             TransitionInstanceOutcome::NotFound(detail) => {
-                Resp::Status404_TheProcessInstanceIsNotFound(problem(
-                    "Process instance not found",
-                    404,
+                Resp::Status404_TheProcessInstanceIsNotFound(rejection(
+                    ProblemKind::NotFound,
                     detail,
                 ))
             }
@@ -9208,9 +9200,8 @@ impl ServerImpl {
         let instance_key: u64 = match path_params.process_instance_key.parse() {
             Ok(k) => k,
             Err(_) => {
-                return Ok(Resp::Status404_TheProcessInstanceIsNotFound(problem(
-                    "Process instance not found",
-                    404,
+                return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!(
                         "Process instance key '{}' is not a valid key.",
                         path_params.process_instance_key
@@ -9228,9 +9219,8 @@ impl ServerImpl {
             // reserves 404 for well-formed keys that don't resolve. Shared
             // with the intra-cluster frame handler so the two cannot drift.
             Err((_status, detail)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "Invalid migration",
-                    400,
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
                     detail,
                 )));
             }
@@ -9253,9 +9243,8 @@ impl ServerImpl {
             {
                 MigrateInstanceOutcome::Migrated => Resp::Status204_TheProcessInstanceIsMigrated,
                 MigrateInstanceOutcome::BadRequest(detail) => {
-                    Resp::Status400_TheProvidedDataIsNotValid(problem(
-                        "Invalid migration",
-                        400,
+                    Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
                         detail,
                     ))
                 }
@@ -9266,12 +9255,14 @@ impl ServerImpl {
                     // title and let `detail` name the specific resource, rather
                     // than hard-coding "Process instance not found" (misleading
                     // when the target definition is what's missing).
-                    Resp::Status404_TheProcessInstanceIsNotFound(problem("Not found", 404, detail))
+                    Resp::Status404_TheProcessInstanceIsNotFound(rejection(
+                        ProblemKind::NotFound,
+                        detail,
+                    ))
                 }
                 MigrateInstanceOutcome::Conflict(detail) => {
-                    Resp::Status409_TheProcessInstanceMigrationFailed(problem(
-                        "Migration failed",
-                        409,
+                    Resp::Status409_TheProcessInstanceMigrationFailed(rejection(
+                        ProblemKind::InvalidState,
                         detail,
                     ))
                 }
@@ -9303,9 +9294,8 @@ impl ServerImpl {
         let instance_key: u64 = match path_params.process_instance_key.parse() {
             Ok(k) => k,
             Err(_) => {
-                return Ok(Resp::Status404_TheProcessInstanceIsNotFound(problem(
-                    "Process instance not found",
-                    404,
+                return Ok(Resp::Status404_TheProcessInstanceIsNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!(
                         "Process instance key '{}' is not a valid key.",
                         path_params.process_instance_key
@@ -9317,9 +9307,8 @@ impl ServerImpl {
         let instructions = match modify_instructions_from_rest(body) {
             Ok(i) => i,
             Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "Invalid modification",
-                    400,
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
                     detail,
                 )));
             }
@@ -9329,25 +9318,21 @@ impl ServerImpl {
             match self.modify_instance_core(instance_key, instructions).await {
                 ModifyInstanceOutcome::Modified => Resp::Status204_TheProcessInstanceIsModified,
                 ModifyInstanceOutcome::BadRequest(detail) => {
-                    Resp::Status400_TheProvidedDataIsNotValid(problem(
-                        "Invalid modification",
-                        400,
+                    Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
                         detail,
                     ))
                 }
                 ModifyInstanceOutcome::NotFound(detail) => {
-                    Resp::Status404_TheProcessInstanceIsNotFound(problem(
-                        "Process instance not found",
-                        404,
+                    Resp::Status404_TheProcessInstanceIsNotFound(rejection(
+                        ProblemKind::NotFound,
                         detail,
                     ))
                 }
                 ModifyInstanceOutcome::Conflict(detail) => {
-                    Resp::Status409_TheProcessInstanceIsNotInAStateThatAllowsModification(problem(
-                        "Invalid state",
-                        409,
-                        detail,
-                    ))
+                    Resp::Status409_TheProcessInstanceIsNotInAStateThatAllowsModification(
+                        rejection(ProblemKind::InvalidState, detail),
+                    )
                 }
                 ModifyInstanceOutcome::Unavailable(detail) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
@@ -9393,9 +9378,8 @@ impl ServerImpl {
         let job_key: u64 = match path_params.job_key.parse() {
             Ok(k) => k,
             Err(_) => {
-                return Ok(Resp::Status404_TheJobWithTheGivenKeyWasNotFound(problem(
-                    "Job not found",
-                    404,
+                return Ok(Resp::Status404_TheJobWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("Job key '{}' is not a valid key.", path_params.job_key),
                 )));
             }
@@ -9499,18 +9483,16 @@ impl ServerImpl {
                         Resp::Status204_TheJobWasCompletedSuccessfully
                     }
                     Err((404, detail)) => Resp::Status404_TheJobWithTheGivenKeyWasNotFound(
-                        problem("Job not found", 404, detail),
+                        rejection(ProblemKind::NotFound, detail),
                     ),
                     Err((409, detail)) => {
-                        Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                            "Job command rejected",
-                            409,
+                        Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                            ProblemKind::InvalidState,
                             detail,
                         ))
                     }
-                    Err((400, detail)) => Resp::Status400_TheProvidedDataIsNotValid(problem(
-                        "Invalid job completion",
-                        400,
+                    Err((400, detail)) => Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
                         detail,
                     )),
                     // Preserve the retryable 503 (handoff pause / leadership race)
@@ -9577,16 +9559,14 @@ impl ServerImpl {
                 Ok(Resp::Status204_TheJobWasCompletedSuccessfully)
             }
             Err(EngineError::JobNotFound { job_key }) => {
-                Ok(Resp::Status404_TheJobWithTheGivenKeyWasNotFound(problem(
-                    "Job not found",
-                    404,
+                Ok(Resp::Status404_TheJobWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No job with key {job_key}."),
                 )))
             }
             Err(EngineError::JobNotActive { job_key }) => Ok(
-                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                    "Job not active",
-                    409,
+                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                    ProblemKind::InvalidState,
                     format!("Job {job_key} is not active and cannot be completed."),
                 )),
             ),
@@ -9594,26 +9574,23 @@ impl ServerImpl {
                 EngineError::JobNotActivated { job_key }
                 | EngineError::JobLeaseMismatch { job_key },
             ) => Ok(
-                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                    "Job not activated",
-                    409,
+                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                    ProblemKind::InvalidState,
                     format!("Job {job_key} has not been activated and cannot be completed."),
                 )),
             ),
             Err(EngineError::AdHocUnknownElement {
                 instance_key,
                 element_id,
-            }) => Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                "Unknown ad-hoc element",
-                400,
+            }) => Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
                 format!(
                     "Ad-hoc sub-process in instance {instance_key} has no activatable element with id '{element_id}'."
                 ),
             ))),
             Err(EngineError::AdHocActivateWithCompletion { job_key }) => {
-                Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "Contradictory ad-hoc completion",
-                    400,
+                Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
                     format!(
                         "Ad-hoc agent job {job_key} cannot both assert the completion condition is fulfilled and activate elements."
                     ),
@@ -9627,7 +9604,7 @@ impl ServerImpl {
                         e.to_string(),
                     )),
                     Some(_) => Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(
-                        problem("Business id assignment rejected", 409, e.to_string()),
+                        rejection(ProblemKind::InvalidState, e.to_string()),
                     ),
                     None => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Internal error", 500, e.to_string()),
@@ -9663,11 +9640,12 @@ impl ServerImpl {
         let job_key: u64 = match path_params.job_key.parse() {
             Ok(k) => k,
             Err(_) => {
-                return Ok(Resp::Status404_TheJobWithTheGivenJobKeyIsNotFound(problem(
-                    "Job not found",
-                    404,
-                    format!("Job key '{}' is not a valid key.", path_params.job_key),
-                )));
+                return Ok(Resp::Status404_TheJobWithTheGivenJobKeyIsNotFound(
+                    rejection(
+                        ProblemKind::NotFound,
+                        format!("Job key '{}' is not a valid key.", path_params.job_key),
+                    ),
+                ));
             }
         };
 
@@ -9719,10 +9697,10 @@ impl ServerImpl {
                         Resp::Status204_TheJobIsFailed
                     }
                     Err((404, detail)) => Resp::Status404_TheJobWithTheGivenJobKeyIsNotFound(
-                        problem("Job not found", 404, detail),
+                        rejection(ProblemKind::NotFound, detail),
                     ),
                     Err((409, detail)) => Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongState(
-                        problem("Job command rejected", 409, detail),
+                        rejection(ProblemKind::InvalidState, detail),
                     ),
                     // Preserve the retryable 503 (handoff pause / leadership race)
                     // per spec/jobs.yaml; only genuinely untyped errors fall to 500.
@@ -9785,16 +9763,13 @@ impl ServerImpl {
                 Ok(Resp::Status204_TheJobIsFailed)
             }
             Err(EngineError::JobNotFound { job_key }) => {
-                Ok(Resp::Status404_TheJobWithTheGivenJobKeyIsNotFound(problem(
-                    "Job not found",
-                    404,
-                    format!("No job with key {job_key}."),
-                )))
+                Ok(Resp::Status404_TheJobWithTheGivenJobKeyIsNotFound(
+                    rejection(ProblemKind::NotFound, format!("No job with key {job_key}.")),
+                ))
             }
             Err(EngineError::JobNotActive { job_key }) => Ok(
-                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongState(problem(
-                    "Job in wrong state",
-                    409,
+                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongState(rejection(
+                    ProblemKind::InvalidState,
                     format!("Job {job_key} cannot be failed in its current state."),
                 )),
             ),
@@ -9802,9 +9777,8 @@ impl ServerImpl {
                 EngineError::JobNotActivated { job_key }
                 | EngineError::JobLeaseMismatch { job_key },
             ) => Ok(Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongState(
-                problem(
-                    "Job not activated",
-                    409,
+                rejection(
+                    ProblemKind::InvalidState,
                     format!("Job {job_key} has not been activated and cannot be failed."),
                 ),
             )),
@@ -9842,9 +9816,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(
-                    Resp::Status404_TheJobWithTheGivenKeyWasNotFoundOrIsNotActivated(problem(
-                        "Job not found",
-                        404,
+                    Resp::Status404_TheJobWithTheGivenKeyWasNotFoundOrIsNotActivated(rejection(
+                        ProblemKind::NotFound,
                         format!("Job key '{}' is not a valid key.", path_params.job_key),
                     )),
                 );
@@ -9915,16 +9888,14 @@ impl ServerImpl {
                         Resp::Status204_AnErrorIsThrownForTheJob
                     }
                     Err((404, detail)) => {
-                        Resp::Status404_TheJobWithTheGivenKeyWasNotFoundOrIsNotActivated(problem(
-                            "Job not found",
-                            404,
+                        Resp::Status404_TheJobWithTheGivenKeyWasNotFoundOrIsNotActivated(rejection(
+                            ProblemKind::NotFound,
                             detail,
                         ))
                     }
                     Err((409, detail)) => {
-                        Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                            "Job command rejected",
-                            409,
+                        Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                            ProblemKind::InvalidState,
                             detail,
                         ))
                     }
@@ -9988,30 +9959,26 @@ impl ServerImpl {
                 Ok(Resp::Status204_AnErrorIsThrownForTheJob)
             }
             Err(EngineError::JobNotFound { job_key }) => Ok(
-                Resp::Status404_TheJobWithTheGivenKeyWasNotFoundOrIsNotActivated(problem(
-                    "Job not found",
-                    404,
+                Resp::Status404_TheJobWithTheGivenKeyWasNotFoundOrIsNotActivated(rejection(
+                    ProblemKind::NotFound,
                     format!("No job with key {job_key}."),
                 )),
             ),
             Err(e @ EngineError::JobLeaseMismatch { .. }) => Ok(
-                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                    "Job lease invalid",
-                    409,
+                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                    ProblemKind::InvalidState,
                     e.to_string(),
                 )),
             ),
             Err(EngineError::JobNotActivated { job_key }) => Ok(
-                Resp::Status404_TheJobWithTheGivenKeyWasNotFoundOrIsNotActivated(problem(
-                    "Job not activated",
-                    404,
+                Resp::Status404_TheJobWithTheGivenKeyWasNotFoundOrIsNotActivated(rejection(
+                    ProblemKind::NotFound,
                     format!("Job {job_key} has not been activated and cannot throw an error."),
                 )),
             ),
             Err(EngineError::JobNotActive { job_key }) => Ok(
-                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                    "Job in wrong state",
-                    409,
+                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                    ProblemKind::InvalidState,
                     format!("Job {job_key} is not active and cannot throw an error."),
                 )),
             ),
@@ -10528,9 +10495,8 @@ impl ServerImpl {
         let job_key: u64 = match path_params.job_key.parse() {
             Ok(k) => k,
             Err(_) => {
-                return Ok(Resp::Status404_TheJobWithTheJobKeyIsNotFound(problem(
-                    "Job not found",
-                    404,
+                return Ok(Resp::Status404_TheJobWithTheJobKeyIsNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("Job key '{}' is not a valid key.", path_params.job_key),
                 )));
             }
@@ -10556,12 +10522,12 @@ impl ServerImpl {
         // response variant, shared by the local and forwarded paths.
         let to_resp = |status: u16, detail: String| match status {
             400 => Resp::Status400_TheProvidedDataIsNotValid(problem("Invalid data", 400, detail)),
-            404 => {
-                Resp::Status404_TheJobWithTheJobKeyIsNotFound(problem("Job not found", 404, detail))
-            }
-            409 => Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                "Job in wrong state",
-                409,
+            404 => Resp::Status404_TheJobWithTheJobKeyIsNotFound(rejection(
+                ProblemKind::NotFound,
+                detail,
+            )),
+            409 => Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                ProblemKind::InvalidState,
                 detail,
             )),
             // Preserve the retryable 503 (handoff pause / leadership race) that
@@ -11168,9 +11134,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(Resp::Status404_TheIncidentWithTheIncidentKeyIsNotFound(
-                    problem(
-                        "Incident not found",
-                        404,
+                    rejection(
+                        ProblemKind::NotFound,
                         format!(
                             "Incident key '{}' is not a valid key.",
                             path_params.incident_key
@@ -11189,16 +11154,14 @@ impl ServerImpl {
             {
                 ResolveIncidentOutcome::Resolved => Resp::Status204_TheIncidentIsMarkedAsResolved,
                 ResolveIncidentOutcome::NotFound(detail) => {
-                    Resp::Status404_TheIncidentWithTheIncidentKeyIsNotFound(problem(
-                        "Incident not found",
-                        404,
+                    Resp::Status404_TheIncidentWithTheIncidentKeyIsNotFound(rejection(
+                        ProblemKind::NotFound,
                         detail,
                     ))
                 }
                 ResolveIncidentOutcome::NotResolvable(detail) => {
-                    Resp::Status409_TheIncidentCannotBeResolvedDueToAnInvalidState(problem(
-                        "Incident not resolvable",
-                        409,
+                    Resp::Status409_TheIncidentCannotBeResolvedDueToAnInvalidState(rejection(
+                        ProblemKind::InvalidState,
                         detail,
                     ))
                 }
@@ -11260,9 +11223,8 @@ impl ServerImpl {
             {
                 SetVariablesOutcome::Updated => Resp::Status204_TheVariablesWereUpdated,
                 SetVariablesOutcome::ScopeNotFound(detail) => {
-                    Resp::Status400_TheProvidedDataIsNotValid(problem(
-                        "Scope not found",
-                        400,
+                    Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
                         detail,
                     ))
                 }
@@ -11294,9 +11256,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(
-                    Resp::Status404_TheProcessInstanceWithTheGivenKeyWasNotFound(problem(
-                        "Process instance not found",
-                        404,
+                    Resp::Status404_TheProcessInstanceWithTheGivenKeyWasNotFound(rejection(
+                        ProblemKind::NotFound,
                         format!(
                             "Process instance key '{}' is not a valid key.",
                             path_params.process_instance_key
@@ -11320,11 +11281,12 @@ impl ServerImpl {
                         problem("Peer error", 500, e.to_string()),
                     ),
                 },
-                (404, _) => Resp::Status404_TheProcessInstanceWithTheGivenKeyWasNotFound(problem(
-                    "Process instance not found",
-                    404,
-                    format!("No process instance with key {key}."),
-                )),
+                (404, _) => {
+                    Resp::Status404_TheProcessInstanceWithTheGivenKeyWasNotFound(rejection(
+                        ProblemKind::NotFound,
+                        format!("No process instance with key {key}."),
+                    ))
+                }
                 (s, _) => {
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                         "Peer error",
@@ -11342,9 +11304,8 @@ impl ServerImpl {
                 ),
             )),
             None => Ok(
-                Resp::Status404_TheProcessInstanceWithTheGivenKeyWasNotFound(problem(
-                    "Process instance not found",
-                    404,
+                Resp::Status404_TheProcessInstanceWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No process instance with key {key}."),
                 )),
             ),
@@ -11367,9 +11328,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(
-                    Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(problem(
-                        "Process definition not found",
-                        404,
+                    Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(rejection(
+                        ProblemKind::NotFound,
                         format!(
                             "Process definition key '{}' is not a valid key.",
                             path_params.process_definition_key
@@ -11387,9 +11347,8 @@ impl ServerImpl {
                 Ok(Resp::Status204_TheProcessDefinitionWasFoundButDoesNotHaveXML(String::new()))
             }
             None => Ok(
-                Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(problem(
-                    "Process definition not found",
-                    404,
+                Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No process definition with key {key}."),
                 )),
             ),
@@ -13714,9 +13673,8 @@ impl ServerImpl {
         let container_key: u64 = match path_params.ad_hoc_sub_process_instance_key.parse() {
             Ok(k) => k,
             Err(_) => {
-                return Ok(Resp::Status404_TheAd(problem(
-                    "Ad-hoc sub-process not found",
-                    404,
+                return Ok(Resp::Status404_TheAd(rejection(
+                    ProblemKind::NotFound,
                     format!(
                         "Ad-hoc sub-process instance key '{}' is not a valid key.",
                         path_params.ad_hoc_sub_process_instance_key
@@ -13734,7 +13692,7 @@ impl ServerImpl {
                 .await;
             return Ok(match status {
                 204 => Resp::Status204_TheAd,
-                404 => Resp::Status404_TheAd(problem("Ad-hoc sub-process not found", 404, detail)),
+                404 => Resp::Status404_TheAd(rejection(ProblemKind::NotFound, detail)),
                 400 => {
                     Resp::Status400_TheProvidedDataIsNotValid(problem("Invalid data", 400, detail))
                 }
@@ -13758,9 +13716,8 @@ impl ServerImpl {
         let command = adhoc_activation_command(container_key, body);
         match self.apply_partition_command(container_key, command).await {
             Ok(_) => Ok(Resp::Status204_TheAd),
-            Err((404, detail)) => Ok(Resp::Status404_TheAd(problem(
-                "Ad-hoc sub-process not found",
-                404,
+            Err((404, detail)) => Ok(Resp::Status404_TheAd(rejection(
+                ProblemKind::NotFound,
                 detail,
             ))),
             Err((400, detail)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
@@ -13888,15 +13845,12 @@ impl ServerImpl {
         };
         match res {
             Ok(r) if is_ok_status(r.status) => Resp::Status204_TheJobWasCompletedSuccessfully,
-            Ok(r) if r.status == 404 => Resp::Status404_TheJobWithTheGivenKeyWasNotFound(problem(
-                "Job not found",
-                404,
-                peer_detail(&r),
-            )),
+            Ok(r) if r.status == 404 => Resp::Status404_TheJobWithTheGivenKeyWasNotFound(
+                rejection(ProblemKind::NotFound, peer_detail(&r)),
+            ),
             Ok(r) if r.status == 409 => {
-                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                    "Job in wrong state",
-                    409,
+                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                    ProblemKind::InvalidState,
                     peer_detail(&r),
                 ))
             }
@@ -13979,10 +13933,10 @@ impl ServerImpl {
         match res {
             Ok(r) if is_ok_status(r.status) => Resp::Status204_TheJobIsFailed,
             Ok(r) if r.status == 404 => Resp::Status404_TheJobWithTheGivenJobKeyIsNotFound(
-                problem("Job not found", 404, peer_detail(&r)),
+                rejection(ProblemKind::NotFound, peer_detail(&r)),
             ),
             Ok(r) if r.status == 409 => Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongState(
-                problem("Job in wrong state", 409, peer_detail(&r)),
+                rejection(ProblemKind::InvalidState, peer_detail(&r)),
             ),
             // Preserve the owner's retryable 503 (handoff pause / leadership
             // race) per spec/jobs.yaml; only untyped errors fall to 500.
@@ -14056,16 +14010,14 @@ impl ServerImpl {
         match res {
             Ok(r) if is_ok_status(r.status) => Resp::Status204_AnErrorIsThrownForTheJob,
             Ok(r) if r.status == 404 => {
-                Resp::Status404_TheJobWithTheGivenKeyWasNotFoundOrIsNotActivated(problem(
-                    "Job not found",
-                    404,
+                Resp::Status404_TheJobWithTheGivenKeyWasNotFoundOrIsNotActivated(rejection(
+                    ProblemKind::NotFound,
                     peer_detail(&r),
                 ))
             }
             Ok(r) if r.status == 409 => {
-                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                    "Job in wrong state",
-                    409,
+                Resp::Status409_TheJobWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                    ProblemKind::InvalidState,
                     peer_detail(&r),
                 ))
             }
@@ -14477,9 +14429,9 @@ impl ServerImpl {
             ForwardCreateOutcome::Created(result) => {
                 Resp::Status200_TheProcessInstanceWasCreated(result)
             }
-            ForwardCreateOutcome::Reject400(detail) => {
-                Resp::Status400_TheProvidedDataIsNotValid(problem("Invalid create", 400, detail))
-            }
+            ForwardCreateOutcome::Reject400(detail) => Resp::Status400_TheProvidedDataIsNotValid(
+                rejection(ProblemKind::InvalidArgument, detail),
+            ),
             // Without placement protection a peer never placement-sheds, so this
             // is only reached defensively; surface it as a retryable error.
             ForwardCreateOutcome::Shed(detail) | ForwardCreateOutcome::Unreachable(detail) => {
@@ -14678,9 +14630,8 @@ impl ServerImpl {
                     return Some(Resp::Status200_TheProcessInstanceWasCreated(result));
                 }
                 ForwardCreateOutcome::Reject400(detail) => {
-                    return Some(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                        "Invalid create",
-                        400,
+                    return Some(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
                         detail,
                     )));
                 }
@@ -14799,15 +14750,14 @@ impl ServerImpl {
                 }
                 // Deterministic client rejection: do not retry.
                 Ok(r) if r.status == 400 => {
-                    return Resp::Status400_TheProvidedDataIsNotValid(problem(
-                        "Invalid create",
-                        400,
+                    return Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
                         peer_detail(&r),
                     ));
                 }
                 Ok(r) if r.status == 409 => {
                     return Resp::Status409_TheProcessInstanceCreationWasRejectedDueToABusinessIDUniquenessConflict(
-                        problem("Conflict", 409, peer_detail(&r)),
+                        rejection(ProblemKind::InvalidState, peer_detail(&r)),
                     );
                 }
                 // The link closed (or was retired after an unrelated routing
@@ -14892,17 +14842,15 @@ impl ServerImpl {
         {
             Ok(correlated) => correlated,
             Err(e @ CorrelateError::SubscriptionOpenPending) => {
-                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                    "UNAVAILABLE",
-                    503,
+                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
                     e.to_string(),
                 )));
             }
             // An out-of-range businessId (the only engine correlation failure).
             Err(e @ CorrelateError::Engine(_)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "INVALID_ARGUMENT",
-                    400,
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
                     e.to_string(),
                 )));
             }
@@ -14912,9 +14860,8 @@ impl ServerImpl {
         // was unreachable, so the publish reached nowhere: report 503 rather
         // than fabricating a key for a publication that did not happen.
         let Some(message_key) = message_key else {
-            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "UNAVAILABLE",
-                503,
+            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                ProblemKind::Unavailable,
                 "could not reach a node owning a target partition for the message; retry"
                     .to_string(),
             )));
@@ -14958,17 +14905,15 @@ impl ServerImpl {
         {
             Ok(correlated) => correlated,
             Err(e @ CorrelateError::SubscriptionOpenPending) => {
-                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                    "UNAVAILABLE",
-                    503,
+                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
                     e.to_string(),
                 )));
             }
             // An out-of-range businessId (the only engine correlation failure).
             Err(e @ CorrelateError::Engine(_)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "INVALID_ARGUMENT",
-                    400,
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
                     e.to_string(),
                 )));
             }
@@ -14977,9 +14922,8 @@ impl ServerImpl {
         // was unreachable, so the correlation reached nowhere: report 503 rather
         // than a 404 (which would wrongly claim nothing matched).
         let Some(message_key) = message_key else {
-            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
-                "UNAVAILABLE",
-                503,
+            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                ProblemKind::Unavailable,
                 "could not reach a node owning a target partition for the message; retry"
                     .to_string(),
             )));
@@ -15001,9 +14945,8 @@ impl ServerImpl {
                 );
                 Ok(Resp::Status200_TheMessageIsCorrelatedToOneOrMoreProcessInstances(result))
             }
-            None => Ok(Resp::Status404_NotFound(problem(
-                "Message not correlated",
-                404,
+            None => Ok(Resp::Status404_NotFound(rejection(
+                ProblemKind::NotFound,
                 format!(
                     "No open subscription matched message '{}' with the given correlation key.",
                     body.name
@@ -15022,9 +14965,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(Resp::Status404_TheIncidentWithTheGivenKeyWasNotFound(
-                    problem(
-                        "Incident not found",
-                        404,
+                    rejection(
+                        ProblemKind::NotFound,
                         format!(
                             "Incident key '{}' is not a valid key.",
                             path_params.incident_key
@@ -15048,9 +14990,8 @@ impl ServerImpl {
                         problem("Peer error", 500, e.to_string()),
                     ),
                 },
-                (404, _) => Resp::Status404_TheIncidentWithTheGivenKeyWasNotFound(problem(
-                    "Incident not found",
-                    404,
+                (404, _) => Resp::Status404_TheIncidentWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No incident with key {key}."),
                 )),
                 (s, _) => {
@@ -15067,9 +15008,8 @@ impl ServerImpl {
                 incident_result(&incident),
             )),
             None => Ok(Resp::Status404_TheIncidentWithTheGivenKeyWasNotFound(
-                problem(
-                    "Incident not found",
-                    404,
+                rejection(
+                    ProblemKind::NotFound,
                     format!("No incident with key {key}."),
                 ),
             )),
@@ -15107,9 +15047,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(
-                    Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(problem(
-                        "Element instance not found",
-                        404,
+                    Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(rejection(
+                        ProblemKind::NotFound,
                         format!(
                             "Element instance key '{}' is not a valid key.",
                             path_params.element_instance_key
@@ -15125,9 +15064,8 @@ impl ServerImpl {
             .find(|ei| ei.element_instance_key == root_key)
         else {
             return Ok(
-                Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(problem(
-                    "Element instance not found",
-                    404,
+                Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No element instance with key {root_key}."),
                 )),
             );
@@ -15522,9 +15460,8 @@ impl ServerImpl {
                 decision_instance_get_result(&row),
             )),
             None => Ok(
-                Resp::Status404_TheDecisionInstanceWithTheGivenKeyWasNotFound(problem(
-                    "Decision instance not found",
-                    404,
+                Resp::Status404_TheDecisionInstanceWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No decision instance with key '{key}'."),
                 )),
             ),
@@ -15552,9 +15489,8 @@ impl ServerImpl {
         let decision_evaluation_key: u64 = match raw.parse() {
             Ok(k) => k,
             Err(_) => {
-                return Ok(Resp::Status404_TheDecisionInstanceIsNotFound(problem(
-                    "Decision instance not found",
-                    404,
+                return Ok(Resp::Status404_TheDecisionInstanceIsNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("Decision evaluation key '{raw}' is not a valid key."),
                 )));
             }
@@ -15566,9 +15502,8 @@ impl ServerImpl {
             .store
             .decision_instances_by_evaluation_key(decision_evaluation_key);
         let Some(instance_key) = rows.first().map(|r| r.instance_key) else {
-            return Ok(Resp::Status404_TheDecisionInstanceIsNotFound(problem(
-                "Decision instance not found",
-                404,
+            return Ok(Resp::Status404_TheDecisionInstanceIsNotFound(rejection(
+                ProblemKind::NotFound,
                 format!("No decision instance for evaluation key '{raw}'."),
             )));
         };
@@ -15754,9 +15689,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(
-                    Resp::Status404_TheDecisionDefinitionWithTheGivenKeyWasNotFound(problem(
-                        "Decision definition not found",
-                        404,
+                    Resp::Status404_TheDecisionDefinitionWithTheGivenKeyWasNotFound(rejection(
+                        ProblemKind::NotFound,
                         format!("Decision definition key '{raw}' is not a valid key."),
                     )),
                 );
@@ -15768,9 +15702,8 @@ impl ServerImpl {
                 decision_definition_result(&row),
             )),
             None => Ok(
-                Resp::Status404_TheDecisionDefinitionWithTheGivenKeyWasNotFound(problem(
-                    "Decision definition not found",
-                    404,
+                Resp::Status404_TheDecisionDefinitionWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No decision definition with key {key}."),
                 )),
             ),
@@ -15788,9 +15721,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(
-                    Resp::Status404_TheDecisionDefinitionWithTheGivenKeyWasNotFound(problem(
-                        "Decision definition not found",
-                        404,
+                    Resp::Status404_TheDecisionDefinitionWithTheGivenKeyWasNotFound(rejection(
+                        ProblemKind::NotFound,
                         format!("Decision definition key '{raw}' is not a valid key."),
                     )),
                 );
@@ -15802,9 +15734,8 @@ impl ServerImpl {
                 Ok(Resp::Status200_TheXMLOfTheDecisionDefinitionIsSuccessfullyReturned(xml))
             }
             None => Ok(
-                Resp::Status404_TheDecisionDefinitionWithTheGivenKeyWasNotFound(problem(
-                    "Decision definition not found",
-                    404,
+                Resp::Status404_TheDecisionDefinitionWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No decision definition with key {key}."),
                 )),
             ),
@@ -15927,9 +15858,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(
-                    Resp::Status404_TheDecisionRequirementsWithTheGivenKeyWasNotFound(problem(
-                        "Decision requirements not found",
-                        404,
+                    Resp::Status404_TheDecisionRequirementsWithTheGivenKeyWasNotFound(rejection(
+                        ProblemKind::NotFound,
                         format!("Decision requirements key '{raw}' is not a valid key."),
                     )),
                 );
@@ -15943,9 +15873,8 @@ impl ServerImpl {
                 ),
             ),
             None => Ok(
-                Resp::Status404_TheDecisionRequirementsWithTheGivenKeyWasNotFound(problem(
-                    "Decision requirements not found",
-                    404,
+                Resp::Status404_TheDecisionRequirementsWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No decision requirements with key {key}."),
                 )),
             ),
@@ -15963,9 +15892,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(
-                    Resp::Status404_TheDecisionRequirementsWithTheGivenKeyWasNotFound(problem(
-                        "Decision requirements not found",
-                        404,
+                    Resp::Status404_TheDecisionRequirementsWithTheGivenKeyWasNotFound(rejection(
+                        ProblemKind::NotFound,
                         format!("Decision requirements key '{raw}' is not a valid key."),
                     )),
                 );
@@ -15977,9 +15905,8 @@ impl ServerImpl {
                 Ok(Resp::Status200_TheXMLOfTheDecisionRequirementsIsSuccessfullyReturned(xml))
             }
             None => Ok(
-                Resp::Status404_TheDecisionRequirementsWithTheGivenKeyWasNotFound(problem(
-                    "Decision requirements not found",
-                    404,
+                Resp::Status404_TheDecisionRequirementsWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No decision requirements with key {key}."),
                 )),
             ),
@@ -16080,9 +16007,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(Resp::Status404_AResourceWithTheGivenKeyWasNotFound(
-                    problem(
-                        "Resource not found",
-                        404,
+                    rejection(
+                        ProblemKind::NotFound,
                         format!("Resource key '{raw}' is not a valid key."),
                     ),
                 ));
@@ -16094,9 +16020,8 @@ impl ServerImpl {
                 types::ByteArray(row.content.into_bytes()),
             )),
             None => Ok(Resp::Status404_AResourceWithTheGivenKeyWasNotFound(
-                problem(
-                    "Resource not found",
-                    404,
+                rejection(
+                    ProblemKind::NotFound,
                     format!("No resource with key {key}."),
                 ),
             )),
@@ -16114,9 +16039,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(Resp::Status404_AResourceWithTheGivenKeyWasNotFound(
-                    problem(
-                        "Resource not found",
-                        404,
+                    rejection(
+                        ProblemKind::NotFound,
                         format!("Resource key '{raw}' is not a valid key."),
                     ),
                 ));
@@ -16139,9 +16063,8 @@ impl ServerImpl {
                 ),
             )),
             None => Ok(Resp::Status404_AResourceWithTheGivenKeyWasNotFound(
-                problem(
-                    "Resource not found",
-                    404,
+                rejection(
+                    ProblemKind::NotFound,
                     format!("No resource with key {key}."),
                 ),
             )),
@@ -16842,9 +16765,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(
-                    Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(problem(
-                        "Element instance not found",
-                        404,
+                    Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(rejection(
+                        ProblemKind::NotFound,
                         format!(
                             "Element instance key '{}' is not a valid key.",
                             path_params.element_instance_key
@@ -16868,11 +16790,12 @@ impl ServerImpl {
                         problem("Peer error", 500, e.to_string()),
                     ),
                 },
-                (404, _) => Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(problem(
-                    "Element instance not found",
-                    404,
-                    format!("No element instance with key {key}."),
-                )),
+                (404, _) => {
+                    Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(rejection(
+                        ProblemKind::NotFound,
+                        format!("No element instance with key {key}."),
+                    ))
+                }
                 (s, _) => {
                     Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
                         "Peer error",
@@ -16890,9 +16813,8 @@ impl ServerImpl {
                 ),
             )),
             None => Ok(
-                Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(problem(
-                    "Element instance not found",
-                    404,
+                Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No element instance with key {key}."),
                 )),
             ),
@@ -17606,9 +17528,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    problem(
-                        "User task not found",
-                        404,
+                    rejection(
+                        ProblemKind::NotFound,
                         format!(
                             "User task key '{}' is not a valid key.",
                             path_params.user_task_key
@@ -17637,13 +17558,12 @@ impl ServerImpl {
                 .await;
             return Ok(match status {
                 204 => Resp::Status204_TheUserTask,
-                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(problem(
-                    "User task not found",
-                    404,
+                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     detail,
                 )),
                 409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
-                    problem("User task in wrong state", 409, detail),
+                    rejection(ProblemKind::InvalidState, detail),
                 ),
                 503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
                     "Service unavailable",
@@ -17674,12 +17594,11 @@ impl ServerImpl {
         match self.apply_partition_command(user_task_key, command).await {
             Ok(_) => Ok(Resp::Status204_TheUserTask),
             Err((404, detail)) => Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                problem("User task not found", 404, detail),
+                rejection(ProblemKind::NotFound, detail),
             )),
             Err((409, detail)) => Ok(
-                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                    "User task in wrong state",
-                    409,
+                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                    ProblemKind::InvalidState,
                     detail,
                 )),
             ),
@@ -17709,9 +17628,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    problem(
-                        "User task not found",
-                        404,
+                    rejection(
+                        ProblemKind::NotFound,
                         format!(
                             "User task key '{}' is not a valid key.",
                             path_params.user_task_key
@@ -17735,13 +17653,12 @@ impl ServerImpl {
                 .await;
             return Ok(match status {
                 204 => Resp::Status204_TheUserTaskWasCompletedSuccessfully,
-                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(problem(
-                    "User task not found",
-                    404,
+                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     detail,
                 )),
                 409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
-                    problem("User task in wrong state", 409, detail),
+                    rejection(ProblemKind::InvalidState, detail),
                 ),
                 503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
                     "Service unavailable",
@@ -17782,12 +17699,11 @@ impl ServerImpl {
                 Ok(Resp::Status204_TheUserTaskWasCompletedSuccessfully)
             }
             Err((404, detail)) => Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                problem("User task not found", 404, detail),
+                rejection(ProblemKind::NotFound, detail),
             )),
             Err((409, detail)) => Ok(
-                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                    "User task in wrong state",
-                    409,
+                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                    ProblemKind::InvalidState,
                     detail,
                 )),
             ),
@@ -17817,9 +17733,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    problem(
-                        "User task not found",
-                        404,
+                    rejection(
+                        ProblemKind::NotFound,
                         format!(
                             "User task key '{}' is not a valid key.",
                             path_params.user_task_key
@@ -17855,11 +17770,12 @@ impl ServerImpl {
                                 )
                             }
                         },
-                        (404, _) => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(problem(
-                            "User task not found",
-                            404,
-                            format!("No user task with key {user_task_key}."),
-                        )),
+                        (404, _) => {
+                            Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
+                                ProblemKind::NotFound,
+                                format!("No user task with key {user_task_key}."),
+                            ))
+                        }
                         (s, _) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                             problem(
                                 "Peer error",
@@ -17870,9 +17786,8 @@ impl ServerImpl {
                     });
                 }
                 Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    problem(
-                        "User task not found",
-                        404,
+                    rejection(
+                        ProblemKind::NotFound,
                         format!("No user task with key {user_task_key}."),
                     ),
                 ))
@@ -17893,9 +17808,8 @@ impl ServerImpl {
         let user_task_key: u64 = match path_params.user_task_key.parse() {
             Ok(k) => k,
             Err(_) => {
-                return Ok(Resp::Status404_NotFound(problem(
-                    "User task not found",
-                    404,
+                return Ok(Resp::Status404_NotFound(rejection(
+                    ProblemKind::NotFound,
                     format!(
                         "User task key '{}' is not a valid key.",
                         path_params.user_task_key
@@ -17950,9 +17864,8 @@ impl ServerImpl {
                             }
                         },
                         (404, _) => {
-                            return Ok(Resp::Status404_NotFound(problem(
-                                "User task not found",
-                                404,
+                            return Ok(Resp::Status404_NotFound(rejection(
+                                ProblemKind::NotFound,
                                 format!("No user task with key {user_task_key}."),
                             )));
                         }
@@ -17969,9 +17882,8 @@ impl ServerImpl {
                         }
                     }
                 } else {
-                    return Ok(Resp::Status404_NotFound(problem(
-                        "User task not found",
-                        404,
+                    return Ok(Resp::Status404_NotFound(rejection(
+                        ProblemKind::NotFound,
                         format!("No user task with key {user_task_key}."),
                     )));
                 }
@@ -18005,9 +17917,8 @@ impl ServerImpl {
         let key: u64 = match path_params.process_definition_key.parse() {
             Ok(k) => k,
             Err(_) => {
-                return Ok(Resp::Status404_NotFound(problem(
-                    "Process definition not found",
-                    404,
+                return Ok(Resp::Status404_NotFound(rejection(
+                    ProblemKind::NotFound,
                     format!(
                         "Process definition key '{}' is not a valid key.",
                         path_params.process_definition_key
@@ -18020,9 +17931,8 @@ impl ServerImpl {
         // authoritative. `None` => no such definition; `Some(None)` => the
         // definition exists but declares no start form.
         match self.store.process_definition_start_form_id(key) {
-            None => Ok(Resp::Status404_NotFound(problem(
-                "Process definition not found",
-                404,
+            None => Ok(Resp::Status404_NotFound(rejection(
+                ProblemKind::NotFound,
                 format!("No process definition with key {key}."),
             ))),
             Some(None) => Ok(Resp::Status204_TheProcessWasFound),
@@ -18048,9 +17958,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    problem(
-                        "User task not found",
-                        404,
+                    rejection(
+                        ProblemKind::NotFound,
                         format!(
                             "User task key '{}' is not a valid key.",
                             path_params.user_task_key
@@ -18071,13 +17980,12 @@ impl ServerImpl {
                 .await;
             return Ok(match status {
                 204 => Resp::Status204_TheUserTaskWasUnassignedSuccessfully,
-                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(problem(
-                    "User task not found",
-                    404,
+                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     detail,
                 )),
                 409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
-                    problem("User task in wrong state", 409, detail),
+                    rejection(ProblemKind::InvalidState, detail),
                 ),
                 503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
                     "Service unavailable",
@@ -18104,12 +18012,11 @@ impl ServerImpl {
         match self.apply_partition_command(user_task_key, command).await {
             Ok(_) => Ok(Resp::Status204_TheUserTaskWasUnassignedSuccessfully),
             Err((404, detail)) => Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                problem("User task not found", 404, detail),
+                rejection(ProblemKind::NotFound, detail),
             )),
             Err((409, detail)) => Ok(
-                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                    "User task in wrong state",
-                    409,
+                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                    ProblemKind::InvalidState,
                     detail,
                 )),
             ),
@@ -18141,9 +18048,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                    problem(
-                        "User task not found",
-                        404,
+                    rejection(
+                        ProblemKind::NotFound,
                         format!(
                             "User task key '{}' is not a valid key.",
                             path_params.user_task_key
@@ -18165,13 +18071,12 @@ impl ServerImpl {
                 .await;
             return Ok(match status {
                 204 => Resp::Status204_TheUserTaskWasUpdatedSuccessfully,
-                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(problem(
-                    "User task not found",
-                    404,
+                404 => Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     detail,
                 )),
                 409 => Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(
-                    problem("User task in wrong state", 409, detail),
+                    rejection(ProblemKind::InvalidState, detail),
                 ),
                 503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
                     "Service unavailable",
@@ -18236,12 +18141,11 @@ impl ServerImpl {
         match self.apply_partition_command(user_task_key, command).await {
             Ok(_) => Ok(Resp::Status204_TheUserTaskWasUpdatedSuccessfully),
             Err((404, detail)) => Ok(Resp::Status404_TheUserTaskWithTheGivenKeyWasNotFound(
-                problem("User task not found", 404, detail),
+                rejection(ProblemKind::NotFound, detail),
             )),
             Err((409, detail)) => Ok(
-                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(problem(
-                    "User task in wrong state",
-                    409,
+                Resp::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(rejection(
+                    ProblemKind::InvalidState,
                     detail,
                 )),
             ),
@@ -18293,9 +18197,8 @@ impl ServerImpl {
         let key: u64 = match path_params.variable_key.parse() {
             Ok(k) => k,
             Err(_) => {
-                return Ok(Resp::Status404_NotFound(problem(
-                    "Variable not found",
-                    404,
+                return Ok(Resp::Status404_NotFound(rejection(
+                    ProblemKind::NotFound,
                     format!(
                         "Variable key '{}' is not a valid key.",
                         path_params.variable_key
@@ -18322,9 +18225,8 @@ impl ServerImpl {
                                 )
                             }
                         },
-                        (404, _) => Resp::Status404_NotFound(problem(
-                            "Variable not found",
-                            404,
+                        (404, _) => Resp::Status404_NotFound(rejection(
+                            ProblemKind::NotFound,
                             format!("No variable with key {key}."),
                         )),
                         (s, _) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
@@ -18336,9 +18238,8 @@ impl ServerImpl {
                         ),
                     });
                 }
-                Ok(Resp::Status404_NotFound(problem(
-                    "Variable not found",
-                    404,
+                Ok(Resp::Status404_NotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No variable with key {key}."),
                 )))
             }
@@ -18359,9 +18260,8 @@ impl ServerImpl {
         if let Some(state) = filter.and_then(|f| f.state.as_deref())
             && !PROCESS_DEFINITION_STATES.contains(&state)
         {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                "INVALID_ARGUMENT",
-                400,
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
                 format!(
                     "unknown process definition state '{state}'; expected one of {}",
                     PROCESS_DEFINITION_STATES.join(", ")
@@ -18456,9 +18356,8 @@ impl ServerImpl {
             Ok(k) => k,
             Err(_) => {
                 return Ok(
-                    Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(problem(
-                        "Process definition not found",
-                        404,
+                    Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(rejection(
+                        ProblemKind::NotFound,
                         format!(
                             "Process definition key '{}' is not a valid key.",
                             path_params.process_definition_key
@@ -18473,9 +18372,8 @@ impl ServerImpl {
                 process_definition_result(&row),
             )),
             None => Ok(
-                Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(problem(
-                    "Process definition not found",
-                    404,
+                Resp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("No process definition with key {key}."),
                 )),
             ),
@@ -18662,9 +18560,7 @@ impl ServerImpl {
             variables,
         };
         let failed = |status: u16, detail: String| match status {
-            404 => {
-                Resp::Status404_TheDecisionIsNotFound(problem("Decision not found", 404, detail))
-            }
+            404 => Resp::Status404_TheDecisionIsNotFound(rejection(ProblemKind::NotFound, detail)),
             503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(
                 "Service unavailable",
                 503,
@@ -24123,7 +24019,7 @@ impl ServerImpl {
                 }
                 Err((409, message)) => {
                     return Resp::Status409_TheProcessInstanceCreationWasRejectedDueToABusinessIDUniquenessConflict(
-                        problem("Conflict", 409, message),
+                        rejection(ProblemKind::InvalidState, message),
                     );
                 }
                 Err((400, message)) => {
@@ -25789,9 +25685,7 @@ impl ServerImpl {
         // (spec/process-instances.yaml): both deprecated `batchOperationId`
         // and `batchOperationKey` together is a 400, before any batch exists.
         if body.filter.batch_operation_id.is_some() && body.filter.batch_operation_key.is_some() {
-            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(problem(
-                "INVALID_ARGUMENT",
-                400,
+            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(rejection(ProblemKind::InvalidArgument,
                 "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string(),
             )));
         }
@@ -25925,9 +25819,7 @@ impl ServerImpl {
         // minted — the matcher's fail-closed absent-value matching of the two
         // unprojected fields is not a substitute for the contract validation.
         if body.filter.batch_operation_id.is_some() && body.filter.batch_operation_key.is_some() {
-            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(problem(
-                "INVALID_ARGUMENT",
-                400,
+            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(rejection(ProblemKind::InvalidArgument,
                 "Provide only one of batchOperationId and batchOperationKey; batchOperationId is deprecated.".to_string(),
             )));
         }
@@ -25937,7 +25829,7 @@ impl ServerImpl {
             Ok(k) => k,
             Err((_status, detail)) => {
                 return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
-                    problem("INVALID_ARGUMENT", 400, detail),
+                    rejection(ProblemKind::InvalidArgument, detail),
                 ));
             }
         };
@@ -26005,7 +25897,7 @@ impl ServerImpl {
         use apis::process_instance::ModifyProcessInstancesBatchOperationResponse as Resp;
         let bad_request = |detail: String| {
             Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
-                problem("INVALID_ARGUMENT", 400, detail),
+                rejection(ProblemKind::InvalidArgument, detail),
             ))
         };
         // The filter schema (spec/process-instances.yaml) deprecates
@@ -26092,9 +25984,8 @@ impl ServerImpl {
         use apis::process_instance::ResolveIncidentsBatchOperationResponse as Resp;
         let Some(req) = body.as_ref() else {
             return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
-                problem(
-                    "INVALID_ARGUMENT",
-                    400,
+                rejection(
+                    ProblemKind::InvalidArgument,
                     "A process instance filter is required.".to_string(),
                 ),
             ));
@@ -26151,9 +26042,8 @@ impl ServerImpl {
         let key = match parse_batch_operation_key(&path_params.batch_operation_key) {
             Ok(k) => k,
             Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "INVALID_ARGUMENT",
-                    400,
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
                     detail,
                 )));
             }
@@ -26162,9 +26052,8 @@ impl ServerImpl {
             Some(rec) => Ok(Resp::Status200_TheBatchOperationWasFound(
                 batch_operation_response(&rec),
             )),
-            None => Ok(Resp::Status404_TheBatchOperationIsNotFound(problem(
-                "NOT_FOUND",
-                404,
+            None => Ok(Resp::Status404_TheBatchOperationIsNotFound(rejection(
+                ProblemKind::NotFound,
                 format!("Batch operation with key '{key}' not found."),
             ))),
         }
@@ -26327,9 +26216,8 @@ impl ServerImpl {
         let key = match parse_batch_operation_key(&path_params.batch_operation_key) {
             Ok(k) => k,
             Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "INVALID_ARGUMENT",
-                    400,
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
                     detail,
                 )));
             }
@@ -26345,9 +26233,8 @@ impl ServerImpl {
                 BatchLifecycleOutcome::Invalid { detail } => {
                     Resp::Status400_TheProvidedDataIsNotValid(problem("INVALID_STATE", 400, detail))
                 }
-                BatchLifecycleOutcome::NotFound => Resp::Status404_NotFound(problem(
-                    "NOT_FOUND",
-                    404,
+                BatchLifecycleOutcome::NotFound => Resp::Status404_NotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("Batch operation with key '{key}' not found."),
                 )),
             },
@@ -26363,9 +26250,8 @@ impl ServerImpl {
         let key = match parse_batch_operation_key(&path_params.batch_operation_key) {
             Ok(k) => k,
             Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "INVALID_ARGUMENT",
-                    400,
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
                     detail,
                 )));
             }
@@ -26381,9 +26267,8 @@ impl ServerImpl {
                 BatchLifecycleOutcome::Invalid { detail } => {
                     Resp::Status400_TheProvidedDataIsNotValid(problem("INVALID_STATE", 400, detail))
                 }
-                BatchLifecycleOutcome::NotFound => Resp::Status404_NotFound(problem(
-                    "NOT_FOUND",
-                    404,
+                BatchLifecycleOutcome::NotFound => Resp::Status404_NotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("Batch operation with key '{key}' not found."),
                 )),
             },
@@ -26399,9 +26284,8 @@ impl ServerImpl {
         let key = match parse_batch_operation_key(&path_params.batch_operation_key) {
             Ok(k) => k,
             Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "INVALID_ARGUMENT",
-                    400,
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
                     detail,
                 )));
             }
@@ -26417,9 +26301,8 @@ impl ServerImpl {
                 BatchLifecycleOutcome::Invalid { detail } => {
                     Resp::Status400_TheProvidedDataIsNotValid(problem("INVALID_STATE", 400, detail))
                 }
-                BatchLifecycleOutcome::NotFound => Resp::Status404_NotFound(problem(
-                    "NOT_FOUND",
-                    404,
+                BatchLifecycleOutcome::NotFound => Resp::Status404_NotFound(rejection(
+                    ProblemKind::NotFound,
                     format!("Batch operation with key '{key}' not found."),
                 )),
             },
@@ -26656,9 +26539,8 @@ impl ServerImpl {
                         .collect(),
                 },
             )),
-            Err(err) => Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                "INVALID_ARGUMENT",
-                400,
+            Err(err) => Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
                 format!(
                     "Failed to evaluate expression '{}': {}",
                     body.expression, err
@@ -26690,9 +26572,8 @@ impl ServerImpl {
         let tenant_id = match body.tenant_id.as_deref() {
             None | Some("<default>") => "<default>".to_string(),
             Some(other) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "INVALID_ARGUMENT",
-                    400,
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
                     format!(
                         "Tenant '{other}' is not supported: this engine is single-tenant \
                          and only evaluates conditional start events for tenant '<default>'."
@@ -26718,7 +26599,7 @@ impl ServerImpl {
             if let Some(detail) = detail {
                 return Ok(
                     Resp::Status404_TheProcessDefinitionWasNotFoundForTheGivenProcessDefinitionKey(
-                        problem("Process definition not found", 404, detail),
+                        rejection(ProblemKind::NotFound, detail),
                     ),
                 );
             }
@@ -26778,11 +26659,9 @@ impl ServerImpl {
             Err((status, detail)) => {
                 return Ok(match status {
                     404 => Resp::Status404_TheProcessDefinitionWasNotFoundForTheGivenProcessDefinitionKey(
-                        problem("Process definition not found", 404, detail),
+                        rejection(ProblemKind::NotFound, detail),
                     ),
-                    400 => Resp::Status400_TheProvidedDataIsNotValid(problem(
-                        "INVALID_ARGUMENT",
-                        400,
+                    400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(ProblemKind::InvalidArgument,
                         detail,
                     )),
                     503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(problem(

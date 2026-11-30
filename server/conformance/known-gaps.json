@@ -2,7 +2,7 @@
   "errors/complete-unknown-job": {
     "issue": "https://github.com/nanobpm/nano-bpm/issues/1957",
     "diffs": [
-      "outcome: server Rejected { status: Some(404), title: Some(\"Job not found\") }, wasm Rejected { status: None, title: None }"
+      "outcome: server Rejected { status: Some(404), title: Some(\"NOT_FOUND\") }, wasm Rejected { status: None, title: None }"
     ]
   },
   "errors/create-unknown-process": {
