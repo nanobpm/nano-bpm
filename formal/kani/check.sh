@@ -43,6 +43,7 @@ ALL_HARNESSES=(
   parallel_join_fires_only_when_every_flow_taken
   join_ready_kernel_total_and_exact
   ack_outcome_kernel_is_consistent
+  definition_suspension_step_total_and_exact
   inclusive_join_ready_iff_no_active_path
   gateway_route_exclusive_total_and_sound
   gateway_route_inclusive_total_and_sound

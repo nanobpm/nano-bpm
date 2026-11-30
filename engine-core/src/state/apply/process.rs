@@ -61,6 +61,22 @@ pub(super) fn apply_process(state: &mut State, event: &Event) {
                 });
             }
         }
+        Event::ProcessDefinitionSuspensionChanged {
+            process_definition_key,
+            suspended,
+        } => {
+            // Idempotent either way, so a re-installed (seeded or replayed)
+            // copy converges on the same set.
+            if *suspended {
+                state
+                    .suspended_process_definitions
+                    .insert(*process_definition_key);
+            } else {
+                state
+                    .suspended_process_definitions
+                    .remove(process_definition_key);
+            }
+        }
         _ => unreachable!(),
     }
 }

@@ -27,6 +27,7 @@ mod boundary;
 mod call_activity;
 pub(crate) mod completion_step;
 mod debug;
+pub(crate) mod definition_suspension;
 mod event_gateway_trigger;
 mod event_subprocess;
 mod expression;
@@ -3339,6 +3340,18 @@ impl Engine {
                     })?,
                 };
                 let resolved_key = process.key;
+                // A suspended definition version admits no new instance
+                // (Camunda 8.11 definition suspension, #2177).
+                if !definition_suspension::creation_allowed(
+                    self.state
+                        .suspended_process_definitions
+                        .contains(&resolved_key),
+                ) {
+                    return Err(EngineError::ProcessDefinitionSuspended {
+                        process_id: process.definition.id.clone(),
+                        process_definition_key: resolved_key,
+                    });
+                }
                 // A by-key request may carry an empty `process_id`; use the
                 // resolved definition's id so the event and indices are coherent.
                 let process_id = process.definition.id.clone();
@@ -6353,6 +6366,38 @@ impl Engine {
                             self.emit(&mut log, event);
                         }
                     }
+                }
+            }
+
+            Command::SetProcessDefinitionSuspension {
+                process_definition_key,
+                suspended,
+            } => {
+                // Gather: the version must be deployed on this partition.
+                if !self
+                    .state
+                    .process_versions
+                    .contains_key(&process_definition_key)
+                {
+                    return Err(EngineError::ProcessNotFound {
+                        process_id: process_definition_key.to_string(),
+                    });
+                }
+                let currently = self
+                    .state
+                    .suspended_process_definitions
+                    .contains(&process_definition_key);
+                // Decide: the pure kernel.
+                if definition_suspension::suspension_step(currently, suspended)
+                    == definition_suspension::SuspensionStep::Change
+                {
+                    self.emit(
+                        &mut log,
+                        Event::ProcessDefinitionSuspensionChanged {
+                            process_definition_key,
+                            suspended,
+                        },
+                    );
                 }
             }
 
@@ -21107,6 +21152,13 @@ enum ResolvedStart {
 pub enum EngineError {
     /// `CreateInstance` referenced a process id that was never deployed.
     ProcessNotFound { process_id: String },
+    /// `CreateInstance` resolved to a process-definition version that is
+    /// suspended (Camunda 8.11 definition suspension, #2177): no new instance
+    /// can be created from it until it is resumed.
+    ProcessDefinitionSuspended {
+        process_id: String,
+        process_definition_key: Key,
+    },
     /// `EvaluateDecision` referenced a decision (by id or key) that was never
     /// deployed. `reference` describes it (`id 'x'` / `key 123`).
     DecisionNotFound { reference: String },
@@ -21757,6 +21809,14 @@ impl std::fmt::Display for EngineError {
             EngineError::ProcessNotFound { process_id } => {
                 write!(f, "no deployed process with id {process_id}")
             }
+            EngineError::ProcessDefinitionSuspended {
+                process_id,
+                process_definition_key,
+            } => write!(
+                f,
+                "Expected to create an instance of process '{process_id}' (definition key \
+                 {process_definition_key}) but the process definition is suspended"
+            ),
             EngineError::DecisionNotFound { reference } => {
                 write!(f, "no deployed decision with {reference}")
             }
@@ -22191,6 +22251,7 @@ impl EngineError {
             // prefix reaches the same verdict, so the rejection itself is
             // replicated truth.
             EngineError::ProcessNotFound { .. }
+            | EngineError::ProcessDefinitionSuspended { .. }
             | EngineError::DecisionNotFound { .. }
             | EngineError::ClusterVariableAlreadyExists { .. }
             | EngineError::MessageAlreadyExists { .. }

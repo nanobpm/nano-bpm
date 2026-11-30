@@ -2787,6 +2787,12 @@ pub struct State {
     /// back to the latest-by-id index via [`State::definition_for`].
     #[cfg_attr(feature = "serde", serde(default))]
     pub process_versions: BTreeMap<Key, DeployedProcess>,
+    /// Process-definition versions (by definition key) currently suspended
+    /// (Camunda 8.11 definition suspension): no new instance may be created
+    /// from them. Maintained by `ProcessDefinitionSuspensionChanged`.
+    /// `serde(default)` so older snapshots deserialize with none suspended.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub suspended_process_definitions: BTreeSet<Key>,
     pub instances: BTreeMap<Key, ProcessInstance>,
     pub jobs: BTreeMap<Key, Job>,
     /// The **settlement ledger** (#1181): for each *leased* job, every recorded

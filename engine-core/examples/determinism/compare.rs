@@ -278,6 +278,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("start_timers", FieldRule::EntityMap),
     ("activatable_jobs", FieldRule::PriorityKeyIndex),
     ("activated_jobs", FieldRule::KeySet),
+    ("suspended_process_definitions", FieldRule::KeySet),
     ("jobs_by_instance", FieldRule::KeyIndex),
     ("inflight_by_process", FieldRule::InflightCount),
     ("created_by_process", FieldRule::CreatedCount),
