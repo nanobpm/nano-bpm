@@ -914,6 +914,9 @@ SearchQueryRequest.page
 SetVariableRequest.local
 SetVariableRequest.operationReference
 SetVariableRequest.variables
+SignalBroadcastRequest.signalName
+SignalBroadcastRequest.tenantId
+SignalBroadcastRequest.variables
 SourceElementIdInstruction.sourceElementId
 SourceElementIdInstruction.sourceType
 SourceElementInstanceKeyInstruction.sourceElementInstanceKey
