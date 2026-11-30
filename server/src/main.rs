@@ -23306,9 +23306,15 @@ impl ServerImpl {
                     lease_commit.detach();
                     // #2087 stranded-completion safety net: at startup and
                     // then periodically, replay any lost completion step.
-                    if let Some((_, stranded_commit)) = journal.recover_stranded_completions(now) {
-                        stranded_commit.detach();
-                    }
+                    // #2087 review: keep the recovery events — they feed
+                    // routing and the produced-work flag like fired timers.
+                    let recovered: Vec<Event> = match journal.recover_stranded_completions(now) {
+                        Some((events, stranded_commit)) => {
+                            stranded_commit.detach();
+                            events.as_ref().clone()
+                        }
+                        None => Vec::new(),
+                    };
                     let expired = journal.expire_jobs(now);
                     // Shed to disk if hot RAM is over the high-water mark
                     // (cheap no-op below it / when unset): active-backlog
@@ -23320,6 +23326,7 @@ impl ServerImpl {
                     let routable: Vec<Event> = if multi_partition {
                         fired
                             .iter()
+                            .chain(recovered.iter())
                             .filter(|e| {
                                 e.is_routable()
                             })
@@ -23334,6 +23341,7 @@ impl ServerImpl {
                     // its own backstop tick.
                     (
                         !fired.is_empty()
+                            || !recovered.is_empty()
                             || !expired.is_empty()
                             || !leased_expired.is_empty(),
                         routable,

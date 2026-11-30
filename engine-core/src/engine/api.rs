@@ -243,6 +243,11 @@ impl Engine {
             | Command::ResumeInstance { instance_key } => {
                 roots.push(*instance_key);
             }
+            // #2087 review: recovery runs each named instance (and, through
+            // the release, its parent) onward, so they are cascade roots.
+            Command::RecoverStrandedCompletions { instance_keys } => {
+                roots.extend(instance_keys.iter().copied());
+            }
             Command::ActivateAdHocActivities {
                 ad_hoc_instance_key,
                 ..

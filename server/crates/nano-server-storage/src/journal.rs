@@ -2559,7 +2559,20 @@ impl Journal {
         };
         match store.try_get_cold(key) {
             Ok(Some(snapshot)) => {
-                let parent = snapshot.instance.parent_process_instance_key;
+                // #2087: a call-activity child never comes back without its
+                // calling parent. Whatever the command does to the child may
+                // complete it, and the completion releases the parent's call
+                // activity through a RESIDENT lookup — a parent left cold would
+                // be silently skipped and wedge on its call activity forever.
+                // The ancestor chain is restored FIRST: an unreadable ancestor
+                // fails closed with the child still cold, so a retried command
+                // re-enters this path instead of finding a resident child above
+                // a cold parent (#2087 review).
+                if let Some(parent) = snapshot.instance.parent_process_instance_key
+                    && self.rehydrate_cold(parent) == ColdRehydration::Unreadable
+                {
+                    return ColdRehydration::Unreadable;
+                }
                 self.engine.rehydrate_instance(snapshot);
                 if let Some(cold) = self.cold.as_mut() {
                     cold.index.remove(key);
@@ -2574,18 +2587,6 @@ impl Journal {
                         "cold rehydration: instance restored but its cold row could not \
                          be forgotten (latched for retry)"
                     );
-                }
-                // #2087: a call-activity child never comes back without its
-                // calling parent. Whatever the command does to the child may
-                // complete it, and the completion releases the parent's call
-                // activity through a RESIDENT lookup — a parent left cold would
-                // be silently skipped and wedge on its call activity forever.
-                // An unreadable ancestor fails the rehydration closed (the
-                // child itself is resident; the caller retries).
-                if let Some(parent) = parent
-                    && self.rehydrate_cold(parent) == ColdRehydration::Unreadable
-                {
-                    return ColdRehydration::Unreadable;
                 }
                 ColdRehydration::Restored
             }
@@ -2647,11 +2648,41 @@ impl Journal {
         &mut self,
         command: &Command,
     ) -> Result<(), EngineError> {
-        let instance_key = match command {
+        let instance_keys: Vec<Key> = match command {
             Command::MigrateInstance { instance_key, .. }
-            | Command::ModifyInstance { instance_key, .. } => *instance_key,
+            | Command::ModifyInstance { instance_key, .. } => vec![*instance_key],
+            // #2087 review: recovery completes each named instance and runs
+            // the completion cascade into its ancestors (output mappings,
+            // parent continuation), so every one of them needs real variables.
+            Command::RecoverStrandedCompletions { instance_keys } => {
+                let mut keys = Vec::new();
+                for key in instance_keys {
+                    let mut hops = BTreeSet::new();
+                    let mut cur = Some(*key);
+                    while let Some(k) = cur {
+                        if !hops.insert(k) {
+                            break;
+                        }
+                        keys.push(k);
+                        cur = self
+                            .engine
+                            .state()
+                            .instances
+                            .get(&k)
+                            .and_then(|i| i.parent_process_instance_key);
+                    }
+                }
+                keys
+            }
             _ => return Ok(()),
         };
+        for instance_key in instance_keys {
+            self.ensure_instance_variables_resident(instance_key)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_instance_variables_resident(&mut self, instance_key: Key) -> Result<(), EngineError> {
         if !self.engine.is_variables_spilled(instance_key) {
             return Ok(());
         }
@@ -2693,9 +2724,8 @@ impl Journal {
     /// can never run against state missing that instance (a misleading 404, or
     /// a message correlated/buffered as if the cold subscriber did not exist).
     fn ensure_resident_for_command(&mut self, command: &Command) -> Result<(), EngineError> {
-        self.ensure_variables_resident_for_command(command)?;
         let Some(cold) = self.cold.as_ref() else {
-            return Ok(());
+            return self.ensure_variables_resident_for_command(command);
         };
         // Key-targeted routing (single source shared with proposal-time
         // deadline stamping, #1856 review); the batch commands below page in
@@ -2772,7 +2802,9 @@ impl Journal {
         }
         match unavailable {
             Some(instance_key) => Err(EngineError::InstanceUnavailable { instance_key }),
-            None => Ok(()),
+            // Variables last: cold paging above may have brought ancestors
+            // in whose spilled variable rows the command also needs.
+            None => self.ensure_variables_resident_for_command(command),
         }
     }
 
@@ -4267,8 +4299,8 @@ impl Journal {
     /// single-replica journal, proposed through the log by a Raft leader).
     /// Empty when not due or nothing is stranded.
     ///
-    /// Before scanning it pages in the cold parent of every live resident
-    /// call-activity child (a pure residency op, safe on any replica): a
+    /// Before scanning it pages in the cold parent of every live or completed
+    /// resident call-activity child (a pure residency op, safe on any replica): a
     /// parent spilled before the #2087 spill pin existed would otherwise be
     /// invisible to the child's completion and wedge.
     pub fn stranded_completions_due(&mut self, now: u64) -> Vec<Key> {
@@ -4291,6 +4323,9 @@ impl Journal {
                         ProcessInstanceState::Active
                             | ProcessInstanceState::Suspended
                             | ProcessInstanceState::Terminating
+                            // #2087 review: a completed child with a cold
+                            // parent is the legacy lost-release shape.
+                            | ProcessInstanceState::Completed
                     )
                 })
                 .filter_map(|i| i.parent_process_instance_key)

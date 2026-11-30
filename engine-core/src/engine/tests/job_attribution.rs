@@ -1239,3 +1239,28 @@ fn resume_reoffer_cascade_stamps_soft_job_deadline_on_every_replica() {
     assert_eq!(terminal_deadline(&on_leader, job_key), Some(Some(31_500)));
     assert_eq!(terminal_deadline(&on_follower, job_key), Some(Some(31_500)));
 }
+
+/// #2087 review: a stranded-completion replay can run the named instance's
+/// parent onward to a terminate end event, so the deadline resolver must take
+/// the named instances as cascade roots (it used to return an empty map).
+#[test]
+fn cascade_deadlines_cover_recover_stranded_completions() {
+    let (e, top_key, mid_key, top_job, leaf_job) = tree_with_cold_intermediate();
+    let cold = OneColdLink {
+        parent: top_key,
+        child: mid_key,
+    };
+    let leaf_key = e
+        .state()
+        .instances
+        .values()
+        .find(|i| i.process_id == "cold_leaf")
+        .unwrap()
+        .key;
+    let command = Command::RecoverStrandedCompletions {
+        instance_keys: vec![leaf_key],
+    };
+    let deadlines = e.resolve_cascade_terminal_deadlines_with(&command, &cold);
+    assert_eq!(deadlines.get(&top_job), Some(&7_100));
+    assert_eq!(deadlines.get(&leaf_job), Some(&3_100));
+}
