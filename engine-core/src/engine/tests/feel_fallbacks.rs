@@ -910,14 +910,15 @@ fn task_with_failing_boundary_timer() -> ProcessDefinition {
 
 #[test]
 fn resolved_boundary_timer_failure_does_not_duplicate_host_job() {
-    // The host's job is minted; the boundary timer's duration expression fails.
-    // Resolving the incident must re-arm ONLY the timer — a full activation
-    // re-drive would mint a SECOND host job (#1398 review).
+    // The boundary timer's duration expression fails while the host
+    // subscribes to its events, BEFORE the job is created (Zeebe
+    // `JobWorkerTaskProcessor.onActivate` → `subscribeToEvents` fails → incident,
+    // no job; #1917). Resolving the incident re-runs the activation body, which
+    // mints exactly ONE job and arms the timer (#1398 review: never two jobs).
     let (mut engine, inst) = start(task_with_failing_boundary_timer(), BTreeMap::new());
-    assert_eq!(
-        job_types(&engine),
-        vec!["work".to_string()],
-        "host job lives"
+    assert!(
+        job_types(&engine).is_empty(),
+        "no host job before the boundaries subscribe"
     );
     assert!(engine.timers().is_empty(), "no timer armed yet");
     let incident = extract_value_incident(&engine, "work", "'=d'");
@@ -1087,10 +1088,10 @@ fn mi_completion_latch_skips_reevaluation_after_variable_change() {
 
 #[test]
 fn resolved_boundary_timer_failure_preserves_user_task_host() {
-    // The same boundary-scoped retry preserves a USER TASK host: the task record
-    // is created, the boundary timer's expression fails, and resolution re-arms
-    // ONLY the timer — never a second task (#1398 review, host-preservation
-    // class).
+    // A USER TASK host likewise subscribes its boundaries before the task record
+    // is created (#1917): no task while the incident is open, and resolution
+    // creates exactly ONE task plus the timer — never a second task (#1398
+    // review, host-duplication class).
     let def = parse(
         r#"<bpmn:process id="utb" isExecutable="true">
           <bpmn:startEvent id="s" />
@@ -1110,8 +1111,8 @@ fn resolved_boundary_timer_failure_preserves_user_task_host() {
     let (mut engine, inst) = start(def, BTreeMap::new());
     assert_eq!(
         engine.state().user_tasks.len(),
-        1,
-        "the user task host is live"
+        0,
+        "no user task before the boundaries subscribe"
     );
     assert!(engine.timers().is_empty(), "no timer armed yet");
     let incident = extract_value_incident(&engine, "review", "'=d'");
@@ -1131,10 +1132,11 @@ fn resolved_boundary_timer_failure_preserves_user_task_host() {
 
 #[test]
 fn resolved_boundary_timer_failure_rearms_every_sibling_boundary() {
-    // A failing timer between two armable siblings: the boundary armed before it
-    // stays live, and resolution re-arms the failed timer AND every sibling
-    // after it (timer + message) — the host never ends up missing boundaries
-    // (#1398 review, mixed static/failing boundaries).
+    // A failing timer between two armable siblings: the host's activation
+    // fails as a whole (no task, no partially-armed boundaries; #1917), and
+    // resolution arms the failed timer AND every sibling exactly once (timer +
+    // message) — the host never ends up missing boundaries (#1398 review,
+    // mixed static/failing boundaries).
     let def = parse(
         r#"<bpmn:message id="msg" name="poke"><bpmn:extensionElements><zeebe:subscription correlationKey="=&quot;k&quot;" /></bpmn:extensionElements></bpmn:message>
         <bpmn:process id="mixb" isExecutable="true">
@@ -1168,7 +1170,12 @@ fn resolved_boundary_timer_failure_rearms_every_sibling_boundary() {
         </bpmn:process>"#,
     );
     let (mut engine, inst) = start(def, BTreeMap::new());
-    assert_eq!(engine.state().user_tasks.len(), 1, "the host is live");
+    assert_eq!(
+        engine.state().user_tasks.len(),
+        0,
+        "no host before subscribing"
+    );
+    assert!(engine.timers().is_empty(), "no boundary armed partially");
     let incident = extract_value_incident(&engine, "review", "'=d'");
     set_and_resolve(
         &mut engine,

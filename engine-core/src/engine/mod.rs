@@ -10883,10 +10883,9 @@ impl Engine {
                 // inputs and start listeners already ran), `ActivationBody`
                 // re-runs only the behaviour — never the (possibly
                 // non-idempotent) input mappings or the completed listeners
-                // (#1398 review). (A timer boundary's failure never reaches
-                // here: the host arms it via `arm_boundaries_preserving_host`,
-                // which keeps the host's effect and raises a boundary-scoped
-                // `BoundaryTimer` incident itself.)
+                // (#1398 review). A boundary failure (timer included) also
+                // lands here: the host subscribes its boundaries before its
+                // job / task exists (#1917).
                 let redrive = if self
                     .state
                     .instances
@@ -10911,15 +10910,16 @@ impl Engine {
     }
 
     /// Arms `element_id`'s boundary events for a host whose activation effect
-    /// (its job / user-task record / inner-flow spawn) is already planned in
-    /// `events`. A TIMER boundary's expression failure must NOT discard that
-    /// effect (#1398 review): the host stays live, the boundary is left
-    /// un-armed, and the incident carries a boundary-scoped
-    /// [`state::IoMappingRedrive::BoundaryTimer`] redrive so resolution re-arms
-    /// ONLY that timer (a whole-body re-drive would duplicate the host's job /
-    /// task / subscriptions). Any OTHER boundary failure (a message/signal name
-    /// or correlation key) propagates, failing the activation body as before.
-    fn arm_boundaries_preserving_host(
+    /// (its job / user-task record / inner-flow spawn) is planned in `events`.
+    /// ANY boundary expression failure — a timer that does not parse included —
+    /// propagates and fails the whole activation body, discarding the planned
+    /// effect: Zeebe subscribes to the boundary events BEFORE creating the job
+    /// (`JobWorkerTaskProcessor.onActivate` → `subscribeToEvents`), so the
+    /// incident is raised with no job and no partially-armed boundaries, and
+    /// resolution re-runs the body once (one job, every boundary armed; #1917).
+    /// The legacy boundary-scoped [`state::IoMappingRedrive::BoundaryTimer`]
+    /// redrive is still honoured for incidents recorded by older builds.
+    fn arm_host_boundaries(
         &mut self,
         events: &mut Vec<Event>,
         instance_key: Key,
@@ -10932,22 +10932,6 @@ impl Engine {
         match failed {
             None => {
                 events.extend(armed);
-                Ok(())
-            }
-            Some((boundary_element_id, failure)) if failure.boundary_timer.is_some() => {
-                // Keep the boundaries armed before the failing timer; the
-                // redrive resumes the un-armed suffix from the failing one.
-                events.extend(armed);
-                events.push(self.expression_incident(
-                    instance_key,
-                    element_instance_key,
-                    element_id.to_string(),
-                    failure,
-                    Some(state::IoMappingRedrive::BoundaryTimer {
-                        boundary_element_id,
-                        base: scope,
-                    }),
-                ));
                 Ok(())
             }
             Some((_, failure)) => Err(failure),
@@ -11035,7 +11019,7 @@ impl Engine {
                             cancel: false,
                         });
                     }
-                    self.arm_boundaries_preserving_host(
+                    self.arm_host_boundaries(
                         &mut events,
                         instance_key,
                         element_instance_key,
@@ -11103,10 +11087,9 @@ impl Engine {
                         variables: catalog_var,
                     });
                 }
-                // Arm timers/subscriptions for every attached boundary event,
-                // preserving the already-minted job on a timer-boundary failure
-                // (#1398 review).
-                self.arm_boundaries_preserving_host(
+                // Arm timers/subscriptions for every attached boundary event; a
+                // failure discards the planned job (Zeebe subscribes first, #1917).
+                self.arm_host_boundaries(
                     &mut events,
                     instance_key,
                     element_instance_key,
@@ -11130,7 +11113,7 @@ impl Engine {
                 )? {
                     return Ok((events, followups));
                 }
-                self.arm_boundaries_preserving_host(
+                self.arm_host_boundaries(
                     &mut events,
                     instance_key,
                     element_instance_key,
@@ -11208,7 +11191,7 @@ impl Engine {
                 // A sub-process can also carry timer/message boundary events;
                 // arm them just like a service task's, preserving the
                 // already-planned inner-flow spawn on a timer-boundary failure.
-                self.arm_boundaries_preserving_host(
+                self.arm_host_boundaries(
                     &mut events,
                     instance_key,
                     element_instance_key,
@@ -11272,7 +11255,7 @@ impl Engine {
                 // activity (timers/messages interrupt the wait for the child),
                 // preserving the already-planned child spawn on a
                 // timer-boundary failure.
-                self.arm_boundaries_preserving_host(
+                self.arm_host_boundaries(
                     &mut events,
                     instance_key,
                     element_instance_key,

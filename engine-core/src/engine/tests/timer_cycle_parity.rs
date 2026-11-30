@@ -544,3 +544,29 @@ fn calendar_period_start_timer_month_end() {
     );
     assert_eq!(start_due(&engine), Some(at(2026, 2, 28, 10, 0)));
 }
+
+/// #1917: a boundary `timeCycle` that does not parse (`PT1.5H` — only seconds
+/// may be fractional in a `java.time.Duration`) must raise an
+/// `EXTRACT_VALUE_ERROR` incident on the host before its job is created
+/// (Zeebe `CatchEventBehavior.subscribeToEvents`), never silently disarm the
+/// host's boundary timers while the task proceeds.
+#[test]
+fn unparsable_boundary_cycle_raises_incident_before_job() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(boundary_process(
+            "R/1970-01-01T00:00:30.5Z/PT1.5H",
+        )))
+        .unwrap();
+    let log = engine
+        .apply_command_at(Command::create_instance("ticker"), 0)
+        .unwrap();
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "exactly one incident: {log:?}");
+    assert_eq!(incidents[0].kind, state::IncidentKind::ExtractValueError);
+    assert_eq!(incidents[0].element_id, "work");
+    assert!(
+        !log.iter().any(|e| matches!(e, Event::JobCreated { .. })),
+        "no job before the boundaries are subscribed: {log:?}"
+    );
+}
