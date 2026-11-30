@@ -273,6 +273,43 @@ const DMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </decision>
 </definitions>"#;
 
+/// #1917: a host task whose boundary `timeCycle` does not parse (`PT1.5H` —
+/// only seconds may be fractional in a `java.time.Duration`).
+const UNARMABLE_BOUNDARY_BPMN: &str = r#"
+  <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                    xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"
+                    xmlns:dc="http://www.omg.org/spec/DD/20100524/DC"
+                    xmlns:di="http://www.omg.org/spec/DD/20100524/DI"
+                    xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="unarmable-defs">
+    <bpmn:process id="unarmable-boundary" isExecutable="true">
+      <bpmn:startEvent id="ub-start" />
+      <bpmn:serviceTask id="ub-work">
+        <bpmn:extensionElements><zeebe:taskDefinition type="ub-work" /></bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:boundaryEvent id="ub-tick" attachedToRef="ub-work" cancelActivity="false">
+        <bpmn:timerEventDefinition><bpmn:timeCycle>R/1970-01-01T00:00:30.5Z/PT1.5H</bpmn:timeCycle></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+      <bpmn:endEvent id="ub-done" />
+      <bpmn:endEvent id="ub-ticked" />
+      <bpmn:sequenceFlow id="ub-f1" sourceRef="ub-start" targetRef="ub-work" />
+      <bpmn:sequenceFlow id="ub-f2" sourceRef="ub-work" targetRef="ub-done" />
+      <bpmn:sequenceFlow id="ub-f3" sourceRef="ub-tick" targetRef="ub-ticked" />
+    </bpmn:process>
+    <bpmndi:BPMNDiagram id="ub-diagram">
+      <bpmndi:BPMNPlane id="ub-plane" bpmnElement="unarmable-boundary">
+        <bpmndi:BPMNShape id="ub-start-di" bpmnElement="ub-start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNShape id="ub-work-di" bpmnElement="ub-work"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNShape id="ub-tick-di" bpmnElement="ub-tick"><dc:Bounds x="232" y="140" width="36" height="36" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNShape id="ub-done-di" bpmnElement="ub-done"><dc:Bounds x="350" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNShape id="ub-ticked-di" bpmnElement="ub-ticked"><dc:Bounds x="350" y="210" width="36" height="36" /></bpmndi:BPMNShape>
+        <bpmndi:BPMNEdge id="ub-f1-di" bpmnElement="ub-f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+        <bpmndi:BPMNEdge id="ub-f2-di" bpmnElement="ub-f2"><di:waypoint x="290" y="118" /><di:waypoint x="350" y="118" /></bpmndi:BPMNEdge>
+        <bpmndi:BPMNEdge id="ub-f3-di" bpmnElement="ub-f3"><di:waypoint x="250" y="176" /><di:waypoint x="250" y="228" /><di:waypoint x="350" y="228" /></bpmndi:BPMNEdge>
+      </bpmndi:BPMNPlane>
+    </bpmndi:BPMNDiagram>
+  </bpmn:definitions>
+"#;
+
 #[allow(
     clippy::too_many_lines,
     reason = "one linear scenario script; splitting it would scatter the corpus"
@@ -1126,6 +1163,30 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::suspend_instance(sc_instance));
     g.push(Command::cancel_instance(sc_instance));
     g.push(Command::cancel_instance_including_suspended(sc_instance));
+
+    // ---- Unarmable boundary timer (#1917) ----------------------------------
+    // A host whose boundary timer cannot be armed now fails its whole
+    // activation (Zeebe `CatchEventBehavior.subscribeToEvents`): an incident
+    // on the host and NO job. The previous release created the job and only
+    // raised the incident beside it, so the same command journals different
+    // events across the two builds — a ratified upgrade-boundary divergence
+    // (`divergence-allowlist.json`), never a rolling upgrade. It is the LAST
+    // scenario: head mints one key fewer (no job), which would otherwise shift
+    // every later scenario's keys.
+    g.scenario("unarmable-boundary-timer");
+    for model in nanobpmn_engine_core::bpmn::parse_bpmn(UNARMABLE_BOUNDARY_BPMN)
+        .expect("unarmable-boundary model")
+    {
+        g.push(Command::DeployProcess(model));
+    }
+    let ub = g.push(create("unarmable-boundary", BTreeMap::new()));
+    if g.exclude.is_empty() {
+        assert!(
+            ub.iter().any(|e| e.get("IncidentRaised").is_some())
+                && !ub.iter().any(|e| e.get("JobCreated").is_some()),
+            "an unarmable boundary fails the host activation before its job"
+        );
+    }
 
     let outcomes = std::mem::take(&mut g.outcomes);
     let labels = std::mem::take(&mut g.labels);
