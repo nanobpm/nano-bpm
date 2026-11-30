@@ -3912,7 +3912,7 @@ fn reseed_from_engine_state(
     state: &nanobpmn_engine_core::State,
     surviving: &[&Event],
 ) -> rusqlite::Result<()> {
-    shard.reset()?;
+    shard.reset_for_reseed()?;
     shard.seed_from_engine_state(state)?;
     // Replay the durable terminal-audit archive on top of the live snapshot
     // (issue #831): the snapshot only carries live instances, so completed/
