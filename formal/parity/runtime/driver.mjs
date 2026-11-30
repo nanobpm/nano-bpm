@@ -18,8 +18,14 @@ import { join } from "node:path";
  *     "bpmn": "process.bpmn",         // resource next to scenario.json
  *     "processId": "Process_...",
  *     "variables": { },               // start variables (optional)
+ *     "start": {                      // optional (#1971): start the observed
+ *       "op": "publishMessage",       // instance through a message start event
+ *       "name": "M", "correlationKey": "k", "variables": { },
+ *       "timeToLive": 600000, "messageId": "m1"
+ *     },                              // instead of createInstance (none start)
  *     "steps": [                      // ordered, serialised
  *       { "op": "activateAndComplete", "jobType": "a", "variables": { "a": 1 } },
+ *       { "op": "activateAndComplete", "jobType": "a", "expectJobs": 1 },
  *       { "op": "completeOneJob", "jobType": "a", "variables": { "a": 1 } },
  *       { "op": "setVariables", "variables": { "route_G1": [["f2"]] } },
  *       { "op": "correlateMessage", "name": "M", "correlationKey": "k", "variables": {} },
@@ -42,8 +48,17 @@ export function loadScenario(dir) {
 
 async function dispatchStep(backend, handle, step) {
   switch (step.op) {
-    case "activateAndComplete":
-      return backend.activateAndComplete(handle, step.jobType, step.variables ?? {});
+    case "activateAndComplete": {
+      const n = await backend.activateAndComplete(handle, step.jobType, step.variables ?? {});
+      // `expectJobs` (#1971) pins how many jobs the step activates, so a run
+      // with an extra instance or token fails on both backends alike.
+      if (step.expectJobs != null && n !== step.expectJobs) {
+        throw new Error(
+          `activateAndComplete '${step.jobType}' activated ${n} job(s), expected ${step.expectJobs}`,
+        );
+      }
+      return n;
+    }
     case "completeOneJob":
       return backend.completeOneJob(handle, step.jobType, step.variables ?? {});
     case "setVariables":
@@ -80,13 +95,32 @@ async function dispatchStep(backend, handle, step) {
 }
 
 /**
+ * Create the observed instance: a none start (`createInstance`) by default, or
+ * — when the scenario declares `start` (#1971) — a message publication that a
+ * message start event correlates. A message-start scenario carries its
+ * variables on the publication, so a top-level `variables` is a malformed
+ * scenario.
+ */
+export async function startInstance(backend, scenario) {
+  const start = scenario.start;
+  if (start == null) return backend.start(scenario.processId, scenario.variables ?? {});
+  if (start.op !== "publishMessage") {
+    throw new Error(`unknown scenario start op: ${JSON.stringify(start.op)}`);
+  }
+  if (scenario.variables != null) {
+    throw new Error("a message-start scenario carries its variables on the start publication");
+  }
+  return backend.startByMessage(scenario.processId, start);
+}
+
+/**
  * Run one scenario against one backend, returning its normalised observation.
  * The backend is reset first so a shared/in-process engine starts clean.
  */
 export async function runScenario(backend, scenario) {
   await backend.reset();
   await backend.deploy(scenario.xml);
-  const handle = await backend.start(scenario.processId, scenario.variables ?? {});
+  const handle = await startInstance(backend, scenario);
   for (const step of scenario.steps ?? []) {
     await dispatchStep(backend, handle, step);
   }

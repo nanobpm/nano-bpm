@@ -1,0 +1,38 @@
+{
+  "name": "message-start-buffered",
+  "bpmn": "process.bpmn",
+  "processId": "parity-msg-start-buffered",
+  "start": {
+    "op": "publishMessage",
+    "name": "parity-msg-start-buffered-start",
+    "correlationKey": "parity-msg-start-buffered",
+    "variables": {
+      "order": 1
+    },
+    "timeToLive": 600000
+  },
+  "steps": [
+    {
+      "op": "activateAndComplete",
+      "jobType": "msg-start-a",
+      "variables": {
+        "done": true
+      }
+    }
+  ],
+  "expect": {
+    "completed": true,
+    "variables": {
+      "order": 1,
+      "done": true
+    },
+    "jobsCreated": {
+      "msg-start-a": 1
+    },
+    "completedElements": {
+      "StartEvent_MS": 1,
+      "Task_A": 1,
+      "EndEvent_1": 1
+    }
+  }
+}

@@ -89,6 +89,33 @@ export class NanoBackend {
     return { processInstanceKey: String(res.created) };
   }
 
+  // Start the observed instance through a MESSAGE START EVENT (#1971): the
+  // scenario's `start` publication is published as given (TTL / messageId as
+  // in `publishMessage`), and the observed instance is the FIRST instance of
+  // `processId` that this publication created. A publication that starts no
+  // instance fails loudly (the Camunda adapter fails the same way when no
+  // instance key can be learned).
+  async startByMessage(processId, start) {
+    const before = JSON.parse(this.engine.events()).length;
+    this.engine.publishMessage(
+      start.name,
+      start.correlationKey,
+      JSON.stringify(start.variables ?? {}),
+      start.timeToLive ?? 0,
+      start.messageId ?? undefined,
+    );
+    const created = JSON.parse(this.engine.events())
+      .slice(before)
+      .find((ev) => ev.type === "ProcessInstanceCreated" && ev.process_id === processId);
+    if (!created) {
+      throw new Error(
+        `the start publication '${start.name}' (correlation key ` +
+          `'${start.correlationKey}') started no instance of '${processId}'`,
+      );
+    }
+    return { processInstanceKey: String(created.instance_key) };
+  }
+
   async activateAndComplete(_handle, jobType, variables) {
     // RTC is synchronous, so the job is already `Created` and activatable.
     // Use the SAME activation cap as the Camunda backend so both engines drive

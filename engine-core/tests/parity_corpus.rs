@@ -100,7 +100,13 @@ impl Run {
         self.events.extend(evs);
     }
 
-    fn complete_jobs(&mut self, job_type: &str, max: usize, variables: BTreeMap<String, Value>) {
+    fn complete_jobs(
+        &mut self,
+        job_type: &str,
+        max: usize,
+        expect_jobs: Option<u64>,
+        variables: BTreeMap<String, Value>,
+    ) {
         let jobs = self
             .engine
             .activate_jobs(job_type, "parity-runner", max, 60_000, self.now);
@@ -108,9 +114,38 @@ impl Run {
             !jobs.is_empty(),
             "no '{job_type}' job was activatable (the runtime backends throw here too)"
         );
+        // `expectJobs` (#1971): the step pins how many jobs it activates, so a
+        // run with an extra instance (e.g. a second message-start instance on
+        // a correlation key that already has an active one) fails here too.
+        if let Some(want) = expect_jobs {
+            assert_eq!(
+                jobs.len() as u64,
+                want,
+                "'{job_type}': activated job count differs from the step's expectJobs"
+            );
+        }
         for job in jobs {
             self.apply(Command::complete_job_with(job.key, variables.clone()));
         }
+    }
+}
+
+/// A `publishMessage` (or `correlateMessage`) step or `start` as the engine
+/// command: `timeToLive` / `messageId` (#1969) map exactly as the wasm
+/// `TestEngine.publishMessage` the nano backend calls.
+fn publication(step: &Json) -> Command {
+    let s = |k: &str| step[k].as_str().unwrap().to_string();
+    Command::CorrelateMessage {
+        message_name: s("name"),
+        correlation_key: s("correlationKey"),
+        variables: vars(step.get("variables")),
+        business_id: None,
+        message_key: None,
+        time_to_live: step.get("timeToLive").and_then(Json::as_u64),
+        message_id: step
+            .get("messageId")
+            .and_then(Json::as_str)
+            .map(str::to_string),
     }
 }
 
@@ -124,15 +159,38 @@ fn run_scenario(path: &Path) -> (Key, Vec<Event>) {
         events: Vec::new(),
     };
     run.apply(Command::DeployResources(parse_bpmn(&xml).unwrap()));
-    run.apply(Command::create_instance_with(
-        sc["processId"].as_str().unwrap(),
-        vars(sc.get("variables")),
-    ));
+    // The observed instance is created by a none start (`createInstance`), or —
+    // when the scenario declares a `start` (#1971) — by a message publication
+    // that a message start event correlates: the FIRST instance that
+    // publication starts is the observed one (the same rule as the wasm
+    // `NanoBackend.startByMessage` and `CamundaBackend.startByMessage`).
+    match sc.get("start") {
+        None => run.apply(Command::create_instance_with(
+            sc["processId"].as_str().unwrap(),
+            vars(sc.get("variables")),
+        )),
+        Some(start) => {
+            assert_eq!(
+                start["op"].as_str(),
+                Some("publishMessage"),
+                "unknown scenario start op"
+            );
+            assert!(
+                sc.get("variables").is_none(),
+                "a message-start scenario carries its variables on the publication"
+            );
+            run.apply(publication(start));
+        }
+    }
     let pik = run
         .events
         .iter()
         .find_map(|e| match e {
-            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            Event::ProcessInstanceCreated {
+                instance_key,
+                process_id,
+                ..
+            } if process_id == sc["processId"].as_str().unwrap() => Some(*instance_key),
             _ => None,
         })
         .expect("instance created");
@@ -141,8 +199,13 @@ fn run_scenario(path: &Path) -> (Key, Vec<Event>) {
         let v = vars(step.get("variables"));
         let s = |k: &str| step[k].as_str().unwrap().to_string();
         match step["op"].as_str().unwrap() {
-            "activateAndComplete" => run.complete_jobs(&s("jobType"), MAX_JOBS_TO_ACTIVATE, v),
-            "completeOneJob" => run.complete_jobs(&s("jobType"), 1, v),
+            "activateAndComplete" => run.complete_jobs(
+                &s("jobType"),
+                MAX_JOBS_TO_ACTIVATE,
+                step.get("expectJobs").and_then(Json::as_u64),
+                v,
+            ),
+            "completeOneJob" => run.complete_jobs(&s("jobType"), 1, None, v),
             "setVariables" => run.apply(Command::SetVariables {
                 scope_key: pik,
                 variables: v,
@@ -151,18 +214,7 @@ fn run_scenario(path: &Path) -> (Key, Vec<Event>) {
             "correlateMessage" | "publishMessage" => {
                 // `timeToLive` / `messageId` (#1969): the same mapping as the
                 // wasm `TestEngine.publishMessage` the nano backend calls.
-                let cmd = Command::CorrelateMessage {
-                    message_name: s("name"),
-                    correlation_key: s("correlationKey"),
-                    variables: v,
-                    business_id: None,
-                    message_key: None,
-                    time_to_live: step.get("timeToLive").and_then(Json::as_u64),
-                    message_id: step
-                        .get("messageId")
-                        .and_then(Json::as_str)
-                        .map(str::to_string),
-                };
+                let cmd = publication(&step);
                 if step.get("expectRejected").and_then(Json::as_bool) == Some(true) {
                     let res = run.engine.apply_command_at(cmd, run.now);
                     assert!(
