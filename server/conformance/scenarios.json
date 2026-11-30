@@ -263,6 +263,62 @@
       ]
     },
     {
+      "name": "deploy-and-read-resources",
+      "steps": [
+        { "id": "deploy-decision", "op": "createDeployment", "js": "deployDecision", "resources": ["conformance-decision.dmn"], "compare": "status" },
+        { "id": "evaluate-decision", "op": "evaluateDecision", "body": { "decisionDefinitionId": "conformance-tier", "variables": { "amount": 150 } }, "compare": "body" },
+        { "id": "deploy-form", "op": "createDeployment", "js": "deployForm", "resources": ["conformance-form.form"], "capture": { "form": ["/deployments/0/form/formKey", "/formKey"] }, "compare": "status" },
+        { "id": "get-form", "op": "getFormByKey", "params": { "formKey": "${form}" }, "compare": "body" },
+        { "id": "deploy-resource", "op": "createDeployment", "js": "deployResource", "resources": ["conformance-resource.rpa"], "capture": { "res": ["/deployments/0/resource/resourceKey", "/resourceKey"] }, "compare": "status" },
+        { "id": "get-resource", "op": "getResource", "params": { "resourceKey": "${res}" }, "compare": "body" }
+      ]
+    },
+    {
+      "name": "incident-resolve-and-timeout",
+      "steps": [
+        { "id": "deploy", "op": "createDeployment", "resources": ["conformance-service.bpmn"], "compare": "status" },
+        { "id": "create", "op": "createProcessInstance", "body": { "processDefinitionId": "conformance-service", "variables": { "orderId": "o-res" } }, "capture": { "pi": ["/processInstanceKey", "/created"] }, "compare": "status" },
+        { "id": "activate", "op": "activateJobs", "body": { "type": "conformance-work", "maxJobsToActivate": 1, "timeout": 60000, "worker": "conformance", "requestTimeout": -1 }, "capture": { "job": ["/jobs/0/jobKey", "/0/key"], "ei": ["/jobs/0/elementInstanceKey", "/0/elementInstanceKey"] }, "compare": "status" },
+        { "id": "update-timeout", "op": "updateJob", "js": "updateTimeout", "params": { "jobKey": "${job}" }, "body": { "changeset": { "timeout": 120000 } }, "compare": "status" },
+        { "id": "fail-no-retries", "op": "failJob", "params": { "jobKey": "${job}" }, "body": { "retries": 0, "errorMessage": "boom" }, "compare": "status" },
+        { "id": "update-retries", "op": "updateJob", "params": { "jobKey": "${job}" }, "body": { "changeset": { "retries": 2 } }, "compare": "status" },
+        { "id": "search-incidents", "op": "searchIncidents", "body": { "filter": { "processInstanceKey": "${pi}" } }, "capture": { "incident": ["/items/0/incidentKey"] }, "compare": "status" },
+        { "id": "resolve-incident", "op": "resolveIncident", "params": { "incidentKey": "${incident}" }, "compare": "status" },
+        { "id": "search-incidents-resolved", "op": "searchIncidents", "body": { "filter": { "processInstanceKey": "${pi}" } }, "compare": "body" },
+        { "id": "cancel", "op": "cancelProcessInstance", "params": { "processInstanceKey": "${pi}" }, "compare": "status" }
+      ]
+    },
+    {
+      "name": "modify-and-migrate",
+      "steps": [
+        { "id": "deploy", "op": "createDeployment", "resources": ["conformance-service.bpmn"], "compare": "status" },
+        { "id": "deploy-target", "op": "createDeployment", "resources": ["conformance-migrate-target.bpmn"], "compare": "status" },
+        { "id": "create-target", "op": "createProcessInstance", "body": { "processDefinitionId": "conformance-migrate-target" }, "capture": { "target_pi": ["/processInstanceKey", "/created"] }, "compare": "status" },
+        { "id": "search-target", "op": "searchProcessInstances", "body": { "filter": { "processInstanceKey": "${target_pi}" } }, "capture": { "target": ["/items/0/processDefinitionKey"] }, "compare": "status" },
+        { "id": "create", "op": "createProcessInstance", "body": { "processDefinitionId": "conformance-service", "variables": { "orderId": "o-mod" } }, "capture": { "pi": ["/processInstanceKey", "/created"] }, "compare": "status" },
+        { "id": "activate", "op": "activateJobs", "body": { "type": "conformance-work", "maxJobsToActivate": 1, "timeout": 60000, "worker": "conformance", "requestTimeout": -1 }, "capture": { "ei": ["/jobs/0/elementInstanceKey", "/0/elementInstanceKey"] }, "compare": "status" },
+        { "id": "modify", "op": "modifyProcessInstance", "params": { "processInstanceKey": "${pi}" }, "body": { "activateInstructions": [{ "elementId": "handle" }], "terminateInstructions": [{ "elementInstanceKey": "${ei}" }] }, "compare": "status" },
+        { "id": "search-user-tasks", "op": "searchUserTasks", "body": { "filter": { "processInstanceKey": "${pi}" } }, "compare": "body" },
+        { "id": "migrate", "op": "migrateProcessInstance", "params": { "processInstanceKey": "${pi}" }, "body": { "targetProcessDefinitionKey": "${target}", "mappingInstructions": [{ "sourceElementId": "handle", "targetElementId": "handle" }] }, "compare": "status" },
+        { "id": "search-migrated", "op": "searchProcessInstances", "body": { "filter": { "processInstanceKey": "${pi}" } }, "compare": "body" },
+        { "id": "cancel", "op": "cancelProcessInstance", "params": { "processInstanceKey": "${pi}" }, "compare": "status" }
+      ]
+    },
+    {
+      "name": "agent-instance",
+      "steps": [
+        { "id": "deploy", "op": "createDeployment", "resources": ["conformance-agent.bpmn"], "compare": "status" },
+        { "id": "create", "op": "createProcessInstance", "body": { "processDefinitionId": "conformance-agent", "variables": { "orderId": "o-agent" } }, "capture": { "pi": ["/processInstanceKey", "/created"] }, "compare": "status" },
+        { "id": "activate", "op": "activateJobs", "body": { "type": "conformance-agent", "maxJobsToActivate": 1, "timeout": 60000, "worker": "conformance", "requestTimeout": -1, "withLease": true }, "capture": { "lease": ["/jobs/0/jobLeaseToken", "/0/jobLeaseToken"], "job": ["/jobs/0/jobKey", "/0/key"], "ei": ["/jobs/0/elementInstanceKey", "/0/elementInstanceKey"] }, "compare": "status" },
+        { "id": "create-agent", "op": "createAgentInstance", "body": { "elementInstanceKey": "${ei}", "jobKey": "${job}", "jobLeaseToken": "${lease}", "history": [{ "historyItemId": "configuration", "loopIteration": 1, "role": "CONFIGURATION", "content": [], "producedAt": "2026-01-01T00:00:00Z", "model": "model", "provider": "provider", "systemPrompt": [{ "contentType": "TEXT", "text": "prompt" }] }] }, "capture": { "agent": ["/agentInstanceKey"] }, "compare": "body" },
+        { "id": "update-agent", "op": "updateAgentInstance", "params": { "agentInstanceKey": "${agent}" }, "body": { "elementInstanceKey": "${ei}", "jobKey": "${job}", "jobLeaseToken": "${lease}", "status": "THINKING", "history": [{ "historyItemId": "turn-1", "loopIteration": 1, "role": "USER", "content": [{ "contentType": "TEXT", "text": "hello" }], "producedAt": "2026-01-01T00:00:01Z" }] }, "compare": "body" },
+        { "id": "get-agent", "op": "getAgentInstance", "params": { "agentInstanceKey": "${agent}" }, "compare": "body" },
+        { "id": "search-agents", "op": "searchAgentInstances", "body": { "filter": { "processInstanceKey": "${pi}" } }, "compare": "body" },
+        { "id": "search-agent-history", "op": "searchAgentInstanceHistory", "params": { "agentInstanceKey": "${agent}" }, "body": { }, "compare": "body" },
+        { "id": "cancel", "op": "cancelProcessInstance", "params": { "processInstanceKey": "${pi}" }, "compare": "status" }
+      ]
+    },
+    {
       "name": "errors",
       "steps": [
         {
