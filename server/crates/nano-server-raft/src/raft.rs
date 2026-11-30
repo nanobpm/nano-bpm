@@ -611,26 +611,10 @@ pub fn engine_error_status(e: &nanobpmn_engine_core::EngineError) -> (u16, Strin
 /// `CompleteJob` is mis-reported as `Status404_TheJobWithTheGivenKeyWasNotFound`,
 /// falsely claiming the job is missing. #1308.
 pub fn engine_error_status_for(kind: &str, e: &nanobpmn_engine_core::EngineError) -> (u16, String) {
-    use nanobpmn_engine_core::EngineError as E;
-    if kind == "complete_job" {
-        // The `CompleteJob` endpoint's direct (non-Raft) contract for its
-        // ad-hoc-completion and business-id rejections (`complete_job_impl`):
-        // an unknown/contradictory ad-hoc activation target and an invalid
-        // business id are 400 (invalid data), a business-id conflict is 409.
-        // The shared mapping (`EngineError::problem`) already agrees for all of
-        // these except `AdHocUnknownElement`, which it maps to 404; this override
-        // exists to keep that one at 400 for `CompleteJob`.
-        match e {
-            E::AdHocUnknownElement { .. }
-            | E::AdHocActivateWithCompletion { .. }
-            | E::BusinessIdInvalid { .. } => return (400, e.to_string()),
-            E::BusinessIdOnChildInstance { .. } | E::BusinessIdAlreadyAssigned { .. } => {
-                return (409, e.to_string());
-            }
-            _ => {}
-        }
-    }
-    engine_error_status(e)
+    // The per-command overrides live in the shared engine-core mapping
+    // (`EngineError::problem_for`, #1981), not here.
+    let p = e.problem_for(kind);
+    (p.status, p.detail)
 }
 
 /// In-memory Raft log store (v2 `RaftLogStorage`). Holds the log entries, the
