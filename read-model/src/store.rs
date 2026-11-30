@@ -25,8 +25,8 @@ use std::sync::Mutex;
 use nanobpmn_engine_core::{
     AgentHistoryCommitStatus, AgentHistoryContent, AgentHistoryContentType, AgentHistoryRecord,
     AgentHistoryRole, AgentInstance, AgentInstanceStatus, Event, IncidentKind, IncidentState,
-    JobKind, JobState, Key, ListenerEventType, ProcessInstanceState, TaskListenerEventType,
-    UserTaskState, Value, partition_of, LOCAL_MASK,
+    JobKind, JobState, Key, LOCAL_MASK, ListenerEventType, ProcessInstanceState,
+    TaskListenerEventType, UserTaskState, Value, partition_of,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -12430,16 +12430,31 @@ mod definition_xml_tests {
         sharded.extend(project(&[i2]));
         sharded.sort();
         let keys: std::collections::BTreeSet<_> = sharded.iter().map(|r| r.2).collect();
-        assert_eq!(keys.len(), 4, "variable keys collide across shards: {sharded:?}");
+        assert_eq!(
+            keys.len(),
+            4,
+            "variable keys collide across shards: {sharded:?}"
+        );
         for (scope, _, key) in &sharded {
-            assert_eq!(partition_of(*key), partition_of(*scope), "key routes to its shard");
+            assert_eq!(
+                partition_of(*key),
+                partition_of(*scope),
+                "key routes to its shard"
+            );
         }
-        assert_eq!(project(&[i1, i2]), sharded, "keys depend on the shard split");
+        assert_eq!(
+            project(&[i1, i2]),
+            sharded,
+            "keys depend on the shard split"
+        );
         // Re-projection keeps the key; an update overwrites the value in place.
         let store = ReadStore::open(None).unwrap();
         store.export(&[&created_event(i1), &vars(i1)]).unwrap();
         let snap = |s: &ReadStore| -> Vec<(super::Key, String, String)> {
-            s.variables().into_iter().map(|r| (r.key, r.name, r.value)).collect()
+            s.variables()
+                .into_iter()
+                .map(|r| (r.key, r.name, r.value))
+                .collect()
         };
         let before = snap(&store);
         store.export(&[&vars(i1)]).unwrap();
