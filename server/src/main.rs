@@ -35245,8 +35245,14 @@ mod clustered_startup_tests {
             raft_configured: true,
             ..ServerImpl::default()
         };
-        assert!(node.raft.is_empty(), "mid-bootstrap: no Raft partition registered");
-        assert!(node.raft_replicated(), "a configured Raft node is replicated");
+        assert!(
+            node.raft.is_empty(),
+            "mid-bootstrap: no Raft partition registered"
+        );
+        assert!(
+            node.raft_replicated(),
+            "a configured Raft node is replicated"
+        );
         let before = node.engine.all()[0]
             .with(|j| j.state().instances.len())
             .await;
@@ -35264,7 +35270,10 @@ mod clustered_startup_tests {
         let after = node.engine.all()[0]
             .with(|j| j.state().instances.len())
             .await;
-        assert_eq!(before, after, "no instance may be applied outside the Raft log");
+        assert_eq!(
+            before, after,
+            "no instance may be applied outside the Raft log"
+        );
     }
 
     /// #1888 defect-class guard: the replication mode is decided ONLY by
@@ -35284,8 +35293,8 @@ mod clustered_startup_tests {
                 continue;
             }
             let in_predicate = code.starts_with("self.raft_configured ||");
-            let marked = (i.saturating_sub(2)..i)
-                .any(|j| lines[j].contains("raft-registry-occupancy:"));
+            let marked =
+                (i.saturating_sub(2)..i).any(|j| lines[j].contains("raft-registry-occupancy:"));
             let in_test_assert = code.starts_with("node.raft.is_empty()")
                 || code.starts_with("assert!(node.raft.is_empty()");
             if !(in_predicate || marked || in_test_assert) {
