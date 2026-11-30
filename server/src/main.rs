@@ -15,6 +15,7 @@ mod console_api;
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
 mod consumers;
+mod error_parity;
 mod falcon;
 mod mcp;
 #[cfg(test)]
@@ -1006,7 +1007,7 @@ impl ServerImpl {
             )),
             Err((409, _)) => Ok(Resp::Status409_AClusterVariableWithThisNameAlreadyExists(
                 problem(
-                    "Cluster variable already exists",
+                    "ALREADY_EXISTS",
                     409,
                     format!(
                         "A global cluster variable named '{}' already exists.",
@@ -1047,7 +1048,7 @@ impl ServerImpl {
             Err((409, _)) => Ok(
                 Resp::Status409_AClusterVariableWithThisNameAlreadyExistsForTheGivenTenant(
                     problem(
-                        "Cluster variable already exists",
+                        "ALREADY_EXISTS",
                         409,
                         format!(
                             "A cluster variable named '{}' already exists for tenant '{tenant}'.",
@@ -27629,7 +27630,14 @@ fn agent_create_http_error(
     detail: String,
 ) -> apis::agent_instance::CreateAgentInstanceResponse {
     use apis::agent_instance::CreateAgentInstanceResponse as Resp;
-    let problem = problem("Agent instance creation rejected", status, detail);
+    // A 409 here is a duplicate resource: Camunda's `ALREADY_EXISTS`, not the
+    // status-derived `INVALID_STATE` (#1799).
+    let title = if status == 409 {
+        "ALREADY_EXISTS"
+    } else {
+        "Agent instance creation rejected"
+    };
+    let problem = problem(title, status, detail);
     match status {
         400 => Resp::Status400_TheProvidedDataIsNotValid(problem),
         404 => {
@@ -32421,6 +32429,10 @@ async fn main() {
     // deliberately outside its scope. Off/lenient/strict via
     // NANOBPM_RESPONSE_VALIDATION (default: strict).
     app = app.layer(axum::middleware::from_fn(response_contract::guard));
+    // Camunda-shaped problem details for every `/v2` error the extractors,
+    // router or body limit answer before a handler runs (#1799). Outside the
+    // contract guard so it also covers the guard's own pass-through errors.
+    app = error_parity::layer(app);
     // Retry-After on every 503 lacking one (#1869): the generated 503 variants
     // carry no headers, so the publication-gate 503s (#1604/#1866) and the
     // rest of the class would otherwise give clients no retry hint.
