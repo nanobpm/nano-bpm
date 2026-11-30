@@ -45,19 +45,18 @@ collapse into behaviour the engine already has:
    and asserts the model's `=response.statusCode` output mapping yields
    `shipStatus: 200`.
 3. **Call-activity wait state** — an `elementActivated` breakpoint pauses the run
-   at the call activity. The child instance root exists (the engine spawns it
-   eagerly) but is **idle** — no token, no child job — so nothing has raced ahead
-   of the recorder's decision. Resuming lets the child advance (its job again
+   at the call activity. No child instance exists yet — as in Zeebe (#2107), the
+   child process activation is a queued follow-up of the call activity's
+   activation — so nothing has raced ahead of the recorder's decision. Resuming lets the child advance (its job again
    waits unraced) and both instances complete.
 
-## Fidelity note (eager child spawn)
+## Fidelity note (deferred child spawn)
 
-Unlike Zeebe's `stubCallActivities` — which creates **no** child — the WASM engine
-spawns the child *instance* when the call activity activates, then holds it idle at
-the breakpoint. The decision point is the same, but a clean "complete the call
-element with mocked child outputs and never run the child" needs either a
-`cancelInstance` on the idle child subtree or a future stub hook; it is called out
-below as a residual rather than asserted here.
+Since #2107 the WASM engine queues the child process activation behind the call
+activity's activation, as Zeebe does, so at the breakpoint no child exists. Resuming
+spawns and runs it. A clean "complete the call element with mocked child outputs
+and never run the child" still needs a future stub hook; it is called out below as
+a residual rather than asserted here.
 
 ## Not covered here (the shared-cluster design still earns these)
 
