@@ -1595,6 +1595,8 @@ async fn handle_client_frame(
                 body: Some(serde_json::json!({
                     "signalKey": signal_key.filter(|_| !applied.is_empty()).map(|k| k.to_string()),
                     "appliedPartitions": applied,
+                    // Itemised so the originator marks only these indeterminate.
+                    "failedPartitions": local_failed,
                 })),
             });
         }

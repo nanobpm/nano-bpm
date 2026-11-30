@@ -13113,6 +13113,22 @@ impl ServerImpl {
             )
     }
 
+    /// Awaits the detached proposer's routing-completion barrier (#2168),
+    /// bounded by [`ROUTE_ATTEMPT_OBSERVE`]: the apply already committed, so a
+    /// slow route is logged (the detached task still owns and finishes it)
+    /// rather than reported as a failure that would hide the committed key.
+    async fn await_routing_barrier(target: u64, done: tokio::sync::oneshot::Receiver<()>) {
+        if tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, done)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "partition {target}: follow-up routing not finished within {:?}",
+                ROUTE_ATTEMPT_OBSERVE
+            );
+        }
+    }
+
     /// Removes the routable follow-ups from a proposal result whose detached
     /// proposer owns their routing (#1582), so the observer never re-routes them.
     fn strip_routable(
@@ -13212,6 +13228,14 @@ impl ServerImpl {
             // completes (#1582). A routed follow-up is keyed and deduped (#1568),
             // so a later publish re-driving it is an exactly-once no-op.
             let (tx, rx) = tokio::sync::oneshot::channel();
+            // A signal broadcast confirms delivery to its client, so it must
+            // not answer before its follow-up subscription opens are routed
+            // (#2168 review): else an immediate publish can miss the catch.
+            // The detached task signals this barrier once routing finished;
+            // the observer awaits it only AFTER being answered, so the
+            // proposal is already free (no re-entrant deadlock, see above).
+            let wants_barrier = matches!(command, Command::BroadcastSignal { .. });
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
             let server = self.clone();
             tokio::spawn(async move {
                 let result = part
@@ -13228,9 +13252,16 @@ impl ServerImpl {
                         .await;
                     server.signal_jobs_available();
                 }
+                let _ = done_tx.send(());
             });
             return match tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, rx).await {
-                Ok(Ok(result)) => Self::classify_proposal(result),
+                Ok(Ok(result)) => {
+                    let applied = Self::classify_proposal(result);
+                    if wants_barrier && matches!(applied, RoutedApply::Applied(_)) {
+                        Self::await_routing_barrier(target, done_rx).await;
+                    }
+                    applied
+                }
                 Ok(Err(_)) => RoutedApply::Failed(500, "raft proposal task ended".into()),
                 Err(_) => RoutedApply::Failed(
                     503,
@@ -29213,9 +29244,31 @@ fn absorb_signal_fanout_reply(
     if status == 200 {
         return false;
     }
-    // Every asked partition the peer did not confirm may have committed.
-    mark_indeterminate(asked, completed, indeterminate);
+    match parse_signal_fanout_failed(body) {
+        // The peer named the partitions whose apply failed: only those may
+        // have committed. A partition it skipped (`NotHere`) or never reached
+        // stays owed, so a keyed retry still delivers it.
+        Some(failed) => {
+            let failed: Vec<u64> = failed.into_iter().filter(|p| asked.contains(p)).collect();
+            mark_indeterminate(&failed, completed, indeterminate);
+        }
+        // No itemised reply: every asked partition the peer did not confirm
+        // may have committed.
+        None => mark_indeterminate(asked, completed, indeterminate),
+    }
     true
+}
+
+/// Decodes a peer's `failedPartitions` (#2168): `None` when the reply does
+/// not itemise its failures (an older peer or a malformed body), so the
+/// caller falls back to whole-batch uncertainty (fail closed).
+fn parse_signal_fanout_failed(body: Option<&serde_json::Value>) -> Option<Vec<u64>> {
+    let arr = body?.get("failedPartitions")?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for p in arr {
+        out.push(p.as_u64()?);
+    }
+    Some(out)
 }
 
 /// Marks every partition of `asked` not confirmed in `completed` as
@@ -65637,6 +65690,44 @@ mod publish_fanout_retry_tests {
         assert_eq!(key, None);
         assert!(done.is_empty());
         assert_eq!(unknown.into_iter().collect::<Vec<_>>(), vec![1]);
+    }
+
+    /// #2168 review: a keyed peer skips p0 (`NotHere`), fails p1 and applies
+    /// p2. Only p1 is indeterminate; the untouched p0 stays owed. A malformed
+    /// failure list falls back to whole-batch uncertainty.
+    #[test]
+    fn signal_fanout_mixed_outcome_marks_only_failed_partitions() {
+        use super::{absorb_signal_fanout_reply as absorb, signal_partition_owed as owed};
+        let body = serde_json::json!({
+            "signalKey": "7", "appliedPartitions": [2], "failedPartitions": [1, 9]
+        });
+        let mut key = None;
+        let mut done = std::collections::BTreeSet::new();
+        let mut unknown = std::collections::BTreeSet::new();
+        assert!(absorb(
+            503,
+            Some(&body),
+            &[0, 1, 2],
+            &mut key,
+            &mut done,
+            &mut unknown
+        ));
+        assert_eq!(unknown.iter().copied().collect::<Vec<_>>(), vec![1]);
+        assert!(owed(0, &done, &unknown), "skipped partition stays owed");
+        assert!(!owed(2, &done, &unknown));
+
+        let bad = serde_json::json!({"appliedPartitions": [2], "failedPartitions": ["x"]});
+        let mut done = std::collections::BTreeSet::new();
+        let mut unknown = std::collections::BTreeSet::new();
+        assert!(absorb(
+            503,
+            Some(&bad),
+            &[0, 1, 2],
+            &mut key,
+            &mut done,
+            &mut unknown
+        ));
+        assert_eq!(unknown.into_iter().collect::<Vec<_>>(), vec![0, 1]);
     }
 
     /// #2168 review: p0 succeeds, p1's outcome is unknown (timeout). After a
