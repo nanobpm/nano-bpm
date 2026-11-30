@@ -470,6 +470,12 @@ fn vars_json(v: &J) -> String {
     }
 }
 
+/// An optional JSON argument: absent and JSON `null` both map to `None`,
+/// matching the server's absent-equals-null handling.
+fn opt_json(v: Option<&J>) -> Option<String> {
+    v.filter(|v| !v.is_null()).map(J::to_string)
+}
+
 /// An optional instruction list as the facade's JSON-array argument.
 fn list_json(v: &J) -> String {
     if v.is_null() {
@@ -521,7 +527,7 @@ fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) 
                 body["processDefinitionVersion"]
                     .as_i64()
                     .and_then(|v| i32::try_from(v).ok()),
-                body.get("tags").map(J::to_string),
+                opt_json(body.get("tags")),
                 body["businessId"].as_str().map(str::to_string),
             ),
             "activateJobs" => eng.activate_jobs(
@@ -552,9 +558,7 @@ fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) 
                 &s(&body["errorCode"]),
                 &s(&body["errorMessage"]),
                 None,
-                body.get("variables")
-                    .filter(|v| !v.is_null())
-                    .map(J::to_string),
+                opt_json(body.get("variables")),
             ),
             "updateRetries" => eng.update_retries(
                 &param("jobKey"),
