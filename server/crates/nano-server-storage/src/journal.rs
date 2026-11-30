@@ -511,7 +511,7 @@ pub struct Journal {
     /// tick after startup always scans.
     stranded_sweep_at: Option<u64>,
     /// Resume point of the budgeted cold stranded-child page-in (#2145): the
-    /// last cold suspect paged in by the previous sweep, `None` to start over.
+    /// last cold entry examined by the previous sweep, `None` to start over.
     stranded_cold_cursor: Option<Key>,
     /// Instances whose off-heap payload aborted the latest snapshot fold, and
     /// log-dedupe state for them (#1385). Surfaced on `/health` so an operator
@@ -767,7 +767,7 @@ fn instance_is_live(state: &State, key: Key) -> bool {
     })
 }
 
-/// Most cold stranded-child suspects one sweep pages in (#2145), so a large
+/// Most cold index entries one stranded sweep examines (#2145), so a large
 /// cold backlog drains over successive sweeps instead of blocking the
 /// single-writer tick and defeating memory-pressure spilling.
 pub const STRANDED_COLD_PAGE_BUDGET: usize = 64;
@@ -4819,8 +4819,9 @@ impl Journal {
             // via `rehydrate_cold`); an unreadable row is retried next cycle.
             // Budgeted and resumable so a large cold backlog never stalls the
             // single-writer tick: each sweep pages in at most
-            // `STRANDED_COLD_PAGE_BUDGET` suspects, continuing after the last.
-            let suspects = self
+            // `STRANDED_COLD_PAGE_BUDGET` cold entries, continuing after the
+            // last one examined.
+            let (suspects, cursor) = self
                 .cold
                 .as_ref()
                 .map(|cold| {
@@ -4830,11 +4831,7 @@ impl Journal {
                     )
                 })
                 .unwrap_or_default();
-            self.stranded_cold_cursor = if suspects.len() < STRANDED_COLD_PAGE_BUDGET {
-                None
-            } else {
-                suspects.last().copied()
-            };
+            self.stranded_cold_cursor = cursor;
             for child in suspects {
                 let _ = self.rehydrate_cold(child);
             }

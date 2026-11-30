@@ -174,30 +174,45 @@ impl ColdIndex {
         }
     }
 
-    /// Cold call-activity children with no wait state of their own (no live
-    /// job, open subscription, armed timer or open user task) and no known
-    /// pending work (failed job, active incident), ascending, strictly after
-    /// `after` and at most `limit` of them (a resumable page, #2145): the
-    /// only cold shapes that can hold stranded-completion evidence (#2087 /
-    /// #2145) — a child resting on its end event, or a completed child whose
-    /// parent was never released. Nothing else will ever page them in, so the
-    /// stranded sweep must, or a tree spilled by a pre-pin binary wedges.
-    pub fn stranded_child_suspects(&self, after: Option<Key>, limit: usize) -> Vec<Key> {
+    /// One bounded, resumable page of the stranded-child scan (#2145): examines
+    /// at most `scan_limit` cold instances strictly after `after`, ascending,
+    /// and returns the call-activity children among them with no wait state of
+    /// their own (no live job, open subscription, armed timer or open user
+    /// task) and no known pending work (failed job, active incident), plus the
+    /// cursor to resume from — the last key *examined*, or `None` once the
+    /// index is exhausted. The budget bounds entries examined, not matches, so
+    /// a backlog of non-suspects (roots, children with pending work) still
+    /// makes bounded progress per sweep instead of being walked in full (#2145
+    /// review). These are the only cold shapes that can hold
+    /// stranded-completion evidence (#2087 / #2145) — a child resting on its
+    /// end event, or a completed child whose parent was never released.
+    /// Nothing else will ever page them in, so the stranded sweep must, or a
+    /// tree spilled by a pre-pin binary wedges.
+    pub fn stranded_child_suspects(
+        &self,
+        after: Option<Key>,
+        scan_limit: usize,
+    ) -> (Vec<Key>, Option<Key>) {
         use std::ops::Bound;
         let lower = after.map_or(Bound::Unbounded, Bound::Excluded);
-        self.instances
-            .range((lower, Bound::Unbounded))
-            .filter(|(_, f)| {
-                f.parent.is_some()
-                    && !f.pending_work
-                    && f.activatable_job_types.is_empty()
-                    && f.messages.is_empty()
-                    && f.timers.is_empty()
-                    && f.user_tasks.is_empty()
-            })
-            .map(|(k, _)| *k)
-            .take(limit)
-            .collect()
+        let mut suspects = Vec::new();
+        let mut last = None;
+        for (examined, (key, f)) in self.instances.range((lower, Bound::Unbounded)).enumerate() {
+            if examined >= scan_limit {
+                return (suspects, last);
+            }
+            last = Some(*key);
+            if f.parent.is_some()
+                && !f.pending_work
+                && f.activatable_job_types.is_empty()
+                && f.messages.is_empty()
+                && f.timers.is_empty()
+                && f.user_tasks.is_empty()
+            {
+                suspects.push(*key);
+            }
+        }
+        (suspects, None)
     }
 
     /// Cold instances called by `parent` (direct call-activity children),
@@ -549,10 +564,29 @@ mod tests {
         root.jobs[0].state = JobState::Completed;
         idx.insert(&root);
 
-        assert_eq!(idx.stranded_child_suspects(None, 10), vec![10, 20, 30, 40]);
-        assert_eq!(idx.stranded_child_suspects(None, 2), vec![10, 20]);
-        assert_eq!(idx.stranded_child_suspects(Some(20), 2), vec![30, 40]);
-        assert!(idx.stranded_child_suspects(Some(40), 2).is_empty());
+        // Keys ascending: 5 root, 10, 20, 25 failed, 30, 35 live, 40.
+        assert_eq!(
+            idx.stranded_child_suspects(None, 10),
+            (vec![10, 20, 30, 40], None)
+        );
+        // The budget bounds entries examined, not matches: the root (5) counts.
+        assert_eq!(idx.stranded_child_suspects(None, 2), (vec![10], Some(10)));
+        assert_eq!(
+            idx.stranded_child_suspects(Some(10), 2),
+            (vec![20], Some(25))
+        );
+        // A page of only non-suspects still advances the cursor.
+        assert_eq!(
+            idx.stranded_child_suspects(Some(25), 1),
+            (vec![30], Some(30))
+        );
+        assert_eq!(
+            idx.stranded_child_suspects(Some(30), 1),
+            (vec![], Some(35))
+        );
+        // Exhausting the index ends the pass.
+        assert_eq!(idx.stranded_child_suspects(Some(35), 2), (vec![40], None));
+        assert_eq!(idx.stranded_child_suspects(Some(40), 2), (vec![], None));
     }
 
     #[test]
