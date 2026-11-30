@@ -64,3 +64,34 @@ test('build-tools pins and verifies its release downloads', () => {
   const yml = readFileSync(join(root, ALLOWED, 'action.yml'), 'utf8');
   assert.match(yml, /uses: actions\/cache@/, 'release archives must be cached (#1461)');
 });
+
+// #2086: a broken third-party repo preinstalled on the runner image
+// (packages.microsoft.com: 403, "no longer signed") failed `apt-get update`
+// under Error-Mode=any and killed a nightly Kani job before Kani ran. apt in
+// build-tools must only see the distro archive sources.
+test('every build-tools apt-get call is scoped to the distro sources', () => {
+  const sh = readFileSync(join(root, ALLOWED, 'install.sh'), 'utf8');
+  const calls = sh.split('\n').map((l) => l.replace(/#.*$/, '')).filter((l) => /\bapt-get\b/.test(l));
+  assert.ok(calls.length > 0);
+  for (const c of calls) assert.match(c, /"\$\{scope\[@\]\}"/, `unscoped apt-get: ${c.trim()}`);
+  assert.match(sh, /Dir::Etc::SourceParts=/);
+});
+
+test('apt-sources.sh keeps only the distro archive sources', async () => {
+  const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { execFileSync } = await import('node:child_process');
+  const tmp = mkdtempSync(join(tmpdir(), 'apt-sources-'));
+  try {
+    const parts = join(tmp, 'parts');
+    const out = join(tmp, 'out');
+    execFileSync('mkdir', ['-p', parts]);
+    writeFileSync(join(parts, 'ubuntu.sources'), 'Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\n');
+    writeFileSync(join(parts, 'microsoft-prod.list'), 'deb https://packages.microsoft.com/ubuntu/24.04/prod noble main\n');
+    writeFileSync(join(parts, 'github_git-lfs.list'), 'deb https://packagecloud.io/github/git-lfs/ubuntu/ noble main\n');
+    execFileSync(join(root, ALLOWED, 'apt-sources.sh'), [parts, out]);
+    assert.deepEqual(readdirSync(out), ['ubuntu.sources']);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
