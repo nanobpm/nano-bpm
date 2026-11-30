@@ -11189,8 +11189,8 @@ impl Engine {
             // boundary.
             Some(ElementKind::SubProcess { start_event }) => {
                 // A sub-process can also carry timer/message boundary events;
-                // arm them just like a service task's, preserving the
-                // already-planned inner-flow spawn on a timer-boundary failure.
+                // arm them just like a service task's. Any boundary arming failure
+                // discards the planned inner-flow spawn (#1917).
                 self.arm_host_boundaries(
                     &mut events,
                     instance_key,
@@ -11252,9 +11252,9 @@ impl Engine {
                 ..
             }) => {
                 // Boundary events on the call activity are armed like any other
-                // activity (timers/messages interrupt the wait for the child),
-                // preserving the already-planned child spawn on a
-                // timer-boundary failure.
+                // activity (timers/messages interrupt the wait for the child).
+                // Any boundary arming failure discards the planned child
+                // spawn (#1917).
                 self.arm_host_boundaries(
                     &mut events,
                     instance_key,
