@@ -12226,15 +12226,21 @@ impl ServerImpl {
             }
             // A partition this node writes itself but did not apply (a
             // leadership gap) is owed too: retry until every partition is
-            // applied somewhere, the fan-out turns ambiguous, or attempts run
-            // out (best-effort, matching the no-buffer correlate-and-drop model).
+            // applied somewhere, the fan-out turns ambiguous with no key
+            // known, or attempts run out (best-effort, matching the no-buffer correlate-and-drop model).
             let owed: Vec<u64> = all
                 .iter()
                 .copied()
                 .filter(|p| signal_partition_owed(*p, &completed, &indeterminate))
                 .collect();
             let ambiguous = !indeterminate.is_empty();
-            if owed.is_empty() || ambiguous || attempt >= SIGNAL_FANOUT_ATTEMPTS {
+            if !signal_fanout_should_retry(
+                owed.len(),
+                signal_key.is_some(),
+                ambiguous,
+                attempt,
+                SIGNAL_FANOUT_ATTEMPTS,
+            ) {
                 if !owed.is_empty() {
                     tracing::warn!(
                         signal_name = %signal_name,
@@ -29232,6 +29238,46 @@ fn signal_partition_owed(
     indeterminate: &std::collections::BTreeSet<u64>,
 ) -> bool {
     !completed.contains(&p) && !indeterminate.contains(&p)
+}
+
+/// Whether the signal fan-out retries another round (#2168). It stops once
+/// nothing is owed or attempts run out. Ambiguity (an indeterminate
+/// partition) stops it only while no key is known: a keyed re-send to an
+/// untouched owed partition is safe (it can mint no second key, and the
+/// indeterminate partitions themselves are never re-sent), so a timeout on
+/// one partition must not starve partitions caught in a leadership gap.
+fn signal_fanout_should_retry(
+    owed: usize,
+    key_known: bool,
+    ambiguous: bool,
+    attempt: u32,
+    max_attempts: u32,
+) -> bool {
+    owed > 0 && attempt < max_attempts && (key_known || !ambiguous)
+}
+
+#[cfg(test)]
+mod signal_fanout_retry_tests {
+    use super::signal_fanout_should_retry as retry;
+
+    /// #2168 adversarial review: p0 applied (key known), p1 timed out
+    /// (indeterminate), p2 owed after a leadership gap -> keep retrying p2.
+    #[test]
+    fn keyed_ambiguous_fanout_still_retries_owed_partitions() {
+        assert!(retry(1, true, true, 1, 8));
+    }
+
+    #[test]
+    fn unkeyed_ambiguous_fanout_stops() {
+        assert!(!retry(1, false, true, 1, 8));
+    }
+
+    #[test]
+    fn stops_when_nothing_owed_or_attempts_exhausted() {
+        assert!(!retry(0, true, false, 1, 8));
+        assert!(!retry(2, true, false, 8, 8));
+        assert!(retry(2, false, false, 7, 8));
+    }
 }
 
 /// The cluster-wide result of a signal broadcast (#2168).
