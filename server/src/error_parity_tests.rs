@@ -196,3 +196,41 @@ async fn every_operation_answers_malformed_requests_with_clean_problem_details()
         failures.join("\n")
     );
 }
+
+#[tokio::test]
+async fn create_instance_body_over_inspect_cap_is_not_rejected_by_guard() {
+    // Regression: the guard capped inspected bodies at 64 KiB and answered 413
+    // for create-instance requests between 64 KiB and the route's own limit.
+    // A large body must get the same answer as the equivalent small body.
+    let body_with = |blob: &str| {
+        serde_json::json!({
+            "processDefinitionId": "no-such-process",
+            "variables": { "blob": blob },
+        })
+        .to_string()
+    };
+    let send_one = |body: String, with_len: bool| async move {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/v2/process-instances")
+            .header("content-type", "application/json");
+        if with_len {
+            req = req.header("content-length", body.len().to_string());
+        }
+        let res = app()
+            .oneshot(req.body(Body::from(body)).expect("request"))
+            .await
+            .expect("router responds");
+        let status = res.status();
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        (status, String::from_utf8_lossy(&bytes).into_owned())
+    };
+    for with_len in [false, true] {
+        let (small, _) = send_one(body_with("x"), with_len).await;
+        let (big, detail) = send_one(body_with(&"x".repeat(200 * 1024)), with_len).await;
+        assert_ne!(big, StatusCode::PAYLOAD_TOO_LARGE, "{detail}");
+        assert_eq!(big, small, "{detail}");
+    }
+}

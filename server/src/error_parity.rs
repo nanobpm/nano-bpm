@@ -260,14 +260,28 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     let inspect = ONE_OF_REQUIRED
         .iter()
         .any(|(m, p, _)| *m == method.as_str() && *p == path);
-    let (req, request_bytes) = if inspect {
+    // Only buffer a body known to fit the cap (exact size hint or a small
+    // Content-Length). Anything larger or of unknown length is forwarded
+    // untouched so the route's own body limit applies (no new 413).
+    let fits = inspect && {
+        use http_body::Body as _;
+        let hint = req.body().size_hint().upper();
+        let declared = req
+            .headers()
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        hint.or(declared)
+            .is_some_and(|n| n <= MAX_INSPECT_REQUEST_BYTES as u64)
+    };
+    let (req, request_bytes) = if fits {
         let (parts, body) = req.into_parts();
         match axum::body::to_bytes(body, MAX_INSPECT_REQUEST_BYTES).await {
             Ok(bytes) => (Request::from_parts(parts, Body::from(bytes.clone())), bytes),
             Err(_) => {
                 return problem_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "The request body exceeds the maximum allowed size.",
+                    StatusCode::BAD_REQUEST,
+                    "Failed to read the request body.",
                     &path,
                     None,
                 );
