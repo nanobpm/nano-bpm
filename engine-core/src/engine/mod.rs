@@ -37,6 +37,7 @@ mod memory;
 mod migration;
 mod modify;
 mod resolve;
+mod step_guard;
 pub(crate) mod timer_cycle;
 #[cfg(any(test, kani))]
 mod token_flow;
@@ -9306,12 +9307,18 @@ impl Engine {
                 }
             }
         };
+        use step_guard::{StepLiveness, Target};
         let Some(instance) = self.state.instances.get(&instance_key) else {
-            return true; // the whole instance is gone
+            // The whole instance is gone.
+            return step_guard::step_is_stale(StepLiveness {
+                instance_present: false,
+                instance_terminated: false,
+                scope: Target::Unchecked,
+                element_instance: Target::Unchecked,
+                owner: Target::Unchecked,
+            });
         };
-        if instance.state == ProcessInstanceState::Terminated {
-            return true;
-        }
+        let target = |dead: bool| if dead { Target::Dead } else { Target::Live };
         // A non-root activation scope that no longer exists: not an active
         // element instance, nor a multi-instance body, nor an ad-hoc container —
         // or one whose teardown was *decided* this drain but whose sub-process
@@ -9319,36 +9326,40 @@ impl Engine {
         // terminate / interrupting boundary leaves it live until then, so a still-
         // queued sibling activation must be rejected here rather than recreate a
         // token inside the dead scope and wedge the drain).
-        if let Some(scope) = scope {
-            if scope != 0
-                && (self.torn_down_scopes.contains(&scope)
+        let scope = match scope {
+            Some(scope) if scope != 0 => target(
+                self.torn_down_scopes.contains(&scope)
                     || (!instance.active.contains_key(&scope)
                         && !instance.multi_instances.contains_key(&scope)
-                        && !instance.adhoc_instances.contains_key(&scope)))
-            {
-                return true;
-            }
-        }
+                        && !instance.adhoc_instances.contains_key(&scope)),
+            ),
+            _ => Target::Unchecked,
+        };
         // A completion/re-drive target whose element instance teardown removed.
-        if let Some(eik) = eik {
-            if !instance.active.contains_key(&eik) {
-                return true;
-            }
-        }
+        let element_instance = match eik {
+            Some(eik) => target(!instance.active.contains_key(&eik)),
+            None => Target::Unchecked,
+        };
         // A multi-instance body / ad-hoc container owner teardown removed: its
         // runtime record is gone, so a queued child activation or body/container
         // completion would mint work into a dead loop.
         // An owner whose completion/teardown was decided this drain (e.g. an MI
         // body resting in COMPLETING on its end listeners) is likewise dead.
-        if let Some(owner) = owner {
-            if self.torn_down_scopes.contains(&owner)
-                || !instance.multi_instances.contains_key(&owner)
-                    && !instance.adhoc_instances.contains_key(&owner)
-            {
-                return true;
-            }
-        }
-        false
+        let owner = match owner {
+            Some(owner) => target(
+                self.torn_down_scopes.contains(&owner)
+                    || !instance.multi_instances.contains_key(&owner)
+                        && !instance.adhoc_instances.contains_key(&owner),
+            ),
+            None => Target::Unchecked,
+        };
+        step_guard::step_is_stale(StepLiveness {
+            instance_present: true,
+            instance_terminated: instance.state == ProcessInstanceState::Terminated,
+            scope,
+            element_instance,
+            owner,
+        })
     }
 
     /// A flow into a join is counted when it is taken ([`Engine::take_flow`]),
