@@ -1197,7 +1197,7 @@ test("every message-start corpus scenario starts its observed instance by public
   }
 });
 
-test("CamundaBackend message start: publishes as given, observes the first instance via the query API", async () => {
+test("CamundaBackend message start: publishes as given, observes the root instance via the query API", async () => {
   const seen = [];
   let polls = 0;
   const server = createServer((req, res) => {
@@ -1214,7 +1214,11 @@ test("CamundaBackend message start: publishes as given, observes the first insta
         // Exporter lag: not exported, then ACTIVE, then COMPLETED.
         polls += 1;
         if (polls === 1) return reply(404, { title: "NOT_FOUND" });
-        return reply(200, { state: polls === 2 ? "ACTIVE" : "COMPLETED" });
+        return reply(200, { processDefinitionId: "P", state: polls === 2 ? "ACTIVE" : "COMPLETED" });
+      }
+      if (path === "/process-instances/12") {
+        // A called child whose job activated FIRST, still running.
+        return reply(200, { processDefinitionId: "Child", rootProcessInstanceKey: "11", state: "ACTIVE" });
       }
       if (path === "/variables/search") {
         return reply(200, {
@@ -1244,15 +1248,18 @@ test("CamundaBackend message start: publishes as given, observes the first insta
     ]);
     // No job activated → no key learned → loud, never a vacuous observation.
     await assert.rejects(backend.observe({ ...handle, instanceKeys: new Set() }), BackendCleanupError);
-    handle.instanceKeys.add("11");
-    handle.instanceKeys.add("12"); // a later instance is not the observed one
+    // The child's key is learned first; the root is resolved by metadata.
+    handle.instanceKeys.add("12");
     const obs = await backend.observe(handle);
     assert.equal(obs.completed, true);
     assert.deepEqual(obs.variables, { order: 1 });
     assert.ok(
       seen.includes('POST /variables/search {"filter":{"processInstanceKey":"11","scopeKey":"11"},"page":{"limit":1000}}'),
     );
-    assert.ok(!seen.some((l) => l.includes("/process-instances/12")));
+    assert.ok(!seen.some((l) => l.includes('"processInstanceKey":"12"')));
+    // The child is still ACTIVE, so the handle stays cancellable by reset().
+    await backend.reset();
+    assert.ok(seen.some((l) => l.startsWith("POST /process-instances/12/cancellation")));
   } finally {
     server.closeAllConnections();
     server.close();

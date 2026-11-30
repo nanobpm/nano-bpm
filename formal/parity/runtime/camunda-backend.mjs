@@ -374,27 +374,63 @@ export class CamundaBackend {
   // `completed` and the root-scope `variables`.
   async #observeByQuery(handle) {
     const obs = emptyObservation();
-    const [key] = handle.instanceKeys;
-    if (key == null) {
+    if (handle.instanceKeys.size === 0) {
       throw new BackendCleanupError(
         "message-start instance: no process instance key was learned (no job " +
           "activated), so the instance can be neither observed nor cancelled",
       );
     }
+    // A learned key may belong to a called CHILD (its job activated first), so
+    // resolve the observed instance by metadata: the root instance of the
+    // started process (no parent, processDefinitionId === handle.processId).
     const deadline = Date.now() + QUERY_SETTLE_TIMEOUT_MS;
-    let state;
-    for (;;) {
+    const fetchPi = async (k) => {
       try {
-        const pi = await this.#json("GET", `/process-instances/${key}`, undefined, "get process instance");
-        state = pi?.state;
+        return await this.#json("GET", `/process-instances/${k}`, undefined, "get process instance");
       } catch (err) {
         // 404: not exported yet. Anything else fails loudly.
         if (!(err instanceof CamundaHttpError && err.status === 404)) throw err;
-        state = undefined;
+        return undefined;
       }
-      if (state != null && state !== "ACTIVE") break;
+    };
+    let key;
+    let state;
+    for (;;) {
+      const roots = [];
+      const missing = [];
+      for (const k of handle.instanceKeys) {
+        const pi = await fetchPi(k);
+        if (pi == null) {
+          missing.push(k);
+          continue;
+        }
+        // A child names its root/parent; resolve the root key from it.
+        const rootKey = pi.rootProcessInstanceKey ?? pi.parentProcessInstanceKey;
+        if (rootKey != null && String(rootKey) !== String(k)) {
+          if (!handle.instanceKeys.has(String(rootKey))) handle.instanceKeys.add(String(rootKey));
+          continue;
+        }
+        if (pi.processDefinitionId === handle.processId) roots.push({ k, pi });
+      }
+      if (roots.length > 1) {
+        throw new Error(
+          `message-start instance: ${roots.length} root instances of '${handle.processId}' ` +
+            `observed — refusing to pick one`,
+        );
+      }
+      if (roots.length === 1 && missing.length === 0) {
+        key = roots[0].k;
+        state = roots[0].pi.state;
+        if (state != null && state !== "ACTIVE") break;
+      }
       if (Date.now() >= deadline) break;
       await new Promise((r) => setTimeout(r, QUERY_SETTLE_POLL_MS));
+    }
+    if (key == null) {
+      throw new Error(
+        `message-start instance: no root instance of '${handle.processId}' among the ` +
+          `learned keys — refusing to report an unverifiable run`,
+      );
     }
     if (state === "ACTIVE") {
       // Still running: an observation, like an awaitCompletion timeout (#1988).
@@ -438,7 +474,14 @@ export class CamundaBackend {
     for (const k of Object.keys(obs.variables)) {
       if (k.startsWith("route_")) delete obs.variables[k];
     }
-    this.#inflight.delete(handle);
+    // Release the handle only when EVERY learned instance is finished: a
+    // still-running sibling/child must stay cancellable by `reset()`/`close()`.
+    let allDone = true;
+    for (const k of handle.instanceKeys) {
+      const pi = await fetchPi(k);
+      if (pi == null || pi.state === "ACTIVE") allDone = false;
+    }
+    if (allDone) this.#inflight.delete(handle);
     return obs;
   }
 
