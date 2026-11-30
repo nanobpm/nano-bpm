@@ -708,21 +708,30 @@ cluster that mixes the previous release and the current build.
 #### Stranded-completion repair during an upgrade
 
 The automatic repair of call-activity children stuck at their end event
-(`stranded-completion-recovery-v1`, #2087) is safe to roll:
+(`stranded-completion-recovery-v2`, #2087 and #2145) is safe to roll:
 
-- **Mixed versions.** The leader proposes the repair only once every member
-  advertises `stranded-completion-recovery-v1`, so an older member never
-  receives it. Until then the stuck instances stay stuck on every replica.
+- **Mixed versions.** The leader decides the repair and proposes it only once
+  every member advertises `stranded-completion-recovery-v2`; followers apply
+  the leader's decision rather than re-deriving it. A member that advertises
+  only `stranded-completion-recovery-v1` (the #2087 release) does not count,
+  so a cluster that mixes v1 and v2 binaries proposes no repair: the stuck
+  instances stay stuck on every replica until every member runs v2. Repair
+  entries written by a v1 leader before the upgrade still replay with their
+  original meaning.
 - **No upgrade boundary.** The repair writes only event types the previous
   release already reads (element and instance completion, variable updates,
   job creation). It leaves the same state, variables included, that a
   completion that was never lost would have left. Exporters and read models
   need no change.
-- **Output is never silently replaced.** When a child had already completed
-  but never released its parent, the child's variables are gone. If the call
-  activity propagates child variables or has output mappings, the repair
-  leaves the parent waiting on the call activity rather than continuing it
-  with stale values. Resolve such an instance by hand.
+- **Output is never silently replaced.** When the child is still resting on
+  its end event, its variables are retained (also when an older binary evicted
+  the instance to cold storage before the upgrade), and the repair releases
+  the parent with the child's output, exactly as the lost completion would
+  have. When a child had already completed but never released its parent, the
+  child's variables are gone. If the call activity propagates child variables
+  or has output mappings, the repair then leaves the parent waiting on the
+  call activity rather than continuing it with stale values. Resolve such an
+  instance by hand.
 - **Replicas never diverge.** The partition leader decides the repair and
   writes that decision into the replicated log, naming a lost release by the
   parent's call activity. Every replica applies the logged decision; none
