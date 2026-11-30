@@ -43,6 +43,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nano_server_raft::raft::{FIRST_REGISTRATION_LOG, FIRST_TICK_LOG};
+
 const NODES: usize = 3;
 const PARTITIONS: u64 = 3;
 
@@ -587,6 +589,71 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
     );
 }
 
+/// Checks one boot log (#2116): the node's first clock tick happened while its
+/// Raft registry was still empty — before [`FIRST_REGISTRATION_LOG`] — and took
+/// the Raft path. A build without the #2054 fix ticks that window through the
+/// local path (or, predating the markers, logs neither), so it fails here.
+fn ticked_before_first_registration(log: &str) -> Result<(), String> {
+    let log = strip_ansi(log);
+    let tick = log
+        .find(FIRST_TICK_LOG)
+        .ok_or("no first-tick marker in the boot log")?;
+    let reg = log
+        .find(FIRST_REGISTRATION_LOG)
+        .ok_or("no first-registration marker in the boot log")?;
+    if reg < tick {
+        return Err("the first registry insertion preceded the first tick".into());
+    }
+    let line = log[tick..].lines().next().unwrap_or_default();
+    if !line.contains("registry_empty=true") {
+        return Err(format!("first tick did not see an empty registry: {line}"));
+    }
+    if !line.contains("path=Raft") {
+        return Err(format!("mid-bootstrap tick took a non-Raft path: {line}"));
+    }
+    Ok(())
+}
+
+/// Waits for node `id`'s current boot to register its first partition, then
+/// asserts [`ticked_before_first_registration`] on that boot's log.
+fn assert_ticked_before_first_registration(c: &Cluster, id: usize) {
+    let boot = c.last_boot(id);
+    wait_for(
+        &format!("node {id} to register its first Raft partition"),
+        Duration::from_secs(90),
+        || strip_ansi(&c.log_of_boot(id, boot)).contains(FIRST_REGISTRATION_LOG),
+        c,
+    );
+    let log = c.log_of_boot(id, boot);
+    if let Err(e) = ticked_before_first_registration(&log) {
+        panic!("node {id} restart (boot {boot}): {e}\n{}", tail(&log));
+    }
+}
+
+#[test]
+fn first_tick_check_accepts_raft_tick_before_registration() {
+    let log = format!(
+        "boot\n{FIRST_TICK_LOG} path=Raft registry_empty=true\n{FIRST_REGISTRATION_LOG} partition=0\n"
+    );
+    assert_eq!(ticked_before_first_registration(&log), Ok(()));
+}
+
+#[test]
+fn first_tick_check_rejects_unfixed_and_unordered_builds() {
+    // An unfixed (#2054) build ticks the empty-registry window locally.
+    let local = format!(
+        "{FIRST_TICK_LOG} path=Local registry_empty=true\n{FIRST_REGISTRATION_LOG} partition=0\n"
+    );
+    assert!(ticked_before_first_registration(&local).is_err());
+    // A build predating the markers logs neither.
+    assert!(ticked_before_first_registration("boot\nready\n").is_err());
+    // Registration first: the window was never exercised.
+    let late = format!(
+        "{FIRST_REGISTRATION_LOG} partition=0\n{FIRST_TICK_LOG} path=Raft registry_empty=false\n"
+    );
+    assert!(ticked_before_first_registration(&late).is_err());
+}
+
 /// One member's `/debug/raft` view: per partition, `(leader, applied)` —
 /// the member's current leader (-1 if unknown) and its locally applied index
 /// (-1 if none). `None` while the member does not answer.
@@ -1118,6 +1185,9 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
             kill_and_await_reelection(&mut c, id);
             c.start(id, Bin::New);
             wait_ready(&c, id);
+            // #2116: restarted on the fixed build next to previous-release
+            // peers, it must tick (Raft path) before its first registration.
+            assert_ticked_before_first_registration(&c, id);
             keys.extend(create_instances(&c, (id + 1) % NODES, 2));
             assert_visible_everywhere(&mut c, &keys);
         }

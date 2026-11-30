@@ -5167,6 +5167,17 @@ impl RaftPartition {
 /// looks up the partition to propose through its leader. Empty by default — only
 /// populated when per-partition Raft is enabled — so the non-Raft path is
 /// untouched.
+/// Log marker a node writes when its FIRST Raft partition is registered
+/// ([`RaftRegistry::insert`] on an empty registry). The mixed-binary upgrade
+/// harness (#2116) orders it against [`FIRST_TICK_LOG`] in a restarted
+/// node's boot log, to prove the node ticked while its registry was empty.
+pub const FIRST_REGISTRATION_LOG: &str = "raft registry: first partition registered";
+
+/// Log marker a node's clock-tick loop writes on its FIRST tick, followed by
+/// `path=<Raft|Local> registry_empty=<bool>` (#2116): the restarted-node check
+/// asserts a Raft node's mid-bootstrap tick took the Raft path (#2054).
+pub const FIRST_TICK_LOG: &str = "clock tick: first tick";
+
 #[derive(Default)]
 pub struct RaftRegistry {
     partitions: Mutex<BTreeMap<u64, Arc<RaftPartition>>>,
@@ -5179,10 +5190,11 @@ impl RaftRegistry {
 
     /// Hosts `part`, keyed by its partition id.
     pub fn insert(&self, part: Arc<RaftPartition>) {
-        self.partitions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(part.partition_id, part);
+        let mut partitions = self.partitions.lock().unwrap_or_else(|e| e.into_inner());
+        if partitions.is_empty() {
+            tracing::info!("{FIRST_REGISTRATION_LOG} partition={}", part.partition_id);
+        }
+        partitions.insert(part.partition_id, part);
     }
 
     /// The hosted group for `partition`, if this node replicates it.

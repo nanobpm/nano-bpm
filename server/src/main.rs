@@ -32598,6 +32598,7 @@ async fn main() {
         let multi_partition = tick_server.engine.topology().num_partitions > 1;
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            let mut first_tick_logged = false;
             loop {
                 interval.tick().await;
                 let now = now_millis();
@@ -32617,13 +32618,18 @@ async fn main() {
                 // registry is still empty, and taking the local path there fired
                 // timers and journaled capability latches on a Raft replica
                 // OUTSIDE the log — diverging its chain digest from its peers'.
-                let outcomes = tick_server
-                    .clock_tick(
-                        tick_path(tick_server.raft_replicated()),
-                        now,
-                        multi_partition,
-                    )
-                    .await;
+                let path = tick_path(tick_server.raft_replicated());
+                if !first_tick_logged {
+                    first_tick_logged = true;
+                    // #2116: the mixed-binary harness orders this against the
+                    // first registry insertion in a restarted node's boot log.
+                    tracing::info!(
+                        "{} path={path:?} registry_empty={}",
+                        crate::raft::FIRST_TICK_LOG,
+                        tick_server.raft_registry().is_empty()
+                    );
+                }
+                let outcomes = tick_server.clock_tick(path, now, multi_partition).await;
                 let mut produced = false;
                 let mut routable: Vec<Event> = Vec::new();
                 for (p, mut r) in outcomes {
