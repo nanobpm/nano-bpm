@@ -259,6 +259,12 @@ impl ColdIndex {
         targets
     }
 
+    /// Whether any cold instance has a calling parent — i.e. whether a
+    /// cascade could reach a cold call-activity child at all (#2104).
+    pub(crate) fn has_cold_children(&self) -> bool {
+        !self.by_parent.is_empty()
+    }
+
     /// The calling parent of the cold instance `key`, if any.
     pub fn parent_of(&self, key: Key) -> Option<Key> {
         self.instances.get(&key).and_then(|facets| facets.parent)

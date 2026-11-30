@@ -906,6 +906,14 @@ impl Engine {
         }
     }
 
+    /// The process instance owning variable scope `scope_key` (the instance
+    /// itself, or the instance holding that active element instance) — the
+    /// same resolution `SetVariables` applies, exposed so a storage host can
+    /// prepare the owner's call-activity chain before apply (#2104).
+    pub fn variable_scope_owner(&self, scope_key: Key) -> Option<Key> {
+        self.resolve_scope(scope_key)
+    }
+
     /// Read-only access to the full engine state (useful for queries and tests).
     pub fn state(&self) -> &State {
         &self.state
