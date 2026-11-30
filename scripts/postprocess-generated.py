@@ -484,7 +484,7 @@ fn strict_rejection(detail: String) -> Response {
     use axum::response::IntoResponse;
 
     let problem = models::ProblemDetail::new(
-        "Bad Request".to_string(),
+        "INVALID_ARGUMENT".to_string(),
         400,
         detail,
         String::new(),
