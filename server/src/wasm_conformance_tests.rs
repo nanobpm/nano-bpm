@@ -34,7 +34,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use axum::body::Body;
 use axum::http::{Method, Request};
-use nanobpmn_engine_wasm::{HOST_REJECTION_PREFIX, TestEngine};
+use nanobpmn_engine_wasm::{HOST_REJECTION_PREFIX, POSITIONAL_JOB_ALIASES, TestEngine};
 use serde_json::{Value as J, json};
 use tower::ServiceExt;
 
@@ -481,9 +481,10 @@ fn list_json(v: &J) -> String {
 
 /// Run one step through the `TestEngine` method that surfaces the operation.
 /// A wasm-bindgen error (`JsValue`) cannot be materialised off-wasm32, so a
-/// rejection on the host surfaces as an `Err` or a panic; both are a
-/// status-less rejection — the bare-string error the facade throws carries no
-/// HTTP status or ProblemDetail.
+/// rejection on the host surfaces as an `Err` or a panic. A ProblemDetail
+/// rejection carries its `status`/`title` in the panic message
+/// ([`host_rejection`]); a bare-string one (a malformed positional argument)
+/// carries neither.
 fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) -> Outcome {
     let body = step
         .body
@@ -520,6 +521,8 @@ fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) 
                 body["processDefinitionVersion"]
                     .as_i64()
                     .and_then(|v| i32::try_from(v).ok()),
+                body.get("tags").map(J::to_string),
+                body["businessId"].as_str().map(str::to_string),
             ),
             "activateJobs" => eng.activate_jobs(
                 &s(&body["type"]),
@@ -542,12 +545,14 @@ fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) 
                     .unwrap_or(0),
                 &s(&body["errorMessage"]),
                 None,
+                body["retryBackOff"].as_f64(),
             ),
             "throwError" => eng.throw_error(
                 &param("jobKey"),
                 &s(&body["errorCode"]),
                 &s(&body["errorMessage"]),
                 None,
+                body.get("variables").map(J::to_string),
             ),
             "updateRetries" => eng.update_retries(
                 &param("jobKey"),
@@ -623,12 +628,76 @@ fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) 
         r.map_err(|_| ())
     }));
     match result {
-        Ok(Ok(text)) => Outcome::Accepted(serde_json::from_str(&text).unwrap_or(J::String(text))),
+        Ok(Ok(text)) => Outcome::Accepted(rest_view(
+            eng,
+            js_method(step),
+            serde_json::from_str(&text).unwrap_or(J::String(text)),
+        )),
         Err(payload) if !is_host_rejection(payload.as_ref()) => resume_unwind(payload),
-        Ok(Err(())) | Err(_) => Outcome::Rejected {
+        Err(payload) => host_rejection(payload.as_ref()),
+        Ok(Err(())) => Outcome::Rejected {
             status: None,
             title: None,
         },
+    }
+}
+
+/// The REST response a positional method's answer carries. Positional writes
+/// return the post-run snapshot, so `createInstance` answers with the
+/// snapshot fields plus the route's `CreateProcessInstanceResult`: the
+/// snapshot's own fields (read from `snapshot()`, not listed here) are
+/// dropped. `activateJobs` answers a bare array of the route's jobs, each
+/// carrying the positional aliases (`POSITIONAL_JOB_ALIASES`): the aliases are
+/// dropped and the array wrapped as the route's `JobActivationResult`.
+fn rest_view(eng: &TestEngine, method: &str, mut out: J) -> J {
+    match method {
+        "createInstance" => {
+            let snapshot: J =
+                serde_json::from_str(&eng.snapshot().expect("snapshot")).expect("snapshot is JSON");
+            if let (J::Object(o), J::Object(snap)) = (&mut out, snapshot) {
+                for k in snap.keys() {
+                    o.remove(k);
+                }
+                o.remove("created");
+            }
+            out
+        }
+        "activateJobs" => {
+            if let J::Array(jobs) = &mut out {
+                for job in jobs.iter_mut().filter_map(J::as_object_mut) {
+                    for (alias, _) in POSITIONAL_JOB_ALIASES {
+                        job.remove(*alias);
+                    }
+                }
+            }
+            json!({ "jobs": out })
+        }
+        _ => out,
+    }
+}
+
+/// A facade rejection on the host: a panic whose message ends with the
+/// ProblemDetail fields `problem_err` appends (`[status=… title=… …]`), or
+/// a bare-string rejection with neither.
+fn host_rejection(payload: &(dyn std::any::Any + Send)) -> Outcome {
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    let fields = msg
+        .rfind(" [status=")
+        .and_then(|i| msg[i + 2..].strip_suffix(']'));
+    // `status=<n> title=<title> nonRetryable=<bool>`, in that order.
+    let field = |name: &str, next: &str| {
+        fields.and_then(|f| {
+            let rest = &f[f.find(&format!("{name}="))? + name.len() + 1..];
+            Some(rest[..rest.find(next)?].to_string())
+        })
+    };
+    Outcome::Rejected {
+        status: field("status", " title=").and_then(|v| v.parse().ok()),
+        title: field("title", " nonRetryable="),
     }
 }
 
@@ -933,6 +1002,20 @@ fn facade_rejection_is_a_status_less_rejection() {
     ));
     assert!(is_host_rejection(&format!("{HOST_REJECTION_PREFIX}x")));
     assert!(!is_host_rejection(&"index out of bounds"));
+}
+
+#[test]
+fn facade_problem_rejection_carries_status_and_title() {
+    let mut step = bare_step("completeJob");
+    step.params
+        .insert("jobKey".into(), "2251799813699999".into());
+    assert_eq!(
+        wasm_run(&mut TestEngine::new(), &step, &BTreeMap::new()),
+        Outcome::Rejected {
+            status: Some(404),
+            title: Some("NOT_FOUND".into())
+        }
+    );
 }
 
 #[test]
