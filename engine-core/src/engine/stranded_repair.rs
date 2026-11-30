@@ -35,10 +35,15 @@ impl Engine {
             Lifecycle::Active => {
                 facts.tokens = instance.active.len();
                 for element_id in instance.active.values() {
+                    // A listener-bearing end event is never "plain": a replay
+                    // cut between two listener jobs leaves it with no pending
+                    // work, yet completing it would skip the rest of a start
+                    // chain or restart an end chain. Fail closed (#2104).
                     if matches!(
                         self.element_kind(instance_key, element_id),
                         Some(ElementKind::EndEvent)
-                    ) {
+                    ) && !self.has_execution_listeners(instance_key, element_id)
+                    {
                         facts.plain_end_tokens += 1;
                     } else {
                         // Not all on end events: nothing to repair.
@@ -59,7 +64,15 @@ impl Engine {
                 });
                 if facts.parent_call_parked {
                     facts.live_children_on_call = self.live_children_on_call(parent, call_eik);
-                    facts.parent_call_owns_work = self.element_owns_pending_work(parent, call_eik);
+                    // A call activity with execution listeners may be mid-chain
+                    // with no pending job (a cut between listeners); releasing
+                    // it would restart the chain. Fail closed (#2104).
+                    facts.parent_call_owns_work = self.element_owns_pending_work(parent, call_eik)
+                        || self.state.instances.get(&parent).is_some_and(|p| {
+                            p.active
+                                .get(&call_eik)
+                                .is_some_and(|id| self.has_execution_listeners(parent, id))
+                        });
                 }
             }
             Lifecycle::Other => {}

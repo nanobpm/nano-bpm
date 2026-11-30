@@ -2551,6 +2551,117 @@ mod stranded_completion_net {
         assert_eq!(engine.active_incidents().len(), 1);
     }
 
+    /// #2104 review: a prefix replay can stop right after a listener job's
+    /// `JobCompleted`, before the next listener (or the completion continuation)
+    /// is minted. The end token then owns no pending work, but it is NOT a plain
+    /// stranded end event: completing it would skip the rest of a start chain or
+    /// restart an end chain. The net fails closed on any listener-bearing token.
+    fn listener_end_child(start: bool) -> crate::model::ProcessDefinition {
+        let ls = vec![
+            el(crate::model::ListenerEventType::Start, "l1"),
+            el(crate::model::ListenerEventType::Start, "l2"),
+        ];
+        let le = vec![
+            el(crate::model::ListenerEventType::End, "l1"),
+            el(crate::model::ListenerEventType::End, "l2"),
+        ];
+        let (s, e) = if start {
+            (ls, Vec::new())
+        } else {
+            (Vec::new(), le)
+        };
+        ProcessBuilder::new("ic")
+            .start_event("s")
+            .end_event("ic_end")
+            .with_listeners("ic_end", s, e)
+            .connect("s", "ic_end")
+            .build()
+            .unwrap()
+    }
+
+    fn cut_after_first_listener(child: crate::model::ProcessDefinition) -> Engine {
+        let (_, parent) = models();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        log.extend(engine.apply_command(Command::DeployProcess(child)).unwrap());
+        log.extend(
+            engine
+                .apply_command(Command::DeployProcess(parent))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::create_instance("feature"))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("l1", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine
+            .state
+            .jobs
+            .values()
+            .find(|j| j.job_type == "l1")
+            .unwrap()
+            .key;
+        let tail = engine.apply_command(Command::complete_job(job)).unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| matches!(e, Event::JobCompleted { job_key, .. } if *job_key == job))
+            .expect("cut point present");
+        log.extend(tail.into_iter().take(cut + 1));
+        replayed(log)
+    }
+
+    #[test]
+    fn an_interrupted_start_listener_chain_is_not_completed() {
+        let engine = cut_after_first_listener(listener_end_child(true));
+        assert!(engine.stranded_completion_candidates().is_empty());
+    }
+
+    #[test]
+    fn a_completed_child_under_a_listener_bearing_call_activity_is_not_released() {
+        let child = ProcessBuilder::new("ic")
+            .start_event("s")
+            .end_event("ic_end")
+            .connect("s", "ic_end")
+            .build()
+            .unwrap();
+        let parent = ProcessBuilder::new("feature")
+            .start_event("start")
+            .call_activity("implement", "ic")
+            .with_listeners(
+                "implement",
+                Vec::new(),
+                vec![el(crate::model::ListenerEventType::End, "l1")],
+            )
+            .end_event("end")
+            .connect("start", "implement")
+            .connect("implement", "end")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.apply_command(Command::DeployProcess(child)).unwrap();
+        engine
+            .apply_command(Command::DeployProcess(parent))
+            .unwrap();
+        engine
+            .apply_command(Command::create_instance("feature"))
+            .unwrap();
+        // Simulate a cut where the end-listener job was lost: drop all jobs.
+        engine.state.jobs.clear();
+        engine.state.jobs_by_instance.clear();
+        assert!(engine.stranded_completion_candidates().is_empty());
+    }
+
+    #[test]
+    fn an_interrupted_end_listener_chain_is_not_restarted() {
+        let engine = cut_after_first_listener(listener_end_child(false));
+        assert!(engine.stranded_completion_candidates().is_empty());
+    }
+
     #[test]
     fn healthy_and_working_instances_are_never_candidates() {
         let (child, parent) = models();

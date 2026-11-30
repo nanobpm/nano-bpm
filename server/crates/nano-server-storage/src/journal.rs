@@ -2787,6 +2787,38 @@ impl Journal {
                     unavailable.get_or_insert(parent);
                 }
             }
+            // The release can drive an ancestor to a terminate end event (or
+            // any scope teardown), which cascades into the ancestor's other
+            // call-activity children. Page each named instance's whole tree
+            // in from its root, so a cold sibling is terminated like a
+            // resident one and every replica journals the same events
+            // (#2104 review). Unreadable rows fail closed.
+            let mut roots: BTreeSet<Key> = BTreeSet::new();
+            for key in instance_keys {
+                let mut cur = *key;
+                let mut hops = 0usize;
+                while let Some(p) = self
+                    .engine
+                    .state()
+                    .instances
+                    .get(&cur)
+                    .and_then(|i| i.parent_process_instance_key)
+                {
+                    hops += 1;
+                    if hops > self.engine.state().instances.len() {
+                        break;
+                    }
+                    cur = p;
+                }
+                if self.engine.state().instances.contains_key(&cur) {
+                    roots.insert(cur);
+                }
+            }
+            for root in roots {
+                if let Some(key) = self.rehydrate_cold_descendants(root) {
+                    unavailable.get_or_insert(key);
+                }
+            }
         }
         // Instance-wide teardown/restructuring commands also reach the
         // instance's call-activity descendants (terminating a call activity
@@ -6538,6 +6570,92 @@ mod tests {
             journal
                 .stranded_completions_due(1_000 + STRANDED_SWEEP_INTERVAL_MS)
                 .is_empty()
+        );
+    }
+
+    /// #2104 review: when the stranded-completion replay advances a parent to a
+    /// terminate end event, a COLD sibling call-activity child must be paged in
+    /// and terminated with the rest of the tree — otherwise it keeps running
+    /// under an ended parent, and a replica holding it resident would journal
+    /// different (termination) events for the same command.
+    #[test]
+    fn stranded_recovery_terminates_a_cold_sibling_child() {
+        let child = ProcessBuilder::new("ic")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("ic_end")
+            .connect("s", "work")
+            .connect("work", "ic_end")
+            .build()
+            .unwrap();
+        let sibling = ProcessBuilder::new("sib")
+            .start_event("s")
+            .service_task("wait", "sib-work")
+            .end_event("sib_end")
+            .connect("s", "wait")
+            .connect("wait", "sib_end")
+            .build()
+            .unwrap();
+        let parent = ProcessBuilder::new("feature")
+            .start_event("start")
+            .parallel_gateway("fork")
+            .call_activity("implement", "ic")
+            .call_activity("other", "sib")
+            .terminate_end_event("tend")
+            .end_event("oend")
+            .connect("start", "fork")
+            .connect("fork", "implement")
+            .connect("fork", "other")
+            .connect("implement", "tend")
+            .connect("other", "oend")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        for def in [child, sibling, parent] {
+            log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        }
+        log.extend(
+            engine
+                .apply_command(Command::create_instance("feature"))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine
+            .state()
+            .jobs
+            .values()
+            .find(|j| j.job_type == "work")
+            .unwrap()
+            .key;
+        let ic_key = engine.state().jobs[&job].instance_key;
+        let tail = engine.apply_command(Command::complete_job(job)).unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == ic_key))
+            .unwrap();
+        log.extend(tail.into_iter().take(cut + 1));
+
+        let mut journal = Journal::in_memory_from_events(0, log);
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_cold_spill(store, 1, 0);
+        assert!(
+            journal.force_cold_spill_all() > 0,
+            "precondition: something spilled"
+        );
+        let (_, commit) = journal
+            .recover_stranded_completions(1_000)
+            .expect("the scan replays the lost release");
+        commit.blocking_wait();
+        assert!(
+            journal
+                .activate_jobs("sib-work", "w", 1, 60_000, 0)
+                .is_empty(),
+            "the cold sibling must be terminated with its ended parent"
         );
     }
 
