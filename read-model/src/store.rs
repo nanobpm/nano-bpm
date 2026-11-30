@@ -818,6 +818,15 @@ const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 4] = [
     "message_correlation_definitions",
 ];
 
+/// Version of the one-time terminal-archive backfill (stored as the value of
+/// the `terminal_archive_backfilled` meta key). Bump it whenever the archived
+/// table set ([`TERMINAL_ARCHIVE_DEP_TABLES`]) grows, so a store already
+/// backfilled under the smaller set re-runs the (idempotent, `INSERT OR
+/// IGNORE`) copy and archives the new table for previously completed
+/// instances. v1: #831 (`process_instances` + 3 deps); v2: #2144
+/// (`message_correlation_definitions`).
+const TERMINAL_ARCHIVE_BACKFILL_VERSION: i64 = 2;
+
 /// Attaches the terminal-audit archive database at `archive` to `conn` under the
 /// schema name `terminal_archive`. The filename is bound as a parameter so no
 /// path escaping is needed.
@@ -2849,7 +2858,7 @@ impl ReadStore {
             .optional()
             .unwrap_or(None)
             .unwrap_or(0);
-        if done != 0 {
+        if done >= TERMINAL_ARCHIVE_BACKFILL_VERSION {
             return;
         }
         let result = (|| -> rusqlite::Result<()> {
@@ -2881,9 +2890,9 @@ impl ReadStore {
             let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
             copy?;
             conn.execute(
-                "INSERT INTO meta (k, v) VALUES ('terminal_archive_backfilled', 1) \
+                "INSERT INTO meta (k, v) VALUES ('terminal_archive_backfilled', ?1) \
                  ON CONFLICT(k) DO UPDATE SET v = excluded.v",
-                [],
+                params![TERMINAL_ARCHIVE_BACKFILL_VERSION],
             )?;
             Ok(())
         })();
@@ -14833,6 +14842,79 @@ mod element_instance_tests {
                 "adaptive={adaptive}"
             );
         }
+    }
+
+    #[test]
+    fn upgrade_backfill_archives_snapshots_of_already_backfilled_stores() {
+        // #2144 review: a store backfilled by an older binary (marker = 1, before
+        // `message_correlation_definitions` was archived) must still archive the
+        // snapshots of instances that completed before the upgrade, or prune +
+        // archive recovery loses their consumption-time definition.
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-backfill-v2-{}-{}.sqlite",
+            std::process::id(),
+            n
+        ));
+        let archive = path.with_file_name(format!(
+            "{}.terminal-archive.sqlite",
+            path.file_stem().unwrap().to_string_lossy()
+        ));
+        let cleanup = |p: &std::path::Path| {
+            let _ = std::fs::remove_file(p);
+            let _ = std::fs::remove_file(p.with_extension("sqlite-wal"));
+            let _ = std::fs::remove_file(p.with_extension("sqlite-shm"));
+        };
+        cleanup(&path);
+        cleanup(&archive);
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            store
+                .export(&[
+                    &deploy(),
+                    &created(),
+                    &consumed(7_000_001, 42),
+                    &Event::ProcessInstanceCompleted { instance_key: INST },
+                ])
+                .unwrap();
+            // Simulate the pre-#2144 state: the snapshot never reached the
+            // archive, and the old binary's backfill marker is set.
+            let conn = store.conn.lock().unwrap();
+            super::attach_archive(&conn, &archive).unwrap();
+            conn.execute(
+                "DELETE FROM terminal_archive.message_correlation_definitions",
+                [],
+            )
+            .unwrap();
+            conn.execute_batch("DETACH DATABASE terminal_archive")
+                .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = 1 WHERE k = 'terminal_archive_backfilled'",
+                [],
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let expected = store.message_correlation_definitions();
+        assert_eq!(expected.len(), 1);
+        {
+            let mut conn = store.conn.lock().unwrap();
+            assert!(super::prune_oldest_terminal(&mut conn, 10).unwrap() >= 1);
+        }
+        assert!(store.message_correlation_definitions().is_empty());
+        store.reset().unwrap();
+        store.replay_terminal_archive().unwrap();
+        assert_eq!(
+            store.message_correlation_definitions(),
+            expected,
+            "upgrade backfill archived the pre-existing snapshot"
+        );
+        drop(store);
+        cleanup(&path);
+        cleanup(&archive);
     }
 
     #[test]
