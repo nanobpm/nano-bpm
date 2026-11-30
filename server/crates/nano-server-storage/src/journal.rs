@@ -2538,6 +2538,63 @@ impl Journal {
         }
     }
 
+    /// The RESIDENT instance a key-targeted, completion-capable command
+    /// addresses (the cold routing index only names cold ones). Used to walk
+    /// its ancestor chain before apply (#2104).
+    fn resident_command_instance(&self, command: &Command) -> Option<Key> {
+        let state = self.engine.state();
+        match command {
+            Command::CompleteJob { job_key, .. }
+            | Command::FailJob { job_key, .. }
+            | Command::ThrowJobError { job_key, .. } => {
+                state.jobs.get(job_key).map(|j| j.instance_key)
+            }
+            Command::CompleteUserTask { user_task_key, .. } => {
+                state.user_tasks.get(user_task_key).map(|t| t.instance_key)
+            }
+            Command::ResolveIncident { incident_key, .. } => {
+                state.incidents.get(incident_key).map(|i| i.instance_key)
+            }
+            Command::CancelInstance { instance_key, .. }
+            | Command::ModifyInstance { instance_key, .. }
+            | Command::CorrelateMessageSubscription { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        }
+    }
+
+    /// Pages in every cold ancestor on the call-activity chain starting at
+    /// `start` (a parent key), climbing through RESIDENT ancestors as well as
+    /// cold ones (#2104): residency along a chain can be mixed (some ancestors
+    /// spilled, some resident), and a completion cascade releases each level
+    /// through a resident lookup, so any cold ancestor left anywhere above
+    /// would silently drop its release — and a replica holding it resident
+    /// would journal different events for the same command. Returns the first
+    /// ancestor whose cold row is unreadable (the caller fails closed), else
+    /// `None`. Bounded: each key is visited at most once.
+    fn rehydrate_ancestor_chain(&mut self, start: Option<Key>) -> Option<Key> {
+        let mut seen = BTreeSet::new();
+        let mut next = start;
+        while let Some(key) = next {
+            if !seen.insert(key) {
+                break;
+            }
+            match self.rehydrate_cold(key) {
+                ColdRehydration::Unreadable => return Some(key),
+                // A restored ancestor already walked its own chain (above);
+                // an absent one is quarantined — there is nothing to climb.
+                ColdRehydration::Restored | ColdRehydration::Absent => break,
+                ColdRehydration::NotCold => {}
+            }
+            next = self
+                .engine
+                .state()
+                .instances
+                .get(&key)
+                .and_then(|i| i.parent_process_instance_key);
+        }
+        None
+    }
+
     /// Rehydrates the cold instance `key` back into hot state. A no-op (returns
     /// `false`) if cold spill is unset or `key` is not cold. Never destructive
     /// before the instance is safe (#1388): the snapshot is read
@@ -2568,8 +2625,11 @@ impl Journal {
                 // fails closed with the child still cold, so a retried command
                 // re-enters this path instead of finding a resident child above
                 // a cold parent (#2087 review).
-                if let Some(parent) = snapshot.instance.parent_process_instance_key
-                    && self.rehydrate_cold(parent) == ColdRehydration::Unreadable
+                // The walk covers MIXED residency (#2104): a resident parent
+                // above a cold grandparent is climbed through, not stopped at.
+                if self
+                    .rehydrate_ancestor_chain(snapshot.instance.parent_process_instance_key)
+                    .is_some()
                 {
                     return ColdRehydration::Unreadable;
                 }
@@ -2768,23 +2828,42 @@ impl Journal {
             _ => {}
         }
         let mut unavailable = None;
-        for key in targets {
+        for &key in &targets {
             if self.rehydrate_cold(key) == ColdRehydration::Unreadable {
                 unavailable.get_or_insert(key);
+            }
+        }
+        // #2104: any key-targeted command may complete its instance and
+        // cascade releases up the call-activity chain. Walk the chain of every
+        // instance it addresses — paged in above OR already resident — through
+        // any residency mix, so no cold ancestor drops a release and every
+        // replica (whatever it holds resident) journals the same events.
+        let mut addressed = targets;
+        addressed.extend(self.resident_command_instance(command));
+        for key in addressed {
+            let parent = self
+                .engine
+                .state()
+                .instances
+                .get(&key)
+                .and_then(|i| i.parent_process_instance_key);
+            if let Some(blocked) = self.rehydrate_ancestor_chain(parent) {
+                unavailable.get_or_insert(blocked);
             }
         }
         // #2087: the stranded-completion replay may release a named child's
         // parent — page a cold parent of a RESIDENT named child in too (a
         // cold named child brings its ancestors along in `rehydrate_cold`).
         if let Command::RecoverStrandedCompletions { instance_keys } = command {
+            // The WHOLE ancestor chain, through any residency mix (#2104).
             let parents: Vec<Key> = instance_keys
                 .iter()
                 .filter_map(|k| self.engine.state().instances.get(k))
                 .filter_map(|i| i.parent_process_instance_key)
                 .collect();
             for parent in parents {
-                if self.rehydrate_cold(parent) == ColdRehydration::Unreadable {
-                    unavailable.get_or_insert(parent);
+                if let Some(key) = self.rehydrate_ancestor_chain(Some(parent)) {
+                    unavailable.get_or_insert(key);
                 }
             }
             // The release can drive an ancestor to a terminate end event (or
@@ -4343,8 +4422,8 @@ impl Journal {
             return Vec::new();
         }
         self.stranded_sweep_at = Some(now);
-        if let Some(cold) = self.cold.as_ref() {
-            let cold_parents: BTreeSet<Key> = self
+        if self.cold.is_some() {
+            let parents: BTreeSet<Key> = self
                 .engine
                 .state()
                 .instances
@@ -4361,10 +4440,11 @@ impl Journal {
                     )
                 })
                 .filter_map(|i| i.parent_process_instance_key)
-                .filter(|p| cold.index.contains(*p))
                 .collect();
-            for parent in cold_parents {
-                let _ = self.rehydrate_cold(parent);
+            // Walk each chain through any residency mix (#2104): a resident
+            // parent may sit under a cold grandparent the cascade reaches.
+            for parent in parents {
+                let _ = self.rehydrate_ancestor_chain(Some(parent));
             }
         }
         let keys = self.engine.stranded_completion_candidates();
@@ -6571,6 +6651,182 @@ mod tests {
                 .stranded_completions_due(1_000 + STRANDED_SWEEP_INTERVAL_MS)
                 .is_empty()
         );
+    }
+
+    /// #2104: a three-level call-activity chain `tp -> md -> lf`, where `lf`
+    /// works a `work` job and `tp` continues to `after-job` once `md` ends.
+    fn three_level_chain() -> [nanobpmn_engine_core::ProcessDefinition; 3] {
+        let leaf = ProcessBuilder::new("lf")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("lf_end")
+            .connect("s", "work")
+            .connect("work", "lf_end")
+            .build()
+            .unwrap();
+        let mid = ProcessBuilder::new("md")
+            .start_event("s")
+            .call_activity("call_lf", "lf")
+            .end_event("md_end")
+            .connect("s", "call_lf")
+            .connect("call_lf", "md_end")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("tp")
+            .start_event("s")
+            .call_activity("call_md", "md")
+            .service_task("after", "after-job")
+            .end_event("tp_end")
+            .connect("s", "call_md")
+            .connect("call_md", "after")
+            .connect("after", "tp_end")
+            .build()
+            .unwrap();
+        [leaf, mid, top]
+    }
+
+    /// Builds the legacy (pre-#2087-pin) residency shape: each instance of
+    /// `chain` (leaf first) whose `cold` flag is set is moved to the cold
+    /// tier, the rest stay resident. Instances that cannot be snapshotted (a
+    /// completed leaf) stay resident.
+    fn force_mixed_residency(journal: &mut Journal, chain: &[Key], cold: &[bool]) {
+        let snapshots: Vec<_> = chain
+            .iter()
+            .map(|k| journal.engine.snapshot_instance(*k))
+            .collect();
+        for (snapshot, is_cold) in snapshots.into_iter().zip(cold) {
+            let Some(snapshot) = snapshot else { continue };
+            if *is_cold {
+                let key = snapshot.instance.key;
+                let cold = journal.cold.as_mut().unwrap();
+                cold.store.put_cold(key, &snapshot).unwrap();
+                cold.index.insert(&snapshot);
+            } else {
+                journal.engine.rehydrate_instance(snapshot);
+            }
+        }
+        for (key, is_cold) in chain.iter().zip(cold) {
+            if *is_cold {
+                assert!(journal.instance(*key).is_none(), "{key} is cold");
+            }
+        }
+    }
+
+    /// #2104: completing the leaf's job releases every ancestor on a
+    /// three-level chain under EVERY residency mix of (leaf, mid, top) — a
+    /// resident level above a cold one included — and every mix journals the
+    /// same events as the all-resident replica.
+    #[test]
+    fn leaf_completion_releases_every_ancestor_under_each_residency_mix() {
+        let mut reference: Option<Vec<Event>> = None;
+        for mask in 0u8..8 {
+            let cold = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+            let mut journal = cold_journal();
+            for def in three_level_chain() {
+                let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+            }
+            let top = journal
+                .apply_synced(Command::create_instance("tp"))
+                .unwrap()
+                .iter()
+                .find_map(|e| e.instance_key())
+                .unwrap();
+            let job = journal.activate_jobs("work", "w", 1, 60_000, 0).remove(0);
+            let leaf = job.instance_key;
+            let mid = journal
+                .instance(leaf)
+                .unwrap()
+                .parent_process_instance_key
+                .unwrap();
+            assert_eq!(
+                journal.instance(mid).unwrap().parent_process_instance_key,
+                Some(top)
+            );
+            force_mixed_residency(&mut journal, &[leaf, mid, top], &cold);
+            let events = journal
+                .apply_synced(Command::complete_job(job.key))
+                .unwrap()
+                .to_vec();
+            assert_eq!(
+                journal.activate_jobs("after-job", "w", 1, 60_000, 0).len(),
+                1,
+                "mix {cold:?}: the release must reach the top"
+            );
+            match &reference {
+                None => reference = Some(events),
+                Some(r) => assert_eq!(&events, r, "mix {cold:?} diverges from all-resident"),
+            }
+        }
+    }
+
+    /// #2104: the stranded-completion replay of a completed leaf whose
+    /// release was lost walks every ancestor under each residency mix of
+    /// (mid, top), and every mix journals the all-resident replica's events.
+    #[test]
+    fn stranded_recovery_walks_every_ancestor_under_each_residency_mix() {
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        for def in three_level_chain() {
+            log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        }
+        log.extend(
+            engine
+                .apply_command(Command::create_instance("tp"))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine
+            .state()
+            .jobs
+            .values()
+            .find(|j| j.job_type == "work")
+            .unwrap()
+            .clone();
+        let leaf = job.instance_key;
+        let mid = engine.state().instances[&leaf]
+            .parent_process_instance_key
+            .unwrap();
+        let top = engine.state().instances[&mid]
+            .parent_process_instance_key
+            .unwrap();
+        let tail = engine
+            .apply_command(Command::complete_job(job.key))
+            .unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == leaf))
+            .unwrap();
+        log.extend(tail.into_iter().take(cut + 1));
+
+        let mut reference: Option<Vec<Event>> = None;
+        for mask in 0u8..4 {
+            let cold = [false, mask & 1 != 0, mask & 2 != 0];
+            let mut journal = Journal::in_memory_from_events(0, log.clone());
+            let store =
+                Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+            journal.set_cold_spill(store, 1, 0);
+            force_mixed_residency(&mut journal, &[leaf, mid, top], &cold);
+            let events = journal
+                .apply_synced(Command::RecoverStrandedCompletions {
+                    instance_keys: vec![leaf],
+                })
+                .unwrap()
+                .to_vec();
+            assert!(!events.is_empty(), "mix {cold:?}: the release is replayed");
+            assert_eq!(
+                journal.activate_jobs("after-job", "w", 1, 60_000, 0).len(),
+                1,
+                "mix {cold:?}: the release must reach the top"
+            );
+            match &reference {
+                None => reference = Some(events),
+                Some(r) => assert_eq!(&events, r, "mix {cold:?} diverges from all-resident"),
+            }
+        }
     }
 
     /// #2104 review: when the stranded-completion replay advances a parent to a
