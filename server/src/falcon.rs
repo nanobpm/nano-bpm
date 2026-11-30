@@ -979,7 +979,7 @@ async fn handle_client_frame(
             // create below. The forwarded create is counted on the owner (its
             // `create_forwarded`), so per-node metrics reflect the real placement.
             let awaiting = await_completion.unwrap_or(false);
-            let raft_active = !server.raft_registry().is_empty();
+            let raft_active = server.raft_replicated();
             // Acquire an in-flight-create slot if this create is eligible for the
             // spawn path (non-await, under Raft). The permit is moved into the
             // spawned task and held until the create resolves, so the concurrent
@@ -1246,7 +1246,7 @@ async fn handle_client_frame(
             } else {
                 crate::metrics::record_complete_outcome("route_local");
                 let vars = to_engine_vars(variables);
-                if server.raft_registry().is_empty() {
+                if !server.raft_replicated() {
                     pipeline_job_command(
                         server,
                         conn,
@@ -1321,7 +1321,7 @@ async fn handle_client_frame(
             } else {
                 let retries = retries.unwrap_or(0);
                 let error_message = error_message.unwrap_or_default();
-                if server.raft_registry().is_empty() {
+                if !server.raft_replicated() {
                     let outcome = server
                         .fail_job_for_stream_with_lease(
                             key,
@@ -1386,7 +1386,7 @@ async fn handle_client_frame(
             } else {
                 let error_message = error_message.unwrap_or_default();
                 let vars = to_engine_vars(variables);
-                if server.raft_registry().is_empty() {
+                if !server.raft_replicated() {
                     let outcome = server
                         .throw_error_for_stream_with_lease(
                             key,

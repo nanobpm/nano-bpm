@@ -3477,6 +3477,14 @@ mod duration_and_metric_tests {
     }
 }
 
+/// The error for a write to partition `p` when this node hosts no Raft group
+/// for it. During `raft_bootstrap` (the registry fills asynchronously after the
+/// HTTP listener is up) or a group's stop, this is transient: a retryable 503,
+/// never an internal 500 (#1888). The single source for every such site.
+pub(crate) fn raft_group_missing(p: u64) -> (u16, String) {
+    (503, format!("partition {p} has no Raft group; retry"))
+}
+
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
@@ -3747,6 +3755,16 @@ pub struct ServerImpl {
     /// inbound RPCs through it; the write path proposes through it. An empty
     /// registry means the classic single-writer path is in force — zero overhead.
     raft: Arc<crate::raft::RaftRegistry>,
+    /// Whether this process was started in Raft mode (`NANOBPMN_RAFT`), captured
+    /// once at construction. The registry above is populated ASYNCHRONOUSLY by
+    /// `raft_bootstrap` after the HTTP listener is up, so "the registry is empty"
+    /// is NOT "Raft is off": during that boot window a write gated on the
+    /// registry alone took the Raft-off direct-apply path — an unreplicated
+    /// create acknowledged with 200 before any leader existed, followed by a
+    /// `503 leader unavailable` on the next by-key write (#1888). Every
+    /// replication-mode decision goes through [`ServerImpl::raft_replicated`],
+    /// which ORs this flag with the registry.
+    raft_configured: bool,
     /// Engine actors for partitions this node **replicates but does not own**
     /// (followers under RF>1). The Raft state machine drives these so a follower
     /// can apply the replicated log; they are NOT part of the read-model / serving
@@ -4545,6 +4563,7 @@ impl ServerImpl {
             )),
             peers,
             raft: crate::raft::RaftRegistry::new(),
+            raft_configured: raft_enabled(),
             raft_replicas: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             spill_config,
             gc_recovery_incomplete: Arc::new(AtomicBool::new(false)),
@@ -5150,8 +5169,13 @@ impl ServerImpl {
     /// node's real replication mode, not just the env switch — a node running
     /// Raft without the env var must still route before answering and must
     /// not probe peers (else losing one member is a publish outage).
+    ///
+    /// The ONE replication-mode predicate: the registry is filled
+    /// asynchronously by `raft_bootstrap`, so a bare `self.raft.is_empty()`
+    /// check misreads the boot window as Raft-off (#1888). The
+    /// `raft_mode_checks_go_through_raft_replicated` guard test forbids it.
     pub(crate) fn raft_replicated(&self) -> bool {
-        raft_enabled() || !self.raft.is_empty()
+        self.raft_configured || !self.raft.is_empty()
     }
 
     pub fn raft_registry(&self) -> &Arc<crate::raft::RaftRegistry> {
@@ -8463,7 +8487,7 @@ impl ServerImpl {
         // durability gap where a locally-placed REST create was applied without a
         // quorum and would be lost on this node's failure. The Raft-off path below
         // is left untouched (byte-identical single-node / RF=1 behaviour).
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             let wire_vars = match body {
                 models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(b) => {
                     b.variables.as_ref()
@@ -9460,7 +9484,7 @@ impl ServerImpl {
             lease_token,
             business_id,
         );
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             let metadata = self.job_worker_metadata(job_key).await;
             // REST complete is not the stream CompleteJob path: do not record the
             // stream-completion diagnostic (`record_stream_outcome = false`). #1306.
@@ -9670,7 +9694,7 @@ impl ServerImpl {
                 )
                 .await);
         }
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             let metadata = self.job_worker_metadata(job_key).await;
             let command = job_command_with_lease(
                 Command::fail_job_with_backoff(job_key, retries, error_message, retry_back_off),
@@ -9857,7 +9881,7 @@ impl ServerImpl {
 
         let stat_error_code = body_error_code.clone();
         let stat_error_message = error_message.clone();
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             let metadata = self.job_worker_metadata(job_key).await;
             let command = job_command_with_lease(
                 Command::throw_job_error_with(job_key, body_error_code, error_message, variables),
@@ -10592,7 +10616,7 @@ impl ServerImpl {
             timeout,
             lease_token,
         };
-        let commit = if self.raft.is_empty() {
+        let commit = if !self.raft_replicated() {
             let result = self
                 .apply_job_command_direct_ref(job_key, command, operation_reference)
                 .await;
@@ -12696,7 +12720,7 @@ impl ServerImpl {
     /// `503` and the next attempt tries the next replica, reaching the
     /// replacement leader within one pass of the set.
     fn route_forward_candidate(&self, p: u64, attempt: u32) -> u32 {
-        if self.raft.is_empty() || self.raft.get(p).is_some() {
+        if !self.raft_replicated() || self.raft.get(p).is_some() {
             return self.partition_write_node(p);
         }
         let topology = self.engine.topology();
@@ -12783,7 +12807,7 @@ impl ServerImpl {
         command: Command,
         operation_reference: Option<i64>,
     ) -> RoutedApply {
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             let Some(part) = self.raft.get(target) else {
                 return RoutedApply::NotHere;
             };
@@ -13224,7 +13248,7 @@ impl ServerImpl {
     ) -> Result<(), (u16, String)> {
         let command =
             job_command_with_lease(Command::update_job_retries(job_key, retries), lease_token);
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             // REST job-retries update, not stream CompleteJob: no stream diagnostic. #1306.
             self.propose_job_for_stream(job_key, command, false, operation_reference)
                 .await?
@@ -13276,7 +13300,7 @@ impl ServerImpl {
     ) -> Result<(), (u16, String)> {
         let command =
             job_command_with_lease(Command::update_job_timeout(job_key, timeout), lease_token);
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             // REST job-timeout update, not stream CompleteJob: no stream diagnostic. #1306.
             self.propose_job_for_stream(job_key, command, false, operation_reference)
                 .await?
@@ -13368,7 +13392,7 @@ impl ServerImpl {
     /// With Raft off this is exactly `remote_owner_of`, so the non-Raft path is
     /// byte-identical.
     fn route_by_leader(&self, key: u64) -> Option<u32> {
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             let p = partition_of(key);
             if let Some(part) = self.raft.get(p) {
                 let node_id = self.engine.topology().node_id as u64;
@@ -14286,7 +14310,7 @@ impl ServerImpl {
         // instance would not survive this node's failure. Route it through the
         // shared Raft create core (durability is awaited inside the propose, so
         // the returned commit is already ready).
-        let (process_id, created) = if !self.raft.is_empty() {
+        let (process_id, created) = if self.raft_replicated() {
             let (process_id, version, definition_key, instance_key, sync_completed, routable) =
                 self.raft_create_core(
                     by_id,
@@ -17247,7 +17271,7 @@ impl ServerImpl {
         &self,
         command: Command,
     ) -> Result<Arc<Vec<Event>>, (u16, String)> {
-        if self.raft.is_empty() {
+        if !self.raft_replicated() {
             let Some(handle) = self.engine.try_for_create() else {
                 return Err((500, "this node hosts no engine partition".to_string()));
             };
@@ -17285,7 +17309,7 @@ impl ServerImpl {
             return Err((503, "this node leads no partition; retry".to_string()));
         };
         let Some(part) = self.raft.get(p) else {
-            return Err((500, format!("partition {p} has no Raft group")));
+            return Err(raft_group_missing(p));
         };
         let response = part
             .propose_result(command, now_millis())
@@ -17335,7 +17359,7 @@ impl ServerImpl {
         command: Command,
         operation_reference: Option<i64>,
     ) -> Result<(Arc<Vec<Event>>, Commit), (u16, String)> {
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             // `propose_partition_command` already awaits the durable barrier and
             // drives routing / job-sojourn / ad-hoc side effects on the replicated
             // events, so callers must NOT repeat them. `false`: this generic funnel
@@ -22909,7 +22933,7 @@ impl ServerImpl {
         // hits `JobNotActivated` on them, diverging the replica. We fan out the
         // per-partition shares to `activate_on_raft`, which proposes `ActivateJobs`
         // on partitions this node leads and skips the rest (their leader activates).
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             let led = self.led_partitions();
             let ln = led.len();
             if ln == 0 {
@@ -23550,7 +23574,7 @@ impl ServerImpl {
         // (populated only by the env-gated `raft_bootstrap`), the create is
         // replicated through the partition leader's log instead of applied
         // directly. Empty registry (the default) => byte-identical fast path.
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             return self.create_via_raft(by_id, by_key, variables).await;
         }
         // Active-backlog admission control (off by default): shed before doing any
@@ -23631,7 +23655,7 @@ impl ServerImpl {
     /// this node hosts Raft groups; the non-Raft cluster path is the one balanced
     /// here.
     pub(crate) fn stream_create_placement(&self) -> Option<u32> {
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             return None;
         }
         if self.placement_mode.balances() {
@@ -23897,7 +23921,6 @@ impl ServerImpl {
         *status == 503
             || (*status == 500
                 && (message.contains("raft propose failed")
-                    || message.contains("has no Raft group")
                     || message.contains("no local engine actor")))
     }
 
@@ -24145,7 +24168,7 @@ impl ServerImpl {
             .await?;
 
         let Some(part) = self.raft.get(p) else {
-            return Err((500, format!("partition {p} has no Raft group")));
+            return Err(raft_group_missing(p));
         };
         // The propose + post-commit routing run DETACHED (#1582): a caller
         // cancelled while awaiting the Raft commit must not strand a committed
@@ -24381,7 +24404,7 @@ impl ServerImpl {
             return Err((503, format!("partition {p} handing off; retry")));
         }
         let Some(part) = self.raft.get(p) else {
-            return Err((500, format!("partition {p} has no Raft group")));
+            return Err(raft_group_missing(p));
         };
         let node_id = self.engine.topology().node_id as u64;
         if part.raft.metrics().borrow().current_leader != Some(node_id) {
@@ -24491,7 +24514,7 @@ impl ServerImpl {
             lease_token,
             business_id,
         );
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             // The stream CompleteJob path owns the stream-completion diagnostic
             // (`record_stream_outcome = true`). #1306.
             return self.propose_partition_command(job_key, command, true).await;
@@ -24548,7 +24571,7 @@ impl ServerImpl {
             Command::fail_job_with_backoff(job_key, retries, error_message, retry_back_off),
             lease_token,
         );
-        let outcome = if !self.raft.is_empty() {
+        let outcome = if self.raft_replicated() {
             self.propose_partition_command(
                 job_key, command,
                 // `stream_complete_outcome_total` is a CompleteJob-only
@@ -24577,7 +24600,7 @@ impl ServerImpl {
         error_message: String,
         variables: std::collections::BTreeMap<String, Value>,
     ) -> JobStreamOutcome {
-        if !self.raft.is_empty() {
+        if self.raft_replicated() {
             return self
                 .propose_partition_command(
                     job_key,
@@ -32553,6 +32576,7 @@ async fn main() {
                     tracing::info!(
                         "{} path={path:?} registry_empty={}",
                         crate::raft::FIRST_TICK_LOG,
+                        // raft-registry-occupancy: log field reports real occupancy (#2116).
                         tick_server.raft_registry().is_empty()
                     );
                 }
@@ -32576,6 +32600,7 @@ async fn main() {
                 // Best-effort lease-digest pass (digest mode only): recover leases
                 // on a freshly-promoted leader and broadcast current leases to
                 // followers. Empty / single-node / non-digest => zero work.
+                // raft-registry-occupancy: digest work needs a hosted group, not the mode.
                 if tick_server.lease_digest && !tick_server.raft.is_empty() {
                     tick_server.run_lease_digest(now).await;
                 }
@@ -32606,6 +32631,7 @@ async fn main() {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
+                // raft-registry-occupancy: retirement needs hosted groups, not the mode.
                 if retire_server.engine.topology().effective_rf() > 1
                     && !retire_server.raft.is_empty()
                 {
@@ -35135,6 +35161,136 @@ mod clustered_startup_tests {
                 })
                 .await;
         }
+    }
+
+    /// #1888 (review): a Raft-mode node whose registry is still empty must
+    /// answer a by-key mutation with a retryable 503 (not a 500), and must not
+    /// apply it locally. Every "no Raft group for this partition" site shares
+    /// [`raft_group_missing`], so the class is pinned here and by the guard
+    /// below.
+    #[tokio::test]
+    async fn raft_mode_by_key_mutation_with_empty_registry_is_retryable_503() {
+        let node = ServerImpl {
+            raft_configured: true,
+            ..ServerImpl::default()
+        };
+        assert!(node.raft.is_empty() && node.raft_replicated());
+        let before = node.engine.all()[0]
+            .with(|j| j.state().instances.len())
+            .await;
+        let err = node
+            .propose_partition_command_ref(1, Command::cancel_instance(1), false, None)
+            .await
+            .err()
+            .expect("no Raft group hosted yet");
+        assert_eq!(err.0, 503, "missing Raft group must be retryable: {err:?}");
+        let after = node.engine.all()[0]
+            .with(|j| j.state().instances.len())
+            .await;
+        assert_eq!(before, after, "nothing may be applied outside the Raft log");
+        assert_eq!(raft_group_missing(7).0, 503);
+        assert!(!include_str!("main.rs").contains(concat!(
+            "(500, format!(\"partition {p} has no ",
+            "Raft group"
+        )));
+    }
+
+    /// #1888 red/green: a Raft-mode node whose registry is still empty
+    /// (`raft_bootstrap` runs after the HTTP listener is up) must NOT serve a
+    /// REST create through the Raft-off direct-apply path. Pre-fix the create
+    /// was gated on `!self.raft.is_empty()`, so during the boot window it was
+    /// applied locally, unreplicated, and acknowledged 200 before any leader
+    /// existed; the next by-key write then hit `503 partition 0 leader
+    /// unavailable`. Now it is a retryable 503 and nothing is journaled.
+    #[tokio::test]
+    async fn raft_mode_create_with_empty_registry_is_not_applied_locally() {
+        // Non-vacuity: the same create on a Raft-off node is applied (200).
+        let local = ServerImpl::default();
+        let body =
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
+                models::ProcessInstanceCreationInstructionById::new("demo".to_string()),
+            );
+        assert!(matches!(
+            local.create_process_instance_impl(&body).await,
+            Ok(apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(_))
+        ));
+
+        let node = ServerImpl {
+            raft_configured: true,
+            ..ServerImpl::default()
+        };
+        assert!(
+            node.raft.is_empty(),
+            "mid-bootstrap: no Raft partition registered"
+        );
+        assert!(
+            node.raft_replicated(),
+            "a configured Raft node is replicated"
+        );
+        let before = node.engine.all()[0]
+            .with(|j| j.state().instances.len())
+            .await;
+        let resp = node
+            .create_process_instance_impl(&body)
+            .await
+            .expect("create returns a response");
+        assert!(
+            matches!(
+                resp,
+                apis::process_instance::CreateProcessInstanceResponse::Status503_TheServiceIsCurrentlyUnavailable(_)
+            ),
+            "a Raft-mode create before any group is hosted must be a retryable 503"
+        );
+        let after = node.engine.all()[0]
+            .with(|j| j.state().instances.len())
+            .await;
+        assert_eq!(
+            before, after,
+            "no instance may be applied outside the Raft log"
+        );
+    }
+
+    /// #1888 defect-class guard: the replication mode is decided ONLY by
+    /// [`ServerImpl::raft_replicated`]. A bare `raft.is_empty()` check misreads
+    /// the asynchronous `raft_bootstrap` window as Raft-off. A site that truly
+    /// needs registry occupancy (work over hosted groups) must say so with a
+    /// `raft-registry-occupancy:` comment on the line above.
+    #[test]
+    fn raft_mode_checks_go_through_raft_replicated() {
+        // Scan every file that dispatches on Raft mode, for both spellings of
+        // the registry-occupancy check.
+        let files: [(&str, &str); 3] = [
+            ("main.rs", include_str!("main.rs")),
+            ("falcon.rs", include_str!("falcon.rs")),
+            ("console_api.rs", include_str!("console_api.rs")),
+        ];
+        let needles = [
+            concat!("raft", ".is_empty()"),
+            concat!("raft_registry()", ".is_empty()"),
+        ];
+        let mut offenders = Vec::new();
+        for (name, src) in files {
+            let lines: Vec<&str> = src.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let code = line.trim_start();
+                if !needles.iter().any(|n| line.contains(n)) || code.starts_with("//") {
+                    continue;
+                }
+                let in_predicate = code.starts_with("self.raft_configured ||");
+                let marked =
+                    (i.saturating_sub(2)..i).any(|j| lines[j].contains("raft-registry-occupancy:"));
+                let in_test_assert = code.starts_with("node.raft.is_empty()")
+                    || code.starts_with("assert!(node.raft.is_empty()");
+                if !(in_predicate || marked || in_test_assert) {
+                    offenders.push(format!("{name}:{}: {}", i + 1, code));
+                }
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "use `raft_replicated()` for replication-mode decisions (#1888):\n{}",
+            offenders.join("\n")
+        );
     }
 
     /// #2054 red/green: a Raft-mode node ticked mid-bootstrap (EMPTY Raft
