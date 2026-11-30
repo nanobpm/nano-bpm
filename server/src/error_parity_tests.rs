@@ -170,8 +170,7 @@ async fn every_operation_answers_malformed_requests_with_clean_problem_details()
             if a.status == StatusCode::UNPROCESSABLE_ENTITY {
                 failures.push(format!("{op_id} {case}: 422 (Camunda answers 400)"));
             }
-            let is_json_error = a.content_type.starts_with("application/json");
-            if !is_json_error && a.content_type != PROBLEM_JSON {
+            if a.content_type != PROBLEM_JSON {
                 failures.push(format!(
                     "{op_id} {case}: {} with content-type {:?}: {}",
                     a.status, a.content_type, a.body
@@ -233,4 +232,70 @@ async fn create_instance_body_over_inspect_cap_is_not_rejected_by_guard() {
         assert_ne!(big, StatusCode::PAYLOAD_TOO_LARGE, "{detail}");
         assert_eq!(big, small, "{detail}");
     }
+}
+
+#[tokio::test]
+async fn streamed_create_instance_body_gets_camunda_detail() {
+    // Regression: a body without Content-Length or an exact size hint skipped
+    // inspection and got the generic accepted-shapes detail.
+    let chunks = futures_util::stream::iter(vec![
+        Ok::<_, std::io::Error>(axum::body::Bytes::from_static(b"{")),
+        Ok(axum::body::Bytes::from_static(b"}")),
+    ]);
+    let a = send(
+        &app(),
+        Method::POST,
+        "/v2/process-instances",
+        Some("application/json"),
+        Body::from_stream(chunks),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert_eq!(
+        problem(&a)["detail"],
+        "At least one of [processDefinitionId, processDefinitionKey] is required."
+    );
+}
+
+#[tokio::test]
+async fn nested_missing_field_is_sanitized() {
+    // Regression: a strict-decoder problem detail `missing field `field``
+    // carried no leak marker and reached the client raw.
+    let a = send(
+        &app(),
+        Method::POST,
+        "/v2/process-instances/search",
+        Some("application/json"),
+        Body::from(r#"{"sort":[{}]}"#),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    let p = problem(&a);
+    assert_eq!(p["detail"], "No field provided.", "{}", a.body);
+}
+
+#[tokio::test]
+async fn plain_json_error_becomes_problem_detail_keeping_fields() {
+    // Regression: the response-contract guard's 500 `application/json` body
+    // bypassed normalization. Plain JSON errors become problem details with
+    // their original fields kept as extensions.
+    let router: Router = layer(Router::new().route(
+        "/v2/boom",
+        post(|| async {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                [("content-type", "application/json")],
+                r#"{"error":"response_contract_violation","message":"drift","violations":[1]}"#,
+            )
+        }),
+    ));
+    let a = send(&router, Method::POST, "/v2/boom", None, Body::empty()).await;
+    assert_eq!(a.status, StatusCode::INTERNAL_SERVER_ERROR);
+    let p = problem(&a);
+    assert_eq!(p["title"], "INTERNAL");
+    assert_eq!(p["status"], 500);
+    assert_eq!(p["detail"], "drift");
+    assert_eq!(p["instance"], "/v2/boom");
+    assert_eq!(p["error"], "response_contract_violation");
+    assert_eq!(p["violations"], serde_json::json!([1]));
 }

@@ -260,24 +260,18 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     let inspect = ONE_OF_REQUIRED
         .iter()
         .any(|(m, p, _)| *m == method.as_str() && *p == path);
-    // Only buffer a body known to fit the cap (exact size hint or a small
-    // Content-Length). Anything larger or of unknown length is forwarded
-    // untouched so the route's own body limit applies (no new 413).
-    let fits = inspect && {
-        use http_body::Body as _;
-        let hint = req.body().size_hint().upper();
-        let declared = req
-            .headers()
-            .get(axum::http::header::CONTENT_LENGTH)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.parse::<u64>().ok());
-        hint.or(declared)
-            .is_some_and(|n| n <= MAX_INSPECT_REQUEST_BYTES as u64)
-    };
-    let (req, request_bytes) = if fits {
+    // Read at most a bounded prefix of the body. A body that ends within the
+    // cap (whatever its framing: Content-Length, chunked, streamed) is
+    // inspected; a longer one is re-assembled from the prefix plus the rest of
+    // the stream and forwarded untouched, so the route's own body limit
+    // applies (no new 413).
+    let (req, request_bytes) = if inspect {
         let (parts, body) = req.into_parts();
-        match axum::body::to_bytes(body, MAX_INSPECT_REQUEST_BYTES).await {
-            Ok(bytes) => (Request::from_parts(parts, Body::from(bytes.clone())), bytes),
+        match read_prefix(body, MAX_INSPECT_REQUEST_BYTES).await {
+            Ok(Prefix::Complete(bytes)) => {
+                (Request::from_parts(parts, Body::from(bytes.clone())), bytes)
+            }
+            Ok(Prefix::Partial(body)) => (Request::from_parts(parts, body), Bytes::new()),
             Err(_) => {
                 return problem_response(
                     StatusCode::BAD_REQUEST,
@@ -307,7 +301,7 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.starts_with("application/json"));
     if is_plain_json {
-        return res;
+        return json_error_to_problem(res, &method, &path).await;
     }
 
     let (parts, body) = res.into_parts();
@@ -331,6 +325,79 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     problem_response(parity_status(status), &detail, &path, Some(&template))
 }
 
+/// Result of [`read_prefix`].
+enum Prefix {
+    /// The whole body fit within the cap.
+    Complete(Bytes),
+    /// The body is longer than the cap: the read prefix chained with the
+    /// unread remainder, byte-identical to the original body.
+    Partial(Body),
+}
+
+/// Reads `body` up to `cap` bytes without ever losing data: either the whole
+/// body, or a replacement body carrying the prefix plus the rest of the stream.
+async fn read_prefix(body: Body, cap: usize) -> Result<Prefix, axum::Error> {
+    use futures_util::StreamExt as _;
+    let mut stream = body.into_data_stream();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut total: usize = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        total = total.saturating_add(chunk.len());
+        chunks.push(chunk);
+        if total > cap {
+            let prefix = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, axum::Error>));
+            return Ok(Prefix::Partial(Body::from_stream(prefix.chain(stream))));
+        }
+    }
+    Ok(Prefix::Complete(Bytes::from(chunks.concat())))
+}
+
+/// A plain `application/json` error object (e.g. the response-contract
+/// guard's 500) becomes a problem detail: the Camunda fields are added and
+/// every original field is kept as a problem-detail extension. A body that is
+/// not a JSON object is replaced by a generic problem detail.
+async fn json_error_to_problem(res: Response, method: &Method, path: &str) -> Response {
+    let status = res.status();
+    let (parts, body) = res.into_parts();
+    let template = Response::from_parts(parts, Body::empty());
+    let Ok(bytes) = axum::body::to_bytes(body, MAX_REWRITE_BYTES).await else {
+        return problem_response(
+            parity_status(status),
+            "The request could not be processed.",
+            path,
+            Some(&template),
+        );
+    };
+    let Ok(serde_json::Value::Object(mut object)) = serde_json::from_slice(&bytes) else {
+        return problem_response(
+            parity_status(status),
+            &default_detail(status, method, path),
+            path,
+            Some(&template),
+        );
+    };
+    let status = parity_status(status);
+    let detail = ["detail", "message", "error"]
+        .iter()
+        .find_map(|k| object.get(*k).and_then(|v| v.as_str()))
+        .map(sanitize_detail)
+        .unwrap_or_else(|| {
+            status
+                .canonical_reason()
+                .unwrap_or("The request could not be processed.")
+                .to_string()
+        });
+    object.insert("type".into(), "about:blank".into());
+    object.insert("title".into(), title_for_status(status.as_u16()).into());
+    object.insert("status".into(), status.as_u16().into());
+    object.insert("detail".into(), detail.into());
+    object.insert("instance".into(), path.into());
+    let mut res = problem_response(status, "", path, Some(&template));
+    *res.body_mut() = Body::from(serde_json::Value::Object(object).to_string());
+    res
+}
+
 /// Extractor / Rust text that must never reach a client in an error body.
 pub(crate) const LEAK_MARKERS: &[&str] = &[
     "Failed to deserialize",
@@ -342,6 +409,7 @@ pub(crate) const LEAK_MARKERS: &[&str] = &[
     "`i64`",
     "`i32`",
     "Invalid URL",
+    "missing field `",
 ];
 
 /// A handler- or extractor-built problem detail passes through, except that a
