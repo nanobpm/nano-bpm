@@ -1,0 +1,54 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="Definitions_fuzz_2330299" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:message id="Message_msg9" name="msg9"><bpmn:extensionElements><zeebe:subscription correlationKey="=cfg.ck" /></bpmn:extensionElements></bpmn:message>
+  <bpmn:process id="fuzz" isExecutable="true">
+    <bpmn:startEvent id="start" />
+    <bpmn:parallelGateway id="p1" />
+    <bpmn:exclusiveGateway id="x3" default="f3" />
+    <bpmn:intermediateCatchEvent id="c9"><bpmn:messageEventDefinition messageRef="Message_msg9" /></bpmn:intermediateCatchEvent>
+    <bpmn:serviceTask id="t10"><bpmn:extensionElements><zeebe:taskDefinition type="t10" /></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:exclusiveGateway id="xj4" />
+    <bpmn:sequenceFlow id="f1" sourceRef="x3" targetRef="c9"><bpmn:conditionExpression xsi:type="bpmn:tFormalExpression">=cfg.x4 = 0</bpmn:conditionExpression></bpmn:sequenceFlow>
+    <bpmn:sequenceFlow id="f2" sourceRef="c9" targetRef="xj4" />
+    <bpmn:sequenceFlow id="f3" sourceRef="x3" targetRef="t10" />
+    <bpmn:sequenceFlow id="f4" sourceRef="t10" targetRef="xj4" />
+    <bpmn:serviceTask id="mi15"><bpmn:extensionElements><zeebe:taskDefinition type="=&quot;mi15_&quot; + string(loopCounter)" /></bpmn:extensionElements><bpmn:multiInstanceLoopCharacteristics><bpmn:extensionElements><zeebe:loopCharacteristics inputCollection="=cfg.items15" inputElement="item" outputCollection="out15" outputElement="=result" /></bpmn:extensionElements></bpmn:multiInstanceLoopCharacteristics></bpmn:serviceTask>
+    <bpmn:intermediateCatchEvent id="w20"><bpmn:timerEventDefinition><bpmn:timeDuration>PT2M</bpmn:timeDuration></bpmn:timerEventDefinition></bpmn:intermediateCatchEvent>
+    <bpmn:parallelGateway id="pj2" />
+    <bpmn:sequenceFlow id="f5" sourceRef="p1" targetRef="x3" />
+    <bpmn:sequenceFlow id="f6" sourceRef="xj4" targetRef="pj2" />
+    <bpmn:sequenceFlow id="f7" sourceRef="p1" targetRef="mi15" />
+    <bpmn:sequenceFlow id="f8" sourceRef="mi15" targetRef="pj2" />
+    <bpmn:sequenceFlow id="f9" sourceRef="p1" targetRef="w20" />
+    <bpmn:sequenceFlow id="f10" sourceRef="w20" targetRef="pj2" />
+    <bpmn:endEvent id="end" />
+    <bpmn:sequenceFlow id="f11" sourceRef="start" targetRef="p1" />
+    <bpmn:sequenceFlow id="f12" sourceRef="pj2" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_1">
+    <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="fuzz">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="160" y="258" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="p1_di" bpmnElement="p1"><dc:Bounds x="246" y="251" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="x3_di" bpmnElement="x3"><dc:Bounds x="346" y="153" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="c9_di" bpmnElement="c9"><dc:Bounds x="446" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="t10_di" bpmnElement="t10"><dc:Bounds x="446" y="176" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="xj4_di" bpmnElement="xj4"><dc:Bounds x="596" y="153" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="mi15_di" bpmnElement="mi15"><dc:Bounds x="346" y="296" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="w20_di" bpmnElement="w20"><dc:Bounds x="346" y="416" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="pj2_di" bpmnElement="pj2"><dc:Bounds x="696" y="251" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="796" y="258" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="371" y="153" /><di:waypoint x="371" y="118" /><di:waypoint x="446" y="118" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="482" y="118" /><di:waypoint x="621" y="118" /><di:waypoint x="621" y="153" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f3_di" bpmnElement="f3"><di:waypoint x="371" y="203" /><di:waypoint x="371" y="216" /><di:waypoint x="446" y="216" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f4_di" bpmnElement="f4"><di:waypoint x="546" y="216" /><di:waypoint x="621" y="216" /><di:waypoint x="621" y="203" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f5_di" bpmnElement="f5"><di:waypoint x="271" y="251" /><di:waypoint x="271" y="178" /><di:waypoint x="346" y="178" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f6_di" bpmnElement="f6"><di:waypoint x="646" y="178" /><di:waypoint x="721" y="178" /><di:waypoint x="721" y="251" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f7_di" bpmnElement="f7"><di:waypoint x="271" y="301" /><di:waypoint x="271" y="336" /><di:waypoint x="346" y="336" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f8_di" bpmnElement="f8"><di:waypoint x="446" y="336" /><di:waypoint x="721" y="336" /><di:waypoint x="721" y="301" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f9_di" bpmnElement="f9"><di:waypoint x="271" y="301" /><di:waypoint x="271" y="434" /><di:waypoint x="346" y="434" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f10_di" bpmnElement="f10"><di:waypoint x="382" y="434" /><di:waypoint x="721" y="434" /><di:waypoint x="721" y="301" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f11_di" bpmnElement="f11"><di:waypoint x="196" y="276" /><di:waypoint x="246" y="276" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f12_di" bpmnElement="f12"><di:waypoint x="746" y="276" /><di:waypoint x="796" y="276" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>
