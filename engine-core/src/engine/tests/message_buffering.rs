@@ -1214,8 +1214,12 @@ fn ack_paced_drain_replays_deterministically() {
 }
 
 /// A parent that forks into a call activity and a top-level terminate end must
-/// terminate the child before a buffered message can complete it (#1874): the
-/// child's freshly opened catch must not correlate while its parent has ended.
+/// never let a buffered message complete the callee (#1874). The child's
+/// activation is a queued follow-up (#2107, Zeebe `createChildProcessInstance`),
+/// so the terminate end — queued first by the fork — tears the call activity
+/// down before the child's turn, and Zeebe's `ACTIVATE_ELEMENT` guard rejects
+/// a child whose call activity is no longer ACTIVATED: no child is created at
+/// all, and the buffered message stays buffered.
 #[test]
 fn buffered_message_never_reaches_a_child_of_an_ended_parent() {
     let mut engine = deployed();
@@ -1245,15 +1249,13 @@ fn buffered_message_never_reaches_a_child_of_an_ended_parent() {
         )
         .unwrap();
     let parent = events.iter().find_map(|e| e.instance_key()).unwrap();
-    let child = events
-        .iter()
-        .find_map(|e| match e {
-            Event::ProcessInstanceCreated { instance_key, .. } if *instance_key != parent => {
-                Some(*instance_key)
-            }
-            _ => None,
-        })
-        .expect("call activity spawned a child");
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::ProcessInstanceCreated { instance_key, .. } if *instance_key != parent
+        )),
+        "the torn-down call activity must not spawn its child: {events:?}"
+    );
     assert!(
         !events
             .iter()
@@ -1261,8 +1263,8 @@ fn buffered_message_never_reaches_a_child_of_an_ended_parent() {
         "no buffered correlation into a child of an ended parent: {events:?}"
     );
     assert_eq!(
-        engine.instance(child).unwrap().state,
-        ProcessInstanceState::Terminated
+        engine.instance(parent).unwrap().state,
+        ProcessInstanceState::Completed
     );
     assert_eq!(engine.state().buffered_messages.len(), 1);
 }
@@ -3464,4 +3466,56 @@ fn late_gateway_delivery_is_released_by_the_ack_not_lost() {
             rig.delivered_to(second)
         );
     }
+}
+
+/// A call activity torn down before its queued child activation takes its turn
+/// spawns no child (#2107) — and must leave no unjournaled key reservation
+/// behind: the live allocator has to equal the one journal replay rebuilds, or
+/// every later command mints different keys after a recovery.
+#[test]
+fn dropped_child_activation_keeps_live_and_replayed_allocators_equal() {
+    let orch = ProcessBuilder::new("orch")
+        .start_event("start")
+        .parallel_gateway("split")
+        .call_activity("c1", "await-payment")
+        .end_event("c1_end")
+        .terminate_end_event("stop")
+        .connect("start", "split")
+        .connect("split", "c1")
+        .connect("split", "stop")
+        .connect("c1", "c1_end")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    let mut journal = Vec::new();
+    journal.extend(
+        engine
+            .apply_command(Command::DeployProcess(process_with_message_catch()))
+            .unwrap(),
+    );
+    journal.extend(engine.apply_command(Command::DeployProcess(orch)).unwrap());
+    let created = engine
+        .apply_command_at(Command::create_instance("orch"), 2_000)
+        .unwrap();
+    assert_eq!(
+        created
+            .iter()
+            .filter(|e| matches!(e, Event::ProcessInstanceCreated { .. }))
+            .count(),
+        1,
+        "the torn-down call activity spawned no child: {created:?}"
+    );
+    journal.extend(created);
+    let mut replayed = Engine::replay(journal);
+    assert_eq!(
+        replayed.next_local, engine.next_local,
+        "live allocator ran ahead of its journal"
+    );
+    let next_live = engine
+        .apply_command_at(Command::create_instance("orch"), 3_000)
+        .unwrap();
+    let next_replayed = replayed
+        .apply_command_at(Command::create_instance("orch"), 3_000)
+        .unwrap();
+    assert_eq!(next_live, next_replayed);
 }

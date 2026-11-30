@@ -91,6 +91,18 @@ ignored silently:
    release; upgrading the remaining members afterwards does not undo a
    divergence a mixed-version window already wrote.**"
 
+   and: "**Behaviour change at the upgrade boundary: this
+   release changes when a call activity's child process is activated (Zeebe
+   parity, #2107 — https://github.com/nanobpm/nano-bpm/issues/2107): the
+   child's activation is now a queued follow-up that runs behind activations
+   already queued, and a call activity torn down before that turn (e.g. by a
+   terminate end on a sibling branch) spawns no child. Raft members re-execute
+   committed commands, so a rolling upgrade would leave replicas' journals and
+   state permanently divergent — do NOT roll this release across the cluster.
+   Upgrade only with the cluster quiesced and ALL members on this release;
+   upgrading the remaining members afterwards does not undo a divergence a
+   mixed-version window already wrote.**"
+
    Release-note line for the #2108 entry (`forked-parallel-multi-instance`,
    next release after v0.15.0): "**Behaviour change at the upgrade boundary:
    a parallel multi-instance activity now activates its instances through a

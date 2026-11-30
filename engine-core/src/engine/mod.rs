@@ -38,6 +38,7 @@ mod mi_start;
 mod migration;
 mod modify;
 mod resolve;
+mod step_guard;
 pub(crate) mod timer_cycle;
 #[cfg(any(test, kani))]
 mod token_flow;
@@ -808,6 +809,25 @@ enum Step {
         element_instance_key: Key,
         element_id: ElementId,
         preserved_seed: Option<BTreeMap<String, Value>>,
+    },
+    /// Activate the child `PROCESS` a call activity spawned (#2107). Zeebe's
+    /// `CallActivityProcessor.finalizeActivation` creates the child instance via
+    /// `BpmnStateTransitionBehavior.createChildProcessInstance`, which appends
+    /// the child's `ACTIVATE_ELEMENT` as a **follow-up command**: it takes its
+    /// FIFO turn behind every activation already queued (e.g. the sibling
+    /// branches of the fork that activated the call activity). This step mints
+    /// the child key, journals the [`Event::ProcessInstanceCreated`] and queues
+    /// the child's start event. Dropped by the terminal-scope guard if the call
+    /// activity was torn down before its turn — minting only here means a
+    /// dropped step reserves no key, so live and replayed allocators agree.
+    ActivateCalledProcess {
+        instance_key: Key,
+        call_element_instance_key: Key,
+        process_id: String,
+        variables: BTreeMap<String, Value>,
+        process_definition_key: Key,
+        version: i32,
+        start_event: ElementId,
     },
 }
 
@@ -9217,6 +9237,23 @@ impl Engine {
                 element_instance_key,
                 ..
             } => (*instance_key, None, Some(*element_instance_key), None),
+            // Zeebe's `ACTIVATE_ELEMENT` guard for a child PROCESS
+            // (`ProcessInstanceStateTransitionGuard.hasActiveFlowScopeInstance`)
+            // requires the call activity to still be ACTIVATED and not
+            // interrupted: a call activity torn down before the child's queued
+            // activation takes its turn spawns no child (#2107). Checking the call
+            // activity as both scope and element instance covers a teardown that
+            // was decided this drain but not yet swept.
+            Step::ActivateCalledProcess {
+                instance_key,
+                call_element_instance_key,
+                ..
+            } => (
+                *instance_key,
+                Some(*call_element_instance_key),
+                Some(*call_element_instance_key),
+                None,
+            ),
             Step::ActivateMiChild {
                 instance_key,
                 body_key,
@@ -9294,12 +9331,18 @@ impl Engine {
                 }
             }
         };
+        use step_guard::{StepLiveness, Target};
         let Some(instance) = self.state.instances.get(&instance_key) else {
-            return true; // the whole instance is gone
+            // The whole instance is gone.
+            return step_guard::step_is_stale(StepLiveness {
+                instance_present: false,
+                instance_terminated: false,
+                scope: Target::Unchecked,
+                element_instance: Target::Unchecked,
+                owner: Target::Unchecked,
+            });
         };
-        if instance.state == ProcessInstanceState::Terminated {
-            return true;
-        }
+        let target = |dead: bool| if dead { Target::Dead } else { Target::Live };
         // A non-root activation scope that no longer exists: not an active
         // element instance, nor a multi-instance body, nor an ad-hoc container —
         // or one whose teardown was *decided* this drain but whose sub-process
@@ -9307,36 +9350,40 @@ impl Engine {
         // terminate / interrupting boundary leaves it live until then, so a still-
         // queued sibling activation must be rejected here rather than recreate a
         // token inside the dead scope and wedge the drain).
-        if let Some(scope) = scope {
-            if scope != 0
-                && (self.torn_down_scopes.contains(&scope)
+        let scope = match scope {
+            Some(scope) if scope != 0 => target(
+                self.torn_down_scopes.contains(&scope)
                     || (!instance.active.contains_key(&scope)
                         && !instance.multi_instances.contains_key(&scope)
-                        && !instance.adhoc_instances.contains_key(&scope)))
-            {
-                return true;
-            }
-        }
+                        && !instance.adhoc_instances.contains_key(&scope)),
+            ),
+            _ => Target::Unchecked,
+        };
         // A completion/re-drive target whose element instance teardown removed.
-        if let Some(eik) = eik {
-            if !instance.active.contains_key(&eik) {
-                return true;
-            }
-        }
+        let element_instance = match eik {
+            Some(eik) => target(!instance.active.contains_key(&eik)),
+            None => Target::Unchecked,
+        };
         // A multi-instance body / ad-hoc container owner teardown removed: its
         // runtime record is gone, so a queued child activation or body/container
         // completion would mint work into a dead loop.
         // An owner whose completion/teardown was decided this drain (e.g. an MI
         // body resting in COMPLETING on its end listeners) is likewise dead.
-        if let Some(owner) = owner {
-            if self.torn_down_scopes.contains(&owner)
-                || !instance.multi_instances.contains_key(&owner)
-                    && !instance.adhoc_instances.contains_key(&owner)
-            {
-                return true;
-            }
-        }
-        false
+        let owner = match owner {
+            Some(owner) => target(
+                self.torn_down_scopes.contains(&owner)
+                    || !instance.multi_instances.contains_key(&owner)
+                        && !instance.adhoc_instances.contains_key(&owner),
+            ),
+            None => Target::Unchecked,
+        };
+        step_guard::step_is_stale(StepLiveness {
+            instance_present: true,
+            instance_terminated: instance.state == ProcessInstanceState::Terminated,
+            scope,
+            element_instance,
+            owner,
+        })
     }
 
     /// A flow into a join is counted when it is taken ([`Engine::take_flow`]),
@@ -9917,6 +9964,37 @@ impl Engine {
                 element_id,
                 preserved_seed,
             ),
+            Step::ActivateCalledProcess {
+                instance_key,
+                call_element_instance_key,
+                process_id,
+                variables,
+                process_definition_key,
+                version,
+                start_event,
+            } => {
+                let child_key = self.mint_key();
+                (
+                    vec![Event::ProcessInstanceCreated {
+                        instance_key: child_key,
+                        process_id,
+                        variables,
+                        created_at: self.now,
+                        tags: Vec::new(),
+                        business_id: None,
+                        process_definition_key,
+                        version,
+                        parent_process_instance_key: Some(instance_key),
+                        parent_element_instance_key: Some(call_element_instance_key),
+                    }],
+                    vec![Step::Activate {
+                        instance_key: child_key,
+                        element_id: start_event,
+                        scope: 0,
+                        via: None,
+                    }],
+                )
+            }
         }
     }
 
