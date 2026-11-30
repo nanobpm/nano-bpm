@@ -632,6 +632,8 @@ fn fixture() -> (TestEngine, String, Vec<std::ops::Range<usize>>) {
             "external-agent-routing",
             r#"{"route":"senior:rebase"}"#,
             None,
+            None,
+            None,
         )
         .unwrap();
         let jobs: J = serde_json::from_str(
@@ -824,6 +826,8 @@ fn core_fixture() -> (TestEngine, Vec<std::ops::Range<usize>>) {
             "review-flow",
             &json!({ "n": i, "label": format!("item-{i}"), "big": long }).to_string(),
             None,
+            None,
+            None,
         )
         .unwrap();
         if i == 1 {
@@ -968,8 +972,14 @@ fn incident_fixture() -> (TestEngine, Vec<std::ops::Range<usize>>) {
     for i in 0..3 {
         let start = eng.log.len();
         eng.advance_time(60_000.0).unwrap();
-        eng.create_instance("charge-flow", &json!({ "n": i }).to_string(), None)
-            .unwrap();
+        eng.create_instance(
+            "charge-flow",
+            &json!({ "n": i }).to_string(),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         let res = eng.handle_request(
             "POST",
             "/v2/jobs/activation",
@@ -980,7 +990,7 @@ fn incident_fixture() -> (TestEngine, Vec<std::ops::Range<usize>>) {
         assert_eq!(res.status, 200, "{}", res.body);
         let body: J = serde_json::from_str(&res.body).unwrap();
         let job = body["jobs"][0]["jobKey"].as_str().unwrap().to_string();
-        eng.fail_job(&job, 0, &format!("failure-{i}"), None)
+        eng.fail_job(&job, 0, &format!("failure-{i}"), None, None)
             .unwrap();
         if i == 1 {
             let incidents: J = serde_json::from_str(

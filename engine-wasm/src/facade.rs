@@ -24,8 +24,8 @@ use nanobpmn_engine_core::{form_id_of, ProblemKind};
 use serde_json::{json, Value as J};
 use wasm_bindgen::prelude::*;
 
+use super::{back_off_ms, parse_key, TestEngine};
 use super::{js_err, problem_err, resource_looks_like_dmn, to_json};
-use super::{parse_key, TestEngine};
 
 /// How an exported `TestEngine` method relates to the `handle()` route table.
 #[cfg(test)]
@@ -316,6 +316,32 @@ fn vars(raw: &str) -> Result<J, JsValue> {
     object_arg(raw, "variables")
 }
 
+/// A positional `tags` argument: a JSON array of strings (absent / `""` ⇒
+/// none), passed to the route as the request's `tags`.
+fn tags_arg(raw: Option<&str>) -> Result<Option<J>, JsValue> {
+    let Some(t) = raw.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    match serde_json::from_str::<J>(t) {
+        Ok(v @ J::Array(_)) => Ok(Some(v)),
+        Ok(_) => Err(js_err("tags must be a JSON array of strings")),
+        Err(e) => Err(js_err(&format!("invalid tags JSON: {e}"))),
+    }
+}
+
+/// The legacy positional field names `activateJobs` keeps on each job, next
+/// to the route's `ActivatedJobResult` fields: `(alias, REST field)`. The
+/// server/wasm conformance suite strips them to compare the REST shape.
+pub const POSITIONAL_JOB_ALIASES: &[(&str, &str)] = &[
+    ("key", "jobKey"),
+    ("instanceKey", "processInstanceKey"),
+    ("bpmnProcessId", "processDefinitionId"),
+];
+
+/// Deprecated REST job fields (#1284) the positional facade never exposes:
+/// activation carries only the canonical `jobLeaseToken`.
+pub const POSITIONAL_JOB_HIDDEN: &[&str] = &["leaseToken", "jobLease"];
+
 /// A response body as JSON (a 2xx answer is always well-formed JSON or empty).
 fn body_json(body: &str) -> J {
     serde_json::from_str(body).unwrap_or(J::Null)
@@ -605,25 +631,40 @@ impl TestEngine {
     }
 
     /// Start an instance through `POST /process-instances`. `version` selects
-    /// a process version (non-positive / absent ⇒ latest). Returns the
-    /// snapshot with `created` holding the new instance key.
+    /// a process version (non-positive / absent ⇒ latest); `tags_json` (a JSON
+    /// array of strings) and `business_id` are the request's `tags` and
+    /// `businessId`. Returns the snapshot with `created` holding the new
+    /// instance key, plus every field of the route's
+    /// `CreateProcessInstanceResult` (`processInstanceKey`, `tags`, …).
     #[wasm_bindgen(js_name = createInstance)]
     pub fn create_instance(
         &mut self,
         process_id: &str,
         variables_json: &str,
         version: Option<i32>,
+        tags_json: Option<String>,
+        business_id: Option<String>,
     ) -> Result<String, JsValue> {
         let mut req =
             json!({ "processDefinitionId": process_id, "variables": vars(variables_json)? });
         if let Some(v) = version.filter(|v| *v > 0) {
             req["processDefinitionVersion"] = json!(v);
         }
+        if let Some(tags) = tags_arg(tags_json.as_deref())? {
+            req["tags"] = tags;
+        }
+        if let Some(b) = business_id {
+            req["businessId"] = json!(b);
+        }
         let res = self.write_route("create error", "POST", "/process-instances", Some(&req))?;
         let created = res["processInstanceKey"]
             .as_str()
             .and_then(|k| k.parse::<u64>().ok());
-        self.snapshot_json(created)
+        let mut out = self.snapshot_value(created);
+        if let (J::Object(o), J::Object(r)) = (&mut out, res) {
+            o.extend(r);
+        }
+        to_json(&out)
     }
 
     /// Cancel a process instance through
@@ -639,7 +680,8 @@ impl TestEngine {
 
     /// Activate up to `max_jobs` jobs of `job_type` through
     /// `POST /jobs/activation` (`timeout_ms` ≤ 0 ⇒ 30 s). Returns the activated
-    /// jobs in the positional shape (`key`, `type`, `instanceKey`, …).
+    /// jobs: each is the route's `ActivatedJobResult` plus the positional
+    /// aliases in [`POSITIONAL_JOB_ALIASES`] (`key`, `instanceKey`, …).
     #[wasm_bindgen(js_name = activateJobs)]
     pub fn activate_jobs(
         &mut self,
@@ -667,25 +709,16 @@ impl TestEngine {
             .into_iter()
             .flatten()
             .map(|j| {
-                json!({
-                    "key": j["jobKey"],
-                    "type": j["type"],
-                    "instanceKey": j["processInstanceKey"],
-                    "elementInstanceKey": j["elementInstanceKey"],
-                    "elementId": j["elementId"],
-                    "bpmnProcessId": j["processDefinitionId"],
-                    "processDefinitionKey": j["processDefinitionKey"],
-                    "processDefinitionVersion": j["processDefinitionVersion"],
-                    "worker": j["worker"],
-                    "retries": j["retries"],
-                    "deadline": j["deadline"],
-                    "priority": j["priority"],
-                    "customHeaders": j["customHeaders"],
-                    "tags": j["tags"],
-                    "businessId": j["businessId"],
-                    "variables": j["variables"],
-                    "jobLeaseToken": j["jobLeaseToken"],
-                })
+                let mut job = j.clone();
+                if let J::Object(o) = &mut job {
+                    for (alias, field) in POSITIONAL_JOB_ALIASES {
+                        o.insert((*alias).to_string(), j[*field].clone());
+                    }
+                    for hidden in POSITIONAL_JOB_HIDDEN {
+                        o.remove(*hidden);
+                    }
+                }
+                job
             })
             .collect();
         to_json(&J::Array(jobs))
@@ -712,7 +745,8 @@ impl TestEngine {
 
     /// Fail a job through `POST /jobs/{jobKey}/failure` with the remaining
     /// `retries` and `message` (activating a `Created` job first when no lease
-    /// token is given). Returns the snapshot.
+    /// token is given). `retry_back_off_ms` (absent / non-positive ⇒ none) is
+    /// the request's `retryBackOff`. Returns the snapshot.
     #[wasm_bindgen(js_name = failJob)]
     pub fn fail_job(
         &mut self,
@@ -720,18 +754,24 @@ impl TestEngine {
         retries: i32,
         message: &str,
         lease_token: Option<String>,
+        retry_back_off_ms: Option<f64>,
     ) -> Result<String, JsValue> {
         let key = parse_key(job_key)?;
         self.activate_unless_leased(key, lease_token.is_none())?;
-        let req =
-            json!({ "retries": retries, "errorMessage": message, "jobLeaseToken": lease_token });
+        let req = json!({
+            "retries": retries,
+            "errorMessage": message,
+            "jobLeaseToken": lease_token,
+            "retryBackOff": back_off_ms(retry_back_off_ms),
+        });
         let path = format!("/jobs/{key}/failure");
         self.write_route("fail error", "POST", &path, Some(&req))?;
         self.snapshot_json(None)
     }
 
     /// Throw a BPMN error from a job through `POST /jobs/{jobKey}/error`
-    /// (activating a `Created` job first when no lease token is given).
+    /// (activating a `Created` job first when no lease token is given), with
+    /// `variables_json` (a JSON object; absent ⇒ none) as its `variables`.
     /// Returns the snapshot.
     #[wasm_bindgen(js_name = throwError)]
     pub fn throw_error(
@@ -740,13 +780,16 @@ impl TestEngine {
         error_code: &str,
         error_message: &str,
         lease_token: Option<String>,
+        variables_json: Option<String>,
     ) -> Result<String, JsValue> {
         let key = parse_key(job_key)?;
+        let variables = vars(variables_json.as_deref().unwrap_or_default())?;
         self.activate_unless_leased(key, lease_token.is_none())?;
         let req = json!({
             "errorCode": error_code,
             "errorMessage": error_message,
             "jobLeaseToken": lease_token,
+            "variables": variables,
         });
         let path = format!("/jobs/{key}/error");
         self.write_route("throw error", "POST", &path, Some(&req))?;
