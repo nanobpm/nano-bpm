@@ -372,6 +372,14 @@ fn create_instances(c: &Cluster, via: usize, n: usize) -> Vec<String> {
 /// silently shrinking it to two replicas. (A local miss may be forwarded to a
 /// peer, so per-member replication is proven separately on the raw Raft logs
 /// by `assert_latch_ordering`.)
+///
+/// One exception, for OLD-binary members only (#2130): released builds route a
+/// by-key read to the partition's current Raft LEADER, but only the partition's
+/// static owner projects it into a read model, so while a non-owner leads the
+/// partition an old non-owner member answers a false 404. The fixed build routes
+/// reads to the owner. Through an old member, a key whose partition is led by a
+/// non-owner is therefore not asserted; every new member and the owner still
+/// serve it.
 fn assert_visible_everywhere(c: &mut Cluster, keys: &[String]) {
     for id in 0..NODES {
         assert!(
@@ -379,14 +387,27 @@ fn assert_visible_everywhere(c: &mut Cluster, keys: &[String]) {
             "node {id} exited unexpectedly\n{}",
             tail(&c.all_logs())
         );
+        let old = c.members[id].child.as_ref().map(|x| x.1) == Some(Bin::Old);
         for key in keys {
             let port = c.port(id);
             let path = format!("/v2/process-instances/{key}");
+            let partition = key.parse::<u64>().map(nanobpmn_engine_core::partition_of);
             let mut last = None;
             wait_for(
                 &format!("instance {key} on node {id}"),
                 Duration::from_secs(60),
                 || {
+                    if old
+                        && let Ok(p) = partition
+                        && p as usize % NODES != id
+                        && raft_status(c, id).is_some_and(|s| {
+                            s.get(p as usize).is_some_and(|&(leader, _)| {
+                                leader >= 0 && leader != (p as usize % NODES) as i128
+                            })
+                        })
+                    {
+                        return true;
+                    }
                     last = request(port, "GET", &path, None);
                     match &last {
                         Some((200, body)) => serde_json::from_str::<serde_json::Value>(body)
