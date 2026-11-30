@@ -1,4 +1,38 @@
 {
   "observational_variants": [],
-  "divergences": []
+  "divergences": [
+    {
+      "scenario": "unarmable-boundary-timer",
+      "expected": {
+        "remint_keys": true,
+        "only_in_prev": [
+          {
+            "variant": "ElementActivated",
+            "element_id": "ub-work"
+          },
+          {
+            "variant": "JobCreated",
+            "element_id": "ub-work"
+          },
+          {
+            "variant": "IncidentRaised",
+            "element_id": "ub-work"
+          }
+        ],
+        "only_in_head": [
+          {
+            "variant": "IncidentRaised",
+            "element_id": "ub-work"
+          }
+        ],
+        "unbalanced": {
+          "reason": "Zeebe CatchEventBehavior.subscribeToEvents parity (#1917): a host whose boundary timer cannot be armed now FAILS its whole activation — head raises the ExtractValueError incident (redrive ActivationBodyPending) with the host still activating and creates NO job, where the previous release activated the host, created its job and raised the incident beside it (redrive BoundaryTimer). Prev's ElementActivated and JobCreated have no head counterpart; the incident is raised on both sides but with a different redrive and key."
+        }
+      },
+      "introduced_in": "v0.16.0",
+      "issue": "#1917",
+      "upgrade": "upgrade-boundary",
+      "rationale": "upgrade-boundary: Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a mixed-version cluster would journal different events for the same host activation — the new build fails the activation with no job when a boundary timer cannot be armed, where the old build created the job — so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
+    }
+  ]
 }

@@ -26,6 +26,12 @@
       "entries": [
         "scalar-list-routing (#1755)"
       ]
+    },
+    {
+      "version": "0.16.0",
+      "entries": [
+        "unarmable-boundary-timer (#1917)"
+      ]
     }
   ]
 }
