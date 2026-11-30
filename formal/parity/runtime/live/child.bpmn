@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="Definitions_live-obs-child" targetNamespace="http://bpmn.io/schema/bpmn" exporter="nano parity live test" exporterVersion="1.0.0">
+  <bpmn:process id="parity-live-obs-child" name="Called child holding the first job" isExecutable="true">
+    <bpmn:startEvent id="StartEvent_C">
+      <bpmn:outgoing>Flow_c_t</bpmn:outgoing>
+    </bpmn:startEvent>
+    <bpmn:sequenceFlow id="Flow_c_t" sourceRef="StartEvent_C" targetRef="Task_Child" />
+    <bpmn:serviceTask id="Task_Child" name="Child job">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="live-obs-child-job" />
+      </bpmn:extensionElements>
+      <bpmn:incoming>Flow_c_t</bpmn:incoming>
+      <bpmn:outgoing>Flow_t_e</bpmn:outgoing>
+    </bpmn:serviceTask>
+    <bpmn:sequenceFlow id="Flow_t_e" sourceRef="Task_Child" targetRef="EndEvent_C" />
+    <bpmn:endEvent id="EndEvent_C">
+      <bpmn:incoming>Flow_t_e</bpmn:incoming>
+    </bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_1">
+    <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="parity-live-obs-child">
+      <bpmndi:BPMNShape id="StartEvent_C_di" bpmnElement="StartEvent_C">
+        <dc:Bounds x="172" y="102" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="Task_Child_di" bpmnElement="Task_Child">
+        <dc:Bounds x="260" y="80" width="100" height="80" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="EndEvent_C_di" bpmnElement="EndEvent_C">
+        <dc:Bounds x="412" y="102" width="36" height="36" />
+      </bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="Flow_c_t_di" bpmnElement="Flow_c_t">
+        <di:waypoint x="208" y="120" />
+        <di:waypoint x="260" y="120" />
+      </bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="Flow_t_e_di" bpmnElement="Flow_t_e">
+        <di:waypoint x="360" y="120" />
+        <di:waypoint x="412" y="120" />
+      </bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>
