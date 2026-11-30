@@ -3485,6 +3485,14 @@ mod duration_and_metric_tests {
     }
 }
 
+/// The error for a write to partition `p` when this node hosts no Raft group
+/// for it. During `raft_bootstrap` (the registry fills asynchronously after the
+/// HTTP listener is up) or a group's stop, this is transient: a retryable 503,
+/// never an internal 500 (#1888). The single source for every such site.
+pub(crate) fn raft_group_missing(p: u64) -> (u16, String) {
+    (503, format!("partition {p} has no Raft group; retry"))
+}
+
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
@@ -17354,7 +17362,7 @@ impl ServerImpl {
             return Err((503, "this node leads no partition; retry".to_string()));
         };
         let Some(part) = self.raft.get(p) else {
-            return Err((500, format!("partition {p} has no Raft group")));
+            return Err(raft_group_missing(p));
         };
         let response = part
             .propose_result(command, now_millis())
@@ -23992,7 +24000,6 @@ impl ServerImpl {
         *status == 503
             || (*status == 500
                 && (message.contains("raft propose failed")
-                    || message.contains("has no Raft group")
                     || message.contains("no local engine actor")))
     }
 
@@ -24240,7 +24247,7 @@ impl ServerImpl {
             .await?;
 
         let Some(part) = self.raft.get(p) else {
-            return Err((500, format!("partition {p} has no Raft group")));
+            return Err(raft_group_missing(p));
         };
         // The propose + post-commit routing run DETACHED (#1582): a caller
         // cancelled while awaiting the Raft commit must not strand a committed
@@ -24476,7 +24483,7 @@ impl ServerImpl {
             return Err((503, format!("partition {p} handing off; retry")));
         }
         let Some(part) = self.raft.get(p) else {
-            return Err((500, format!("partition {p} has no Raft group")));
+            return Err(raft_group_missing(p));
         };
         let node_id = self.engine.topology().node_id as u64;
         if part.raft.metrics().borrow().current_leader != Some(node_id) {
@@ -35250,6 +35257,38 @@ mod clustered_startup_tests {
                 })
                 .await;
         }
+    }
+
+    /// #1888 (review): a Raft-mode node whose registry is still empty must
+    /// answer a by-key mutation with a retryable 503 (not a 500), and must not
+    /// apply it locally. Every "no Raft group for this partition" site shares
+    /// [`raft_group_missing`], so the class is pinned here and by the guard
+    /// below.
+    #[tokio::test]
+    async fn raft_mode_by_key_mutation_with_empty_registry_is_retryable_503() {
+        let node = ServerImpl {
+            raft_configured: true,
+            ..ServerImpl::default()
+        };
+        assert!(node.raft.is_empty() && node.raft_replicated());
+        let before = node.engine.all()[0]
+            .with(|j| j.state().instances.len())
+            .await;
+        let err = node
+            .propose_partition_command_ref(1, Command::cancel_instance(1), false, None)
+            .await
+            .err()
+            .expect("no Raft group hosted yet");
+        assert_eq!(err.0, 503, "missing Raft group must be retryable: {err:?}");
+        let after = node.engine.all()[0]
+            .with(|j| j.state().instances.len())
+            .await;
+        assert_eq!(before, after, "nothing may be applied outside the Raft log");
+        assert_eq!(raft_group_missing(7).0, 503);
+        assert!(!include_str!("main.rs").contains(concat!(
+            "(500, format!(\"partition {p} has no ",
+            "Raft group"
+        )));
     }
 
     /// #1888 red/green: a Raft-mode node whose registry is still empty
