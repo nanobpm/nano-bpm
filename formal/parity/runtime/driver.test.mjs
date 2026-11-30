@@ -18,7 +18,7 @@ import {
   rootVariablesFromSearch,
 } from "./nano-backend.mjs";
 import { CamundaBackend, BackendCleanupError } from "./camunda-backend.mjs";
-import { runScenario } from "./driver.mjs";
+import { runScenario, startInstance } from "./driver.mjs";
 import { discoverScenarios, installSignalCleanup, backendEligible } from "./run.mjs";
 import { EventEmitter } from "node:events";
 import {
@@ -1143,4 +1143,167 @@ test("checkExpectations skips fields the observation marks unobserved (#1988)", 
   // An observed field still mismatches.
   const res2 = checkExpectations({ ...obs, unobserved: [] }, { variables: { k: "v" } });
   assert.equal(res2.ok, false);
+});
+
+// --- message-start instance creation (#1971) --------------------------------
+
+test("startInstance dispatches a scenario `start` publication to startByMessage", async () => {
+  const calls = [];
+  const backend = {
+    start: async (...a) => (calls.push(["start", ...a]), { k: "none" }),
+    startByMessage: async (...a) => (calls.push(["startByMessage", ...a]), { k: "msg" }),
+  };
+  assert.deepEqual(await startInstance(backend, { processId: "P", variables: { a: 1 } }), { k: "none" });
+  const start = { op: "publishMessage", name: "M", correlationKey: "k", timeToLive: 1 };
+  assert.deepEqual(await startInstance(backend, { processId: "P", start }), { k: "msg" });
+  assert.deepEqual(calls, [
+    ["start", "P", { a: 1 }],
+    ["startByMessage", "P", start],
+  ]);
+  // Variables belong on the publication; an unknown start op is malformed.
+  await assert.rejects(startInstance(backend, { processId: "P", start, variables: {} }), /start publication/);
+  await assert.rejects(
+    startInstance(backend, { processId: "P", start: { op: "signal" } }),
+    /unknown scenario start op/,
+  );
+});
+
+test("activateAndComplete enforces a step's expectJobs on any backend", async () => {
+  let n = 2;
+  const backend = {
+    reset: async () => {},
+    deploy: async () => {},
+    start: async () => ({}),
+    activateAndComplete: async () => n,
+    observe: async () => emptyObservation(),
+  };
+  const scenario = {
+    processId: "P",
+    xml: "",
+    steps: [{ op: "activateAndComplete", jobType: "a", expectJobs: 1 }],
+  };
+  await assert.rejects(runScenario(backend, scenario), /activated 2 job\(s\), expected 1/);
+  n = 1;
+  await runScenario(backend, scenario);
+});
+
+test("every message-start corpus scenario starts its observed instance by publication", () => {
+  const starts = discoverScenarios(corpusDir).filter((s) => s.start != null);
+  assert.ok(starts.length > 0, "the corpus has no message-start scenario (#1971)");
+  for (const s of starts) {
+    assert.equal(s.start.op, "publishMessage", s.name);
+    assert.ok(s.start.timeToLive > 0, `${s.name}: the start message must be buffered (timeToLive > 0)`);
+    assert.match(s.xml, /<bpmn:startEvent[^>]*>[\s\S]*?<bpmn:messageEventDefinition/, s.name);
+  }
+});
+
+test("CamundaBackend message start: publishes as given, observes the root instance via the query API", async () => {
+  const seen = [];
+  let polls = 0;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const path = req.url.replace(/^.*\/v2/, "");
+      seen.push(`${req.method} ${path}${body ? ` ${body}` : ""}`);
+      const reply = (status, obj) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+      if (path === "/process-instances/11") {
+        // Exporter lag: not exported, then ACTIVE, then COMPLETED.
+        polls += 1;
+        if (polls === 1) return reply(404, { title: "NOT_FOUND" });
+        return reply(200, { processDefinitionId: "P", state: polls === 2 ? "ACTIVE" : "COMPLETED" });
+      }
+      if (path === "/process-instances/12") {
+        // A called child whose job activated FIRST, still running.
+        return reply(200, { processDefinitionId: "Child", rootProcessInstanceKey: "11", state: "ACTIVE" });
+      }
+      if (path === "/variables/search") {
+        return reply(200, {
+          items: [{ name: "order", value: "1", isTruncated: false }],
+          page: { endCursor: null },
+        });
+      }
+      return reply(200, {});
+    });
+  });
+  server.listen(0);
+  await once(server, "listening");
+  const { port } = server.address();
+  try {
+    const backend = new CamundaBackend({ address: `http://127.0.0.1:${port}` });
+    const handle = await backend.startByMessage("P", {
+      op: "publishMessage",
+      name: "M",
+      correlationKey: "k",
+      variables: { order: 1 },
+      timeToLive: 600000,
+      messageId: "m1",
+    });
+    assert.deepEqual(seen.slice(0, 2), [
+      'PUT /clock {"timestamp":0}',
+      'POST /messages/publication {"name":"M","correlationKey":"k","timeToLive":600000,"variables":{"order":1},"messageId":"m1"}',
+    ]);
+    // No job activated → no key learned → loud, never a vacuous observation.
+    await assert.rejects(backend.observe({ ...handle, instanceKeys: new Set() }), BackendCleanupError);
+    // The child's key is learned first; the root is resolved by metadata.
+    handle.instanceKeys.add("12");
+    const obs = await backend.observe(handle);
+    assert.equal(obs.completed, true);
+    assert.deepEqual(obs.variables, { order: 1 });
+    assert.ok(
+      seen.includes('POST /variables/search {"filter":{"processInstanceKey":"11","scopeKey":"11"},"page":{"limit":1000}}'),
+    );
+    assert.ok(!seen.some((l) => l.includes('"processInstanceKey":"12"')));
+    // The child is still ACTIVE, so the handle stays cancellable by reset().
+    await backend.reset();
+    assert.ok(seen.some((l) => l.startsWith("POST /process-instances/12/cancellation")));
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, "close");
+  }
+});
+
+test("CamundaBackend message start: a later instance of the same process does not reject the run (#1971 review)", async () => {
+  const seen = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const path = req.url.replace(/^.*\/v2/, "");
+      seen.push(`${req.method} ${path}${body ? ` ${body}` : ""}`);
+      const reply = (status, obj) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+      // Two successive completed root instances of the same process.
+      if (path === "/process-instances/21" || path === "/process-instances/22") {
+        return reply(200, { processDefinitionId: "P", state: "COMPLETED" });
+      }
+      if (path === "/variables/search") {
+        return reply(200, { items: [{ name: "n", value: "1", isTruncated: false }], page: { endCursor: null } });
+      }
+      return reply(200, {});
+    });
+  });
+  server.listen(0);
+  await once(server, "listening");
+  const { port } = server.address();
+  try {
+    const backend = new CamundaBackend({ address: `http://127.0.0.1:${port}` });
+    const handle = await backend.startByMessage("P", { op: "publishMessage", name: "M", correlationKey: "k", timeToLive: 1000 });
+    handle.instanceKeys.add("21");
+    handle.instanceKeys.add("22");
+    const obs = await backend.observe(handle);
+    assert.equal(obs.completed, true);
+    assert.ok(seen.some((l) => l.includes('"processInstanceKey":"21"')));
+    assert.ok(!seen.some((l) => l.includes('"processInstanceKey":"22"')));
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, "close");
+  }
 });
