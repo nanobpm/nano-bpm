@@ -42,6 +42,10 @@ pub struct Facts {
     /// Live (active / terminating / suspended) children parked on that same
     /// call-activity token.
     pub live_children_on_call: usize,
+    /// The parent's call-activity token itself owns work that legitimately
+    /// parks it after the child completed (an open incident — e.g. a failed
+    /// output mapping — or a pending job such as an end execution listener).
+    pub parent_call_owns_work: bool,
 }
 
 /// The repair to replay, if any.
@@ -69,7 +73,7 @@ pub fn decide(f: Facts) -> Repair {
             }
         }
         Lifecycle::Completed => {
-            if f.parent_call_parked && f.live_children_on_call == 0 {
+            if f.parent_call_parked && f.live_children_on_call == 0 && !f.parent_call_owns_work {
                 Repair::ReleaseParent
             } else {
                 Repair::None

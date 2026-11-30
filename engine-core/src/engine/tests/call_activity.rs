@@ -2514,6 +2514,44 @@ mod stranded_completion_net {
     }
 
     #[test]
+    fn a_call_activity_held_by_its_output_mapping_incident_is_not_released() {
+        let child = ProcessBuilder::new("phase")
+            .start_event("pstart")
+            .end_event("pend")
+            .connect("pstart", "pend")
+            .build()
+            .unwrap();
+        let io = crate::model::IoMapping {
+            inputs: Vec::new(),
+            outputs: vec![crate::model::Mapping {
+                source: "=assert(missing, missing != null)".to_string(),
+                target: "echoed".to_string(),
+            }],
+        };
+        let mut engine = deploy_native_call(io, child);
+        engine
+            .apply_command(Command::create_instance("orch"))
+            .unwrap();
+        assert_eq!(engine.active_incidents().len(), 1, "precondition");
+        let child_key = engine
+            .state
+            .instances
+            .values()
+            .find(|i| i.process_id == "phase")
+            .unwrap()
+            .key;
+        assert!(engine.is_completed(child_key), "precondition");
+        assert!(engine.stranded_completion_candidates().is_empty());
+        let events = engine
+            .apply_command(Command::RecoverStrandedCompletions {
+                instance_keys: vec![child_key],
+            })
+            .unwrap();
+        assert!(events.is_empty(), "{events:?}");
+        assert_eq!(engine.active_incidents().len(), 1);
+    }
+
+    #[test]
     fn healthy_and_working_instances_are_never_candidates() {
         let (child, parent) = models();
         let mut engine = Engine::new();

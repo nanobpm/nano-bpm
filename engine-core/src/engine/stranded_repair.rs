@@ -29,6 +29,7 @@ impl Engine {
             owns_work: false,
             parent_call_parked: false,
             live_children_on_call: 0,
+            parent_call_owns_work: false,
         };
         match lifecycle {
             Lifecycle::Active => {
@@ -58,6 +59,7 @@ impl Engine {
                 });
                 if facts.parent_call_parked {
                     facts.live_children_on_call = self.live_children_on_call(parent, call_eik);
+                    facts.parent_call_owns_work = self.element_owns_pending_work(parent, call_eik);
                 }
             }
             Lifecycle::Other => {}
@@ -92,6 +94,38 @@ impl Engine {
                     .incidents
                     .get(k)
                     .is_some_and(|i| i.state == state::IncidentState::Active)
+            })
+    }
+
+    /// Whether the element instance `eik` of `instance_key` owns a pending job
+    /// or an open incident — e.g. a call activity held by a failed output
+    /// mapping or an end execution listener after its child completed. Such a
+    /// token is parked legitimately and must not be released by the net.
+    fn element_owns_pending_work(&self, instance_key: Key, eik: Key) -> bool {
+        let pending_job = self
+            .state
+            .jobs_by_instance
+            .get(&instance_key)
+            .into_iter()
+            .flatten()
+            .any(|k| {
+                self.state.jobs.get(k).is_some_and(|j| {
+                    j.element_instance_key == eik
+                        && matches!(
+                            j.state,
+                            state::JobState::Created
+                                | state::JobState::Activated
+                                | state::JobState::Failed
+                        )
+                })
+            });
+        pending_job
+            || self.state.instances.get(&instance_key).is_some_and(|p| {
+                p.incidents.iter().any(|k| {
+                    self.state.incidents.get(k).is_some_and(|i| {
+                        i.element_instance_key == eik && i.state == state::IncidentState::Active
+                    })
+                })
             })
     }
 

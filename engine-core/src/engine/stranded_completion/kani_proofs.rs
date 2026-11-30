@@ -19,6 +19,7 @@ fn stranded_completion_total_and_sound() {
         owns_work: kani::any(),
         parent_call_parked: kani::any(),
         live_children_on_call: kani::any(),
+        parent_call_owns_work: kani::any(),
     };
     match decide(f) {
         Repair::CompleteEndEvents => {
@@ -29,9 +30,11 @@ fn stranded_completion_total_and_sound() {
             kani::cover!(true, "complete end events reachable");
         }
         Repair::ReleaseParent => {
-            // Only a completed child, never while a sibling is still live.
+            // Only a completed child, never while a sibling is still live or
+            // the call activity is legitimately parked on its own work.
             assert!(f.lifecycle == Lifecycle::Completed);
             assert!(f.parent_call_parked && f.live_children_on_call == 0);
+            assert!(!f.parent_call_owns_work);
             kani::cover!(true, "release parent reachable");
         }
         Repair::None => {}
