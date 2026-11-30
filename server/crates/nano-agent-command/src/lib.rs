@@ -283,6 +283,12 @@ pub fn validate_agent_history(items: &[models::AgentInstanceHistoryItem]) -> Res
                 "loopIteration must be a positive int32.",
             ));
         }
+        if item.produced_at.timestamp_millis() < 0 {
+            return Err(Rejection::new(
+                "Invalid agent history",
+                "producedAt must not precede the Unix epoch.",
+            ));
+        }
     }
     Ok(())
 }
