@@ -8,6 +8,7 @@ use std::collections::VecDeque;
 
 use super::stranded_completion::{self, Facts, Lifecycle, Repair};
 use super::{Engine, Step};
+use crate::event::Event;
 use crate::model::ElementKind;
 use crate::state::{self, Key, ProcessInstanceState};
 
@@ -30,6 +31,7 @@ impl Engine {
             parent_call_parked: false,
             live_children_on_call: 0,
             parent_call_owns_work: false,
+            last_step_completed_end: false,
         };
         match lifecycle {
             Lifecycle::Active => {
@@ -43,6 +45,15 @@ impl Engine {
                     }
                 }
                 facts.owns_work = self.instance_owns_pending_work(instance);
+                // A drained instance is safe to finish only when its last
+                // journaled step completed a plain root-scope end event; any
+                // other cut (e.g. between a task's completion and the next
+                // activation) would skip an element, so it fails closed.
+                facts.last_step_completed_end = facts.tokens == 0
+                    && instance
+                        .last_root_completed
+                        .as_deref()
+                        .is_some_and(|id| self.is_plain_end_event(instance_key, id));
             }
             Lifecycle::Completed => {
                 let (Some(parent), Some(call_eik)) = (
@@ -195,10 +206,11 @@ impl Engine {
 
     /// Applies [`crate::Command::RecoverStrandedCompletions`]: re-decides each
     /// named instance and queues the lost step — completing its end-event
-    /// tokens, or releasing its parent's call activity. Idempotent: an instance
+    /// tokens, completing a drained instance, or releasing its parent's call activity. Idempotent: an instance
     /// that is no longer stranded is skipped.
     pub(super) fn process_recover_stranded_completions(
         &mut self,
+        log: &mut Vec<Event>,
         queue: &mut VecDeque<Step>,
         instance_keys: &[Key],
     ) {
@@ -217,6 +229,11 @@ impl Engine {
                                 element_id: element_id.clone(),
                             });
                         }
+                    }
+                }
+                Repair::CompleteInstance => {
+                    if let Some(step) = self.finish_instance(key, log) {
+                        queue.push_back(step);
                     }
                 }
                 Repair::ReleaseParent => {

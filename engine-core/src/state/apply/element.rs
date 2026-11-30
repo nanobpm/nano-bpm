@@ -27,6 +27,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             );
             let latched = state.event_gateway_runtime_latched;
             if let Some(instance) = state.instances.get_mut(instance_key) {
+                instance.last_root_completed = None;
                 instance.activating.insert(*element_instance_key);
                 if latched {
                     instance.latched_activations.insert(*element_instance_key);
@@ -51,6 +52,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             );
             let latched = state.event_gateway_runtime_latched;
             if let Some(instance) = state.instances.get_mut(instance_key) {
+                instance.last_root_completed = None;
                 instance.activating.remove(element_instance_key);
                 if latched {
                     instance.latched_activations.insert(*element_instance_key);
@@ -72,6 +74,16 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             ..
         } => {
             if let Some(instance) = state.instances.get_mut(instance_key) {
+                // #2165: remember a root-scope completion as the last step;
+                // anything else (a nested or terminated element) clears it.
+                instance.last_root_completed = match event {
+                    Event::ElementCompleted { element_id, .. }
+                        if !instance.scopes.contains_key(element_instance_key) =>
+                    {
+                        Some(element_id.clone())
+                    }
+                    _ => None,
+                };
                 instance.active.remove(element_instance_key);
                 instance.activating.remove(element_instance_key);
                 instance.latched_activations.remove(element_instance_key);
@@ -168,7 +180,11 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
 
         // Sequence flows are routing facts; token bookkeeping happens via the
         // activate/complete of the elements they connect.
-        Event::SequenceFlowTaken { .. } => {}
+        Event::SequenceFlowTaken { instance_key, .. } => {
+            if let Some(instance) = state.instances.get_mut(instance_key) {
+                instance.last_root_completed = None;
+            }
+        }
 
         Event::ParallelJoinOpened {
             instance_key,

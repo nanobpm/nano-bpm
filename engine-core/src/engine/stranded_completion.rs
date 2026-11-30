@@ -46,6 +46,10 @@ pub struct Facts {
     /// parks it after the child completed (an open incident — e.g. a failed
     /// output mapping — or a pending job such as an end execution listener).
     pub parent_call_owns_work: bool,
+    /// The instance's last journaled step completed a plain root-scope end
+    /// event (#2165): with no tokens left, nothing was cut away but the
+    /// instance's own completion.
+    pub last_step_completed_end: bool,
 }
 
 /// The repair to replay, if any.
@@ -60,14 +64,22 @@ pub enum Repair {
     /// The child completed but its parent's call activity was never released:
     /// release it.
     ReleaseParent,
+    /// No tokens are left and the last step completed a plain end event, but
+    /// the instance's own completion was lost (#2165): complete it (closing
+    /// its subscriptions and releasing its parent).
+    CompleteInstance,
 }
 
 /// Decides the repair for one instance. Total: no panics, no arithmetic.
 pub fn decide(f: Facts) -> Repair {
     match f.lifecycle {
         Lifecycle::Active => {
-            if f.tokens > 0 && f.plain_end_tokens == f.tokens && !f.owns_work {
+            if f.owns_work {
+                Repair::None
+            } else if f.tokens > 0 && f.plain_end_tokens == f.tokens {
                 Repair::CompleteEndEvents
+            } else if f.tokens == 0 && f.last_step_completed_end {
+                Repair::CompleteInstance
             } else {
                 Repair::None
             }
