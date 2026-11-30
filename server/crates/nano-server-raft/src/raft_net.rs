@@ -490,7 +490,7 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_STRANDED_COMPLETION_RECOVERY,
-        FEATURE_TERMINAL_DEADLINES,
+        FEATURE_STRANDED_COMPLETION_RECOVERY_V2, FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -534,6 +534,14 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                 && !required.contains(&FEATURE_MESSAGE_CORRELATION_ACK_V2)
             {
                 required.push(FEATURE_MESSAGE_CORRELATION_ACK_V2);
+            }
+            // #2145: parent-addressed releases are leader-decided v2 output a
+            // v1 peer would decode but ignore, skipping the release.
+            if let Command::RecoverStrandedCompletions { call_releases, .. } = &item.command
+                && !call_releases.is_empty()
+                && !required.contains(&FEATURE_STRANDED_COMPLETION_RECOVERY_V2)
+            {
+                required.push(FEATURE_STRANDED_COMPLETION_RECOVERY_V2);
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
@@ -782,6 +790,18 @@ mod codec_tests {
             required_features_for(&req(vec![entry(Command::RecoverStrandedCompletions {
                 instance_keys: vec![1],
                 call_releases: vec![(2, 3)],
+            })])),
+            vec![
+                nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY_V2,
+                nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY,
+            ]
+        );
+        // #2145: the legacy shape (no parent-addressed releases) stays v1, so
+        // a retained pre-#2145 entry still ships to a v1 peer.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::RecoverStrandedCompletions {
+                instance_keys: vec![1],
+                call_releases: Vec::new(),
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY]
         );

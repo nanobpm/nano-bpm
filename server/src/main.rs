@@ -23663,12 +23663,12 @@ impl ServerImpl {
             && self
                 .peers
                 .all_peers_support(
-                    nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY,
+                    // #2145: the leader-decided shape (`call_releases`)
+                    // needs v2; a v1 peer would ignore the releases.
+                    nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY_V2,
                 )
                 .await
-            && let Ok(resp) = part
-                .propose_result(stranded, now)
-                .await
+            && let Ok(resp) = part.propose_result(stranded, now).await
             && resp.error.is_none()
             && !resp.events.is_empty()
         {
