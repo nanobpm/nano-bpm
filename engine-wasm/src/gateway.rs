@@ -641,9 +641,15 @@ fn lease_token(
     legacy: Option<String>,
 ) -> Result<Option<String>, Problem> {
     match (canonical, legacy) {
-        (Some(c), Some(l)) if c != l => Err(Problem::invalid(
-            "jobLeaseToken and leaseToken were both supplied with different values",
-        )),
+        // Title and detail as the server's conflict response
+        // (`CONFLICTING_LEASE_TOKENS_DETAIL`, server/src/main.rs).
+        (Some(c), Some(l)) if c != l => Err(Problem {
+            status: 400,
+            title: "Invalid data".to_string(),
+            detail: "jobLeaseToken and the deprecated legacy alias (leaseToken/jobLease) were \
+                     both supplied with different values. Supply only jobLeaseToken."
+                .to_string(),
+        }),
         (Some(c), _) => Ok(Some(c)),
         (None, l) => Ok(l),
     }

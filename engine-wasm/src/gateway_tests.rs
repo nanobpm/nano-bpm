@@ -514,7 +514,16 @@ fn job_commands_reject_conflicting_lease_tokens_and_fail_variables() {
             .extend(extra.as_object().unwrap().clone());
         let res = call(&mut eng, "POST", &format!("/v2/jobs/{job}/{suffix}"), &body);
         assert_eq!(res.status, 400, "{suffix}: {}", res.body);
+        // Same title as the server (`Invalid data`, server/src/main.rs).
+        assert_eq!(json_body(&res)["title"], "Invalid data", "{suffix}");
     }
+    let mut body = conflict.clone();
+    body.as_object_mut()
+        .unwrap()
+        .insert("changeset".into(), json!({}));
+    let res = call(&mut eng, "PATCH", &format!("/v2/jobs/{job}"), &body);
+    assert_eq!(res.status, 400, "update: {}", res.body);
+    assert_eq!(json_body(&res)["title"], "Invalid data", "update");
     let res = call(
         &mut eng,
         "POST",
