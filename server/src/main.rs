@@ -12089,8 +12089,8 @@ impl ServerImpl {
     /// (unless the cluster fan-out already did) and every later one reuses it.
     /// A partition this node does not lead is skipped (`NotHere`); the cluster
     /// fan-out reaches its leader. Returns the produced events, the partitions
-    /// that applied, and whether a local apply FAILED (ambiguous: it may have
-    /// committed under a key it never returned).
+    /// that applied, and the partitions whose local apply FAILED (indeterminate:
+    /// each may have committed under a key it never returned).
     pub(crate) async fn broadcast_signal_local(
         &self,
         signal_name: String,
@@ -12098,7 +12098,7 @@ impl ServerImpl {
         partitions: Vec<u64>,
         operation_reference: Option<i64>,
         signal_key: Option<u64>,
-    ) -> (Vec<Event>, Vec<u64>, bool) {
+    ) -> (Vec<Event>, Vec<u64>, Vec<u64>) {
         let (events, applied, failed) =
             apply_keyed_targets(partitions, signal_key, signal_key_of, |target, key| {
                 let command = Command::BroadcastSignal {
@@ -12128,15 +12128,18 @@ impl ServerImpl {
     /// a node reports applying it, and is never re-sent, so a retry or a
     /// leadership move cannot apply it twice. Sends stop once an outcome is
     /// ambiguous while no key is known (a second, unrelated key would be
-    /// minted), mirroring [`Self::correlate_message_cluster`]. Returns the
-    /// signal key, `None` when no partition applied anywhere (the gateway
-    /// answers 503).
+    /// minted), mirroring [`Self::correlate_message_cluster`]. A partition
+    /// whose outcome is unknown (a failed local apply, a non-200 peer reply,
+    /// or a send whose outcome is unknown) is INDETERMINATE: it may have
+    /// committed, and `BroadcastSignal` does not deduplicate by key, so it is
+    /// never re-sent — not even after a leadership move. Returns the signal
+    /// key and whether any partition's outcome is unknown.
     async fn broadcast_signal_cluster(
         &self,
         signal_name: String,
         variables: Option<serde_json::Map<String, serde_json::Value>>,
         operation_reference: Option<i64>,
-    ) -> Option<u64> {
+    ) -> SignalBroadcastOutcome {
         let topology = self.engine.topology();
         let all: Vec<u64> = (0..topology.num_partitions).collect();
         let (events, applied, local_failed) = self
@@ -12150,22 +12153,23 @@ impl ServerImpl {
             .await;
         let mut signal_key = signal_key_of(&events);
         let mut completed: std::collections::BTreeSet<u64> = applied.into_iter().collect();
+        let mut indeterminate: std::collections::BTreeSet<u64> = local_failed.into_iter().collect();
         if !self.peers.has_peers() {
-            return signal_key;
+            return SignalBroadcastOutcome {
+                signal_key,
+                indeterminate: !indeterminate.is_empty(),
+            };
         }
 
         const SIGNAL_FANOUT_ATTEMPTS: u32 = 8;
         let mut attempt: u32 = 0;
-        // A failed LOCAL apply is ambiguous: it may have committed under a key
-        // it never returned, so no unkeyed send may follow it.
-        let mut ambiguous = local_failed;
         loop {
             attempt += 1;
             // The partitions each write node still owes this attempt.
             let mut sends: std::collections::BTreeMap<u32, Vec<u64>> =
                 std::collections::BTreeMap::new();
             for &p in &all {
-                if completed.contains(&p) {
+                if !signal_partition_owed(p, &completed, &indeterminate) {
                     continue;
                 }
                 // Rotates through `p`'s replicas when this node hosts none, so
@@ -12176,7 +12180,7 @@ impl ServerImpl {
                 }
             }
             for (node, partitions) in &sends {
-                if !publish_fanout_may_send(signal_key, ambiguous) {
+                if !publish_fanout_may_send(signal_key, !indeterminate.is_empty()) {
                     break;
                 }
                 match self.peers.link(*node).await {
@@ -12197,8 +12201,8 @@ impl ServerImpl {
                                 partitions,
                                 &mut signal_key,
                                 &mut completed,
+                                &mut indeterminate,
                             ) {
-                                ambiguous = true;
                                 tracing::warn!(
                                     "signal fan-out to node {node}: status {}",
                                     res.status
@@ -12209,7 +12213,9 @@ impl ServerImpl {
                             // A pre-send failure (`NotSent`) never reached the
                             // peer, so it is safe to retry; only an outcome
                             // that may have committed is ambiguous.
-                            ambiguous |= e.outcome_unknown();
+                            if e.outcome_unknown() {
+                                mark_indeterminate(partitions, &completed, &mut indeterminate);
+                            }
                             tracing::warn!("signal fan-out to node {node} failed: {e}")
                         }
                     },
@@ -12225,8 +12231,9 @@ impl ServerImpl {
             let owed: Vec<u64> = all
                 .iter()
                 .copied()
-                .filter(|p| !completed.contains(p))
+                .filter(|p| signal_partition_owed(*p, &completed, &indeterminate))
                 .collect();
+            let ambiguous = !indeterminate.is_empty();
             if owed.is_empty() || ambiguous || attempt >= SIGNAL_FANOUT_ATTEMPTS {
                 if !owed.is_empty() {
                     tracing::warn!(
@@ -12260,10 +12267,13 @@ impl ServerImpl {
                     signal_key = signal_key_of(&events);
                 }
                 completed.extend(applied);
-                ambiguous |= failed;
+                indeterminate.extend(failed);
             }
         }
-        signal_key
+        SignalBroadcastOutcome {
+            signal_key,
+            indeterminate: !indeterminate.is_empty(),
+        }
     }
 
     // ---- Cross-partition subscription routing (stage 2, s2-subindex) -------
@@ -15270,18 +15280,38 @@ impl ServerImpl {
                 ),
             )));
         }
-        let Some(signal_key) = self
+        let outcome = self
             .broadcast_signal_cluster(
                 body.signal_name.clone(),
                 wire_variables(body.variables.as_ref()),
                 None,
             )
-            .await
-        else {
-            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                ProblemKind::Unavailable,
-                "could not reach a node leading any partition for the signal; retry".to_string(),
-            )));
+            .await;
+        let signal_key = match outcome.reply() {
+            SignalBroadcastReply::Delivered(key) => key,
+            // Confirmed non-delivery: nothing committed, a retry is safe.
+            SignalBroadcastReply::NotDelivered => {
+                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
+                    "could not reach a node leading any partition for the signal; retry"
+                        .to_string(),
+                )));
+            }
+            // A partition may have committed under a key it never returned: a
+            // retry could fire an already-delivered boundary again, so report
+            // the unknown outcome without advising one (mirrors the create
+            // path, #1582).
+            SignalBroadcastReply::Unknown => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Signal outcome unknown",
+                        500,
+                        "the signal broadcast's outcome is unknown: a partition may have \
+                         applied it; it was not retried, so no signal is delivered twice"
+                            .to_string(),
+                    )),
+                );
+            }
         };
         // Correlation may have advanced a token onto a service task, creating a
         // new activatable job: wake any long-pollers.
@@ -29159,20 +29189,80 @@ fn signal_key_of(events: &[Event]) -> Option<u64> {
 /// A non-200 reply (a partial failure) still carries its confirmed key and
 /// partitions, so they are kept — dropping them would let a retry re-trigger
 /// delivered partitions or answer 503 despite delivery. Returns whether the
-/// outcome is ambiguous (any non-200: the failed part may have committed).
+/// outcome is ambiguous (any non-200: the failed part may have committed);
+/// then every asked partition it did not confirm becomes indeterminate.
 fn absorb_signal_fanout_reply(
     status: u16,
     body: Option<&serde_json::Value>,
     asked: &[u64],
     signal_key: &mut Option<u64>,
     completed: &mut std::collections::BTreeSet<u64>,
+    indeterminate: &mut std::collections::BTreeSet<u64>,
 ) -> bool {
     let (key, applied) = parse_signal_fanout_reply(body);
     if signal_key.is_none() {
         *signal_key = key;
     }
     completed.extend(applied.into_iter().filter(|p| asked.contains(p)));
-    status != 200
+    if status == 200 {
+        return false;
+    }
+    // Every asked partition the peer did not confirm may have committed.
+    mark_indeterminate(asked, completed, indeterminate);
+    true
+}
+
+/// Marks every partition of `asked` not confirmed in `completed` as
+/// indeterminate (#2168): its outcome is unknown, so it is never re-sent.
+fn mark_indeterminate(
+    asked: &[u64],
+    completed: &std::collections::BTreeSet<u64>,
+    indeterminate: &mut std::collections::BTreeSet<u64>,
+) {
+    indeterminate.extend(asked.iter().copied().filter(|p| !completed.contains(p)));
+}
+
+/// Whether partition `p` is still owed the broadcast (#2168): neither
+/// confirmed applied nor indeterminate. An indeterminate partition may have
+/// committed and `BroadcastSignal` does not deduplicate, so re-sending it
+/// (e.g. to a newly elected leader) could fire a boundary twice.
+fn signal_partition_owed(
+    p: u64,
+    completed: &std::collections::BTreeSet<u64>,
+    indeterminate: &std::collections::BTreeSet<u64>,
+) -> bool {
+    !completed.contains(&p) && !indeterminate.contains(&p)
+}
+
+/// The cluster-wide result of a signal broadcast (#2168).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SignalBroadcastOutcome {
+    /// The broadcast's key, when any partition confirmed applying it.
+    signal_key: Option<u64>,
+    /// Whether any partition's outcome is unknown (it may have committed).
+    indeterminate: bool,
+}
+
+/// How the gateway answers a signal broadcast (#2168).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignalBroadcastReply {
+    /// Delivered under this key (200).
+    Delivered(u64),
+    /// Confirmed not delivered anywhere: a retry is safe (503).
+    NotDelivered,
+    /// Possibly delivered without a known key: a retry could deliver twice,
+    /// so none is advised (500).
+    Unknown,
+}
+
+impl SignalBroadcastOutcome {
+    fn reply(self) -> SignalBroadcastReply {
+        match (self.signal_key, self.indeterminate) {
+            (Some(key), _) => SignalBroadcastReply::Delivered(key),
+            (None, false) => SignalBroadcastReply::NotDelivered,
+            (None, true) => SignalBroadcastReply::Unknown,
+        }
+    }
 }
 
 /// Decodes a peer's `BroadcastSignal` reply body `{signalKey,
@@ -65385,7 +65475,7 @@ where
 {
     let (events, _, failed) =
         apply_keyed_targets(targets, message_key, message_key_of, apply).await;
-    (events, failed)
+    (events, !failed.is_empty())
 }
 
 /// The single keyed per-partition apply loop shared by the message publish
@@ -65393,22 +65483,23 @@ where
 /// in order, threading the one key `key_of` reads from the first applied
 /// partition's events. Once a target FAILS without a known key, no later
 /// target is applied unkeyed. Returns the produced events, the targets that
-/// applied, and whether any target failed.
+/// applied, and the targets that FAILED (indeterminate: each may have
+/// committed under a key it never returned).
 async fn apply_keyed_targets<F, Fut>(
     targets: Vec<u64>,
     mut key: Option<u64>,
     key_of: fn(&[Event]) -> Option<u64>,
     mut apply: F,
-) -> (Vec<Event>, Vec<u64>, bool)
+) -> (Vec<Event>, Vec<u64>, Vec<u64>)
 where
     F: FnMut(u64, Option<u64>) -> Fut,
     Fut: std::future::Future<Output = RoutedApply>,
 {
     let mut all_events: Vec<Event> = Vec::new();
     let mut applied: Vec<u64> = Vec::new();
-    let mut failed = false;
+    let mut failed: Vec<u64> = Vec::new();
     for target in targets {
-        if !publish_fanout_may_send(key, failed) {
+        if !publish_fanout_may_send(key, !failed.is_empty()) {
             break;
         }
         match apply(target, key).await {
@@ -65421,7 +65512,7 @@ where
             }
             RoutedApply::NotHere => {}
             RoutedApply::Failed(status, message) => {
-                failed = true;
+                failed.push(target);
                 tracing::warn!("keyed apply on partition {target} failed ({status}): {message}");
             }
         }
@@ -65462,23 +65553,78 @@ mod publish_fanout_retry_tests {
         let body = serde_json::json!({"signalKey": "77", "appliedPartitions": [1, 5]});
         let mut key = None;
         let mut done = std::collections::BTreeSet::new();
-        assert!(absorb(503, Some(&body), &[1, 2], &mut key, &mut done));
+        let mut unknown = std::collections::BTreeSet::new();
+        assert!(absorb(
+            503,
+            Some(&body),
+            &[1, 2],
+            &mut key,
+            &mut done,
+            &mut unknown
+        ));
         assert_eq!(key, Some(77));
         assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![1]);
+        // The unconfirmed partition may have committed: never re-sent.
+        assert_eq!(unknown.into_iter().collect::<Vec<_>>(), vec![2]);
 
         // A 200 is not ambiguous and never overwrites a known key.
         let mut key = Some(9);
         let mut done = std::collections::BTreeSet::new();
-        assert!(!absorb(200, Some(&body), &[5], &mut key, &mut done));
+        let mut unknown = std::collections::BTreeSet::new();
+        assert!(!absorb(
+            200,
+            Some(&body),
+            &[5],
+            &mut key,
+            &mut done,
+            &mut unknown
+        ));
         assert_eq!(key, Some(9));
         assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![5]);
+        assert!(unknown.is_empty());
 
         // A bodiless failure is ambiguous and confirms nothing.
         let mut key = None;
         let mut done = std::collections::BTreeSet::new();
-        assert!(absorb(503, None, &[1], &mut key, &mut done));
+        let mut unknown = std::collections::BTreeSet::new();
+        assert!(absorb(503, None, &[1], &mut key, &mut done, &mut unknown));
         assert_eq!(key, None);
         assert!(done.is_empty());
+        assert_eq!(unknown.into_iter().collect::<Vec<_>>(), vec![1]);
+    }
+
+    /// #2168 review: p0 succeeds, p1's outcome is unknown (timeout). After a
+    /// leadership move, p1 must NOT be owed again (BroadcastSignal does not
+    /// deduplicate, so a re-send could fire a boundary twice), while an
+    /// untouched partition stays owed.
+    #[test]
+    fn indeterminate_partition_is_never_owed_again() {
+        use super::{mark_indeterminate, signal_partition_owed as owed};
+        let done: std::collections::BTreeSet<u64> = [0].into_iter().collect();
+        let mut unknown = std::collections::BTreeSet::new();
+        mark_indeterminate(&[0, 1], &done, &mut unknown);
+        assert_eq!(unknown.iter().copied().collect::<Vec<_>>(), vec![1]);
+        assert!(!owed(0, &done, &unknown), "applied");
+        assert!(!owed(1, &done, &unknown), "indeterminate: never re-sent");
+        assert!(owed(2, &done, &unknown), "untouched: still delivered");
+    }
+
+    /// #2168 review: only a CONFIRMED non-delivery is retryable (503); an
+    /// unknown outcome without a key must not advise a retry.
+    #[test]
+    fn signal_broadcast_reply_reserves_retry_for_confirmed_non_delivery() {
+        use super::{SignalBroadcastOutcome as O, SignalBroadcastReply as R};
+        let o = |signal_key, indeterminate| {
+            O {
+                signal_key,
+                indeterminate,
+            }
+            .reply()
+        };
+        assert_eq!(o(Some(4), false), R::Delivered(4));
+        assert_eq!(o(Some(4), true), R::Delivered(4));
+        assert_eq!(o(None, false), R::NotDelivered);
+        assert_eq!(o(None, true), R::Unknown);
     }
 
     #[test]
@@ -65521,7 +65667,7 @@ mod publish_fanout_retry_tests {
             vec![(0, None), (1, Some(100)), (2, Some(100)), (3, Some(100))]
         );
         assert_eq!(applied, vec![0, 2, 3]);
-        assert!(!failed);
+        assert!(failed.is_empty());
         assert_eq!(events.len(), 3);
         assert!(
             events

@@ -1591,7 +1591,7 @@ async fn handle_client_frame(
                 corr,
                 // A failed local apply is ambiguous: never a 200 (see
                 // `publish_peer_reply_status`).
-                status: crate::publish_peer_reply_status(local_failed),
+                status: crate::publish_peer_reply_status(!local_failed.is_empty()),
                 body: Some(serde_json::json!({
                     "signalKey": signal_key.filter(|_| !applied.is_empty()).map(|k| k.to_string()),
                     "appliedPartitions": applied,
