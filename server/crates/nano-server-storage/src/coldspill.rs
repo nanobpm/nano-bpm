@@ -17,7 +17,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nanobpmn_engine_core::{
-    Command, InstanceSnapshot, JobState, Key, MessageSubscriptionState, TimerState, UserTaskState,
+    Command, IncidentState, InstanceSnapshot, JobState, Key, MessageSubscriptionState, TimerState,
+    UserTaskState,
 };
 
 /// The routing facets of one cold instance, retained so its reverse-index
@@ -44,6 +45,9 @@ struct ColdFacets {
     /// The calling parent instance (call-activity child), for instance-wide
     /// teardown commands that must page in cold descendants.
     parent: Option<Key>,
+    /// `true` when the instance holds known pending work the stranded repair
+    /// rejects: a failed (incident-parked) job or an active incident (#2145).
+    pending_work: bool,
 }
 
 /// A resident index from routing keys to the cold instance that owns them.
@@ -70,6 +74,9 @@ impl ColdIndex {
         for job in &snapshot.jobs {
             self.by_job.insert(job.key, key);
             facets.jobs.push(job.key);
+            if job.state == JobState::Failed {
+                facets.pending_work = true;
+            }
             if matches!(job.state, JobState::Created | JobState::Activated) {
                 self.by_job_type
                     .entry(job.job_type.clone())
@@ -100,6 +107,9 @@ impl ColdIndex {
         for incident in &snapshot.incidents {
             self.by_incident.insert(incident.key, key);
             facets.incidents.push(incident.key);
+            if incident.state == IncidentState::Active {
+                facets.pending_work = true;
+            }
         }
         for &scope in snapshot.instance.active.keys() {
             self.by_scope.insert(scope, key);
@@ -165,22 +175,28 @@ impl ColdIndex {
     }
 
     /// Cold call-activity children with no wait state of their own (no live
-    /// job, open subscription, armed timer or open user task), ascending: the
+    /// job, open subscription, armed timer or open user task) and no known
+    /// pending work (failed job, active incident), ascending, strictly after
+    /// `after` and at most `limit` of them (a resumable page, #2145): the
     /// only cold shapes that can hold stranded-completion evidence (#2087 /
     /// #2145) — a child resting on its end event, or a completed child whose
     /// parent was never released. Nothing else will ever page them in, so the
     /// stranded sweep must, or a tree spilled by a pre-pin binary wedges.
-    pub fn stranded_child_suspects(&self) -> Vec<Key> {
+    pub fn stranded_child_suspects(&self, after: Option<Key>, limit: usize) -> Vec<Key> {
+        use std::ops::Bound;
+        let lower = after.map_or(Bound::Unbounded, Bound::Excluded);
         self.instances
-            .iter()
+            .range((lower, Bound::Unbounded))
             .filter(|(_, f)| {
                 f.parent.is_some()
+                    && !f.pending_work
                     && f.activatable_job_types.is_empty()
                     && f.messages.is_empty()
                     && f.timers.is_empty()
                     && f.user_tasks.is_empty()
             })
             .map(|(k, _)| *k)
+            .take(limit)
             .collect()
     }
 
@@ -506,6 +522,37 @@ mod tests {
             user_tasks: Vec::new(),
             incidents: Vec::new(),
         }
+    }
+
+    /// #2145 review: the cold stranded-child page-in is a bounded, resumable
+    /// page, and children parked on known pending work (a failed job) are not
+    /// suspects, so they are never paged in and re-spilled every sweep.
+    #[test]
+    fn stranded_child_suspects_are_paged_and_exclude_pending_work() {
+        let mut idx = ColdIndex::default();
+        for key in [10, 20, 30, 40] {
+            let mut snap = snapshot_with_job(key, key + 1, "w");
+            snap.jobs[0].state = JobState::Completed;
+            snap.instance.parent_process_instance_key = Some(1);
+            idx.insert(&snap);
+        }
+        // A failed (incident-parked) child: known pending work.
+        let mut failed = snapshot_with_job(25, 26, "w");
+        failed.jobs[0].state = JobState::Failed;
+        failed.instance.parent_process_instance_key = Some(1);
+        idx.insert(&failed);
+        // A live-job child and a root instance are never suspects.
+        let mut live = snapshot_with_job(35, 36, "w");
+        live.instance.parent_process_instance_key = Some(1);
+        idx.insert(&live);
+        let mut root = snapshot_with_job(5, 6, "w");
+        root.jobs[0].state = JobState::Completed;
+        idx.insert(&root);
+
+        assert_eq!(idx.stranded_child_suspects(None, 10), vec![10, 20, 30, 40]);
+        assert_eq!(idx.stranded_child_suspects(None, 2), vec![10, 20]);
+        assert_eq!(idx.stranded_child_suspects(Some(20), 2), vec![30, 40]);
+        assert!(idx.stranded_child_suspects(Some(40), 2).is_empty());
     }
 
     #[test]

@@ -510,6 +510,9 @@ pub struct Journal {
     /// partition (engine millis); `None` until the first scan, so the first
     /// tick after startup always scans.
     stranded_sweep_at: Option<u64>,
+    /// Resume point of the budgeted cold stranded-child page-in (#2145): the
+    /// last cold suspect paged in by the previous sweep, `None` to start over.
+    stranded_cold_cursor: Option<Key>,
     /// Instances whose off-heap payload aborted the latest snapshot fold, and
     /// log-dedupe state for them (#1385). Surfaced on `/health` so an operator
     /// can name what blocks compaction instead of grepping a per-tick ERROR.
@@ -763,6 +766,11 @@ fn instance_is_live(state: &State, key: Key) -> bool {
         )
     })
 }
+
+/// Most cold stranded-child suspects one sweep pages in (#2145), so a large
+/// cold backlog drains over successive sweeps instead of blocking the
+/// single-writer tick and defeating memory-pressure spilling.
+pub const STRANDED_COLD_PAGE_BUDGET: usize = 64;
 
 const SPILL_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
@@ -1392,6 +1400,7 @@ impl Journal {
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
             stranded_sweep_at: None,
+            stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1432,6 +1441,7 @@ impl Journal {
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
             stranded_sweep_at: None,
+            stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1759,6 +1769,7 @@ impl Journal {
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
             stranded_sweep_at: None,
+            stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1808,6 +1819,7 @@ impl Journal {
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
             stranded_sweep_at: None,
+            stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1865,6 +1877,7 @@ impl Journal {
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
             stranded_sweep_at: None,
+            stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1916,6 +1929,7 @@ impl Journal {
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
             stranded_sweep_at: None,
+            stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -4802,12 +4816,25 @@ impl Journal {
             // #2145: a stranded child a pre-pin binary spilled is cold itself,
             // so the resident scan above never sees it. Page in every cold
             // child that could hold the evidence (its ancestors come first,
-            // via `rehydrate_cold`); an unreadable row is retried next sweep.
+            // via `rehydrate_cold`); an unreadable row is retried next cycle.
+            // Budgeted and resumable so a large cold backlog never stalls the
+            // single-writer tick: each sweep pages in at most
+            // `STRANDED_COLD_PAGE_BUDGET` suspects, continuing after the last.
             let suspects = self
                 .cold
                 .as_ref()
-                .map(|cold| cold.index.stranded_child_suspects())
+                .map(|cold| {
+                    cold.index.stranded_child_suspects(
+                        self.stranded_cold_cursor,
+                        STRANDED_COLD_PAGE_BUDGET,
+                    )
+                })
                 .unwrap_or_default();
+            self.stranded_cold_cursor = if suspects.len() < STRANDED_COLD_PAGE_BUDGET {
+                None
+            } else {
+                suspects.last().copied()
+            };
             for child in suspects {
                 let _ = self.rehydrate_cold(child);
             }
