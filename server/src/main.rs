@@ -32665,6 +32665,7 @@ async fn main() {
                     tracing::info!(
                         "{} path={path:?} registry_empty={}",
                         crate::raft::FIRST_TICK_LOG,
+                        // raft-registry-occupancy: log field reports real occupancy (#2116).
                         tick_server.raft_registry().is_empty()
                     );
                 }
