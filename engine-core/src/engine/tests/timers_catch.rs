@@ -2005,3 +2005,41 @@ fn correlate_message_reuses_a_pre_minted_message_key() {
     assert_eq!(crate::state::partition_of(minted), 0);
     assert_ne!(minted, foreign);
 }
+
+/// #2104: a host-held instance's due timer is skipped for exactly one tick
+/// (it stays armed) while other instances' timers fire; the next tick fires it.
+#[test]
+fn timer_hold_skips_one_instance_for_one_tick() {
+    let def = ProcessBuilder::new("t")
+        .start_event("s")
+        .timer_intermediate_catch_event("wait", 5)
+        .end_event("e")
+        .connect("s", "wait")
+        .connect("wait", "e")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let create = |engine: &mut Engine| {
+        engine
+            .apply_command_at(Command::create_instance("t"), 0)
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap()
+    };
+    let held = create(&mut engine);
+    let free = create(&mut engine);
+    let armed = |engine: &Engine, key: Key| {
+        engine
+            .timers()
+            .iter()
+            .any(|t| t.instance_key == key && t.state == crate::state::TimerState::Created)
+    };
+    engine.hold_timers_for_next_tick(BTreeSet::from([held]));
+    let _ = engine.trigger_timers(1_000);
+    assert!(armed(&engine, held), "held timer stays armed");
+    assert!(!armed(&engine, free), "other timers still fire");
+    let _ = engine.trigger_timers(1_000);
+    assert!(!armed(&engine, held), "the hold lasts one tick only");
+}

@@ -36,6 +36,8 @@ on:
       - 'engine-core/src/engine/completion_step/kani_proofs.rs'
       - 'engine-core/src/engine/token_flow.rs'
       - 'engine-core/src/engine/token_flow/kani_proofs.rs'
+      - 'engine-core/src/engine/stranded_completion.rs'
+      - 'engine-core/src/engine/stranded_completion/kani_proofs.rs'
 
 permissions:
   contents: read

@@ -1312,6 +1312,13 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "ca-parent",
         vars(&[("key", Value::Str("ca".into()))]),
     ));
+    // ---- Stranded-completion safety net (#2087) ----------------------------
+    // A healthy corpus has nothing stranded, so the replay of every current
+    // instance key (and an unknown one) is a deterministic no-op.
+    g.scenario("recover-stranded-completions");
+    g.push(Command::RecoverStrandedCompletions {
+        instance_keys: vec![sc_instance, u64::MAX],
+    });
 
     // ---- Unarmable boundary timer (#1917) ----------------------------------
     // A host whose boundary timer cannot be armed now fails its whole

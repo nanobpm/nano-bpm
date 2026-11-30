@@ -255,6 +255,11 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         | Command::QuarantineColdOrphan { .. } => Surface::NotSurfaced {
             reason: "host-internal durability command raised by the storage layer, not a public worker/JS API",
         },
+        // Proposed by the host's stranded-completion safety net (#2087),
+        // never by a worker/JS caller.
+        Command::RecoverStrandedCompletions { .. } => Surface::NotSurfaced {
+            reason: "host-internal recovery command proposed by the storage layer's stranded-completion safety net, not a public worker/JS API",
+        },
         // Proposed by a clustered host's partition leader (#1661) to flip the
         // replicated lenient-completion mode; a single in-browser engine has
         // no leader-local activation to tolerate.

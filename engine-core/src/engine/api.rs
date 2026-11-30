@@ -134,6 +134,9 @@ impl Engine {
             | Command::CorrelateMessageSubscription { .. }
             | Command::ActivateAdHocActivities { .. }
             | Command::CompleteJob { .. }
+            // #2087: a replayed completion runs the parent onward, which can
+            // reach a terminate end event like any other completion.
+            | Command::RecoverStrandedCompletions { .. }
             | Command::FailJob { .. }
             | Command::ThrowJobError { .. }
             | Command::CompleteUserTask { .. }
@@ -239,6 +242,11 @@ impl Engine {
             | Command::CorrelateMessageSubscription { instance_key, .. }
             | Command::ResumeInstance { instance_key } => {
                 roots.push(*instance_key);
+            }
+            // #2087 review: recovery runs each named instance (and, through
+            // the release, its parent) onward, so they are cascade roots.
+            Command::RecoverStrandedCompletions { instance_keys } => {
+                roots.extend(instance_keys.iter().copied());
             }
             Command::ActivateAdHocActivities {
                 ad_hoc_instance_key,
@@ -844,6 +852,22 @@ impl Engine {
     pub fn trigger_timers(&mut self, now: u64) -> Vec<Event> {
         self.apply_command_at(Command::TriggerTimers { now }, now)
             .expect("TriggerTimers never fails")
+    }
+
+    /// Holds the due timers of `instances` out of the NEXT `TriggerTimers`
+    /// (they stay armed and fire on a later tick). For a host that cannot
+    /// safely fire them yet, e.g. because part of the instance's call-activity
+    /// tree is unreadable in off-heap storage (#2104): the impaired instance is
+    /// skipped and retried while every other instance's timers still fire.
+    /// Transient and per-tick: the next `TriggerTimers` consumes the set, and
+    /// replaces any earlier unconsumed one.
+    pub fn hold_timers_for_next_tick(&mut self, instances: BTreeSet<Key>) {
+        self.timer_holds = instances;
+    }
+
+    /// Drops any unconsumed [`Self::hold_timers_for_next_tick`] set.
+    pub fn clear_timer_holds(&mut self) {
+        self.timer_holds.clear();
     }
 
     /// All armed and fired timers (fired ones are retained so they never

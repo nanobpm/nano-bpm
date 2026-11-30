@@ -39,6 +39,8 @@ mod migration;
 mod modify;
 mod resolve;
 mod step_guard;
+pub(crate) mod stranded_completion;
+mod stranded_repair;
 pub(crate) mod timer_cycle;
 #[cfg(any(test, kani))]
 mod token_flow;
@@ -348,6 +350,13 @@ pub struct Engine {
     /// before the next, mirroring Zeebe's one-TRIGGER-command-per-timer
     /// processing. Per-command scratch: cleared by every `plan_command_at`.
     pending_timer_fires: VecDeque<PendingTimerFire>,
+    /// Instances whose due timers the NEXT `TriggerTimers` skips (they stay
+    /// armed for a later tick). Set by a host that cannot safely fire them
+    /// yet — e.g. part of the instance's call-activity tree is unreadable in
+    /// off-heap storage — so one impaired instance never blocks the tick for
+    /// every other instance (#2104, Zeebe-style failure isolation). Consumed
+    /// (taken) by that `TriggerTimers`; never persisted.
+    timer_holds: BTreeSet<Key>,
     /// Log index from which the fixpoint loop still has to look for freshly
     /// opened message subscriptions that may correlate a **buffered** message
     /// (#1874). Per-command scratch: reset by every `plan_command_at`.
@@ -890,6 +899,7 @@ impl Engine {
             boundary_payloads: BTreeMap::new(),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
+            timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             buffer_requeue: VecDeque::new(),
             pending_correlation_ack: None,
@@ -902,6 +912,14 @@ impl Engine {
             sweep_from: 0,
             raft_applied: None,
         }
+    }
+
+    /// The process instance owning variable scope `scope_key` (the instance
+    /// itself, or the instance holding that active element instance) — the
+    /// same resolution `SetVariables` applies, exposed so a storage host can
+    /// prepare the owner's call-activity chain before apply (#2104).
+    pub fn variable_scope_owner(&self, scope_key: Key) -> Option<Key> {
+        self.resolve_scope(scope_key)
     }
 
     /// Read-only access to the full engine state (useful for queries and tests).
@@ -1235,6 +1253,7 @@ impl Engine {
             boundary_payloads: BTreeMap::new(),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
+            timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             buffer_requeue: VecDeque::new(),
             pending_correlation_ack: None,
@@ -3989,6 +4008,7 @@ impl Engine {
             }
 
             Command::TriggerTimers { now } => {
+                let holds = std::mem::take(&mut self.timer_holds);
                 // Collect every due timer (deterministic order by key) and fire
                 // them ONE AT A TIME, each drained to quiescence before the next
                 // fires (#1712, Zeebe parity): Zeebe writes one TIMER TRIGGER
@@ -4010,6 +4030,9 @@ impl Engine {
                             // A suspended instance makes no progress: its timers
                             // do not fire until it is resumed (Camunda parity).
                             && !self.instance_is_suspended(t.instance_key)
+                            // Held by the host (#2104): stays armed, retried
+                            // on a later tick.
+                            && !holds.contains(&t.instance_key)
                     })
                     .map(|t| t.key)
                     .collect();
@@ -7406,6 +7429,9 @@ impl Engine {
             }
             Command::QuarantineColdOrphan { instance_key } => {
                 self.process_quarantine_cold_orphan(&mut log, instance_key);
+            }
+            Command::RecoverStrandedCompletions { instance_keys } => {
+                self.process_recover_stranded_completions(&mut queue, &instance_keys);
             }
             Command::SetLenientCompletion { lenient } => {
                 // One-way (#1661): lenience can only be enabled. A `false`

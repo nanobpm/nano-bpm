@@ -990,6 +990,18 @@ pub enum Command {
     /// a no-op — lenience can never be cleared, so no replica can strand a
     /// leader-local activation its peers never saw.
     SetLenientCompletion { lenient: bool },
+    /// Replay a lost completion step for each named instance (#2087): the
+    /// stranded-completion safety net. The host scans
+    /// [`crate::Engine::stranded_completion_candidates`] at startup and
+    /// periodically, and proposes the result. On apply the engine re-decides
+    /// every key against current state (stale or unknown keys are no-ops) and
+    /// either completes an instance whose every token rests on a plain none
+    /// end event with nothing pending, or releases the parent call activity
+    /// of a completed child that never released it. Carries explicit keys so
+    /// the host can page each named instance (and its parent) in before apply,
+    /// making the outcome independent of replica-local residency. Additive
+    /// brand-new variant — old journals never carry it.
+    RecoverStrandedCompletions { instance_keys: Vec<Key> },
 }
 
 /// Which off-heap tier lost an orphan's payload (#1447).
@@ -1419,6 +1431,11 @@ impl Command {
             | Command::QuarantineOffheapOrphan { instance_key, .. }
             | Command::QuarantineColdOrphan { instance_key } => h.key(*instance_key),
             Command::SetLenientCompletion { lenient } => h.str(if *lenient { "1" } else { "0" }),
+            Command::RecoverStrandedCompletions { instance_keys } => {
+                for key in instance_keys {
+                    h.key(*key);
+                }
+            }
             Command::MigrateInstance {
                 instance_key,
                 target_process_definition_key,
@@ -1527,6 +1544,7 @@ impl Command {
             Command::QuarantineOffheapOrphan { .. } => "quarantine_offheap_orphan",
             Command::QuarantineColdOrphan { .. } => "quarantine_cold_orphan",
             Command::SetLenientCompletion { .. } => "set_lenient_completion",
+            Command::RecoverStrandedCompletions { .. } => "recover_stranded_completions",
         }
     }
 
