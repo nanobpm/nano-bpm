@@ -13433,15 +13433,24 @@ impl ServerImpl {
 
     /// Routing target for a by-key READ (GET process-instance / incident /
     /// user-task / variable): `None` = serve from the local read model,
-    /// `Some(node)` = forward the read to peer `node`. Reads follow the
-    /// partition's CURRENT Raft leader, so after a leadership move the read
-    /// reaches the node whose applied read model is freshest rather than the
-    /// dead static owner. Callers consult this only AFTER missing their local
-    /// store, so a self-leader / no-leader result (`None`) correctly yields a
-    /// genuine 404 from local state. With Raft off this is exactly
-    /// `remote_owner_of`, leaving the non-Raft read path unchanged.
+    /// `Some(node)` = forward the read to peer `node`.
+    ///
+    /// Reads go to the partition's STATIC OWNER, never to its current Raft
+    /// leader: the owner is the only node that projects the partition into a
+    /// read model. A replica engine (`replica_engine_for`) and a promoted
+    /// leader-durable member (`promote_partition`) run the engine but carry no
+    /// exporter, so a non-owner leader's read model has none of the
+    /// partition's rows. Following leadership (s3-query-follow) therefore
+    /// turned every by-key read into a false 404 whenever a peer led the
+    /// owner's partition, e.g. after the owner restarted while its peers
+    /// re-elected (#2130). A follower owner keeps projecting the committed
+    /// entries it applies, so its read model stays current; while the owner
+    /// is down the forward fails rather than claiming the instance is absent.
+    /// Callers consult this only AFTER missing their local store, so `None`
+    /// yields a genuine 404 from local state. With Raft off this is exactly
+    /// `remote_owner_of` either way.
     pub(crate) fn read_route(&self, key: u64) -> Option<u32> {
-        self.route_by_leader(key)
+        self.remote_owner_of(key)
     }
 
     /// Remote node ids this gateway forwards to (every peer that owns at least one
@@ -47986,13 +47995,13 @@ mod clustered_startup_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn reads_follow_leadership_across_a_failover() {
-        // s3-query-follow: a by-key READ must route to the partition's CURRENT
-        // Raft leader, not the static owner. Before failover a follower forwards
-        // the read to the owner/leader (node 0) while the leader serves locally;
-        // after the owner is killed and the survivors re-elect, the read must
-        // follow to the NEW leader so it hits a node whose applied read model is
-        // up to date rather than the dead owner.
+    async fn by_key_reads_reach_the_owner_read_model_while_a_peer_leads() {
+        // #2130: in quorum mode only the STATIC OWNER projects a partition into
+        // its read model (a replica engine has no exporter, whether or not it
+        // leads). Once a peer holds Raft leadership of the owner's partition —
+        // e.g. the owner restarted after its peers re-elected — a by-key read
+        // must still reach the owner. Routing it to the leader served a false
+        // 404 for every instance of the partition, from every non-owner node.
         let (node0, node1, node2) = boot_rf3_intake_cluster().await;
 
         let (instance_key, _c) = node0
@@ -48001,94 +48010,54 @@ mod clustered_startup_tests {
             .expect("raft-routed create commits via quorum");
         assert_eq!(nanobpmn_engine_core::partition_of(instance_key), 0);
 
-        // Baseline: the leader (node 0) serves the read locally; the followers
-        // forward it to the leader. Leadership discovery settles asynchronously,
-        // so poll until the routes reflect a known leader rather than reading a
-        // single racy snapshot a starved CI runner can catch mid-election.
-        for _ in 0..LEADER_SHIP_POLL_ITERS {
-            if node0.read_route(instance_key).is_none()
-                && node1.read_route(instance_key) == Some(0)
-                && node2.read_route(instance_key) == Some(0)
-            {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        assert_eq!(
-            node0.read_route(instance_key),
-            None,
-            "the leader serves the read from its own read model"
-        );
-        assert_eq!(
-            node1.read_route(instance_key),
-            Some(0),
-            "a follower forwards the read to the current leader (node 0)"
-        );
-        assert_eq!(node2.read_route(instance_key), Some(0));
-
-        // Kill the leader/owner: shut down all of node 0's Raft groups.
-        for p in 0..3u64 {
-            if let Some(part) = node0.raft_registry().get(p) {
-                part.raft.shutdown().await.ok();
-            }
-        }
-        let new_leader = wait_new_leader(&node1, &node2, 0).await;
-        let new_leader_id = new_leader.engine.topology().node_id;
-
-        // The new leader now serves the read locally; the other survivor forwards
-        // to the NEW leader — never back to the dead owner (node 0).
-        assert_eq!(
-            new_leader.read_route(instance_key),
-            None,
-            "the new leader serves the read locally after failover"
-        );
-        let other = if new_leader_id == node1.engine.topology().node_id {
-            &node2
-        } else {
-            &node1
-        };
-
-        // `other` (the follower we did NOT elect) may momentarily lag the election:
-        // `wait_new_leader` confirms only that the NEW leader sees itself as leader,
-        // not that `other` has learned of it yet (leadership reaches a follower via
-        // the leader's first AppendEntries heartbeat, a beat or two later). In that
-        // window `other`'s partition-0 `current_leader` still reads `None`, so
-        // `route_by_leader` deliberately falls back to `remote_owner_of` — the dead
-        // static owner (node 0) — and `read_route` snapshots `Some(0)`, tripping the
-        // assertions below. Under starved CI this window stretches and the snapshot
-        // catches the follower mid-convergence. Poll until `other` agrees on the new
-        // leader (matching `rest_mutations_follow_leadership_across_a_failover`), so
-        // the assertions observe the settled follow-the-leader route this test means
-        // to prove rather than the transient in-flight-election fallback.
-        let mut other_converged = false;
-        for _ in 0..LEADER_SHIP_POLL_ITERS {
-            if other
-                .raft_registry()
+        // Move partition 0's leadership off its owner (node 0) to node 1, with
+        // the owner alive and following.
+        let leader_of = |node: &ServerImpl| {
+            node.raft_registry()
                 .get(0)
                 .and_then(|part| part.raft.metrics().borrow().current_leader)
-                == Some(new_leader_id as u64)
+        };
+        let mut moved = false;
+        for _ in 0..LEADER_SHIP_POLL_ITERS {
+            if [&node0, &node1, &node2]
+                .iter()
+                .all(|n| leader_of(n) == Some(1))
             {
-                other_converged = true;
+                moved = true;
                 break;
+            }
+            if leader_of(&node1) != Some(1)
+                && let Some(part) = node1.raft_registry().get(0)
+            {
+                part.raft.trigger().elect().await.ok();
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        assert!(
-            other_converged,
-            "the surviving follower converges on the new leader before its read is routed"
-        );
-        assert_eq!(
-            other.read_route(instance_key),
-            Some(new_leader_id),
-            "the surviving follower's read follows leadership to the new leader, not the dead owner"
-        );
-        assert_ne!(
-            other.read_route(instance_key),
-            Some(0),
-            "the read must not route to the killed owner"
-        );
+        assert!(moved, "every node agrees node 1 leads partition 0");
 
-        for node in [&node1, &node2] {
+        // Every node routes the read to the owner's read model; the owner
+        // serves it locally.
+        assert_eq!(node0.read_route(instance_key), None);
+        assert_eq!(node1.read_route(instance_key), Some(0));
+        assert_eq!(node2.read_route(instance_key), Some(0));
+
+        use apis::process_instance::GetProcessInstanceResponse as R;
+        let path = models::GetProcessInstancePathParams {
+            process_instance_key: instance_key.to_string(),
+        };
+        for node in [&node0, &node1, &node2] {
+            match node.get_process_instance_impl(&path).await.unwrap() {
+                R::Status200_TheProcessInstanceIsSuccessfullyReturned(r) => {
+                    assert_eq!(r.process_instance_key.0, instance_key.to_string());
+                }
+                other => panic!(
+                    "node {} must serve the instance while a peer leads, got {other:?}",
+                    node.engine.topology().node_id
+                ),
+            }
+        }
+
+        for node in [&node0, &node1, &node2] {
             for p in 0..3u64 {
                 if let Some(part) = node.raft_registry().get(p) {
                     part.raft.shutdown().await.ok();
