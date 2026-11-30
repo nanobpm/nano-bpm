@@ -26,8 +26,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{
-    ActivatedJob, Command, Engine, EngineError, Event, Incident, Key, OrphanKind, ProcessInstance,
-    ProcessInstanceState, State, TimerState, Value, encode_record_json,
+    ActivatedJob, Command, Engine, EngineError, Event, Incident, Key, MessageSubscriptionState,
+    OrphanKind, ProcessInstance, ProcessInstanceState, State, TimerState, Value,
+    encode_record_json,
 };
 use tokio::sync::oneshot;
 
@@ -2558,6 +2559,9 @@ impl Journal {
             Command::CancelInstance { instance_key, .. }
             | Command::ModifyInstance { instance_key, .. }
             | Command::ResumeInstance { instance_key }
+            // A recreated message catch can consume a buffered message during
+            // migration and complete the instance (#2104 review).
+            | Command::MigrateInstance { instance_key, .. }
             | Command::CorrelateMessageSubscription { instance_key, .. } => Some(*instance_key),
             // A conditional catch can complete on a variable write: resolve
             // the owner exactly as the engine's `SetVariables` does.
@@ -2600,7 +2604,11 @@ impl Journal {
                 ..
             } => {
                 for sub in state.message_subscriptions.values() {
-                    if &sub.message_name == message_name && &sub.correlation_key == correlation_key
+                    // The engine only delivers to `Open` subscriptions; a
+                    // closed one's instance must not gate the publication.
+                    if sub.state == MessageSubscriptionState::Open
+                        && &sub.message_name == message_name
+                        && &sub.correlation_key == correlation_key
                     {
                         keys.insert(sub.instance_key);
                     }
@@ -2608,7 +2616,9 @@ impl Journal {
             }
             Command::BroadcastSignal { signal_name, .. } => {
                 for sub in state.signal_subscriptions.values() {
-                    if &sub.signal_name == signal_name {
+                    if sub.state == MessageSubscriptionState::Open
+                        && &sub.signal_name == signal_name
+                    {
                         keys.insert(sub.instance_key);
                     }
                 }
@@ -7184,6 +7194,53 @@ mod tests {
             cancel_remaining: true,
         };
         assert_eq!(journal.resident_command_instance(&cmd), Some(key));
+    }
+
+    /// #2104 review: migration can complete the instance (a recreated
+    /// message catch consuming a buffered message), so it must resolve to
+    /// its instance for ancestor/tree preparation.
+    #[test]
+    fn migration_addresses_its_instance() {
+        let mut journal = cold_journal();
+        let key = deploy_and_create(&mut journal);
+        let cmd = Command::MigrateInstance {
+            instance_key: key,
+            target_process_definition_key: key,
+            mapping_instructions: Vec::new(),
+        };
+        assert_eq!(journal.resident_command_instance(&cmd), Some(key));
+    }
+
+    /// #2104 review: only `Open` signal subscriptions are delivered to, so a
+    /// still-active instance whose subscription was already consumed must
+    /// not be selected (its cold tree could otherwise block the broadcast).
+    #[test]
+    fn trigger_preflight_skips_non_open_signal_subscriptions() {
+        let def = ProcessBuilder::new("sg")
+            .start_event("s")
+            .signal_intermediate_catch_event("sig", "go")
+            .timer_intermediate_catch_event("wait", 5)
+            .end_event("e")
+            .connect("s", "sig")
+            .connect("sig", "wait")
+            .connect("wait", "e")
+            .build()
+            .unwrap();
+        let mut journal = cold_journal();
+        let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        let _ = journal
+            .apply_synced(Command::create_instance("sg"))
+            .unwrap();
+        let cast = Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+        };
+        assert_eq!(journal.resident_trigger_instances(&cast).len(), 1);
+        let _ = journal.apply_synced(cast.clone()).unwrap();
+        assert!(
+            journal.resident_trigger_instances(&cast).is_empty(),
+            "a consumed signal subscription must not select its active instance"
+        );
     }
 
     /// #2104 review: triggered / canceled timers are retained, so the
