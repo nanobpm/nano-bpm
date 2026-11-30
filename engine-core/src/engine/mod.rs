@@ -692,6 +692,17 @@ enum Step {
         body_key: Key,
         index: usize,
     },
+    /// A parallel multi-instance body's child-activation batch (Zeebe's
+    /// `ProcessInstanceBatch ACTIVATE` follow-up command, written by
+    /// `BpmnStateTransitionBehavior.activateChildInstancesInBatches`). Running it
+    /// queues the first [`Step::ActivateMiChild`]; the hop puts the inner
+    /// instances behind every activation already queued when the body activated
+    /// (#2108).
+    ActivateMiBatch {
+        instance_key: Key,
+        element_id: String,
+        body_key: Key,
+    },
     /// Complete a multi-instance body: aggregate the collected output, cancel any
     /// children still running (an early completion-condition fire), write the
     /// output collection, and take the activity's outgoing flow.
@@ -9203,6 +9214,11 @@ impl Engine {
                 body_key,
                 ..
             }
+            | Step::ActivateMiBatch {
+                instance_key,
+                body_key,
+                ..
+            }
             | Step::CompleteMiBody {
                 instance_key,
                 body_key,
@@ -9793,6 +9809,19 @@ impl Engine {
                 body_key,
                 index,
             } => self.activate_mi_child(instance_key, element_id, body_key, index),
+            Step::ActivateMiBatch {
+                instance_key,
+                element_id,
+                body_key,
+            } => (
+                Vec::new(),
+                vec![Step::ActivateMiChild {
+                    instance_key,
+                    element_id,
+                    body_key,
+                    index: 0,
+                }],
+            ),
             Step::CompleteMiBody {
                 instance_key,
                 body_key,
@@ -11780,25 +11809,16 @@ impl Engine {
             return (events, Vec::new());
         }
 
-        let mut followups = Vec::new();
-        if total == 0 {
-            followups.push(Step::CompleteMiBody {
-                instance_key,
-                body_key,
-            });
-        } else {
-            // Sequential, or parallel: only the first child is queued here; each child's
-            // activation queues its next sibling AFTER its own behaviour
-            // (`activate_mi_child`), reproducing Zeebe's FIFO interleaving
-            // (#1539).
-            followups.push(Step::ActivateMiChild {
+        (
+            events,
+            vec![first_mi_step(
                 instance_key,
                 element_id,
                 body_key,
-                index: 0,
-            });
-        }
-        (events, followups)
+                total,
+                sequential,
+            )],
+        )
     }
 
     /// Fans out a multi-instance body's children (or completes an empty body),
@@ -11808,34 +11828,21 @@ impl Engine {
     /// be deferred behind the body's `start` execution-listener chain (ADR 0037)
     /// and resumed from [`advance_listener`] once it drains.
     fn spawn_multi_instance_children(&self, instance_key: Key, body_key: Key) -> Vec<Step> {
-        let (element_id, total) = match self
+        match self
             .state
             .instances
             .get(&instance_key)
             .and_then(|i| i.multi_instances.get(&body_key))
         {
-            Some(mi) => (mi.element_id.clone(), mi.items.len()),
-            None => return Vec::new(),
-        };
-        let mut followups = Vec::new();
-        if total == 0 {
-            followups.push(Step::CompleteMiBody {
+            Some(mi) => vec![first_mi_step(
                 instance_key,
+                mi.element_id.clone(),
                 body_key,
-            });
-        } else {
-            // Sequential, or parallel: only the first child is queued here; each child's
-            // activation queues its next sibling AFTER its own behaviour
-            // (`activate_mi_child`), reproducing Zeebe's FIFO interleaving
-            // (#1539).
-            followups.push(Step::ActivateMiChild {
-                instance_key,
-                element_id,
-                body_key,
-                index: 0,
-            });
+                mi.items.len(),
+                mi.sequential,
+            )],
+            None => Vec::new(),
         }
-        followups
     }
 
     /// Activates one child of a multi-instance body: instantiates the activity
@@ -22635,4 +22642,38 @@ fn route_condition_failure(
         .unwrap_or_default();
     let err = errors.get(pos).cloned().flatten().unwrap_or_default();
     RoutingFailure::condition(gateway, element_id, expression, &err)
+}
+
+/// The step a multi-instance body queues once it is activated (#1539, #2108):
+/// an empty loop completes the body; a sequential loop activates its first
+/// child directly (Zeebe's `activateChildInstance`); a parallel loop goes
+/// through one batch hop (Zeebe's `ProcessInstanceBatch ACTIVATE`) before its
+/// first child, and each child then queues its next sibling after its own
+/// behaviour (`activate_mi_child`), reproducing Zeebe's FIFO interleaving.
+fn first_mi_step(
+    instance_key: Key,
+    element_id: String,
+    body_key: Key,
+    total: usize,
+    sequential: bool,
+) -> Step {
+    if total == 0 {
+        Step::CompleteMiBody {
+            instance_key,
+            body_key,
+        }
+    } else if sequential {
+        Step::ActivateMiChild {
+            instance_key,
+            element_id,
+            body_key,
+            index: 0,
+        }
+    } else {
+        Step::ActivateMiBatch {
+            instance_key,
+            element_id,
+            body_key,
+        }
+    }
 }
