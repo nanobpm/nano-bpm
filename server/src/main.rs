@@ -16444,8 +16444,9 @@ impl ServerImpl {
     /// Backed by the `correlated_message_subscriptions` read-model history table,
     /// materialised from `MessageCorrelated`/`RemoteMessageCorrelation` events
     /// (and `MessageStartEventCorrelated` for message start events, #1300) for
-    /// instance-scoped subscriptions. Process-definition attributes are resolved by
-    /// joining each correlation's instance to `process_instances`. Honours the Zeebe
+    /// instance-scoped subscriptions. Process-definition attributes come from the
+    /// consumption-time snapshot (`message_correlation_definitions`, #2045), falling
+    /// back to the instance's current definition for legacy rows. Honours the Zeebe
     /// filter, sort and cursor-pagination contract.
     ///
     /// Limitation: only instance-scoped correlations are recorded (message-*start*
@@ -16462,6 +16463,21 @@ impl ServerImpl {
         let instances = self.store.process_instances();
         let by_instance: std::collections::HashMap<u64, &readstore::ProcessInstanceRow> =
             instances.iter().map(|inst| (inst.key, inst)).collect();
+        // The definition each instance ran when it CONSUMED the message
+        // (#2045), snapshotted on the instance's shard. A later migration
+        // never re-attributes a past correlation; the current-instance join
+        // is only the fallback for rows projected before the snapshot existed.
+        let snapshots: std::collections::HashMap<(u64, u64), String> = self
+            .store
+            .message_correlation_definitions()
+            .into_iter()
+            .map(|(m, s, d)| ((m, s), d))
+            .collect();
+        let definitions = self.store.process_definitions();
+        let definition_ids: std::collections::HashMap<String, &str> = definitions
+            .iter()
+            .map(|d| (d.key.to_string(), d.process_id.as_str()))
+            .collect();
 
         struct CorrEntry {
             message_key: u64,
@@ -16489,12 +16505,22 @@ impl ServerImpl {
                 // an empty definition id / key would be malformed Zeebe-parity
                 // output. Surfacing the correlation only once its instance join
                 // resolves keeps the row atomic.
+                // The instance join gates visibility on its own (retention
+                // eviction hides the row) independent of definition attribution.
                 let inst = by_instance.get(&row.instance_key)?;
+                let (process_definition_id, process_definition_key) =
+                    match snapshots.get(&(row.message_key, row.subscription_key)) {
+                        Some(key) => ((*definition_ids.get(key)?).to_owned(), key.clone()),
+                        None => (
+                            inst.process_definition_id.clone(),
+                            inst.process_definition_key.clone(),
+                        ),
+                    };
                 Some(CorrEntry {
                     message_key: row.message_key,
                     subscription_key: row.subscription_key,
-                    process_definition_id: inst.process_definition_id.clone(),
-                    process_definition_key: Some(inst.process_definition_key.clone()),
+                    process_definition_id,
+                    process_definition_key: Some(process_definition_key),
                     process_instance_key: row.instance_key,
                     element_id: row.element_id,
                     element_instance_key: row.element_instance_key,
@@ -40343,6 +40369,172 @@ mod clustered_startup_tests {
         assert!(
             result.items.is_empty(),
             "the correlated subscription is no longer open"
+        );
+    }
+
+    #[tokio::test]
+    async fn correlated_message_subscription_keeps_its_consumption_definition_after_migration() {
+        // #2045: a correlation is reported against the definition the instance
+        // ran when it consumed the message, not the one a later migration of the
+        // still-running instance moved it to.
+        use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as Resp;
+        let server = ServerImpl::default();
+        let shape = |id: &str| {
+            ProcessBuilder::new(id)
+                .start_event("s")
+                .message_intermediate_catch_event("await", "OrderPlaced", "orderId")
+                .service_task("t", "worker")
+                .end_event("e")
+                .connect("s", "await")
+                .connect("await", "t")
+                .connect("t", "e")
+                .build()
+                .expect("valid process")
+        };
+        let mut names = std::collections::HashMap::new();
+        names.insert("waiter".to_string(), "waiter.bpmn".to_string());
+        names.insert("waiter2".to_string(), "waiter2.bpmn".to_string());
+        // Take each definition key from its own deployment result: the
+        // read-model projection is asynchronous, so resolving keys through
+        // `store.process_definitions()` right after deploying races the
+        // exporter.
+        let mut keys = Vec::new();
+        for id in ["waiter", "waiter2"] {
+            let (result, _events) = server
+                .deploy_resources_locally(
+                    vec![shape(id)],
+                    &names,
+                    Vec::new(),
+                    &std::collections::HashMap::new(),
+                    "<default>",
+                )
+                .await
+                .expect("deploy succeeds");
+            let key = result
+                .deployments
+                .iter()
+                .find_map(|m| match &m.process_definition {
+                    nanobpm_gateway_rest::types::Nullable::Present(p) => {
+                        Some(p.process_definition_key.0.clone())
+                    }
+                    nanobpm_gateway_rest::types::Nullable::Null => None,
+                })
+                .expect("deployment reports the process definition");
+            keys.push(key);
+        }
+        let (source_key, target_key) = (keys[0].clone(), keys[1].clone());
+
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("orderId".to_string(), Value::Str("A1".to_string()));
+        let (instance_key, _) = server
+            .create_for_stream(Some("waiter".into()), None, vars)
+            .await
+            .expect("create waiter");
+        let correlate = server
+            .correlate_message_impl(&models::MessageCorrelationRequest {
+                business_id: None,
+                name: "OrderPlaced".to_string(),
+                correlation_key: Some("A1".to_string()),
+                variables: None,
+                tenant_id: None,
+            })
+            .await
+            .expect("correlate returns");
+        assert!(matches!(
+            correlate,
+            apis::message::CorrelateMessageResponse::Status200_TheMessageIsCorrelatedToOneOrMoreProcessInstances(_)
+        ));
+
+        let search = |filter: Option<models::CorrelatedMessageSubscriptionFilter>| {
+            let server = &server;
+            async move {
+                let query = filter.map(|f| models::CorrelatedMessageSubscriptionSearchQuery {
+                    page: None,
+                    sort: None,
+                    filter: Some(f),
+                });
+                let Resp::Status200_TheCorrelatedMessageSubscriptionsSearchResult(result) = server
+                    .search_correlated_message_subscriptions_impl(&query)
+                    .await
+                    .expect("search returns")
+                else {
+                    panic!("expected a 200 result");
+                };
+                result.items
+            }
+        };
+        for _ in 0..200 {
+            if !search(None).await.is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let migrated = server
+            .migrate_process_instance_impl(
+                &models::MigrateProcessInstancePathParams {
+                    process_instance_key: instance_key.to_string(),
+                },
+                &models::ProcessInstanceMigrationInstruction::new(
+                    models::ProcessDefinitionKey(target_key.clone()),
+                    vec![models::MigrateProcessInstanceMappingInstruction {
+                        source_element_id: "t".to_string(),
+                        target_element_id: "t".to_string(),
+                    }],
+                ),
+            )
+            .await
+            .expect("migrate returns");
+        assert!(
+            matches!(
+                migrated,
+                apis::process_instance::MigrateProcessInstanceResponse::Status204_TheProcessInstanceIsMigrated
+            ),
+            "the instance migrates"
+        );
+        for _ in 0..200 {
+            if server
+                .store
+                .process_instance(instance_key)
+                .is_some_and(|i| i.process_definition_key == target_key)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            server
+                .store
+                .process_instance(instance_key)
+                .map(|i| i.process_definition_key),
+            Some(target_key.clone()),
+            "the migration is projected"
+        );
+
+        let items = search(None).await;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].process_definition_id, "waiter");
+        assert_eq!(items[0].process_definition_key.0, source_key);
+        let by_source = search(Some(models::CorrelatedMessageSubscriptionFilter {
+            process_definition_id: Some(models::StringFilterProperty::String("waiter".to_string())),
+            ..models::CorrelatedMessageSubscriptionFilter::new()
+        }))
+        .await;
+        assert_eq!(
+            by_source.len(),
+            1,
+            "found by the consumption-time definition"
+        );
+        let by_target = search(Some(models::CorrelatedMessageSubscriptionFilter {
+            process_definition_id: Some(models::StringFilterProperty::String(
+                "waiter2".to_string(),
+            )),
+            ..models::CorrelatedMessageSubscriptionFilter::new()
+        }))
+        .await;
+        assert!(
+            by_target.is_empty(),
+            "not re-attributed to the migration target"
         );
     }
 
