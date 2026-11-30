@@ -76,7 +76,7 @@ async function checkVariant(label, glueSpecifier, wasmSpecifier) {
     [
       "updateAgentInstance(unknown agent)",
       "update agent instance error",
-      () => engine.updateAgentInstance("424242", JSON.stringify({ elementInstanceKey: "1", jobKey: "2", jobLease: "lease" })),
+      () => engine.updateAgentInstance("424242", JSON.stringify({ elementInstanceKey: "1", jobKey: "2", jobLeaseToken: "lease" })),
     ],
   ]) {
     checkProblem(`${label}: ${call}`, rejection(fn), {
