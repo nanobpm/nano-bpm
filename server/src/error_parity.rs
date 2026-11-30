@@ -52,8 +52,16 @@ pub(crate) const PROBLEM_JSON: &str = "application/problem+json";
 
 /// Wraps `router` with [`guard`]. The single wiring point used by `main` and
 /// by the tests, so the tests exercise the production composition.
+///
+/// The router gets an explicit 404 fallback *before* the layer, so the layered
+/// fallback is a custom one. Axum's `merge` keeps a custom fallback over the
+/// other router's default, but replaces a layered *default* fallback with the
+/// other's unlayered default — so without this, any router merged afterwards
+/// (console, cluster, MCP) silently drops the problem-detail fallback.
 pub(crate) fn layer<S: Clone + Send + Sync + 'static>(router: axum::Router<S>) -> axum::Router<S> {
-    router.layer(axum::middleware::from_fn(guard))
+    router
+        .fallback(|| async { StatusCode::NOT_FOUND })
+        .layer(axum::middleware::from_fn(guard))
 }
 
 /// `oneOf` request bodies whose "no variant matched" rejection Camunda answers
@@ -179,6 +187,25 @@ fn strip_type_names(text: &str) -> String {
         out.push(rust_type_to_json(word));
     }
     out.join(" ")
+}
+
+/// Whether `text` leaks extractor / Rust text: a [`LEAK_MARKERS`] entry, or a
+/// bare Rust primitive name in a serde expectation (`expected i32`), detected
+/// with the same mapping [`rust_type_to_json`] uses to rewrite it.
+pub(crate) fn leaks(text: &str) -> bool {
+    if LEAK_MARKERS.iter().any(|m| text.contains(m)) {
+        return true;
+    }
+    let mut words = text.split_whitespace();
+    while let Some(word) = words.next() {
+        if word == "expected"
+            && let Some(next) = words.clone().next()
+            && rust_type_to_json(next) != next
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn rust_type_to_json(word: &str) -> &str {
@@ -433,9 +460,9 @@ async fn json_error_to_problem(res: Response, method: &Method, path: &str) -> Re
 /// by a generic message, so no marker can survive.
 fn scrub_leaks(value: &mut serde_json::Value) {
     match value {
-        serde_json::Value::String(s) if LEAK_MARKERS.iter().any(|m| s.contains(m)) => {
+        serde_json::Value::String(s) if leaks(s) => {
             let clean = sanitize_detail(s);
-            *s = if LEAK_MARKERS.iter().any(|m| clean.contains(m)) {
+            *s = if leaks(&clean) {
                 "The request could not be processed.".to_string()
             } else {
                 clean
@@ -484,7 +511,7 @@ async fn scrub_problem(res: Response, path: &str) -> Response {
     };
     let mut changed = false;
     if let Some(detail) = problem.get("detail").and_then(|d| d.as_str())
-        && LEAK_MARKERS.iter().any(|m| detail.contains(m))
+        && leaks(detail)
     {
         let clean = sanitize_detail(detail);
         problem.insert("detail".into(), clean.into());

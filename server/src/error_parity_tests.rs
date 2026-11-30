@@ -440,3 +440,127 @@ async fn plain_json_error_extensions_never_leak_extractor_text() {
     assert_eq!(p["detail"], "No x provided.");
     assert_eq!(p["nested"]["list"][1], "ok");
 }
+
+#[tokio::test]
+async fn unknown_route_stays_a_problem_detail_after_later_merges() {
+    // Regression: axum's `merge` replaced the layered default fallback with
+    // the merged router's unlayered default, so with the (default-on) MCP,
+    // console or cluster routers merged after `layer`, an unknown `/v2`
+    // route answered an empty 404.
+    let app: Router = layer(Router::new().route("/v2/a", post(|| async { "a" })))
+        .merge(Router::new().route("/mcp/x", post(|| async { "x" })))
+        .merge(Router::new().route("/console/y", post(|| async { "y" })));
+    let a = send(&app, Method::GET, "/v2/no-such-thing", None, Body::empty()).await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND);
+    assert_eq!(problem(&a)["title"], "NOT_FOUND");
+    // The merged routes still answer.
+    let a = send(&app, Method::POST, "/mcp/x", None, Body::empty()).await;
+    assert_eq!(a.status, StatusCode::OK);
+}
+
+#[test]
+fn bare_primitive_expectations_are_leaks() {
+    for raw in [
+        "invalid type: string \"x\", expected i32",
+        "invalid type: string \"x\", expected u8 at line 1 column 3",
+        "invalid type: integer `1`, expected bool",
+        "invalid type: integer `1`, expected String",
+        "invalid type: map, expected f64.",
+    ] {
+        assert!(leaks(raw), "not detected: {raw}");
+        let clean = sanitize_detail(raw);
+        assert!(!leaks(&clean), "still leaky: {clean}");
+    }
+    // Plain prose naming a type-like word is not a leak.
+    assert!(!leaks("The expected value was not found."));
+    assert!(!leaks("bool flags are fine"));
+}
+
+const PRIMITIVES: &[&str] = &[
+    "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize", "f32", "f64", "bool",
+    "String", "str",
+];
+
+fn has_bare_primitive(text: &str) -> bool {
+    text.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| PRIMITIVES.contains(&w))
+}
+
+#[tokio::test]
+async fn bare_primitive_names_are_scrubbed_from_problems_and_extensions() {
+    let router: Router = layer(
+        Router::new()
+            .route(
+                "/v2/problem",
+                post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        [("content-type", PROBLEM_JSON)],
+                        r#"{"type":"about:blank","title":"INVALID_ARGUMENT","status":400,"detail":"invalid type: string \"x\", expected i32","instance":"/v2/problem"}"#,
+                    )
+                }),
+            )
+            .route(
+                "/v2/plain",
+                post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        [("content-type", "application/json")],
+                        r#"{"message":"invalid type: string \"x\", expected u16","extra":"invalid type: map, expected bool"}"#,
+                    )
+                }),
+            ),
+    );
+    for path in ["/v2/problem", "/v2/plain"] {
+        let a = send(&router, Method::POST, path, None, Body::empty()).await;
+        assert_eq!(a.status, StatusCode::BAD_REQUEST);
+        let _ = problem(&a);
+        assert!(!has_bare_primitive(&a.body), "leaked primitive: {}", a.body);
+    }
+}
+
+#[tokio::test]
+async fn duplicate_resource_409_is_already_exists_and_wrong_state_is_invalid_state() {
+    // Regression: titles derived from status alone turned a duplicate create
+    // into `INVALID_STATE`; the producing handler sets `ALREADY_EXISTS`.
+    let app = app();
+    let body = r#"{"name":"dup","value":{"a":1}}"#;
+    for path in [
+        "/v2/cluster-variables/global",
+        "/v2/cluster-variables/tenants/tenant-a",
+    ] {
+        let first = send(
+            &app,
+            Method::POST,
+            path,
+            Some("application/json"),
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(first.status, StatusCode::OK, "{}", first.body);
+        let dup = send(
+            &app,
+            Method::POST,
+            path,
+            Some("application/json"),
+            Body::from(body),
+        )
+        .await;
+        assert_eq!(dup.status, StatusCode::CONFLICT, "{}", dup.body);
+        assert_eq!(problem(&dup)["title"], "ALREADY_EXISTS", "{path}");
+    }
+    // A wrong-state rejection with a free-text title keeps the status
+    // fallback: `INVALID_STATE`.
+    let router: Router = layer(Router::new().route(
+        "/v2/state",
+        post(|| async {
+            (
+                StatusCode::CONFLICT,
+                [("content-type", PROBLEM_JSON)],
+                r#"{"type":"about:blank","title":"Job in wrong state","status":409,"detail":"d","instance":"/v2/state"}"#,
+            )
+        }),
+    ));
+    let a = send(&router, Method::POST, "/v2/state", None, Body::empty()).await;
+    assert_eq!(problem(&a)["title"], "INVALID_STATE");
+}

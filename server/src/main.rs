@@ -1007,7 +1007,7 @@ impl ServerImpl {
             )),
             Err((409, _)) => Ok(Resp::Status409_AClusterVariableWithThisNameAlreadyExists(
                 problem(
-                    "Cluster variable already exists",
+                    "ALREADY_EXISTS",
                     409,
                     format!(
                         "A global cluster variable named '{}' already exists.",
@@ -1048,7 +1048,7 @@ impl ServerImpl {
             Err((409, _)) => Ok(
                 Resp::Status409_AClusterVariableWithThisNameAlreadyExistsForTheGivenTenant(
                     problem(
-                        "Cluster variable already exists",
+                        "ALREADY_EXISTS",
                         409,
                         format!(
                             "A cluster variable named '{}' already exists for tenant '{tenant}'.",
@@ -27630,7 +27630,14 @@ fn agent_create_http_error(
     detail: String,
 ) -> apis::agent_instance::CreateAgentInstanceResponse {
     use apis::agent_instance::CreateAgentInstanceResponse as Resp;
-    let problem = problem("Agent instance creation rejected", status, detail);
+    // A 409 here is a duplicate resource: Camunda's `ALREADY_EXISTS`, not the
+    // status-derived `INVALID_STATE` (#1799).
+    let title = if status == 409 {
+        "ALREADY_EXISTS"
+    } else {
+        "Agent instance creation rejected"
+    };
+    let problem = problem(title, status, detail);
     match status {
         400 => Resp::Status400_TheProvidedDataIsNotValid(problem),
         404 => {
