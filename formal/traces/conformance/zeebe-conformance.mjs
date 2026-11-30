@@ -48,7 +48,7 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 import { enumerateGraphs, exploreOrders, scenariosFor } from '../../corpus/enumerate.mjs'
-import { bpmnFor, loadGraphs, tlaFor } from '../../corpus/generate.mjs'
+import { bpmnFor, loadGraphs, messageName, tlaFor } from '../../corpus/generate.mjs'
 import { readSpec, resolveBound, runTlc, pool, tlaJar } from '../../corpus/exhaustive.mjs'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
@@ -218,9 +218,50 @@ export function stepMilestones (graph, records) {
   return out
 }
 
-/** The whole captured trace as `{ trace, steps }` (steps: per-step milestones). */
-export function traceMilestones (graph, golden) {
-  const steps = golden.steps.map((s) => stepMilestones(graph, s.records))
+/**
+ * The COMMAND EVIDENCE of one capture-script step (#1970): the milestone the
+ * model action that command drives must emit, so a capture that recorded the
+ * command but lost its continuation (no outgoing flow) is rejected instead of
+ * projecting to a create-only prefix the model accepts at rest.
+ *
+ *   completeJob <t>          -> "complete:<t>"  (ZeebeTokenFlow!CompleteTask(t))
+ *   publishMessage <catch c> -> "correlate:<c>" (ZeebeTokenFlow!CorrelateEvent(_, g), Tgt[g] = c)
+ *   createInstance / updateVariables -> null (no command action: Init / silent)
+ */
+export function commandEvidence (graph, step) {
+  if (step.op === 'createInstance' || step.op === 'updateVariables') return null
+  if (step.op === 'completeJob') {
+    if (graph.nodes[step.jobType] !== 'task') throw new Error(`completeJob of job type ${step.jobType} matches no task of graph ${graph.id}`)
+    return `complete:${step.jobType}`
+  }
+  if (step.op === 'publishMessage') {
+    const c = Object.keys(graph.nodes).find((n) => graph.nodes[n] === 'msg' && messageName(graph.id, n) === step.name)
+    if (c === undefined) throw new Error(`publishMessage ${step.name} matches no catch event of graph ${graph.id}`)
+    return `correlate:${c}`
+  }
+  throw new Error(`capture step op ${step.op} has no spec action (graph ${graph.id})`)
+}
+
+/**
+ * The whole captured trace as `{ trace, steps }` (steps: per-step milestones).
+ * Each step's milestones are LED by the evidence of the command that drove it
+ * (`commandEvidence`, from the capture `script` — not from the records, which
+ * are what may be lost), so TLC must match that command's action at exactly
+ * this step boundary with everything the step's records show after it, and
+ * the model must settle (the next command action requires `Settled`) before
+ * the next boundary. The golden must carry exactly the script's steps.
+ */
+export function traceMilestones (graph, golden, script) {
+  if (!script) throw new Error('traceMilestones needs the capture script (command evidence, #1970)')
+  if (golden.steps.length !== script.steps.length) {
+    throw new Error(`captured trace has ${golden.steps.length} step(s), its script ${script.steps.length}: a command was lost or invented`)
+  }
+  const steps = golden.steps.map((s, i) => {
+    const cmd = script.steps[i]
+    if (s.op !== undefined && s.op !== cmd.op) throw new Error(`captured step ${i} is ${s.op}, its script step is ${cmd.op}`)
+    const ev = commandEvidence(graph, cmd)
+    return [...(ev ? [ev] : []), ...stepMilestones(graph, s.records)]
+  })
   return { trace: steps.flat(), steps }
 }
 
@@ -455,7 +496,7 @@ async function main (argv) {
   let checked = 0
   await pool(cases, args.jobs, async (c) => {
     const golden = JSON.parse(fs.readFileSync(path.join(root, 'goldens', `${c.name}.trace.json`), 'utf8'))
-    const { trace, steps } = traceMilestones(c.graph, golden)
+    const { trace, steps } = traceMilestones(c.graph, golden, c.script)
     for (const d of observedDecisions(c.graph, steps)) byGraph.get(c.graph.id).observed.add(d)
     const v = await validateTrace(ctx, c.name, c.graph, trace)
     checked++

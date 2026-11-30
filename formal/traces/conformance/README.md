@@ -69,8 +69,8 @@ records that action emits (`stepMilestones` projects the records onto the same l
 | `DrainVia(f, S)` into a join that defers     | nothing (silent)                         | nothing (the activation command is rejected, no event)          |
 | `DrainVia(f, S)` into a non-join gateway    | `flow:<g>` for `g ∈ S`                   | `SEQUENCE_FLOW_TAKEN` of each chosen outflow                    |
 | `DrainVia(f, S)` into an end event           | nothing (silent)                         | end-event lifecycle (dropped, see below)                        |
-| `CompleteTask(t)`                           | `flow:<g>` for `g ∈ Out(t)`              | `SEQUENCE_FLOW_TAKEN` after the job completes                   |
-| `CorrelateEvent(n, g)`                      | nothing (silent)                         | the catch event is activated directly; no flow is taken         |
+| `CompleteTask(t)`                           | `complete:<t>` + `flow:<g>` for `g ∈ Out(t)` | the `completeJob` command (evidence) + `SEQUENCE_FLOW_TAKEN` after the job completes |
+| `CorrelateEvent(n, g)`                      | `correlate:<Tgt[g]>`                     | the `publishMessage` command (evidence); the catch is activated directly, no flow is taken |
 | `CompleteInstance`                          | `done`                                   | `ELEMENT_COMPLETED` of the `PROCESS`                            |
 
 **What is dropped, and why that is sound.** The projection keeps only
@@ -88,6 +88,16 @@ check *weaker*, never wrong: link A proves "every observed projected trace is a
 behaviour of the model". It doesn't claim the model predicts the dropped
 records. Those are compared record-for-record by the differential harness
 (`formal/traces`, `engine-core/tests/zeebe_traces.rs`).
+
+**Command evidence (#1970).** `complete:<t>` / `correlate:<c>` are not
+exporter records: `traceMilestones` derives them from the capture *script*
+(`commandEvidence`) and puts each at the head of its captured step. So every
+client command must be matched by its model action, with its continuation
+(outgoing flows), at its own step boundary, and the model must be `Settled`
+before the next command (`CompleteTask` / `CorrelateEvent` require it). A
+capture that recorded a command but lost its continuation used to project to a
+shorter prefix the model accepts at rest; it is now rejected. The golden must
+carry exactly the script's steps, in order, or the runner errors.
 
 Order inside one action's label is not checked (`Match` compares sets), because
 Zeebe writes one command's follow-up records contiguously in an order the model

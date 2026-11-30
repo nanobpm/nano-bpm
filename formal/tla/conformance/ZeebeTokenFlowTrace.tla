@@ -24,6 +24,13 @@
 (*   | "fire:<j>"     | ELEMENT_ACTIVATED of a join gateway              |  *)
 (*   | "defer:<j>"    | (unobservable: a join arrival that waits)        |  *)
 (*   | "done"         | ELEMENT_COMPLETED of the process instance        |  *)
+(*   | "complete:<t>" | the completeJob command of task t (evidence)     |  *)
+(*   | "correlate:<c>"| the publishMessage correlating catch c (evidence)|  *)
+(*                                                                         *)
+(* The two evidence milestones (#1970) come from the capture SCRIPT, not the *)
+(* records: they make every client command's model action (and its outgoing *)
+(* flows) mandatory at its step boundary, so a capture that lost a command's *)
+(* continuation cannot pass as a shorter behaviour the model accepts at rest.*)
 (*                                                                         *)
 (* A step consumes the next |E| trace entries, which must equal its emitted  *)
 (* set E (order WITHIN one step is free: Zeebe writes one command's records  *)
@@ -104,9 +111,10 @@ TraceNext ==
          /\ Z!DrainVia(f, S)
          /\ Match(DrainEmits(f, S))
          /\ Decide(DrainDecision(f))
-    \/ \E t \in Z!Tasks : Z!CompleteTask(t) /\ Match({"flow:" \o g : g \in Z!Out(t)})
+    \/ \E t \in Z!Tasks : Z!CompleteTask(t)
+         /\ Match({"complete:" \o t} \cup {"flow:" \o g : g \in Z!Out(t)})
     \/ \E n \in Z!EvtGateways : \E g \in Z!Out(n) :
-         Z!CorrelateEvent(n, g) /\ Match({})
+         Z!CorrelateEvent(n, g) /\ Match({"correlate:" \o Z!Target(g)})
     \/ Z!CompleteInstance /\ Match({"done"})
 
 \* Where Zeebe's trace ENDS, the model must be at rest too: settled (no

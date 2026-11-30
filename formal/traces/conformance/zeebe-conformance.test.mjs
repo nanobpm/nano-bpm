@@ -18,7 +18,7 @@ import { loadGraphs } from '../../corpus/generate.mjs'
 import { readSpec, tlaJar } from '../../corpus/exhaustive.mjs'
 import {
   acceptanceFromLog, captureScript, casesFor, decisionsFromLog, inSpecVocabulary, isCyclic,
-  checkCapturedPins, checkPin, modelDecisions, reproCommand, observedDecisions, parseArgs, pinnedSha, signatureOf, stepMilestones, traceMilestones,
+  checkCapturedPins, checkPin, commandEvidence, modelDecisions, reproCommand, observedDecisions, parseArgs, pinnedSha, signatureOf, stepMilestones, traceMilestones,
   validateTrace
 } from './zeebe-conformance.mjs'
 
@@ -131,7 +131,8 @@ test('join decisions observed: each arrival fires or defers within its step', ()
   assert.deepEqual([...observedDecisions(g, [['flow:f4', 'flow:f5', 'fire:P2']])].sort(), ['defer:P2', 'fire:P2'])
   // One arrival per step: defer, then fire.
   assert.deepEqual([...observedDecisions(g, [['flow:f4'], ['flow:f5', 'fire:P2']])].sort(), ['defer:P2', 'fire:P2'])
-  const { trace, steps } = traceMilestones(g, { steps: [{ records: [pi('SEQUENCE_FLOW_TAKEN', 'f1')] }, { records: [] }] })
+  const script = { steps: [{ op: 'createInstance' }, { op: 'updateVariables', variables: {} }] }
+  const { trace, steps } = traceMilestones(g, { steps: [{ records: [pi('SEQUENCE_FLOW_TAKEN', 'f1')] }, { records: [] }] }, script)
   assert.deepEqual(trace, ['flow:f1'])
   assert.equal(steps.length, 2)
 })
@@ -161,10 +162,10 @@ test('TLC accepts a real Zeebe trace and rejects a reordered or truncated one', 
   const c = ctx()
   const g = graph('ParallelDiamond')
   // Captured from the pinned Zeebe (ParallelDiamond, completing B then A).
-  const trace = ['flow:f1', 'flow:f3', 'flow:f2', 'act:B', 'act:A', 'flow:f4', 'flow:f5', 'fire:P2', 'flow:f6', 'done']
+  const trace = ['flow:f1', 'flow:f3', 'flow:f2', 'act:B', 'act:A', 'complete:B', 'flow:f5', 'complete:A', 'flow:f4', 'fire:P2', 'flow:f6', 'done']
   assert.deepEqual(await validateTrace(c, 'pd', g, trace), { ok: true })
   // The join activated before its second arrival: not a behaviour.
-  const early = ['flow:f1', 'flow:f3', 'flow:f2', 'act:B', 'act:A', 'fire:P2', 'flow:f4', 'flow:f5', 'flow:f6', 'done']
+  const early = ['flow:f1', 'flow:f3', 'flow:f2', 'act:B', 'act:A', 'fire:P2', 'complete:B', 'flow:f5', 'complete:A', 'flow:f4', 'flow:f6', 'done']
   const r = await validateTrace(c, 'early', g, early)
   assert.equal(r.ok, false)
   assert.equal(r.matched, 5)
@@ -191,9 +192,9 @@ test('an event-based gateway takes NO flow to the triggered catch (Zeebe, #1962)
   const c = ctx()
   // The exact milestones the pinned Zeebe exported correlating M1: the catch
   // event is activated directly, no SEQUENCE_FLOW_TAKEN for f2.
-  assert.deepEqual(await validateTrace(c, 'evt', EVT, ['flow:f1', 'act:G1', 'flow:f3', 'done']), { ok: true })
+  assert.deepEqual(await validateTrace(c, 'evt', EVT, ['flow:f1', 'act:G1', 'correlate:M1', 'flow:f3', 'done']), { ok: true })
   // Red: the shape the model claimed before #1962 (taking the gateway flow).
-  assert.equal((await validateTrace(c, 'evt-old', EVT, ['flow:f1', 'act:G1', 'flow:f2', 'flow:f3', 'done'])).ok, false)
+  assert.equal((await validateTrace(c, 'evt-old', EVT, ['flow:f1', 'act:G1', 'correlate:M1', 'flow:f2', 'flow:f3', 'done'])).ok, false)
 })
 
 test('a trace that violates the join rule is REJECTED by TLC (#1964)', async () => {
@@ -201,17 +202,71 @@ test('a trace that violates the join rule is REJECTED by TLC (#1964)', async () 
   const g = graph('ParallelDiamond') // P2 joins f4, f5; out f6
   const head = ['flow:f1', 'flow:f3', 'flow:f2', 'act:B', 'act:A']
   // Green control: two arrivals, one fire (arrivals - fires = 1 defer).
-  assert.deepEqual(await validateTrace(c, 'join-ok', g, [...head, 'flow:f4', 'flow:f5', 'fire:P2', 'flow:f6', 'done']), { ok: true })
+  assert.deepEqual(await validateTrace(c, 'join-ok', g, [...head, 'complete:B', 'flow:f5', 'complete:A', 'flow:f4', 'fire:P2', 'flow:f6', 'done']), { ok: true })
   // The parallel join fires on ONE arrival (the other never taken).
-  const one = await validateTrace(c, 'join-one', g, [...head, 'flow:f4', 'fire:P2', 'flow:f6', 'done'])
+  const one = await validateTrace(c, 'join-one', g, [...head, 'complete:A', 'flow:f4', 'fire:P2', 'flow:f6', 'done'])
   assert.equal(one.ok, false)
   assert.equal(one.unmatched, 'fire:P2')
   // More fires than arrivals: two arrivals, two fires (zero inferred defers).
-  const twice = await validateTrace(c, 'join-twice', g, [...head, 'flow:f4', 'flow:f5', 'fire:P2', 'flow:f6', 'fire:P2', 'flow:f6', 'done'])
+  const twice = await validateTrace(c, 'join-twice', g, [...head, 'complete:B', 'flow:f5', 'complete:A', 'flow:f4', 'fire:P2', 'flow:f6', 'fire:P2', 'flow:f6', 'done'])
   assert.equal(twice.ok, false)
   // The inference counts this as fire-only, which is why it is never used to
   // ACCEPT a trace: soundness (TLC) rejects it first.
   assert.deepEqual([...observedDecisions(g, [['flow:f4', 'flow:f5', 'fire:P2', 'fire:P2']])], ['fire:P2'])
+})
+
+// #1970: a capture that recorded a command but lost its continuation.
+const PD_SCRIPT = { steps: [{ op: 'createInstance' }, { op: 'completeJob', jobType: 'B' }, { op: 'completeJob', jobType: 'A' }] }
+const PD_CREATE = [pi('ELEMENT_ACTIVATED', 'ParallelDiamond', 'PROCESS'), pi('SEQUENCE_FLOW_TAKEN', 'f1'), pi('SEQUENCE_FLOW_TAKEN', 'f3'), pi('SEQUENCE_FLOW_TAKEN', 'f2'), pi('ELEMENT_ACTIVATED', 'B', 'SERVICE_TASK'), pi('ELEMENT_ACTIVATED', 'A', 'SERVICE_TASK')]
+
+test('command evidence: each script command names the model action it drives (#1970)', () => {
+  const g = graph('ParallelDiamond')
+  assert.equal(commandEvidence(g, { op: 'createInstance' }), null)
+  assert.equal(commandEvidence(g, { op: 'updateVariables', variables: {} }), null)
+  assert.equal(commandEvidence(g, { op: 'completeJob', jobType: 'A' }), 'complete:A')
+  assert.throws(() => commandEvidence(g, { op: 'completeJob', jobType: 'Ghost' }), /matches no task/)
+  assert.equal(commandEvidence(EVT, { op: 'publishMessage', name: 'EvtChoice_M2', correlationKey: 'k' }), 'correlate:M2')
+  assert.throws(() => commandEvidence(EVT, { op: 'publishMessage', name: 'nope' }), /matches no catch event/)
+  assert.throws(() => commandEvidence(g, { op: 'advanceTime' }), /no spec action/)
+  // The golden must carry exactly the script's commands.
+  assert.throws(() => traceMilestones(g, { steps: [{ records: PD_CREATE }] }, PD_SCRIPT), /a command was lost or invented/)
+  assert.throws(() => traceMilestones(g, { steps: [{ op: 'createInstance', records: [] }, { op: 'publishMessage', records: [] }, { op: 'completeJob', records: [] }] }, PD_SCRIPT), /captured step 1 is publishMessage/)
+  assert.throws(() => traceMilestones(g, { steps: [] }), /needs the capture script/)
+})
+
+test('a capture that lost a completed task\'s continuation is REJECTED (#1970)', async () => {
+  const c = ctx()
+  const g = graph('ParallelDiamond')
+  // Both completions recorded, but neither took its outgoing flow (the records
+  // were lost). Without command evidence this projected to the create-only
+  // prefix, which the model accepts at rest (A and B waiting).
+  const lost = { steps: [{ op: 'createInstance', records: PD_CREATE }, { op: 'completeJob', records: [] }, { op: 'completeJob', records: [] }] }
+  const { trace } = traceMilestones(g, lost, PD_SCRIPT)
+  assert.deepEqual(trace, ['flow:f1', 'flow:f3', 'flow:f2', 'act:B', 'act:A', 'complete:B', 'complete:A'])
+  const r = await validateTrace(c, 'pd-lost', g, trace)
+  assert.equal(r.ok, false)
+  // complete:B is a valid first entry of B's step; the missing flow:f5 means
+  // the next entry (A's command) is the first the model cannot produce.
+  assert.equal(r.matched, 6)
+  assert.match(r.unmatched, /^complete:A/)
+  // Red without the evidence: the bare record projection IS accepted.
+  assert.deepEqual(await validateTrace(c, 'pd-lost-bare', g, trace.filter((m) => !m.startsWith('complete:'))), { ok: true })
+  // Only ONE continuation lost (B's flow): still rejected.
+  const one = { steps: [{ op: 'createInstance', records: PD_CREATE }, { op: 'completeJob', records: [] }, { op: 'completeJob', records: [pi('SEQUENCE_FLOW_TAKEN', 'f4')] }] }
+  assert.equal((await validateTrace(c, 'pd-lost-one', g, traceMilestones(g, one, PD_SCRIPT).trace)).ok, false)
+  // Green: the full capture with its continuations is accepted.
+  const full = { steps: [{ op: 'createInstance', records: PD_CREATE }, { op: 'completeJob', records: [pi('SEQUENCE_FLOW_TAKEN', 'f5')] }, { op: 'completeJob', records: [pi('SEQUENCE_FLOW_TAKEN', 'f4'), pi('ELEMENT_ACTIVATED', 'P2', 'PARALLEL_GATEWAY'), pi('SEQUENCE_FLOW_TAKEN', 'f6'), pi('ELEMENT_COMPLETED', 'ParallelDiamond', 'PROCESS')] }] }
+  assert.deepEqual(await validateTrace(c, 'pd-full', g, traceMilestones(g, full, PD_SCRIPT).trace), { ok: true })
+  // A step's continuation attributed to a LATER step crosses a command boundary: rejected.
+  const shifted = { steps: [{ op: 'createInstance', records: PD_CREATE }, { op: 'completeJob', records: [] }, { op: 'completeJob', records: [pi('SEQUENCE_FLOW_TAKEN', 'f5'), ...full.steps[2].records] }] }
+  assert.equal((await validateTrace(c, 'pd-shift', g, traceMilestones(g, shifted, PD_SCRIPT).trace)).ok, false)
+})
+
+test('a correlation that lost its continuation is REJECTED (#1970)', async () => {
+  const c = ctx()
+  assert.equal((await validateTrace(c, 'evt-lost', EVT, ['flow:f1', 'act:G1', 'correlate:M1'])).ok, false)
+  // Wrong catch: evidence for M2 but the M1 path was taken.
+  assert.equal((await validateTrace(c, 'evt-wrong', EVT, ['flow:f1', 'act:G1', 'correlate:M2', 'flow:f3', 'done'])).ok, false)
 })
 
 test('the unconstrained model enumerates both join decisions of a diamond', async () => {
