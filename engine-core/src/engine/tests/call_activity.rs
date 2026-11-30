@@ -2302,9 +2302,8 @@ fn multi_instance_call_activity_child_output_mapping_propagates_to_siblings() {
             vars(&[("result", Value::Int(86))]),
         ))
         .unwrap();
-    // The second child's mapping propagates as it completes. (The body's own
-    // completion later re-applies the activity mapping at body level, a
-    // separate divergence tracked in #1999, so assert on the event stream.)
+    // The second child's mapping propagates as it completes (asserted on the
+    // event stream; the body itself never re-applies the mapping, #1999).
     assert!(
         evs.iter().any(|e| matches!(
             e,

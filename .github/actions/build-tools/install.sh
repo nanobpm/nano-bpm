@@ -26,10 +26,16 @@ retry() {
 
 # The ONLY apt invocation in CI: retries per fetch, plus bounded backoff.
 apt_install() {
+  # Only the distro archive is visible to apt (apt-sources.sh, #2086): a broken
+  # preinstalled third-party repo must not fail the update.
+  local parts
+  parts=$(mktemp -d)
+  "$(dirname "${BASH_SOURCE[0]}")/apt-sources.sh" /etc/apt/sources.list.d "$parts"
+  local scope=(-o "Dir::Etc::SourceParts=$parts" -o "Dir::Etc::SourceList=/dev/null")
   # Error-Mode=any: a failed index fetch (e.g. DNS) fails `update`, so the
   # bounded retry actually re-runs it instead of installing from stale indexes.
-  retry 4 sudo apt-get -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
-  retry 4 sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends "$@"
+  retry 4 sudo apt-get "${scope[@]}" -o Acquire::Retries=5 -o APT::Update::Error-Mode=any update
+  retry 4 sudo apt-get "${scope[@]}" -o Acquire::Retries=5 install -y --no-install-recommends "$@"
 }
 
 # Release archives are kept in an Actions-cached dir (action.yml), so a warm

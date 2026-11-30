@@ -43,6 +43,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use nano_server_raft::raft::{FIRST_REGISTRATION_LOG, FIRST_TICK_LOG, HOLD_REGISTRATION_ENV};
+
 const NODES: usize = 3;
 const PARTITIONS: u64 = 3;
 
@@ -174,6 +176,10 @@ impl Cluster {
             .env("NANOBPMN_RF", NODES.to_string())
             .env("NANOBPMN_PARTITIONS", PARTITIONS.to_string())
             .env("NANOBPMN_RAFT", "1")
+            // #2116: hold Raft bootstrap until the first clock tick, so the
+            // empty-registry tick window is exercised deterministically.
+            // Previous-release binaries ignore it.
+            .env(HOLD_REGISTRATION_ENV, "1")
             .env("PORT", m.port.to_string())
             // Journal snapshots only when the harness forces one through
             // `POST /debug/journal-snapshot` (#2058), so the snapshot a restart
@@ -366,6 +372,14 @@ fn create_instances(c: &Cluster, via: usize, n: usize) -> Vec<String> {
 /// silently shrinking it to two replicas. (A local miss may be forwarded to a
 /// peer, so per-member replication is proven separately on the raw Raft logs
 /// by `assert_latch_ordering`.)
+///
+/// One exception, for OLD-binary members only (#2130): released builds route a
+/// by-key read to the partition's current Raft LEADER, but only the partition's
+/// static owner projects it into a read model, so while a non-owner leads the
+/// partition an old non-owner member answers a false 404. The fixed build routes
+/// reads to the owner. Through an old member, a key whose partition is led by a
+/// non-owner is therefore not asserted; every new member and the owner still
+/// serve it.
 fn assert_visible_everywhere(c: &mut Cluster, keys: &[String]) {
     for id in 0..NODES {
         assert!(
@@ -373,14 +387,27 @@ fn assert_visible_everywhere(c: &mut Cluster, keys: &[String]) {
             "node {id} exited unexpectedly\n{}",
             tail(&c.all_logs())
         );
+        let old = c.members[id].child.as_ref().map(|x| x.1) == Some(Bin::Old);
         for key in keys {
             let port = c.port(id);
             let path = format!("/v2/process-instances/{key}");
+            let partition = key.parse::<u64>().map(nanobpmn_engine_core::partition_of);
             let mut last = None;
             wait_for(
                 &format!("instance {key} on node {id}"),
                 Duration::from_secs(60),
                 || {
+                    if old
+                        && let Ok(p) = partition
+                        && p as usize % NODES != id
+                        && raft_status(c, id).is_some_and(|s| {
+                            s.get(p as usize).is_some_and(|&(leader, _)| {
+                                leader >= 0 && leader != (p as usize % NODES) as i128
+                            })
+                        })
+                    {
+                        return true;
+                    }
                     last = request(port, "GET", &path, None);
                     match &last {
                         Some((200, body)) => serde_json::from_str::<serde_json::Value>(body)
@@ -392,6 +419,24 @@ fn assert_visible_everywhere(c: &mut Cluster, keys: &[String]) {
             );
         }
     }
+}
+
+/// Waits until every member reports a known leader on every partition.
+/// `/v2/topology` answers before a member's raft groups exist (each forming
+/// member waits out a settle grace first), so `wait_ready` alone lets the
+/// harness kill node 0 before it has formed partition 0 — leaving no group
+/// its peers could re-elect in.
+fn wait_all_partitions_led(c: &Cluster) {
+    wait_for(
+        "every member to see a leader on every partition",
+        Duration::from_secs(90),
+        || {
+            (0..NODES).all(|j| {
+                raft_status(c, j).is_some_and(|s| s.iter().all(|&(leader, _)| leader >= 0))
+            })
+        },
+        c,
+    );
 }
 
 fn wait_ready(c: &Cluster, id: usize) {
@@ -585,6 +630,71 @@ fn kill_and_await_reelection(c: &mut Cluster, id: usize) {
         },
         c,
     );
+}
+
+/// Checks one boot log (#2116): the node's first clock tick happened while its
+/// Raft registry was still empty — before [`FIRST_REGISTRATION_LOG`] — and took
+/// the Raft path. A build without the #2054 fix ticks that window through the
+/// local path (or, predating the markers, logs neither), so it fails here.
+fn ticked_before_first_registration(log: &str) -> Result<(), String> {
+    let log = strip_ansi(log);
+    let tick = log
+        .find(FIRST_TICK_LOG)
+        .ok_or("no first-tick marker in the boot log")?;
+    let reg = log
+        .find(FIRST_REGISTRATION_LOG)
+        .ok_or("no first-registration marker in the boot log")?;
+    if reg < tick {
+        return Err("the first registry insertion preceded the first tick".into());
+    }
+    let line = log[tick..].lines().next().unwrap_or_default();
+    if !line.contains("registry_empty=true") {
+        return Err(format!("first tick did not see an empty registry: {line}"));
+    }
+    if !line.contains("path=Raft") {
+        return Err(format!("mid-bootstrap tick took a non-Raft path: {line}"));
+    }
+    Ok(())
+}
+
+/// Waits for node `id`'s current boot to register its first partition, then
+/// asserts [`ticked_before_first_registration`] on that boot's log.
+fn assert_ticked_before_first_registration(c: &Cluster, id: usize) {
+    let boot = c.last_boot(id);
+    wait_for(
+        &format!("node {id} to register its first Raft partition"),
+        Duration::from_secs(90),
+        || strip_ansi(&c.log_of_boot(id, boot)).contains(FIRST_REGISTRATION_LOG),
+        c,
+    );
+    let log = c.log_of_boot(id, boot);
+    if let Err(e) = ticked_before_first_registration(&log) {
+        panic!("node {id} restart (boot {boot}): {e}\n{}", tail(&log));
+    }
+}
+
+#[test]
+fn first_tick_check_accepts_raft_tick_before_registration() {
+    let log = format!(
+        "boot\n{FIRST_TICK_LOG} path=Raft registry_empty=true\n{FIRST_REGISTRATION_LOG} partition=0\n"
+    );
+    assert_eq!(ticked_before_first_registration(&log), Ok(()));
+}
+
+#[test]
+fn first_tick_check_rejects_unfixed_and_unordered_builds() {
+    // An unfixed (#2054) build ticks the empty-registry window locally.
+    let local = format!(
+        "{FIRST_TICK_LOG} path=Local registry_empty=true\n{FIRST_REGISTRATION_LOG} partition=0\n"
+    );
+    assert!(ticked_before_first_registration(&local).is_err());
+    // A build predating the markers logs neither.
+    assert!(ticked_before_first_registration("boot\nready\n").is_err());
+    // Registration first: the window was never exercised.
+    let late = format!(
+        "{FIRST_REGISTRATION_LOG} partition=0\n{FIRST_TICK_LOG} path=Raft registry_empty=false\n"
+    );
+    assert!(ticked_before_first_registration(&late).is_err());
 }
 
 /// One member's `/debug/raft` view: per partition, `(leader, applied)` —
@@ -1066,6 +1176,7 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
     for id in 0..NODES {
         wait_ready(&c, id);
     }
+    wait_all_partitions_led(&c);
     let mut keys = create_instances(&c, 0, 6);
     assert_visible_everywhere(&mut c, &keys);
 
@@ -1118,6 +1229,9 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
             kill_and_await_reelection(&mut c, id);
             c.start(id, Bin::New);
             wait_ready(&c, id);
+            // #2116: restarted on the fixed build next to previous-release
+            // peers, it must tick (Raft path) before its first registration.
+            assert_ticked_before_first_registration(&c, id);
             keys.extend(create_instances(&c, (id + 1) % NODES, 2));
             assert_visible_everywhere(&mut c, &keys);
         }

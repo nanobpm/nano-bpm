@@ -24,8 +24,10 @@ ignored silently:
      stream; any other golden-added variant HEAD emits fails.
    * `divergences` — per corpus scenario (`Gen::scenario`), the declared
      `expected` normalizations (`reorder`, `remint_keys`, `only_in_prev` /
-     `only_in_head` event patterns). An entry still differing after them is
-     an *undeclared extra divergence* and fails. The `only_in_*` patterns
+     `only_in_head` event patterns, each matching a `variant` and optionally
+     its `element_id`, `from` flow source, or a `variable` name it writes).
+     An entry still differing after them is an *undeclared extra divergence*
+     and fails. The `only_in_*` patterns
      reconcile at **scenario level**: a ratified `reorder` divergence may
      move an event across entries (#1244 fires a parallel join's activation
      in a later entry than the first arriving token's), so the multiset of
@@ -88,6 +90,39 @@ ignored silently:
    cluster. Upgrade only with the cluster quiesced and ALL members on this
    release; upgrading the remaining members afterwards does not undo a
    divergence a mixed-version window already wrote.**"
+
+   and: "**Behaviour change at the upgrade boundary: this
+   release changes when a call activity's child process is activated (Zeebe
+   parity, #2107 — https://github.com/nanobpm/nano-bpm/issues/2107): the
+   child's activation is now a queued follow-up that runs behind activations
+   already queued, and a call activity torn down before that turn (e.g. by a
+   terminate end on a sibling branch) spawns no child. Raft members re-execute
+   committed commands, so a rolling upgrade would leave replicas' journals and
+   state permanently divergent — do NOT roll this release across the cluster.
+   Upgrade only with the cluster quiesced and ALL members on this release;
+   upgrading the remaining members afterwards does not undo a divergence a
+   mixed-version window already wrote.**"
+
+   Release-note line for the #2108 entry (`forked-parallel-multi-instance`,
+   next release after v0.15.0): "**Behaviour change at the upgrade boundary:
+   a parallel multi-instance activity now activates its instances through a
+   batch step, as Zeebe does, so a branch forked alongside it can activate
+   before the first instance and the same command assigns its element and job
+   keys to different elements than the previous release did
+   (https://github.com/nanobpm/nano-bpm/issues/2108). Raft members re-execute
+   committed commands, so do NOT roll this release across the cluster.
+   Upgrade only with the cluster quiesced and ALL members on this release.**"
+
+   Release-note line for the #1999 entry (`multi-instance-body-output-mapping`):
+   "**Behaviour change at the upgrade boundary: a
+   multi-instance activity's output mappings now run per inner instance only;
+   the multi-instance body no longer re-applies them at body completion
+   (Zeebe parity, #1999). Raft members re-execute committed commands, so a
+   rolling upgrade would leave replicas' journals and state permanently
+   divergent — do NOT roll this release across the cluster. Upgrade only with
+   the cluster quiesced and ALL members on this release; upgrading the
+   remaining members afterwards does not undo a divergence a mixed-version
+   window already wrote.**"
 
    An entry **expires** (must be removed) once the
    previous release is at or past `introduced_in`, and a **stale** entry —
