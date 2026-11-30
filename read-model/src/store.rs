@@ -4693,6 +4693,17 @@ fn upsert_variables(
 /// identity, the key is independent of projection order and of how instances are
 /// split across shards. [`mint_variable_key`] resolves the (astronomically rare)
 /// in-store digest collision by probing.
+///
+/// Accepted collision risk (#1939, PR review decision): two distinct
+/// `(scope_key, name)` identities in one partition share a digest with
+/// probability ~2^-51 per pair. When they do, the probe in
+/// [`mint_variable_key`] makes the second-minted one's key depend on
+/// projection order and store contents (live rows only, not archived), so a
+/// rebuild or snapshot reseed may swap their keys, and an archived row may be
+/// overwritten by a colliding capture. No read-model-local scheme can fix this:
+/// a rebuild has no record of which colliding identity came first, so only an
+/// engine-minted key carried on the event could. At this probability we accept
+/// the risk rather than change the event frame.
 fn derive_variable_key(scope_key: Key, name: &str) -> u64 {
     let mut bytes = Vec::with_capacity(8 + name.len());
     bytes.extend_from_slice(&scope_key.to_be_bytes());
