@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 23;
+const SCHEMA_VERSION: i64 = 24;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -98,7 +98,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 3363240762660448158;
+const SCHEMA_FINGERPRINT: i64 = 8378517531903956433;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -168,7 +168,10 @@ CREATE TABLE process_definitions (
     version    INTEGER NOT NULL,
     name       TEXT,
     xml        TEXT NOT NULL DEFAULT '',
-    start_form_id TEXT
+    start_form_id TEXT,
+    -- 1 while the version is suspended (Camunda 8.11 definition suspension,
+    -- #2177): projected from ProcessDefinitionSuspensionChanged.
+    suspended  INTEGER NOT NULL DEFAULT 0
 );
 -- UNIQUE enforces one row per (process_id, version) so a redeploy of the same
 -- version can never create ambiguous \"latest version per id\" rows, and the
@@ -2118,6 +2121,8 @@ pub struct ProcessDefinitionRow {
     pub version: i32,
     pub name: Option<String>,
     pub is_latest: bool,
+    /// The version is suspended (#2177): no new instance can be created from it.
+    pub suspended: bool,
 }
 
 pub struct VariableRow {
@@ -3828,7 +3833,8 @@ impl ReadStore {
         let mut stmt = conn
             .prepare(
                 "SELECT key, process_id, version, name, \
-                 (version = MAX(version) OVER (PARTITION BY process_id)) AS is_latest \
+                 (version = MAX(version) OVER (PARTITION BY process_id)) AS is_latest, \
+                 suspended \
                  FROM process_definitions",
             )
             .or_corrupt("prepare process_definitions");
@@ -3840,6 +3846,7 @@ impl ReadStore {
                     version: r.get(2)?,
                     name: r.get(3)?,
                     is_latest: r.get::<_, i64>(4)? != 0,
+                    suspended: r.get::<_, i64>(5)? != 0,
                 })
             })
             .or_corrupt("query process_definitions");
@@ -3855,7 +3862,8 @@ impl ReadStore {
             .prepare(
                 "SELECT key, process_id, version, name, \
                  (version = (SELECT MAX(version) FROM process_definitions \
-                             WHERE process_id = pd.process_id)) AS is_latest \
+                             WHERE process_id = pd.process_id)) AS is_latest, \
+                 suspended \
                  FROM process_definitions pd WHERE key = ?1",
             )
             .or_corrupt("prepare process_definition_by_key");
@@ -3866,6 +3874,7 @@ impl ReadStore {
                 version: r.get(2)?,
                 name: r.get(3)?,
                 is_latest: r.get::<_, i64>(4)? != 0,
+                suspended: r.get::<_, i64>(5)? != 0,
             })
         })
         .optional()
@@ -5065,6 +5074,13 @@ fn project_engine_state(
                 def.start_form_id.as_ref()
             ],
         )?;
+        tx.cexecute(
+            "UPDATE process_definitions SET suspended = ?2 WHERE key = ?1",
+            params![
+                deployed.key as i64,
+                state.suspended_process_definitions.contains(&deployed.key) as i64
+            ],
+        )?;
         for (element_id, element_type, element_name) in definition_element_rows(def) {
             tx.cexecute(
                 "INSERT INTO definition_elements (process_definition_key, element_id, element_type, element_name) \
@@ -6060,6 +6076,15 @@ fn project_event(
 ) -> rusqlite::Result<i64> {
     let mut delta: i64 = 0;
     match event {
+        Event::ProcessDefinitionSuspensionChanged {
+            process_definition_key,
+            suspended,
+        } => {
+            tx.cexecute(
+                "UPDATE process_definitions SET suspended = ?2 WHERE key = ?1",
+                params![*process_definition_key as i64, *suspended as i64],
+            )?;
+        }
         Event::ProcessDeployed {
             process_definition_key,
             version,
@@ -9884,6 +9909,29 @@ mod definition_xml_tests {
         assert_eq!(store.process_definition_xml(42).as_deref(), Some(xml));
         // Unknown key has no XML.
         assert_eq!(store.process_definition_xml(999), None);
+    }
+
+    #[test]
+    fn projects_definition_suspension_and_resumption() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&deployed_event(42, "")]).unwrap();
+        let suspended = |store: &ReadStore| store.process_definition_by_key(42).unwrap().suspended;
+        assert!(!suspended(&store));
+        store
+            .export(&[&Event::ProcessDefinitionSuspensionChanged {
+                process_definition_key: 42,
+                suspended: true,
+            }])
+            .unwrap();
+        assert!(suspended(&store));
+        assert!(store.process_definitions()[0].suspended);
+        store
+            .export(&[&Event::ProcessDefinitionSuspensionChanged {
+                process_definition_key: 42,
+                suspended: false,
+            }])
+            .unwrap();
+        assert!(!suspended(&store));
     }
 
     #[test]

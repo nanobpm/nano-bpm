@@ -5012,6 +5012,16 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
             version_tag: resource.version_tag.clone(),
         });
     }
+    // Re-emit every process version's suspension state (#2177) after the
+    // versions themselves. Both states are emitted — not only the suspended
+    // ones — so a seeded replica that still holds a stale `suspended` from
+    // before a resumption it missed converges too (the apply is idempotent).
+    for key in seed_versions(&state.process_versions, &state.processes, |d| d.key).into_keys() {
+        events.push(Event::ProcessDefinitionSuspensionChanged {
+            process_definition_key: key,
+            suspended: state.suspended_process_definitions.contains(&key),
+        });
+    }
     events
 }
 
@@ -18854,6 +18864,307 @@ impl ServerImpl {
     /// process id is retained and searchable (Camunda/Zeebe parity); the
     /// `isLatestVersion` filter narrows to the highest version per id via the
     /// `is_latest` discriminator computed by the read store.
+    /// Applies a process-definition suspend (`suspend = true`) or resume over
+    /// the selected versions (#2177, Camunda 8.11). Runs on the deploy
+    /// partition's owner like a deployment: the
+    /// `ProcessDefinitionSuspensionChanged` events are deployment-class, so they
+    /// are journaled on partition 0 and fanned out to every other local
+    /// partition, Raft replica and peer exactly as `ProcessDeployed` is — every
+    /// partition then rejects a new instance of a suspended version. Serialized
+    /// with deployments through `deploy_pipeline`.
+    ///
+    /// Errors are `(status, detail)`: 400 for a malformed key, 404 when nothing
+    /// matches, 503 when this node does not own the deploy partition.
+    async fn apply_definition_suspension(
+        &self,
+        selection: DefinitionSelection,
+        suspend: bool,
+    ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
+        if !self.engine.topology().is_local(0) {
+            return Err((
+                503,
+                format!(
+                    "process-definition suspension must be sent to the deploy-partition owner \
+                     (node {})",
+                    self.engine.topology().owner_of(0)
+                ),
+            ));
+        }
+        let owner = self.clone();
+        let requested = selection.clone();
+        let task = tokio::spawn(async move {
+            // Detached like the deploy owner (#1855): a cancelled caller must not
+            // leave partition 0 changed but the other partitions unreplicated.
+            let _serial = owner.deploy_pipeline.clone().lock_owned().await;
+            let sel = requested;
+            let applied = owner
+                .engine
+                .deploy_partition()
+                .with(move |journal: &mut Journal| {
+                    let targets = select_definition_versions(journal.engine().state(), &sel);
+                    let mut events: Vec<Event> = Vec::new();
+                    let mut outcomes = Vec::with_capacity(targets.len());
+                    let mut commits = Vec::new();
+                    for (key, version) in targets {
+                        let (evs, commit) = journal
+                            .apply_command(Command::SetProcessDefinitionSuspension {
+                                process_definition_key: key,
+                                suspended: suspend,
+                            })
+                            .map_err(|e| (e.problem_kind().status(), e.to_string()))?;
+                        outcomes.push(DefinitionSuspensionOutcome {
+                            process_definition_key: key,
+                            version,
+                            changed: !evs.is_empty(),
+                        });
+                        events.extend(evs.iter().cloned());
+                        commits.push(commit);
+                    }
+                    Ok::<_, (u16, String)>((Arc::new(events), commits, outcomes))
+                })
+                .await;
+            let (events, commits, outcomes) = applied?;
+            for commit in commits {
+                commit.wait().await;
+            }
+            if !events.is_empty() {
+                owner.replicate_deployment(&events).await;
+                owner.install_into_raft_replicas(&events).await;
+                owner.broadcast_deployment(&events, None).await;
+            }
+            Ok(outcomes)
+        });
+        let outcomes = match task.await {
+            Ok(r) => r?,
+            Err(e) => return Err((500, format!("definition suspension task failed: {e}"))),
+        };
+        if outcomes.is_empty() {
+            let what = match &selection {
+                DefinitionSelection::Key(k) => format!("key '{k}'"),
+                DefinitionSelection::Id {
+                    process_definition_id,
+                    version: Some(v),
+                    ..
+                } => format!("id '{process_definition_id}' and version {v}"),
+                DefinitionSelection::Id {
+                    process_definition_id,
+                    ..
+                } => format!("id '{process_definition_id}'"),
+            };
+            return Err((404, format!("No process definition found with {what}")));
+        }
+        Ok(outcomes)
+    }
+
+    /// The process instances `includeProcessInstances` changes (#2177): every
+    /// instance of a selected version that is in the state the transition
+    /// leaves (`ACTIVE` for a suspension, `SUSPENDED` for a resumption).
+    fn definition_suspension_instance_items(
+        &self,
+        outcomes: &[DefinitionSuspensionOutcome],
+        from: ProcessInstanceState,
+    ) -> Vec<BatchItem> {
+        let keys: std::collections::BTreeSet<String> = outcomes
+            .iter()
+            .map(|o| o.process_definition_key.to_string())
+            .collect();
+        let mut items: Vec<u64> = self
+            .store
+            .process_instances()
+            .into_iter()
+            .filter(|i| i.state == from && keys.contains(&i.process_definition_key))
+            .map(|i| i.key)
+            .collect();
+        items.sort_unstable();
+        items.into_iter().map(BatchItem::process_instance).collect()
+    }
+
+    /// `POST /v2/process-definitions/suspension` (`suspendProcessDefinitions`,
+    /// Camunda 8.11, #2177): suspends the selected version(s) so no new
+    /// instance can be created from them; with `includeProcessInstances`, a
+    /// `SUSPEND_PROCESS_INSTANCE` batch operation also suspends their ACTIVE
+    /// instances.
+    pub(crate) async fn suspend_process_definitions_impl(
+        &self,
+        body: &models::ProcessDefinitionSuspensionInstruction,
+    ) -> Result<apis::process_definition::SuspendProcessDefinitionsResponse, ()> {
+        use apis::process_definition::SuspendProcessDefinitionsResponse as Resp;
+        use models::ProcessDefinitionSuspensionInstruction as I;
+        let (selection, include) = match body {
+            I::ProcessDefinitionSuspensionInstructionByKey(b) => {
+                let Ok(key) = b.process_definition_key.0.parse::<u64>() else {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
+                        format!(
+                            "Process definition key '{}' is not a valid key.",
+                            b.process_definition_key.0
+                        ),
+                    )));
+                };
+                (DefinitionSelection::Key(key), b.include_process_instances)
+            }
+            I::ProcessDefinitionSuspensionInstructionById(b) => (
+                DefinitionSelection::Id {
+                    process_definition_id: b.process_definition_id.clone(),
+                    version: b.process_definition_version,
+                    tenant_id: b.tenant_id.clone(),
+                },
+                b.include_process_instances,
+            ),
+        };
+        let outcomes = match self.apply_definition_suspension(selection, true).await {
+            Ok(o) => o,
+            Err((404, d)) => {
+                return Ok(Resp::Status404_NoProcessDefinitionMatchesTheRequest(
+                    rejection(ProblemKind::NotFound, d),
+                ));
+            }
+            Err((503, d)) => {
+                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
+                    d,
+                )));
+            }
+            Err((_, d)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Internal error",
+                        500,
+                        d,
+                    )),
+                );
+            }
+        };
+        let batch_operation_key = if include.unwrap_or(false) {
+            let items = self.definition_suspension_instance_items(
+                &outcomes,
+                ProcessInstanceState::Active,
+            );
+            let key = self.drive_process_instance_batch(
+                models::BatchOperationTypeEnum::SuspendProcessInstance,
+                items,
+                |server, instance| async move {
+                    match server.suspend_instance_core(instance, None).await {
+                        TransitionInstanceOutcome::Ok => Ok(()),
+                        TransitionInstanceOutcome::Conflict(d)
+                        | TransitionInstanceOutcome::NotFound(d)
+                        | TransitionInstanceOutcome::Unavailable(d)
+                        | TransitionInstanceOutcome::Internal(d) => Err(d),
+                    }
+                },
+            );
+            types::Nullable::Present(key.to_string())
+        } else {
+            types::Nullable::Null
+        };
+        let versions = outcomes
+            .iter()
+            .map(|o| {
+                models::ProcessDefinitionSuspensionVersionResult::new(
+                    models::ProcessDefinitionKey(o.process_definition_key.to_string()),
+                    o.version,
+                    if o.changed { "SUSPENDED" } else { "ALREADY_SUSPENDED" }.to_string(),
+                )
+            })
+            .collect();
+        Ok(Resp::Status200_TheSuspensionRequestWasAccepted(
+            models::ProcessDefinitionSuspensionResult::new(versions, batch_operation_key),
+        ))
+    }
+
+    /// `POST /v2/process-definitions/resumption` (`resumeProcessDefinitions`,
+    /// Camunda 8.11, #2177): resumes the selected version(s) so new instances
+    /// can be created again; with `includeProcessInstances`, a
+    /// `RESUME_PROCESS_INSTANCE` batch operation also resumes their SUSPENDED
+    /// instances.
+    pub(crate) async fn resume_process_definitions_impl(
+        &self,
+        body: &models::ProcessDefinitionResumptionInstruction,
+    ) -> Result<apis::process_definition::ResumeProcessDefinitionsResponse, ()> {
+        use apis::process_definition::ResumeProcessDefinitionsResponse as Resp;
+        use models::ProcessDefinitionResumptionInstruction as I;
+        let (selection, include) = match body {
+            I::ProcessDefinitionResumptionInstructionByKey(b) => {
+                let Ok(key) = b.process_definition_key.0.parse::<u64>() else {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
+                        format!(
+                            "Process definition key '{}' is not a valid key.",
+                            b.process_definition_key.0
+                        ),
+                    )));
+                };
+                (DefinitionSelection::Key(key), b.include_process_instances)
+            }
+            I::ProcessDefinitionResumptionInstructionById(b) => (
+                DefinitionSelection::Id {
+                    process_definition_id: b.process_definition_id.clone(),
+                    version: b.process_definition_version,
+                    tenant_id: b.tenant_id.clone(),
+                },
+                b.include_process_instances,
+            ),
+        };
+        let outcomes = match self.apply_definition_suspension(selection, false).await {
+            Ok(o) => o,
+            Err((404, d)) => {
+                return Ok(Resp::Status404_NoProcessDefinitionMatchesTheRequest(
+                    rejection(ProblemKind::NotFound, d),
+                ));
+            }
+            Err((503, d)) => {
+                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
+                    d,
+                )));
+            }
+            Err((_, d)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Internal error",
+                        500,
+                        d,
+                    )),
+                );
+            }
+        };
+        let batch_operation_key = if include.unwrap_or(false) {
+            let items = self.definition_suspension_instance_items(
+                &outcomes,
+                ProcessInstanceState::Suspended,
+            );
+            let key = self.drive_process_instance_batch(
+                models::BatchOperationTypeEnum::ResumeProcessInstance,
+                items,
+                |server, instance| async move {
+                    match server.resume_instance_core(instance, None).await {
+                        TransitionInstanceOutcome::Ok => Ok(()),
+                        TransitionInstanceOutcome::Conflict(d)
+                        | TransitionInstanceOutcome::NotFound(d)
+                        | TransitionInstanceOutcome::Unavailable(d)
+                        | TransitionInstanceOutcome::Internal(d) => Err(d),
+                    }
+                },
+            );
+            types::Nullable::Present(key.to_string())
+        } else {
+            types::Nullable::Null
+        };
+        let versions = outcomes
+            .iter()
+            .map(|o| {
+                models::ProcessDefinitionResumptionVersionResult::new(
+                    models::ProcessDefinitionKey(o.process_definition_key.to_string()),
+                    o.version,
+                    if o.changed { "RESUMED" } else { "ALREADY_RESUMED" }.to_string(),
+                )
+            })
+            .collect();
+        Ok(Resp::Status200_TheResumptionRequestWasAccepted(
+            models::ProcessDefinitionResumptionResult::new(versions, batch_operation_key),
+        ))
+    }
+
     pub(crate) async fn search_process_definitions_impl(
         &self,
         body: &Option<models::ProcessDefinitionSearchQuery>,
@@ -27618,13 +27929,72 @@ fn process_definition_result(
 }
 
 /// The `ProcessDefinitionStateEnum` values the spec admits on the filter.
-const PROCESS_DEFINITION_STATES: [&str; 3] = ["ACTIVE", "DRAINING", "DELETED"];
+const PROCESS_DEFINITION_STATES: [&str; 4] = ["ACTIVE", "SUSPENDED", "DRAINING", "DELETED"];
 
 /// A definition's lifecycle state: the single source for both the result's
-/// `state` and the search `state` filter. Nano has no process-definition
-/// deletion, so no definition is ever `DRAINING` or `DELETED`.
-fn process_definition_state(_deployed: &readstore::ProcessDefinitionRow) -> &'static str {
-    PROCESS_DEFINITION_STATES[0]
+/// `state` and the search `state` filter. A suspended version (#2177) is
+/// `SUSPENDED`, so the `ACTIVE` filter excludes it. Nano has no
+/// process-definition deletion, so no definition is ever `DRAINING` or
+/// `DELETED`.
+fn process_definition_state(deployed: &readstore::ProcessDefinitionRow) -> &'static str {
+    if deployed.suspended {
+        PROCESS_DEFINITION_STATES[1]
+    } else {
+        PROCESS_DEFINITION_STATES[0]
+    }
+}
+
+/// Which process-definition versions a suspend/resume request (#2177)
+/// selects: one version by key, or by BPMN id (every version, or one).
+#[derive(Clone, Debug)]
+enum DefinitionSelection {
+    Key(u64),
+    Id {
+        process_definition_id: String,
+        version: Option<u32>,
+        tenant_id: Option<String>,
+    },
+}
+
+/// One selected version and whether the request changed its suspension
+/// state (`false` = it was already in the requested state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DefinitionSuspensionOutcome {
+    process_definition_key: u64,
+    version: i32,
+    changed: bool,
+}
+
+/// Resolves a [`DefinitionSelection`] against the deploy partition's
+/// definition registry, key-ordered. Empty when nothing matches.
+fn select_definition_versions(
+    state: &nanobpmn_engine_core::State,
+    selection: &DefinitionSelection,
+) -> Vec<(u64, i32)> {
+    let versions = seed_versions(&state.process_versions, &state.processes, |d| d.key);
+    match selection {
+        DefinitionSelection::Key(key) => versions
+            .get(key)
+            .map(|d| vec![(d.key, d.version)])
+            .unwrap_or_default(),
+        DefinitionSelection::Id {
+            process_definition_id,
+            version,
+            tenant_id,
+        } => {
+            // Nano serves the single default tenant: any other tenant holds no
+            // definitions.
+            if tenant_id.as_deref().is_some_and(|t| t != "<default>") {
+                return Vec::new();
+            }
+            versions
+                .values()
+                .filter(|d| d.definition.id == *process_definition_id)
+                .filter(|d| version.is_none_or(|v| i64::from(v) == i64::from(d.version)))
+                .map(|d| (d.key, d.version))
+                .collect()
+        }
+    }
 }
 
 /// The byte length beyond which a variable value is truncated in search results
@@ -60107,9 +60477,15 @@ mod task_result_mapping_tests {
             "got {tagged:?}"
         );
         let by_id: I = serde_json::from_str(r#"{"processDefinitionId":"p"}"#).unwrap();
-        assert!(matches!(by_id, I::ProcessInstanceCreationInstructionById(_)));
+        assert!(matches!(
+            by_id,
+            I::ProcessInstanceCreationInstructionById(_)
+        ));
         let by_key: I = serde_json::from_str(r#"{"processDefinitionKey":"1"}"#).unwrap();
-        assert!(matches!(by_key, I::ProcessInstanceCreationInstructionByKey(_)));
+        assert!(matches!(
+            by_key,
+            I::ProcessInstanceCreationInstructionByKey(_)
+        ));
     }
 
     /// `UserTaskCorrections`, honouring the OpenAPI contract
