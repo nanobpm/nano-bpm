@@ -15237,6 +15237,18 @@ impl ServerImpl {
         body: &models::SignalBroadcastRequest,
     ) -> Result<apis::signal::BroadcastSignalResponse, ()> {
         use apis::signal::BroadcastSignalResponse as Resp;
+        // Nano is single-tenant: a broadcast scoped to any other tenant cannot
+        // be honoured, and signal start events CREATE instances, so reject it
+        // rather than broadcast unscoped across `<default>` (#932 class).
+        if let Some(other) = body.tenant_id.as_deref().filter(|t| *t != "<default>") {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                format!(
+                    "Tenant '{other}' is not supported: this engine is single-tenant \
+                     and only broadcasts signals for tenant '<default>'."
+                ),
+            )));
+        }
         let Some(signal_key) = self
             .broadcast_signal_cluster(
                 body.signal_name.clone(),
@@ -60154,6 +60166,29 @@ mod expression_conditional_tests {
             n,
             "stateless keys must never collide within a run"
         );
+    }
+
+    /// Nano is single-tenant: a signal broadcast scoped to any tenant other
+    /// than `<default>` is rejected with a `400` instead of broadcasting
+    /// unscoped (signal start events create instances); an explicit
+    /// `<default>` is accepted.
+    #[tokio::test]
+    async fn signal_broadcast_rejects_a_non_default_tenant() {
+        use apis::signal::BroadcastSignalResponse as Resp;
+        let srv = server();
+        let body = |tenant: &str| models::SignalBroadcastRequest {
+            signal_name: "go".into(),
+            variables: None,
+            tenant_id: Some(tenant.to_string()),
+        };
+        match srv.broadcast_signal_impl(&body("tenant-a")).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_eq!(p.status, 400),
+            other => panic!("expected 400, got {other:?}"),
+        }
+        match srv.broadcast_signal_impl(&body("<default>")).await.unwrap() {
+            Resp::Status200_TheSignalWasBroadcast(r) => assert_eq!(r.tenant_id, "<default>"),
+            other => panic!("expected 200, got {other:?}"),
+        }
     }
 
     /// Nano is single-tenant: a conditional evaluation scoped to any tenant
