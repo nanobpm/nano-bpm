@@ -797,6 +797,26 @@ enum Step {
         element_id: ElementId,
         preserved_seed: Option<BTreeMap<String, Value>>,
     },
+    /// Activate the child `PROCESS` a call activity spawned (#2107). Zeebe's
+    /// `CallActivityProcessor.finalizeActivation` creates the child instance via
+    /// `BpmnStateTransitionBehavior.createChildProcessInstance`, which appends
+    /// the child's `ACTIVATE_ELEMENT` as a **follow-up command**: it takes its
+    /// FIFO turn behind every activation already queued (e.g. the sibling
+    /// branches of the fork that activated the call activity). The child key is
+    /// minted at spawn time; this step journals the
+    /// [`Event::ProcessInstanceCreated`] and queues the child's start event.
+    /// Dropped by the terminal-scope guard if the call activity was torn down
+    /// before its turn.
+    ActivateCalledProcess {
+        instance_key: Key,
+        call_element_instance_key: Key,
+        child_key: Key,
+        process_id: String,
+        variables: BTreeMap<String, Value>,
+        process_definition_key: Key,
+        version: i32,
+        start_event: ElementId,
+    },
 }
 
 /// Maximum depth of the call-activity parent-child chain before a spawning call
@@ -9198,6 +9218,23 @@ impl Engine {
                 element_instance_key,
                 ..
             } => (*instance_key, None, Some(*element_instance_key), None),
+            // Zeebe's `ACTIVATE_ELEMENT` guard for a child PROCESS
+            // (`ProcessInstanceStateTransitionGuard.hasActiveFlowScopeInstance`)
+            // requires the call activity to still be ACTIVATED and not
+            // interrupted: a call activity torn down before the child's queued
+            // activation takes its turn spawns no child (#2107). Checking the call
+            // activity as both scope and element instance covers a teardown that
+            // was decided this drain but not yet swept.
+            Step::ActivateCalledProcess {
+                instance_key,
+                call_element_instance_key,
+                ..
+            } => (
+                *instance_key,
+                Some(*call_element_instance_key),
+                Some(*call_element_instance_key),
+                None,
+            ),
             Step::ActivateMiChild {
                 instance_key,
                 body_key,
@@ -9879,6 +9916,35 @@ impl Engine {
                 element_instance_key,
                 element_id,
                 preserved_seed,
+            ),
+            Step::ActivateCalledProcess {
+                instance_key,
+                call_element_instance_key,
+                child_key,
+                process_id,
+                variables,
+                process_definition_key,
+                version,
+                start_event,
+            } => (
+                vec![Event::ProcessInstanceCreated {
+                    instance_key: child_key,
+                    process_id,
+                    variables,
+                    created_at: self.now,
+                    tags: Vec::new(),
+                    business_id: None,
+                    process_definition_key,
+                    version,
+                    parent_process_instance_key: Some(instance_key),
+                    parent_element_instance_key: Some(call_element_instance_key),
+                }],
+                vec![Step::Activate {
+                    instance_key: child_key,
+                    element_id: start_event,
+                    scope: 0,
+                    via: None,
+                }],
             ),
         }
     }

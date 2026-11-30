@@ -5,7 +5,13 @@
       "scenario": "g-1",
       "issue": "#1534",
       "reason": "MI outputCollection not body-local (#1534) + #1518 outputElement nil seed",
-      "nanoTrace": "231c238877ea6d58"
+      "nanoTrace": "1cbfcb54df1475ed"
+    },
+    {
+      "scenario": "g-6",
+      "issue": "#1536",
+      "reason": "call-activity input mapping creates no local variable on the call activity scope",
+      "nanoTrace": "b8c1d7b5f5b52387"
     },
     {
       "scenario": "g-18",

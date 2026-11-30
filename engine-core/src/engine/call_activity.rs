@@ -321,9 +321,9 @@ impl Engine {
         // pre-input view, so committing them now would feed the retry its own
         // results (`n := n + 1` seeding `n + 2`) and could change how a
         // `=calledElement` expression resolves on retry.
-        if !events
+        if !steps
             .iter()
-            .any(|e| matches!(e, Event::ProcessInstanceCreated { .. }))
+            .any(|s| matches!(s, Step::ActivateCalledProcess { .. }))
         {
             return (events, steps);
         }
@@ -471,24 +471,19 @@ impl Engine {
             );
         };
         let child_key = self.mint_key();
+        // Zeebe parity (#2107): the child PROCESS activation is a queued
+        // follow-up, not inline — see [`Step::ActivateCalledProcess`].
         (
-            vec![Event::ProcessInstanceCreated {
-                instance_key: child_key,
+            Vec::new(),
+            vec![Step::ActivateCalledProcess {
+                instance_key: parent_instance,
+                call_element_instance_key: call_eik,
+                child_key,
                 process_id: called,
                 variables: child_seed,
-                created_at: self.now,
-                tags: Vec::new(),
-                business_id: None,
                 process_definition_key,
                 version,
-                parent_process_instance_key: Some(parent_instance),
-                parent_element_instance_key: Some(call_eik),
-            }],
-            vec![Step::Activate {
-                instance_key: child_key,
-                element_id: start_event,
-                scope: 0,
-                via: None,
+                start_event,
             }],
         )
     }
