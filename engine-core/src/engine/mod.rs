@@ -19857,7 +19857,10 @@ impl Engine {
         let output_updates = if outputs.is_empty() {
             BTreeMap::new()
         } else {
-            match self.eval_io_mappings_in(&child_variables, &outputs) {
+            match self.eval_io_mappings_in(
+                &self.call_activity_output_context(instance_key, child_eik, &child_variables),
+                &outputs,
+            ) {
                 Ok(updates) => updates,
                 Err(failure) => {
                     // Preserve the child's produced variables on the incident's
