@@ -61,7 +61,9 @@ pub(crate) fn read_store_method(query: ReadQuery) -> &'static str {
             "element_instances+jobs+message_subscriptions"
         }
         ReadQuery::SearchMessageSubscriptions => "message_subscriptions",
-        ReadQuery::SearchCorrelatedMessageSubscriptions => "correlated_message_subscriptions",
+        ReadQuery::SearchCorrelatedMessageSubscriptions => {
+            "correlated_message_subscriptions+message_correlation_definitions+process_definitions"
+        }
         ReadQuery::SearchProcessDefinitions => "process_definitions",
         ReadQuery::GetProcessDefinitionXml => "process_definition_xml",
         ReadQuery::SearchDecisionInstances => "decision_instances",
@@ -588,6 +590,15 @@ impl ReadModel {
         self.shards
             .iter()
             .flat_map(|s| s.correlated_message_subscriptions())
+            .collect()
+    }
+
+    /// Every consumption-time correlation definition snapshot across all
+    /// shards (#2045): `(message_key, subscription_key, process_definition_key)`.
+    pub fn message_correlation_definitions(&self) -> Vec<(Key, Key, String)> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.message_correlation_definitions())
             .collect()
     }
 

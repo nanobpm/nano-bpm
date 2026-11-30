@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 22;
+const SCHEMA_VERSION: i64 = 23;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -155,6 +155,7 @@ const PROCESS_INSTANCE_HISTORY_TABLES: &[(&str, &str)] = &[
     ("event_waits", "instance_key"),
     ("correlated_message_subscriptions", "instance_key"),
     ("paced_message_correlations", "instance_key"),
+    ("message_correlation_definitions", "instance_key"),
     ("agent_history", "process_instance_key"),
     ("agent_instances", "process_instance_key"),
     ("process_instances", "key"),
@@ -441,6 +442,20 @@ CREATE TABLE paced_message_correlations (
     PRIMARY KEY (subscription_key, message_key)
 );
 CREATE INDEX idx_paced_message_correlations_instance ON paced_message_correlations(instance_key);
+-- The process definition an instance was running when it CONSUMED a message
+-- (#2045), snapshotted on the instance's own shard from `MessageCorrelated`
+-- (local, remote, paced or not) and `MessageStartEventCorrelated`. Keyed like
+-- `correlated_message_subscriptions`, whose row may live on another (message)
+-- shard; the search joins the two, so a later migration of the instance never
+-- re-attributes a past correlation. First write wins (replay-idempotent).
+CREATE TABLE message_correlation_definitions (
+    message_key            INTEGER NOT NULL,
+    subscription_key       INTEGER NOT NULL,
+    instance_key           INTEGER NOT NULL,
+    process_definition_key TEXT NOT NULL,
+    PRIMARY KEY (message_key, subscription_key)
+);
+CREATE INDEX idx_message_correlation_definitions_instance ON message_correlation_definitions(instance_key);
 CREATE TABLE forms (
     form_key      INTEGER PRIMARY KEY,
     form_id       TEXT NOT NULL,
@@ -3629,6 +3644,29 @@ impl ReadStore {
         rows.filter_map(Result::ok).collect()
     }
 
+    /// Every consumption-time definition snapshot in this shard (#2045), as
+    /// `(message_key, subscription_key, process_definition_key)`. Joined to
+    /// [`Self::correlated_message_subscriptions`] (possibly from another shard).
+    pub fn message_correlation_definitions(&self) -> Vec<(Key, Key, String)> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(
+                "SELECT message_key, subscription_key, process_definition_key \
+                 FROM message_correlation_definitions",
+            )
+            .or_corrupt("prepare message_correlation_definitions");
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, i64>(0)? as Key,
+                    r.get::<_, i64>(1)? as Key,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .or_corrupt("query message_correlation_definitions");
+        rows.filter_map(Result::ok).collect()
+    }
+
     /// All decision-instance rows in this shard.
     pub fn decision_instances(&self) -> Vec<DecisionInstanceRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -5794,6 +5832,30 @@ fn repoint_open_wait_element(
     Ok(())
 }
 
+/// Snapshots the definition `instance_key` runs on this shard at the moment it
+/// consumes `message_key` through `subscription_key` (#2045). A no-op when the
+/// instance is not projected here; first write wins, so a replay after a later
+/// migration never re-attributes the correlation.
+fn snapshot_correlation_definition(
+    tx: &rusqlite::Transaction,
+    message_key: Key,
+    subscription_key: Key,
+    instance_key: Key,
+) -> rusqlite::Result<()> {
+    tx.cexecute(
+        "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
+         instance_key, process_definition_key) \
+         SELECT ?1, ?2, key, process_definition_key FROM process_instances WHERE key = ?3 \
+         ON CONFLICT(message_key, subscription_key) DO NOTHING",
+        params![
+            message_key as i64,
+            subscription_key as i64,
+            instance_key as i64
+        ],
+    )?;
+    Ok(())
+}
+
 /// The single canonical insert of an instance-scoped correlation history row.
 fn insert_correlation_history(
     tx: &rusqlite::Transaction,
@@ -6365,8 +6427,22 @@ fn project_event(
             element_instance_key,
             element_id,
             ..
+        } => {
+            // Emitted on the INSTANCE partition for every consumption
+            // (local or remote, paced or not), so this shard knows the
+            // definition the instance runs at consumption (#2045).
+            snapshot_correlation_definition(tx, *message_key, *subscription_key, *instance_key)?;
+            project_message_correlation(
+                tx,
+                now_ms,
+                *subscription_key,
+                *message_key,
+                wait_host_key(*instance_key, *element_instance_key),
+                *instance_key,
+                element_id,
+            )?;
         }
-        | Event::RemoteMessageCorrelation {
+        Event::RemoteMessageCorrelation {
             subscription_key,
             message_key,
             instance_key,
@@ -6533,6 +6609,18 @@ fn project_event(
                     // The partition that minted (and correlated into) the
                     // instance, 1-based like the instance-scoped rows.
                     (partition_of(*instance_key) + 1) as i64,
+                ],
+            )?;
+            // The instance was just created from this definition (#2045).
+            tx.cexecute(
+                "INSERT INTO message_correlation_definitions (message_key, subscription_key, \
+                 instance_key, process_definition_key) VALUES (?1, ?2, ?3, ?4) \
+                 ON CONFLICT(message_key, subscription_key) DO NOTHING",
+                params![
+                    *message_key as i64,
+                    message_start_subscription_key(*process_definition_key, message_name) as i64,
+                    *instance_key as i64,
+                    process_definition_key.to_string(),
                 ],
             )?;
         }
@@ -14315,6 +14403,147 @@ mod element_instance_tests {
         assert_eq!(inst.process_definition_id, "p2");
         assert_eq!(inst.process_definition_key, target_key.to_string());
         assert_eq!(inst.version, 3);
+    }
+
+    /// The migration a correlation-definition test applies after consuming.
+    fn migrate_to(target_key: u64) -> Vec<Event> {
+        let target = ProcessBuilder::new("p2")
+            .start_event("s2")
+            .message_intermediate_catch_event("await2", "OrderPlaced", "=orderId")
+            .end_event("e2")
+            .connect("s2", "await2")
+            .connect("await2", "e2")
+            .build()
+            .unwrap();
+        vec![
+            Event::ProcessDeployed {
+                deployment_key: 2,
+                process_definition_key: target_key,
+                version: 3,
+                process: target,
+            },
+            Event::ProcessInstanceMigrated {
+                instance_key: INST,
+                target_process_id: "p2".to_string(),
+                target_process_definition_key: target_key,
+                element_mappings: vec![("await".to_string(), "await2".to_string())],
+                migrated_flow_scopes: vec![],
+                subscriptions: vec![],
+                child_instances: vec![],
+                join_scoped: true,
+                compensation_subscriptions: vec![],
+                compensation_migrated: true,
+            },
+        ]
+    }
+
+    fn consumed(subscription_key: u64, message_key: u64) -> Event {
+        Event::MessageCorrelated {
+            subscription_key,
+            message_key,
+            instance_key: INST,
+            element_instance_key: TASK_EI,
+            element_id: "await".to_string(),
+            variables: BTreeMap::new(),
+            boundary_element_id: None,
+        }
+    }
+
+    #[test]
+    fn correlation_definition_is_snapshotted_at_consumption_and_survives_migration() {
+        // #2045: a correlation is attributed to the definition the instance ran
+        // when it CONSUMED the message. A later migration of the still-running
+        // instance — and a replay of the consumption after it — must not
+        // re-attribute it to the new definition.
+        use nanobpmn_engine_core::MessageSubscriptionKind;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &created(),
+                &Event::MessageSubscriptionCreated {
+                    subscription_key: 4001,
+                    instance_key: INST,
+                    element_instance_key: TASK_EI,
+                    element_id: "await".to_string(),
+                    message_name: "OrderPlaced".to_string(),
+                    correlation_key: "A1".to_string(),
+                    kind: MessageSubscriptionKind::NonInterruptingBoundary {
+                        boundary_element_id: "b".to_string(),
+                    },
+                },
+                &consumed(4001, 9),
+            ])
+            .unwrap();
+        let source = store.process_instance(INST).unwrap().process_definition_key;
+        let migration = migrate_to(600);
+        store.export(&migration.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(
+            store.process_instance(INST).unwrap().process_definition_key,
+            "600"
+        );
+        // Overlapping replay of the old consumption, then a new one.
+        store
+            .export(&[&consumed(4001, 9), &consumed(4001, 10)])
+            .unwrap();
+
+        let mut snaps = store.message_correlation_definitions();
+        snaps.sort();
+        assert_eq!(
+            snaps,
+            vec![(9, 4001, source.clone()), (10, 4001, "600".to_string())]
+        );
+        assert_eq!(store.correlated_message_subscriptions().len(), 2);
+    }
+
+    #[test]
+    fn remote_consumption_snapshots_the_definition_on_the_instance_shard() {
+        // #2045: a cross-shard correlation's history row lives on the message
+        // shard, which never sees the instance's definition. The instance shard
+        // has no open wait row (so records no history) yet still snapshots the
+        // consumption-time definition, keyed for the cross-shard join.
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&deploy(), &created(), &consumed(7_000_001, 42)])
+            .unwrap();
+        let source = store.process_instance(INST).unwrap().process_definition_key;
+        let migration = migrate_to(600);
+        store.export(&migration.iter().collect::<Vec<_>>()).unwrap();
+        assert!(store.correlated_message_subscriptions().is_empty());
+        assert_eq!(
+            store.message_correlation_definitions(),
+            vec![(42, 7_000_001, source)]
+        );
+    }
+
+    #[test]
+    fn message_start_correlation_snapshots_its_definition() {
+        // #2045: a start-event correlation is attributed to the definition that
+        // created the instance, under the same derived subscription key its
+        // history row carries.
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &deploy(),
+                &created(),
+                &Event::MessageStartEventCorrelated {
+                    message_key: 55,
+                    subscription_key: DEF_KEY,
+                    process_definition_key: DEF_KEY,
+                    process_id: "p".into(),
+                    instance_key: INST,
+                    element_id: "start".into(),
+                    message_name: "order-placed".into(),
+                    correlation_key: "c-1".into(),
+                },
+            ])
+            .unwrap();
+        let corr = store.correlated_message_subscriptions();
+        assert_eq!(corr.len(), 1);
+        assert_eq!(
+            store.message_correlation_definitions(),
+            vec![(55, corr[0].subscription_key, DEF_KEY.to_string())]
+        );
     }
 
     #[test]
