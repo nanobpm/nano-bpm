@@ -135,6 +135,7 @@ impl Engine {
             boundary_payloads: std::collections::BTreeMap::new(),
             gateway_trigger_payloads: std::collections::BTreeMap::new(),
             pending_timer_fires: std::collections::VecDeque::new(),
+            timer_holds: std::collections::BTreeSet::new(),
             buffer_scan_from: 0,
             buffer_requeue: std::collections::VecDeque::new(),
             pending_correlation_ack: None,

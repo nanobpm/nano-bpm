@@ -2587,6 +2587,16 @@ impl Journal {
     fn resident_trigger_instances(&self, command: &Command) -> Vec<Key> {
         let state = self.engine.state();
         let mut keys: BTreeSet<Key> = BTreeSet::new();
+        // The engine never fires a timer or correlates a message on a
+        // SUSPENDED instance (it makes no progress until resumed), so such a
+        // recipient is not driven onward and needs no preparation — an
+        // unreadable row in its tree must not block the tick or publication
+        // for every other recipient (#2104 review). Signals, by contrast, are
+        // delivered to suspended instances too.
+        let skips_suspended = matches!(
+            command,
+            Command::TriggerTimers { .. } | Command::CorrelateMessage { .. }
+        );
         match command {
             Command::TriggerTimers { now } => {
                 for timer in state.timers.values() {
@@ -2627,14 +2637,60 @@ impl Journal {
         }
         keys.into_iter()
             .filter(|k| {
-                state.instances.get(k).is_some_and(|i| {
-                    !matches!(
-                        i.state,
-                        ProcessInstanceState::Completed | ProcessInstanceState::Terminated
-                    )
+                state.instances.get(k).is_some_and(|i| match i.state {
+                    ProcessInstanceState::Completed | ProcessInstanceState::Terminated => false,
+                    ProcessInstanceState::Suspended => !skips_suspended,
+                    _ => true,
                 })
             })
             .collect()
+    }
+
+    /// The trigger recipients in `recipients` that cannot safely be driven
+    /// onward because their ancestor chain or call-activity tree has an
+    /// unreadable cold row, each mapped to that unreadable key (#2104). Pages
+    /// in every readable cold member as a side effect. Each tree is walked
+    /// once, however many recipients share it.
+    fn impaired_trigger_recipients(&mut self, recipients: &[Key]) -> BTreeMap<Key, Key> {
+        let mut impaired = BTreeMap::new();
+        let mut tree_of_root: BTreeMap<Key, Option<Key>> = BTreeMap::new();
+        for &key in recipients {
+            if let Some(blocked) = self.rehydrate_parent_chain_of(key) {
+                impaired.insert(key, blocked);
+                continue;
+            }
+            let root = self.call_tree_root(key);
+            let blocked = match tree_of_root.get(&root) {
+                Some(cached) => *cached,
+                None => {
+                    let found = self.rehydrate_trees_of(&[key]);
+                    tree_of_root.insert(root, found);
+                    found
+                }
+            };
+            if let Some(blocked) = blocked {
+                impaired.insert(key, blocked);
+            }
+        }
+        impaired
+    }
+
+    /// The resident call-activity root above `key` (bounded climb).
+    fn call_tree_root(&self, key: Key) -> Key {
+        let instances = &self.engine.state().instances;
+        let mut cur = key;
+        let mut hops = 0usize;
+        while let Some(p) = instances
+            .get(&cur)
+            .and_then(|i| i.parent_process_instance_key)
+        {
+            hops += 1;
+            if hops > instances.len() {
+                break;
+            }
+            cur = p;
+        }
+        cur
     }
 
     /// [`Self::rehydrate_ancestor_chain`] from the parent of resident `key`.
@@ -2870,6 +2926,8 @@ impl Journal {
     /// can never run against state missing that instance (a misleading 404, or
     /// a message correlated/buffered as if the cold subscriber did not exist).
     fn ensure_resident_for_command(&mut self, command: &Command) -> Result<(), EngineError> {
+        // Timer holds are per-tick: never let one leak into a later command.
+        self.engine.clear_timer_holds();
         let Some(cold) = self.cold.as_ref() else {
             return self.ensure_variables_resident_for_command(command);
         };
@@ -2907,20 +2965,24 @@ impl Journal {
                     }
                 }
                 // #2104: a RESIDENT due instance may also complete and
-                // cascade into a cold ancestor — walk its chain too. Unlike a
-                // skipped cold timer (which simply stays armed), firing a
-                // resident timer under an unreadable ancestor would DROP the
-                // release, so this fails closed in every mode.
+                // cascade into a cold ancestor or (via a terminate end event)
+                // a cold sibling — page its ancestor chain and whole tree in.
+                // Firing it with part of that tree unreadable would DROP a
+                // release, so it must not fire. Zeebe-style failure isolation:
+                // locally only the impaired recipient is held (its timers stay
+                // armed and the next tick retries) while every other
+                // recipient's timers fire. Under Raft apply a replica-local
+                // read failure must not change the fired set (#1470), so the
+                // entry fails closed instead.
                 let resident = self.resident_trigger_instances(command);
-                for &key in &resident {
-                    if let Some(blocked) = self.rehydrate_parent_chain_of(key) {
-                        unavailable.get_or_insert(blocked);
+                let impaired = self.impaired_trigger_recipients(&resident);
+                if strict {
+                    if let Some((_, blocked)) = impaired.first_key_value() {
+                        unavailable.get_or_insert(*blocked);
                     }
-                }
-                // A fired timer can drive an ancestor to a terminate end
-                // event: page the whole tree so cold siblings terminate too.
-                if let Some(blocked) = self.rehydrate_trees_of(&resident) {
-                    unavailable.get_or_insert(blocked);
+                } else if !impaired.is_empty() {
+                    self.engine
+                        .hold_timers_for_next_tick(impaired.into_keys().collect());
                 }
                 return match unavailable {
                     Some(instance_key) => Err(EngineError::InstanceUnavailable { instance_key }),
@@ -3025,21 +3087,7 @@ impl Journal {
         }
         let mut roots: BTreeSet<Key> = BTreeSet::new();
         for &key in keys {
-            let mut cur = key;
-            let mut hops = 0usize;
-            while let Some(p) = self
-                .engine
-                .state()
-                .instances
-                .get(&cur)
-                .and_then(|i| i.parent_process_instance_key)
-            {
-                hops += 1;
-                if hops > self.engine.state().instances.len() {
-                    break;
-                }
-                cur = p;
-            }
+            let cur = self.call_tree_root(key);
             if self.engine.state().instances.contains_key(&cur) {
                 roots.insert(cur);
             }
@@ -7271,6 +7319,196 @@ mod tests {
             journal.resident_trigger_instances(&tick).is_empty(),
             "a fired timer's completed instance needs no ancestor preparation"
         );
+    }
+
+    /// #2104 review fixture: a file-backed cold journal holding one
+    /// `impaired` recipient — a call activity whose child is cold with a
+    /// CORRUPT row, plus a due timer and an open message subscription — and
+    /// two healthy recipients with the same timer and subscription. The
+    /// impaired one is suspended first when `suspend` is set.
+    fn impaired_recipient_fixture(
+        tag: &str,
+        suspend: bool,
+    ) -> (Journal, std::path::PathBuf, Key, Vec<Key>) {
+        let work = ProcessBuilder::new("wk")
+            .start_event("s")
+            .service_task("w", "w")
+            .end_event("e")
+            .connect("s", "w")
+            .connect("w", "e")
+            .build()
+            .unwrap();
+        let with_triggers = |id: &str, call: bool| {
+            let mut b = ProcessBuilder::new(id)
+                .start_event("s")
+                .parallel_gateway("f")
+                .timer_intermediate_catch_event("t", 5)
+                .message_intermediate_catch_event("m", "go", "ck")
+                .end_event("e1")
+                .end_event("e2")
+                .connect("s", "f")
+                .connect("f", "t")
+                .connect("t", "e1")
+                .connect("f", "m")
+                .connect("m", "e2");
+            if call {
+                b = b
+                    .call_activity("c", "wk")
+                    .end_event("e3")
+                    .connect("f", "c")
+                    .connect("c", "e3");
+            }
+            b.build().unwrap()
+        };
+        let path = restart_store_path(tag);
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        for def in [work, with_triggers("imp", true), with_triggers("ok", false)] {
+            let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let create = |journal: &mut Journal, id: &str| {
+            let mut vars = BTreeMap::new();
+            vars.insert("ck".to_string(), Value::Str("k".into()));
+            let events = journal
+                .apply_synced(Command::create_instance_with(id, vars))
+                .unwrap();
+            events.iter().find_map(|e| e.instance_key()).unwrap()
+        };
+        let impaired = create(&mut journal, "imp");
+        let healthy = vec![create(&mut journal, "ok"), create(&mut journal, "ok")];
+        if suspend {
+            let _ = journal
+                .apply_synced(Command::suspend_instance(impaired))
+                .unwrap();
+        }
+        let child = *journal
+            .engine
+            .state()
+            .instances
+            .iter()
+            .find(|(_, i)| i.parent_process_instance_key == Some(impaired))
+            .unwrap()
+            .0;
+        force_mixed_residency(&mut journal, &[child], &[true]);
+        corrupt_row(&path, "cold", "snapshot", child);
+        (journal, path, impaired, healthy)
+    }
+
+    fn armed_timers_of(journal: &Journal, key: Key) -> usize {
+        journal
+            .engine
+            .state()
+            .timers
+            .values()
+            .filter(|t| t.instance_key == key && t.state == TimerState::Created)
+            .count()
+    }
+
+    /// #2104 review (failure isolation): a SUSPENDED recipient whose cold
+    /// descendant is unreadable must not block the timer tick or a message
+    /// publication for healthy recipients — the engine never drives a
+    /// suspended instance, so it needs no preparation at all.
+    #[test]
+    fn suspended_recipient_with_unreadable_descendant_does_not_block_others() {
+        for via_api in [false, true] {
+            let (mut journal, path, impaired, healthy) =
+                impaired_recipient_fixture(&format!("iso-suspended-{via_api}"), true);
+            let now = u64::MAX / 2;
+            if via_api {
+                let _ = journal.trigger_timers(now);
+            } else {
+                journal
+                    .apply_synced(Command::TriggerTimers { now })
+                    .expect("tick must not fail for healthy recipients");
+            }
+            for &key in &healthy {
+                assert_eq!(
+                    armed_timers_of(&journal, key),
+                    0,
+                    "api={via_api}: healthy timer fired"
+                );
+            }
+            assert_eq!(
+                armed_timers_of(&journal, impaired),
+                1,
+                "suspended timer stays armed"
+            );
+            let events = journal
+                .apply_synced(Command::correlate_message("go", "k"))
+                .expect("publication must not fail for healthy recipients");
+            let correlated: BTreeSet<Key> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::MessageCorrelated { instance_key, .. } => Some(*instance_key),
+                    _ => None,
+                })
+                .collect();
+            assert!(!events.is_empty());
+            for &key in &healthy {
+                assert!(
+                    correlated.contains(&key),
+                    "api={via_api}: healthy recipient got the message"
+                );
+            }
+            assert!(!correlated.contains(&impaired));
+            drop(journal);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// #2104 review (failure isolation): an ACTIVE recipient whose cold
+    /// descendant is unreadable is held — its timer stays armed for a later
+    /// tick — while every healthy recipient's timer fires locally.
+    #[test]
+    fn impaired_active_recipient_is_held_while_healthy_timers_fire() {
+        for via_api in [false, true] {
+            let (mut journal, path, impaired, healthy) =
+                impaired_recipient_fixture(&format!("iso-active-{via_api}"), false);
+            let now = u64::MAX / 2;
+            if via_api {
+                let _ = journal.trigger_timers(now);
+            } else {
+                journal
+                    .apply_synced(Command::TriggerTimers { now })
+                    .expect("tick must not fail for healthy recipients");
+            }
+            for &key in &healthy {
+                assert_eq!(
+                    armed_timers_of(&journal, key),
+                    0,
+                    "api={via_api}: healthy timer fired"
+                );
+            }
+            assert_eq!(
+                armed_timers_of(&journal, impaired),
+                1,
+                "api={via_api}: the impaired recipient's timer is held, not fired"
+            );
+            // The hold is per-tick: it never leaks into a later command.
+            assert!(journal.offheap_read_failures() >= 1);
+            drop(journal);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// #1470 still holds under Raft apply: a replica-local read failure must
+    /// not change the fired set, so the impaired tick fails closed.
+    #[test]
+    fn replicated_tick_fails_closed_on_impaired_resident_recipient() {
+        let (mut journal, path, _impaired, healthy) = impaired_recipient_fixture("iso-raft", false);
+        journal.set_replicated_apply(true);
+        assert!(matches!(
+            journal
+                .apply_command(Command::TriggerTimers { now: u64::MAX / 2 })
+                .err(),
+            Some(EngineError::InstanceUnavailable { .. })
+        ));
+        for &key in &healthy {
+            assert_eq!(armed_timers_of(&journal, key), 1, "nothing fired");
+        }
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// #2104: the stranded-completion replay of a completed leaf whose

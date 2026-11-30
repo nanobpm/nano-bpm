@@ -854,6 +854,22 @@ impl Engine {
             .expect("TriggerTimers never fails")
     }
 
+    /// Holds the due timers of `instances` out of the NEXT `TriggerTimers`
+    /// (they stay armed and fire on a later tick). For a host that cannot
+    /// safely fire them yet, e.g. because part of the instance's call-activity
+    /// tree is unreadable in off-heap storage (#2104): the impaired instance is
+    /// skipped and retried while every other instance's timers still fire.
+    /// Transient and per-tick: the next `TriggerTimers` consumes the set, and
+    /// replaces any earlier unconsumed one.
+    pub fn hold_timers_for_next_tick(&mut self, instances: BTreeSet<Key>) {
+        self.timer_holds = instances;
+    }
+
+    /// Drops any unconsumed [`Self::hold_timers_for_next_tick`] set.
+    pub fn clear_timer_holds(&mut self) {
+        self.timer_holds.clear();
+    }
+
     /// All armed and fired timers (fired ones are retained so they never
     /// re-fire). Filter by [`state::Timer::state`] for only-pending timers.
     pub fn timers(&self) -> Vec<&state::Timer> {

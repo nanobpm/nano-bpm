@@ -350,6 +350,13 @@ pub struct Engine {
     /// before the next, mirroring Zeebe's one-TRIGGER-command-per-timer
     /// processing. Per-command scratch: cleared by every `plan_command_at`.
     pending_timer_fires: VecDeque<PendingTimerFire>,
+    /// Instances whose due timers the NEXT `TriggerTimers` skips (they stay
+    /// armed for a later tick). Set by a host that cannot safely fire them
+    /// yet — e.g. part of the instance's call-activity tree is unreadable in
+    /// off-heap storage — so one impaired instance never blocks the tick for
+    /// every other instance (#2104, Zeebe-style failure isolation). Consumed
+    /// (taken) by that `TriggerTimers`; never persisted.
+    timer_holds: BTreeSet<Key>,
     /// Log index from which the fixpoint loop still has to look for freshly
     /// opened message subscriptions that may correlate a **buffered** message
     /// (#1874). Per-command scratch: reset by every `plan_command_at`.
@@ -892,6 +899,7 @@ impl Engine {
             boundary_payloads: BTreeMap::new(),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
+            timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             buffer_requeue: VecDeque::new(),
             pending_correlation_ack: None,
@@ -1245,6 +1253,7 @@ impl Engine {
             boundary_payloads: BTreeMap::new(),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
+            timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             buffer_requeue: VecDeque::new(),
             pending_correlation_ack: None,
@@ -3999,6 +4008,7 @@ impl Engine {
             }
 
             Command::TriggerTimers { now } => {
+                let holds = std::mem::take(&mut self.timer_holds);
                 // Collect every due timer (deterministic order by key) and fire
                 // them ONE AT A TIME, each drained to quiescence before the next
                 // fires (#1712, Zeebe parity): Zeebe writes one TIMER TRIGGER
@@ -4020,6 +4030,9 @@ impl Engine {
                             // A suspended instance makes no progress: its timers
                             // do not fire until it is resumed (Camunda parity).
                             && !self.instance_is_suspended(t.instance_key)
+                            // Held by the host (#2104): stays armed, retried
+                            // on a later tick.
+                            && !holds.contains(&t.instance_key)
                     })
                     .map(|t| t.key)
                     .collect();
