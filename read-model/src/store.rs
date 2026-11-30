@@ -9607,6 +9607,7 @@ mod writability_tests {
             agent_instances: Default::default(),
             esp_held_payloads: Default::default(),
             agent_history: Default::default(),
+            last_root_completed: None,
         };
         inst.active.insert(7_701, "t".to_string());
         state.instances.insert(7_700, inst);
@@ -10115,6 +10116,7 @@ mod definition_xml_tests {
             compensation_waits: Default::default(),
             agent_instances: Default::default(),
             agent_history: Default::default(),
+            last_root_completed: None,
         };
         inst.active.insert(7_701, "t".to_string());
         state.instances.insert(7_700, inst);
@@ -10386,6 +10388,7 @@ mod definition_xml_tests {
             compensation_waits: Default::default(),
             agent_instances: Default::default(),
             agent_history: Default::default(),
+            last_root_completed: None,
         };
         inst.active.insert(7_601, "t".to_string());
         state.instances.insert(7_600, inst);

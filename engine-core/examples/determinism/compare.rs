@@ -322,6 +322,7 @@ pub const INSTANCE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("activating", FieldRule::KeySet),
     ("gateway_routes", FieldRule::KeyedMap),
     ("races", FieldRule::KeyToKeyMap),
+    ("last_root_completed", FieldRule::Exact),
     ("gateway_subscriptions", FieldRule::KeyedMap),
     ("gateway_triggers", FieldRule::KeyedMap),
     ("latched_activations", FieldRule::KeySet),
