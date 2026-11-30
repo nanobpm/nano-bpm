@@ -338,6 +338,10 @@ pub const POSITIONAL_JOB_ALIASES: &[(&str, &str)] = &[
     ("bpmnProcessId", "processDefinitionId"),
 ];
 
+/// Deprecated REST job fields (#1284) the positional facade never exposes:
+/// activation carries only the canonical `jobLeaseToken`.
+pub const POSITIONAL_JOB_HIDDEN: &[&str] = &["leaseToken", "jobLease"];
+
 /// A response body as JSON (a 2xx answer is always well-formed JSON or empty).
 fn body_json(body: &str) -> J {
     serde_json::from_str(body).unwrap_or(J::Null)
@@ -709,6 +713,9 @@ impl TestEngine {
                 if let J::Object(o) = &mut job {
                     for (alias, field) in POSITIONAL_JOB_ALIASES {
                         o.insert((*alias).to_string(), j[*field].clone());
+                    }
+                    for hidden in POSITIONAL_JOB_HIDDEN {
+                        o.remove(*hidden);
                     }
                 }
                 job

@@ -3482,6 +3482,7 @@ mod tests {
             let jobs = parse(&engine.activate_jobs(job_type, 1, 100.0, "W", None).unwrap());
             assert!(jobs[0].get("jobLeaseToken").unwrap().is_null());
             assert!(jobs[0].get("jobLease").is_none());
+            assert!(jobs[0].get("leaseToken").is_none());
             let key = jobs[0]["key"].as_str().unwrap();
             engine.fail_job(key, 2, "retry", None, None).unwrap();
             let jobs = parse(
