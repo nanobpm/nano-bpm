@@ -1951,8 +1951,9 @@ impl FieldOverride {
     }
 }
 
-/// Matches an event by variant and, optionally, its `element_id` and/or (for a
-/// `SequenceFlowTaken`) its `from` source element.
+/// Matches an event by variant and, optionally, its `element_id`, (for a
+/// `SequenceFlowTaken`) its `from` source element and/or (for a variable write)
+/// a `variable` name it writes.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EventPattern {
@@ -1965,6 +1966,13 @@ pub struct EventPattern {
     /// (the entry into the body, `start → review`) — #1528.
     #[serde(default)]
     pub from: Option<String>,
+    /// A variable write (`VariablesUpdated` / `ScopedVariablesUpdated`) carries
+    /// no `element_id`; scoping on a variable NAME it writes lets a divergence
+    /// name ONE write (#1999: prev's body-level `status` output mapping)
+    /// without also matching a write both sides make (the aggregated
+    /// `results` output collection).
+    #[serde(default)]
+    pub variable: Option<String>,
 }
 
 impl EventPattern {
@@ -1979,6 +1987,11 @@ impl EventPattern {
                 .from
                 .as_deref()
                 .is_none_or(|f| body.get("from").and_then(Json::as_str) == Some(f))
+            && self.variable.as_deref().is_none_or(|v| {
+                body.get("variables")
+                    .and_then(Json::as_object)
+                    .is_some_and(|vars| vars.contains_key(v))
+            })
     }
 }
 

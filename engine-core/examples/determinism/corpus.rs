@@ -1188,6 +1188,51 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         vars(&[("items", Value::List(vec![Value::Int(1), Value::Int(2)]))]),
     ));
 
+    // ---- Multi-instance body output mappings (#1999) ----------------------
+    // Zeebe applies an MI activity's `zeebe:output` mappings per INNER
+    // instance only; the previous release ALSO re-applied them at body
+    // completion. An EMPTY loop (no inner instance) isolates that: head writes
+    // only the aggregated `outputCollection`, prev additionally writes the
+    // mapping's target — an upgrade-boundary behavioural change ratified in
+    // `divergence-allowlist.json`. No jobs, so the scenario's command count is
+    // release-independent.
+    g.scenario("multi-instance-body-output-mapping");
+    let mi_out = ProcessBuilder::new("mi_body_output")
+        .start_event("start")
+        .service_task("each", "mi-body-output")
+        .with_multi_instance(
+            "each",
+            nanobpmn_engine_core::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: Some("results".to_string()),
+                output_element: Some("=item".to_string()),
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .with_io(
+            "each",
+            nanobpmn_engine_core::IoMapping {
+                inputs: Vec::new(),
+                outputs: vec![nanobpmn_engine_core::Mapping {
+                    source: "=\"done\"".to_string(),
+                    target: "status".to_string(),
+                }],
+            },
+        )
+        .end_event("end")
+        .connect("start", "each")
+        .connect("each", "end")
+        .build()
+        .expect("mi_body_output");
+    g.push(Command::DeployProcess(mi_out));
+    g.push(create(
+        "mi_body_output",
+        vars(&[("items", Value::List(Vec::new()))]),
+    ));
+
     // ---- Newest log variants last (see module doc) ------------------------
     g.scenario("newest-variants");
     g.push_json(json!({"CreateClusterVariable": {

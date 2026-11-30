@@ -5002,10 +5002,9 @@ impl Engine {
                             // output mappings, so it cannot fail there). It still
                             // decodes from pre-#1999 journals/snapshots; its
                             // re-drive completes the body (aggregate only, no
-                            // body-level output mappings). No dedicated test: the
-                            // current engine cannot raise such an incident, and the
-                            // re-drive is the ordinary `CompleteMiBody` step the MI
-                            // body tests already cover.
+                            // body-level output mappings). Pinned by
+                            // `tests/legacy_mi_body_completion_redrive.rs`, which
+                            // replays a pre-#1999 journal and resolves it.
                             Some(state::IoMappingRedrive::MiBodyCompletion) => {
                                 Some(Step::CompleteMiBody {
                                     instance_key,
