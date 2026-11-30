@@ -43,7 +43,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use nano_server_raft::raft::{FIRST_REGISTRATION_LOG, FIRST_TICK_LOG};
+use nano_server_raft::raft::{FIRST_REGISTRATION_LOG, FIRST_TICK_LOG, HOLD_REGISTRATION_ENV};
 
 const NODES: usize = 3;
 const PARTITIONS: u64 = 3;
@@ -176,6 +176,10 @@ impl Cluster {
             .env("NANOBPMN_RF", NODES.to_string())
             .env("NANOBPMN_PARTITIONS", PARTITIONS.to_string())
             .env("NANOBPMN_RAFT", "1")
+            // #2116: hold Raft bootstrap until the first clock tick, so the
+            // empty-registry tick window is exercised deterministically.
+            // Previous-release binaries ignore it.
+            .env(HOLD_REGISTRATION_ENV, "1")
             .env("PORT", m.port.to_string())
             // Journal snapshots only when the harness forces one through
             // `POST /debug/journal-snapshot` (#2058), so the snapshot a restart

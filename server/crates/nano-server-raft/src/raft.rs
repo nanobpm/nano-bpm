@@ -5172,6 +5172,40 @@ pub const FIRST_REGISTRATION_LOG: &str = "raft registry: first partition registe
 /// asserts a Raft node's mid-bootstrap tick took the Raft path (#2054).
 pub const FIRST_TICK_LOG: &str = "clock tick: first tick";
 
+/// Test-only env gate (#2116): when set to `1`, [`hold_until_first_tick`]
+/// blocks startup Raft bootstrap until the clock-tick loop has completed its
+/// first tick ([`mark_first_tick`]), so the mixed-binary harness exercises the
+/// empty-registry tick window deterministically instead of by scheduling luck.
+pub const HOLD_REGISTRATION_ENV: &str = "NANOBPMN_TEST_HOLD_REGISTRATION_UNTIL_FIRST_TICK";
+
+static FIRST_TICK_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FIRST_TICK_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Records that the clock-tick loop finished its first tick, releasing any
+/// [`hold_until_first_tick`] waiter.
+pub fn mark_first_tick() {
+    FIRST_TICK_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+    FIRST_TICK_NOTIFY.notify_waiters();
+}
+
+/// Waits for [`mark_first_tick`] iff [`HOLD_REGISTRATION_ENV`] is `1`; a
+/// no-op otherwise (production never sets it).
+pub async fn hold_until_first_tick() {
+    if std::env::var(HOLD_REGISTRATION_ENV).as_deref() != Ok("1") {
+        return;
+    }
+    tracing::info!("{HOLD_REGISTRATION_ENV}=1: holding Raft bootstrap until the first clock tick");
+    loop {
+        // Register interest before checking the flag so a concurrent
+        // `notify_waiters` cannot be missed.
+        let notified = FIRST_TICK_NOTIFY.notified();
+        if FIRST_TICK_DONE.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// The set of Raft groups this node hosts, keyed by partition id. A node hosts a
 /// group for every partition it is a replica of; the falcon handler looks
 /// up the target partition here to feed it an inbound RPC, and the write path

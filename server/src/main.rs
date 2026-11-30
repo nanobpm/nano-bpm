@@ -19449,6 +19449,8 @@ impl ServerImpl {
     /// for every partition this node replicates, then forms the groups it leads.
     async fn raft_bootstrap(&self) {
         let server = self;
+        // #2116 test gate: no-op unless the harness opts in.
+        crate::raft::hold_until_first_tick().await;
         // Reclaim orphaned snapshot staging dirs from dead nano processes before
         // hosting any partition, so a receiver/failover member's temp snapshots
         // (and any multi-GB aborted-install partials) from prior boots don't
@@ -32630,6 +32632,7 @@ async fn main() {
                     );
                 }
                 let outcomes = tick_server.clock_tick(path, now, multi_partition).await;
+                crate::raft::mark_first_tick();
                 let mut produced = false;
                 let mut routable: Vec<Event> = Vec::new();
                 for (p, mut r) in outcomes {
