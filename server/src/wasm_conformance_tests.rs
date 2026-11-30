@@ -34,7 +34,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use axum::body::Body;
 use axum::http::{Method, Request};
-use nanobpmn_engine_wasm::{HOST_REJECTION_PREFIX, POSITIONAL_JOB_ALIASES, TestEngine};
+use nanobpmn_engine_wasm::{
+    HOST_REJECTION_PREFIX, POSITIONAL_JOB_ALIASES, POSITIONAL_JOB_HIDDEN, TestEngine,
+};
 use serde_json::{Value as J, json};
 use tower::ServiceExt;
 
@@ -682,6 +684,23 @@ fn rest_view(eng: &TestEngine, method: &str, mut out: J) -> J {
     }
 }
 
+/// The server answer as the positional facade can express it: `activateJobs`
+/// deliberately never exposes the deprecated job fields
+/// (`POSITIONAL_JOB_HIDDEN`), so they cannot be reconstructed on the wasm side
+/// and are dropped from the server's jobs before comparing.
+fn positional_projection(method: &str, mut out: J) -> J {
+    if method == "activateJobs"
+        && let Some(J::Array(jobs)) = out.get_mut("jobs")
+    {
+        for job in jobs.iter_mut().filter_map(J::as_object_mut) {
+            for hidden in POSITIONAL_JOB_HIDDEN {
+                job.remove(*hidden);
+            }
+        }
+    }
+    out
+}
+
 /// A facade rejection on the host: a panic whose message ends with the
 /// ProblemDetail fields `problem_err` appends (`[status=… title=… …]`), or
 /// a bare-string rejection with neither.
@@ -810,7 +829,8 @@ fn compare(step: &Step, server: &Outcome, wasm: &Outcome) -> Vec<String> {
     match (server, wasm) {
         (Outcome::Accepted(a), Outcome::Accepted(b)) => {
             if step.compare_body {
-                diff("", &normalise(a), &normalise(b), &mut out);
+                let a = positional_projection(js_method(step), a.clone());
+                diff("", &normalise(&a), &normalise(b), &mut out);
             }
         }
         (Outcome::Rejected { .. }, Outcome::Rejected { .. }) if server == wasm => {}

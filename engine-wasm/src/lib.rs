@@ -81,7 +81,7 @@ mod gateway;
 #[cfg(feature = "read-model")]
 mod facade;
 #[cfg(feature = "read-model")]
-pub use facade::POSITIONAL_JOB_ALIASES;
+pub use facade::{POSITIONAL_JOB_ALIASES, POSITIONAL_JOB_HIDDEN};
 #[cfg(all(test, feature = "read-model"))]
 #[allow(
     clippy::unwrap_used,
