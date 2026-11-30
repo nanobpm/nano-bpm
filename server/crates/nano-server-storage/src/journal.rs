@@ -1581,7 +1581,7 @@ impl Journal {
         // terminal ring would otherwise have its retained supersede recreated
         // as a pending report the sender's checkpoint does not hold. Still
         // BEFORE the backlog rebuild, which must see only in-flight work.
-        self.engine.evict_completed();
+        self.evict_completed_retaining_cold_parents();
         // #1608: a report whose supersede is DURABLE survives the adoption —
         // the snapshot the leader sent covers only settled state, so a
         // supersede whose retry never committed must be re-parked from the
@@ -1683,7 +1683,7 @@ impl Journal {
         // eviction for them — without this sweep the rebuilt engine pins its
         // whole completed history resident indefinitely (the boot path runs the
         // same post-catch-up `evict_completed` for the same reason).
-        self.engine.evict_completed();
+        self.evict_completed_retaining_cold_parents();
         // Orphan reports describe the superseded engine (#1574 review).
         self.discard_orphan_reports();
         // #1608: a report whose supersede is DURABLE survives the rebuild —
@@ -3516,7 +3516,9 @@ impl Journal {
             // than aborting the eviction pass.
             let _ = store.forget(keys);
         }
-        self.engine.evict_instances(keys)
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        self.engine
+            .evict_instances_with(keys, &|k| cold.is_some_and(|i| i.contains(k)))
     }
 
     /// Follower-side reaping for the partition leader's out-of-band retirement
@@ -3531,7 +3533,10 @@ impl Journal {
     /// dormant, i.e. live, by construction, so the cold tier is never touched:
     /// it is rehydrated and evicted through the log like any live instance.
     pub fn retire_instances(&mut self, keys: &[Key]) -> usize {
-        let reaped = self.engine.retire_instances(keys);
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        let reaped = self
+            .engine
+            .retire_instances_with(keys, &|k| cold.is_some_and(|i| i.contains(k)));
         self.forget_reaped(reaped)
     }
 
@@ -3567,7 +3572,17 @@ impl Journal {
     /// Evicts every completed instance from hot state (used after a boot replay,
     /// once the read model is caught up). Mirrors [`Engine::evict_completed`].
     pub fn evict_completed(&mut self) -> usize {
-        self.engine.evict_completed()
+        self.evict_completed_retaining_cold_parents()
+    }
+
+    /// The single cold-aware completed sweep (#2145): a completed child whose
+    /// parent sits in the cold tier is kept, because the sweep can run before
+    /// the recovery scan rehydrates that parent and the child is then the only
+    /// record of its lost release.
+    fn evict_completed_retaining_cold_parents(&mut self) -> usize {
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        self.engine
+            .evict_completed_with(&|k| cold.is_some_and(|i| i.contains(k)))
     }
 
     /// The owner-side low-water mark broadcast to this partition's follower
@@ -3587,7 +3602,10 @@ impl Journal {
     /// instances, and reaping them here would make this replica answer later
     /// activations and completions differently from the leader (#1908).
     pub fn retire_below(&mut self, low_water: Key, max_remove: usize) -> usize {
-        let reaped = self.engine.retire_below(low_water, max_remove);
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        let reaped = self.engine.retire_below_with(low_water, max_remove, &|k| {
+            cold.is_some_and(|i| i.contains(k))
+        });
         self.forget_reaped(reaped)
     }
 
@@ -6840,7 +6858,7 @@ mod tests {
         }
         let parent = ProcessBuilder::new("feature")
             .start_event("start")
-            .call_activity("implement", "ic")
+            .call_activity_with_propagation("implement", "ic", true, false)
             .service_task("after", "after-job")
             .end_event("end")
             .connect("start", "implement")
@@ -6904,7 +6922,7 @@ mod tests {
             .unwrap();
         let parent = ProcessBuilder::new("feature")
             .start_event("start")
-            .call_activity("implement", "ic")
+            .call_activity_with_propagation("implement", "ic", true, false)
             .service_task("after", "after-job")
             .end_event("end")
             .connect("start", "implement")
@@ -6981,7 +6999,7 @@ mod tests {
             .unwrap();
         let mid = ProcessBuilder::new("md")
             .start_event("s")
-            .call_activity("call_lf", "lf")
+            .call_activity_with_propagation("call_lf", "lf", true, false)
             .end_event("md_end")
             .connect("s", "call_lf")
             .connect("call_lf", "md_end")
@@ -6989,7 +7007,7 @@ mod tests {
             .unwrap();
         let top = ProcessBuilder::new("tp")
             .start_event("s")
-            .call_activity("call_md", "md")
+            .call_activity_with_propagation("call_md", "md", true, false)
             .service_task("after", "after-job")
             .end_event("tp_end")
             .connect("s", "call_md")
@@ -7007,7 +7025,7 @@ mod tests {
     fn force_mixed_residency(journal: &mut Journal, chain: &[Key], cold: &[bool]) {
         let snapshots: Vec<_> = chain
             .iter()
-            .map(|k| journal.engine.snapshot_instance(*k))
+            .map(|k| journal.engine.snapshot_instance_unpinned(*k))
             .collect();
         for (snapshot, is_cold) in snapshots.into_iter().zip(cold) {
             let Some(snapshot) = snapshot else { continue };
@@ -7931,6 +7949,13 @@ mod tests {
                 Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
             journal.set_cold_spill(store, 1, 0);
             force_mixed_residency(&mut journal, &[leaf, mid, top], &cold);
+            // #2145 review: the post-adoption completed sweep runs before the
+            // recovery scan rehydrates a cold parent; it must keep the leaf.
+            journal.evict_completed();
+            assert!(
+                journal.instance(leaf).is_some(),
+                "mix {cold:?}: leaf evicted"
+            );
             let events = journal
                 .apply_synced(Command::RecoverStrandedCompletions {
                     instance_keys: vec![leaf],
@@ -7976,7 +8001,7 @@ mod tests {
         let parent = ProcessBuilder::new("feature")
             .start_event("start")
             .parallel_gateway("fork")
-            .call_activity("implement", "ic")
+            .call_activity_with_propagation("implement", "ic", true, false)
             .call_activity("other", "sib")
             .terminate_end_event("tend")
             .end_event("oend")

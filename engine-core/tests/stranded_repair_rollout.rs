@@ -6,13 +6,16 @@
 //! properties the per-instance unit tests in `engine/tests/call_activity.rs`
 //! do not:
 //!
-//! 1. **Mixed-version, multi-replica convergence** — replicas replay the same
-//!    command log through the determinism harness (`examples/determinism`
-//!    runner, the same code the determinism CI and its previous-release cell
-//!    run). While a previous-release member is present the leader never
-//!    proposes the repair (`FEATURE_STRANDED_COMPLETION_RECOVERY` gate), so a
-//!    previous-release replica and current replicas apply an identical log and
-//!    must agree byte for byte; once every member is current the repair is
+//! 1. **Mixed-version, multi-replica convergence (same-binary model)** —
+//!    replicas replay the same command log through the determinism harness
+//!    (`examples/determinism` runner). While a previous-release member is
+//!    present the server never proposes the repair (the
+//!    `FEATURE_STRANDED_COMPLETION_RECOVERY` gate, `all_peers_support` in the
+//!    server; modelled here by a log without the repair), so every replica
+//!    applies an identical log of pre-existing command variants and must agree
+//!    byte for byte across restart and eviction. A real previous-release
+//!    BINARY replay is the `determinism` CI gate's prev-release step, not this
+//!    test; once every member is current the repair is
 //!    proposed and every replica — whatever its restart history or cache
 //!    residency — converges to the same state.
 //! 2. **Legacy output preservation** — the repair emits only event variants
@@ -297,6 +300,51 @@ fn a_completed_child_awaiting_release_survives_every_eviction_path() {
     assert!(engine.evict_instance(h.child));
 }
 
+/// Suspending a parked parent keeps its call token: the release is still
+/// owed on resume, so the completed child must survive eviction meanwhile
+/// (#2145 review).
+#[test]
+fn a_completed_child_survives_eviction_while_its_parent_is_suspended() {
+    let h = history(Cut::ChildCompletedParentParked, false);
+    let mut engine = replica(&h);
+    engine
+        .apply_command(Command::suspend_instance(h.parent))
+        .unwrap();
+    assert_eq!(engine.evict_completed(), 0);
+    assert!(!engine.evict_instance(h.child));
+    assert!(engine.retire_below(Key::MAX, usize::MAX).is_empty());
+    engine
+        .apply_command(Command::resume_instance(h.parent))
+        .unwrap();
+    assert_eq!(engine.stranded_completion_candidates(), vec![h.child]);
+    recover(&mut engine);
+    assert!(parent_released(&engine, h.parent));
+}
+
+/// A legacy (pre-pin) binary may have spilled the parked parent to cold. The
+/// host's post-adoption sweep runs before the recovery scan rehydrates it, so
+/// every cold-aware eviction path must keep the completed child (#2145 review).
+#[test]
+fn a_completed_child_of_a_cold_parent_survives_every_cold_aware_eviction() {
+    let h = history(Cut::ChildCompletedParentParked, false);
+    let mut engine = replica(&h);
+    let parent = engine
+        .snapshot_instance_unpinned(h.parent)
+        .expect("legacy spill of the parent");
+    let cold = |k: Key| k == h.parent;
+    assert_eq!(engine.evict_completed_with(&cold), 0);
+    assert_eq!(engine.evict_instances_with(&[h.child], &cold), 0);
+    assert!(engine.retire_instances_with(&[h.child], &cold).is_empty());
+    assert!(engine
+        .retire_below_with(Key::MAX, usize::MAX, &cold)
+        .is_empty());
+    // The parent comes back; the lost release is still repairable.
+    engine.rehydrate_instance(parent);
+    assert_eq!(engine.stranded_completion_candidates(), vec![h.child]);
+    recover(&mut engine);
+    assert!(parent_released(&engine, h.parent));
+}
+
 // ---- 1. mixed-version, multi-replica convergence ---------------------------
 
 /// The command log a leader writes for the scenario: ordinary traffic, then
@@ -385,15 +433,15 @@ fn mixed_version_replicas_converge_before_and_after_the_rollout() {
         // (it carries no new variant) and every replica agrees.
         let mixed = leader_log(&h, false);
         assert!(!mixed.contains("RecoverStrandedCompletions"));
-        let previous_release = replica_run(&h, &mixed, false, false);
-        assert!(
-            !previous_release.contains("undecodable"),
-            "{previous_release}"
-        );
+        // Same-version baseline: the previous-release BINARY replay is the
+        // `determinism` CI gate (scripts/determinism-ci.sh prev-release), and
+        // the proposal gate itself is server-side (`all_peers_support`).
+        let mixed_baseline = replica_run(&h, &mixed, false, false);
+        assert!(!mixed_baseline.contains("undecodable"), "{mixed_baseline}");
         for (restart, evict) in [(false, false), (true, false), (false, true), (true, true)] {
             assert_eq!(
                 replica_run(&h, &mixed, restart, evict),
-                previous_release,
+                mixed_baseline,
                 "{cut:?}: mixed-version replica (restart={restart}, evict={evict}) diverged"
             );
         }

@@ -158,9 +158,15 @@ impl Engine {
         ) else {
             return false;
         };
+        // Active OR Suspended: suspending a parked parent keeps its call
+        // token in `active`, and the release is still owed once it resumes —
+        // evicting the child meanwhile would lose the only record of it.
         child.state == ProcessInstanceState::Completed
             && self.state.instances.get(&parent).is_some_and(|p| {
-                p.state == ProcessInstanceState::Active && p.active.contains_key(&call_eik)
+                matches!(
+                    p.state,
+                    ProcessInstanceState::Active | ProcessInstanceState::Suspended
+                ) && p.active.contains_key(&call_eik)
             })
     }
 
