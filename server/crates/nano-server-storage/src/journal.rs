@@ -2539,9 +2539,6 @@ impl Journal {
         }
     }
 
-    /// The RESIDENT instance a key-targeted, completion-capable command
-    /// addresses (the cold routing index only names cold ones). Used to walk
-    /// its ancestor chain before apply (#2104).
     /// Whether `command` can drive a token onward and so cascade a
     /// completion or termination through the call-activity tree (#2104
     /// review). Fails open towards PREPARATION: every command not named
@@ -2576,6 +2573,9 @@ impl Journal {
         }
     }
 
+    /// The RESIDENT instance a key-targeted, completion-capable command
+    /// addresses (the cold routing index only names cold ones). Used to walk
+    /// its ancestor chain before apply (#2104).
     fn resident_command_instance(&self, command: &Command) -> Option<Key> {
         let state = self.engine.state();
         match command {
