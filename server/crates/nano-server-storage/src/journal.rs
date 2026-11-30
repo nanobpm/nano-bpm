@@ -2562,15 +2562,24 @@ impl Journal {
             // A conditional catch can complete on a variable write: resolve
             // the owner exactly as the engine's `SetVariables` does.
             Command::SetVariables { scope_key, .. } => self.engine.variable_scope_owner(*scope_key),
+            // `cancel_remaining: true` can complete the ad-hoc container and
+            // advance its owner (e.g. to a terminate end event): resolve the
+            // owner as `resolve_cascade_terminal_deadlines_with` does.
+            Command::ActivateAdHocActivities {
+                ad_hoc_instance_key,
+                ..
+            } => self.engine.variable_scope_owner(*ad_hoc_instance_key),
             _ => None,
         }
     }
 
-    /// The RESIDENT child instances (those with a calling parent) that a
-    /// trigger-routed command may drive to completion: due timers
+    /// The nonterminal RESIDENT instances — top-level or call-activity
+    /// children — that a trigger-routed command may drive onward: due timers
     /// (`TriggerTimers`), matching message subscriptions (`CorrelateMessage`)
-    /// and matching signal subscriptions (`BroadcastSignal`). A superset is
-    /// harmless — paging an ancestor in emits no events (#2104).
+    /// and matching signal subscriptions (`BroadcastSignal`). Top-level
+    /// recipients are included because a trigger can take them to a
+    /// terminate end event whose cascade must reach cold children (#2104
+    /// review). A superset is harmless — paging in emits no events.
     fn resident_trigger_instances(&self, command: &Command) -> Vec<Key> {
         let state = self.engine.state();
         let mut keys: BTreeSet<Key> = BTreeSet::new();
@@ -2609,11 +2618,10 @@ impl Journal {
         keys.into_iter()
             .filter(|k| {
                 state.instances.get(k).is_some_and(|i| {
-                    i.parent_process_instance_key.is_some()
-                        && !matches!(
-                            i.state,
-                            ProcessInstanceState::Completed | ProcessInstanceState::Terminated
-                        )
+                    !matches!(
+                        i.state,
+                        ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+                    )
                 })
             })
             .collect()
@@ -3040,20 +3048,9 @@ impl Journal {
     /// whose row is unreadable, if any (it stays cold; the caller fails
     /// closed).
     fn rehydrate_cold_descendants(&mut self, root: Key) -> Option<Key> {
-        // Resident parent → children, built ONCE: scanning `instances` per
-        // visited descendant is O(N × D) on the partition command path (Copilot
-        // on #1418). A rehydrated child is pushed onto the frontier itself, so
-        // its own children are looked up under its key — the map needs no
-        // re-keying as instances page back in.
-        let mut resident_children: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
-        for instance in self.engine.state().instances.values() {
-            if let Some(parent) = instance.parent_process_instance_key {
-                resident_children
-                    .entry(parent)
-                    .or_default()
-                    .push(instance.key);
-            }
-        }
+        // Resident children come from the engine's maintained
+        // `children_by_parent` index (kept in lockstep as instances page in
+        // and out), so no partition-wide scan runs per root (#2104 review).
         let mut unavailable = None;
         let mut frontier = vec![root];
         let mut seen: BTreeSet<Key> = BTreeSet::new();
@@ -3075,7 +3072,9 @@ impl Journal {
                 }
             }
             frontier.extend(
-                resident_children
+                self.engine
+                    .state()
+                    .children_by_parent
                     .get(&parent)
                     .into_iter()
                     .flatten()
@@ -4485,14 +4484,17 @@ impl Journal {
         if self.fenced {
             return (Arc::new(Vec::new()), Commit::ready());
         }
-        // Rehydrate any cold instance whose armed timer is now due, so the tick
-        // can fire it. No-op when nothing cold is due.
-        if let Some(cold) = self.cold.as_ref() {
-            let due = cold.index.instances_due(now);
-            for key in due {
-                // An unreadable row stays cold and armed; the next tick retries.
-                let _ = self.rehydrate_cold(key);
-            }
+        // Same preparation as the applied `TriggerTimers` command (#2104
+        // review): page in due cold instances, every fired instance's
+        // ancestor chain and its whole call-activity tree, so a cascade to a
+        // terminate end event reaches cold siblings. An unreadable ancestor or
+        // tree member fails the tick closed (nothing fires; the next tick
+        // retries) rather than dropping a release.
+        if self
+            .ensure_resident_for_command(&Command::TriggerTimers { now })
+            .is_err()
+        {
+            return (Arc::new(Vec::new()), Commit::ready());
         }
         let events = Arc::new(self.engine.trigger_timers(now));
         let commit = self.persist(&events);
@@ -7088,6 +7090,100 @@ mod tests {
                 Some(r) => assert_eq!(&events, r, "mix {cold:?} diverges from all-resident"),
             }
         }
+    }
+
+    /// #2104 review: a TOP-LEVEL timer that drives its instance to a
+    /// terminate end event must terminate a cold call-activity child exactly
+    /// as a resident one — through the applied `TriggerTimers` command AND
+    /// the `Journal::trigger_timers` convenience API.
+    #[test]
+    fn top_level_timer_termination_reaches_cold_child() {
+        let idle = ProcessBuilder::new("idle")
+            .start_event("s")
+            .timer_intermediate_catch_event("wait", 1_000_000_000)
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("tp")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .timer_intermediate_catch_event("soon", 5)
+            .call_activity("call_idle", "idle")
+            .terminate_end_event("kill")
+            .end_event("e")
+            .connect("s", "fork")
+            .connect("fork", "soon")
+            .connect("fork", "call_idle")
+            .connect("soon", "kill")
+            .connect("call_idle", "e")
+            .build()
+            .unwrap();
+        for via_api in [false, true] {
+            let mut reference: Option<Vec<Event>> = None;
+            for cold_child in [false, true] {
+                let cold = [cold_child];
+                let mut journal = cold_journal();
+                for def in [idle.clone(), top.clone()] {
+                    let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+                }
+                let top_key = journal
+                    .apply_synced(Command::create_instance("tp"))
+                    .unwrap()
+                    .iter()
+                    .find_map(|e| e.instance_key())
+                    .unwrap();
+                let idle_key = *journal
+                    .engine
+                    .state()
+                    .instances
+                    .iter()
+                    .find(|(_, i)| i.parent_process_instance_key == Some(top_key))
+                    .unwrap()
+                    .0;
+                force_mixed_residency(&mut journal, &[idle_key], &cold);
+                let now = 1_000_000;
+                let events = if via_api {
+                    journal.trigger_timers(now).0.to_vec()
+                } else {
+                    journal
+                        .apply_synced(Command::TriggerTimers { now })
+                        .unwrap()
+                        .to_vec()
+                };
+                assert!(
+                    !journal.cold.as_ref().unwrap().index.contains(idle_key),
+                    "api={via_api} mix {cold:?}: the cold child must be paged in"
+                );
+                assert!(
+                    journal.instance(idle_key).is_none_or(|i| matches!(
+                        i.state,
+                        ProcessInstanceState::Terminated | ProcessInstanceState::Completed
+                    )),
+                    "api={via_api} mix {cold:?}: the child must not outlive its parent"
+                );
+                match &reference {
+                    None => reference = Some(events),
+                    Some(r) => assert_eq!(&events, r, "api={via_api} mix {cold:?} diverges"),
+                }
+            }
+        }
+    }
+
+    /// #2104 review: `ActivateAdHocActivities` (which can complete its
+    /// container with `cancel_remaining`) resolves to its owning instance so
+    /// the shared ancestor/tree preparation runs.
+    #[test]
+    fn adhoc_activation_addresses_its_owning_instance() {
+        let mut journal = cold_journal();
+        let key = deploy_and_create(&mut journal);
+        let cmd = Command::ActivateAdHocActivities {
+            ad_hoc_instance_key: key,
+            activate_elements: Vec::new(),
+            cancel_remaining: true,
+        };
+        assert_eq!(journal.resident_command_instance(&cmd), Some(key));
     }
 
     /// #2104 review: triggered / canceled timers are retained, so the
