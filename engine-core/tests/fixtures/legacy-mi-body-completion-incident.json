@@ -1,0 +1,229 @@
+[
+  {
+    "DeploymentCreated": {
+      "deployment_key": 1
+    }
+  },
+  {
+    "ProcessDeployed": {
+      "deployment_key": 1,
+      "process_definition_key": 2,
+      "version": 1,
+      "process": {
+        "id": "mi-body-out",
+        "name": null,
+        "elements": {
+          "each": {
+            "id": "each",
+            "kind": {
+              "ServiceTask": {
+                "job_type": "handle",
+                "priority": null,
+                "custom_headers": {},
+                "linked_resources": []
+              }
+            },
+            "name": null,
+            "outgoing": [
+              {
+                "to": "end",
+                "condition": null,
+                "is_default": false
+              }
+            ],
+            "parent": null,
+            "io": {
+              "inputs": [],
+              "outputs": [
+                {
+                  "source": "=assert(badOut, badOut instance of number) + 1",
+                  "target": "summary"
+                }
+              ]
+            },
+            "timer": null,
+            "retries": null,
+            "multi_instance": {
+              "input_collection": "=items",
+              "input_element": "item",
+              "output_collection": "results",
+              "output_element": "=item",
+              "completion_condition": null,
+              "cancel_remaining_instances": true,
+              "sequential": false
+            },
+            "start_listeners": [],
+            "end_listeners": [],
+            "task_listeners": [],
+            "properties": {}
+          },
+          "end": {
+            "id": "end",
+            "kind": "EndEvent",
+            "name": null,
+            "outgoing": [],
+            "parent": null,
+            "io": {
+              "inputs": [],
+              "outputs": []
+            },
+            "timer": null,
+            "retries": null,
+            "multi_instance": null,
+            "start_listeners": [],
+            "end_listeners": [],
+            "task_listeners": [],
+            "properties": {}
+          },
+          "start": {
+            "id": "start",
+            "kind": "StartEvent",
+            "name": null,
+            "outgoing": [
+              {
+                "to": "each",
+                "condition": null,
+                "is_default": false
+              }
+            ],
+            "parent": null,
+            "io": {
+              "inputs": [],
+              "outputs": []
+            },
+            "timer": null,
+            "retries": null,
+            "multi_instance": null,
+            "start_listeners": [],
+            "end_listeners": [],
+            "task_listeners": [],
+            "properties": {}
+          }
+        },
+        "start_event": "start",
+        "xml": "",
+        "adhoc": [],
+        "start_form_id": null
+      }
+    }
+  },
+  {
+    "ProcessInstanceCreated": {
+      "instance_key": 3,
+      "process_id": "mi-body-out",
+      "variables": {
+        "badOut": {
+          "Str": "oops"
+        },
+        "items": {
+          "List": []
+        }
+      },
+      "created_at": 2000,
+      "tags": [],
+      "business_id": null,
+      "process_definition_key": 2,
+      "version": 1,
+      "parent_process_instance_key": null,
+      "parent_element_instance_key": null
+    }
+  },
+  {
+    "ElementActivating": {
+      "instance_key": 3,
+      "element_instance_key": 4,
+      "element_id": "start",
+      "scope": 0
+    }
+  },
+  {
+    "ElementActivated": {
+      "instance_key": 3,
+      "element_instance_key": 4,
+      "element_id": "start",
+      "scope": 0
+    }
+  },
+  {
+    "ElementCompleting": {
+      "instance_key": 3,
+      "element_instance_key": 4,
+      "element_id": "start"
+    }
+  },
+  {
+    "ElementCompleted": {
+      "instance_key": 3,
+      "element_instance_key": 4,
+      "element_id": "start"
+    }
+  },
+  {
+    "SequenceFlowTaken": {
+      "instance_key": 3,
+      "from": "start",
+      "to": "each"
+    }
+  },
+  {
+    "ElementActivating": {
+      "instance_key": 3,
+      "element_instance_key": 5,
+      "element_id": "each",
+      "scope": 0
+    }
+  },
+  {
+    "VariableScopeCreated": {
+      "instance_key": 3,
+      "scope_key": 5,
+      "parent_scope_key": 0
+    }
+  },
+  {
+    "MultiInstanceActivated": {
+      "instance_key": 3,
+      "body_key": 5,
+      "element_id": "each",
+      "sequential": false,
+      "items": [],
+      "input_element": "item",
+      "output_collection": "results",
+      "output_element": "=item",
+      "completion_condition": null,
+      "cancel_remaining_instances": true
+    }
+  },
+  {
+    "ScopedVariablesUpdated": {
+      "instance_key": 3,
+      "scope_key": 5,
+      "variables": {
+        "results": {
+          "List": []
+        }
+      }
+    }
+  },
+  {
+    "ElementActivated": {
+      "instance_key": 3,
+      "element_instance_key": 5,
+      "element_id": "each",
+      "scope": 0
+    }
+  },
+  {
+    "IncidentRaised": {
+      "incident_key": 6,
+      "instance_key": 3,
+      "element_instance_key": 5,
+      "element_id": "each",
+      "kind": "IoMapping",
+      "redrive": "MiBodyCompletion",
+      "reason": "failed to evaluate io mapping source '=assert(badOut, badOut instance of number) + 1' for target 'summary': assert failed: The condition is not fulfilled",
+      "job_key": null,
+      "created_at": 2000
+    }
+  }
+]

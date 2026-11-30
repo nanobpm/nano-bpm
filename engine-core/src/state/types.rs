@@ -1604,8 +1604,11 @@ pub enum IoMappingRedrive {
     /// body's fan-out (re-apply body input mappings, re-evaluate the input
     /// collection, spawn the children) for the same already-activated body.
     MiBodyActivation,
-    /// A multi-instance **body** output-aggregation failure: re-run the body's
-    /// completion (aggregate + re-apply the activity's output mappings).
+    /// **Legacy, replay-compat only.** A pre-#1999 multi-instance **body**
+    /// output-mapping failure. Since #1999 the body applies no output mappings,
+    /// so nothing creates this redrive any more; it exists so journals and
+    /// snapshots written before #1999 still decode. Its re-drive completes the
+    /// body (aggregate the output collection) without body-level mappings.
     MiBodyCompletion,
     /// An ad-hoc **tool** input-mapping failure: re-activate the tool child with
     /// its original seed `variables` (no tool child was created on the failed

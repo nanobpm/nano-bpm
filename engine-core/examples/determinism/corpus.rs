@@ -1188,6 +1188,51 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         vars(&[("items", Value::List(vec![Value::Int(1), Value::Int(2)]))]),
     ));
 
+    // ---- Multi-instance body output mappings (#1999) ----------------------
+    // Zeebe applies an MI activity's `zeebe:output` mappings per INNER
+    // instance only; the previous release ALSO re-applied them at body
+    // completion. An EMPTY loop (no inner instance) isolates that: head writes
+    // only the aggregated `outputCollection`, prev additionally writes the
+    // mapping's target — an upgrade-boundary behavioural change ratified in
+    // `divergence-allowlist.json`. No jobs, so the scenario's command count is
+    // release-independent.
+    g.scenario("multi-instance-body-output-mapping");
+    let mi_out = ProcessBuilder::new("mi_body_output")
+        .start_event("start")
+        .service_task("each", "mi-body-output")
+        .with_multi_instance(
+            "each",
+            nanobpmn_engine_core::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: Some("results".to_string()),
+                output_element: Some("=item".to_string()),
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .with_io(
+            "each",
+            nanobpmn_engine_core::IoMapping {
+                inputs: Vec::new(),
+                outputs: vec![nanobpmn_engine_core::Mapping {
+                    source: "=\"done\"".to_string(),
+                    target: "status".to_string(),
+                }],
+            },
+        )
+        .end_event("end")
+        .connect("start", "each")
+        .connect("each", "end")
+        .build()
+        .expect("mi_body_output");
+    g.push(Command::DeployProcess(mi_out));
+    g.push(create(
+        "mi_body_output",
+        vars(&[("items", Value::List(Vec::new()))]),
+    ));
+
     // ---- Newest log variants last (see module doc) ------------------------
     g.scenario("newest-variants");
     g.push_json(json!({"CreateClusterVariable": {
@@ -1218,6 +1263,56 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::cancel_instance(sc_instance));
     g.push(Command::cancel_instance_including_suspended(sc_instance));
 
+    // ---- Call-activity child activation is a queued follow-up (#2107) ------
+    // Zeebe creates a call activity's child instance as a FOLLOW-UP command
+    // (`createChildProcessInstance`): it takes its FIFO turn behind every
+    // activation already queued, and its `ACTIVATE_ELEMENT` guard rejects a
+    // child whose call activity was torn down first. Here the fork queues the
+    // terminate end before the child's turn, so HEAD spawns no child, where the
+    // previous release created it inline and then terminated it — a ratified
+    // upgrade-boundary divergence (`divergence-allowlist.json`). It runs at the
+    // end: the previous release mints keys for the child it spawns, so every
+    // key minted after it shifts; only `unarmable-boundary-timer`'s instance
+    // follows, and it already expects re-minted keys (`remint_keys`).
+    g.scenario("call-activity-child-activation");
+    let ca_callee = ProcessBuilder::new("ca-callee")
+        .start_event("cs")
+        .message_intermediate_catch_event("cwait", "ca-wait", "=key")
+        .end_event("ce")
+        .connect("cs", "cwait")
+        .connect("cwait", "ce")
+        .build()
+        .expect("ca-callee");
+    g.push(Command::DeployProcess(ca_callee));
+    let ca_parent = ProcessBuilder::new("ca-parent")
+        .start_event("ps")
+        .parallel_gateway("split")
+        .call_activity("call", "ca-callee")
+        .end_event("call_end")
+        .terminate_end_event("stop")
+        .connect("ps", "split")
+        .connect("split", "call")
+        .connect("split", "stop")
+        .connect("call", "call_end")
+        .build()
+        .expect("ca-parent");
+    g.push(Command::DeployProcess(ca_parent));
+    // `unarmable-boundary-timer`'s DEPLOYMENT goes here, ahead of the child
+    // spawn below: a deployment key is raw-compared (not identity-remapped),
+    // so it must be minted before the previous release's extra child keys
+    // shift the key sequence. Its instance keys are re-minted (`remint_keys`).
+    g.scenario("unarmable-boundary-timer");
+    for model in nanobpmn_engine_core::bpmn::parse_bpmn(UNARMABLE_BOUNDARY_BPMN)
+        .expect("unarmable-boundary model")
+    {
+        g.push(Command::DeployProcess(model));
+    }
+    g.scenario("call-activity-child-activation");
+    g.push(create(
+        "ca-parent",
+        vars(&[("key", Value::Str("ca".into()))]),
+    ));
+
     // ---- Unarmable boundary timer (#1917) ----------------------------------
     // A host whose boundary timer cannot be armed now fails its whole
     // activation (Zeebe `CatchEventBehavior.subscribeToEvents`): an incident
@@ -1228,11 +1323,6 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // scenario: head mints one key fewer (no job), which would otherwise shift
     // every later scenario's keys.
     g.scenario("unarmable-boundary-timer");
-    for model in nanobpmn_engine_core::bpmn::parse_bpmn(UNARMABLE_BOUNDARY_BPMN)
-        .expect("unarmable-boundary model")
-    {
-        g.push(Command::DeployProcess(model));
-    }
     let ub = g.push(create("unarmable-boundary", BTreeMap::new()));
     if g.exclude.is_empty() {
         assert!(

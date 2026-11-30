@@ -35,6 +35,63 @@
       "rationale": "upgrade-boundary: Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a mixed-version cluster would journal different events for the same host activation — the new build fails the activation with no job when a boundary timer cannot be armed, where the old build created the job — so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
     },
     {
+      "scenario": "call-activity-child-activation",
+      "expected": {
+        "only_in_prev": [
+          {
+            "variant": "ProcessInstanceCreated",
+            "process_id": "ca-callee"
+          },
+          {
+            "variant": "ElementActivating",
+            "element_id": "cs"
+          },
+          {
+            "variant": "ElementActivated",
+            "element_id": "cs"
+          },
+          {
+            "variant": "ElementCompleting",
+            "element_id": "cs"
+          },
+          {
+            "variant": "ElementCompleted",
+            "element_id": "cs"
+          },
+          {
+            "variant": "SequenceFlowTaken",
+            "from": "cs"
+          },
+          {
+            "variant": "ElementActivating",
+            "element_id": "cwait"
+          },
+          {
+            "variant": "ElementActivated",
+            "element_id": "cwait"
+          },
+          {
+            "variant": "MessageSubscriptionCreated",
+            "element_id": "cwait"
+          },
+          {
+            "variant": "MessageSubscriptionCanceled",
+            "element_id": "cwait"
+          },
+          {
+            "variant": "ProcessInstanceTerminated"
+          }
+        ],
+        "unbalanced": {
+          "reason": "Zeebe parity (#2107): a call activity's child process activation is a queued follow-up (createChildProcessInstance), so a fork that queues a terminate end ahead of it tears the call activity down before the child's turn and the ACTIVATE_ELEMENT guard spawns no child. The previous release created the child inline, ran it to its message catch and then terminated it; head emits none of those child events, so prev's events have no head counterpart."
+        }
+      },
+      "introduced_in": "v0.16.0",
+      "issue": "#2107",
+      "upgrade": "upgrade-boundary",
+      "rationale": "upgrade-boundary: Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a mixed-version cluster would journal different events (and mint different keys) for the same create-instance command — the new build queues a call activity's child activation behind already-queued siblings and spawns no child for a torn-down call activity, where the old build spawned it inline — so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
+    },
+    {
       "scenario": "forked-parallel-multi-instance",
       "expected": {
         "reorder": true,
@@ -44,6 +101,21 @@
       "issue": "#2108",
       "upgrade": "upgrade-boundary",
       "rationale": "upgrade-boundary: not feature-gated (operator decision on https://github.com/nanobpm/nano-bpm/pull/2112). A parallel multi-instance body now activates its children through a Zeebe ProcessInstanceBatch ACTIVATE hop (#2108), so a sibling branch forked alongside the body activates before the first MI child and the same command mints its keys for different elements (reorder + remint_keys); every other event is unchanged. Raft members RE-EXECUTE committed commands (ADR 0066, Rolling upgrade, option C), so previous-release and new members would bind job keys to different tasks. The release requires an all-nodes-same-version (quiesced) upgrade; no rolling upgrade across it."
+    },
+    {
+      "scenario": "multi-instance-body-output-mapping",
+      "expected": {
+        "only_in_prev": [
+          { "variant": "VariablesUpdated", "variable": "status" }
+        ],
+        "unbalanced": {
+          "reason": "Zeebe parity (#1999): an MI activity's zeebe:output mappings run per inner instance only; the previous release re-applied them at body completion, writing the mapping target (`status`) an extra time. Head stops emitting that write outright, so prev's VariablesUpdated has no head counterpart."
+        }
+      },
+      "introduced_in": "v0.16.0",
+      "issue": "#1999",
+      "upgrade": "upgrade-boundary",
+      "rationale": "upgrade-boundary: Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a mixed-version cluster would journal different events for the same MI body completion — the old build re-applies the activity's output mappings at body completion (an extra variable write, or an IO_MAPPING_ERROR incident on an empty loop) where the new build propagates only the output collection — so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
     }
   ]
 }

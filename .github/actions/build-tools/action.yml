@@ -6,7 +6,9 @@ description: >-
   compiled. So required jobs no longer depend on apt: mold and binaryen come
   from pinned, sha256-verified GitHub release downloads (curl with retries),
   and LLVM clang is the runner image's preinstalled toolchain. apt is only a
-  last-resort fallback (with Acquire::Retries + bounded backoff), and the only
+  last-resort fallback (with Acquire::Retries + bounded backoff, scoped to the
+  distro archive sources by apt-sources.sh so a broken preinstalled
+  third-party repo cannot fail it, #2086), and the only
   path for extra distro packages (`apt` input). Guarded by
   scripts/no-bare-apt.test.mjs: no workflow or other action may call apt-get.
 inputs:

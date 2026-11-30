@@ -38,6 +38,7 @@ mod mi_start;
 mod migration;
 mod modify;
 mod resolve;
+mod step_guard;
 pub(crate) mod timer_cycle;
 #[cfg(any(test, kani))]
 mod token_flow;
@@ -808,6 +809,25 @@ enum Step {
         element_instance_key: Key,
         element_id: ElementId,
         preserved_seed: Option<BTreeMap<String, Value>>,
+    },
+    /// Activate the child `PROCESS` a call activity spawned (#2107). Zeebe's
+    /// `CallActivityProcessor.finalizeActivation` creates the child instance via
+    /// `BpmnStateTransitionBehavior.createChildProcessInstance`, which appends
+    /// the child's `ACTIVATE_ELEMENT` as a **follow-up command**: it takes its
+    /// FIFO turn behind every activation already queued (e.g. the sibling
+    /// branches of the fork that activated the call activity). This step mints
+    /// the child key, journals the [`Event::ProcessInstanceCreated`] and queues
+    /// the child's start event. Dropped by the terminal-scope guard if the call
+    /// activity was torn down before its turn — minting only here means a
+    /// dropped step reserves no key, so live and replayed allocators agree.
+    ActivateCalledProcess {
+        instance_key: Key,
+        call_element_instance_key: Key,
+        process_id: String,
+        variables: BTreeMap<String, Value>,
+        process_definition_key: Key,
+        version: i32,
+        start_event: ElementId,
     },
 }
 
@@ -4997,7 +5017,14 @@ impl Engine {
                                     scope,
                                 })
                             }
-                            // MI body output aggregation: re-run body completion.
+                            // Legacy, replay-compat only: since #1999 no incident
+                            // carries this redrive (body completion applies no
+                            // output mappings, so it cannot fail there). It still
+                            // decodes from pre-#1999 journals/snapshots; its
+                            // re-drive completes the body (aggregate only, no
+                            // body-level output mappings). Pinned by
+                            // `tests/legacy_mi_body_completion_redrive.rs`, which
+                            // replays a pre-#1999 journal and resolves it.
                             Some(state::IoMappingRedrive::MiBodyCompletion) => {
                                 Some(Step::CompleteMiBody {
                                     instance_key,
@@ -9210,6 +9237,23 @@ impl Engine {
                 element_instance_key,
                 ..
             } => (*instance_key, None, Some(*element_instance_key), None),
+            // Zeebe's `ACTIVATE_ELEMENT` guard for a child PROCESS
+            // (`ProcessInstanceStateTransitionGuard.hasActiveFlowScopeInstance`)
+            // requires the call activity to still be ACTIVATED and not
+            // interrupted: a call activity torn down before the child's queued
+            // activation takes its turn spawns no child (#2107). Checking the call
+            // activity as both scope and element instance covers a teardown that
+            // was decided this drain but not yet swept.
+            Step::ActivateCalledProcess {
+                instance_key,
+                call_element_instance_key,
+                ..
+            } => (
+                *instance_key,
+                Some(*call_element_instance_key),
+                Some(*call_element_instance_key),
+                None,
+            ),
             Step::ActivateMiChild {
                 instance_key,
                 body_key,
@@ -9287,12 +9331,18 @@ impl Engine {
                 }
             }
         };
+        use step_guard::{StepLiveness, Target};
         let Some(instance) = self.state.instances.get(&instance_key) else {
-            return true; // the whole instance is gone
+            // The whole instance is gone.
+            return step_guard::step_is_stale(StepLiveness {
+                instance_present: false,
+                instance_terminated: false,
+                scope: Target::Unchecked,
+                element_instance: Target::Unchecked,
+                owner: Target::Unchecked,
+            });
         };
-        if instance.state == ProcessInstanceState::Terminated {
-            return true;
-        }
+        let target = |dead: bool| if dead { Target::Dead } else { Target::Live };
         // A non-root activation scope that no longer exists: not an active
         // element instance, nor a multi-instance body, nor an ad-hoc container —
         // or one whose teardown was *decided* this drain but whose sub-process
@@ -9300,36 +9350,40 @@ impl Engine {
         // terminate / interrupting boundary leaves it live until then, so a still-
         // queued sibling activation must be rejected here rather than recreate a
         // token inside the dead scope and wedge the drain).
-        if let Some(scope) = scope {
-            if scope != 0
-                && (self.torn_down_scopes.contains(&scope)
+        let scope = match scope {
+            Some(scope) if scope != 0 => target(
+                self.torn_down_scopes.contains(&scope)
                     || (!instance.active.contains_key(&scope)
                         && !instance.multi_instances.contains_key(&scope)
-                        && !instance.adhoc_instances.contains_key(&scope)))
-            {
-                return true;
-            }
-        }
+                        && !instance.adhoc_instances.contains_key(&scope)),
+            ),
+            _ => Target::Unchecked,
+        };
         // A completion/re-drive target whose element instance teardown removed.
-        if let Some(eik) = eik {
-            if !instance.active.contains_key(&eik) {
-                return true;
-            }
-        }
+        let element_instance = match eik {
+            Some(eik) => target(!instance.active.contains_key(&eik)),
+            None => Target::Unchecked,
+        };
         // A multi-instance body / ad-hoc container owner teardown removed: its
         // runtime record is gone, so a queued child activation or body/container
         // completion would mint work into a dead loop.
         // An owner whose completion/teardown was decided this drain (e.g. an MI
         // body resting in COMPLETING on its end listeners) is likewise dead.
-        if let Some(owner) = owner {
-            if self.torn_down_scopes.contains(&owner)
-                || !instance.multi_instances.contains_key(&owner)
-                    && !instance.adhoc_instances.contains_key(&owner)
-            {
-                return true;
-            }
-        }
-        false
+        let owner = match owner {
+            Some(owner) => target(
+                self.torn_down_scopes.contains(&owner)
+                    || !instance.multi_instances.contains_key(&owner)
+                        && !instance.adhoc_instances.contains_key(&owner),
+            ),
+            None => Target::Unchecked,
+        };
+        step_guard::step_is_stale(StepLiveness {
+            instance_present: true,
+            instance_terminated: instance.state == ProcessInstanceState::Terminated,
+            scope,
+            element_instance,
+            owner,
+        })
     }
 
     /// A flow into a join is counted when it is taken ([`Engine::take_flow`]),
@@ -9910,6 +9964,37 @@ impl Engine {
                 element_id,
                 preserved_seed,
             ),
+            Step::ActivateCalledProcess {
+                instance_key,
+                call_element_instance_key,
+                process_id,
+                variables,
+                process_definition_key,
+                version,
+                start_event,
+            } => {
+                let child_key = self.mint_key();
+                (
+                    vec![Event::ProcessInstanceCreated {
+                        instance_key: child_key,
+                        process_id,
+                        variables,
+                        created_at: self.now,
+                        tags: Vec::new(),
+                        business_id: None,
+                        process_definition_key,
+                        version,
+                        parent_process_instance_key: Some(instance_key),
+                        parent_element_instance_key: Some(call_element_instance_key),
+                    }],
+                    vec![Step::Activate {
+                        instance_key: child_key,
+                        element_id: start_event,
+                        scope: 0,
+                        via: None,
+                    }],
+                )
+            }
         }
     }
 
@@ -13003,32 +13088,6 @@ impl Engine {
         (events, followups)
     }
 
-    /// Completes a multi-instance body: cancels any children still running (an
-    /// early completion-condition fire), writes the aggregated output collection
-    /// (padding uncollected slots with `null`) into the instance scope, applies
-    /// the activity's output mappings, and takes its outgoing flow.
-    /// The per-child bindings absent at an MI body's level, whose output
-    /// mappings the body skips (the per-child pass applies them): `loopCounter`,
-    /// the `inputElement`, and the root variable of the `outputElement` — the
-    /// child seeds that root as a local (#1518), so it is per-child too and a
-    /// body-level read would publish `null` (review r4535034038).
-    fn mi_body_tolerated_bindings(
-        mi: &crate::state::MultiInstanceState,
-    ) -> std::collections::BTreeSet<String> {
-        let mut tolerated = std::collections::BTreeSet::from(["loopCounter".to_string()]);
-        if let Some(name) = &mi.input_element {
-            tolerated.insert(name.clone());
-        }
-        if let Some(root) = mi
-            .output_element
-            .as_deref()
-            .and_then(crate::feel::variable_reference_root)
-        {
-            tolerated.insert(root);
-        }
-        tolerated
-    }
-
     /// The aggregated `outputCollection` of the MI body `body_key` (uncollected
     /// slots padded with `null`), ready to overlay onto a body-scope evaluation
     /// view — `None` when the element instance is not an MI body or the body
@@ -13141,26 +13200,23 @@ impl Engine {
         })
     }
 
+    /// Completes a multi-instance body: cancels any children still running (an
+    /// early completion-condition fire), writes the aggregated output collection
+    /// (padding uncollected slots with `null`) into the enclosing scope, and takes
+    /// its outgoing flow. The activity's output mappings are NOT re-applied here:
+    /// they run per inner instance only, as in Zeebe (#1999).
     fn complete_multi_instance_body(
         &mut self,
         instance_key: Key,
         body_key: Key,
     ) -> (Vec<Event>, Vec<Step>) {
-        let (element_id, tolerated, active): (
-            ElementId,
-            std::collections::BTreeSet<String>,
-            Vec<Key>,
-        ) = match self
+        let (element_id, active): (ElementId, Vec<Key>) = match self
             .state
             .instances
             .get(&instance_key)
             .and_then(|i| i.multi_instances.get(&body_key))
         {
-            Some(mi) => (
-                mi.element_id.clone(),
-                Self::mi_body_tolerated_bindings(mi),
-                mi.active.iter().copied().collect(),
-            ),
+            Some(mi) => (mi.element_id.clone(), mi.active.iter().copied().collect()),
             None => return (Vec::new(), Vec::new()),
         };
         // #1724: a still-running user-task child is CANCELLED by the early
@@ -13180,37 +13236,11 @@ impl Engine {
         // view overlaid with that collection — all while the body scope is still
         // resident (its `ElementCompleted` below tears it down).
         let collection_map = self.mi_body_collection_overlay(instance_key, body_key);
-        let outputs = self.io_outputs(instance_key, &element_id);
-        let output_updates = if outputs.is_empty() {
-            BTreeMap::new()
-        } else {
-            let mut ctx = (*self.variables_for_element(instance_key, body_key)).clone();
-            if let Some(map) = &collection_map {
-                ctx.extend(map.clone());
-            }
-            // The body evaluates the ACTIVITY's own output mappings against the
-            // body scope overlaid with the aggregated `outputCollection`. A mapping
-            // that fails because it references a per-child binding
-            // (`inputElement`/`loopCounter`) — absent at the body level — is
-            // tolerated (skipped); it is authoritatively applied, and its eval
-            // failure raised, per child in `complete_mi_child`. A mapping that fails
-            // for any other reason is a genuine failure: park the body on an
-            // `IO_MAPPING_ERROR` incident whose resolution re-drives this body
-            // completion (#946), rather than silently completing with no incident.
-            match self.eval_io_mappings_tolerating(&ctx, &outputs, &tolerated) {
-                Ok(updates) => updates,
-                Err(failure) => {
-                    let event = self.io_mapping_incident(
-                        instance_key,
-                        body_key,
-                        element_id,
-                        failure,
-                        state::IoMappingRedrive::MiBodyCompletion,
-                    );
-                    return (vec![event], Vec::new());
-                }
-            }
-        };
+        // #1999: the body does NOT re-apply the activity's output mappings.
+        // Zeebe applies them per INNER instance only (merged into the body with
+        // propagation, #1982); `MultiInstanceBodyProcessor.onComplete` only
+        // propagates the `outputCollection`. Re-evaluating them here against the
+        // body view emitted an extra `VARIABLE UPDATED` Zeebe never writes.
 
         // The body is now committed to completing: mark it dead for this drain so
         // a still-queued parallel sibling activation (`ActivateMiChild`, chained
@@ -13331,10 +13361,6 @@ impl Engine {
             if let Some(map) = &collection_map {
                 listener_vars.extend(map.clone());
             }
-            // Zeebe runs `end` listeners after output mappings, so the first
-            // listener sees the mapped values — consistent with subsequent
-            // listeners, which re-read the scope after the propagation below.
-            listener_vars.extend(output_updates.clone());
             if let Some(job) = self.begin_end_listener_chain(
                 instance_key,
                 body_key,
@@ -13342,15 +13368,6 @@ impl Engine {
                 scope,
                 &listener_vars,
             ) {
-                if !output_updates.is_empty() {
-                    events.extend(self.propagated_updates(
-                        instance_key,
-                        scope,
-                        output_updates,
-                        false,
-                        &events,
-                    ));
-                }
                 events.push(job);
                 return (events, Vec::new());
             }
@@ -13374,19 +13391,6 @@ impl Engine {
         // Review r4478383154: this routing runs BEFORE any subscription
         // registration — a handler body is undo work, so it records nothing
         // compensable (mirrors the leaf-activity routing order in `complete`).
-        // Review r4478697236: output mappings, however, are NOT registration —
-        // they propagate to the parent (flow) scope first, so a handler body's
-        // mapped result is visible before its throw resumes (matching the
-        // end-listener path, which propagated them when the body parked).
-        if !output_updates.is_empty() {
-            events.extend(self.propagated_updates(
-                instance_key,
-                scope,
-                output_updates,
-                false,
-                &events,
-            ));
-        }
         if let Some(throw_eik) = self
             .pending_compensation_handler_by_instance(instance_key, body_key)
             .or_else(|| self.pending_compensation_handler_by_id(instance_key, &element_id, scope))
@@ -16615,30 +16619,18 @@ impl Engine {
         if event_type == crate::model::ListenerEventType::End {
             let outputs = self.io_outputs(instance_key, &element_id);
             if !outputs.is_empty() {
-                // An MI body projects its outputs body-aware — the single
-                // projection `complete_multi_instance_body` uses — so a
-                // child-only mapping (`inputElement`/`loopCounter`) is skipped
-                // rather than leaking `null` into the parent scope, and a
-                // mapping that reads the `outputCollection` resolves against
-                // the AGGREGATED collection overlaid on the body view, never a
-                // stale body-local binding of that name (review r5796393495).
-                let mi_overlay =
-                    self.mi_body_collection_overlay(instance_key, element_instance_key);
-                let tolerated = self
+                // #1999: an MI body never re-applies the activity's outputs
+                // (Zeebe applies them per inner instance only), so its
+                // end-listener retry projects nothing.
+                let is_mi_body = self
                     .state
                     .instances
                     .get(&instance_key)
-                    .and_then(|i| i.multi_instances.get(&element_instance_key))
-                    .map(Self::mi_body_tolerated_bindings);
-                let projected = match tolerated {
-                    Some(tolerated) => {
-                        let mut ctx = vars.clone();
-                        if let Some(map) = &mi_overlay {
-                            ctx.extend(map.clone());
-                        }
-                        self.eval_io_mappings_tolerating(&ctx, &outputs, &tolerated)
-                    }
-                    None => self.eval_io_mappings_in(&vars, &outputs),
+                    .is_some_and(|i| i.multi_instances.contains_key(&element_instance_key));
+                let projected = if is_mi_body {
+                    Ok(BTreeMap::new())
+                } else {
+                    self.eval_io_mappings_in(&vars, &outputs)
                 };
                 match projected {
                     Ok(updates) => {
