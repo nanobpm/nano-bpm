@@ -19,10 +19,28 @@ pub fn public_detail(raw: &str) -> String {
     }
 }
 
+/// axum's `JsonSyntaxError` rejection prefix: the native gateway's text for a
+/// body that does not parse as JSON (#2034).
+pub const JSON_SYNTAX_REJECTION_PREFIX: &str = "Failed to parse the request body as JSON: ";
+
+/// The public `detail` for a NON-EMPTY JSON request body that is not valid
+/// JSON (whitespace-only included), exactly as the native gateway's `Json`
+/// extractor answers it; `None` for a zero-byte body (an absent body, as in
+/// native `OptionalJson`) or a body that parses. Every JSON-body decoder off
+/// the native gateway (WASM REST driver, WASM agent commands) checks syntax
+/// through this, so a whitespace body is never mistaken for an absent one on
+/// one surface and a syntax error on the other (#2173).
+pub fn json_syntax_detail(raw: &str, parse_error: Option<&str>) -> Option<String> {
+    if raw.is_empty() {
+        return None;
+    }
+    parse_error.map(|e| public_detail(&format!("{JSON_SYNTAX_REJECTION_PREFIX}{e}")))
+}
+
 /// Axum extractor rejection prefixes, stripped before classifying a diagnostic.
 pub const EXTRACTOR_PREFIXES: [&str; 6] = [
     "Failed to deserialize the JSON body into the target type: ",
-    "Failed to parse the request body as JSON: ",
+    JSON_SYNTAX_REJECTION_PREFIX,
     "Failed to deserialize query string: ",
     "Failed to deserialize form: ",
     "Failed to buffer the request body: ",

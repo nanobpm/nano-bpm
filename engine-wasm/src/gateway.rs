@@ -26,7 +26,7 @@ use nanobpmn_engine_core::{
     bpmn::parse_bpmn, form_id_of, Command, DeploymentBundle, EngineError, Event, FormResource,
     GenericResource, JobActivationOptions, ProblemKind, UserTaskChangeset, Value,
 };
-use nanobpmn_request_diagnostics::public_detail;
+use nanobpmn_request_diagnostics::{json_syntax_detail, public_detail, sanitize_detail};
 use nanobpmn_search::{models, types};
 use serde::Serialize;
 
@@ -557,12 +557,9 @@ where
     // extractor prefix is stripped by `error_parity` (#2034, #2158). Only
     // a zero-byte body is absent, as in native `OptionalJson`: whitespace is a
     // syntax error, never an absent body that lets the command through.
-    if !raw.is_empty() {
-        if let Err(e) = serde_json::from_str::<serde_json::Value>(raw) {
-            return Err(Problem::invalid(public_detail(&format!(
-                "{JSON_SYNTAX_REJECTION_PREFIX}{e}"
-            ))));
-        }
+    let syntax = serde_json::from_str::<serde_json::Value>(raw).err();
+    if let Some(detail) = json_syntax_detail(raw, syntax.map(|e| e.to_string()).as_deref()) {
+        return Err(Problem::invalid(detail));
     }
     // The decoder's diagnostic becomes the public detail through the ONE
     // formatter the gateway's error-parity layer uses (#2173).
@@ -1287,7 +1284,7 @@ struct Part {
 fn multipart(headers: &BTreeMap<String, String>, raw: &str) -> Result<Upload, Problem> {
     let boundary = header(headers, "content-type")
         .and_then(|ct| multer::parse_boundary(ct).ok())
-        .ok_or_else(|| Problem::invalid(INVALID_BOUNDARY_REJECTION))?;
+        .ok_or_else(|| Problem::invalid(sanitize_detail(INVALID_BOUNDARY_REJECTION)))?;
     let body = bytes::Bytes::from(raw.to_owned());
     let stream =
         futures_util::stream::once(std::future::ready(Ok::<_, std::convert::Infallible>(body)));

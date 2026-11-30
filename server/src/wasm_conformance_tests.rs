@@ -1360,11 +1360,20 @@ async fn rest_parity_fixtures_agree_between_server_and_wasm() {
                 // Native answered a ProblemDetail: same title and detail.
                 let np: J = serde_json::from_str(&n.body)
                     .unwrap_or_else(|e| panic!("{name}: native JSON error body: {e}"));
-                assert_eq!(
-                    s(&wp["detail"]),
-                    nanobpmn_request_diagnostics::public_detail(&s(&np["detail"])),
-                    "{name}: problem detail (wasm vs native)"
-                );
+                match f.get("bodyGap") {
+                    // A tracked native detail the WASM driver does not yet
+                    // reproduce: it must still differ exactly as recorded.
+                    Some(gap) => assert_eq!(
+                        (s(&np["detail"]).as_str(), s(&wp["detail"]).as_str()),
+                        (s(&gap["native"]).as_str(), s(&gap["wasm"]).as_str()),
+                        "{name}: bodyGap ({}) changed — update the fixture",
+                        s(&gap["issue"])
+                    ),
+                    None => assert_eq!(
+                        wp["detail"], np["detail"],
+                        "{name}: problem detail (wasm vs native)"
+                    ),
+                }
                 match f.get("titleGap") {
                     // A tracked native title that bypasses the shared
                     // engine-core mapping: it must still differ exactly

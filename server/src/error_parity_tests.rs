@@ -609,12 +609,16 @@ async fn agent_write_decode_errors_match_the_wasm_surface() {
         (Method::PATCH, "/v2/agent-instances/2251799813685249"),
     ] {
         for (case, body) in [
-            ("missing jobKey", &missing_job_key),
-            ("unknown property", &unknown_property),
-            ("wrong type", &wrong_type),
-            ("nested wrong type", &nested_wrong_type),
+            ("missing jobKey", missing_job_key.to_string()),
+            ("unknown property", unknown_property.to_string()),
+            ("wrong type", wrong_type.to_string()),
+            ("nested wrong type", nested_wrong_type.to_string()),
+            // A non-empty body that is not JSON: whitespace is a syntax
+            // error on both surfaces, never an absent body.
+            ("whitespace-only body", "  \n\t ".to_string()),
+            ("null body", "null".to_string()),
         ] {
-            let raw = body.to_string();
+            let raw = body;
             let wasm = if method == Method::POST {
                 decode_request::<AgentInstanceCreationRequest>(&raw).map(|_| ())
             } else {

@@ -899,7 +899,12 @@ fn unsupported_media_type_is_rejected_before_any_mutation() {
         );
         let p = json_body(&res);
         assert_eq!(p["status"], json!(415));
-        assert_eq!(p["detail"], json!(UNSUPPORTED_MEDIA_TYPE_DETAIL));
+        assert_eq!(
+            p["detail"],
+            json!(nanobpmn_request_diagnostics::sanitize_detail(
+                UNSUPPORTED_MEDIA_TYPE_DETAIL
+            ))
+        );
     }
     let search = call(&mut eng, "POST", "/v2/process-instances/search", &json!({}));
     assert_eq!(
