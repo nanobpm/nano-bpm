@@ -287,3 +287,45 @@ fn call_activity_skips_suspended_callee_versions() {
     )));
     assert_eq!(instances_of(&engine, v1), 1);
 }
+
+/// A dispatched start delivered AFTER the receiving partition applied the
+/// suspension mints no instance (the sender's check is not enough), and the
+/// delivery is still recorded so a re-delivery stays deduplicated.
+#[test]
+fn delayed_dispatch_to_a_suspended_definition_starts_no_instance() {
+    let mut engine = Engine::new();
+    let def = ProcessBuilder::new("orders")
+        .start_event("start")
+        .end_event("end")
+        .connect("start", "end")
+        .build()
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let key = engine.state().processes["orders"].key;
+    set(&mut engine, key, true);
+    let dispatch = || Command::DispatchStartInstance {
+        process_id: "orders".into(),
+        start_element_id: "start".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        message_start: None,
+        delivery_key: 77,
+    };
+    let events = engine.apply_command(dispatch()).unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceCreated { .. })));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::RoutedDeliveryRecorded {
+            delivery_key: 77,
+            ..
+        }
+    )));
+    assert_eq!(instances_of(&engine, key), 0);
+    // Re-delivery after resume is still deduplicated.
+    set(&mut engine, key, false);
+    assert!(engine.apply_command(dispatch()).unwrap().is_empty());
+    assert_eq!(instances_of(&engine, key), 0);
+}

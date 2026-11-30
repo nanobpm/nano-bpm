@@ -4131,6 +4131,13 @@ impl State {
     /// from pre-retention snapshots (empty `process_versions`).
     pub fn latest_active_process(&self, process_id: &str) -> Option<&DeployedProcess> {
         let active = |d: &&DeployedProcess| !self.suspended_process_definitions.contains(&d.key);
+        // Fast path: the latest-by-id entry is the answer whenever it is not
+        // suspended, so ordinary creation stays an indexed lookup. Only a
+        // suspended latest pays for the scan over historical versions.
+        let latest = self.processes.get(process_id);
+        if let Some(deployed) = latest.filter(active) {
+            return Some(deployed);
+        }
         if let Some(deployed) = self
             .process_versions
             .values()

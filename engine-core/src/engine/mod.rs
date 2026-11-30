@@ -7228,19 +7228,41 @@ impl Engine {
                     return Ok((log, queue));
                 }
                 check_business_id(business_id.as_deref())?;
+                // Recheck suspension at the RECEIVING creation boundary (#2177):
+                // the sender checked when it dispatched, but a suspension
+                // applied here before delivery must still win. The resolution
+                // mirrors `start_instance`: the pinned message-start key, else
+                // the latest deployed version. A suspended target mints no
+                // instance, yet the delivery is still recorded below so a
+                // re-delivery stays deduplicated.
+                let pinned = message_start
+                    .as_ref()
+                    .map_or(0, |m| m.process_definition_key);
+                let target_key = self
+                    .state
+                    .process_versions
+                    .get(&pinned)
+                    .or_else(|| self.state.processes.get(&process_id))
+                    .map_or(pinned, |d| d.key);
+                let target_suspended = self
+                    .state
+                    .suspended_process_definitions
+                    .contains(&target_key);
                 // Routed from the deploy partition's StartInstanceDispatched: mint
                 // the start-triggered instance here, in this partition's namespace,
                 // so start-triggered load spreads across the cluster.
-                self.start_message_or_plain_instance(
-                    &mut log,
-                    &mut queue,
-                    process_id,
-                    start_element_id,
-                    variables,
-                    tags,
-                    business_id,
-                    message_start,
-                );
+                if definition_suspension::creation_allowed(target_suspended) {
+                    self.start_message_or_plain_instance(
+                        &mut log,
+                        &mut queue,
+                        process_id,
+                        start_element_id,
+                        variables,
+                        tags,
+                        business_id,
+                        message_start,
+                    );
+                }
                 if delivery_key != 0 {
                     self.emit(
                         &mut log,
