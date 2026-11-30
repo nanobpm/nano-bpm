@@ -489,7 +489,8 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
-        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_STRANDED_COMPLETION_RECOVERY,
+        FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -563,6 +564,7 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                 Command::DeleteProcessInstanceHistory { .. } => {
                     FEATURE_PROCESS_INSTANCE_HISTORY_DELETION
                 }
+                Command::RecoverStrandedCompletions { .. } => FEATURE_STRANDED_COMPLETION_RECOVERY,
                 _ => continue,
             };
             if !required.contains(&feature) {
@@ -773,6 +775,14 @@ mod codec_tests {
                 instance_key: 1
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_PROCESS_INSTANCE_HISTORY_DELETION]
+        );
+        // #2087: the stranded-completion replay never ships to a peer that
+        // cannot decode it.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::RecoverStrandedCompletions {
+                instance_keys: vec![1]
+            })])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY]
         );
         // #1863: a SUSPENDED-terminating cancel never ships to a peer that
         // would reject it; the legacy cancel requires nothing.

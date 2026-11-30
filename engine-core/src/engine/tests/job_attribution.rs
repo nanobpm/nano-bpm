@@ -989,7 +989,17 @@ fn tree_with_cold_intermediate() -> (Engine, Key, Key, Key, Key) {
     let (top_key, mid_key) = (key_of(&e, "cold_top"), key_of(&e, "cold_mid"));
     let top_job = e.activate_jobs("top_work", "w", 1, 7_000, 100)[0].key;
     let leaf_job = e.activate_jobs("leaf_work", "w", 1, 3_000, 100)[0].key;
+    // Since #2087 a parent with a live resident child is never spilled, so
+    // build the legacy (pre-pin) shape the deadline walk must still handle:
+    // lift the leaf out, spill `mid`, then put the leaf back resident.
+    let leaf_key = key_of(&e, "cold_leaf");
+    assert!(
+        e.snapshot_instance(mid_key).is_none(),
+        "mid is pinned by its live leaf"
+    );
+    let leaf = e.snapshot_instance(leaf_key).expect("leaf lifts out");
     assert!(e.snapshot_instance(mid_key).is_some(), "mid spills cold");
+    e.rehydrate_instance(leaf);
     assert!(!e.state().instances.contains_key(&mid_key));
     (e, top_key, mid_key, top_job, leaf_job)
 }
@@ -1228,4 +1238,29 @@ fn resume_reoffer_cascade_stamps_soft_job_deadline_on_every_replica() {
     );
     assert_eq!(terminal_deadline(&on_leader, job_key), Some(Some(31_500)));
     assert_eq!(terminal_deadline(&on_follower, job_key), Some(Some(31_500)));
+}
+
+/// #2087 review: a stranded-completion replay can run the named instance's
+/// parent onward to a terminate end event, so the deadline resolver must take
+/// the named instances as cascade roots (it used to return an empty map).
+#[test]
+fn cascade_deadlines_cover_recover_stranded_completions() {
+    let (e, top_key, mid_key, top_job, leaf_job) = tree_with_cold_intermediate();
+    let cold = OneColdLink {
+        parent: top_key,
+        child: mid_key,
+    };
+    let leaf_key = e
+        .state()
+        .instances
+        .values()
+        .find(|i| i.process_id == "cold_leaf")
+        .unwrap()
+        .key;
+    let command = Command::RecoverStrandedCompletions {
+        instance_keys: vec![leaf_key],
+    };
+    let deadlines = e.resolve_cascade_terminal_deadlines_with(&command, &cold);
+    assert_eq!(deadlines.get(&top_job), Some(&7_100));
+    assert_eq!(deadlines.get(&leaf_job), Some(&3_100));
 }

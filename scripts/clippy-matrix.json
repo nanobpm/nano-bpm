@@ -295,6 +295,13 @@
       "trackedIn": 1960
     },
     {
+      "file": "engine-core/src/engine/stranded_completion.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the stranded-completion Kani harness (engine/stranded_completion/kani_proofs.rs), which references the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile it. It is compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 1960
+    },
+    {
       "file": "engine-core/src/engine/join_guard.rs",
       "pred": "kani",
       "count": 1,

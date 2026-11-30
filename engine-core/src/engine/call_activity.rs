@@ -104,13 +104,32 @@ impl Engine {
         out
     }
 
-    fn is_live_child(i: &state::ProcessInstance) -> bool {
+    pub(super) fn is_live_child(i: &state::ProcessInstance) -> bool {
         matches!(
             i.state,
             ProcessInstanceState::Active
                 | ProcessInstanceState::Terminating
                 | ProcessInstanceState::Suspended
         )
+    }
+
+    /// Whether `instance_key` has at least one live (active / terminating /
+    /// suspended) call-activity child resident in hot state (#2087). Such a
+    /// parent is parked on its call activity waiting for the child's
+    /// completion to release it, and that release looks the parent up in
+    /// RESIDENT state — so it must never be cold-spilled while the child runs.
+    pub(super) fn has_live_resident_child(&self, instance_key: Key) -> bool {
+        self.state
+            .children_by_parent
+            .get(&instance_key)
+            .into_iter()
+            .flatten()
+            .any(|child| {
+                self.state
+                    .instances
+                    .get(child)
+                    .is_some_and(Self::is_live_child)
+            })
     }
 
     /// `(parent call-activity element-instance key, child instance key)` for

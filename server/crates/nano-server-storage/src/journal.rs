@@ -26,8 +26,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{
-    ActivatedJob, Command, Engine, EngineError, Event, Incident, Key, OrphanKind, ProcessInstance,
-    State, Value, encode_record_json,
+    ActivatedJob, Command, Engine, EngineError, Event, Incident, Key, MessageSubscriptionState,
+    OrphanKind, ProcessInstance, ProcessInstanceState, State, TimerState, Value,
+    encode_record_json,
 };
 use tokio::sync::oneshot;
 
@@ -505,6 +506,10 @@ pub struct Journal {
     /// (SQLite/IO error or an undecodable row, #1388). The row and routing entry
     /// are kept for a retry; this makes each such failure observable.
     offheap_read_failures: AtomicU64,
+    /// When the stranded-completion safety net (#2087) last scanned this
+    /// partition (engine millis); `None` until the first scan, so the first
+    /// tick after startup always scans.
+    stranded_sweep_at: Option<u64>,
     /// Instances whose off-heap payload aborted the latest snapshot fold, and
     /// log-dedupe state for them (#1385). Surfaced on `/health` so an operator
     /// can name what blocks compaction instead of grepping a per-tick ERROR.
@@ -687,6 +692,11 @@ const VAR_SPILL_MIN_RELIEF_DIVISOR: u64 = 8;
 /// hold; successive ticks resume shedding where the last left off, so relief is
 /// spread across ticks instead of one multi-hundred-ms stall. Bounded intake
 /// (admission control) keeps the backlog from outrunning the per-tick shed.
+/// How often the stranded-completion safety net (#2087) rescans a partition
+/// after its first (startup) scan. The scan walks every resident instance, so
+/// it runs on this coarse cadence rather than every tick.
+pub const STRANDED_SWEEP_INTERVAL_MS: u64 = 60_000;
+
 const SPILL_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
 /// The background journal writer: blocks for the next request, drains every
@@ -1314,6 +1324,7 @@ impl Journal {
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
+            stranded_sweep_at: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1353,6 +1364,7 @@ impl Journal {
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
+            stranded_sweep_at: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1679,6 +1691,7 @@ impl Journal {
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
+            stranded_sweep_at: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1727,6 +1740,7 @@ impl Journal {
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
+            stranded_sweep_at: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1783,6 +1797,7 @@ impl Journal {
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
+            stranded_sweep_at: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1833,6 +1848,7 @@ impl Journal {
             varstore: None,
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
+            stranded_sweep_at: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -2523,6 +2539,238 @@ impl Journal {
         }
     }
 
+    /// Whether `command` can drive a token onward and so cascade a
+    /// completion or termination through the call-activity tree (#2104
+    /// review). Fails open towards PREPARATION: every command not named
+    /// here as non-advancing is treated as cascade-capable. Job settlements
+    /// of a resident job that is no longer live (`Completed`/`Errored`/
+    /// `Canceled`, or parked `Failed`) are answered by the engine before any
+    /// token moves (idempotent replay success or a rejection), so they too
+    /// need no tree.
+    fn command_can_cascade(&self, command: &Command) -> bool {
+        match command {
+            Command::ActivateJobsByKey { .. }
+            | Command::UpdateJobTimeout { .. }
+            | Command::UpdateJobRetries { .. }
+            | Command::UpdateJob { .. }
+            | Command::AssignUserTask { .. }
+            | Command::UnassignUserTask { .. }
+            | Command::UpdateUserTask { .. }
+            | Command::SuspendInstance { .. }
+            | Command::DeleteProcessInstanceHistory { .. } => false,
+            Command::CompleteJob { job_key, .. }
+            | Command::FailJob { job_key, .. }
+            | Command::ThrowJobError { job_key, .. } => {
+                self.engine.state().jobs.get(job_key).is_none_or(|job| {
+                    matches!(
+                        job.state,
+                        nanobpmn_engine_core::JobState::Created
+                            | nanobpmn_engine_core::JobState::Activated
+                    )
+                })
+            }
+            _ => true,
+        }
+    }
+
+    /// The RESIDENT instance a key-targeted, completion-capable command
+    /// addresses (the cold routing index only names cold ones). Used to walk
+    /// its ancestor chain before apply (#2104).
+    fn resident_command_instance(&self, command: &Command) -> Option<Key> {
+        let state = self.engine.state();
+        match command {
+            Command::CompleteJob { job_key, .. }
+            | Command::FailJob { job_key, .. }
+            | Command::ThrowJobError { job_key, .. } => {
+                state.jobs.get(job_key).map(|j| j.instance_key)
+            }
+            Command::CompleteUserTask { user_task_key, .. } => {
+                state.user_tasks.get(user_task_key).map(|t| t.instance_key)
+            }
+            Command::ResolveIncident { incident_key, .. } => {
+                state.incidents.get(incident_key).map(|i| i.instance_key)
+            }
+            Command::CancelInstance { instance_key, .. }
+            | Command::ModifyInstance { instance_key, .. }
+            | Command::ResumeInstance { instance_key }
+            // A recreated message catch can consume a buffered message during
+            // migration and complete the instance (#2104 review).
+            | Command::MigrateInstance { instance_key, .. }
+            | Command::CorrelateMessageSubscription { instance_key, .. } => Some(*instance_key),
+            // A conditional catch can complete on a variable write: resolve
+            // the owner exactly as the engine's `SetVariables` does.
+            Command::SetVariables { scope_key, .. } => self.engine.variable_scope_owner(*scope_key),
+            // `cancel_remaining: true` can complete the ad-hoc container and
+            // advance its owner (e.g. to a terminate end event): resolve the
+            // owner as `resolve_cascade_terminal_deadlines_with` does.
+            Command::ActivateAdHocActivities {
+                ad_hoc_instance_key,
+                ..
+            } => self.engine.variable_scope_owner(*ad_hoc_instance_key),
+            _ => None,
+        }
+    }
+
+    /// The nonterminal RESIDENT instances — top-level or call-activity
+    /// children — that a trigger-routed command may drive onward: due timers
+    /// (`TriggerTimers`), matching message subscriptions (`CorrelateMessage`)
+    /// and matching signal subscriptions (`BroadcastSignal`). Top-level
+    /// recipients are included because a trigger can take them to a
+    /// terminate end event whose cascade must reach cold children (#2104
+    /// review). A superset is harmless — paging in emits no events.
+    fn resident_trigger_instances(&self, command: &Command) -> Vec<Key> {
+        let state = self.engine.state();
+        let mut keys: BTreeSet<Key> = BTreeSet::new();
+        // The engine never fires a timer or correlates a message on a
+        // SUSPENDED instance (it makes no progress until resumed), so such a
+        // recipient is not driven onward and needs no preparation — an
+        // unreadable row in its tree must not block the tick or publication
+        // for every other recipient (#2104 review). Signals, by contrast, are
+        // delivered to suspended instances too.
+        let skips_suspended = matches!(
+            command,
+            Command::TriggerTimers { .. } | Command::CorrelateMessage { .. }
+        );
+        match command {
+            Command::TriggerTimers { now } => {
+                for timer in state.timers.values() {
+                    // Triggered / canceled timers are retained but never
+                    // fire again: their (possibly completed) instance needs
+                    // no ancestor preparation.
+                    if timer.state == TimerState::Created && timer.due_at <= *now {
+                        keys.insert(timer.instance_key);
+                    }
+                }
+            }
+            Command::CorrelateMessage {
+                message_name,
+                correlation_key,
+                ..
+            } => {
+                for sub in state.message_subscriptions.values() {
+                    // The engine only delivers to `Open` subscriptions; a
+                    // closed one's instance must not gate the publication.
+                    if sub.state == MessageSubscriptionState::Open
+                        && &sub.message_name == message_name
+                        && &sub.correlation_key == correlation_key
+                    {
+                        keys.insert(sub.instance_key);
+                    }
+                }
+            }
+            Command::BroadcastSignal { signal_name, .. } => {
+                for sub in state.signal_subscriptions.values() {
+                    if sub.state == MessageSubscriptionState::Open
+                        && &sub.signal_name == signal_name
+                    {
+                        keys.insert(sub.instance_key);
+                    }
+                }
+            }
+            _ => {}
+        }
+        keys.into_iter()
+            .filter(|k| {
+                state.instances.get(k).is_some_and(|i| match i.state {
+                    ProcessInstanceState::Completed | ProcessInstanceState::Terminated => false,
+                    ProcessInstanceState::Suspended => !skips_suspended,
+                    _ => true,
+                })
+            })
+            .collect()
+    }
+
+    /// The trigger recipients in `recipients` that cannot safely be driven
+    /// onward because their ancestor chain or call-activity tree has an
+    /// unreadable cold row, each mapped to that unreadable key (#2104). Pages
+    /// in every readable cold member as a side effect. Each tree is walked
+    /// once, however many recipients share it.
+    fn impaired_trigger_recipients(&mut self, recipients: &[Key]) -> BTreeMap<Key, Key> {
+        let mut impaired = BTreeMap::new();
+        let mut tree_of_root: BTreeMap<Key, Option<Key>> = BTreeMap::new();
+        for &key in recipients {
+            if let Some(blocked) = self.rehydrate_parent_chain_of(key) {
+                impaired.insert(key, blocked);
+                continue;
+            }
+            let root = self.call_tree_root(key);
+            let blocked = match tree_of_root.get(&root) {
+                Some(cached) => *cached,
+                None => {
+                    let found = self.rehydrate_trees_of(&[key]);
+                    tree_of_root.insert(root, found);
+                    found
+                }
+            };
+            if let Some(blocked) = blocked {
+                impaired.insert(key, blocked);
+            }
+        }
+        impaired
+    }
+
+    /// The resident call-activity root above `key` (bounded climb).
+    fn call_tree_root(&self, key: Key) -> Key {
+        let instances = &self.engine.state().instances;
+        let mut cur = key;
+        let mut hops = 0usize;
+        while let Some(p) = instances
+            .get(&cur)
+            .and_then(|i| i.parent_process_instance_key)
+        {
+            hops += 1;
+            if hops > instances.len() {
+                break;
+            }
+            cur = p;
+        }
+        cur
+    }
+
+    /// [`Self::rehydrate_ancestor_chain`] from the parent of resident `key`.
+    fn rehydrate_parent_chain_of(&mut self, key: Key) -> Option<Key> {
+        let parent = self
+            .engine
+            .state()
+            .instances
+            .get(&key)
+            .and_then(|i| i.parent_process_instance_key);
+        self.rehydrate_ancestor_chain(parent)
+    }
+
+    /// Pages in every cold ancestor on the call-activity chain starting at
+    /// `start` (a parent key), climbing through RESIDENT ancestors as well as
+    /// cold ones (#2104): residency along a chain can be mixed (some ancestors
+    /// spilled, some resident), and a completion cascade releases each level
+    /// through a resident lookup, so any cold ancestor left anywhere above
+    /// would silently drop its release — and a replica holding it resident
+    /// would journal different events for the same command. Returns the first
+    /// ancestor whose cold row is unreadable (the caller fails closed), else
+    /// `None`. Bounded: each key is visited at most once.
+    fn rehydrate_ancestor_chain(&mut self, start: Option<Key>) -> Option<Key> {
+        let mut seen = BTreeSet::new();
+        let mut next = start;
+        while let Some(key) = next {
+            if !seen.insert(key) {
+                break;
+            }
+            match self.rehydrate_cold(key) {
+                ColdRehydration::Unreadable => return Some(key),
+                // A restored ancestor already walked its own chain (above);
+                // an absent one is quarantined — there is nothing to climb.
+                ColdRehydration::Restored | ColdRehydration::Absent => break,
+                ColdRehydration::NotCold => {}
+            }
+            next = self
+                .engine
+                .state()
+                .instances
+                .get(&key)
+                .and_then(|i| i.parent_process_instance_key);
+        }
+        None
+    }
+
     /// Rehydrates the cold instance `key` back into hot state. A no-op (returns
     /// `false`) if cold spill is unset or `key` is not cold. Never destructive
     /// before the instance is safe (#1388): the snapshot is read
@@ -2544,6 +2792,23 @@ impl Journal {
         };
         match store.try_get_cold(key) {
             Ok(Some(snapshot)) => {
+                // #2087: a call-activity child never comes back without its
+                // calling parent. Whatever the command does to the child may
+                // complete it, and the completion releases the parent's call
+                // activity through a RESIDENT lookup — a parent left cold would
+                // be silently skipped and wedge on its call activity forever.
+                // The ancestor chain is restored FIRST: an unreadable ancestor
+                // fails closed with the child still cold, so a retried command
+                // re-enters this path instead of finding a resident child above
+                // a cold parent (#2087 review).
+                // The walk covers MIXED residency (#2104): a resident parent
+                // above a cold grandparent is climbed through, not stopped at.
+                if self
+                    .rehydrate_ancestor_chain(snapshot.instance.parent_process_instance_key)
+                    .is_some()
+                {
+                    return ColdRehydration::Unreadable;
+                }
                 self.engine.rehydrate_instance(snapshot);
                 if let Some(cold) = self.cold.as_mut() {
                     cold.index.remove(key);
@@ -2619,11 +2884,41 @@ impl Journal {
         &mut self,
         command: &Command,
     ) -> Result<(), EngineError> {
-        let instance_key = match command {
+        let instance_keys: Vec<Key> = match command {
             Command::MigrateInstance { instance_key, .. }
-            | Command::ModifyInstance { instance_key, .. } => *instance_key,
+            | Command::ModifyInstance { instance_key, .. } => vec![*instance_key],
+            // #2087 review: recovery completes each named instance and runs
+            // the completion cascade into its ancestors (output mappings,
+            // parent continuation), so every one of them needs real variables.
+            Command::RecoverStrandedCompletions { instance_keys } => {
+                let mut keys = Vec::new();
+                for key in instance_keys {
+                    let mut hops = BTreeSet::new();
+                    let mut cur = Some(*key);
+                    while let Some(k) = cur {
+                        if !hops.insert(k) {
+                            break;
+                        }
+                        keys.push(k);
+                        cur = self
+                            .engine
+                            .state()
+                            .instances
+                            .get(&k)
+                            .and_then(|i| i.parent_process_instance_key);
+                    }
+                }
+                keys
+            }
             _ => return Ok(()),
         };
+        for instance_key in instance_keys {
+            self.ensure_instance_variables_resident(instance_key)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_instance_variables_resident(&mut self, instance_key: Key) -> Result<(), EngineError> {
         if !self.engine.is_variables_spilled(instance_key) {
             return Ok(());
         }
@@ -2665,9 +2960,10 @@ impl Journal {
     /// can never run against state missing that instance (a misleading 404, or
     /// a message correlated/buffered as if the cold subscriber did not exist).
     fn ensure_resident_for_command(&mut self, command: &Command) -> Result<(), EngineError> {
-        self.ensure_variables_resident_for_command(command)?;
+        // Timer holds are per-tick: never let one leak into a later command.
+        self.engine.clear_timer_holds();
         let Some(cold) = self.cold.as_ref() else {
-            return Ok(());
+            return self.ensure_variables_resident_for_command(command);
         };
         // Key-targeted routing (single source shared with proposal-time
         // deadline stamping, #1856 review); the batch commands below page in
@@ -2702,6 +2998,26 @@ impl Journal {
                         unavailable.get_or_insert(key);
                     }
                 }
+                // #2104: a RESIDENT due instance may also complete and
+                // cascade into a cold ancestor or (via a terminate end event)
+                // a cold sibling — page its ancestor chain and whole tree in.
+                // Firing it with part of that tree unreadable would DROP a
+                // release, so it must not fire. Zeebe-style failure isolation:
+                // locally only the impaired recipient is held (its timers stay
+                // armed and the next tick retries) while every other
+                // recipient's timers fire. Under Raft apply a replica-local
+                // read failure must not change the fired set (#1470), so the
+                // entry fails closed instead.
+                let resident = self.resident_trigger_instances(command);
+                let impaired = self.impaired_trigger_recipients(&resident);
+                if strict {
+                    if let Some((_, blocked)) = impaired.first_key_value() {
+                        unavailable.get_or_insert(*blocked);
+                    }
+                } else if !impaired.is_empty() {
+                    self.engine
+                        .hold_timers_for_next_tick(impaired.into_keys().collect());
+                }
                 return match unavailable {
                     Some(instance_key) => Err(EngineError::InstanceUnavailable { instance_key }),
                     None => Ok(()),
@@ -2710,8 +3026,63 @@ impl Journal {
             _ => {}
         }
         let mut unavailable = None;
-        for key in targets {
+        for &key in &targets {
             if self.rehydrate_cold(key) == ColdRehydration::Unreadable {
+                unavailable.get_or_insert(key);
+            }
+        }
+        // Commands that cannot advance a token (keyed activation, timeout /
+        // retry / property updates, user-task assignment, suspension, history
+        // deletion) and settlement replays of an already-settled job cannot
+        // complete anything, so they need no ancestor or whole-tree
+        // preparation: an unreadable cold sibling must not reject them
+        // (#2104 review).
+        if !self.command_can_cascade(command) {
+            return match unavailable {
+                Some(instance_key) => Err(EngineError::InstanceUnavailable { instance_key }),
+                None => self.ensure_variables_resident_for_command(command),
+            };
+        }
+        // #2104: any key-targeted command may complete its instance and
+        // cascade releases up the call-activity chain. Walk the chain of every
+        // instance it addresses — paged in above OR already resident — through
+        // any residency mix, so no cold ancestor drops a release and every
+        // replica (whatever it holds resident) journals the same events.
+        let mut addressed = targets;
+        addressed.extend(self.resident_command_instance(command));
+        // Name-routed triggers (message / signal) reach RESIDENT subscribers
+        // the cold index never names; walk theirs as well.
+        addressed.extend(self.resident_trigger_instances(command));
+        for &key in &addressed {
+            if let Some(blocked) = self.rehydrate_parent_chain_of(key) {
+                unavailable.get_or_insert(blocked);
+            }
+        }
+        // A completion (job, timer, message, variable write, recovery …) can
+        // drive any ancestor to a terminate end event or scope teardown,
+        // cascading into that ancestor's OTHER call-activity children. Page
+        // each addressed instance's whole tree in, so a cold sibling is
+        // terminated like a resident one and every replica journals the same
+        // events (#2104 review). Unreadable rows fail closed.
+        if let Some(key) = self.rehydrate_trees_of(&addressed) {
+            unavailable.get_or_insert(key);
+        }
+        // #2087: the stranded-completion replay may release a named child's
+        // parent — page a cold parent of a RESIDENT named child in too (a
+        // cold named child brings its ancestors along in `rehydrate_cold`).
+        if let Command::RecoverStrandedCompletions { instance_keys } = command {
+            // The WHOLE ancestor chain, through any residency mix (#2104).
+            let parents: Vec<Key> = instance_keys
+                .iter()
+                .filter_map(|k| self.engine.state().instances.get(k))
+                .filter_map(|i| i.parent_process_instance_key)
+                .collect();
+            for parent in parents {
+                if let Some(key) = self.rehydrate_ancestor_chain(Some(parent)) {
+                    unavailable.get_or_insert(key);
+                }
+            }
+            if let Some(key) = self.rehydrate_trees_of(instance_keys) {
                 unavailable.get_or_insert(key);
             }
         }
@@ -2729,7 +3100,9 @@ impl Journal {
         }
         match unavailable {
             Some(instance_key) => Err(EngineError::InstanceUnavailable { instance_key }),
-            None => Ok(()),
+            // Variables last: cold paging above may have brought ancestors
+            // in whose spilled variable rows the command also needs.
+            None => self.ensure_variables_resident_for_command(command),
         }
     }
 
@@ -2746,25 +3119,42 @@ impl Journal {
         }
     }
 
+    /// Pages in the whole call-activity tree (from its root) of every
+    /// instance in `keys`, so a cascade from any of them reaches cold
+    /// siblings and cousins too (#2104). Free when no cold instance has a
+    /// parent. Returns the first unreadable row (the caller fails closed).
+    fn rehydrate_trees_of(&mut self, keys: &[Key]) -> Option<Key> {
+        if !self
+            .cold
+            .as_ref()
+            .is_some_and(|cold| cold.index.has_cold_children())
+        {
+            return None;
+        }
+        let mut roots: BTreeSet<Key> = BTreeSet::new();
+        for &key in keys {
+            let cur = self.call_tree_root(key);
+            if self.engine.state().instances.contains_key(&cur) {
+                roots.insert(cur);
+            }
+        }
+        let mut unavailable = None;
+        for root in roots {
+            if let Some(key) = self.rehydrate_cold_descendants(root) {
+                unavailable.get_or_insert(key);
+            }
+        }
+        unavailable
+    }
+
     /// Rehydrates every cold call-activity descendant of `root` (through
     /// resident and cold intermediates alike). Returns the first descendant
     /// whose row is unreadable, if any (it stays cold; the caller fails
     /// closed).
     fn rehydrate_cold_descendants(&mut self, root: Key) -> Option<Key> {
-        // Resident parent → children, built ONCE: scanning `instances` per
-        // visited descendant is O(N × D) on the partition command path (Copilot
-        // on #1418). A rehydrated child is pushed onto the frontier itself, so
-        // its own children are looked up under its key — the map needs no
-        // re-keying as instances page back in.
-        let mut resident_children: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
-        for instance in self.engine.state().instances.values() {
-            if let Some(parent) = instance.parent_process_instance_key {
-                resident_children
-                    .entry(parent)
-                    .or_default()
-                    .push(instance.key);
-            }
-        }
+        // Resident children come from the engine's maintained
+        // `children_by_parent` index (kept in lockstep as instances page in
+        // and out), so no partition-wide scan runs per root (#2104 review).
         let mut unavailable = None;
         let mut frontier = vec![root];
         let mut seen: BTreeSet<Key> = BTreeSet::new();
@@ -2786,7 +3176,9 @@ impl Journal {
                 }
             }
             frontier.extend(
-                resident_children
+                self.engine
+                    .state()
+                    .children_by_parent
                     .get(&parent)
                     .into_iter()
                     .flatten()
@@ -4196,14 +4588,17 @@ impl Journal {
         if self.fenced {
             return (Arc::new(Vec::new()), Commit::ready());
         }
-        // Rehydrate any cold instance whose armed timer is now due, so the tick
-        // can fire it. No-op when nothing cold is due.
-        if let Some(cold) = self.cold.as_ref() {
-            let due = cold.index.instances_due(now);
-            for key in due {
-                // An unreadable row stays cold and armed; the next tick retries.
-                let _ = self.rehydrate_cold(key);
-            }
+        // Same preparation as the applied `TriggerTimers` command (#2104
+        // review): page in due cold instances, every fired instance's
+        // ancestor chain and its whole call-activity tree, so a cascade to a
+        // terminate end event reaches cold siblings. An unreadable ancestor or
+        // tree member fails the tick closed (nothing fires; the next tick
+        // retries) rather than dropping a release.
+        if self
+            .ensure_resident_for_command(&Command::TriggerTimers { now })
+            .is_err()
+        {
+            return (Arc::new(Vec::new()), Commit::ready());
         }
         let events = Arc::new(self.engine.trigger_timers(now));
         let commit = self.persist(&events);
@@ -4215,6 +4610,82 @@ impl Journal {
     /// on hot timers alone strands a partition whose every due timer is
     /// cold-spilled (the command that would rehydrate and fire them is never
     /// proposed), so the check must cover the cold routing index too.
+    /// The stranded-completion safety net (#2087): at startup and then at
+    /// most every [`STRANDED_SWEEP_INTERVAL_MS`], returns the resident
+    /// instances whose completion cascade was lost — a child token resting on
+    /// a plain end event with nothing pending, or a completed child whose
+    /// parent's call activity was never released — for the caller to replay
+    /// as [`Command::RecoverStrandedCompletions`] (applied locally on a
+    /// single-replica journal, proposed through the log by a Raft leader).
+    /// Empty when not due or nothing is stranded.
+    ///
+    /// Before scanning it pages in the cold parent of every live or completed
+    /// resident call-activity child (a pure residency op, safe on any replica): a
+    /// parent spilled before the #2087 spill pin existed would otherwise be
+    /// invisible to the child's completion and wedge.
+    pub fn stranded_completions_due(&mut self, now: u64) -> Vec<Key> {
+        if self
+            .stranded_sweep_at
+            .is_some_and(|at| now.saturating_sub(at) < STRANDED_SWEEP_INTERVAL_MS)
+        {
+            return Vec::new();
+        }
+        self.stranded_sweep_at = Some(now);
+        if self.cold.is_some() {
+            let parents: BTreeSet<Key> = self
+                .engine
+                .state()
+                .instances
+                .values()
+                .filter(|i| {
+                    matches!(
+                        i.state,
+                        ProcessInstanceState::Active
+                            | ProcessInstanceState::Suspended
+                            | ProcessInstanceState::Terminating
+                            // #2087 review: a completed child with a cold
+                            // parent is the legacy lost-release shape.
+                            | ProcessInstanceState::Completed
+                    )
+                })
+                .filter_map(|i| i.parent_process_instance_key)
+                .collect();
+            // Walk each chain through any residency mix (#2104): a resident
+            // parent may sit under a cold grandparent the cascade reaches.
+            for parent in parents {
+                let _ = self.rehydrate_ancestor_chain(Some(parent));
+            }
+        }
+        let keys = self.engine.stranded_completion_candidates();
+        if !keys.is_empty() {
+            tracing::warn!(
+                instances = ?keys,
+                "stranded-completion safety net: replaying lost completion steps (#2087)"
+            );
+        }
+        keys
+    }
+
+    /// Single-replica form of the stranded-completion safety net (#2087):
+    /// scans when due (see [`Journal::stranded_completions_due`]) and applies
+    /// the replay command locally. A Raft journal must propose instead.
+    pub fn recover_stranded_completions(&mut self, now: u64) -> Option<(Arc<Vec<Event>>, Commit)> {
+        if self.strict_cold_reads() {
+            return None;
+        }
+        let instance_keys = self.stranded_completions_due(now);
+        if instance_keys.is_empty() {
+            return None;
+        }
+        match self.apply_command_at(Command::RecoverStrandedCompletions { instance_keys }, now) {
+            Ok(applied) => Some(applied),
+            Err(err) => {
+                tracing::error!(error = %err, "stranded-completion safety net: replay rejected");
+                None
+            }
+        }
+    }
+
     pub fn has_due_timers(&self, now: u64) -> bool {
         // Mirror the engine's own due filter (`TriggerTimers` fires only
         // `Created` timers — fired ones are retained so they never re-fire).
@@ -6215,8 +6686,17 @@ mod tests {
         let mid_key = key_of(&journal, "cold_mid");
         let top_job = journal.activate_jobs("top_work", "w", 1, 7_000, 100)[0].key;
         let leaf_job = journal.activate_jobs("leaf_work", "w", 1, 3_000, 100)[0].key;
-        // Only `mid` is dormant (top and leaf hold activation locks).
-        assert_eq!(journal.force_cold_spill_all(), 1);
+        // `mid` is dormant but pinned by its live leaf (#2087), so nothing
+        // spills; build the legacy (pre-pin) shape the walk must still handle
+        // by spilling `mid` under the leaf at the engine level.
+        assert_eq!(journal.force_cold_spill_all(), 0);
+        let leaf_key = key_of(&journal, "cold_leaf");
+        let leaf_snapshot = journal.engine.snapshot_instance(leaf_key).unwrap();
+        let mid_snapshot = journal.engine.snapshot_instance(mid_key).unwrap();
+        journal.engine.rehydrate_instance(leaf_snapshot);
+        let cold = journal.cold.as_mut().unwrap();
+        cold.store.put_cold(mid_key, &mid_snapshot).unwrap();
+        cold.index.insert(&mid_snapshot);
         assert!(journal.instance(mid_key).is_none(), "mid is cold");
 
         let cancel_top = Command::cancel_instance(top_key);
@@ -6225,6 +6705,1127 @@ mod tests {
         assert_eq!(down.get(&top_job), Some(&7_100));
         let up = journal.resolve_cascade_terminal_deadlines(&Command::complete_job(leaf_job));
         assert_eq!(up.get(&top_job), Some(&7_100));
+    }
+
+    /// #2087: a call-activity parent parked on its (still-working) child is
+    /// dormant from its own point of view, so the cold-spill sweep used to lift
+    /// it out of hot state. When the child then completed, the engine's
+    /// resident-only parent lookup found nothing and the parent's call activity
+    /// was silently never released — the parent wedged ACTIVE forever with no
+    /// job, incident or subscription. Exercised across a mid-flight redeploy of
+    /// both definitions (the reported trigger window) and both residency
+    /// shapes of the child (hot with a locked job, and cold itself).
+    #[test]
+    fn child_completion_releases_a_parent_across_cold_spill_and_redeploy() {
+        fn child(job: &str) -> nanobpmn_engine_core::ProcessDefinition {
+            ProcessBuilder::new("ic")
+                .start_event("s")
+                .service_task("work", job)
+                .exclusive_gateway("gw")
+                .service_task("esc", "esc-job")
+                .end_event("ic_end")
+                .connect("s", "work")
+                .connect("work", "gw")
+                .connect_default("gw", "esc")
+                .connect_when("gw", "ic_end", "=true")
+                .connect("esc", "ic_end")
+                .build()
+                .unwrap()
+        }
+        let parent = ProcessBuilder::new("feature")
+            .start_event("start")
+            .call_activity("implement", "ic")
+            .service_task("after", "after-job")
+            .end_event("end")
+            .connect("start", "implement")
+            .connect("implement", "after")
+            .connect("after", "end")
+            .build()
+            .unwrap();
+        for lock_child_job in [true, false] {
+            let mut journal = cold_journal();
+            let _ = journal
+                .apply_synced(Command::DeployProcess(child("work")))
+                .unwrap();
+            let _ = journal
+                .apply_synced(Command::DeployProcess(parent.clone()))
+                .unwrap();
+            let _ = journal
+                .apply_synced(Command::create_instance("feature"))
+                .unwrap();
+            let job_key = if lock_child_job {
+                Some(journal.activate_jobs("work", "w", 1, 60_000, 0)[0].key)
+            } else {
+                None
+            };
+            // Redeploy both definitions while the child is in flight.
+            let _ = journal
+                .apply_synced(Command::DeployProcess(child("work")))
+                .unwrap();
+            let _ = journal
+                .apply_synced(Command::DeployProcess(parent.clone()))
+                .unwrap();
+            let _ = journal.force_cold_spill_all();
+            let job_key = match job_key {
+                Some(k) => k,
+                None => journal.activate_jobs("work", "w", 1, 60_000, 0)[0].key,
+            };
+            let _ = journal
+                .apply_synced(Command::complete_job(job_key))
+                .unwrap();
+            let after = journal.activate_jobs("after-job", "w", 1, 60_000, 0);
+            assert_eq!(
+                after.len(),
+                1,
+                "parent must resume after its child completes (child job locked: {lock_child_job})"
+            );
+        }
+    }
+
+    /// #2087 safety net: a journal recovered from a history whose child
+    /// completion cascade was cut short after the child's terminal record
+    /// (the parent's call activity never released) is repaired by the
+    /// startup scan, and the scan then rate-limits itself.
+    #[test]
+    fn stranded_completion_net_releases_a_wedged_parent_on_startup() {
+        let child = ProcessBuilder::new("ic")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("ic_end")
+            .connect("s", "work")
+            .connect("work", "ic_end")
+            .build()
+            .unwrap();
+        let parent = ProcessBuilder::new("feature")
+            .start_event("start")
+            .call_activity("implement", "ic")
+            .service_task("after", "after-job")
+            .end_event("end")
+            .connect("start", "implement")
+            .connect("implement", "after")
+            .connect("after", "end")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        log.extend(engine.apply_command(Command::DeployProcess(child)).unwrap());
+        log.extend(
+            engine
+                .apply_command(Command::DeployProcess(parent))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::create_instance("feature"))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine
+            .state()
+            .jobs
+            .values()
+            .find(|j| j.job_type == "work")
+            .unwrap()
+            .key;
+        let tail = engine.apply_command(Command::complete_job(job)).unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| matches!(e, Event::ProcessInstanceCompleted { .. }))
+            .unwrap();
+        log.extend(tail.into_iter().take(cut + 1));
+
+        let mut journal = Journal::in_memory_from_events(0, log);
+        assert!(
+            journal
+                .activate_jobs("after-job", "w", 1, 60_000, 0)
+                .is_empty()
+        );
+        let (events, commit) = journal
+            .recover_stranded_completions(1_000)
+            .expect("the startup scan replays the lost release");
+        commit.blocking_wait();
+        assert!(!events.is_empty());
+        assert_eq!(
+            journal.activate_jobs("after-job", "w", 1, 60_000, 0).len(),
+            1
+        );
+        // Rate-limited until the interval elapses, and nothing is left.
+        assert!(journal.stranded_completions_due(2_000).is_empty());
+        assert!(
+            journal
+                .stranded_completions_due(1_000 + STRANDED_SWEEP_INTERVAL_MS)
+                .is_empty()
+        );
+    }
+
+    /// #2104: a three-level call-activity chain `tp -> md -> lf`, where `lf`
+    /// works a `work` job and `tp` continues to `after-job` once `md` ends.
+    fn three_level_chain() -> [nanobpmn_engine_core::ProcessDefinition; 3] {
+        let leaf = ProcessBuilder::new("lf")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("lf_end")
+            .connect("s", "work")
+            .connect("work", "lf_end")
+            .build()
+            .unwrap();
+        let mid = ProcessBuilder::new("md")
+            .start_event("s")
+            .call_activity("call_lf", "lf")
+            .end_event("md_end")
+            .connect("s", "call_lf")
+            .connect("call_lf", "md_end")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("tp")
+            .start_event("s")
+            .call_activity("call_md", "md")
+            .service_task("after", "after-job")
+            .end_event("tp_end")
+            .connect("s", "call_md")
+            .connect("call_md", "after")
+            .connect("after", "tp_end")
+            .build()
+            .unwrap();
+        [leaf, mid, top]
+    }
+
+    /// Builds the legacy (pre-#2087-pin) residency shape: each instance of
+    /// `chain` (leaf first) whose `cold` flag is set is moved to the cold
+    /// tier, the rest stay resident. Instances that cannot be snapshotted (a
+    /// completed leaf) stay resident.
+    fn force_mixed_residency(journal: &mut Journal, chain: &[Key], cold: &[bool]) {
+        let snapshots: Vec<_> = chain
+            .iter()
+            .map(|k| journal.engine.snapshot_instance(*k))
+            .collect();
+        for (snapshot, is_cold) in snapshots.into_iter().zip(cold) {
+            let Some(snapshot) = snapshot else { continue };
+            if *is_cold {
+                let key = snapshot.instance.key;
+                let cold = journal.cold.as_mut().unwrap();
+                cold.store.put_cold(key, &snapshot).unwrap();
+                cold.index.insert(&snapshot);
+            } else {
+                journal.engine.rehydrate_instance(snapshot);
+            }
+        }
+        for (key, is_cold) in chain.iter().zip(cold) {
+            if *is_cold {
+                assert!(journal.instance(*key).is_none(), "{key} is cold");
+            }
+        }
+    }
+
+    /// #2104: completing the leaf's job releases every ancestor on a
+    /// three-level chain under EVERY residency mix of (leaf, mid, top) — a
+    /// resident level above a cold one included — and every mix journals the
+    /// same events as the all-resident replica.
+    #[test]
+    fn leaf_completion_releases_every_ancestor_under_each_residency_mix() {
+        let mut reference: Option<Vec<Event>> = None;
+        for mask in 0u8..8 {
+            let cold = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+            let mut journal = cold_journal();
+            for def in three_level_chain() {
+                let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+            }
+            let top = journal
+                .apply_synced(Command::create_instance("tp"))
+                .unwrap()
+                .iter()
+                .find_map(|e| e.instance_key())
+                .unwrap();
+            let job = journal.activate_jobs("work", "w", 1, 60_000, 0).remove(0);
+            let leaf = job.instance_key;
+            let mid = journal
+                .instance(leaf)
+                .unwrap()
+                .parent_process_instance_key
+                .unwrap();
+            assert_eq!(
+                journal.instance(mid).unwrap().parent_process_instance_key,
+                Some(top)
+            );
+            force_mixed_residency(&mut journal, &[leaf, mid, top], &cold);
+            let events = journal
+                .apply_synced(Command::complete_job(job.key))
+                .unwrap()
+                .to_vec();
+            assert_eq!(
+                journal.activate_jobs("after-job", "w", 1, 60_000, 0).len(),
+                1,
+                "mix {cold:?}: the release must reach the top"
+            );
+            match &reference {
+                None => reference = Some(events),
+                Some(r) => assert_eq!(&events, r, "mix {cold:?} diverges from all-resident"),
+            }
+        }
+    }
+
+    /// #2104 (adversarial review): a RESIDENT leaf completed by a trigger-routed
+    /// command — a due timer, a name-routed message, a broadcast signal — under
+    /// each residency mix of (leaf, mid, top) releases every ancestor and
+    /// journals the all-resident replica's events. The trigger never names the
+    /// leaf by key, so the key-targeted chain walk alone cannot reach it.
+    #[test]
+    fn trigger_completed_leaf_releases_every_ancestor_under_each_residency_mix() {
+        type Leaf = fn(ProcessBuilder) -> ProcessBuilder;
+        let cases: [(&str, Leaf, Command); 3] = [
+            (
+                "timer",
+                |b| b.timer_intermediate_catch_event("wait", 5),
+                Command::TriggerTimers { now: u64::MAX / 2 },
+            ),
+            (
+                "message",
+                |b| b.message_intermediate_catch_event("wait", "go", "ck"),
+                Command::correlate_message("go", "k1"),
+            ),
+            (
+                "signal",
+                |b| b.signal_intermediate_catch_event("wait", "sig"),
+                Command::BroadcastSignal {
+                    signal_name: "sig".into(),
+                    variables: Default::default(),
+                },
+            ),
+        ];
+        for (name, wait, trigger) in cases {
+            let mut reference: Option<Vec<Event>> = None;
+            for mask in 0u8..8 {
+                let cold = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+                // A COLD signal subscriber is not reachable at all yet: the
+                // cold index does not index signal subscriptions (separate
+                // gap, https://github.com/nanobpm/nano-bpm/issues/2126).
+                if name == "signal" && cold[0] {
+                    continue;
+                }
+                let [_, mid_def, top_def] = three_level_chain();
+                let leaf_def = wait(ProcessBuilder::new("lf").start_event("s"))
+                    .end_event("lf_end")
+                    .connect("s", "wait")
+                    .connect("wait", "lf_end")
+                    .build()
+                    .unwrap();
+                let mut journal = cold_journal();
+                for def in [leaf_def, mid_def, top_def] {
+                    let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+                }
+                let mut vars = std::collections::BTreeMap::new();
+                vars.insert("ck".to_string(), Value::Str("k1".into()));
+                let top = journal
+                    .apply_synced(Command::create_instance_with("tp", vars))
+                    .unwrap()
+                    .iter()
+                    .find_map(|e| e.instance_key())
+                    .unwrap();
+                let instances = &journal.engine.state().instances;
+                let mid = *instances
+                    .iter()
+                    .find(|(_, i)| i.parent_process_instance_key == Some(top))
+                    .unwrap()
+                    .0;
+                let leaf = *instances
+                    .iter()
+                    .find(|(_, i)| i.parent_process_instance_key == Some(mid))
+                    .unwrap()
+                    .0;
+                force_mixed_residency(&mut journal, &[leaf, mid, top], &cold);
+                let events = journal.apply_synced(trigger.clone()).unwrap().to_vec();
+                assert_eq!(
+                    journal.activate_jobs("after-job", "w", 1, 60_000, 0).len(),
+                    1,
+                    "{name} mix {cold:?}: the release must reach the top"
+                );
+                match &reference {
+                    None => reference = Some(events),
+                    Some(r) => {
+                        assert_eq!(&events, r, "{name} mix {cold:?} diverges from all-resident")
+                    }
+                }
+            }
+        }
+    }
+
+    /// #2104 review: a variable write (`SetVariables`) that satisfies a
+    /// RESIDENT leaf's conditional catch completes it, so the leaf's ancestor
+    /// chain must be paged in under every residency mix of (mid, top), and
+    /// every mix journals the all-resident replica's events.
+    #[test]
+    fn set_variables_completed_leaf_releases_every_ancestor_under_each_residency_mix() {
+        let mut reference: Option<Vec<Event>> = None;
+        for mask in 0u8..4 {
+            let cold = [false, mask & 1 != 0, mask & 2 != 0];
+            let [_, mid_def, top_def] = three_level_chain();
+            let leaf_def = ProcessBuilder::new("lf")
+                .start_event("s")
+                .conditional_intermediate_catch_event("wait", "=go = true")
+                .end_event("lf_end")
+                .connect("s", "wait")
+                .connect("wait", "lf_end")
+                .build()
+                .unwrap();
+            let mut journal = cold_journal();
+            for def in [leaf_def, mid_def, top_def] {
+                let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+            }
+            let top = journal
+                .apply_synced(Command::create_instance("tp"))
+                .unwrap()
+                .iter()
+                .find_map(|e| e.instance_key())
+                .unwrap();
+            let instances = &journal.engine.state().instances;
+            let mid = *instances
+                .iter()
+                .find(|(_, i)| i.parent_process_instance_key == Some(top))
+                .unwrap()
+                .0;
+            let leaf = *instances
+                .iter()
+                .find(|(_, i)| i.parent_process_instance_key == Some(mid))
+                .unwrap()
+                .0;
+            force_mixed_residency(&mut journal, &[leaf, mid, top], &cold);
+            let mut vars = std::collections::BTreeMap::new();
+            vars.insert("go".to_string(), Value::Bool(true));
+            let events = journal
+                .apply_synced(Command::set_variables(leaf, vars))
+                .unwrap()
+                .to_vec();
+            assert_eq!(
+                journal.activate_jobs("after-job", "w", 1, 60_000, 0).len(),
+                1,
+                "mix {cold:?}: the release must reach the top"
+            );
+            match &reference {
+                None => reference = Some(events),
+                Some(r) => assert_eq!(&events, r, "mix {cold:?} diverges from all-resident"),
+            }
+        }
+    }
+
+    /// #2104 review: an ORDINARY job completion that drives the parent to a
+    /// terminate end event must terminate a COLD sibling call-activity child
+    /// exactly as it terminates a resident one — same events on every
+    /// replica, and no cold child outliving its ended parent.
+    #[test]
+    fn job_completion_terminating_parent_reaches_cold_sibling_child() {
+        let worker = ProcessBuilder::new("wk")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("e")
+            .connect("s", "work")
+            .connect("work", "e")
+            .build()
+            .unwrap();
+        let idle = ProcessBuilder::new("idle")
+            .start_event("s")
+            .timer_intermediate_catch_event("wait", 1_000_000_000)
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("tp")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .call_activity("call_wk", "wk")
+            .call_activity("call_idle", "idle")
+            .terminate_end_event("kill")
+            .end_event("e")
+            .connect("s", "fork")
+            .connect("fork", "call_wk")
+            .connect("fork", "call_idle")
+            .connect("call_wk", "kill")
+            .connect("call_idle", "e")
+            .build()
+            .unwrap();
+        let mut reference: Option<Vec<Event>> = None;
+        // The idle sibling resident vs cold. (The parent cannot be lifted
+        // while its worker child is resident — #2087 pins it.)
+        for cold_sibling in [false, true] {
+            let cold = [cold_sibling];
+            let mut journal = cold_journal();
+            for def in [worker.clone(), idle.clone(), top.clone()] {
+                let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+            }
+            let top_key = journal
+                .apply_synced(Command::create_instance("tp"))
+                .unwrap()
+                .iter()
+                .find_map(|e| e.instance_key())
+                .unwrap();
+            let idle_key = *journal
+                .engine
+                .state()
+                .instances
+                .iter()
+                .find(|(_, i)| {
+                    i.parent_process_instance_key == Some(top_key) && i.process_id == "idle"
+                })
+                .unwrap()
+                .0;
+            let job = journal.activate_jobs("work", "w", 1, 60_000, 0)[0].clone();
+            force_mixed_residency(&mut journal, &[idle_key], &cold);
+            let events = journal
+                .apply_synced(Command::complete_job(job.key))
+                .unwrap()
+                .to_vec();
+            assert!(
+                !journal.cold.as_ref().unwrap().index.contains(idle_key),
+                "mix {cold:?}: the cold sibling must be paged in and terminated"
+            );
+            assert!(
+                journal.instance(idle_key).is_none_or(|i| matches!(
+                    i.state,
+                    ProcessInstanceState::Terminated | ProcessInstanceState::Completed
+                )),
+                "mix {cold:?}: the sibling must not outlive its terminated parent"
+            );
+            match &reference {
+                None => reference = Some(events),
+                Some(r) => assert_eq!(&events, r, "mix {cold:?} diverges from all-resident"),
+            }
+        }
+    }
+
+    /// #2104 review: a TOP-LEVEL timer that drives its instance to a
+    /// terminate end event must terminate a cold call-activity child exactly
+    /// as a resident one — through the applied `TriggerTimers` command AND
+    /// the `Journal::trigger_timers` convenience API.
+    #[test]
+    fn top_level_timer_termination_reaches_cold_child() {
+        let idle = ProcessBuilder::new("idle")
+            .start_event("s")
+            .timer_intermediate_catch_event("wait", 1_000_000_000)
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "e")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("tp")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .timer_intermediate_catch_event("soon", 5)
+            .call_activity("call_idle", "idle")
+            .terminate_end_event("kill")
+            .end_event("e")
+            .connect("s", "fork")
+            .connect("fork", "soon")
+            .connect("fork", "call_idle")
+            .connect("soon", "kill")
+            .connect("call_idle", "e")
+            .build()
+            .unwrap();
+        for via_api in [false, true] {
+            let mut reference: Option<Vec<Event>> = None;
+            for cold_child in [false, true] {
+                let cold = [cold_child];
+                let mut journal = cold_journal();
+                for def in [idle.clone(), top.clone()] {
+                    let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+                }
+                let top_key = journal
+                    .apply_synced(Command::create_instance("tp"))
+                    .unwrap()
+                    .iter()
+                    .find_map(|e| e.instance_key())
+                    .unwrap();
+                let idle_key = *journal
+                    .engine
+                    .state()
+                    .instances
+                    .iter()
+                    .find(|(_, i)| i.parent_process_instance_key == Some(top_key))
+                    .unwrap()
+                    .0;
+                force_mixed_residency(&mut journal, &[idle_key], &cold);
+                let now = 1_000_000;
+                let events = if via_api {
+                    journal.trigger_timers(now).0.to_vec()
+                } else {
+                    journal
+                        .apply_synced(Command::TriggerTimers { now })
+                        .unwrap()
+                        .to_vec()
+                };
+                assert!(
+                    !journal.cold.as_ref().unwrap().index.contains(idle_key),
+                    "api={via_api} mix {cold:?}: the cold child must be paged in"
+                );
+                assert!(
+                    journal.instance(idle_key).is_none_or(|i| matches!(
+                        i.state,
+                        ProcessInstanceState::Terminated | ProcessInstanceState::Completed
+                    )),
+                    "api={via_api} mix {cold:?}: the child must not outlive its parent"
+                );
+                match &reference {
+                    None => reference = Some(events),
+                    Some(r) => assert_eq!(&events, r, "api={via_api} mix {cold:?} diverges"),
+                }
+            }
+        }
+    }
+
+    /// #2104 review: `ActivateAdHocActivities` (which can complete its
+    /// container with `cancel_remaining`) resolves to its owning instance so
+    /// the shared ancestor/tree preparation runs.
+    #[test]
+    fn adhoc_activation_addresses_its_owning_instance() {
+        let mut journal = cold_journal();
+        let key = deploy_and_create(&mut journal);
+        let cmd = Command::ActivateAdHocActivities {
+            ad_hoc_instance_key: key,
+            activate_elements: Vec::new(),
+            cancel_remaining: true,
+        };
+        assert_eq!(journal.resident_command_instance(&cmd), Some(key));
+    }
+
+    /// #2104 review: migration can complete the instance (a recreated
+    /// message catch consuming a buffered message), so it must resolve to
+    /// its instance for ancestor/tree preparation.
+    #[test]
+    fn migration_addresses_its_instance() {
+        let mut journal = cold_journal();
+        let key = deploy_and_create(&mut journal);
+        let cmd = Command::MigrateInstance {
+            instance_key: key,
+            target_process_definition_key: key,
+            mapping_instructions: Vec::new(),
+        };
+        assert_eq!(journal.resident_command_instance(&cmd), Some(key));
+    }
+
+    /// #2104 review: only `Open` signal subscriptions are delivered to, so a
+    /// still-active instance whose subscription was already consumed must
+    /// not be selected (its cold tree could otherwise block the broadcast).
+    #[test]
+    fn trigger_preflight_skips_non_open_signal_subscriptions() {
+        let def = ProcessBuilder::new("sg")
+            .start_event("s")
+            .signal_intermediate_catch_event("sig", "go")
+            .timer_intermediate_catch_event("wait", 5)
+            .end_event("e")
+            .connect("s", "sig")
+            .connect("sig", "wait")
+            .connect("wait", "e")
+            .build()
+            .unwrap();
+        let mut journal = cold_journal();
+        let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        let _ = journal
+            .apply_synced(Command::create_instance("sg"))
+            .unwrap();
+        let cast = Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+        };
+        assert_eq!(journal.resident_trigger_instances(&cast).len(), 1);
+        let _ = journal.apply_synced(cast.clone()).unwrap();
+        assert!(
+            journal.resident_trigger_instances(&cast).is_empty(),
+            "a consumed signal subscription must not select its active instance"
+        );
+    }
+
+    /// #2104 review: triggered / canceled timers are retained, so the
+    /// trigger preflight must not select their (completed) instances — an
+    /// unneeded ancestor read there could reject the whole tick.
+    #[test]
+    fn trigger_preflight_skips_fired_timers_and_terminal_instances() {
+        let [_, mid_def, top_def] = three_level_chain();
+        let leaf_def = ProcessBuilder::new("lf")
+            .start_event("s")
+            .timer_intermediate_catch_event("wait", 5)
+            .end_event("lf_end")
+            .connect("s", "wait")
+            .connect("wait", "lf_end")
+            .build()
+            .unwrap();
+        let mut journal = cold_journal();
+        for def in [leaf_def, mid_def, top_def] {
+            let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let _ = journal
+            .apply_synced(Command::create_instance("tp"))
+            .unwrap();
+        let tick = Command::TriggerTimers { now: u64::MAX / 2 };
+        assert_eq!(journal.resident_trigger_instances(&tick).len(), 1);
+        let _ = journal.apply_synced(tick.clone()).unwrap();
+        assert!(
+            journal.resident_trigger_instances(&tick).is_empty(),
+            "a fired timer's completed instance needs no ancestor preparation"
+        );
+    }
+
+    /// #2104 review fixture: a file-backed cold journal holding one
+    /// `impaired` recipient — a call activity whose child is cold with a
+    /// CORRUPT row, plus a due timer and an open message subscription — and
+    /// two healthy recipients with the same timer and subscription. The
+    /// impaired one is suspended first when `suspend` is set.
+    fn impaired_recipient_fixture(
+        tag: &str,
+        suspend: bool,
+    ) -> (Journal, std::path::PathBuf, Key, Vec<Key>) {
+        let work = ProcessBuilder::new("wk")
+            .start_event("s")
+            .service_task("w", "w")
+            .end_event("e")
+            .connect("s", "w")
+            .connect("w", "e")
+            .build()
+            .unwrap();
+        let with_triggers = |id: &str, call: bool| {
+            let mut b = ProcessBuilder::new(id)
+                .start_event("s")
+                .parallel_gateway("f")
+                .timer_intermediate_catch_event("t", 5)
+                .message_intermediate_catch_event("m", "go", "ck")
+                .end_event("e1")
+                .end_event("e2")
+                .connect("s", "f")
+                .connect("f", "t")
+                .connect("t", "e1")
+                .connect("f", "m")
+                .connect("m", "e2");
+            if call {
+                b = b
+                    .call_activity("c", "wk")
+                    .end_event("e3")
+                    .connect("f", "c")
+                    .connect("c", "e3");
+            }
+            b.build().unwrap()
+        };
+        let path = restart_store_path(tag);
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        for def in [work, with_triggers("imp", true), with_triggers("ok", false)] {
+            let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let create = |journal: &mut Journal, id: &str| {
+            let mut vars = BTreeMap::new();
+            vars.insert("ck".to_string(), Value::Str("k".into()));
+            let events = journal
+                .apply_synced(Command::create_instance_with(id, vars))
+                .unwrap();
+            events.iter().find_map(|e| e.instance_key()).unwrap()
+        };
+        let impaired = create(&mut journal, "imp");
+        let healthy = vec![create(&mut journal, "ok"), create(&mut journal, "ok")];
+        if suspend {
+            let _ = journal
+                .apply_synced(Command::suspend_instance(impaired))
+                .unwrap();
+        }
+        let child = *journal
+            .engine
+            .state()
+            .instances
+            .iter()
+            .find(|(_, i)| i.parent_process_instance_key == Some(impaired))
+            .unwrap()
+            .0;
+        force_mixed_residency(&mut journal, &[child], &[true]);
+        corrupt_row(&path, "cold", "snapshot", child);
+        (journal, path, impaired, healthy)
+    }
+
+    /// #2104 review: commands that cannot advance a token (keyed
+    /// activation, timeout update) and a leased settlement REPLAY of an
+    /// already-completed job must not be rejected because a cold sibling
+    /// call-activity child is unreadable — they never cascade.
+    #[test]
+    fn non_cascading_commands_ignore_an_unreadable_cold_sibling() {
+        let work = ProcessBuilder::new("wk")
+            .start_event("s")
+            .service_task("w", "w")
+            .end_event("e")
+            .connect("s", "w")
+            .connect("w", "e")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("tp")
+            .start_event("s")
+            .parallel_gateway("f")
+            .service_task("a", "mine")
+            .service_task("b", "mine")
+            .call_activity("c", "wk")
+            .end_event("e1")
+            .end_event("e2")
+            .end_event("e3")
+            .connect("s", "f")
+            .connect("f", "a")
+            .connect("f", "b")
+            .connect("f", "c")
+            .connect("a", "e1")
+            .connect("b", "e2")
+            .connect("c", "e3")
+            .build()
+            .unwrap();
+        let path = restart_store_path("non-cascading-sibling");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        for def in [work, top] {
+            let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let top_key = journal
+            .apply_synced(Command::create_instance("tp"))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        let activation = journal
+            .apply_synced(Command::activate_jobs_with_options(
+                "mine",
+                "w1",
+                1,
+                60_000,
+                0,
+                nanobpmn_engine_core::JobActivationOptions {
+                    with_lease: true,
+                    ..Default::default()
+                },
+            ))
+            .unwrap()
+            .to_vec();
+        let (settled, token) = activation
+            .iter()
+            .find_map(|e| match e {
+                Event::JobActivated {
+                    job_key,
+                    lease_token: Some(t),
+                    ..
+                } => Some((*job_key, t.clone())),
+                _ => None,
+            })
+            .unwrap();
+        let settle = Command::complete_job(settled).with_lease_token(Some(token));
+        let _ = journal.apply_synced(settle.clone()).unwrap();
+        let other = *journal
+            .engine
+            .state()
+            .jobs
+            .iter()
+            .find(|(k, j)| j.job_type == "mine" && **k != settled)
+            .unwrap()
+            .0;
+        let child = *journal
+            .engine
+            .state()
+            .instances
+            .iter()
+            .find(|(_, i)| i.parent_process_instance_key == Some(top_key))
+            .unwrap()
+            .0;
+        force_mixed_residency(&mut journal, &[child], &[true]);
+        corrupt_row(&path, "cold", "snapshot", child);
+
+        let replay = journal.apply_synced(settle);
+        assert!(
+            replay.as_ref().is_ok_and(|events| events.is_empty()),
+            "a leased settlement replay is an idempotent success: {replay:?}"
+        );
+        let keyed = journal.apply_synced(Command::activate_jobs_by_key(
+            vec![other],
+            "w2",
+            60_000,
+            0,
+            nanobpmn_engine_core::JobActivationOptions::default(),
+        ));
+        assert!(keyed.is_ok(), "keyed activation: {keyed:?}");
+        let timeout = journal.apply_synced(Command::update_job_timeout(other, 120_000));
+        assert!(timeout.is_ok(), "timeout update: {timeout:?}");
+        // A live completion CAN cascade, so it still fails closed.
+        assert!(matches!(
+            journal.apply_synced(Command::complete_job(other)),
+            Err(EngineError::InstanceUnavailable { .. })
+        ));
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    fn armed_timers_of(journal: &Journal, key: Key) -> usize {
+        journal
+            .engine
+            .state()
+            .timers
+            .values()
+            .filter(|t| t.instance_key == key && t.state == TimerState::Created)
+            .count()
+    }
+
+    /// #2104 review (failure isolation): a SUSPENDED recipient whose cold
+    /// descendant is unreadable must not block the timer tick or a message
+    /// publication for healthy recipients — the engine never drives a
+    /// suspended instance, so it needs no preparation at all.
+    #[test]
+    fn suspended_recipient_with_unreadable_descendant_does_not_block_others() {
+        for via_api in [false, true] {
+            let (mut journal, path, impaired, healthy) =
+                impaired_recipient_fixture(&format!("iso-suspended-{via_api}"), true);
+            let now = u64::MAX / 2;
+            if via_api {
+                let _ = journal.trigger_timers(now);
+            } else {
+                journal
+                    .apply_synced(Command::TriggerTimers { now })
+                    .expect("tick must not fail for healthy recipients");
+            }
+            for &key in &healthy {
+                assert_eq!(
+                    armed_timers_of(&journal, key),
+                    0,
+                    "api={via_api}: healthy timer fired"
+                );
+            }
+            assert_eq!(
+                armed_timers_of(&journal, impaired),
+                1,
+                "suspended timer stays armed"
+            );
+            let events = journal
+                .apply_synced(Command::correlate_message("go", "k"))
+                .expect("publication must not fail for healthy recipients");
+            let correlated: BTreeSet<Key> = events
+                .iter()
+                .filter_map(|e| match e {
+                    Event::MessageCorrelated { instance_key, .. } => Some(*instance_key),
+                    _ => None,
+                })
+                .collect();
+            assert!(!events.is_empty());
+            for &key in &healthy {
+                assert!(
+                    correlated.contains(&key),
+                    "api={via_api}: healthy recipient got the message"
+                );
+            }
+            assert!(!correlated.contains(&impaired));
+            drop(journal);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// #2104 review (failure isolation): an ACTIVE recipient whose cold
+    /// descendant is unreadable is held — its timer stays armed for a later
+    /// tick — while every healthy recipient's timer fires locally.
+    #[test]
+    fn impaired_active_recipient_is_held_while_healthy_timers_fire() {
+        for via_api in [false, true] {
+            let (mut journal, path, impaired, healthy) =
+                impaired_recipient_fixture(&format!("iso-active-{via_api}"), false);
+            let now = u64::MAX / 2;
+            if via_api {
+                let _ = journal.trigger_timers(now);
+            } else {
+                journal
+                    .apply_synced(Command::TriggerTimers { now })
+                    .expect("tick must not fail for healthy recipients");
+            }
+            for &key in &healthy {
+                assert_eq!(
+                    armed_timers_of(&journal, key),
+                    0,
+                    "api={via_api}: healthy timer fired"
+                );
+            }
+            assert_eq!(
+                armed_timers_of(&journal, impaired),
+                1,
+                "api={via_api}: the impaired recipient's timer is held, not fired"
+            );
+            // The hold is per-tick: it never leaks into a later command.
+            assert!(journal.offheap_read_failures() >= 1);
+            drop(journal);
+            let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        }
+    }
+
+    /// #1470 still holds under Raft apply: a replica-local read failure must
+    /// not change the fired set, so the impaired tick fails closed.
+    #[test]
+    fn replicated_tick_fails_closed_on_impaired_resident_recipient() {
+        let (mut journal, path, _impaired, healthy) = impaired_recipient_fixture("iso-raft", false);
+        journal.set_replicated_apply(true);
+        assert!(matches!(
+            journal
+                .apply_command(Command::TriggerTimers { now: u64::MAX / 2 })
+                .err(),
+            Some(EngineError::InstanceUnavailable { .. })
+        ));
+        for &key in &healthy {
+            assert_eq!(armed_timers_of(&journal, key), 1, "nothing fired");
+        }
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// #2104: the stranded-completion replay of a completed leaf whose
+    /// release was lost walks every ancestor under each residency mix of
+    /// (mid, top), and every mix journals the all-resident replica's events.
+    #[test]
+    fn stranded_recovery_walks_every_ancestor_under_each_residency_mix() {
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        for def in three_level_chain() {
+            log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        }
+        log.extend(
+            engine
+                .apply_command(Command::create_instance("tp"))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine
+            .state()
+            .jobs
+            .values()
+            .find(|j| j.job_type == "work")
+            .unwrap()
+            .clone();
+        let leaf = job.instance_key;
+        let mid = engine.state().instances[&leaf]
+            .parent_process_instance_key
+            .unwrap();
+        let top = engine.state().instances[&mid]
+            .parent_process_instance_key
+            .unwrap();
+        let tail = engine
+            .apply_command(Command::complete_job(job.key))
+            .unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == leaf))
+            .unwrap();
+        log.extend(tail.into_iter().take(cut + 1));
+
+        let mut reference: Option<Vec<Event>> = None;
+        for mask in 0u8..4 {
+            let cold = [false, mask & 1 != 0, mask & 2 != 0];
+            let mut journal = Journal::in_memory_from_events(0, log.clone());
+            let store =
+                Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+            journal.set_cold_spill(store, 1, 0);
+            force_mixed_residency(&mut journal, &[leaf, mid, top], &cold);
+            let events = journal
+                .apply_synced(Command::RecoverStrandedCompletions {
+                    instance_keys: vec![leaf],
+                })
+                .unwrap()
+                .to_vec();
+            assert!(!events.is_empty(), "mix {cold:?}: the release is replayed");
+            assert_eq!(
+                journal.activate_jobs("after-job", "w", 1, 60_000, 0).len(),
+                1,
+                "mix {cold:?}: the release must reach the top"
+            );
+            match &reference {
+                None => reference = Some(events),
+                Some(r) => assert_eq!(&events, r, "mix {cold:?} diverges from all-resident"),
+            }
+        }
+    }
+
+    /// #2104 review: when the stranded-completion replay advances a parent to a
+    /// terminate end event, a COLD sibling call-activity child must be paged in
+    /// and terminated with the rest of the tree — otherwise it keeps running
+    /// under an ended parent, and a replica holding it resident would journal
+    /// different (termination) events for the same command.
+    #[test]
+    fn stranded_recovery_terminates_a_cold_sibling_child() {
+        let child = ProcessBuilder::new("ic")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("ic_end")
+            .connect("s", "work")
+            .connect("work", "ic_end")
+            .build()
+            .unwrap();
+        let sibling = ProcessBuilder::new("sib")
+            .start_event("s")
+            .service_task("wait", "sib-work")
+            .end_event("sib_end")
+            .connect("s", "wait")
+            .connect("wait", "sib_end")
+            .build()
+            .unwrap();
+        let parent = ProcessBuilder::new("feature")
+            .start_event("start")
+            .parallel_gateway("fork")
+            .call_activity("implement", "ic")
+            .call_activity("other", "sib")
+            .terminate_end_event("tend")
+            .end_event("oend")
+            .connect("start", "fork")
+            .connect("fork", "implement")
+            .connect("fork", "other")
+            .connect("implement", "tend")
+            .connect("other", "oend")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        for def in [child, sibling, parent] {
+            log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        }
+        log.extend(
+            engine
+                .apply_command(Command::create_instance("feature"))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine
+            .state()
+            .jobs
+            .values()
+            .find(|j| j.job_type == "work")
+            .unwrap()
+            .key;
+        let ic_key = engine.state().jobs[&job].instance_key;
+        let tail = engine.apply_command(Command::complete_job(job)).unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == ic_key))
+            .unwrap();
+        log.extend(tail.into_iter().take(cut + 1));
+
+        let mut journal = Journal::in_memory_from_events(0, log);
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_cold_spill(store, 1, 0);
+        assert!(
+            journal.force_cold_spill_all() > 0,
+            "precondition: something spilled"
+        );
+        let (_, commit) = journal
+            .recover_stranded_completions(1_000)
+            .expect("the scan replays the lost release");
+        commit.blocking_wait();
+        assert!(
+            journal
+                .activate_jobs("sib-work", "w", 1, 60_000, 0)
+                .is_empty(),
+            "the cold sibling must be terminated with its ended parent"
+        );
     }
 
     #[test]
@@ -6482,10 +8083,21 @@ mod tests {
         // intermediate.
         let leaf_jobs = journal.activate_jobs("demo-work", "w", 1, 1_000, 0);
         assert_eq!(leaf_jobs.len(), 1, "leaf parked on its job");
+        // The leaf is pinned by its live `demo` child since #2087; lift the
+        // child out around the spill to build the shape under test.
+        let demo_key = journal
+            .state()
+            .instances
+            .values()
+            .find(|i| i.parent_process_instance_key == Some(leaf_key))
+            .map(|i| i.key)
+            .expect("demo instance");
+        let demo_snapshot = journal.engine.snapshot_instance(demo_key).unwrap();
         let leaf_snapshot = journal
             .engine
             .snapshot_instance(leaf_key)
             .expect("leaf is active and spillable");
+        journal.engine.rehydrate_instance(demo_snapshot);
         let cold = journal.cold.as_mut().expect("cold spill configured");
         cold.store
             .put_cold(leaf_key, &leaf_snapshot)
