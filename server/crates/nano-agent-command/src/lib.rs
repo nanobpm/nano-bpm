@@ -26,6 +26,11 @@ use nanobpmn_engine_core::{
 /// An engine key (`u64`, as in `engine-core`).
 pub type Key = u64;
 
+/// The Camunda ProblemDetail title of every [`Rejection`] (all are `400`s): the
+/// gRPC status name the gateway's error-parity layer normalizes a 400 to, so the
+/// WASM surface, which has no such layer, emits the identical title.
+pub const INVALID_ARGUMENT_TITLE: &str = "INVALID_ARGUMENT";
+
 /// A request rejected before any engine command was built: a REST `400` with
 /// this ProblemDetail `title` and `detail`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,9 +40,9 @@ pub struct Rejection {
 }
 
 impl Rejection {
-    fn new(title: &'static str, detail: impl Into<String>) -> Self {
+    fn new(detail: impl Into<String>) -> Self {
         Self {
-            title,
+            title: INVALID_ARGUMENT_TITLE,
             detail: detail.into(),
         }
     }
@@ -54,7 +59,7 @@ pub const CONFLICTING_LEASE_TOKENS_DETAIL: &str = "jobLeaseToken and the depreca
 
 impl From<ConflictingLeaseTokens> for Rejection {
     fn from(_: ConflictingLeaseTokens) -> Self {
-        Rejection::new("Invalid data", CONFLICTING_LEASE_TOKENS_DETAIL)
+        Rejection::new(CONFLICTING_LEASE_TOKENS_DETAIL)
     }
 }
 
@@ -85,11 +90,11 @@ where
     T: serde::de::DeserializeOwned + serde::Serialize + validator::Validate,
 {
     let parsed = strict::decode_strict::<T>(raw.as_bytes())
-        .map_err(|e| Rejection::new("Bad Request", format!("invalid request body: {e}")))?
-        .ok_or_else(|| Rejection::new("Bad Request", "request body is required"))?;
+        .map_err(|e| Rejection::new(format!("invalid request body: {e}")))?
+        .ok_or_else(|| Rejection::new("request body is required"))?;
     parsed
         .validate()
-        .map_err(|e| Rejection::new("Bad Request", format!("invalid request body: {e}")))?;
+        .map_err(|e| Rejection::new(format!("invalid request body: {e}")))?;
     Ok(parsed)
 }
 
@@ -176,7 +181,6 @@ pub fn create_agent_instance(
         parse_agent_job_attribution(Some(body.job_key.0.as_str()), job_lease_token)?;
     if element_instance_key == 0 || body.history.is_empty() {
         return Err(Rejection::new(
-            "Invalid agent creation",
             "A positive elementInstanceKey and nonempty history are required.",
         ));
     }
@@ -202,17 +206,15 @@ pub fn update_agent_instance(
     job_lease_token: Option<&str>,
 ) -> Result<UpdateAgentInstance, Rejection> {
     let agent_key: Key = agent_instance_key.parse().map_err(|_| {
-        Rejection::new(
-            "Invalid agent instance key",
-            format!("Agent instance key '{agent_instance_key}' is not a valid key."),
-        )
+        Rejection::new(format!(
+            "Agent instance key '{agent_instance_key}' is not a valid key."
+        ))
     })?;
     let element_instance_key = parse_element_instance_key(&body.element_instance_key.0)?;
     let (job_key, job_lease) =
         parse_agent_job_attribution(Some(body.job_key.0.as_str()), job_lease_token)?;
     if element_instance_key == 0 || agent_key == 0 {
         return Err(Rejection::new(
-            "Invalid agent key",
             "Agent and element instance keys must be positive.",
         ));
     }
@@ -237,12 +239,8 @@ pub fn update_agent_instance(
 }
 
 fn parse_element_instance_key(raw: &str) -> Result<Key, Rejection> {
-    raw.parse().map_err(|_| {
-        Rejection::new(
-            "Invalid element instance key",
-            format!("Element instance key '{raw}' is not a valid key."),
-        )
-    })
+    raw.parse()
+        .map_err(|_| Rejection::new(format!("Element instance key '{raw}' is not a valid key.")))
 }
 
 /// The request's job attribution: a positive `jobKey` and a lease string.
@@ -256,13 +254,10 @@ pub fn parse_agent_job_attribution(
                 .parse::<Key>()
                 .ok()
                 .filter(|key| *key > 0)
-                .ok_or_else(|| {
-                    Rejection::new("Invalid job key", "jobKey must be a positive key.")
-                })?;
+                .ok_or_else(|| Rejection::new("jobKey must be a positive key."))?;
             Ok((key, lease.to_owned()))
         }
         _ => Err(Rejection::new(
-            "Invalid job attribution",
             "A positive jobKey and a jobLease string are required.",
         )),
     }
@@ -272,20 +267,13 @@ pub fn parse_agent_job_attribution(
 pub fn validate_agent_history(items: &[models::AgentInstanceHistoryItem]) -> Result<(), Rejection> {
     for item in items {
         if item.history_item_id.trim().is_empty() {
-            return Err(Rejection::new(
-                "Invalid agent history",
-                "historyItemId must be nonblank.",
-            ));
+            return Err(Rejection::new("historyItemId must be nonblank."));
         }
         if item.loop_iteration == 0 || item.loop_iteration > i32::MAX as u32 {
-            return Err(Rejection::new(
-                "Invalid agent history",
-                "loopIteration must be a positive int32.",
-            ));
+            return Err(Rejection::new("loopIteration must be a positive int32."));
         }
         if item.produced_at.timestamp_millis() < 0 {
             return Err(Rejection::new(
-                "Invalid agent history",
                 "producedAt must not precede the Unix epoch.",
             ));
         }

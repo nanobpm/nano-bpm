@@ -150,17 +150,14 @@ fn create_rejections() {
         decode_request(&create_body(serde_json::json!([turn(" ")]))).expect("decodes");
     assert_eq!(
         create_agent_instance(&body, Some("l")).map(|_| ()),
-        Err(Rejection::new(
-            "Invalid agent history",
-            "historyItemId must be nonblank."
-        ))
+        Err(Rejection::new("historyItemId must be nonblank."))
     );
     assert_eq!(
         create_agent_instance(&body, None)
             .map(|_| ())
             .unwrap_err()
-            .title,
-        "Invalid job attribution"
+            .detail,
+        "A positive jobKey and a jobLease string are required."
     );
     // Empty history and an unknown property are rejected at decode.
     assert!(
@@ -193,15 +190,15 @@ fn update_converts_and_rejects() {
         update_agent_instance("x", &body, Some("l"))
             .map(|_| ())
             .unwrap_err()
-            .title,
-        "Invalid agent instance key"
+            .detail,
+        "Agent instance key 'x' is not a valid key."
     );
     assert_eq!(
         update_agent_instance("0", &body, Some("l"))
             .map(|_| ())
             .unwrap_err()
-            .title,
-        "Invalid agent key"
+            .detail,
+        "Agent and element instance keys must be positive."
     );
     let mut completed = raw.clone();
     completed["status"] = serde_json::json!("COMPLETED");
@@ -211,7 +208,6 @@ fn update_converts_and_rejects() {
 #[test]
 fn pre_epoch_produced_at_is_rejected_on_create_and_update() {
     let expected = Err(Rejection::new(
-        "Invalid agent history",
         "producedAt must not precede the Unix epoch.",
     ));
     for at in ["1969-12-31T23:59:59Z", "1969-12-31T23:59:59.999Z"] {
@@ -219,19 +215,53 @@ fn pre_epoch_produced_at_is_rejected_on_create_and_update() {
         item["producedAt"] = serde_json::json!(at);
         let body: models::AgentInstanceCreationRequest =
             decode_request(&create_body(serde_json::json!([item.clone()]))).expect("decodes");
-        assert_eq!(create_agent_instance(&body, Some("lease")).map(|_| ()), expected);
+        assert_eq!(
+            create_agent_instance(&body, Some("lease")).map(|_| ()),
+            expected
+        );
         let raw = serde_json::json!({
             "elementInstanceKey": "7", "jobKey": "9", "jobLeaseToken": "lease",
             "status": "THINKING", "history": [item],
         });
         let body: models::AgentInstanceUpdateRequest =
             decode_request(&raw.to_string()).expect("decodes");
-        assert_eq!(update_agent_instance("5", &body, Some("lease")).map(|_| ()), expected);
+        assert_eq!(
+            update_agent_instance("5", &body, Some("lease")).map(|_| ()),
+            expected
+        );
     }
     // The epoch itself is valid.
     let mut item = turn("h1");
     item["producedAt"] = serde_json::json!("1970-01-01T00:00:00Z");
     let body: models::AgentInstanceCreationRequest =
         decode_request(&create_body(serde_json::json!([item]))).expect("decodes");
-    assert_eq!(create_agent_instance(&body, Some("lease")).expect("valid").history[0].produced_at, 0);
+    assert_eq!(
+        create_agent_instance(&body, Some("lease"))
+            .expect("valid")
+            .history[0]
+            .produced_at,
+        0
+    );
+}
+
+/// Every rejection carries the gateway's normalized 400 title, so the WASM
+/// surface (no error-parity layer) and REST answer the same ProblemDetail title.
+#[test]
+fn every_rejection_uses_the_invalid_argument_title() {
+    let body: models::AgentInstanceCreationRequest =
+        decode_request(&create_body(serde_json::json!([turn("h")]))).expect("decodes");
+    let rejections = [
+        create_agent_instance(&body, None).map(|_| ()).unwrap_err(),
+        decode_request::<models::AgentInstanceCreationRequest>("")
+            .map(|_| ())
+            .unwrap_err(),
+        decode_request::<models::AgentInstanceCreationRequest>("{\"bogus\":1}")
+            .map(|_| ())
+            .unwrap_err(),
+        Rejection::from(ConflictingLeaseTokens),
+    ];
+    for r in rejections {
+        assert_eq!(r.title, INVALID_ARGUMENT_TITLE, "{r:?}");
+        assert_eq!(INVALID_ARGUMENT_TITLE, "INVALID_ARGUMENT");
+    }
 }
