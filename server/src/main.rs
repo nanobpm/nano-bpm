@@ -18860,10 +18860,6 @@ impl ServerImpl {
         }
     }
 
-    /// Searches deployed process definitions. Every deployed version of each
-    /// process id is retained and searchable (Camunda/Zeebe parity); the
-    /// `isLatestVersion` filter narrows to the highest version per id via the
-    /// `is_latest` discriminator computed by the read store.
     /// Applies a process-definition suspend (`suspend = true`) or resume over
     /// the selected versions (#2177, Camunda 8.11). Runs on the deploy
     /// partition's owner like a deployment: the
@@ -18905,13 +18901,22 @@ impl ServerImpl {
                     let mut events: Vec<Event> = Vec::new();
                     let mut outcomes = Vec::with_capacity(targets.len());
                     let mut commits = Vec::new();
+                    // A mid-loop failure must not skip the wait/replicate/broadcast of
+                    // the versions already changed (their events are journaled on
+                    // partition 0): carry the error out alongside them.
+                    let mut failure: Option<(u16, String)> = None;
                     for (key, version) in targets {
-                        let (evs, commit) = journal
-                            .apply_command(Command::SetProcessDefinitionSuspension {
+                        let (evs, commit) =
+                            match journal.apply_command(Command::SetProcessDefinitionSuspension {
                                 process_definition_key: key,
                                 suspended: suspend,
-                            })
-                            .map_err(|e| (e.problem_kind().status(), e.to_string()))?;
+                            }) {
+                                Ok(applied) => applied,
+                                Err(e) => {
+                                    failure = Some((e.problem_kind().status(), e.to_string()));
+                                    break;
+                                }
+                            };
                         outcomes.push(DefinitionSuspensionOutcome {
                             process_definition_key: key,
                             version,
@@ -18920,10 +18925,10 @@ impl ServerImpl {
                         events.extend(evs.iter().cloned());
                         commits.push(commit);
                     }
-                    Ok::<_, (u16, String)>((Arc::new(events), commits, outcomes))
+                    (Arc::new(events), commits, outcomes, failure)
                 })
                 .await;
-            let (events, commits, outcomes) = applied?;
+            let (events, commits, outcomes, failure) = applied;
             for commit in commits {
                 commit.wait().await;
             }
@@ -18931,6 +18936,9 @@ impl ServerImpl {
                 owner.replicate_deployment(&events).await;
                 owner.install_into_raft_replicas(&events).await;
                 owner.broadcast_deployment(&events, None).await;
+            }
+            if let Some(err) = failure {
+                return Err(err);
             }
             Ok(outcomes)
         });
@@ -19171,6 +19179,10 @@ impl ServerImpl {
         ))
     }
 
+    /// Searches deployed process definitions. Every deployed version of each
+    /// process id is retained and searchable (Camunda/Zeebe parity); the
+    /// `isLatestVersion` filter narrows to the highest version per id via the
+    /// `is_latest` discriminator computed by the read store.
     pub(crate) async fn search_process_definitions_impl(
         &self,
         body: &Option<models::ProcessDefinitionSearchQuery>,
