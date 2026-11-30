@@ -500,12 +500,22 @@ impl Engine {
         }
         // Resolve the called definition (latest deployed version by id); copy the
         // fields we need so the immutable `state` borrow ends before we mint keys.
+        // Suspended versions are skipped (#2177): the highest active version is
+        // the callee; when every version is suspended the call raises a
+        // recoverable incident (resume + resolve re-drives the spawn).
+        let all_suspended = self.state.processes.contains_key(&called);
         let resolved = self
             .state
-            .processes
-            .get(&called)
+            .latest_active_process(&called)
             .map(|d| (d.key, d.version, d.definition.start_event.clone()));
         let Some((process_definition_key, version, start_event)) = resolved else {
+            let reason = if all_suspended {
+                format!(
+                    "call activity '{element_id}' references called process '{called}' whose every deployed version is suspended"
+                )
+            } else {
+                format!("call activity '{element_id}' references unknown called process '{called}'")
+            };
             let incident_key = self.mint_key();
             return (
                 vec![Event::IncidentRaised {
@@ -518,9 +528,7 @@ impl Engine {
                     // missing callee and resolving the incident re-attempts the
                     // spawn instead of completing the parent with no child.
                     redrive: Some(spawn_redrive()),
-                    reason: format!(
-                        "call activity '{element_id}' references unknown called process '{called}'"
-                    ),
+                    reason,
                     job_key: None,
                     created_at: self.now,
                 }],

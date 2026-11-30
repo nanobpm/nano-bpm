@@ -3333,11 +3333,16 @@ impl Engine {
                             }
                         })?
                     }
-                    (None, None) => self.state.processes.get(&process_id).ok_or_else(|| {
-                        EngineError::ProcessNotFound {
+                    // Unpinned: the highest version that is not suspended
+                    // (#2177). When every version is suspended, fall through to
+                    // the latest so the check below reports the suspension.
+                    (None, None) => self
+                        .state
+                        .latest_active_process(&process_id)
+                        .or_else(|| self.state.processes.get(&process_id))
+                        .ok_or_else(|| EngineError::ProcessNotFound {
                             process_id: process_id.clone(),
-                        }
-                    })?,
+                        })?,
                 };
                 let resolved_key = process.key;
                 // A suspended definition version admits no new instance
@@ -5438,6 +5443,15 @@ impl Engine {
                         .message_start_subscriptions
                         .values()
                         .filter(|s| s.message_name == message_name)
+                        // A suspended definition starts no instance (#2177);
+                        // the message still buffers below.
+                        .filter(|s| {
+                            definition_suspension::creation_allowed(
+                                self.state
+                                    .suspended_process_definitions
+                                    .contains(&s.process_definition_key),
+                            )
+                        })
                         .map(|s| {
                             (
                                 s.process_id.clone(),
@@ -5605,6 +5619,14 @@ impl Engine {
                                 process_id: key.to_string(),
                             }
                         })?;
+                        if !definition_suspension::creation_allowed(
+                            self.state.suspended_process_definitions.contains(&p.key),
+                        ) {
+                            return Err(EngineError::ProcessDefinitionSuspended {
+                                process_id: p.definition.id.clone(),
+                                process_definition_key: p.key,
+                            });
+                        }
                         vec![(p.key, p.definition.clone())]
                     }
                     None => self
@@ -5612,6 +5634,12 @@ impl Engine {
                         .processes
                         .values()
                         .filter(|p| has_conditional_start(&p.definition))
+                        // A suspended definition starts no instance (#2177).
+                        .filter(|p| {
+                            definition_suspension::creation_allowed(
+                                self.state.suspended_process_definitions.contains(&p.key),
+                            )
+                        })
                         .map(|p| (p.key, p.definition.clone()))
                         .collect(),
                 };
@@ -6374,11 +6402,9 @@ impl Engine {
                 suspended,
             } => {
                 // Gather: the version must be deployed on this partition.
-                if !self
-                    .state
-                    .process_versions
-                    .contains_key(&process_definition_key)
-                {
+                // `process_by_key` also covers pre-retention snapshots, whose
+                // `process_versions` is empty while `processes` is not.
+                if self.state.process_by_key(process_definition_key).is_none() {
                     return Err(EngineError::ProcessNotFound {
                         process_id: process_definition_key.to_string(),
                     });
@@ -7692,6 +7718,10 @@ impl Engine {
         } else {
             None
         };
+        let definition_suspended = self
+            .state
+            .suspended_process_definitions
+            .contains(&timer.process_definition_key);
         self.emit(
             log,
             Event::ProcessStartTimerFired {
@@ -7699,6 +7729,11 @@ impl Engine {
                 next_due_at,
             },
         );
+        // A suspended definition starts no instance (#2177): the timer still
+        // fires and re-arms on schedule, so a resume picks up the next tick.
+        if !definition_suspension::creation_allowed(definition_suspended) {
+            return;
+        }
         self.start_or_dispatch_instance(
             log,
             queue,

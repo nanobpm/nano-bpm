@@ -98,7 +98,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 8378517531903956433;
+const SCHEMA_FINGERPRINT: i64 = 7467504177106224011;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -171,7 +171,12 @@ CREATE TABLE process_definitions (
     start_form_id TEXT,
     -- 1 while the version is suspended (Camunda 8.11 definition suspension,
     -- #2177): projected from ProcessDefinitionSuspensionChanged.
-    suspended  INTEGER NOT NULL DEFAULT 0
+    suspended  INTEGER NOT NULL DEFAULT 0,
+    -- Journal position of the last projected ProcessDefinitionSuspensionChanged
+    -- (#1347-style replay identity): a transition applies iff its position is
+    -- STRICTLY greater, so an overlapping-prefix replay of an older suspend
+    -- never reverses a newer resume (or vice versa). `0` = none yet.
+    suspension_position INTEGER NOT NULL DEFAULT 0
 );
 -- UNIQUE enforces one row per (process_id, version) so a redeploy of the same
 -- version can never create ambiguous \"latest version per id\" rows, and the
@@ -6081,8 +6086,13 @@ fn project_event(
             suspended,
         } => {
             tx.cexecute(
-                "UPDATE process_definitions SET suspended = ?2 WHERE key = ?1",
-                params![*process_definition_key as i64, *suspended as i64],
+                "UPDATE process_definitions SET suspended = ?2, suspension_position = ?3 \
+                 WHERE key = ?1 AND ?3 > suspension_position",
+                params![
+                    *process_definition_key as i64,
+                    *suspended as i64,
+                    position as i64
+                ],
             )?;
         }
         Event::ProcessDeployed {
@@ -9932,6 +9942,30 @@ mod definition_xml_tests {
             }])
             .unwrap();
         assert!(!suspended(&store));
+    }
+
+    /// Replaying an older transition at its ORIGINAL position (an
+    /// overlapping-prefix replay) must not reverse a newer one — in either
+    /// direction.
+    #[test]
+    fn overlapping_replay_of_older_transition_never_reverses_newer_one() {
+        use super::read_surface_tests::{apply_at, replay_at};
+        for first in [true, false] {
+            let store = ReadStore::open(None).unwrap();
+            store.export(&[&deployed_event(42, "")]).unwrap();
+            let change = |s| Event::ProcessDefinitionSuspensionChanged {
+                process_definition_key: 42,
+                suspended: s,
+            };
+            let p1 = apply_at(&store, &change(first), 1);
+            apply_at(&store, &change(!first), 2);
+            replay_at(&store, &change(first), p1, 3);
+            assert_eq!(
+                store.process_definition_by_key(42).unwrap().suspended,
+                !first,
+                "replayed older transition reversed the newer state"
+            );
+        }
     }
 
     #[test]

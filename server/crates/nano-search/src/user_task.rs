@@ -1,6 +1,7 @@
 //! `searchUserTasks`: the single spec-derived implementation both the gateway
 //! and `engine-wasm` call.
 
+use nanobpmn_engine_core::ProcessInstanceState;
 use nanobpmn_read_model as readstore;
 
 use crate::{
@@ -201,7 +202,8 @@ impl UserTaskVariableIndex {
                 if seen.insert(task.instance_key)
                     && store
                         .process_instance(task.instance_key)
-                        .is_some_and(|row| row.suspended_date_ms.is_some())
+                        .as_ref()
+                        .is_some_and(instance_row_suspended)
                 {
                     idx.suspended_instances.insert(task.instance_key);
                 }
@@ -307,6 +309,15 @@ pub fn match_user_task_filter(
 /// absent or unparseable) — the sort projection for string-stored dates. Full
 /// precision (not millis) so sub-millisecond instants the REST surface
 /// returns verbatim still order correctly; `i128` cannot overflow.
+/// Whether a user task's owning instance counts as suspended (8.11
+/// `isSuspended`): the read model's derived `state`, in which a terminal state
+/// takes precedence over a retained `suspended_date_ms` — so an instance
+/// canceled while suspended no longer reports its tasks as suspended. The one
+/// derivation both the filter index and the result mapper use.
+pub fn instance_row_suspended(row: &readstore::ProcessInstanceRow) -> bool {
+    row.state == ProcessInstanceState::Suspended
+}
+
 pub fn rfc3339_ns(s: Option<&str>) -> Option<i128> {
     s.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|d| i128::from(d.timestamp()) * 1_000_000_000 + i128::from(d.timestamp_subsec_nanos()))
@@ -360,10 +371,12 @@ pub fn user_task_result(
     };
 
     // A task is suspended exactly when its owning instance is (8.11): the
-    // read-model's `suspended_date_ms` is the single source of truth.
+    // read-model's derived `state` (terminal states take precedence over a
+    // retained `suspended_date_ms`) is the single source of truth.
     let is_suspended = roots
         .process_instance(task.instance_key)
-        .is_some_and(|row| row.suspended_date_ms.is_some());
+        .as_ref()
+        .is_some_and(instance_row_suspended);
     models::UserTaskResult {
         is_suspended,
         name: types::Nullable::Null,
@@ -460,5 +473,48 @@ mod sort_projection_tests {
         assert!(
             rfc3339_ns(Some("1969-12-31T23:59:59.5Z")) < rfc3339_ns(Some("1970-01-01T00:00:00Z"))
         );
+    }
+}
+
+#[cfg(test)]
+mod suspension_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use nanobpmn_engine_core::Event;
+
+    use super::instance_row_suspended;
+
+    #[test]
+    fn instance_canceled_while_suspended_is_not_suspended() {
+        let store = super::readstore::ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &Event::ProcessInstanceCreated {
+                    instance_key: 1,
+                    process_id: "p".to_string(),
+                    variables: std::collections::BTreeMap::new(),
+                    created_at: 0,
+                    tags: Vec::new(),
+                    business_id: None,
+                    process_definition_key: 0,
+                    version: 0,
+                    parent_process_instance_key: None,
+                    parent_element_instance_key: None,
+                },
+                &Event::ProcessInstanceSuspended {
+                    instance_key: 1,
+                    at: 1_700_000_000_000,
+                },
+            ])
+            .unwrap();
+        assert!(instance_row_suspended(&store.process_instance(1).unwrap()));
+        store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 1 }])
+            .unwrap();
+        let row = store.process_instance(1).unwrap();
+        assert!(
+            row.suspended_date_ms.is_some(),
+            "precondition: date retained"
+        );
+        assert!(!instance_row_suspended(&row));
     }
 }

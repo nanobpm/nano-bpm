@@ -4124,6 +4124,25 @@ impl State {
         self.processes.values().find(|d| d.key == key)
     }
 
+    /// The highest deployed version of `process_id` that is NOT suspended
+    /// (Camunda 8.11 definition suspension, #2177): what an unpinned (by-id,
+    /// latest) creation — `CreateInstance` without key/version, a call activity
+    /// — resolves to. Falls back to the latest-by-id index for engines restored
+    /// from pre-retention snapshots (empty `process_versions`).
+    pub fn latest_active_process(&self, process_id: &str) -> Option<&DeployedProcess> {
+        let active = |d: &&DeployedProcess| !self.suspended_process_definitions.contains(&d.key);
+        if let Some(deployed) = self
+            .process_versions
+            .values()
+            .filter(|d| d.definition.id == process_id)
+            .filter(active)
+            .max_by_key(|d| d.version)
+        {
+            return Some(deployed);
+        }
+        self.processes.get(process_id).filter(active)
+    }
+
     /// The exact deployed version of `process_id` with version number `version`,
     /// if one is retained. Used to resolve an explicit by-id + version create
     /// request to a concrete definition. Checks the full version-retention map

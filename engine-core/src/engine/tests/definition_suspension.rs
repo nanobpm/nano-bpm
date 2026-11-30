@@ -75,16 +75,21 @@ fn suspend_by_key_blocks_creation_repeat_is_noop_and_resume_unblocks() {
             suspended: true,
         }]
     );
-    // Creation from v2 is rejected, by key and by id (latest = v2) ...
+    // Creation pinned to v2 is rejected ...
     assert!(matches!(
         create_by_key(&mut engine, v2),
         Err(EngineError::ProcessDefinitionSuspended { process_definition_key, .. })
             if process_definition_key == v2
     ));
-    assert!(matches!(
-        engine.apply_command(Command::create_instance("orders")),
-        Err(EngineError::ProcessDefinitionSuspended { .. })
-    ));
+    // ... while an unpinned by-id create resolves to the highest ACTIVE
+    // version (v1), per spec/process-instances.yaml.
+    let by_id = engine
+        .apply_command(Command::create_instance("orders"))
+        .unwrap();
+    assert!(by_id.iter().any(|e| matches!(
+        e,
+        Event::ProcessInstanceCreated { process_definition_key, .. } if *process_definition_key == v1
+    )));
     // ... while the other version still creates, and the running instance is
     // untouched (instance suspension is a separate, explicit step).
     assert!(create_by_key(&mut engine, v1).is_ok());
@@ -153,4 +158,132 @@ fn suspension_rides_deployment_install_and_replay() {
         .state()
         .suspended_process_definitions
         .contains(&key));
+}
+
+/// Every version suspended: an unpinned by-id create reports the suspension.
+#[test]
+fn by_id_create_with_every_version_suspended_is_rejected() {
+    let mut engine = Engine::new();
+    let (v1, v2) = deploy_two_versions(&mut engine);
+    set(&mut engine, v1, true);
+    set(&mut engine, v2, true);
+    assert!(matches!(
+        engine.apply_command(Command::create_instance("orders")),
+        Err(EngineError::ProcessDefinitionSuspended { process_definition_key, .. })
+            if process_definition_key == v2
+    ));
+}
+
+/// A pre-retention snapshot has an empty `process_versions`; its definitions
+/// (still in `processes`) must remain suspendable and resumable.
+#[test]
+fn legacy_snapshot_definitions_can_be_suspended_and_resumed() {
+    let mut engine = Engine::new();
+    let (_, v2) = deploy_two_versions(&mut engine);
+    engine.state_mut().process_versions.clear();
+    assert_eq!(set(&mut engine, v2, true).len(), 1);
+    assert_eq!(set(&mut engine, v2, false).len(), 1);
+}
+
+fn instances_of(engine: &Engine, key: Key) -> usize {
+    engine
+        .state()
+        .instances
+        .values()
+        .filter(|i| i.process_definition_key == key)
+        .count()
+}
+
+/// Message and timer starts create no instance of a suspended definition.
+#[test]
+fn triggered_starts_skip_a_suspended_definition() {
+    let def = ProcessBuilder::new("triggered")
+        .message_start_event("m", "kick")
+        .timer_start_event_cycle("t", 5_000)
+        .end_event("me")
+        .end_event("te")
+        .connect("m", "me")
+        .connect("t", "te")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine
+        .apply_command_at(Command::DeployProcess(def), 1_000)
+        .unwrap();
+    let key = engine.state().processes["triggered"].key;
+    set(&mut engine, key, true);
+    engine.correlate_message("kick", "", BTreeMap::new(), 2_000);
+    engine.trigger_timers(6_000);
+    assert_eq!(engine.state().instances.len(), 0);
+    // Resumed: both start paths create again (the cycle re-armed meanwhile).
+    set(&mut engine, key, false);
+    engine.correlate_message("kick", "", BTreeMap::new(), 7_000);
+    engine.trigger_timers(11_000);
+    assert_eq!(instances_of(&engine, key), 2);
+}
+
+/// Conditional starts skip a suspended definition; pinning one is rejected.
+#[test]
+fn conditional_start_skips_a_suspended_definition() {
+    let def = ProcessBuilder::new("cond")
+        .conditional_start_event("c", "=x > 1")
+        .end_event("e")
+        .connect("c", "e")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let key = engine.state().processes["cond"].key;
+    set(&mut engine, key, true);
+    let vars: BTreeMap<String, Value> = [("x".to_string(), Value::Int(5))].into();
+    engine
+        .apply_command(Command::EvaluateConditionalStartEvents {
+            variables: vars.clone(),
+            process_definition_key: None,
+        })
+        .unwrap();
+    assert_eq!(engine.state().instances.len(), 0);
+    assert!(matches!(
+        engine.apply_command(Command::EvaluateConditionalStartEvents {
+            variables: vars,
+            process_definition_key: Some(key),
+        }),
+        Err(EngineError::ProcessDefinitionSuspended { .. })
+    ));
+}
+
+/// A call activity runs the highest active callee version, and raises a
+/// called-element incident when every version is suspended.
+#[test]
+fn call_activity_skips_suspended_callee_versions() {
+    let mut engine = Engine::new();
+    let (v1, v2) = deploy_two_versions(&mut engine);
+    let parent = ProcessBuilder::new("parent")
+        .start_event("s")
+        .call_activity("call", "orders")
+        .end_event("e")
+        .connect("s", "call")
+        .connect("call", "e")
+        .build()
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(parent))
+        .unwrap();
+    set(&mut engine, v2, true);
+    engine
+        .apply_command(Command::create_instance("parent"))
+        .unwrap();
+    assert_eq!(instances_of(&engine, v1), 1);
+    assert_eq!(instances_of(&engine, v2), 0);
+
+    set(&mut engine, v1, true);
+    let events = engine
+        .apply_command(Command::create_instance("parent"))
+        .unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::IncidentRaised { kind: crate::state::IncidentKind::CalledElementError, reason, .. }
+            if reason.contains("suspended")
+    )));
+    assert_eq!(instances_of(&engine, v1), 1);
 }
