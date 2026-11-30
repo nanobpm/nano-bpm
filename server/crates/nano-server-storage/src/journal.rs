@@ -2562,6 +2562,64 @@ impl Journal {
         }
     }
 
+    /// The RESIDENT child instances (those with a calling parent) that a
+    /// trigger-routed command may drive to completion: due timers
+    /// (`TriggerTimers`), matching message subscriptions (`CorrelateMessage`)
+    /// and matching signal subscriptions (`BroadcastSignal`). A superset is
+    /// harmless — paging an ancestor in emits no events (#2104).
+    fn resident_trigger_instances(&self, command: &Command) -> Vec<Key> {
+        let state = self.engine.state();
+        let mut keys: BTreeSet<Key> = BTreeSet::new();
+        match command {
+            Command::TriggerTimers { now } => {
+                for timer in state.timers.values() {
+                    if timer.due_at <= *now {
+                        keys.insert(timer.instance_key);
+                    }
+                }
+            }
+            Command::CorrelateMessage {
+                message_name,
+                correlation_key,
+                ..
+            } => {
+                for sub in state.message_subscriptions.values() {
+                    if &sub.message_name == message_name && &sub.correlation_key == correlation_key
+                    {
+                        keys.insert(sub.instance_key);
+                    }
+                }
+            }
+            Command::BroadcastSignal { signal_name, .. } => {
+                for sub in state.signal_subscriptions.values() {
+                    if &sub.signal_name == signal_name {
+                        keys.insert(sub.instance_key);
+                    }
+                }
+            }
+            _ => {}
+        }
+        keys.into_iter()
+            .filter(|k| {
+                state
+                    .instances
+                    .get(k)
+                    .is_some_and(|i| i.parent_process_instance_key.is_some())
+            })
+            .collect()
+    }
+
+    /// [`Self::rehydrate_ancestor_chain`] from the parent of resident `key`.
+    fn rehydrate_parent_chain_of(&mut self, key: Key) -> Option<Key> {
+        let parent = self
+            .engine
+            .state()
+            .instances
+            .get(&key)
+            .and_then(|i| i.parent_process_instance_key);
+        self.rehydrate_ancestor_chain(parent)
+    }
+
     /// Pages in every cold ancestor on the call-activity chain starting at
     /// `start` (a parent key), climbing through RESIDENT ancestors as well as
     /// cold ones (#2104): residency along a chain can be mixed (some ancestors
@@ -2820,6 +2878,16 @@ impl Journal {
                         unavailable.get_or_insert(key);
                     }
                 }
+                // #2104: a RESIDENT due instance may also complete and
+                // cascade into a cold ancestor — walk its chain too. Unlike a
+                // skipped cold timer (which simply stays armed), firing a
+                // resident timer under an unreadable ancestor would DROP the
+                // release, so this fails closed in every mode.
+                for key in self.resident_trigger_instances(command) {
+                    if let Some(blocked) = self.rehydrate_parent_chain_of(key) {
+                        unavailable.get_or_insert(blocked);
+                    }
+                }
                 return match unavailable {
                     Some(instance_key) => Err(EngineError::InstanceUnavailable { instance_key }),
                     None => Ok(()),
@@ -2840,14 +2908,11 @@ impl Journal {
         // replica (whatever it holds resident) journals the same events.
         let mut addressed = targets;
         addressed.extend(self.resident_command_instance(command));
+        // Name-routed triggers (message / signal) reach RESIDENT subscribers
+        // the cold index never names; walk theirs as well.
+        addressed.extend(self.resident_trigger_instances(command));
         for key in addressed {
-            let parent = self
-                .engine
-                .state()
-                .instances
-                .get(&key)
-                .and_then(|i| i.parent_process_instance_key);
-            if let Some(blocked) = self.rehydrate_ancestor_chain(parent) {
+            if let Some(blocked) = self.rehydrate_parent_chain_of(key) {
                 unavailable.get_or_insert(blocked);
             }
         }
@@ -6755,6 +6820,91 @@ mod tests {
             match &reference {
                 None => reference = Some(events),
                 Some(r) => assert_eq!(&events, r, "mix {cold:?} diverges from all-resident"),
+            }
+        }
+    }
+
+    /// #2104 (adversarial review): a RESIDENT leaf completed by a trigger-routed
+    /// command — a due timer, a name-routed message, a broadcast signal — under
+    /// each residency mix of (leaf, mid, top) releases every ancestor and
+    /// journals the all-resident replica's events. The trigger never names the
+    /// leaf by key, so the key-targeted chain walk alone cannot reach it.
+    #[test]
+    fn trigger_completed_leaf_releases_every_ancestor_under_each_residency_mix() {
+        type Leaf = fn(ProcessBuilder) -> ProcessBuilder;
+        let cases: [(&str, Leaf, Command); 3] = [
+            (
+                "timer",
+                |b| b.timer_intermediate_catch_event("wait", 5),
+                Command::TriggerTimers { now: u64::MAX / 2 },
+            ),
+            (
+                "message",
+                |b| b.message_intermediate_catch_event("wait", "go", "ck"),
+                Command::correlate_message("go", "k1"),
+            ),
+            (
+                "signal",
+                |b| b.signal_intermediate_catch_event("wait", "sig"),
+                Command::BroadcastSignal {
+                    signal_name: "sig".into(),
+                    variables: Default::default(),
+                },
+            ),
+        ];
+        for (name, wait, trigger) in cases {
+            let mut reference: Option<Vec<Event>> = None;
+            for mask in 0u8..8 {
+                let cold = [mask & 1 != 0, mask & 2 != 0, mask & 4 != 0];
+                // A COLD signal subscriber is not reachable at all yet: the
+                // cold index does not index signal subscriptions (separate
+                // gap, https://github.com/nanobpm/nano-bpm/issues/2126).
+                if name == "signal" && cold[0] {
+                    continue;
+                }
+                let [_, mid_def, top_def] = three_level_chain();
+                let leaf_def = wait(ProcessBuilder::new("lf").start_event("s"))
+                    .end_event("lf_end")
+                    .connect("s", "wait")
+                    .connect("wait", "lf_end")
+                    .build()
+                    .unwrap();
+                let mut journal = cold_journal();
+                for def in [leaf_def, mid_def, top_def] {
+                    let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+                }
+                let mut vars = std::collections::BTreeMap::new();
+                vars.insert("ck".to_string(), Value::Str("k1".into()));
+                let top = journal
+                    .apply_synced(Command::create_instance_with("tp", vars))
+                    .unwrap()
+                    .iter()
+                    .find_map(|e| e.instance_key())
+                    .unwrap();
+                let instances = &journal.engine.state().instances;
+                let mid = *instances
+                    .iter()
+                    .find(|(_, i)| i.parent_process_instance_key == Some(top))
+                    .unwrap()
+                    .0;
+                let leaf = *instances
+                    .iter()
+                    .find(|(_, i)| i.parent_process_instance_key == Some(mid))
+                    .unwrap()
+                    .0;
+                force_mixed_residency(&mut journal, &[leaf, mid, top], &cold);
+                let events = journal.apply_synced(trigger.clone()).unwrap().to_vec();
+                assert_eq!(
+                    journal.activate_jobs("after-job", "w", 1, 60_000, 0).len(),
+                    1,
+                    "{name} mix {cold:?}: the release must reach the top"
+                );
+                match &reference {
+                    None => reference = Some(events),
+                    Some(r) => {
+                        assert_eq!(&events, r, "{name} mix {cold:?} diverges from all-resident")
+                    }
+                }
             }
         }
     }
