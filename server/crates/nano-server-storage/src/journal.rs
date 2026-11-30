@@ -26,9 +26,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{
-    ActivatedJob, Command, Engine, EngineError, Event, Incident, Key, MessageSubscriptionState,
-    OrphanKind, ProcessInstance, ProcessInstanceState, State, TimerState, Value,
-    encode_record_json,
+    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, JobState, Key,
+    MessageSubscriptionState, OrphanKind, ProcessInstance, ProcessInstanceState, State, TimerState,
+    UserTaskState, Value, encode_record_json,
 };
 use tokio::sync::oneshot;
 
@@ -696,6 +696,25 @@ const VAR_SPILL_MIN_RELIEF_DIVISOR: u64 = 8;
 /// after its first (startup) scan. The scan walks every resident instance, so
 /// it runs on this coarse cadence rather than every tick.
 pub const STRANDED_SWEEP_INTERVAL_MS: u64 = 60_000;
+
+/// Whether a job in `state` can still be settled (completed, failed or
+/// errored) by a worker command. Settling a terminal job is rejected by the
+/// engine without cascading, so its retry needs no tree preparation (#2135).
+fn job_can_settle(state: &JobState) -> bool {
+    matches!(state, JobState::Created | JobState::Activated)
+}
+
+/// Whether the RESIDENT instance `key` is live (not completed / terminated).
+/// A terminal instance takes no completion cascade, so commands addressed to
+/// it need no tree preparation (#2135).
+fn instance_is_live(state: &State, key: Key) -> bool {
+    state.instances.get(&key).is_some_and(|i| {
+        !matches!(
+            i.state,
+            ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+        )
+    })
+}
 
 const SPILL_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
@@ -2576,20 +2595,31 @@ impl Journal {
     /// The RESIDENT instance a key-targeted, completion-capable command
     /// addresses (the cold routing index only names cold ones). Used to walk
     /// its ancestor chain before apply (#2104).
+    ///
+    /// Only a command that can still settle something is named (#2135): a
+    /// retry against a job, user task or incident already in a terminal state
+    /// resolves exactly as before — rejected or ignored by the engine — so it
+    /// must not trigger a cold-tree read that could fail it or stall it.
     fn resident_command_instance(&self, command: &Command) -> Option<Key> {
         let state = self.engine.state();
-        match command {
+        let addressed = match command {
             Command::CompleteJob { job_key, .. }
             | Command::FailJob { job_key, .. }
-            | Command::ThrowJobError { job_key, .. } => {
-                state.jobs.get(job_key).map(|j| j.instance_key)
-            }
-            Command::CompleteUserTask { user_task_key, .. } => {
-                state.user_tasks.get(user_task_key).map(|t| t.instance_key)
-            }
-            Command::ResolveIncident { incident_key, .. } => {
-                state.incidents.get(incident_key).map(|i| i.instance_key)
-            }
+            | Command::ThrowJobError { job_key, .. } => state
+                .jobs
+                .get(job_key)
+                .filter(|j| job_can_settle(&j.state))
+                .map(|j| j.instance_key),
+            Command::CompleteUserTask { user_task_key, .. } => state
+                .user_tasks
+                .get(user_task_key)
+                .filter(|t| t.state == UserTaskState::Created)
+                .map(|t| t.instance_key),
+            Command::ResolveIncident { incident_key, .. } => state
+                .incidents
+                .get(incident_key)
+                .filter(|i| i.state == IncidentState::Active)
+                .map(|i| i.instance_key),
             Command::CancelInstance { instance_key, .. }
             | Command::ModifyInstance { instance_key, .. }
             | Command::ResumeInstance { instance_key }
@@ -2608,7 +2638,10 @@ impl Journal {
                 ..
             } => self.engine.variable_scope_owner(*ad_hoc_instance_key),
             _ => None,
-        }
+        };
+        // #2135: a command against a terminal instance resolves (rejects or
+        // no-ops) without cascading, so it needs no tree preparation.
+        addressed.filter(|k| instance_is_live(state, *k))
     }
 
     /// The nonterminal RESIDENT instances — top-level or call-activity
@@ -7051,6 +7084,97 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #2135: a stale subscription (already correlated) and a retry against a
+    /// job already in a terminal state resolve as before — without a cold-tree
+    /// read — even when the instance's cold ancestor row is unreadable, and
+    /// that unreadable row blocks neither an unrelated publication nor an
+    /// unrelated settlement. A LIVE settlement under the same unreadable
+    /// ancestor still fails closed (#2104).
+    #[test]
+    fn stale_subscriptions_and_terminal_job_retries_skip_tree_preparation() {
+        let path = restart_store_path("stale-2135");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        let [_, mid_def, top_def] = three_level_chain();
+        let leaf_def = ProcessBuilder::new("lf")
+            .start_event("s")
+            .service_task("first", "first")
+            .message_intermediate_catch_event("wait", "go", "ck")
+            .service_task("work", "work")
+            .end_event("lf_end")
+            .connect("s", "first")
+            .connect("first", "wait")
+            .connect("wait", "work")
+            .connect("work", "lf_end")
+            .build()
+            .unwrap();
+        for def in [leaf_def, mid_def, top_def, demo()] {
+            let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("ck".to_string(), Value::Str("k1".into()));
+        let top = journal
+            .apply_synced(Command::create_instance_with("tp", vars))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        let first = journal.activate_jobs("first", "w", 1, 60_000, 0).remove(0);
+        let leaf = first.instance_key;
+        let mid = journal
+            .instance(leaf)
+            .unwrap()
+            .parent_process_instance_key
+            .unwrap();
+        let _ = journal
+            .apply_synced(Command::complete_job(first.key))
+            .unwrap();
+        let _ = journal
+            .apply_synced(Command::correlate_message("go", "k1"))
+            .unwrap();
+        let work = journal.activate_jobs("work", "w", 1, 60_000, 0).remove(0);
+        let other = journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        let other_job = journal
+            .activate_jobs("demo-work", "w", 1, 60_000, 0)
+            .remove(0);
+        assert_eq!(other_job.instance_key, other);
+
+        force_mixed_residency(&mut journal, &[leaf, mid, top], &[false, false, true]);
+        corrupt_row(&path, "cold", "snapshot", top);
+        let unavailable = Some(EngineError::InstanceUnavailable { instance_key: top });
+
+        // A retry of the already-completed job resolves as it always did.
+        assert_ne!(
+            journal
+                .apply_command(Command::complete_job(first.key))
+                .err(),
+            unavailable,
+            "terminal-job retry must not read the cold tree"
+        );
+        // A republished message only matches the stale (correlated)
+        // subscription: it is published, not failed by the cold ancestor.
+        let _ = journal
+            .apply_command(Command::correlate_message("go", "k1"))
+            .expect("stale subscription must not block the publication");
+        // An unrelated settlement is unaffected.
+        let _ = journal
+            .apply_command(Command::complete_job(other_job.key))
+            .expect("unrelated settlement must succeed");
+        // The live settlement under the unreadable ancestor still fails closed.
+        assert_eq!(
+            journal.apply_command(Command::complete_job(work.key)).err(),
+            unavailable
+        );
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// #2104 review: a variable write (`SetVariables`) that satisfies a
