@@ -852,20 +852,9 @@ fn core_searches_match_the_server_for_every_spec_operator_sort_and_page() {
     let (eng, spans) = core_fixture();
     let rm = server_read_model(&eng, &spans);
     let src = ServerSource(&rm);
-    // Variables are compared against a ONE-shard server model: the read model
-    // mints `variableKey` per shard (SQLite AUTOINCREMENT), so keys collide
-    // across partitions — a known gateway defect tracked in #1939. Drop this
-    // carve-out (use `src`) once #1939 lands.
-    let single_shard = ReadModel::from_shards(vec![(0, {
-        let events: Vec<&Event> = eng.log.iter().map(|e| &e.event).collect();
-        let store = Arc::new(ReadStore::open(None).unwrap());
-        store.export(&events).unwrap();
-        store
-    })]);
-    let var_src = ServerSource(&single_shard);
     // Reads go through `handle()` (#2046), which takes `&mut self`.
     let eng = std::cell::RefCell::new(eng);
-    let (eng, src, var_src) = (&eng, &src, &var_src);
+    let (eng, src) = (&eng, &src);
     let sample = |json: String| serde_json::from_str::<J>(&json).unwrap()["items"][1].clone();
 
     let user_tasks = Op {
@@ -921,7 +910,7 @@ fn core_searches_match_the_server_for_every_spec_operator_sort_and_page() {
         }),
         server: Box::new(move |b| {
             let body = server_body::<models::VariableSearchQuery>(b)?;
-            let r = nanobpmn_search::variable::search_variables(var_src, truncate, body.as_ref());
+            let r = nanobpmn_search::variable::search_variables(src, truncate, body.as_ref());
             Ok(serde_json::to_value(r).unwrap())
         }),
         sample: sample(
