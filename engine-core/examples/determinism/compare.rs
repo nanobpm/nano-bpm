@@ -1970,7 +1970,9 @@ pub struct EventPattern {
     /// no `element_id`; scoping on a variable NAME it writes lets a divergence
     /// name ONE write (#1999: prev's body-level `status` output mapping)
     /// without also matching a write both sides make (the aggregated
-    /// `results` output collection).
+    /// `results` output collection). The match is whole-event, so it only
+    /// matches a write of EXACTLY that one variable: a write bundling it with
+    /// an unnamed variable must not be dropped (and so ratified) wholesale.
     #[serde(default)]
     pub variable: Option<String>,
 }
@@ -1990,7 +1992,7 @@ impl EventPattern {
             && self.variable.as_deref().is_none_or(|v| {
                 body.get("variables")
                     .and_then(Json::as_object)
-                    .is_some_and(|vars| vars.contains_key(v))
+                    .is_some_and(|vars| vars.len() == 1 && vars.contains_key(v))
             })
     }
 }

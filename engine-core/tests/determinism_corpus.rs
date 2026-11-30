@@ -3580,4 +3580,29 @@ fn prev_release_gate_variable_pattern_scopes_to_one_write() {
     // write, so the divergence stays undeclared and fails.
     checked(&head, &prev, declare("other"), &[])
         .expect_err("a variable pattern naming another variable must not ratify the write");
+
+    // A write bundling the named variable with an UNNAMED one must not be
+    // ratified: the whole-event matcher would otherwise drop the unnamed
+    // `results` write along with `status`.
+    let mut bundled = prev.clone();
+    {
+        let mut entries = entries_mut(&mut bundled);
+        let events = entries[idx]
+            .get_mut("events")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("entry events");
+        let ev = events
+            .iter_mut()
+            .find(|e| {
+                e.get("VariablesUpdated")
+                    .and_then(|b| b.get("variables"))
+                    .and_then(|v| v.get("status"))
+                    .is_some()
+            })
+            .expect("injected status write");
+        ev["VariablesUpdated"]["variables"]["results"] = serde_json::json!({"Str": "extra"});
+    }
+    checked(&head, &bundled, declare("status"), &[]).expect_err(
+        "a variable pattern must not ratify an unnamed variable bundled in the same write",
+    );
 }
