@@ -725,7 +725,10 @@ The automatic repair of call-activity children stuck at their end event
   with stale values. Resolve such an instance by hand.
 - **Cache eviction.** A stranded instance, and a completed child still waiting
   to release its parent, are never evicted or spilled to cold storage, so
-  every replica finds and repairs the same instances.
+  every replica finds and repairs the same instances. This includes a
+  completed child whose parent is parked on an incident at the call activity
+  (for example a failed output mapping) or is left for manual repair: both
+  stay resident until the incident is resolved or the instance is handled.
 
 ## Tune durability and performance
 

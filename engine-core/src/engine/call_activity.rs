@@ -140,9 +140,14 @@ impl Engine {
     /// Whether `child_key` is a COMPLETED call-activity child whose resident
     /// parent is still active on the call activity that spawned it — the
     /// lost-release shape (#2087). A healthy completion releases the parent in
-    /// the same command, so between commands this holds only for a stranded
-    /// child. Such a child is the only record the safety net can replay the
-    /// release from, so eviction keeps it (and its parent) resident (#2145).
+    /// the same command, but between commands this also holds when the
+    /// release itself raised an incident (e.g. a failed output mapping) that
+    /// parks the parent on the call activity, and for stranded shapes the net
+    /// declines to repair (output-consuming calls, execution listeners). The
+    /// pin is deliberately conservative: such a child is the only record a
+    /// release can be replayed from, so eviction keeps it (and its parent)
+    /// resident until the incident is resolved or the instance is handled by
+    /// hand (#2145).
     pub(super) fn child_awaits_release(&self, child_key: Key) -> bool {
         let Some(child) = self.state.instances.get(&child_key) else {
             return false;
