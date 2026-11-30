@@ -804,7 +804,19 @@ fn create_fresh_schema(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Instance-scoped dependent tables copied alongside a terminal
 /// `process_instances` row (keyed by `instance_key`).
-const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 3] = ["user_tasks", "variables", "decision_instances"];
+///
+/// `message_correlation_definitions` (#2144): a consumption-time definition
+/// snapshot is an immutable fact that a correlation history row on ANOTHER
+/// (message) shard still references after retention prunes the instance here.
+/// Without it, an archive recovery restores the instance (with its current,
+/// possibly post-migration definition) but not the snapshot, and search
+/// re-attributes the past correlation.
+const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 4] = [
+    "user_tasks",
+    "variables",
+    "decision_instances",
+    "message_correlation_definitions",
+];
 
 /// Attaches the terminal-audit archive database at `archive` to `conn` under the
 /// schema name `terminal_archive`. The filename is bound as a parameter so no
@@ -14644,6 +14656,133 @@ mod element_instance_tests {
             vec![(9, 4001, source.clone()), (10, 4001, "600".to_string())]
         );
         assert_eq!(store.correlated_message_subscriptions().len(), 2);
+    }
+
+    #[test]
+    fn pruned_correlation_snapshot_is_restored_from_the_archive_across_shards() {
+        // #2144: the correlation history row of a cross-shard consumption lives
+        // on the message shard (B), its consumption-time definition snapshot on
+        // the instance shard (A). Retention pruning on A evicts the terminal
+        // instance with its snapshot; a later archive recovery restores the
+        // instance (post-migration definition) but must also restore the
+        // snapshot, or search re-attributes the past correlation to the
+        // migration target.
+        use nanobpmn_engine_core::MessageSubscriptionKind;
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("nanobpm-2144-{}-{}", std::process::id(), n));
+        std::fs::create_dir_all(&base).unwrap();
+        let (sub_key, msg_key) = (7_000_001, 42);
+
+        // Shard A: the instance consumes, migrates, then completes.
+        let shard_a = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        shard_a
+            .export(&[&deploy(), &created(), &consumed(sub_key, msg_key)])
+            .unwrap();
+        let source = shard_a
+            .process_instance(INST)
+            .unwrap()
+            .process_definition_key;
+        let migration = migrate_to(600);
+        shard_a
+            .export(&migration.iter().collect::<Vec<_>>())
+            .unwrap();
+        shard_a
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: INST }])
+            .unwrap();
+
+        // Shard B: the message shard records the correlation history row.
+        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        shard_b
+            .export(&[
+                &Event::MessageSubscriptionCreated {
+                    subscription_key: sub_key,
+                    instance_key: INST,
+                    element_instance_key: TASK_EI,
+                    element_id: "await".to_string(),
+                    message_name: "OrderPlaced".to_string(),
+                    correlation_key: "A1".to_string(),
+                    kind: MessageSubscriptionKind::NonInterruptingBoundary {
+                        boundary_element_id: "b".to_string(),
+                    },
+                },
+                &Event::RemoteMessageCorrelation {
+                    subscription_key: sub_key,
+                    message_key: msg_key,
+                    instance_key: INST,
+                    element_instance_key: TASK_EI,
+                    element_id: "await".to_string(),
+                    kind: MessageSubscriptionKind::NonInterruptingBoundary {
+                        boundary_element_id: "b".to_string(),
+                    },
+                    variables: BTreeMap::new(),
+                    delivery_key: 0,
+                    ack_partition: None,
+                },
+            ])
+            .unwrap();
+        assert_eq!(shard_b.correlated_message_subscriptions().len(), 1);
+
+        // Prune on shard A: keep only a newer terminal instance.
+        let newer = Event::ProcessInstanceCreated {
+            instance_key: INST + 1_000,
+            process_id: "p".to_string(),
+            variables: BTreeMap::new(),
+            created_at: 2,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let done = Event::ProcessInstanceCompleted {
+            instance_key: INST + 1_000,
+        };
+        shard_a.export(&[&newer, &done]).unwrap();
+        assert!(shard_a.prune_terminal_instances(1, 0).unwrap() >= 1);
+        assert!(shard_a.process_instance(INST).is_none());
+        assert!(shard_a.message_correlation_definitions().is_empty());
+
+        // Archive recovery (below-floor reseed, #732/#831) of shard A; shard B
+        // keeps its correlation history row.
+        shard_a.reset_for_reseed().unwrap();
+        assert_eq!(shard_a.replay_terminal_archive().unwrap(), 2);
+
+        // The search join (server `search_correlated_message_subscriptions_impl`):
+        // the history row on B resolves its definition from A's snapshot, with
+        // the instance's current row only as the legacy fallback.
+        let shards = [&shard_a, &shard_b];
+        let snapshots: Vec<(Key, Key, String)> = shards
+            .iter()
+            .flat_map(|s| s.message_correlation_definitions())
+            .collect();
+        let rows: Vec<_> = shards
+            .iter()
+            .flat_map(|s| s.correlated_message_subscriptions())
+            .collect();
+        assert_eq!(rows.len(), 1, "the history row survives on shard B");
+        let current = shards
+            .iter()
+            .find_map(|s| s.process_instance(INST))
+            .expect("the archive restores the instance")
+            .process_definition_key;
+        assert_eq!(current, "600", "the restored instance is post-migration");
+        let reported = snapshots
+            .iter()
+            .find(|(m, s, _)| (*m, *s) == (rows[0].message_key, rows[0].subscription_key))
+            .map(|(_, _, d)| d.clone())
+            .unwrap_or(current);
+        assert_eq!(
+            reported, source,
+            "search reports the consumption-time definition after prune + recovery"
+        );
+
+        drop(shard_a);
+        drop(shard_b);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
