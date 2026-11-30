@@ -15,6 +15,7 @@ mod console_api;
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
 mod consumers;
+mod error_parity;
 mod falcon;
 mod mcp;
 #[cfg(test)]
@@ -1006,7 +1007,7 @@ impl ServerImpl {
             )),
             Err((409, _)) => Ok(Resp::Status409_AClusterVariableWithThisNameAlreadyExists(
                 problem(
-                    "Cluster variable already exists",
+                    "ALREADY_EXISTS",
                     409,
                     format!(
                         "A global cluster variable named '{}' already exists.",
@@ -1047,7 +1048,7 @@ impl ServerImpl {
             Err((409, _)) => Ok(
                 Resp::Status409_AClusterVariableWithThisNameAlreadyExistsForTheGivenTenant(
                     problem(
-                        "Cluster variable already exists",
+                        "ALREADY_EXISTS",
                         409,
                         format!(
                             "A cluster variable named '{}' already exists for tenant '{tenant}'.",
@@ -19475,6 +19476,8 @@ impl ServerImpl {
     /// for every partition this node replicates, then forms the groups it leads.
     async fn raft_bootstrap(&self) {
         let server = self;
+        // #2116 test gate: no-op unless the harness opts in.
+        crate::raft::hold_until_first_tick().await;
         // Reclaim orphaned snapshot staging dirs from dead nano processes before
         // hosting any partition, so a receiver/failover member's temp snapshots
         // (and any multi-GB aborted-install partials) from prior boots don't
@@ -27655,7 +27658,14 @@ fn agent_create_http_error(
     detail: String,
 ) -> apis::agent_instance::CreateAgentInstanceResponse {
     use apis::agent_instance::CreateAgentInstanceResponse as Resp;
-    let problem = problem("Agent instance creation rejected", status, detail);
+    // A 409 here is a duplicate resource: Camunda's `ALREADY_EXISTS`, not the
+    // status-derived `INVALID_STATE` (#1799).
+    let title = if status == 409 {
+        "ALREADY_EXISTS"
+    } else {
+        "Agent instance creation rejected"
+    };
+    let problem = problem(title, status, detail);
     match status {
         400 => Resp::Status400_TheProvidedDataIsNotValid(problem),
         404 => {
@@ -32447,6 +32457,10 @@ async fn main() {
     // deliberately outside its scope. Off/lenient/strict via
     // NANOBPM_RESPONSE_VALIDATION (default: strict).
     app = app.layer(axum::middleware::from_fn(response_contract::guard));
+    // Camunda-shaped problem details for every `/v2` error the extractors,
+    // router or body limit answer before a handler runs (#1799). Outside the
+    // contract guard so it also covers the guard's own pass-through errors.
+    app = error_parity::layer(app);
     // Retry-After on every 503 lacking one (#1869): the generated 503 variants
     // carry no headers, so the publication-gate 503s (#1604/#1866) and the
     // rest of the class would otherwise give clients no retry hint.
@@ -32624,6 +32638,7 @@ async fn main() {
         let multi_partition = tick_server.engine.topology().num_partitions > 1;
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(std::time::Duration::from_millis(500));
+            let mut first_tick_logged = false;
             loop {
                 interval.tick().await;
                 let now = now_millis();
@@ -32643,13 +32658,19 @@ async fn main() {
                 // registry is still empty, and taking the local path there fired
                 // timers and journaled capability latches on a Raft replica
                 // OUTSIDE the log — diverging its chain digest from its peers'.
-                let outcomes = tick_server
-                    .clock_tick(
-                        tick_path(tick_server.raft_replicated()),
-                        now,
-                        multi_partition,
-                    )
-                    .await;
+                let path = tick_path(tick_server.raft_replicated());
+                if !first_tick_logged {
+                    first_tick_logged = true;
+                    // #2116: the mixed-binary harness orders this against the
+                    // first registry insertion in a restarted node's boot log.
+                    tracing::info!(
+                        "{} path={path:?} registry_empty={}",
+                        crate::raft::FIRST_TICK_LOG,
+                        tick_server.raft_registry().is_empty()
+                    );
+                }
+                let outcomes = tick_server.clock_tick(path, now, multi_partition).await;
+                crate::raft::mark_first_tick();
                 let mut produced = false;
                 let mut routable: Vec<Event> = Vec::new();
                 for (p, mut r) in outcomes {
