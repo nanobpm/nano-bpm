@@ -1623,18 +1623,13 @@ fn multi_instance_body_input_mapping_genuine_failure_raises_incident_and_recover
 }
 
 #[test]
-fn multi_instance_body_output_mapping_genuine_failure_raises_incident_and_recovers() {
-    // #946 item 2b: a MI *body* output mapping that fails at BODY completion —
-    // reached when the loop has no children to evaluate it per-child (an EMPTY
-    // input collection: the body drains straight to completion) — is a GENUINE
-    // failure. It must raise `IO_MAPPING_ERROR` and hold the body in COMPLETING,
-    // rather than `.unwrap_or_default()`-completing with the output silently
-    // unset. Resolution re-drives the body completion (`MiBodyCompletion`).
-    //
-    // (A non-empty loop evaluates the activity's output mapping per-child in
-    // `complete_mi_child` — Zeebe applies `zeebe:output` in each child's scope —
-    // so a broken source there raises the per-child `Completion` re-drive first;
-    // the body-level `MiBodyCompletion` path is the zero-child aggregation case.)
+fn multi_instance_body_does_not_reapply_output_mappings_at_body_completion() {
+    // #1999 (supersedes #946 item 2b): Zeebe applies an MI activity's
+    // `zeebe:output` mappings per INNER instance only;
+    // `MultiInstanceBodyProcessor.onComplete` propagates just the
+    // `outputCollection`. So an EMPTY loop (no inner instance) never evaluates
+    // the mapping: a source that would fail raises NO incident, the target is
+    // never written, and the body completes with `results = []`.
     let def = ProcessBuilder::new("mi-body-out")
         .start_event("start")
         .service_task("each", "handle")
@@ -1654,7 +1649,7 @@ fn multi_instance_body_output_mapping_genuine_failure_raises_incident_and_recove
             "each",
             crate::model::IoMapping {
                 inputs: Vec::new(),
-                // Evaluated at body completion; `badOut` is a string ⇒ fails.
+                // Would fail (`badOut` is a string) — but is never evaluated.
                 outputs: vec![crate::model::Mapping {
                     source: "=assert(badOut, badOut instance of number) + 1".to_string(),
                     target: "summary".to_string(),
@@ -1670,7 +1665,7 @@ fn multi_instance_body_output_mapping_genuine_failure_raises_incident_and_recove
     engine.apply_command(Command::DeployProcess(def)).unwrap();
     // An EMPTY input collection: the body drains straight to its output
     // aggregation with no per-child evaluation in between.
-    let inst = engine
+    let events = engine
         .apply_command(Command::create_instance_with(
             "mi-body-out",
             vars(&[
@@ -1678,43 +1673,19 @@ fn multi_instance_body_output_mapping_genuine_failure_raises_incident_and_recove
                 ("badOut", Value::Str("oops".into())),
             ]),
         ))
-        .unwrap()
-        .iter()
-        .find_map(|e| e.instance_key())
         .unwrap();
+    let inst = events.iter().find_map(|e| e.instance_key()).unwrap();
 
-    let active = engine.active_incidents();
-    assert_eq!(active.len(), 1, "expected one active incident: {active:?}");
-    assert_eq!(active[0].kind, state::IncidentKind::IoMapping);
-    assert_eq!(
-        active[0].redrive,
-        Some(state::IoMappingRedrive::MiBodyCompletion),
-        "a genuine MI body output failure re-drives the body completion",
-    );
-    assert_eq!(active[0].element_id, "each");
-    assert!(!engine.is_completed(inst), "body held in COMPLETING");
-    let incident_key = engine.incidents()[0].key;
-
-    // Fix `badOut` and resolve: the body completion re-drives (`summary = 6`) and
-    // the process finishes.
-    engine
-        .apply_command(Command::set_variables(
-            inst,
-            BTreeMap::from([("badOut".to_string(), Value::Int(5))]),
-        ))
-        .unwrap();
-    let events = engine
-        .apply_command(Command::resolve_incident(incident_key))
-        .unwrap();
-    assert!(engine.instance(inst).unwrap().incidents.is_empty());
     assert!(
-        engine.is_completed(inst),
-        "the body completes once its output mapping re-drives"
+        engine.active_incidents().is_empty(),
+        "the body must not evaluate the activity's output mapping: {:?}",
+        engine.active_incidents()
     );
+    assert!(engine.is_completed(inst), "the empty loop completes");
     assert_eq!(
         merged_var(&events, "summary"),
-        Some(Value::Int(6)),
-        "the re-driven body output mapping projects summary=6; events: {events:?}"
+        None,
+        "no body-level output mapping; events: {events:?}"
     );
 }
 

@@ -3521,3 +3521,88 @@ fn post_latch_corpus_exercises_the_runtime_and_replays_deterministically() {
         );
     }
 }
+
+/// #1999: an `only_in_*` pattern's `variable` scopes a variable-write pattern
+/// to ONE written name. The previous release's extra body-level output-mapping
+/// write (`status`) is ratified by naming it, while the aggregated `results`
+/// write both builds make is still compared strictly: naming the wrong
+/// variable leaves the divergence undeclared and fails.
+#[test]
+fn prev_release_gate_variable_pattern_scopes_to_one_write() {
+    let scenario = "multi-instance-body-output-mapping";
+    let head = head_records();
+    let idx = entry_emitting(&head, scenario, "MultiInstanceCompleted");
+    let mut prev = head.clone();
+    {
+        let mut entries = entries_mut(&mut prev);
+        let events = entries[idx]
+            .get_mut("events")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("entry events");
+        let instance_key = events
+            .iter()
+            .find_map(|e| e.get("ProcessInstanceCreated"))
+            .and_then(|b| b.get("instance_key"))
+            .cloned()
+            .expect("the create entry's instance key");
+        let at = events
+            .iter()
+            .position(|e| e.get("MultiInstanceCompleted").is_some())
+            .expect("body completion")
+            + 1;
+        events.insert(
+            at,
+            serde_json::json!({"VariablesUpdated": {
+                "instance_key": instance_key,
+                "variables": {"status": {"Str": "done"}}
+            }}),
+        );
+    }
+    let declare = |variable: &str| {
+        serde_json::json!({"divergences": [{
+            "scenario": scenario,
+            "expected": {
+                "only_in_prev": [{"variant": "VariablesUpdated", "variable": variable}],
+                "unbalanced": {"reason": "body-level output mapping (#1999)"}
+            },
+            "introduced_in": "v0.0.2", "issue": "#1999", "upgrade": "upgrade-boundary",
+            "rationale": "upgrade-boundary: test"
+        }]})
+    };
+
+    // Undeclared: the extra write fails the gate.
+    checked(&head, &prev, no_allowlist(), &[])
+        .expect_err("an undeclared body-level variable write must fail");
+    // Declared by name: ratified.
+    let report = checked(&head, &prev, declare("status"), &[]).expect("ratified");
+    assert!(report.ratified_divergent_entries > 0);
+    // Declared under the WRONG name: the pattern does not match the extra
+    // write, so the divergence stays undeclared and fails.
+    checked(&head, &prev, declare("other"), &[])
+        .expect_err("a variable pattern naming another variable must not ratify the write");
+
+    // A write bundling the named variable with an UNNAMED one must not be
+    // ratified: the whole-event matcher would otherwise drop the unnamed
+    // `results` write along with `status`.
+    let mut bundled = prev.clone();
+    {
+        let mut entries = entries_mut(&mut bundled);
+        let events = entries[idx]
+            .get_mut("events")
+            .and_then(serde_json::Value::as_array_mut)
+            .expect("entry events");
+        let ev = events
+            .iter_mut()
+            .find(|e| {
+                e.get("VariablesUpdated")
+                    .and_then(|b| b.get("variables"))
+                    .and_then(|v| v.get("status"))
+                    .is_some()
+            })
+            .expect("injected status write");
+        ev["VariablesUpdated"]["variables"]["results"] = serde_json::json!({"Str": "extra"});
+    }
+    checked(&head, &bundled, declare("status"), &[]).expect_err(
+        "a variable pattern must not ratify an unnamed variable bundled in the same write",
+    );
+}
