@@ -5161,6 +5161,51 @@ impl RaftPartition {
     }
 }
 
+/// Log marker a node writes when its FIRST Raft partition is registered
+/// ([`RaftRegistry::insert`] on an empty registry). The mixed-binary upgrade
+/// harness (#2116) orders it against [`FIRST_TICK_LOG`] in a restarted
+/// node's boot log, to prove the node ticked while its registry was empty.
+pub const FIRST_REGISTRATION_LOG: &str = "raft registry: first partition registered";
+
+/// Log marker a node's clock-tick loop writes on its FIRST tick, followed by
+/// `path=<Raft|Local> registry_empty=<bool>` (#2116): the restarted-node check
+/// asserts a Raft node's mid-bootstrap tick took the Raft path (#2054).
+pub const FIRST_TICK_LOG: &str = "clock tick: first tick";
+
+/// Test-only env gate (#2116): when set to `1`, [`hold_until_first_tick`]
+/// blocks startup Raft bootstrap until the clock-tick loop has completed its
+/// first tick ([`mark_first_tick`]), so the mixed-binary harness exercises the
+/// empty-registry tick window deterministically instead of by scheduling luck.
+pub const HOLD_REGISTRATION_ENV: &str = "NANOBPMN_TEST_HOLD_REGISTRATION_UNTIL_FIRST_TICK";
+
+static FIRST_TICK_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static FIRST_TICK_NOTIFY: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+/// Records that the clock-tick loop finished its first tick, releasing any
+/// [`hold_until_first_tick`] waiter.
+pub fn mark_first_tick() {
+    FIRST_TICK_DONE.store(true, std::sync::atomic::Ordering::SeqCst);
+    FIRST_TICK_NOTIFY.notify_waiters();
+}
+
+/// Waits for [`mark_first_tick`] iff [`HOLD_REGISTRATION_ENV`] is `1`; a
+/// no-op otherwise (production never sets it).
+pub async fn hold_until_first_tick() {
+    if std::env::var(HOLD_REGISTRATION_ENV).as_deref() != Ok("1") {
+        return;
+    }
+    tracing::info!("{HOLD_REGISTRATION_ENV}=1: holding Raft bootstrap until the first clock tick");
+    loop {
+        // Register interest before checking the flag so a concurrent
+        // `notify_waiters` cannot be missed.
+        let notified = FIRST_TICK_NOTIFY.notified();
+        if FIRST_TICK_DONE.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        notified.await;
+    }
+}
+
 /// The set of Raft groups this node hosts, keyed by partition id. A node hosts a
 /// group for every partition it is a replica of; the falcon handler looks
 /// up the target partition here to feed it an inbound RPC, and the write path
@@ -5179,10 +5224,11 @@ impl RaftRegistry {
 
     /// Hosts `part`, keyed by its partition id.
     pub fn insert(&self, part: Arc<RaftPartition>) {
-        self.partitions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(part.partition_id, part);
+        let mut partitions = self.partitions.lock().unwrap_or_else(|e| e.into_inner());
+        if partitions.is_empty() {
+            tracing::info!("{FIRST_REGISTRATION_LOG} partition={}", part.partition_id);
+        }
+        partitions.insert(part.partition_id, part);
     }
 
     /// The hosted group for `partition`, if this node replicates it.

@@ -90,6 +90,17 @@
       "issue": "#2107",
       "upgrade": "upgrade-boundary",
       "rationale": "upgrade-boundary: Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a mixed-version cluster would journal different events (and mint different keys) for the same create-instance command — the new build queues a call activity's child activation behind already-queued siblings and spawns no child for a torn-down call activity, where the old build spawned it inline — so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
+    },
+    {
+      "scenario": "forked-parallel-multi-instance",
+      "expected": {
+        "reorder": true,
+        "remint_keys": true
+      },
+      "introduced_in": "v0.16.0",
+      "issue": "#2108",
+      "upgrade": "upgrade-boundary",
+      "rationale": "upgrade-boundary: not feature-gated (operator decision on https://github.com/nanobpm/nano-bpm/pull/2112). A parallel multi-instance body now activates its children through a Zeebe ProcessInstanceBatch ACTIVATE hop (#2108), so a sibling branch forked alongside the body activates before the first MI child and the same command mints its keys for different elements (reorder + remint_keys); every other event is unchanged. Raft members RE-EXECUTE committed commands (ADR 0066, Rolling upgrade, option C), so previous-release and new members would bind job keys to different tasks. The release requires an all-nodes-same-version (quiesced) upgrade; no rolling upgrade across it."
     }
   ]
 }

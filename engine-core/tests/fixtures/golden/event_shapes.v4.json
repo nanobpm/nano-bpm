@@ -572,6 +572,7 @@
   "Str",
   "SubProcess",
   "SubProcess.start_event",
+  "Task",
   "TerminateEndEvent",
   "Thinking",
   "TimerBoundaryEvent",
