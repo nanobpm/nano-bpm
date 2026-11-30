@@ -116,10 +116,10 @@ step** (the same client command's processing). This holds for Zeebe because
 and the engine processes all follow-up commands of a client command before it
 returns. The model makes the same assumption: one queued activation per
 arrival, drained by `DrainVia`. Same-step settlement is a **precondition
-supplied by the capture harness**, not something TLC verifies:
-`traceMilestones` flattens captured command boundaries before validation, so
-moving a join firing into a later captured step can leave the validated trace
-unchanged while changing the inferred fire/defer coverage. What TLC *does*
+supplied by the capture harness**. Command boundaries survive into the
+validated trace as the command evidence above, and the model must settle before
+each command, so moving a step's records (a join firing included) into a later
+captured step crosses an evidence milestone and is rejected by TLC. What TLC *does*
 check is the label-level shape: it only accepts a trace where each `fire:<j>`
 is produced by the drain of an arrival, so `fire:<j>` with no arrival, more
 fires than arrivals, or a fire before its arrivals are all **rejected** (see
