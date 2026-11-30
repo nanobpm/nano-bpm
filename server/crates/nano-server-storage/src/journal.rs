@@ -26,9 +26,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{
-    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, JobState, Key,
-    MessageSubscriptionState, OrphanKind, ProcessInstance, ProcessInstanceState, State, TimerState,
-    UserTaskState, Value, encode_record_json,
+    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, InstanceSnapshot,
+    JobState, Key, MessageSubscriptionState, OrphanKind, ProcessInstance, ProcessInstanceState,
+    State, TimerState, UserTaskState, Value, encode_record_json,
 };
 use tokio::sync::oneshot;
 
@@ -702,6 +702,54 @@ pub const STRANDED_SWEEP_INTERVAL_MS: u64 = 60_000;
 /// engine without cascading, so its retry needs no tree preparation (#2135).
 fn job_can_settle(state: &JobState) -> bool {
     matches!(state, JobState::Created | JobState::Activated)
+}
+
+/// Whether `command` settles a job, user task or incident — the commands
+/// whose tree preparation is gated on the target still being settleable
+/// (#2135).
+fn settlement_command(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::CompleteJob { .. }
+            | Command::FailJob { .. }
+            | Command::ThrowJobError { .. }
+            | Command::CompleteUserTask { .. }
+            | Command::ResolveIncident { .. }
+    )
+}
+
+/// Whether `command`, applied to the cold instance in `snapshot`, can cascade
+/// (complete the instance and release ancestors). Mirrors
+/// `Journal::resident_command_instance`'s eligibility filter on the snapshot,
+/// so a cold owner is gated exactly like a resident one (#2135 review). A
+/// target missing from the snapshot is treated as cascading (fail closed).
+fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool {
+    if matches!(
+        snapshot.instance.state,
+        ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+    ) {
+        return false;
+    }
+    match command {
+        Command::CompleteJob { job_key, .. }
+        | Command::FailJob { job_key, .. }
+        | Command::ThrowJobError { job_key, .. } => snapshot
+            .jobs
+            .iter()
+            .find(|j| j.key == *job_key)
+            .is_none_or(|j| job_can_settle(&j.state)),
+        Command::CompleteUserTask { user_task_key, .. } => snapshot
+            .user_tasks
+            .iter()
+            .find(|t| t.key == *user_task_key)
+            .is_none_or(|t| t.state == UserTaskState::Created),
+        Command::ResolveIncident { incident_key, .. } => snapshot
+            .incidents
+            .iter()
+            .find(|i| i.key == *incident_key)
+            .is_none_or(|i| i.state == IncidentState::Active),
+        _ => true,
+    }
 }
 
 /// Whether the RESIDENT instance `key` is live (not completed / terminated).
@@ -2819,6 +2867,21 @@ impl Journal {
     ///   listed in [`quarantined_orphans`](Journal::quarantined_orphans)) and
     ///   the stale index entry dropped so it cannot loop.
     fn rehydrate_cold(&mut self, key: Key) -> ColdRehydration {
+        self.rehydrate_cold_with(key, None)
+    }
+
+    /// [`Self::rehydrate_cold`] for the cold owner a key-targeted `command`
+    /// addresses. When the snapshot shows the command cannot cascade — a
+    /// settlement retry against a terminal job / user task / incident, or any
+    /// command against a terminal instance — only the owner is restored
+    /// (so the engine judges the retry exactly as when resident) and its
+    /// ancestor chain is NOT read: an unreadable ancestor must not fail a
+    /// retry that never reaches it (#2135 review).
+    fn rehydrate_cold_for(&mut self, key: Key, command: &Command) -> ColdRehydration {
+        self.rehydrate_cold_with(key, Some(command))
+    }
+
+    fn rehydrate_cold_with(&mut self, key: Key, command: Option<&Command>) -> ColdRehydration {
         let store = match self.cold.as_ref() {
             Some(cold) if cold.index.contains(key) => Arc::clone(&cold.store),
             _ => return ColdRehydration::NotCold,
@@ -2836,9 +2899,11 @@ impl Journal {
                 // a cold parent (#2087 review).
                 // The walk covers MIXED residency (#2104): a resident parent
                 // above a cold grandparent is climbed through, not stopped at.
-                if self
-                    .rehydrate_ancestor_chain(snapshot.instance.parent_process_instance_key)
-                    .is_some()
+                let cascades = command.is_none_or(|c| snapshot_can_cascade(c, &snapshot));
+                if cascades
+                    && self
+                        .rehydrate_ancestor_chain(snapshot.instance.parent_process_instance_key)
+                        .is_some()
                 {
                     return ColdRehydration::Unreadable;
                 }
@@ -3060,7 +3125,7 @@ impl Journal {
         }
         let mut unavailable = None;
         for &key in &targets {
-            if self.rehydrate_cold(key) == ColdRehydration::Unreadable {
+            if self.rehydrate_cold_for(key, command) == ColdRehydration::Unreadable {
                 unavailable.get_or_insert(key);
             }
         }
@@ -3081,7 +3146,15 @@ impl Journal {
         // instance it addresses — paged in above OR already resident — through
         // any residency mix, so no cold ancestor drops a release and every
         // replica (whatever it holds resident) journals the same events.
-        let mut addressed = targets;
+        // A settlement's owner (now resident if it was cold) is named only
+        // through the eligibility filter of `resident_command_instance`, so a
+        // terminal retry against a formerly-cold owner skips the walk too
+        // (#2135 review).
+        let mut addressed = if settlement_command(command) {
+            Vec::new()
+        } else {
+            targets
+        };
         addressed.extend(self.resident_command_instance(command));
         // Name-routed triggers (message / signal) reach RESIDENT subscribers
         // the cold index never names; walk theirs as well.
@@ -7094,7 +7167,18 @@ mod tests {
     /// ancestor still fails closed (#2104).
     #[test]
     fn stale_subscriptions_and_terminal_job_retries_skip_tree_preparation() {
-        let path = restart_store_path("stale-2135");
+        // The job's owner resident, then COLD (#2135 review: a cold owner
+        // must be eligibility-gated before its ancestors are read).
+        stale_and_terminal_retries_skip_tree_preparation(false);
+        stale_and_terminal_retries_skip_tree_preparation(true);
+    }
+
+    fn stale_and_terminal_retries_skip_tree_preparation(leaf_cold: bool) {
+        let path = restart_store_path(if leaf_cold {
+            "stale-2135-cold"
+        } else {
+            "stale-2135"
+        });
         let mut journal = Journal::in_memory();
         let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
         journal.set_cold_spill(store, 1, 0);
@@ -7147,7 +7231,7 @@ mod tests {
             .remove(0);
         assert_eq!(other_job.instance_key, other);
 
-        force_mixed_residency(&mut journal, &[leaf, mid, top], &[false, false, true]);
+        force_mixed_residency(&mut journal, &[leaf, mid, top], &[leaf_cold, false, true]);
         corrupt_row(&path, "cold", "snapshot", top);
         let unavailable = Some(EngineError::InstanceUnavailable { instance_key: top });
 
