@@ -1173,8 +1173,8 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // previous release created it inline and then terminated it — a ratified
     // upgrade-boundary divergence (`divergence-allowlist.json`). It runs at the
     // end: the previous release mints keys for the child it spawns, so every
-    // key minted after it shifts; only `unarmable-boundary-timer` follows, and
-    // it already expects re-minted keys (`remint_keys`).
+    // key minted after it shifts; only `unarmable-boundary-timer`'s instance
+    // follows, and it already expects re-minted keys (`remint_keys`).
     g.scenario("call-activity-child-activation");
     let ca_callee = ProcessBuilder::new("ca-callee")
         .start_event("cs")
@@ -1198,6 +1198,17 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         .build()
         .expect("ca-parent");
     g.push(Command::DeployProcess(ca_parent));
+    // `unarmable-boundary-timer`'s DEPLOYMENT goes here, ahead of the child
+    // spawn below: a deployment key is raw-compared (not identity-remapped),
+    // so it must be minted before the previous release's extra child keys
+    // shift the key sequence. Its instance keys are re-minted (`remint_keys`).
+    g.scenario("unarmable-boundary-timer");
+    for model in nanobpmn_engine_core::bpmn::parse_bpmn(UNARMABLE_BOUNDARY_BPMN)
+        .expect("unarmable-boundary model")
+    {
+        g.push(Command::DeployProcess(model));
+    }
+    g.scenario("call-activity-child-activation");
     g.push(create(
         "ca-parent",
         vars(&[("key", Value::Str("ca".into()))]),
@@ -1213,11 +1224,6 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // scenario: head mints one key fewer (no job), which would otherwise shift
     // every later scenario's keys.
     g.scenario("unarmable-boundary-timer");
-    for model in nanobpmn_engine_core::bpmn::parse_bpmn(UNARMABLE_BOUNDARY_BPMN)
-        .expect("unarmable-boundary model")
-    {
-        g.push(Command::DeployProcess(model));
-    }
     let ub = g.push(create("unarmable-boundary", BTreeMap::new()));
     if g.exclude.is_empty() {
         assert!(
