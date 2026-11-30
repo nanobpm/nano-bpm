@@ -35283,22 +35283,33 @@ mod clustered_startup_tests {
     /// `raft-registry-occupancy:` comment on the line above.
     #[test]
     fn raft_mode_checks_go_through_raft_replicated() {
-        let src = include_str!("main.rs");
-        let lines: Vec<&str> = src.lines().collect();
-        let needle = concat!("raft", ".is_empty()");
+        // Scan every file that dispatches on Raft mode, for both spellings of
+        // the registry-occupancy check.
+        let files: [(&str, &str); 3] = [
+            ("main.rs", include_str!("main.rs")),
+            ("falcon.rs", include_str!("falcon.rs")),
+            ("console_api.rs", include_str!("console_api.rs")),
+        ];
+        let needles = [
+            concat!("raft", ".is_empty()"),
+            concat!("raft_registry()", ".is_empty()"),
+        ];
         let mut offenders = Vec::new();
-        for (i, line) in lines.iter().enumerate() {
-            let code = line.trim_start();
-            if !line.contains(needle) || code.starts_with("//") {
-                continue;
-            }
-            let in_predicate = code.starts_with("self.raft_configured ||");
-            let marked =
-                (i.saturating_sub(2)..i).any(|j| lines[j].contains("raft-registry-occupancy:"));
-            let in_test_assert = code.starts_with("node.raft.is_empty()")
-                || code.starts_with("assert!(node.raft.is_empty()");
-            if !(in_predicate || marked || in_test_assert) {
-                offenders.push(format!("main.rs:{}: {}", i + 1, code));
+        for (name, src) in files {
+            let lines: Vec<&str> = src.lines().collect();
+            for (i, line) in lines.iter().enumerate() {
+                let code = line.trim_start();
+                if !needles.iter().any(|n| line.contains(n)) || code.starts_with("//") {
+                    continue;
+                }
+                let in_predicate = code.starts_with("self.raft_configured ||");
+                let marked = (i.saturating_sub(2)..i)
+                    .any(|j| lines[j].contains("raft-registry-occupancy:"));
+                let in_test_assert = code.starts_with("node.raft.is_empty()")
+                    || code.starts_with("assert!(node.raft.is_empty()");
+                if !(in_predicate || marked || in_test_assert) {
+                    offenders.push(format!("{name}:{}: {}", i + 1, code));
+                }
             }
         }
         assert!(
