@@ -4813,9 +4813,9 @@ impl Journal {
             for parent in parents {
                 let _ = self.rehydrate_ancestor_chain(Some(parent));
             }
-            // #2145: a stranded child a pre-pin binary spilled is cold itself,
-            // so the resident scan above never sees it. Page in every cold
-            // child that could hold the evidence (its ancestors come first,
+            // #2145: a stranded instance (child or root) a pre-pin binary spilled
+            // is cold itself, so the resident scan above never sees it. Page in
+            // every cold instance that could hold the evidence (its ancestors come first,
             // via `rehydrate_cold`); an unreadable row is retried next cycle.
             // Budgeted and resumable so a large cold backlog never stalls the
             // single-writer tick: each sweep pages in at most
@@ -8219,6 +8219,59 @@ mod tests {
                 Some(r) => assert_eq!(&run, r, "{spilled:?}: replica diverged"),
             }
         }
+    }
+
+    /// #2145 review: a legacy cold-spilled *root* resting on a plain end
+    /// event holds the same stranded evidence `stranded_completion::decide`
+    /// repairs while resident, but has no parent, descendants or pending work
+    /// to page it in. The sweep alone must find it and complete it.
+    #[test]
+    fn stranded_repair_completes_a_legacy_cold_spilled_root() {
+        let root = ProcessBuilder::new("root")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("root_end")
+            .connect("s", "work")
+            .connect("work", "root_end")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        log.extend(engine.apply_command(Command::DeployProcess(root)).unwrap());
+        log.extend(
+            engine
+                .apply_command(Command::create_instance("root"))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine.state().jobs.values().next().unwrap().key;
+        let rk = engine.state().jobs[&job].instance_key;
+        let tail = engine.apply_command(Command::complete_job(job)).unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| {
+                matches!(e, Event::ElementActivated { instance_key, element_id, .. }
+                if *instance_key == rk && element_id == "root_end")
+            })
+            .unwrap();
+        log.extend(tail.into_iter().take(cut + 1));
+
+        let mut journal = Journal::in_memory_from_events(0, log);
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_cold_spill(store, 1, 0);
+        assert!(journal.legacy_spill_unpinned(rk), "legacy spill root");
+        assert!(journal.instance(rk).is_none(), "root still resident");
+        let (events, commit) = journal
+            .recover_stranded_completions(1_000)
+            .expect("the sweep missed the cold-spilled root");
+        commit.blocking_wait();
+        assert!(events.iter().any(
+            |e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == rk)
+        ));
     }
 
     #[test]

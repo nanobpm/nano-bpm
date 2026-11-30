@@ -176,16 +176,18 @@ impl ColdIndex {
 
     /// One bounded, resumable page of the stranded-child scan (#2145): examines
     /// at most `scan_limit` cold instances strictly after `after`, ascending,
-    /// and returns the call-activity children among them with no wait state of
+    /// and returns the instances among them (roots and call-activity children
+    /// alike) with no cold children and no wait state of
     /// their own (no live job, open subscription, armed timer or open user
     /// task) and no known pending work (failed job, active incident), plus the
     /// cursor to resume from — the last key *examined*, or `None` once the
     /// index is exhausted. The budget bounds entries examined, not matches, so
-    /// a backlog of non-suspects (roots, children with pending work) still
+    /// a backlog of non-suspects (parents of cold children, pending work) still
     /// makes bounded progress per sweep instead of being walked in full (#2145
     /// review). These are the only cold shapes that can hold
-    /// stranded-completion evidence (#2087 / #2145) — a child resting on its
-    /// end event, or a completed child whose parent was never released.
+    /// stranded-completion evidence (#2087 / #2145) — an instance (root or
+    /// child) resting on its end event, or a completed child whose parent was
+    /// never released.
     /// Nothing else will ever page them in, so the stranded sweep must, or a
     /// tree spilled by a pre-pin binary wedges.
     pub fn stranded_child_suspects(
@@ -202,7 +204,11 @@ impl ColdIndex {
                 return (suspects, last);
             }
             last = Some(*key);
-            if f.parent.is_some()
+            // Roots count too (#2145 review): a root resting on a plain end
+            // event is repairable exactly like a child. An instance with cold
+            // children is waiting on them, not stranded — the child is the
+            // suspect and its rehydration brings the ancestors in.
+            if !self.by_parent.contains_key(key)
                 && !f.pending_work
                 && f.activatable_job_types.is_empty()
                 && f.messages.is_empty()
@@ -556,21 +562,31 @@ mod tests {
         failed.jobs[0].state = JobState::Failed;
         failed.instance.parent_process_instance_key = Some(1);
         idx.insert(&failed);
-        // A live-job child and a root instance are never suspects.
+        // A live-job child is never a suspect.
         let mut live = snapshot_with_job(35, 36, "w");
         live.instance.parent_process_instance_key = Some(1);
         idx.insert(&live);
+        // The parent (1) has cold children, so it waits on them: not a suspect.
+        let mut parent = snapshot_with_job(1, 2, "w");
+        parent.jobs[0].state = JobState::Completed;
+        idx.insert(&parent);
+        // A childless root with no wait state is a suspect (#2145 review): it
+        // may rest on a plain end event.
         let mut root = snapshot_with_job(5, 6, "w");
         root.jobs[0].state = JobState::Completed;
         idx.insert(&root);
 
-        // Keys ascending: 5 root, 10, 20, 25 failed, 30, 35 live, 40.
+        // Keys ascending: 1 parent, 5 root, 10, 20, 25 failed, 30, 35 live, 40.
         assert_eq!(
             idx.stranded_child_suspects(None, 10),
-            (vec![10, 20, 30, 40], None)
+            (vec![5, 10, 20, 30, 40], None)
         );
-        // The budget bounds entries examined, not matches: the root (5) counts.
-        assert_eq!(idx.stranded_child_suspects(None, 2), (vec![10], Some(10)));
+        // The budget bounds entries examined, not matches: the parent (1) counts.
+        assert_eq!(idx.stranded_child_suspects(None, 1), (vec![], Some(1)));
+        assert_eq!(
+            idx.stranded_child_suspects(Some(1), 2),
+            (vec![5, 10], Some(10))
+        );
         assert_eq!(
             idx.stranded_child_suspects(Some(10), 2),
             (vec![20], Some(25))
