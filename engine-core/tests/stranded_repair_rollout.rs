@@ -665,6 +665,90 @@ fn replicas_with_different_layouts_apply_the_leaders_repair_identically() {
     }
 }
 
+/// Operator scenario for #2145 (mixed-version validation): the stranded
+/// evidence is retained, a previous-release binary then evicts it from the
+/// HOT cache (the unpinned legacy eviction of the completed child, and/or the
+/// pre-pin cold spill), restarts from its own snapshot, and the cluster is
+/// upgraded before the leader's durable repair entry is applied. The
+/// previous-release BINARY cannot run the repair, so the old binary's
+/// eviction is simulated deterministically (`evict_instance_unpinned` /
+/// `snapshot_instance_unpinned`). Each replica runs the leader's log through
+/// the determinism harness, then the parent's remaining work, and must
+/// complete the parent with the child's output preserved — identically on
+/// every replica, byte for byte.
+#[test]
+fn legacy_hot_eviction_then_upgrade_completes_the_parent_identically_on_every_replica() {
+    let layouts = [
+        Layout::Resident,
+        Layout::ChildEvicted,
+        Layout::ChildCold,
+        Layout::ParentCold,
+        Layout::ChildEvictedParentCold,
+    ];
+    for (cut, propagate) in CUTS {
+        let h = history(cut, propagate);
+        let expected = if propagate {
+            Value::Int(42)
+        } else {
+            Value::Str("legacy".into())
+        };
+        // The leader is current and fully resident: it decides the repair.
+        let log = leader_log(&h, true);
+        let mut finals = Vec::new();
+        for layout in layouts {
+            let ctx = format!("{cut:?} {layout:?}");
+            // Old binary: evidence retained, then evicted (hot and/or cold).
+            let (old, cold) = replica_in(&h, layout);
+            let cold: Vec<String> = cold
+                .iter()
+                .map(|s| serde_json::to_string(s).unwrap())
+                .collect();
+            // Upgrade before the repair: the new binary boots from the old
+            // binary's snapshot and pages the cold trees back in.
+            let mut new = runner::load_snapshot(&runner::save_snapshot(&old).unwrap()).unwrap();
+            for json in cold {
+                new.rehydrate_instance(serde_json::from_str(&json).unwrap());
+            }
+            let entries = runner::read_corpus(log.as_bytes()).unwrap();
+            let mut out = Vec::new();
+            runner::run(&mut new, entries, &runner::RunOptions::default(), &mut out)
+                .unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
+            assert!(parent_released(&new, h.parent), "{ctx}: not released");
+            assert_eq!(
+                new.instance(h.parent)
+                    .and_then(|i| i.variables.get("result").cloned()),
+                Some(expected.clone()),
+                "{ctx}: the repair dropped or rewrote the child's output"
+            );
+            // Finish the parent: its released work completes it.
+            let job = new
+                .pending_jobs()
+                .iter()
+                .find(|j| j.job_type == "after-job" && j.instance_key == h.parent)
+                .map(|j| j.key)
+                .unwrap();
+            new.apply_command_at(
+                Command::activate_jobs("after-job", "w", 1, 60_000, 4_000),
+                4_000,
+            )
+            .unwrap();
+            new.apply_command_at(Command::complete_job_with(job, BTreeMap::new()), 5_000)
+                .unwrap_or_else(|e| panic!("{ctx}: {e:?}"));
+            assert!(new.is_completed(h.parent), "{ctx}: parent not completed");
+            new.evict_completed();
+            finals.push((ctx, runner::save_snapshot(&new).unwrap()));
+        }
+        let (ref_ctx, reference) = &finals[0];
+        for (ctx, bytes) in &finals[1..] {
+            assert!(
+                bytes == reference,
+                "{ctx} diverged from {ref_ctx}:\n{}\n---\n{}",
+                String::from_utf8_lossy(bytes),
+                String::from_utf8_lossy(reference)
+            );
+        }
+    }
+}
 // ---- 2. legacy output preservation -----------------------------------------
 
 /// Event variant names in a golden fixture (`{"Variant": …}` objects).
