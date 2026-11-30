@@ -296,11 +296,7 @@ impl Engine {
     /// never needs a completed instance again, because no command can target
     /// one (its jobs are settled, its timers fired, its subscriptions closed).
     pub fn evict_instance(&mut self, key: Key) -> bool {
-        let terminal = matches!(
-            self.state.instances.get(&key).map(|i| i.state),
-            Some(ProcessInstanceState::Completed | ProcessInstanceState::Terminated)
-        );
-        if !terminal {
+        if !self.is_terminal_instance(key) {
             return false;
         }
         self.remove_instance_set(&BTreeSet::from([key]));
@@ -354,11 +350,16 @@ impl Engine {
     /// Whether `key` is a resident instance that is terminal (completed or
     /// terminated) in this engine's own applied state — the only instances an
     /// out-of-band reap may remove (#1908).
+    ///
+    /// A completed call-activity child whose parent is still parked on its
+    /// call activity is NOT reapable (#2145): it is the only record of the
+    /// lost release the stranded-completion safety net replays, so evicting it
+    /// would make the repair depend on when this replica's cache was evicted.
     fn is_terminal_instance(&self, key: Key) -> bool {
         matches!(
             self.state.instances.get(&key).map(|i| i.state),
             Some(ProcessInstanceState::Completed | ProcessInstanceState::Terminated)
-        )
+        ) && !self.child_awaits_release(key)
     }
 
     /// The retirement low-water mark this partition's **owner** broadcasts to its
@@ -498,14 +499,9 @@ impl Engine {
         let done: Vec<Key> = self
             .state
             .instances
-            .iter()
-            .filter(|(_, i)| {
-                matches!(
-                    i.state,
-                    ProcessInstanceState::Completed | ProcessInstanceState::Terminated
-                )
-            })
-            .map(|(k, _)| *k)
+            .keys()
+            .copied()
+            .filter(|k| self.is_terminal_instance(*k))
             .collect();
         for key in &done {
             self.evict_instance(*key);
@@ -839,6 +835,9 @@ impl Engine {
             || instance.active.is_empty()
             || instance.variables_spilled
             || pinned.contains(key)
+            // #2145: a stranded instance stays resident, so the safety net's
+            // resident scan finds it whatever this replica's spill history.
+            || self.is_stranded(*key)
         {
             return false;
         }
@@ -925,6 +924,11 @@ impl Engine {
         // the child's completion could not find it to release the call
         // activity (same predicate as `resume_pinned_instances`).
         if self.has_live_resident_child(key) {
+            return None;
+        }
+        // #2145: same rule as `is_cold_spillable` — a stranded instance stays
+        // resident so the safety net sees it on every replica.
+        if self.is_stranded(key) {
             return None;
         }
 

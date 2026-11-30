@@ -1,0 +1,506 @@
+//! Rollout and recovery safety of the stranded-completion repair (#2145,
+//! follow-up of #2087 / https://github.com/nanobpm/nano-bpm/pull/2104).
+//!
+//! `Command::RecoverStrandedCompletions` changes durable state that Raft
+//! replicates and that the hot/cold tiers hold. These tests pin three
+//! properties the per-instance unit tests in `engine/tests/call_activity.rs`
+//! do not:
+//!
+//! 1. **Mixed-version, multi-replica convergence** — replicas replay the same
+//!    command log through the determinism harness (`examples/determinism`
+//!    runner, the same code the determinism CI and its previous-release cell
+//!    run). While a previous-release member is present the leader never
+//!    proposes the repair (`FEATURE_STRANDED_COMPLETION_RECOVERY` gate), so a
+//!    previous-release replica and current replicas apply an identical log and
+//!    must agree byte for byte; once every member is current the repair is
+//!    proposed and every replica — whatever its restart history or cache
+//!    residency — converges to the same state.
+//! 2. **Legacy output preservation** — the repair emits only event variants
+//!    the previous release already decodes, and the state (variables included)
+//!    it leaves is exactly what the healthy, never-stranded run produces. A
+//!    legacy reader therefore sees the same output it would have seen had the
+//!    completion never been lost: no upgrade boundary is needed.
+//! 3. **Eviction independence** — completed-instance eviction and cold spill,
+//!    forced before and after the repair, never change its outcome.
+
+#![cfg(feature = "serde")]
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "non-production target (integration tests / examples)"
+)]
+
+#[path = "../examples/determinism/runner.rs"]
+#[allow(dead_code)]
+mod runner;
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nanobpmn_engine_core::{
+    Command, Engine, Event, InstanceSnapshot, Key, ProcessBuilder, ProcessDefinition,
+    ProcessInstanceState, Value,
+};
+
+fn child_model() -> ProcessDefinition {
+    ProcessBuilder::new("ic")
+        .start_event("s")
+        .service_task("work", "work")
+        .end_event("ic_end")
+        .connect("s", "work")
+        .connect("work", "ic_end")
+        .build()
+        .unwrap()
+}
+
+fn parent_model(propagate_child_output: bool) -> ProcessDefinition {
+    ProcessBuilder::new("feature")
+        .start_event("start")
+        .call_activity_with_propagation("implement", "ic", true, propagate_child_output)
+        .service_task("after", "after-job")
+        .end_event("end")
+        .connect("start", "implement")
+        .connect("implement", "after")
+        .connect("after", "end")
+        .build()
+        .unwrap()
+}
+
+/// Where the child's completion cascade was cut (#2087's two stranded shapes).
+#[derive(Clone, Copy, Debug)]
+enum Cut {
+    /// The child's token rests on its plain end event.
+    ChildOnEndEvent,
+    /// The child completed but never released its parent's call activity.
+    ChildCompletedParentParked,
+    /// Nothing lost: the healthy reference run.
+    None,
+}
+
+/// Every repairable stranded shape, with whether the call activity consumes
+/// the child's output. A completed child has already dropped its variables,
+/// so the lost release is only repairable when the parent consumes none of
+/// them (#2145, see `a_lost_release_that_would_drop_child_output_fails_closed`).
+const CUTS: [(Cut, bool); 2] = [
+    (Cut::ChildOnEndEvent, true),
+    (Cut::ChildCompletedParentParked, false),
+];
+
+struct History {
+    events: Vec<Event>,
+    child: Key,
+    parent: Key,
+}
+
+/// Runs the parent/child pair until the child's job completes, keeping the
+/// completion's events only up to `cut`. The parent already holds a
+/// `result` the child's output overwrites, so the release REPLACES output.
+fn history(cut: Cut, propagate_child_output: bool) -> History {
+    let mut engine = Engine::new();
+    let mut events = Vec::new();
+    events.extend(
+        engine
+            .apply_command(Command::DeployProcess(child_model()))
+            .unwrap(),
+    );
+    events.extend(
+        engine
+            .apply_command(Command::DeployProcess(parent_model(propagate_child_output)))
+            .unwrap(),
+    );
+    let created = engine
+        .apply_command(Command::create_instance_with(
+            "feature",
+            BTreeMap::from([("result".to_string(), Value::Str("legacy".into()))]),
+        ))
+        .unwrap();
+    let key_of = |pid: &str| {
+        created
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessInstanceCreated {
+                    instance_key,
+                    process_id,
+                    ..
+                } if process_id == pid => Some(*instance_key),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let (child, parent) = (key_of("ic"), key_of("feature"));
+    events.extend(created);
+    events.extend(
+        engine
+            .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+            .unwrap(),
+    );
+    let job = events
+        .iter()
+        .find_map(|e| match e {
+            Event::JobCreated {
+                job_key, job_type, ..
+            } if job_type == "work" => Some(*job_key),
+            _ => None,
+        })
+        .unwrap();
+    let tail = engine
+        .apply_command(Command::complete_job_with(
+            job,
+            BTreeMap::from([("result".to_string(), Value::Int(42))]),
+        ))
+        .unwrap();
+    let keep = match cut {
+        Cut::None => tail.len(),
+        Cut::ChildOnEndEvent => {
+            1 + tail
+                .iter()
+                .position(|e| {
+                    matches!(e, Event::ElementActivated { instance_key, element_id, .. }
+                        if *instance_key == child && element_id == "ic_end")
+                })
+                .unwrap()
+        }
+        Cut::ChildCompletedParentParked => {
+            1 + tail
+                .iter()
+                .position(|e| {
+                    matches!(e, Event::ProcessInstanceCompleted { instance_key }
+                        if *instance_key == child)
+                })
+                .unwrap()
+        }
+    };
+    events.extend(tail.into_iter().take(keep));
+    History {
+        events,
+        child,
+        parent,
+    }
+}
+
+fn replica(h: &History) -> Engine {
+    let mut engine = Engine::new();
+    engine.apply_replayed_events(h.events.clone());
+    engine
+}
+
+fn parent_released(engine: &Engine, parent: Key) -> bool {
+    engine
+        .pending_jobs()
+        .iter()
+        .any(|j| j.job_type == "after-job" && j.instance_key == parent)
+}
+
+fn recover(engine: &mut Engine) -> Vec<Event> {
+    let candidates = engine.stranded_completion_candidates();
+    engine
+        .apply_command(Command::RecoverStrandedCompletions {
+            instance_keys: candidates,
+        })
+        .unwrap()
+}
+
+fn state_json(engine: &Engine) -> serde_json::Value {
+    serde_json::to_value(engine.snapshot()).unwrap()
+}
+
+// ---- 3. eviction independence ---------------------------------------------
+
+/// Forces every eviction the host can run between commands: completed
+/// instances are evicted and every spillable instance is lifted to cold.
+/// Returns the cold snapshots so the host can page them back in.
+fn force_eviction(engine: &mut Engine) -> Vec<InstanceSnapshot> {
+    engine.evict_completed();
+    let spillable = engine.cold_spillable_instances(usize::MAX);
+    spillable
+        .into_iter()
+        .filter_map(|k| engine.snapshot_instance(k))
+        .collect()
+}
+
+#[test]
+fn repair_is_independent_of_eviction_before_it() {
+    for (cut, propagate) in CUTS {
+        let h = history(cut, propagate);
+        let mut reference = replica(&h);
+        recover(&mut reference);
+        assert!(parent_released(&reference, h.parent), "{cut:?}");
+
+        let mut evicted = replica(&h);
+        let cold = force_eviction(&mut evicted);
+        // Whatever eviction did, the stranded instance is still detected...
+        assert_eq!(
+            evicted.stranded_completion_candidates(),
+            vec![h.child],
+            "{cut:?}: eviction hid the stranded child from the safety net"
+        );
+        // ...and the host pages any cold tree back in before apply.
+        for snapshot in cold {
+            evicted.rehydrate_instance(snapshot);
+        }
+        recover(&mut evicted);
+        assert!(parent_released(&evicted, h.parent), "{cut:?}");
+        assert!(evicted.is_completed(h.child), "{cut:?}");
+        assert_eq!(state_json(&evicted), state_json(&reference), "{cut:?}");
+    }
+}
+
+#[test]
+fn repair_is_independent_of_eviction_after_it() {
+    for (cut, propagate) in CUTS {
+        let h = history(cut, propagate);
+        let mut engine = replica(&h);
+        recover(&mut engine);
+        // Evicting right after the repair cannot undo it, and nothing is
+        // re-detected (no double release on a later scan).
+        let cold = force_eviction(&mut engine);
+        assert!(
+            engine.stranded_completion_candidates().is_empty(),
+            "{cut:?}"
+        );
+        for snapshot in cold {
+            engine.rehydrate_instance(snapshot);
+        }
+        assert!(
+            engine.stranded_completion_candidates().is_empty(),
+            "{cut:?}"
+        );
+        assert!(parent_released(&engine, h.parent), "{cut:?}");
+        // A replayed repair after eviction is a no-op.
+        let again = engine
+            .apply_command(Command::RecoverStrandedCompletions {
+                instance_keys: vec![h.child, h.parent],
+            })
+            .unwrap();
+        assert!(again.is_empty(), "{cut:?}: {again:?}");
+    }
+}
+
+/// The completed child of a still-parked parent is the only record of the
+/// lost release: no eviction path may drop it (or spill its parent) until
+/// the parent's call activity is released.
+#[test]
+fn a_completed_child_awaiting_release_survives_every_eviction_path() {
+    let h = history(Cut::ChildCompletedParentParked, false);
+    let mut engine = replica(&h);
+    assert!(!engine.evict_instance(h.child));
+    assert_eq!(engine.evict_instances(&[h.child]), 0);
+    assert!(engine.retire_instances(&[h.child]).is_empty());
+    assert!(engine.retire_below(Key::MAX, usize::MAX).is_empty());
+    assert_eq!(engine.evict_completed(), 0);
+    assert!(engine.snapshot_instance(h.parent).is_none());
+    assert_eq!(
+        engine.instance(h.child).map(|i| i.state),
+        Some(ProcessInstanceState::Completed)
+    );
+    // Once released, the child is ordinary history again.
+    recover(&mut engine);
+    assert!(engine.evict_instance(h.child));
+}
+
+// ---- 1. mixed-version, multi-replica convergence ---------------------------
+
+/// The command log a leader writes for the scenario: ordinary traffic, then
+/// (only when every member supports it) the repair the leader's scan found.
+fn leader_log(h: &History, all_members_current: bool) -> String {
+    let mut leader = replica(h);
+    let mut lines = vec![
+        (
+            1_000u64,
+            Command::create_instance_with(
+                "feature",
+                BTreeMap::from([("result".to_string(), Value::Str("other".into()))]),
+            ),
+        ),
+        (2_000, Command::activate_jobs("work", "w", 1, 60_000, 2_000)),
+    ];
+    if all_members_current {
+        for (now, c) in &lines {
+            leader.apply_command_at(c.clone(), *now).unwrap();
+        }
+        let stranded = leader.stranded_completion_candidates();
+        assert_eq!(stranded, vec![h.child]);
+        lines.push((
+            3_000,
+            Command::RecoverStrandedCompletions {
+                instance_keys: stranded,
+            },
+        ));
+    }
+    let mut out = String::new();
+    for (now, command) in lines {
+        out.push_str(&serde_json::json!({ "now": now, "command": command }).to_string());
+        out.push('\n');
+    }
+    out
+}
+
+/// One replica's run of `log` through the determinism harness. `restart`
+/// splits the run with a snapshot restart; `evict` forces cache eviction
+/// before the log (the host pages cold trees back before the repair).
+fn replica_run(h: &History, log: &str, restart: bool, evict: bool) -> String {
+    let mut engine = replica(h);
+    if evict {
+        for snapshot in force_eviction(&mut engine) {
+            engine.rehydrate_instance(snapshot);
+        }
+    }
+    let entries = runner::read_corpus(log.as_bytes()).unwrap();
+    let opts = runner::RunOptions {
+        state_every: 1,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    if restart {
+        let first = runner::RunOptions {
+            stop_after: Some(1),
+            state_every: opts.state_every,
+            ..Default::default()
+        };
+        runner::run(
+            &mut engine,
+            runner::read_corpus(log.as_bytes()).unwrap(),
+            &first,
+            &mut out,
+        )
+        .unwrap();
+        let mut resumed = runner::load_snapshot(&runner::save_snapshot(&engine).unwrap()).unwrap();
+        let rest = runner::RunOptions {
+            start_at: 1,
+            ..opts
+        };
+        runner::run(&mut resumed, entries, &rest, &mut out).unwrap();
+    } else {
+        runner::run(&mut engine, entries, &opts, &mut out).unwrap();
+    }
+    String::from_utf8(out).unwrap()
+}
+
+#[test]
+fn mixed_version_replicas_converge_before_and_after_the_rollout() {
+    for (cut, propagate) in CUTS {
+        let h = history(cut, propagate);
+
+        // Mixed version: a previous-release member blocks the proposal, so
+        // the log holds no repair. The previous release decodes every entry
+        // (it carries no new variant) and every replica agrees.
+        let mixed = leader_log(&h, false);
+        assert!(!mixed.contains("RecoverStrandedCompletions"));
+        let previous_release = replica_run(&h, &mixed, false, false);
+        assert!(
+            !previous_release.contains("undecodable"),
+            "{previous_release}"
+        );
+        for (restart, evict) in [(false, false), (true, false), (false, true), (true, true)] {
+            assert_eq!(
+                replica_run(&h, &mixed, restart, evict),
+                previous_release,
+                "{cut:?}: mixed-version replica (restart={restart}, evict={evict}) diverged"
+            );
+        }
+
+        // Every member current: the repair is proposed and every replica —
+        // whatever its restart history or residency — converges.
+        let upgraded = leader_log(&h, true);
+        let reference = replica_run(&h, &upgraded, false, false);
+        assert!(
+            reference.contains("ProcessInstanceCompleted")
+                || reference.contains("ElementCompleted")
+        );
+        for (restart, evict) in [(true, false), (false, true), (true, true)] {
+            assert_eq!(
+                replica_run(&h, &upgraded, restart, evict),
+                reference,
+                "{cut:?}: upgraded replica (restart={restart}, evict={evict}) diverged"
+            );
+        }
+    }
+}
+
+// ---- 2. legacy output preservation -----------------------------------------
+
+/// Event variant names in a golden fixture (`{"Variant": …}` objects).
+fn golden_event_variants(file: &str) -> BTreeSet<String> {
+    let path = format!(
+        "{}/tests/fixtures/golden/{file}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = std::fs::read_to_string(&path).unwrap();
+    let mut out = BTreeSet::new();
+    let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    fn walk(v: &serde_json::Value, out: &mut BTreeSet<String>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                for (k, v) in m {
+                    if k.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                        out.insert(k.clone());
+                    }
+                    walk(v, out);
+                }
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|v| walk(v, out)),
+            _ => {}
+        }
+    }
+    walk(&value, &mut out);
+    out
+}
+
+fn variant_of(event: &Event) -> String {
+    match serde_json::to_value(event).unwrap() {
+        serde_json::Value::Object(m) => m.keys().next().unwrap().clone(),
+        serde_json::Value::String(s) => s,
+        other => panic!("unexpected event shape {other}"),
+    }
+}
+
+#[test]
+fn repair_output_matches_the_healthy_run_in_legacy_vocabulary() {
+    // Event variants that predate the repair (#2087 added no event variant).
+    let legacy = golden_event_variants("event_corpus.v4.json");
+    for (cut, propagate) in CUTS {
+        let h = history(cut, propagate);
+        let healthy = replica(&history(Cut::None, propagate));
+        let mut repaired = replica(&h);
+        let events = recover(&mut repaired);
+        assert!(!events.is_empty(), "{cut:?}");
+        for event in &events {
+            let variant = variant_of(event);
+            assert!(
+                legacy.contains(&variant),
+                "{cut:?}: repair emitted {variant}, unknown to legacy readers"
+            );
+            // A legacy reader decodes it through the replay decoder.
+            let json = serde_json::to_string(event).unwrap();
+            nanobpmn_engine_core::decode_event_json(&json).unwrap();
+        }
+        // The output the release overwrites (`result`) and everything else
+        // ends up exactly as the never-stranded run left it.
+        assert_eq!(state_json(&repaired), state_json(&healthy), "{cut:?}");
+    }
+}
+
+/// The legacy lost-release shape under a call activity that consumes the
+/// child's output: the child's variables were dropped when it completed, so a
+/// replayed release would let the parent continue with the stale value the
+/// child's output should have replaced. The net fails closed — it never
+/// silently rewrites legacy output — and eviction still keeps the evidence.
+#[test]
+fn a_lost_release_that_would_drop_child_output_fails_closed() {
+    let h = history(Cut::ChildCompletedParentParked, true);
+    let mut engine = replica(&h);
+    assert!(engine.stranded_completion_candidates().is_empty());
+    let events = engine
+        .apply_command(Command::RecoverStrandedCompletions {
+            instance_keys: vec![h.child],
+        })
+        .unwrap();
+    assert!(events.is_empty(), "{events:?}");
+    assert!(!parent_released(&engine, h.parent));
+    force_eviction(&mut engine);
+    assert_eq!(
+        engine.instance(h.child).map(|i| i.state),
+        Some(ProcessInstanceState::Completed),
+        "the parked parent's only release record was evicted"
+    );
+    assert!(engine.instance(h.parent).is_some(), "parent spilled away");
+}

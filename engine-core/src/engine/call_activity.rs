@@ -118,6 +118,10 @@ impl Engine {
     /// parent is parked on its call activity waiting for the child's
     /// completion to release it, and that release looks the parent up in
     /// RESIDENT state — so it must never be cold-spilled while the child runs.
+    ///
+    /// A completed child still awaiting its release (#2145, see
+    /// [`Self::child_awaits_release`]) counts too: the stranded-completion
+    /// safety net releases the parent through the same resident lookup.
     pub(super) fn has_live_resident_child(&self, instance_key: Key) -> bool {
         self.state
             .children_by_parent
@@ -129,6 +133,29 @@ impl Engine {
                     .instances
                     .get(child)
                     .is_some_and(Self::is_live_child)
+                    || self.child_awaits_release(*child)
+            })
+    }
+
+    /// Whether `child_key` is a COMPLETED call-activity child whose resident
+    /// parent is still active on the call activity that spawned it — the
+    /// lost-release shape (#2087). A healthy completion releases the parent in
+    /// the same command, so between commands this holds only for a stranded
+    /// child. Such a child is the only record the safety net can replay the
+    /// release from, so eviction keeps it (and its parent) resident (#2145).
+    pub(super) fn child_awaits_release(&self, child_key: Key) -> bool {
+        let Some(child) = self.state.instances.get(&child_key) else {
+            return false;
+        };
+        let (Some(parent), Some(call_eik)) = (
+            child.parent_process_instance_key,
+            child.parent_element_instance_key,
+        ) else {
+            return false;
+        };
+        child.state == ProcessInstanceState::Completed
+            && self.state.instances.get(&parent).is_some_and(|p| {
+                p.state == ProcessInstanceState::Active && p.active.contains_key(&call_eik)
             })
     }
 

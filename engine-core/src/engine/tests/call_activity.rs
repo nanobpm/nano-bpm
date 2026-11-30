@@ -2395,9 +2395,11 @@ mod stranded_completion_net {
             .connect("work", "ic_end")
             .build()
             .unwrap();
+        // Consumes no child output, so a lost release is repairable even
+        // after the completed child dropped its variables (#2145).
         let parent = ProcessBuilder::new("feature")
             .start_event("start")
-            .call_activity("implement", "ic")
+            .call_activity_with_propagation("implement", "ic", true, false)
             .service_task("after", "after-job")
             .end_event("end")
             .connect("start", "implement")

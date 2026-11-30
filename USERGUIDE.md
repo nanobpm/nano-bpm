@@ -705,6 +705,28 @@ The mixed-binary upgrade harness (`scripts/upgrade-harness.sh run <dir>`, nightl
 workflow `upgrade-harness-nightly.yml`) checks this contract with a real 3-node
 cluster that mixes the previous release and the current build.
 
+#### Stranded-completion repair during an upgrade
+
+The automatic repair of call-activity children stuck at their end event
+(`stranded-completion-recovery-v1`, #2087) is safe to roll:
+
+- **Mixed versions.** The leader proposes the repair only once every member
+  advertises `stranded-completion-recovery-v1`, so an older member never
+  receives it. Until then the stuck instances stay stuck on every replica.
+- **No upgrade boundary.** The repair writes only event types the previous
+  release already reads (element and instance completion, variable updates,
+  job creation). It leaves the same state, variables included, that a
+  completion that was never lost would have left. Exporters and read models
+  need no change.
+- **Output is never silently replaced.** When a child had already completed
+  but never released its parent, the child's variables are gone. If the call
+  activity propagates child variables or has output mappings, the repair
+  leaves the parent waiting on the call activity rather than continuing it
+  with stale values. Resolve such an instance by hand.
+- **Cache eviction.** A stranded instance, and a completed child still waiting
+  to release its parent, are never evicted or spilled to cold storage, so
+  every replica finds and repairs the same instances.
+
 ## Tune durability and performance
 
 Single-node defaults are tuned for correctness and need no thought: one partition,

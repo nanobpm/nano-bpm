@@ -59,17 +59,49 @@ impl Engine {
                     // A call activity with execution listeners may be mid-chain
                     // with no pending job (a cut between listeners); releasing
                     // it would restart the chain. Fail closed (#2104).
+                    //
+                    // #2145: a call activity that consumes the child's output
+                    // must not be released either — the completed child's
+                    // variables are gone, so the release would silently keep
+                    // the parent's stale values instead of the child's. Fail
+                    // closed; the healthy path (and the end-event replay above,
+                    // where the child still holds its variables) is unaffected.
                     facts.parent_call_owns_work = self.element_owns_pending_work(parent, call_eik)
                         || self.state.instances.get(&parent).is_some_and(|p| {
-                            p.active
-                                .get(&call_eik)
-                                .is_some_and(|id| self.has_execution_listeners(parent, id))
+                            p.active.get(&call_eik).is_some_and(|id| {
+                                self.has_execution_listeners(parent, id)
+                                    || self.call_consumes_child_output(parent, id)
+                            })
                         });
                 }
             }
             Lifecycle::Other => {}
         }
         stranded_completion::decide(facts)
+    }
+
+    /// Whether the stranded-completion safety net would repair `instance_key`
+    /// (#2145: such an instance is kept resident by eviction and cold spill).
+    pub(super) fn is_stranded(&self, instance_key: Key) -> bool {
+        self.stranded_completion_repair(instance_key) != Repair::None
+    }
+
+    /// Whether the call activity `element_id` of `instance_key` consumes its
+    /// child's variables on release (propagation or output mappings). A
+    /// completed child's variables are dropped at `ProcessInstanceCompleted`
+    /// (ADR 0012), so a release replayed later would silently lose that
+    /// output — the parent would continue with the values the child should
+    /// have REPLACED (#2145). Unknown definitions count as consuming.
+    fn call_consumes_child_output(&self, instance_key: Key, element_id: &str) -> bool {
+        self.process_of_instance(instance_key)
+            .and_then(|p| p.element(element_id))
+            .is_none_or(|e| match &e.kind {
+                ElementKind::CallActivity {
+                    propagate_all_child_variables,
+                    ..
+                } => *propagate_all_child_variables || !e.io.outputs.is_empty(),
+                _ => true,
+            })
     }
 
     /// Whether the token on `element_id` is a *plain* end event that the net
