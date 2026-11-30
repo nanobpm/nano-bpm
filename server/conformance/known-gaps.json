@@ -1,4 +1,23 @@
 {
+  "deploy-and-read-resources/evaluate-decision": {
+    "issue": "https://github.com/nanobpm/nano-bpm/issues/2163",
+    "diffs": [
+      "/decisionDefinitionId: server \"conformance-tier\", wasm <absent>",
+      "/decisionDefinitionKey: server \"<volatile:string>\", wasm <absent>",
+      "/decisionDefinitionName: server \"Conformance tier\", wasm <absent>",
+      "/decisionDefinitionVersion: server 1, wasm <absent>",
+      "/decisionId: server <absent>, wasm \"conformance-tier\"",
+      "/decisionInstanceKey: server \"<volatile:string>\", wasm <absent>",
+      "/decisionKey: server <absent>, wasm \"<volatile:string>\"",
+      "/decisionRequirementsId: server \"conformance-decision-defs\", wasm <absent>",
+      "/decisionRequirementsKey: server \"<volatile:string>\", wasm <absent>",
+      "/evaluatedDecisions: server [{\"decisionDefinitionId\":\"conformance-tier\",\"decisionDefinitionKey\":\"<volatile:string>\",\"decisionDefinitionName\":\"Conformance tier\",\"decisionDefinitionType\":\"DECISION_TABLE\",\"decisionDefinitionVersion\":1,\"decisionEvaluationInstanceKey\":\"<volatile:string>\",\"evaluatedInputs\":[{\"inputId\":\"amount-input\",\"inputName\":\"Amount\",\"inputValue\":\"150\"}],\"matchedRules\":[{\"evaluatedOutputs\":[{\"outputId\":\"tier-output\",\"outputName\":\"tier\",\"outputValue\":\"\\\"gold\\\"\",\"ruleId\":\"high\",\"ruleIndex\":1}],\"ruleId\":\"high\",\"ruleIndex\":1}],\"output\":\"\\\"gold\\\"\",\"tenantId\":\"<default>\"}], wasm <absent>",
+      "/failedDecisionDefinitionId: server null, wasm <absent>",
+      "/failureMessage: server null, wasm <absent>",
+      "/output: server \"\\\"gold\\\"\", wasm \"gold\"",
+      "/tenantId: server \"<default>\", wasm <absent>"
+    ]
+  },
   "errors/complete-unknown-job": {
     "issue": "https://github.com/nanobpm/nano-bpm/issues/1957",
     "diffs": [
