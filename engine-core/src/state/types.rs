@@ -3405,6 +3405,24 @@ impl State {
         candidates.iter().any(|id| index.owner_of(id).is_some())
     }
 
+    /// Active instances that have drained every token but carry no
+    /// `last_root_completed` evidence (#2165). A snapshot written before
+    /// format version 5 never recorded that evidence, so on such a snapshot
+    /// each of these is a stranded-completion candidate the net cannot judge;
+    /// the loader routes it to the replay migrator (#1071), which rebuilds the
+    /// evidence from the journal. Ascending.
+    pub fn drained_instances_lacking_root_completion(&self) -> Vec<Key> {
+        self.instances
+            .iter()
+            .filter(|(_, i)| {
+                i.state == ProcessInstanceState::Active
+                    && i.active.is_empty()
+                    && i.last_root_completed.is_none()
+            })
+            .map(|(k, _)| *k)
+            .collect()
+    }
+
     /// The legacy event-gateway state a loader must REFUSE (#2004, #2047
     /// review): once the `event-gateway-runtime-v1` latch is recorded, every
     /// instance that [`Self::is_legacy_event_gateway_blocker`] flags — any of

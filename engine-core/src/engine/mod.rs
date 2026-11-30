@@ -136,7 +136,13 @@ struct PendingCorrelationAck {
 /// which the loader refuses with a typed `LegacyEventGatewayRace` error naming
 /// the instances (settle or cancel them on the previous release first). See
 /// `docs/adr/0067-event-gateway-runtime-latch.md` for the replay contract.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
+/// Version `5` adds root-scope completion evidence
+/// (`ProcessInstance::last_root_completed`, #2165) that the stranded-completion
+/// net needs. The field is additive, but a pre-v5 snapshot holding a drained
+/// active instance (a candidate) lacks the evidence, so the loader refuses it
+/// with a typed, *migratable* `SnapshotLoadError` and the replay migrator
+/// (#1071) rebuilds it from the journal, keeping replicas convergent.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 5;
 /// A compact, serializable capture of an [`Engine`]: its materialized [`State`]
 /// plus the scalar generator and clock metadata required to resume operation
 /// identically. Produced by [`Engine::snapshot`] and consumed by

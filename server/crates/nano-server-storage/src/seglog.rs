@@ -1345,6 +1345,45 @@ pub enum SnapshotLoadError {
         /// The process instances carrying an armed legacy race (ascending).
         instance_keys: Vec<u64>,
     },
+    /// A snapshot written before format version 5 holds drained active
+    /// instances (stranded-completion candidates, #2165) but predates the
+    /// root-scope completion evidence the net needs to judge them. MIGRATABLE:
+    /// recovery replays the journal (#1071), which rebuilds the evidence.
+    MissingRootCompletionEvidence {
+        /// The snapshot's on-disk `format_version` (below 5).
+        found: u32,
+        /// The drained instances lacking evidence (ascending).
+        instance_keys: Vec<u64>,
+    },
+}
+
+/// The first format version that records root-scope completion evidence.
+const ROOT_COMPLETION_EVIDENCE_FORMAT_VERSION: u32 = 5;
+
+/// Routes a pre-v5 snapshot holding stranded-completion candidates to the
+/// replay migrator ([`SnapshotLoadError::MissingRootCompletionEvidence`],
+/// #2165). A v5+ snapshot, or a pre-v5 one with no candidate, passes.
+fn refuse_missing_root_completion_evidence<'a>(
+    version: u32,
+    snaps: impl IntoIterator<Item = &'a EngineSnapshot>,
+) -> Result<(), SnapshotLoadError> {
+    if version >= ROOT_COMPLETION_EVIDENCE_FORMAT_VERSION {
+        return Ok(());
+    }
+    let mut instance_keys: Vec<u64> = snaps
+        .into_iter()
+        .flat_map(|s| s.state.drained_instances_lacking_root_completion())
+        .collect();
+    instance_keys.sort_unstable();
+    instance_keys.dedup();
+    if instance_keys.is_empty() {
+        Ok(())
+    } else {
+        Err(SnapshotLoadError::MissingRootCompletionEvidence {
+            found: version,
+            instance_keys,
+        })
+    }
 }
 
 /// Refuses engine state that has recorded the `event-gateway-runtime-v1`
@@ -1419,6 +1458,16 @@ impl std::fmt::Display for SnapshotLoadError {
                  represent; let them settle (or cancel them) on the previous release before \
                  upgrading (fail-closed, no migration)",
                 SNAPSHOT_FORMAT_VERSION
+            ),
+            SnapshotLoadError::MissingRootCompletionEvidence {
+                found,
+                instance_keys,
+            } => write!(
+                f,
+                "snapshot format version {found} predates root-completion evidence (v{}) \
+                 and holds drained process instances {instance_keys:?}; rebuilding by \
+                 journal replay",
+                ROOT_COMPLETION_EVIDENCE_FORMAT_VERSION
             ),
         }
     }
@@ -1818,6 +1867,7 @@ fn load_latest_snapshot_based(
             reason: "streaming snapshot had no control frame".to_string(),
         })?;
         refuse_legacy_event_gateway_races([&engine])?;
+        refuse_missing_root_completion_evidence(version, [&engine])?;
         return Ok(Some((engine, covered, base_id)));
     }
     // Legacy monolithic framing (v0 headerless, v1, v2).
@@ -1829,6 +1879,7 @@ fn load_latest_snapshot_based(
             reason: format!("snapshot payload deserialize failed: {e}"),
         })?;
     refuse_legacy_event_gateway_races([&snap.engine])?;
+    refuse_missing_root_completion_evidence(header.format_version, [&snap.engine])?;
     Ok(Some((snap.engine, snap.covered_events, snap.base_id)))
 }
 
@@ -3050,6 +3101,7 @@ fn load_multi_snapshot_based(dir: &Path) -> io::Result<Option<(MultiEngines, Mul
                 }
             })?;
         refuse_legacy_event_gateway_races(map.values().map(|(_, s)| s))?;
+        refuse_missing_root_completion_evidence(version, map.values().map(|(_, s)| s))?;
         let bases = map
             .iter()
             .map(|(p, (covered, _))| (*p, (*covered, ids.get(p).copied())))
@@ -3065,6 +3117,10 @@ fn load_multi_snapshot_based(dir: &Path) -> io::Result<Option<(MultiEngines, Mul
             reason: format!("multi-snapshot payload deserialize failed: {e}"),
         })?;
     refuse_legacy_event_gateway_races(snap.entries.iter().map(|e| &e.engine))?;
+    refuse_missing_root_completion_evidence(
+        header.format_version,
+        snap.entries.iter().map(|e| &e.engine),
+    )?;
     let bases = snap
         .entries
         .iter()
@@ -7195,6 +7251,57 @@ mod tests {
             assert!(load_latest_snapshot(&dir).expect("loads").is_some());
             let (reopened, _) = crate::journal::Journal::open_segmented(&dir).expect("recovers");
             assert!(reopened.instance(key).is_some());
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #2165: a pre-v5 snapshot holding a drained active instance (a
+    /// stranded-completion candidate without root-completion evidence) is
+    /// refused with the typed, MIGRATABLE `MissingRootCompletionEvidence`, and
+    /// recovery rebuilds it by journal replay. The same state at v5 loads.
+    #[test]
+    fn pre_v5_snapshot_with_drained_instance_routes_to_replay() {
+        for version in [3, 4, SNAPSHOT_FORMAT_VERSION] {
+            let dir = temp_dir("pre-v5-drained");
+            let (mut journal, _) =
+                crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+            let _ = journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+            let key = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap()
+                .iter()
+                .find_map(|e| e.instance_key())
+                .unwrap();
+            let (mut snap, covered) = journal.snapshot_and_rotate().expect("snapshot");
+            drop(journal);
+            let inst = snap.state.instances.get_mut(&key).expect("instance");
+            inst.active.clear();
+            inst.last_root_completed = None;
+            write_snapshot(&dir, snap, covered).expect("write snapshot");
+            set_snapshot_header_version(&snap_path(&dir, covered), version);
+
+            if version < ROOT_COMPLETION_EVIDENCE_FORMAT_VERSION {
+                let err = load_latest_snapshot(&dir).expect_err("pre-v5 candidate refused");
+                match typed_err(&err) {
+                    SnapshotLoadError::MissingRootCompletionEvidence {
+                        found,
+                        instance_keys,
+                    } => {
+                        assert_eq!(*found, version);
+                        assert_eq!(instance_keys, &vec![key]);
+                    }
+                    other => panic!("expected MissingRootCompletionEvidence, got {other:?}"),
+                }
+                assert!(!is_unmigratable_snapshot_error(&err));
+                let (reopened, _) =
+                    crate::journal::Journal::open_segmented(&dir).expect("replay recovers");
+                // Replay rebuilt the real (undrained) instance from the journal.
+                assert!(!reopened.instance(key).expect("instance").active.is_empty());
+            } else {
+                assert!(load_latest_snapshot(&dir).expect("v5 loads").is_some());
+            }
             let _ = fs::remove_dir_all(&dir);
         }
     }
