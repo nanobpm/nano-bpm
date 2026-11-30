@@ -136,7 +136,13 @@ struct PendingCorrelationAck {
 /// which the loader refuses with a typed `LegacyEventGatewayRace` error naming
 /// the instances (settle or cancel them on the previous release first). See
 /// `docs/adr/0067-event-gateway-runtime-latch.md` for the replay contract.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 4;
+/// Version `5` adds root-scope completion evidence
+/// (`ProcessInstance::last_root_completed`, #2165) that the stranded-completion
+/// net needs. The field is additive, but a pre-v5 snapshot holding a drained
+/// active instance (a candidate) lacks the evidence, so the loader refuses it
+/// with a typed, *migratable* `SnapshotLoadError` and the replay migrator
+/// (#1071) rebuilds it from the journal, keeping replicas convergent.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 5;
 /// A compact, serializable capture of an [`Engine`]: its materialized [`State`]
 /// plus the scalar generator and clock metadata required to resume operation
 /// identically. Produced by [`Engine::snapshot`] and consumed by
@@ -7443,6 +7449,7 @@ impl Engine {
                 call_releases,
             } => {
                 self.process_recover_stranded_completions(
+                    &mut log,
                     &mut queue,
                     &instance_keys,
                     &call_releases,
@@ -19655,20 +19662,30 @@ impl Engine {
 
         let mut followups = Vec::new();
         for instance_key in finished {
-            // A completing call-activity child releases its parent's parked token.
-            // Captured before `ProcessInstanceCompleted` drops the child's
-            // variables so the call activity's output mappings still see them.
-            if let Some(step) = self.call_activity_completion_step(instance_key) {
+            if let Some(step) = self.finish_instance(instance_key, log) {
                 followups.push(step);
             }
-            // The process scope completes: disarm its event sub-process
-            // start-event triggers (#1555).
-            for event in self.disarm_event_subprocess_events(instance_key, 0) {
-                self.emit(log, event);
-            }
-            self.emit(log, Event::ProcessInstanceCompleted { instance_key });
         }
         followups
+    }
+
+    /// Completes the drained `instance_key`: disarms its process-level event
+    /// sub-process triggers and emits `ProcessInstanceCompleted`. Returns the
+    /// step that releases a calling parent, if any. The single completion path
+    /// shared by the post-command sweep and the stranded-completion net
+    /// (#2165).
+    fn finish_instance(&mut self, instance_key: Key, log: &mut Vec<Event>) -> Option<Step> {
+        // A completing call-activity child releases its parent's parked token.
+        // Captured before `ProcessInstanceCompleted` drops the child's
+        // variables so the call activity's output mappings still see them.
+        let step = self.call_activity_completion_step(instance_key);
+        // The process scope completes: disarm its event sub-process
+        // start-event triggers (#1555).
+        for event in self.disarm_event_subprocess_events(instance_key, 0) {
+            self.emit(log, event);
+        }
+        self.emit(log, Event::ProcessInstanceCompleted { instance_key });
+        step
     }
 
     /// Re-attempts the child-process spawn for a `callActivity` ad-hoc tool
@@ -20991,6 +21008,7 @@ mod decompose_scaling {
                 activating: Default::default(),
                 gateway_routes: BTreeMap::new(),
                 races: BTreeMap::new(),
+                last_root_completed: None,
                 gateway_subscriptions: BTreeMap::new(),
                 gateway_triggers: BTreeMap::new(),
                 latched_activations: Default::default(),

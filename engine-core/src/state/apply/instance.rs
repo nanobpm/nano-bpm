@@ -145,6 +145,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 activating: Default::default(),
                 gateway_routes: BTreeMap::new(),
                 races: BTreeMap::new(),
+                last_root_completed: None,
                 gateway_subscriptions: BTreeMap::new(),
                 gateway_triggers: BTreeMap::new(),
                 latched_activations: Default::default(),
@@ -401,6 +402,8 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 // ahead of this record — see `complete_terminate_end`).
                 instance.active.clear();
                 instance.scopes.clear();
+                // #2165: only a live instance can be stranded after its end.
+                instance.last_root_completed = None;
                 instance.parked_joins.clear();
                 instance.activating.clear();
                 instance.multi_instances.clear();
@@ -850,6 +853,8 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 instance.suspended_at = None;
                 instance.active.clear();
                 instance.scopes.clear();
+                // #2165: only a live instance can be stranded after its end.
+                instance.last_root_completed = None;
                 instance.parked_joins.clear();
                 instance.activating.clear();
                 instance.incidents.clear();

@@ -2379,6 +2379,7 @@ mod tests {
                 activating: Default::default(),
                 gateway_routes: BTreeMap::new(),
                 races: BTreeMap::new(),
+                last_root_completed: None,
                 gateway_subscriptions: BTreeMap::new(),
                 gateway_triggers: BTreeMap::new(),
                 latched_activations: Default::default(),

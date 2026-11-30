@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="conformance-decision-defs" name="Conformance decision" namespace="http://nanobpm.io/conformance">
+  <decision id="conformance-tier" name="Conformance tier">
+    <decisionTable id="tier-table" hitPolicy="FIRST">
+      <input id="amount-input" label="Amount">
+        <inputExpression id="amount-expr" typeRef="number"><text>amount</text></inputExpression>
+      </input>
+      <output id="tier-output" name="tier" typeRef="string" />
+      <rule id="high">
+        <inputEntry id="high-in"><text>&gt;= 100</text></inputEntry>
+        <outputEntry id="high-out"><text>"gold"</text></outputEntry>
+      </rule>
+      <rule id="low">
+        <inputEntry id="low-in"><text>-</text></inputEntry>
+        <outputEntry id="low-out"><text>"standard"</text></outputEntry>
+      </rule>
+    </decisionTable>
+  </decision>
+</definitions>

@@ -34,7 +34,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use axum::body::Body;
 use axum::http::{Method, Request};
-use nanobpmn_engine_wasm::{HOST_REJECTION_PREFIX, TestEngine};
+use nanobpmn_engine_wasm::{
+    HOST_REJECTION_PREFIX, POSITIONAL_JOB_ALIASES, POSITIONAL_JOB_HIDDEN, TestEngine,
+};
 use serde_json::{Value as J, json};
 use tower::ServiceExt;
 
@@ -70,96 +72,86 @@ fn known_gaps() -> BTreeMap<String, KnownGap> {
 
 /// `Surfaced` `TestEngine` methods with no scenario yet, each linked to the
 /// issue that adds one. May only shrink.
-const UNCOVERED_SURFACED_METHODS: &[(&str, &str)] = &[
+const UNCOVERED_SURFACED_METHODS: &[(&str, &str)] = &[];
+
+/// `Surfaced` `TestEngine` methods with no REST counterpart at all, so they
+/// cannot be cross-validated and are exempt from the coverage guard:
+///
+/// * `advanceTime` / `tickNow` drive the facade's virtual clock, which the
+///   server (wall clock) does not expose;
+/// * `completeAgentInstance` is the legacy embedded per-agent completion
+///   extension (`Command::CompleteAgentInstance`), not part of the Camunda REST
+///   contract — the spec has no operation for it (agents complete with their
+///   process instance).
+const WASM_ONLY_METHODS: &[&str] = &["advanceTime", "tickNow", "completeAgentInstance"];
+
+/// The `TestEngine` methods that surface each REST operation the scenarios
+/// use. The first is the default; a step whose operation several methods
+/// surface names the one it drives with `"js"` (e.g. `createDeployment` through
+/// `deployForm`), which must be listed here. The guard below requires every
+/// `Surfaced` method to be driven by some step or listed in
+/// [`UNCOVERED_SURFACED_METHODS`].
+const OP_TO_JS_METHOD: &[(&str, &[&str])] = &[
     (
-        "completeAgentInstance",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
+        "createDeployment",
+        &["deploy", "deployDecision", "deployForm", "deployResource"],
     ),
-    (
-        "createAgentInstance",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
-    ),
-    (
-        "deployDecision",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
-    ),
-    (
-        "deployForm",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
-    ),
-    (
-        "deployResource",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
-    ),
-    (
-        "evaluateDecision",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
-    ),
-    (
-        "getAgentInstance",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
-    ),
-    (
-        "getFormByKey",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
-    ),
-    (
-        "getResourceByKey",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
-    ),
-    ("migrate", "https://github.com/nanobpm/nano-bpm/issues/1958"),
-    ("modify", "https://github.com/nanobpm/nano-bpm/issues/1958"),
-    (
-        "resolveIncident",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
-    ),
+    ("createProcessInstance", &["createInstance"]),
+    ("activateJobs", &["activateJobs"]),
+    ("completeJob", &["completeJob"]),
+    ("failJob", &["failJob"]),
+    ("throwJobError", &["throwError"]),
+    ("updateJob", &["updateRetries", "updateTimeout"]),
+    ("correlateMessage", &["correlateMessage"]),
+    ("broadcastSignal", &["broadcastSignal"]),
+    ("createElementInstanceVariables", &["setVariables"]),
+    ("cancelProcessInstance", &["cancelInstance"]),
+    ("assignUserTask", &["assignUserTask"]),
+    ("unassignUserTask", &["unassignUserTask"]),
+    ("updateUserTask", &["updateUserTask"]),
+    ("completeUserTask", &["completeUserTask"]),
+    ("searchProcessInstances", &["searchProcessInstances"]),
+    ("searchUserTasks", &["searchUserTasks"]),
+    ("searchVariables", &["searchVariables"]),
+    ("searchIncidents", &["searchIncidents"]),
+    ("getFormByKey", &["getFormByKey"]),
+    ("getResource", &["getResourceByKey"]),
+    ("evaluateDecision", &["evaluateDecision"]),
+    ("resolveIncident", &["resolveIncident"]),
+    ("modifyProcessInstance", &["modify"]),
+    ("migrateProcessInstance", &["migrate"]),
+    ("createAgentInstance", &["createAgentInstance"]),
+    ("getAgentInstance", &["getAgentInstance"]),
+    ("updateAgentInstance", &["updateAgentInstance"]),
+    ("searchAgentInstances", &["searchAgentInstances"]),
     (
         "searchAgentInstanceHistory",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
-    ),
-    (
-        "searchAgentInstances",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
-    ),
-    (
-        "updateAgentInstance",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
-    ),
-    (
-        "updateTimeout",
-        "https://github.com/nanobpm/nano-bpm/issues/1958",
+        &["searchAgentInstanceHistory"],
     ),
 ];
 
-/// `Surfaced` `TestEngine` methods with no REST counterpart at all: they drive
-/// the facade's virtual clock, which the server (wall clock) does not expose.
-/// They cannot be cross-validated and are exempt from the coverage guard.
-const WASM_ONLY_METHODS: &[&str] = &["advanceTime", "tickNow"];
-
-/// The `TestEngine` method that surfaces each REST operation the scenarios use.
-/// The guard below requires every `Surfaced` method to appear here (through a
-/// scenario that uses the operation) or in [`UNCOVERED_SURFACED_METHODS`].
-const OP_TO_JS_METHOD: &[(&str, &str)] = &[
-    ("createDeployment", "deploy"),
-    ("createProcessInstance", "createInstance"),
-    ("activateJobs", "activateJobs"),
-    ("completeJob", "completeJob"),
-    ("failJob", "failJob"),
-    ("throwJobError", "throwError"),
-    ("updateJob", "updateRetries"),
-    ("correlateMessage", "correlateMessage"),
-    ("broadcastSignal", "broadcastSignal"),
-    ("createElementInstanceVariables", "setVariables"),
-    ("cancelProcessInstance", "cancelInstance"),
-    ("assignUserTask", "assignUserTask"),
-    ("unassignUserTask", "unassignUserTask"),
-    ("updateUserTask", "updateUserTask"),
-    ("completeUserTask", "completeUserTask"),
-    ("searchProcessInstances", "searchProcessInstances"),
-    ("searchUserTasks", "searchUserTasks"),
-    ("searchVariables", "searchVariables"),
-    ("searchIncidents", "searchIncidents"),
-];
+/// The `TestEngine` method a step drives: its `"js"` override, which must be
+/// one [`OP_TO_JS_METHOD`] lists for the operation, else the default.
+fn js_method(step: &Step) -> &'static str {
+    let methods = OP_TO_JS_METHOD
+        .iter()
+        .find(|(op, _)| *op == step.op)
+        .map(|(_, m)| *m)
+        .unwrap_or_else(|| panic!("OP_TO_JS_METHOD has no entry for `{}`", step.op));
+    match &step.js {
+        None => methods[0],
+        Some(js) => methods
+            .iter()
+            .copied()
+            .find(|m| m == js)
+            .unwrap_or_else(|| {
+                panic!(
+                    "step `{}`: `{js}` is not a TestEngine method for `{}` ({methods:?})",
+                    step.id, step.op
+                )
+            }),
+    }
+}
 
 // ---------------------------------------------------------------- fixtures --
 
@@ -172,6 +164,7 @@ struct Step {
     resources: Vec<String>,
     capture: BTreeMap<String, Vec<String>>,
     compare_body: bool,
+    js: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -238,6 +231,7 @@ fn scenarios() -> Vec<Scenario> {
                             })
                             .unwrap_or_default(),
                         compare_body: compare == "body",
+                        js: st.get("js").map(|v| str_of(v, "js")),
                     }
                 })
                 .collect(),
@@ -435,7 +429,7 @@ impl ServerSide {
                 .collect();
             return self.deploy(&files).await;
         }
-        if step.op.starts_with("search") {
+        if step.op.starts_with("search") || step.op.starts_with("get") {
             self.fence().await;
         }
         let (method, template) = self
@@ -478,11 +472,27 @@ fn vars_json(v: &J) -> String {
     }
 }
 
+/// An optional JSON argument: absent and JSON `null` both map to `None`,
+/// matching the server's absent-equals-null handling.
+fn opt_json(v: Option<&J>) -> Option<String> {
+    v.filter(|v| !v.is_null()).map(J::to_string)
+}
+
+/// An optional instruction list as the facade's JSON-array argument.
+fn list_json(v: &J) -> String {
+    if v.is_null() {
+        "[]".into()
+    } else {
+        v.to_string()
+    }
+}
+
 /// Run one step through the `TestEngine` method that surfaces the operation.
 /// A wasm-bindgen error (`JsValue`) cannot be materialised off-wasm32, so a
-/// rejection on the host surfaces as an `Err` or a panic; both are a
-/// status-less rejection — the bare-string error the facade throws carries no
-/// HTTP status or ProblemDetail.
+/// rejection on the host surfaces as an `Err` or a panic. A ProblemDetail
+/// rejection carries its `status`/`title` in the panic message
+/// ([`host_rejection`]); a bare-string one (a malformed positional argument)
+/// carries neither.
 fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) -> Outcome {
     let body = step
         .body
@@ -497,8 +507,13 @@ fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) 
         s(&substitute(&J::String(raw.clone()), vars))
     };
     let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, ()> {
-        let r = match step.op.as_str() {
-            "createDeployment" => {
+        let r = match js_method(step) {
+            "deployDecision" => eng.deploy_decision(&resource(&step.resources[0])),
+            "deployForm" => eng.deploy_form(&resource(&step.resources[0])),
+            "deployResource" => {
+                eng.deploy_resource(&step.resources[0], &resource(&step.resources[0]))
+            }
+            "deploy" => {
                 let mut last = Ok(String::new());
                 for name in &step.resources {
                     last = eng.deploy(&resource(name));
@@ -508,12 +523,14 @@ fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) 
                 }
                 last
             }
-            "createProcessInstance" => eng.create_instance(
+            "createInstance" => eng.create_instance(
                 &s(&body["processDefinitionId"]),
                 &vars_json(&body["variables"]),
                 body["processDefinitionVersion"]
                     .as_i64()
                     .and_then(|v| i32::try_from(v).ok()),
+                opt_json(body.get("tags")),
+                body["businessId"].as_str().map(str::to_string),
             ),
             "activateJobs" => eng.activate_jobs(
                 &s(&body["type"]),
@@ -523,7 +540,7 @@ fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) 
                     .unwrap_or(1),
                 body["timeout"].as_f64().unwrap_or(0.0),
                 body["worker"].as_str().unwrap_or("default"),
-                None,
+                body["withLease"].as_bool(),
             ),
             "completeJob" => {
                 eng.complete_job(&param("jobKey"), &vars_json(&body["variables"]), None)
@@ -536,14 +553,16 @@ fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) 
                     .unwrap_or(0),
                 &s(&body["errorMessage"]),
                 None,
+                body["retryBackOff"].as_f64(),
             ),
-            "throwJobError" => eng.throw_error(
+            "throwError" => eng.throw_error(
                 &param("jobKey"),
                 &s(&body["errorCode"]),
                 &s(&body["errorMessage"]),
                 None,
+                opt_json(body.get("variables")),
             ),
-            "updateJob" => eng.update_retries(
+            "updateRetries" => eng.update_retries(
                 &param("jobKey"),
                 body["changeset"]["retries"]
                     .as_i64()
@@ -559,12 +578,12 @@ fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) 
             "broadcastSignal" => {
                 eng.broadcast_signal(&s(&body["signalName"]), &vars_json(&body["variables"]))
             }
-            "createElementInstanceVariables" => eng.set_variables(
+            "setVariables" => eng.set_variables(
                 &param("elementInstanceKey"),
                 &vars_json(&body["variables"]),
                 body["local"].as_bool().unwrap_or(false),
             ),
-            "cancelProcessInstance" => eng.cancel_instance(&param("processInstanceKey")),
+            "cancelInstance" => eng.cancel_instance(&param("processInstanceKey")),
             "assignUserTask" => eng.assign_user_task(
                 &param("userTaskKey"),
                 &s(&body["assignee"]),
@@ -581,17 +600,129 @@ fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) 
             "searchUserTasks" => eng.search_user_tasks(&body.to_string()),
             "searchVariables" => eng.search_variables(&body.to_string(), None),
             "searchIncidents" => eng.search_incidents(&body.to_string()),
-            other => panic!("no TestEngine adapter for operation `{other}`"),
+            "updateTimeout" => eng.update_timeout(
+                &param("jobKey"),
+                body["changeset"]["timeout"].as_f64().unwrap_or(0.0),
+                None,
+            ),
+            "getFormByKey" => eng.get_form_by_key(&param("formKey")),
+            "getResourceByKey" => eng.get_resource_by_key(&param("resourceKey")),
+            "evaluateDecision" => eng.evaluate_decision(
+                &s(&body["decisionDefinitionId"]),
+                &vars_json(&body["variables"]),
+            ),
+            "resolveIncident" => eng.resolve_incident(&param("incidentKey")),
+            "modify" => eng.modify(
+                &param("processInstanceKey"),
+                &list_json(&body["activateInstructions"]),
+                &list_json(&body["terminateInstructions"]),
+            ),
+            "migrate" => eng.migrate(
+                &param("processInstanceKey"),
+                &s(&body["targetProcessDefinitionKey"]),
+                &list_json(&body["mappingInstructions"]),
+            ),
+            "createAgentInstance" => eng.create_agent_instance(&body.to_string()),
+            "getAgentInstance" => eng.get_agent_instance(&param("agentInstanceKey")),
+            "updateAgentInstance" => {
+                eng.update_agent_instance(&param("agentInstanceKey"), &body.to_string())
+            }
+            "searchAgentInstances" => eng.search_agent_instances(&body.to_string()),
+            "searchAgentInstanceHistory" => {
+                eng.search_agent_instance_history(&param("agentInstanceKey"), &body.to_string())
+            }
+            other => panic!("no TestEngine adapter for method `{other}`"),
         };
         r.map_err(|_| ())
     }));
     match result {
-        Ok(Ok(text)) => Outcome::Accepted(serde_json::from_str(&text).unwrap_or(J::String(text))),
+        Ok(Ok(text)) => Outcome::Accepted(rest_view(
+            eng,
+            js_method(step),
+            serde_json::from_str(&text).unwrap_or(J::String(text)),
+        )),
         Err(payload) if !is_host_rejection(payload.as_ref()) => resume_unwind(payload),
-        Ok(Err(())) | Err(_) => Outcome::Rejected {
+        Err(payload) => host_rejection(payload.as_ref()),
+        Ok(Err(())) => Outcome::Rejected {
             status: None,
             title: None,
         },
+    }
+}
+
+/// The REST response a positional method's answer carries. Positional writes
+/// return the post-run snapshot, so `createInstance` answers with the
+/// snapshot fields plus the route's `CreateProcessInstanceResult`: the
+/// snapshot's own fields (read from `snapshot()`, not listed here) are
+/// dropped. `activateJobs` answers a bare array of the route's jobs, each
+/// carrying the positional aliases (`POSITIONAL_JOB_ALIASES`): the aliases are
+/// dropped and the array wrapped as the route's `JobActivationResult`.
+fn rest_view(eng: &TestEngine, method: &str, mut out: J) -> J {
+    match method {
+        "createInstance" => {
+            let snapshot: J =
+                serde_json::from_str(&eng.snapshot().expect("snapshot")).expect("snapshot is JSON");
+            if let (J::Object(o), J::Object(snap)) = (&mut out, snapshot) {
+                for k in snap.keys() {
+                    o.remove(k);
+                }
+                o.remove("created");
+            }
+            out
+        }
+        "activateJobs" => {
+            if let J::Array(jobs) = &mut out {
+                for job in jobs.iter_mut().filter_map(J::as_object_mut) {
+                    for (alias, _) in POSITIONAL_JOB_ALIASES {
+                        job.remove(*alias);
+                    }
+                }
+            }
+            json!({ "jobs": out })
+        }
+        _ => out,
+    }
+}
+
+/// The server answer as the positional facade can express it: `activateJobs`
+/// deliberately never exposes the deprecated job fields
+/// (`POSITIONAL_JOB_HIDDEN`), so they cannot be reconstructed on the wasm side
+/// and are dropped from the server's jobs before comparing.
+fn positional_projection(method: &str, mut out: J) -> J {
+    if method == "activateJobs"
+        && let Some(J::Array(jobs)) = out.get_mut("jobs")
+    {
+        for job in jobs.iter_mut().filter_map(J::as_object_mut) {
+            for hidden in POSITIONAL_JOB_HIDDEN {
+                job.remove(*hidden);
+            }
+        }
+    }
+    out
+}
+
+/// A facade rejection on the host: a panic whose message ends with the
+/// ProblemDetail fields `problem_err` appends (`[status=… title=… …]`), or
+/// a bare-string rejection with neither.
+fn host_rejection(payload: &(dyn std::any::Any + Send)) -> Outcome {
+    let msg = payload
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| payload.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    let fields = msg
+        .rfind(" [status=")
+        .and_then(|i| msg[i + 2..].strip_suffix(']'));
+    // `status=<n> title=<title> nonRetryable=<bool>`, in that order.
+    let field = |name: &str, next: &str| {
+        fields.and_then(|f| {
+            let rest = &f[f.find(&format!("{name}="))? + name.len() + 1..];
+            Some(rest[..rest.find(next)?].to_string())
+        })
+    };
+    Outcome::Rejected {
+        status: field("status", " title=").and_then(|v| v.parse().ok()),
+        title: field("title", " nonRetryable="),
     }
 }
 
@@ -620,7 +751,9 @@ fn volatile(field: &str) -> bool {
         // server, the virtual clock (epoch at start) in wasm.
         || field.ends_with("Time")
         || field == "deadline"
+        // Opaque lease tokens; agent history items carry theirs as `jobLease`.
         || field == "jobLeaseToken"
+        || field == "jobLease"
         || field.ends_with("Cursor")
 }
 
@@ -640,6 +773,17 @@ fn normalise(v: &J) -> J {
                     let x = match x {
                         J::String(_) if volatile(k) => J::String("<volatile:string>".into()),
                         J::Number(_) if volatile(k) => J::String("<volatile:number>".into()),
+                        // A list of allocated keys (`elementInstanceKeys`): each
+                        // element is volatile, the length and JSON types are not.
+                        J::Array(a) if k.ends_with("Keys") => J::Array(
+                            a.iter()
+                                .map(|e| match e {
+                                    J::String(_) => J::String("<volatile:string>".into()),
+                                    J::Number(_) => J::String("<volatile:number>".into()),
+                                    other => other.clone(),
+                                })
+                                .collect(),
+                        ),
                         _ if APPLICATION_PAYLOADS.contains(&k.as_str()) => x.clone(),
                         _ => normalise(x),
                     };
@@ -685,7 +829,8 @@ fn compare(step: &Step, server: &Outcome, wasm: &Outcome) -> Vec<String> {
     match (server, wasm) {
         (Outcome::Accepted(a), Outcome::Accepted(b)) => {
             if step.compare_body {
-                diff("", &normalise(a), &normalise(b), &mut out);
+                let a = positional_projection(js_method(step), a.clone());
+                diff("", &normalise(&a), &normalise(b), &mut out);
             }
         }
         (Outcome::Rejected { .. }, Outcome::Rejected { .. }) if server == wasm => {}
@@ -792,16 +937,10 @@ fn every_surfaced_wasm_method_has_a_conformance_scenario() {
         surfaced.contains("createInstance") && surfaced.contains("searchVariables"),
         "surface_parity.rs parse found no Surfaced methods: {surfaced:?}"
     );
-    let op_js: BTreeMap<&str, &str> = OP_TO_JS_METHOD.iter().copied().collect();
     let covered: BTreeSet<String> = scenarios()
         .iter()
         .flat_map(|s| s.steps.iter())
-        .map(|st| {
-            op_js
-                .get(st.op.as_str())
-                .unwrap_or_else(|| panic!("OP_TO_JS_METHOD has no entry for `{}`", st.op))
-                .to_string()
-        })
+        .map(|st| js_method(st).to_string())
         .collect();
     let uncovered: BTreeSet<String> = surfaced
         .difference(&covered)
@@ -852,11 +991,12 @@ fn bare_step(op: &str) -> Step {
         resources: Vec::new(),
         capture: BTreeMap::new(),
         compare_body: true,
+        js: None,
     }
 }
 
 #[test]
-#[should_panic(expected = "no TestEngine adapter for operation `noSuchOperation`")]
+#[should_panic(expected = "OP_TO_JS_METHOD has no entry for `noSuchOperation`")]
 fn unadapted_operation_fails_loudly_not_as_rejection() {
     wasm_run(
         &mut TestEngine::new(),
@@ -891,6 +1031,20 @@ fn facade_rejection_is_a_status_less_rejection() {
 }
 
 #[test]
+fn facade_problem_rejection_carries_status_and_title() {
+    let mut step = bare_step("completeJob");
+    step.params
+        .insert("jobKey".into(), "2251799813699999".into());
+    assert_eq!(
+        wasm_run(&mut TestEngine::new(), &step, &BTreeMap::new()),
+        Outcome::Rejected {
+            status: Some(404),
+            title: Some("NOT_FOUND".into())
+        }
+    );
+}
+
+#[test]
 fn comparator_flags_key_type_and_shape_drift() {
     let step = Step {
         id: "t".into(),
@@ -900,6 +1054,7 @@ fn comparator_flags_key_type_and_shape_drift() {
         resources: Vec::new(),
         capture: BTreeMap::new(),
         compare_body: true,
+        js: None,
     };
     let ok = |v: J| Outcome::Accepted(v);
     // Different key VALUES are volatile and conform.
@@ -920,6 +1075,11 @@ fn comparator_flags_key_type_and_shape_drift() {
         )
         .is_empty()
     );
+    // A list of keys conforms on values, but not on length or key type.
+    let keys = |v: J| ok(json!({ "elementInstanceKeys": v }));
+    assert!(compare(&step, &keys(json!(["1"])), &keys(json!(["2"]))).is_empty());
+    assert!(!compare(&step, &keys(json!(["1"])), &keys(json!(["1", "2"]))).is_empty());
+    assert!(!compare(&step, &keys(json!(["1"])), &keys(json!([1]))).is_empty());
     // A renamed / dropped / null-vs-absent field does not.
     assert!(!compare(&step, &ok(json!({"a": 1})), &ok(json!({"b": 1}))).is_empty());
     assert!(!compare(&step, &ok(json!({"a": null})), &ok(json!({}))).is_empty());
