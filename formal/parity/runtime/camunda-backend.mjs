@@ -393,35 +393,28 @@ export class CamundaBackend {
         return undefined;
       }
     };
+    // Observe ONLY the first learned key's root (#1971 review): a later
+    // publication may start further instances whose keys stay in
+    // `instanceKeys` for cleanup, but they are not the observed instance.
+    let cur = [...handle.instanceKeys][0];
     let key;
     let state;
-    for (;;) {
-      const roots = [];
-      const missing = [];
-      for (const k of handle.instanceKeys) {
-        const pi = await fetchPi(k);
-        if (pi == null) {
-          missing.push(k);
-          continue;
-        }
+    for (let hops = 0; ; ) {
+      const pi = await fetchPi(cur);
+      if (pi != null) {
         // A child names its root/parent; resolve the root key from it.
         const rootKey = pi.rootProcessInstanceKey ?? pi.parentProcessInstanceKey;
-        if (rootKey != null && String(rootKey) !== String(k)) {
-          if (!handle.instanceKeys.has(String(rootKey))) handle.instanceKeys.add(String(rootKey));
+        if (rootKey != null && String(rootKey) !== String(cur) && hops < 64) {
+          cur = String(rootKey);
+          handle.instanceKeys.add(cur); // retained so reset() cancels it
+          hops += 1;
           continue;
         }
-        if (pi.processDefinitionId === handle.processId) roots.push({ k, pi });
-      }
-      if (roots.length > 1) {
-        throw new Error(
-          `message-start instance: ${roots.length} root instances of '${handle.processId}' ` +
-            `observed — refusing to pick one`,
-        );
-      }
-      if (roots.length === 1 && missing.length === 0) {
-        key = roots[0].k;
-        state = roots[0].pi.state;
-        if (state != null && state !== "ACTIVE") break;
+        if (pi.processDefinitionId === handle.processId) {
+          key = cur;
+          state = pi.state;
+          if (state != null && state !== "ACTIVE") break;
+        }
       }
       if (Date.now() >= deadline) break;
       await new Promise((r) => setTimeout(r, QUERY_SETTLE_POLL_MS));

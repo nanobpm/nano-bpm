@@ -1266,3 +1266,44 @@ test("CamundaBackend message start: publishes as given, observes the root instan
     await once(server, "close");
   }
 });
+
+test("CamundaBackend message start: a later instance of the same process does not reject the run (#1971 review)", async () => {
+  const seen = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const path = req.url.replace(/^.*\/v2/, "");
+      seen.push(`${req.method} ${path}${body ? ` ${body}` : ""}`);
+      const reply = (status, obj) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+      // Two successive completed root instances of the same process.
+      if (path === "/process-instances/21" || path === "/process-instances/22") {
+        return reply(200, { processDefinitionId: "P", state: "COMPLETED" });
+      }
+      if (path === "/variables/search") {
+        return reply(200, { items: [{ name: "n", value: "1", isTruncated: false }], page: { endCursor: null } });
+      }
+      return reply(200, {});
+    });
+  });
+  server.listen(0);
+  await once(server, "listening");
+  const { port } = server.address();
+  try {
+    const backend = new CamundaBackend({ address: `http://127.0.0.1:${port}` });
+    const handle = await backend.startByMessage("P", { op: "publishMessage", name: "M", correlationKey: "k", timeToLive: 1000 });
+    handle.instanceKeys.add("21");
+    handle.instanceKeys.add("22");
+    const obs = await backend.observe(handle);
+    assert.equal(obs.completed, true);
+    assert.ok(seen.some((l) => l.includes('"processInstanceKey":"21"')));
+    assert.ok(!seen.some((l) => l.includes('"processInstanceKey":"22"')));
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, "close");
+  }
+});
