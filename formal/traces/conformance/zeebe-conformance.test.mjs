@@ -133,7 +133,7 @@ test('join decisions observed: each arrival fires or defers within its step', ()
   assert.deepEqual([...observedDecisions(g, [['flow:f4'], ['flow:f5', 'fire:P2']])].sort(), ['defer:P2', 'fire:P2'])
   const script = { steps: [{ op: 'createInstance' }, { op: 'updateVariables', variables: {} }] }
   const { trace, steps } = traceMilestones(g, { steps: [{ records: [pi('SEQUENCE_FLOW_TAKEN', 'f1')] }, { records: [] }] }, script)
-  assert.deepEqual(trace, ['flow:f1'])
+  assert.deepEqual(trace, ['flow:f1', 'update'])
   assert.equal(steps.length, 2)
 })
 
@@ -222,7 +222,7 @@ const PD_CREATE = [pi('ELEMENT_ACTIVATED', 'ParallelDiamond', 'PROCESS'), pi('SE
 test('command evidence: each script command names the model action it drives (#1970)', () => {
   const g = graph('ParallelDiamond')
   assert.equal(commandEvidence(g, { op: 'createInstance' }), null)
-  assert.equal(commandEvidence(g, { op: 'updateVariables', variables: {} }), null)
+  assert.equal(commandEvidence(g, { op: 'updateVariables', variables: {} }), 'update')
   assert.equal(commandEvidence(g, { op: 'completeJob', jobType: 'A' }), 'complete:A')
   assert.throws(() => commandEvidence(g, { op: 'completeJob', jobType: 'Ghost' }), /matches no task/)
   assert.equal(commandEvidence(EVT, { op: 'publishMessage', name: 'EvtChoice_M2', correlationKey: 'k' }), 'correlate:M2')
@@ -260,6 +260,33 @@ test('a capture that lost a completed task\'s continuation is REJECTED (#1970)',
   // A step's continuation attributed to a LATER step crosses a command boundary: rejected.
   const shifted = { steps: [{ op: 'createInstance', records: PD_CREATE }, { op: 'completeJob', records: [] }, { op: 'completeJob', records: [pi('SEQUENCE_FLOW_TAKEN', 'f5'), ...full.steps[2].records] }] }
   assert.equal((await validateTrace(c, 'pd-shift', g, traceMilestones(g, shifted, PD_SCRIPT).trace)).ok, false)
+})
+
+test('a continuation shifted BEFORE its command is REJECTED (#1970)', async () => {
+  const c = ctx()
+  const g = graph('ParallelDiamond')
+  const head = ['flow:f1', 'flow:f3', 'flow:f2', 'act:B', 'act:A']
+  const tail = ['complete:A', 'flow:f4', 'fire:P2', 'flow:f6', 'done']
+  // B's flow:f5 moved to the end of the create step: B's completion step is empty.
+  const r = await validateTrace(c, 'pd-early', g, [...head, 'flow:f5', 'complete:B', ...tail])
+  assert.equal(r.ok, false)
+  assert.equal(r.matched, 5)
+  assert.equal(r.unmatched, 'flow:f5')
+  // Green control.
+  assert.deepEqual(await validateTrace(c, 'pd-led', g, [...head, 'complete:B', 'flow:f5', ...tail]), { ok: true })
+})
+
+test('updateVariables keeps its command boundary in the flattened trace (#1970)', async () => {
+  const c = ctx()
+  const g = graph('ParallelDiamond')
+  const script = { steps: [{ op: 'createInstance' }, { op: 'completeJob', jobType: 'B' }, { op: 'updateVariables', variables: {} }, { op: 'completeJob', jobType: 'A' }] }
+  const done = [pi('SEQUENCE_FLOW_TAKEN', 'f4'), pi('ELEMENT_ACTIVATED', 'P2', 'PARALLEL_GATEWAY'), pi('SEQUENCE_FLOW_TAKEN', 'f6'), pi('ELEMENT_COMPLETED', 'ParallelDiamond', 'PROCESS')]
+  const ok = { steps: [{ records: PD_CREATE }, { records: [pi('SEQUENCE_FLOW_TAKEN', 'f5')] }, { records: [] }, { records: done }] }
+  assert.deepEqual(await validateTrace(c, 'pd-upd', g, traceMilestones(g, ok, script).trace), { ok: true })
+  // B's flow:f5 moved into the update step: B did not settle before the update.
+  const moved = { steps: [{ records: PD_CREATE }, { records: [] }, { records: [pi('SEQUENCE_FLOW_TAKEN', 'f5')] }, { records: done }] }
+  const r = await validateTrace(c, 'pd-upd-shift', g, traceMilestones(g, moved, script).trace)
+  assert.equal(r.ok, false)
 })
 
 test('a correlation that lost its continuation is REJECTED (#1970)', async () => {

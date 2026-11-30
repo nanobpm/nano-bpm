@@ -71,6 +71,7 @@ records that action emits (`stepMilestones` projects the records onto the same l
 | `DrainVia(f, S)` into an end event           | nothing (silent)                         | end-event lifecycle (dropped, see below)                        |
 | `CompleteTask(t)`                           | `complete:<t>` + `flow:<g>` for `g ∈ Out(t)` | the `completeJob` command (evidence) + `SEQUENCE_FLOW_TAKEN` after the job completes |
 | `CorrelateEvent(n, g)`                      | `correlate:<Tgt[g]>`                     | the `publishMessage` command (evidence); the catch is activated directly, no flow is taken |
+| `Settled` (no token moves)                  | `update`                                 | the `updateVariables` command (evidence of its boundary)        |
 | `CompleteInstance`                          | `done`                                   | `ELEMENT_COMPLETED` of the `PROCESS`                            |
 
 **What is dropped, and why that is sound.** The projection keeps only
@@ -99,7 +100,12 @@ capture that recorded a command but lost its continuation used to project to a
 shorter prefix the model accepts at rest; it is now rejected. The golden must
 carry exactly the script's steps, in order, or the runner errors.
 
-Order inside one action's label is not checked (`Match` compares sets), because
+A command's evidence must be the *first* entry its action consumes
+(`MatchLed`), so a continuation shifted before its command is rejected.
+`updateVariables` moves no token but emits `update`, matched only when the
+model is `Settled`, so its boundary survives flattening too.
+
+Order inside one action's continuation is not checked (`Match` compares sets), because
 Zeebe writes one command's follow-up records contiguously in an order the model
 abstracts. Order *between* actions is checked. Each label set is consumed whole,
 so a step's records can't interleave with another step's.

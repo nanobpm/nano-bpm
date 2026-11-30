@@ -226,10 +226,13 @@ export function stepMilestones (graph, records) {
  *
  *   completeJob <t>          -> "complete:<t>"  (ZeebeTokenFlow!CompleteTask(t))
  *   publishMessage <catch c> -> "correlate:<c>" (ZeebeTokenFlow!CorrelateEvent(_, g), Tgt[g] = c)
- *   createInstance / updateVariables -> null (no command action: Init / silent)
+ *   updateVariables          -> "update"        (no token moves, but the boundary
+ *                                                 must be settled: TraceNext checks it)
+ *   createInstance           -> null            (Init: the trace's first boundary)
  */
 export function commandEvidence (graph, step) {
-  if (step.op === 'createInstance' || step.op === 'updateVariables') return null
+  if (step.op === 'createInstance') return null
+  if (step.op === 'updateVariables') return 'update'
   if (step.op === 'completeJob') {
     if (graph.nodes[step.jobType] !== 'task') throw new Error(`completeJob of job type ${step.jobType} matches no task of graph ${graph.id}`)
     return `complete:${step.jobType}`
