@@ -19036,10 +19036,8 @@ impl ServerImpl {
             }
         };
         let batch_operation_key = if include.unwrap_or(false) {
-            let items = self.definition_suspension_instance_items(
-                &outcomes,
-                ProcessInstanceState::Active,
-            );
+            let items =
+                self.definition_suspension_instance_items(&outcomes, ProcessInstanceState::Active);
             let key = self.drive_process_instance_batch(
                 models::BatchOperationTypeEnum::SuspendProcessInstance,
                 items,
@@ -19063,7 +19061,12 @@ impl ServerImpl {
                 models::ProcessDefinitionSuspensionVersionResult::new(
                     models::ProcessDefinitionKey(o.process_definition_key.to_string()),
                     o.version,
-                    if o.changed { "SUSPENDED" } else { "ALREADY_SUSPENDED" }.to_string(),
+                    if o.changed {
+                        "SUSPENDED"
+                    } else {
+                        "ALREADY_SUSPENDED"
+                    }
+                    .to_string(),
                 )
             })
             .collect();
@@ -19129,10 +19132,8 @@ impl ServerImpl {
             }
         };
         let batch_operation_key = if include.unwrap_or(false) {
-            let items = self.definition_suspension_instance_items(
-                &outcomes,
-                ProcessInstanceState::Suspended,
-            );
+            let items = self
+                .definition_suspension_instance_items(&outcomes, ProcessInstanceState::Suspended);
             let key = self.drive_process_instance_batch(
                 models::BatchOperationTypeEnum::ResumeProcessInstance,
                 items,
@@ -19156,7 +19157,12 @@ impl ServerImpl {
                 models::ProcessDefinitionResumptionVersionResult::new(
                     models::ProcessDefinitionKey(o.process_definition_key.to_string()),
                     o.version,
-                    if o.changed { "RESUMED" } else { "ALREADY_RESUMED" }.to_string(),
+                    if o.changed {
+                        "RESUMED"
+                    } else {
+                        "ALREADY_RESUMED"
+                    }
+                    .to_string(),
                 )
             })
             .collect();
@@ -38199,6 +38205,251 @@ mod clustered_startup_tests {
         assert!(matches!(
             search("BOGUS").await,
             Resp::Status400_TheProvidedDataIsNotValid(_)
+        ));
+    }
+
+    /// `POST /v2/process-definitions/suspension` and `/resumption` (#2177):
+    /// suspend by key reports `SUSPENDED`, a repeat `ALREADY_SUSPENDED`; the
+    /// suspended version is `SUSPENDED` in search (excluded by `ACTIVE`) and
+    /// rejects new instances; `includeProcessInstances` suspends running
+    /// instances through a batch operation; resume by id reverses all of it;
+    /// an unknown definition is a 404.
+    #[tokio::test]
+    async fn process_definition_suspension_and_resumption() {
+        use apis::process_definition::ResumeProcessDefinitionsResponse as Resume;
+        use apis::process_definition::SearchProcessDefinitionsResponse as Search;
+        use apis::process_definition::SuspendProcessDefinitionsResponse as Suspend;
+        let server = ServerImpl::default();
+        let proc = ProcessBuilder::new("susp")
+            .start_event("s")
+            .service_task("t", "susp-work")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .expect("valid process");
+        let mut names = std::collections::HashMap::new();
+        names.insert("susp".to_string(), "susp.bpmn".to_string());
+        server
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy succeeds");
+        let create_body =
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
+                models::ProcessInstanceCreationInstructionById::new("susp".to_string()),
+            );
+        let created = match server.create_process_instance_impl(&create_body).await {
+            Ok(apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(r)) => r,
+            other => panic!("expected 200 create, got {other:?}"),
+        };
+        let def_key = created.process_definition_key.0.clone();
+        let instance_key: u64 = created.process_instance_key.0.parse().expect("key");
+        // Wait for the read model to project the definition and the instance.
+        let mut projected = false;
+        for _ in 0..400 {
+            if server
+                .store
+                .process_definitions()
+                .iter()
+                .any(|d| d.process_id == "susp")
+                && server
+                    .store
+                    .process_instances()
+                    .iter()
+                    .any(|i| i.key == instance_key)
+            {
+                projected = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(projected, "definition and instance are projected");
+
+        let suspend = |include: bool| {
+            let server = &server;
+            let key = def_key.clone();
+            async move {
+                let mut b = models::ProcessDefinitionSuspensionInstructionByKey::new(
+                    models::ProcessDefinitionKey(key),
+                );
+                b.include_process_instances = Some(include);
+                server
+                    .suspend_process_definitions_impl(
+                        &models::ProcessDefinitionSuspensionInstruction::ProcessDefinitionSuspensionInstructionByKey(b),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let state_of = |server: &ServerImpl, state: &str| {
+            let state = state.to_string();
+            let server = server.clone();
+            async move {
+                match server
+                    .search_process_definitions_impl(&Some(models::ProcessDefinitionSearchQuery {
+                        page: None,
+                        sort: None,
+                        filter: Some(models::ProcessDefinitionFilter {
+                            state: Some(state),
+                            process_definition_id: Some(models::StringFilterProperty::String(
+                                "susp".to_string(),
+                            )),
+                            ..models::ProcessDefinitionFilter::new()
+                        }),
+                    }))
+                    .await
+                    .unwrap()
+                {
+                    Search::Status200_TheProcessDefinitionSearchResult(r) => r.items.len(),
+                    other => panic!("expected 200, got {other:?}"),
+                }
+            }
+        };
+
+        // Suspend by key, with the running instances.
+        let r = match suspend(true).await {
+            Suspend::Status200_TheSuspensionRequestWasAccepted(r) => r,
+            other => panic!("expected 200 suspension, got {other:?}"),
+        };
+        assert_eq!(r.process_definitions.len(), 1);
+        assert_eq!(r.process_definitions[0].process_definition_key.0, def_key);
+        assert_eq!(r.process_definitions[0].process_definition_version, 1);
+        assert_eq!(r.process_definitions[0].outcome, "SUSPENDED");
+        assert!(matches!(r.batch_operation_key, types::Nullable::Present(_)));
+
+        // Creation is rejected while suspended.
+        assert!(!matches!(
+            server.create_process_instance_impl(&create_body).await,
+            Ok(apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(_))
+        ));
+        // The running instance is suspended by the batch.
+        let mut suspended = false;
+        for _ in 0..400 {
+            if server
+                .store
+                .process_instances()
+                .iter()
+                .any(|i| i.key == instance_key && i.state == ProcessInstanceState::Suspended)
+            {
+                suspended = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            suspended,
+            "includeProcessInstances suspends the running instance"
+        );
+
+        // Search reports SUSPENDED and ACTIVE excludes it.
+        let mut searched = false;
+        for _ in 0..400 {
+            if state_of(&server, "SUSPENDED").await == 1 {
+                searched = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(searched, "the suspended version is SUSPENDED in search");
+        assert_eq!(state_of(&server, "ACTIVE").await, 0);
+
+        // Repeat: ALREADY_SUSPENDED, no batch without includeProcessInstances.
+        let r = match suspend(false).await {
+            Suspend::Status200_TheSuspensionRequestWasAccepted(r) => r,
+            other => panic!("expected 200 suspension, got {other:?}"),
+        };
+        assert_eq!(r.process_definitions[0].outcome, "ALREADY_SUSPENDED");
+        assert!(matches!(r.batch_operation_key, types::Nullable::Null));
+
+        // Resume by id (all versions), with the instances.
+        let mut by_id = models::ProcessDefinitionResumptionInstructionById::new("susp".to_string());
+        by_id.include_process_instances = Some(true);
+        let resume_body =
+            models::ProcessDefinitionResumptionInstruction::ProcessDefinitionResumptionInstructionById(by_id);
+        let r = match server
+            .resume_process_definitions_impl(&resume_body)
+            .await
+            .unwrap()
+        {
+            Resume::Status200_TheResumptionRequestWasAccepted(r) => r,
+            other => panic!("expected 200 resumption, got {other:?}"),
+        };
+        assert_eq!(r.process_definitions.len(), 1);
+        assert_eq!(r.process_definitions[0].outcome, "RESUMED");
+        assert!(matches!(r.batch_operation_key, types::Nullable::Present(_)));
+        assert!(matches!(
+            server.create_process_instance_impl(&create_body).await,
+            Ok(apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(_))
+        ));
+        let mut resumed = false;
+        for _ in 0..400 {
+            if server
+                .store
+                .process_instances()
+                .iter()
+                .any(|i| i.key == instance_key && i.state == ProcessInstanceState::Active)
+            {
+                resumed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            resumed,
+            "includeProcessInstances resumes the suspended instance"
+        );
+        // Repeat resume: ALREADY_RESUMED.
+        let r = match server
+            .resume_process_definitions_impl(&resume_body)
+            .await
+            .unwrap()
+        {
+            Resume::Status200_TheResumptionRequestWasAccepted(r) => r,
+            other => panic!("expected 200 resumption, got {other:?}"),
+        };
+        assert_eq!(r.process_definitions[0].outcome, "ALREADY_RESUMED");
+
+        // Unknown definition: 404 (by key and by id), malformed key: 400.
+        let unknown = models::ProcessDefinitionSuspensionInstruction::ProcessDefinitionSuspensionInstructionByKey(
+            models::ProcessDefinitionSuspensionInstructionByKey::new(models::ProcessDefinitionKey(
+                "999999".to_string(),
+            )),
+        );
+        assert!(matches!(
+            server
+                .suspend_process_definitions_impl(&unknown)
+                .await
+                .unwrap(),
+            Suspend::Status404_NoProcessDefinitionMatchesTheRequest(_)
+        ));
+        let unknown_id =
+            models::ProcessDefinitionResumptionInstruction::ProcessDefinitionResumptionInstructionById(
+                models::ProcessDefinitionResumptionInstructionById::new("nope".to_string()),
+            );
+        assert!(matches!(
+            server
+                .resume_process_definitions_impl(&unknown_id)
+                .await
+                .unwrap(),
+            Resume::Status404_NoProcessDefinitionMatchesTheRequest(_)
+        ));
+        let malformed = models::ProcessDefinitionSuspensionInstruction::ProcessDefinitionSuspensionInstructionByKey(
+            models::ProcessDefinitionSuspensionInstructionByKey::new(models::ProcessDefinitionKey(
+                "abc".to_string(),
+            )),
+        );
+        assert!(matches!(
+            server
+                .suspend_process_definitions_impl(&malformed)
+                .await
+                .unwrap(),
+            Suspend::Status400_TheProvidedDataIsNotValid(_)
         ));
     }
 
@@ -65916,6 +66167,13 @@ mod no_direct_engine_apply_guard {
         // Uses the clock-implicit `apply_command` for the batched resource/DRG/
         // form/generic-resource commands.
         "ServerImpl::deploy_resources_locally_with_forms",
+        // Process-definition suspend/resume (#2177) is a deployment-class
+        // write on the same partition-0 owner path: topology-guarded
+        // (`topology().is_local(0)`), serialized with deploys through
+        // `deploy_pipeline`, and fanned out exactly like a deployment
+        // (`replicate_deployment` / `install_into_raft_replicas` /
+        // `broadcast_deployment`).
+        "ServerImpl::apply_definition_suspension",
         // The partition-indexed Raft-aware funnel the cross-partition routing
         // pump (`correlate_message_everywhere`, `drive_subscription_routing`)
         // applies through: proposes via the target's Raft leader, applies

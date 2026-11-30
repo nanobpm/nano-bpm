@@ -61,6 +61,18 @@ pub fn clearable_date(
     }
 }
 
+/// The rejection detail for a create-by-version-tag request (8.11
+/// `ProcessInstanceCreationInstructionByVersionTag`). Nano records no process
+/// version tags (every definition reports `versionTag: null`), so no deployed
+/// definition can match one; the request is rejected rather than silently
+/// started on the latest version. Shared by the gateway and the wasm engine.
+pub fn version_tag_create_rejection(process_definition_id: &str, version_tag: &str) -> String {
+    format!(
+        "No deployed process '{process_definition_id}' with version tag '{version_tag}': \
+         nano does not record process version tags."
+    )
+}
+
 #[cfg(test)]
 mod clearable_date_tests {
     use super::clearable_date;
@@ -101,16 +113,4 @@ mod clearable_date_tests {
         let v = Some(Nullable::Present(C::String("tomorrow".into())));
         assert!(clearable_date("dueDate", &v).is_err());
     }
-}
-
-/// The rejection detail for a create-by-version-tag request (8.11
-/// `ProcessInstanceCreationInstructionByVersionTag`). Nano records no process
-/// version tags (every definition reports `versionTag: null`), so no deployed
-/// definition can match one; the request is rejected rather than silently
-/// started on the latest version. Shared by the gateway and the wasm engine.
-pub fn version_tag_create_rejection(process_definition_id: &str, version_tag: &str) -> String {
-    format!(
-        "No deployed process '{process_definition_id}' with version tag '{version_tag}': \
-         nano does not record process version tags."
-    )
 }
