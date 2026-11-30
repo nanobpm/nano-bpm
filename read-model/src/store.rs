@@ -26,7 +26,7 @@ use nanobpmn_engine_core::{
     AgentHistoryCommitStatus, AgentHistoryContent, AgentHistoryContentType, AgentHistoryRecord,
     AgentHistoryRole, AgentInstance, AgentInstanceStatus, Event, IncidentKind, IncidentState,
     JobKind, JobState, Key, ListenerEventType, ProcessInstanceState, TaskListenerEventType,
-    UserTaskState, Value, partition_of,
+    UserTaskState, Value, partition_of, LOCAL_MASK,
 };
 use rusqlite::{Connection, OptionalExtension, params};
 
@@ -38,7 +38,12 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 21;
+const SCHEMA_VERSION: i64 = 22;
+/// The schema version whose migration re-keys every `variables` row into the
+/// partition-encoded, content-derived key space ([`derive_variable_key`],
+/// #1939). Earlier versions minted `variables.key` from a per-store SQLite
+/// AUTOINCREMENT counter, which collides across the gateway's shards.
+const VARIABLE_KEY_SCHEMA_VERSION: i64 = 22;
 /// The schema version that introduced `event_waits`.
 const EVENT_WAITS_SCHEMA_VERSION: i64 = 9;
 /// `meta` key flagging that `event_waits` awaits an engine-state backfill.
@@ -93,7 +98,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -8245564130662199229;
+const SCHEMA_FINGERPRINT: i64 = -4322538596721818269;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -286,7 +291,7 @@ CREATE TABLE user_tasks (
     external_form_reference TEXT
 );
 CREATE TABLE variables (
-    key                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    key                    INTEGER PRIMARY KEY,
     instance_key           INTEGER NOT NULL,
     scope_key              INTEGER NOT NULL,
     name                   TEXT NOT NULL,
@@ -2514,6 +2519,9 @@ impl ReadStore {
         if stored_version.is_none_or(|v| v < MESSAGE_SUBSCRIPTION_POSITION_SCHEMA_VERSION) {
             stamp_message_subscription_positions_to_cursor(conn)?;
         }
+        if stored_version.is_none_or(|v| v < VARIABLE_KEY_SCHEMA_VERSION) {
+            rekey_variables(conn)?;
+        }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
             "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
@@ -4651,21 +4659,95 @@ fn upsert_variables(
     let mut entries: Vec<(&String, &Value)> = variables.iter().collect();
     entries.sort_by(|a, b| a.0.cmp(b.0));
     for (name, value) in entries {
+        let value = json_value(value);
+        let updated = tx.cexecute(
+            "UPDATE variables SET value = ?3 WHERE scope_key = ?1 AND name = ?2",
+            params![scope_key as i64, name, value],
+        )?;
+        if updated > 0 {
+            continue;
+        }
+        let key = mint_variable_key(tx, scope_key, name)?;
         tx.cexecute(
-            "INSERT INTO variables (instance_key, scope_key, name, value, \
-             process_definition_id, process_definition_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT(scope_key, name) DO UPDATE SET value = excluded.value",
+            "INSERT INTO variables (key, instance_key, scope_key, name, value, \
+             process_definition_id, process_definition_key) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
+                key,
                 instance_key as i64,
                 scope_key as i64,
                 name,
-                json_value(value),
+                value,
                 def_id,
                 def_key
             ],
         )?;
     }
     Ok(())
+}
+
+/// The canonical `variableKey` for the variable `name` in scope `scope_key`
+/// (#1939). The key lives in the engine's partition-encoded key space: its high
+/// partition bits are the scope's (so the gateway routes `getVariable` to the
+/// owning shard and two partitions can never collide), and its local bits are an
+/// FNV-1a digest of `(scope_key, name)`. Being a pure function of the variable's
+/// identity, the key is independent of projection order and of how instances are
+/// split across shards. [`mint_variable_key`] resolves the (astronomically rare)
+/// in-store digest collision by probing.
+fn derive_variable_key(scope_key: Key, name: &str) -> u64 {
+    let mut bytes = Vec::with_capacity(8 + name.len());
+    bytes.extend_from_slice(&scope_key.to_be_bytes());
+    bytes.extend_from_slice(name.as_bytes());
+    let local = (fnv1a_64(&bytes) as u64) & LOCAL_MASK;
+    (scope_key & !LOCAL_MASK) | local
+}
+
+/// Mints the key for a new `(scope_key, name)` variable row: the derived key
+/// ([`derive_variable_key`]), linearly probed within the scope's partition on a
+/// digest collision with a different variable already stored.
+fn mint_variable_key(conn: &Connection, scope_key: Key, name: &str) -> rusqlite::Result<i64> {
+    let base = derive_variable_key(scope_key, name);
+    let partition = base & !LOCAL_MASK;
+    let mut local = base & LOCAL_MASK;
+    loop {
+        let candidate = (partition | local) as i64;
+        let taken: bool = conn.cquery_row(
+            "SELECT EXISTS(SELECT 1 FROM variables WHERE key = ?1)",
+            params![candidate],
+            |r| r.get(0),
+        )?;
+        if !taken {
+            return Ok(candidate);
+        }
+        local = local.wrapping_add(1) & LOCAL_MASK;
+    }
+}
+
+/// Re-keys every stored variable into the [`derive_variable_key`] key space
+/// (the v22 migration, #1939), in the stored key order so probing is
+/// deterministic. Rows are re-inserted so a new key may take an old key's slot.
+fn rekey_variables(conn: &Connection) -> rusqlite::Result<()> {
+    let rows: Vec<(i64, i64, String)> = {
+        let mut stmt = conn.prepare("SELECT key, scope_key, name FROM variables ORDER BY key")?;
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    if rows.is_empty() {
+        return Ok(());
+    }
+    conn.execute_batch(
+        "CREATE TEMP TABLE __variables_rekey AS SELECT * FROM variables; DELETE FROM variables;",
+    )?;
+    for (old, scope_key, name) in rows {
+        let new = mint_variable_key(conn, scope_key as Key, &name)?;
+        conn.execute(
+            "INSERT INTO variables (key, instance_key, scope_key, name, value, \
+             process_definition_id, process_definition_key) \
+             SELECT ?1, instance_key, scope_key, name, value, process_definition_id, \
+             process_definition_key FROM __variables_rekey WHERE key = ?2",
+            params![new, old],
+        )?;
+    }
+    conn.execute_batch("DROP TABLE __variables_rekey;")
 }
 
 /// The process-definition identity (`process_definition_id`,
@@ -12313,6 +12395,84 @@ mod definition_xml_tests {
             .unwrap();
         assert_eq!(store.process_instance_count(&active), 3);
         assert_eq!(store.process_instance_count(&suspended), 0);
+    }
+
+    /// #1939: `variableKey` must be globally unique across the gateway's shards
+    /// and independent of how instances are split across them. Two stores each
+    /// projecting a different instance must not mint the same key, and a store
+    /// projecting both must mint exactly the keys the two shards did.
+    #[test]
+    fn variable_keys_are_unique_across_shards_and_shard_split_independent() {
+        use nanobpmn_engine_core::{Value, compose_key, partition_of};
+
+        let vars = |instance_key: super::Key| Event::VariablesUpdated {
+            instance_key,
+            variables: std::collections::BTreeMap::from([
+                ("a".to_string(), Value::Int(1)),
+                ("b".to_string(), Value::Int(2)),
+            ]),
+        };
+        let (i1, i2) = (compose_key(1, 7), compose_key(2, 7));
+        let project = |keys: &[super::Key]| {
+            let store = ReadStore::open(None).unwrap();
+            for &k in keys {
+                store.export(&[&created_event(k), &vars(k)]).unwrap();
+            }
+            let mut out: Vec<(super::Key, String, super::Key)> = store
+                .variables()
+                .into_iter()
+                .map(|r| (r.scope_key, r.name, r.key))
+                .collect();
+            out.sort();
+            out
+        };
+        let mut sharded = project(&[i1]);
+        sharded.extend(project(&[i2]));
+        sharded.sort();
+        let keys: std::collections::BTreeSet<_> = sharded.iter().map(|r| r.2).collect();
+        assert_eq!(keys.len(), 4, "variable keys collide across shards: {sharded:?}");
+        for (scope, _, key) in &sharded {
+            assert_eq!(partition_of(*key), partition_of(*scope), "key routes to its shard");
+        }
+        assert_eq!(project(&[i1, i2]), sharded, "keys depend on the shard split");
+        // Re-projection keeps the key; an update overwrites the value in place.
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(i1), &vars(i1)]).unwrap();
+        let snap = |s: &ReadStore| -> Vec<(super::Key, String, String)> {
+            s.variables().into_iter().map(|r| (r.key, r.name, r.value)).collect()
+        };
+        let before = snap(&store);
+        store.export(&[&vars(i1)]).unwrap();
+        assert_eq!(snap(&store), before);
+    }
+
+    /// #1939: a store written before v22 (AUTOINCREMENT keys) is re-keyed into the
+    /// derived key space on open.
+    #[test]
+    fn legacy_autoincrement_variable_keys_are_rekeyed_on_upgrade() {
+        let dir = std::env::temp_dir().join(format!("rm-1939-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rm.db");
+        {
+            let store = ReadStore::open(Some(&path)).unwrap();
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "INSERT INTO variables (key, instance_key, scope_key, name, value, \
+                 process_definition_id, process_definition_key) VALUES (1, 9, 9, 'x', '1', 'p', '1')",
+                [],
+            )
+            .unwrap();
+            conn.execute("UPDATE meta SET v = 21 WHERE k = 'schema_version'", [])
+                .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let rows = store.variables();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, super::derive_variable_key(9, "x"));
+        assert_eq!(rows[0].value, "1");
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
