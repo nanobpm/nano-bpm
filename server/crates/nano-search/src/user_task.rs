@@ -305,10 +305,6 @@ pub fn match_user_task_filter(
         }
 }
 
-/// Epoch nanoseconds of an optional RFC 3339 timestamp string (`None` when
-/// absent or unparseable) — the sort projection for string-stored dates. Full
-/// precision (not millis) so sub-millisecond instants the REST surface
-/// returns verbatim still order correctly; `i128` cannot overflow.
 /// Whether a user task's owning instance counts as suspended (8.11
 /// `isSuspended`): the read model's derived `state`, in which a terminal state
 /// takes precedence over a retained `suspended_date_ms` — so an instance
@@ -318,6 +314,10 @@ pub fn instance_row_suspended(row: &readstore::ProcessInstanceRow) -> bool {
     row.state == ProcessInstanceState::Suspended
 }
 
+/// Epoch nanoseconds of an optional RFC 3339 timestamp string (`None` when
+/// absent or unparseable) — the sort projection for string-stored dates. Full
+/// precision (not millis) so sub-millisecond instants the REST surface
+/// returns verbatim still order correctly; `i128` cannot overflow.
 pub fn rfc3339_ns(s: Option<&str>) -> Option<i128> {
     s.and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
         .map(|d| i128::from(d.timestamp()) * 1_000_000_000 + i128::from(d.timestamp_subsec_nanos()))
