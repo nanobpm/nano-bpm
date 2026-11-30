@@ -22,7 +22,11 @@
 //     API (secondary storage) and is the extension surface a future slice wires
 //     in.
 
-import { emptyObservation, MAX_JOBS_TO_ACTIVATE } from "./observation.mjs";
+import {
+  emptyObservation,
+  MAX_JOBS_TO_ACTIVATE,
+  variablesFromSearchItems,
+} from "./observation.mjs";
 
 /**
  * A backend CLEANUP failure (a process-instance cancellation or the clock reset
@@ -78,6 +82,14 @@ const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 // the server window rather than racing it (which would turn a legitimate
 // long-poll into a spurious client abort).
 const REQUEST_TIMEOUT_MARGIN_MS = 15_000;
+// A message-start instance (#1971) has no awaitCompletion create, so `observe`
+// reads its end state from the v2 query API (secondary storage, which the
+// daily parity container runs with H2). The query side is eventually
+// consistent with the broker: wait — bounded — for the exported state to leave
+// ACTIVE. This is a readiness wait on the exporter, not a retry of a step: the
+// broker-side outcome is already decided by the time the steps have run.
+const QUERY_SETTLE_TIMEOUT_MS = 30_000;
+const QUERY_SETTLE_POLL_MS = 100;
 
 /** A non-2xx Camunda REST response, carrying its status and parsed body. */
 export class CamundaHttpError extends Error {
@@ -324,6 +336,110 @@ export class CamundaBackend {
     pending.catch(() => {});
     handle.pending = pending;
     return handle;
+  }
+
+  // Start the observed instance through a MESSAGE START EVENT (#1971): the
+  // scenario's `start` publication is published AS GIVEN (TTL / messageId), so
+  // Zeebe's buffered message-start semantics are what is exercised. There is
+  // no create call, so no awaitCompletion response to observe: the instance
+  // key is learned from the first job the scenario activates (the same way
+  // the bare-gateway adapter learns it for cleanup), and `observe` reads the
+  // outcome through the query API (`#observeByQuery`).
+  async startByMessage(processId, start) {
+    await this.#pinClock(0);
+    const handle = {
+      processId,
+      byMessage: true,
+      abort: new AbortController(),
+      instanceKeys: new Set(),
+    };
+    // Until `observe` confirms the end state, the instance may be live:
+    // `reset()` cancels every key it learned (#1246 review).
+    this.#inflight.add(handle);
+    const body = {
+      name: start.name,
+      correlationKey: start.correlationKey,
+      timeToLive: start.timeToLive ?? 0,
+      variables: start.variables ?? {},
+    };
+    if (start.messageId != null) body.messageId = start.messageId;
+    await this.#json("POST", "/messages/publication", body, "publish start message");
+    return handle;
+  }
+
+  // The end state of a message-start instance (#1971), read from the query
+  // API. The observed instance is the FIRST one the scenario learned a key for
+  // (its first activated job), which is the first instance the start
+  // publication created. Provides the same fields as the awaitCompletion path:
+  // `completed` and the root-scope `variables`.
+  async #observeByQuery(handle) {
+    const obs = emptyObservation();
+    const [key] = handle.instanceKeys;
+    if (key == null) {
+      throw new BackendCleanupError(
+        "message-start instance: no process instance key was learned (no job " +
+          "activated), so the instance can be neither observed nor cancelled",
+      );
+    }
+    const deadline = Date.now() + QUERY_SETTLE_TIMEOUT_MS;
+    let state;
+    for (;;) {
+      try {
+        const pi = await this.#json("GET", `/process-instances/${key}`, undefined, "get process instance");
+        state = pi?.state;
+      } catch (err) {
+        // 404: not exported yet. Anything else fails loudly.
+        if (!(err instanceof CamundaHttpError && err.status === 404)) throw err;
+        state = undefined;
+      }
+      if (state != null && state !== "ACTIVE") break;
+      if (Date.now() >= deadline) break;
+      await new Promise((r) => setTimeout(r, QUERY_SETTLE_POLL_MS));
+    }
+    if (state === "ACTIVE") {
+      // Still running: an observation, like an awaitCompletion timeout (#1988).
+      obs.completed = false;
+      obs.unobserved = ["variables"];
+      return obs;
+    }
+    if (state !== "COMPLETED") {
+      throw new Error(
+        `message-start instance ${key}: inconclusive query state ` +
+          `${JSON.stringify(state)} — refusing to report an unverifiable run`,
+      );
+    }
+    obs.completed = true;
+    const items = [];
+    let after;
+    for (;;) {
+      const page = { limit: 1000 };
+      if (after !== undefined) page.after = after;
+      const res = await this.#json(
+        "POST",
+        "/variables/search",
+        { filter: { processInstanceKey: key, scopeKey: key }, page },
+        "search variables",
+      );
+      const got = res?.items ?? [];
+      items.push(...got);
+      const next = res?.page?.endCursor;
+      if (got.length === 0 || next == null || next === after) break;
+      after = next;
+    }
+    for (const item of items) {
+      if (item.isTruncated) {
+        throw new Error(
+          `variable '${item.name}' is truncated by the v2 variable search; the ` +
+            `parity observation cannot compare it faithfully`,
+        );
+      }
+    }
+    obs.variables = variablesFromSearchItems(items);
+    for (const k of Object.keys(obs.variables)) {
+      if (k.startsWith("route_")) delete obs.variables[k];
+    }
+    this.#inflight.delete(handle);
+    return obs;
   }
 
   async activateAndComplete(handle, jobType, variables) {
@@ -597,6 +713,7 @@ export class CamundaBackend {
   }
 
   async observe(handle) {
+    if (handle.byMessage) return this.#observeByQuery(handle);
     const obs = emptyObservation();
     let result;
     try {

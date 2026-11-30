@@ -57,7 +57,32 @@ formal/parity/runtime/
 
 Step ops (each fully settles before the next — this is the timing
 serialisation): `activateAndComplete`, `correlateMessage`, `broadcastSignal`,
-`advanceTime`. Every BPMN carries DI (repo rule: all BPMN models need DI for
+`advanceTime`. An `activateAndComplete` step may pin the number of jobs it
+activates with `expectJobs` (#1971). A run that activates a different number
+fails on every backend.
+
+By default the observed instance is created through a none start
+(`createInstance`). A scenario that declares a `start` instead creates it
+through a **message start event** (#1971):
+
+```json
+"start": { "op": "publishMessage", "name": "M", "correlationKey": "k",
+           "variables": { "order": 1 }, "timeToLive": 600000 }
+```
+
+The publication is sent as given (TTL and optional `messageId`, as in
+`publishMessage`). The observed instance is the first instance of `processId`
+that it starts, and the instance's variables come from the publication, so
+such a scenario has no top-level `variables`. Nano reads the instance key from
+its event stream. Camunda learns it from the first activated job. Because there
+is no `awaitCompletion` create, the Camunda adapter then reads the end state and
+the root-scope variables from the v2 query API (`GET /process-instances/{key}`,
+`POST /variables/search`). The daily container has H2 secondary storage for
+that, and the adapter waits, bounded, for the exporter to catch up.
+`message-start-buffered` is the seed scenario. Zeebe's rule of one active
+instance per message-start correlation key is a known Nano defect,
+tracked with its red scenario in
+[#2137](https://github.com/nanobpm/nano-bpm/issues/2137). Every BPMN carries DI (repo rule: all BPMN models need DI for
 human rendering).
 
 The seed corpus is a small MC-derived sample — a linear service task, an
