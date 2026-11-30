@@ -46,6 +46,9 @@ pub(crate) enum Facade {
 #[cfg(test)]
 const NO_ROUTE: &str = "no handle() route serves this operation yet";
 #[cfg(test)]
+const NOT_YET_WRAPPED: &str =
+    "PATCH /jobs/{jobKey} (updateJob) serves it, but this method is not yet a handle() wrapper";
+#[cfg(test)]
 const TEST_ONLY: &str = "test-only control with no REST counterpart";
 
 /// Every exported `TestEngine` method (by its JS name) and how it is served.
@@ -157,10 +160,17 @@ pub(crate) const FACADE: &[(&str, Facade)] = &[
     ),
     // --- kept: no handle() route yet ----------------------------------------
     ("evaluateDecision", Facade::Kept(NO_ROUTE)),
-    ("correlateMessage", Facade::Kept(NO_ROUTE)),
+    (
+        "correlateMessage",
+        Facade::Kept(
+            "POST /messages/correlation answers 404 when no subscription matches; the \
+             positional method keeps its publish semantics (an unmatched message is \
+             accepted and dropped)",
+        ),
+    ),
     ("publishMessage", Facade::Kept(NO_ROUTE)),
-    ("updateRetries", Facade::Kept(NO_ROUTE)),
-    ("updateTimeout", Facade::Kept(NO_ROUTE)),
+    ("updateRetries", Facade::Kept(NOT_YET_WRAPPED)),
+    ("updateTimeout", Facade::Kept(NOT_YET_WRAPPED)),
     ("resolveIncident", Facade::Kept(NO_ROUTE)),
     ("modify", Facade::Kept(NO_ROUTE)),
     ("migrate", Facade::Kept(NO_ROUTE)),

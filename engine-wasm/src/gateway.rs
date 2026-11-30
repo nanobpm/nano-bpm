@@ -42,6 +42,8 @@ pub(crate) enum Op {
     CompleteJob,
     FailJob,
     ThrowJobError,
+    UpdateJob,
+    CorrelateMessage,
     CreateElementInstanceVariables,
     BroadcastSignal,
     CompleteUserTask,
@@ -172,6 +174,22 @@ pub(crate) const ROUTES: &[Route] = &[
         204,
         BodyKind::RequiredJson,
         Op::ThrowJobError,
+    ),
+    route(
+        "PATCH",
+        "/jobs/{jobKey}",
+        "updateJob",
+        204,
+        BodyKind::RequiredJson,
+        Op::UpdateJob,
+    ),
+    route(
+        "POST",
+        "/messages/correlation",
+        "correlateMessage",
+        200,
+        BodyKind::RequiredJson,
+        Op::CorrelateMessage,
     ),
     route(
         "PUT",
@@ -840,6 +858,75 @@ impl TestEngine {
                     )?,
                 })?;
                 Ok(None)
+            }
+            Op::UpdateJob => {
+                let job_key = path_key("jobKey", param(0))?;
+                let req = required_body::<models::JobUpdateRequest>(raw)?;
+                // A changeset may carry `retries`, `timeout`, both or neither;
+                // an explicit `null` leaves the attribute unchanged (as on the
+                // server).
+                let retries = match req.changeset.retries.as_ref() {
+                    Some(types::Nullable::Present(r)) => Some(*r),
+                    _ => None,
+                };
+                let timeout = match req.changeset.timeout.as_ref() {
+                    Some(types::Nullable::Present(t)) => Some(*t),
+                    _ => None,
+                };
+                self.exec(Command::UpdateJob {
+                    job_key,
+                    retries,
+                    timeout,
+                    lease_token: lease_token(
+                        present(req.job_lease_token.as_ref()),
+                        present(req.lease_token.as_ref()),
+                    )?,
+                })?;
+                Ok(None)
+            }
+            Op::CorrelateMessage => {
+                let req = required_body::<models::MessageCorrelationRequest>(raw)?;
+                let events = self.exec(Command::CorrelateMessage {
+                    message_name: req.name.clone(),
+                    correlation_key: req.correlation_key.clone().unwrap_or_default(),
+                    variables: variables(req.variables.as_ref()),
+                    business_id: req.business_id.clone(),
+                    message_key: None,
+                    time_to_live: None,
+                    message_id: None,
+                })?;
+                let message_key = events.iter().find_map(|e| match e {
+                    Event::MessagePublished { message_key, .. } => Some(*message_key),
+                    _ => None,
+                });
+                // A correlation reaches an open subscription's instance or
+                // starts one through a message start event; unlike a publish,
+                // a correlation that matched nothing is a 404 (as on the server).
+                let instance = events.iter().find_map(|e| match e {
+                    Event::MessageCorrelated { instance_key, .. }
+                    | Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                    _ => None,
+                });
+                match (message_key, instance) {
+                    (Some(message_key), Some(instance)) => {
+                        ok_json(&models::MessageCorrelationResult {
+                            tenant_id: nanobpmn_engine_core::DEFAULT_TENANT.to_string(),
+                            message_key: models::MessageKey(message_key.to_string()),
+                            process_instance_key: models::ProcessInstanceKey(instance.to_string()),
+                        })
+                    }
+                    (None, _) => Err(Problem::internal(
+                        "correlateMessage: no message was recorded",
+                    )),
+                    (Some(_), None) => Err(Problem::of(
+                        ProblemKind::NotFound,
+                        format!(
+                            "No open subscription matched message '{}' with the given \
+                             correlation key.",
+                            req.name
+                        ),
+                    )),
+                }
             }
             Op::CreateElementInstanceVariables => {
                 let scope_key = path_key("elementInstanceKey", param(0))?;

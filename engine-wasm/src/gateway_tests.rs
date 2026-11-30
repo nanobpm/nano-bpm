@@ -1042,3 +1042,54 @@ fn whitespace_only_optional_body_is_rejected_before_mutation() {
     let res = eng.handle_request("POST", &path, &headers, "");
     assert_eq!(res.status, 204, "{}", res.body);
 }
+
+/// #1957: `PATCH /jobs/{jobKey}` applies the changeset's retries (as the
+/// server does) and answers 204; an unknown job is a 404 ProblemDetail.
+#[test]
+fn update_job_applies_the_changeset() {
+    let mut eng = TestEngine::new();
+    deploy(&mut eng);
+    create(&mut eng);
+    let job = activate(&mut eng).jobs[0].job_key.0.clone();
+    let res = call(
+        &mut eng,
+        "POST",
+        &format!("/v2/jobs/{job}/failure"),
+        &json!({ "retries": 1, "errorMessage": "boom" }),
+    );
+    assert_eq!(res.status, 204, "{}", res.body);
+    let res = call(
+        &mut eng,
+        "PATCH",
+        &format!("/v2/jobs/{job}"),
+        &json!({ "changeset": { "retries": 5, "timeout": null } }),
+    );
+    assert_eq!(res.status, 204, "{}", res.body);
+    let jobs = activate(&mut eng).jobs;
+    assert_eq!(jobs.len(), 1);
+    assert_eq!(jobs[0].retries, 5);
+
+    let res = call(
+        &mut eng,
+        "PATCH",
+        "/v2/jobs/2251799813699999",
+        &json!({ "changeset": { "retries": 1 } }),
+    );
+    assert_eq!(res.status, 404, "{}", res.body);
+    assert_eq!(json_body(&res)["title"], "NOT_FOUND");
+}
+
+/// #1957: `POST /messages/correlation` that matches no subscription is a 404
+/// (a correlation, unlike a publish, must reach an instance).
+#[test]
+fn correlate_message_without_a_match_is_not_found() {
+    let mut eng = TestEngine::new();
+    let res = call(
+        &mut eng,
+        "POST",
+        "/v2/messages/correlation",
+        &json!({ "name": "nobody-waits", "correlationKey": "k" }),
+    );
+    assert_eq!(res.status, 404, "{}", res.body);
+    assert_eq!(json_body(&res)["title"], "NOT_FOUND");
+}

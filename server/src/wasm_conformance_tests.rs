@@ -9,7 +9,10 @@
 //!
 //! * (a) the server's real generated REST router (`nanobpm_gateway_rest`), fed
 //!   the spec-shaped request exactly as a client sends it, and
-//! * (b) the `TestEngine` method that surfaces the same operation,
+//! * (b) the `TestEngine`'s transport-free REST driver, `handle()` (#992), fed
+//!   the very same request — every positional `TestEngine` method that serves a
+//!   REST operation is a thin `handle()` wrapper (guarded by `FACADE` in
+//!   `engine-wasm/src/facade.rs`),
 //!
 //! and the two answers are compared step by step: success vs rejection, the
 //! rejection's HTTP status and ProblemDetail `title`, and — for `"compare":
@@ -30,11 +33,10 @@
 //! a listed gap that starts conforming fails the suite until it is deleted.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 
 use axum::body::Body;
 use axum::http::{Method, Request};
-use nanobpmn_engine_wasm::{HOST_REJECTION_PREFIX, TestEngine};
+use nanobpmn_engine_wasm::TestEngine;
 use serde_json::{Value as J, json};
 use tower::ServiceExt;
 
@@ -344,62 +346,126 @@ struct ServerSide {
     fences: u32,
 }
 
+/// One spec-shaped HTTP request, built ONCE per step and sent unchanged to
+/// both transports — so the two sides cannot be fed different inputs.
+#[derive(Debug, Clone)]
+struct HttpRequest {
+    method: Method,
+    path: String,
+    content_type: String,
+    body: String,
+}
+
+/// Turn a transport's `(status, body bytes)` into an [`Outcome`] — one rule
+/// for both sides, so a rejection's status and ProblemDetail `title` are read
+/// identically.
+fn outcome(status: u16, bytes: &[u8]) -> Outcome {
+    let json: J = if bytes.is_empty() {
+        J::Null
+    } else {
+        serde_json::from_slice(bytes)
+            .unwrap_or_else(|_| J::String(String::from_utf8_lossy(bytes).into()))
+    };
+    if (200..300).contains(&status) {
+        Outcome::Accepted(json)
+    } else {
+        Outcome::Rejected {
+            status: Some(status),
+            title: json["title"].as_str().map(str::to_string),
+        }
+    }
+}
+
+const BOUNDARY: &str = "conformance-boundary";
+
+fn deploy_request(
+    ops: &BTreeMap<String, (Method, String)>,
+    files: &[(String, String)],
+) -> HttpRequest {
+    let mut body = String::new();
+    for (name, content) in files {
+        body.push_str(&format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"resources\"; \
+             filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n\
+             {content}\r\n"
+        ));
+    }
+    body.push_str(&format!("--{BOUNDARY}--\r\n"));
+    let (method, path) = ops["createDeployment"].clone();
+    HttpRequest {
+        method,
+        path,
+        content_type: format!("multipart/form-data; boundary={BOUNDARY}"),
+        body,
+    }
+}
+
+/// The spec-shaped request a client sends for `step`: method and path template
+/// from the vendored spec, path parameters and body substituted from `vars`.
+fn step_request(
+    ops: &BTreeMap<String, (Method, String)>,
+    step: &Step,
+    vars: &BTreeMap<String, String>,
+) -> HttpRequest {
+    if step.op == "createDeployment" {
+        let files: Vec<(String, String)> = step
+            .resources
+            .iter()
+            .map(|n| (n.clone(), resource(n)))
+            .collect();
+        return deploy_request(ops, &files);
+    }
+    let (method, template) = ops
+        .get(&step.op)
+        .unwrap_or_else(|| panic!("spec has no operationId `{}`", step.op))
+        .clone();
+    let mut path = template;
+    for (name, value) in &step.params {
+        let value = substitute(&J::String(value.clone()), vars);
+        path = path.replace(
+            &format!("{{{name}}}"),
+            value.as_str().expect("param is a string"),
+        );
+    }
+    assert!(
+        !path.contains('{'),
+        "step `{}`: unfilled path parameter in {path}",
+        step.id
+    );
+    HttpRequest {
+        method,
+        path,
+        content_type: "application/json".into(),
+        body: step
+            .body
+            .as_ref()
+            .map(|b| substitute(b, vars).to_string())
+            .unwrap_or_default(),
+    }
+}
+
 impl ServerSide {
-    async fn send(&self, method: Method, path: &str, content_type: &str, body: Body) -> Outcome {
+    async fn send(&self, req: HttpRequest) -> Outcome {
         let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), ()>(
             self.server.clone(),
         );
         let res = app
             .oneshot(
                 Request::builder()
-                    .method(method)
-                    .uri(path)
+                    .method(req.method)
+                    .uri(&req.path)
                     .header("host", "localhost")
-                    .header("content-type", content_type)
-                    .body(body)
+                    .header("content-type", &req.content_type)
+                    .body(Body::from(req.body))
                     .expect("request"),
             )
             .await
             .expect("response");
-        let status = res.status();
+        let status = res.status().as_u16();
         let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
             .await
             .expect("response body");
-        let json: J = if bytes.is_empty() {
-            J::Null
-        } else {
-            serde_json::from_slice(&bytes)
-                .unwrap_or_else(|_| J::String(String::from_utf8_lossy(&bytes).into()))
-        };
-        if status.is_success() {
-            Outcome::Accepted(json)
-        } else {
-            Outcome::Rejected {
-                status: Some(status.as_u16()),
-                title: json["title"].as_str().map(str::to_string),
-            }
-        }
-    }
-
-    async fn deploy(&self, files: &[(String, String)]) -> Outcome {
-        const BOUNDARY: &str = "conformance-boundary";
-        let mut body = String::new();
-        for (name, content) in files {
-            body.push_str(&format!(
-                "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"resources\"; \
-                 filename=\"{name}\"\r\nContent-Type: application/octet-stream\r\n\r\n\
-                 {content}\r\n"
-            ));
-        }
-        body.push_str(&format!("--{BOUNDARY}--\r\n"));
-        let (method, path) = self.ops["createDeployment"].clone();
-        self.send(
-            method,
-            &path,
-            &format!("multipart/form-data; boundary={BOUNDARY}"),
-            Body::from(body),
-        )
-        .await
+        outcome(status, &bytes)
     }
 
     /// Read-your-writes barrier. The server projects its read model on an
@@ -411,7 +477,9 @@ impl ServerSide {
         self.fences += 1;
         let id = format!("conformance-fence-{}", self.fences);
         let form = json!({ "id": id, "type": "default", "components": [] }).to_string();
-        let out = self.deploy(&[(format!("{id}.form"), form)]).await;
+        let out = self
+            .send(deploy_request(&self.ops, &[(format!("{id}.form"), form)]))
+            .await;
         assert!(
             matches!(out, Outcome::Accepted(_)),
             "fence deploy failed: {out:?}"
@@ -427,40 +495,11 @@ impl ServerSide {
     }
 
     async fn run(&mut self, step: &Step, vars: &BTreeMap<String, String>) -> Outcome {
-        if step.op == "createDeployment" {
-            let files: Vec<(String, String)> = step
-                .resources
-                .iter()
-                .map(|n| (n.clone(), resource(n)))
-                .collect();
-            return self.deploy(&files).await;
-        }
         if step.op.starts_with("search") {
             self.fence().await;
         }
-        let (method, template) = self
-            .ops
-            .get(&step.op)
-            .unwrap_or_else(|| panic!("spec has no operationId `{}`", step.op))
-            .clone();
-        let mut path = template;
-        for (name, value) in &step.params {
-            let value = substitute(&J::String(value.clone()), vars);
-            path = path.replace(
-                &format!("{{{name}}}"),
-                value.as_str().expect("param is a string"),
-            );
-        }
-        assert!(
-            !path.contains('{'),
-            "step `{}`: unfilled path parameter in {path}",
-            step.id
-        );
-        let body = match &step.body {
-            Some(b) => Body::from(substitute(b, vars).to_string()),
-            None => Body::empty(),
-        };
-        self.send(method, &path, "application/json", body).await
+        let req = step_request(&self.ops, step, vars);
+        self.send(req).await
     }
 }
 
@@ -470,140 +509,27 @@ fn s(v: &J) -> String {
     v.as_str().map(str::to_string).unwrap_or_default()
 }
 
-fn vars_json(v: &J) -> String {
-    if v.is_null() {
-        "{}".into()
-    } else {
-        v.to_string()
-    }
-}
-
-/// Run one step through the `TestEngine` method that surfaces the operation.
-/// A wasm-bindgen error (`JsValue`) cannot be materialised off-wasm32, so a
-/// rejection on the host surfaces as an `Err` or a panic; both are a
-/// status-less rejection — the bare-string error the facade throws carries no
-/// HTTP status or ProblemDetail.
-fn wasm_run(eng: &mut TestEngine, step: &Step, vars: &BTreeMap<String, String>) -> Outcome {
-    let body = step
-        .body
-        .as_ref()
-        .map(|b| substitute(b, vars))
-        .unwrap_or(J::Null);
-    let param = |name: &str| -> String {
-        let raw = step
-            .params
-            .get(name)
-            .unwrap_or_else(|| panic!("step `{}` needs path param {name}", step.id));
-        s(&substitute(&J::String(raw.clone()), vars))
-    };
-    let result = catch_unwind(AssertUnwindSafe(|| -> Result<String, ()> {
-        let r = match step.op.as_str() {
-            "createDeployment" => {
-                let mut last = Ok(String::new());
-                for name in &step.resources {
-                    last = eng.deploy(&resource(name));
-                    if last.is_err() {
-                        break;
-                    }
-                }
-                last
-            }
-            "createProcessInstance" => eng.create_instance(
-                &s(&body["processDefinitionId"]),
-                &vars_json(&body["variables"]),
-                body["processDefinitionVersion"]
-                    .as_i64()
-                    .and_then(|v| i32::try_from(v).ok()),
-            ),
-            "activateJobs" => eng.activate_jobs(
-                &s(&body["type"]),
-                body["maxJobsToActivate"]
-                    .as_u64()
-                    .and_then(|v| u32::try_from(v).ok())
-                    .unwrap_or(1),
-                body["timeout"].as_f64().unwrap_or(0.0),
-                body["worker"].as_str().unwrap_or("default"),
-                None,
-            ),
-            "completeJob" => {
-                eng.complete_job(&param("jobKey"), &vars_json(&body["variables"]), None)
-            }
-            "failJob" => eng.fail_job(
-                &param("jobKey"),
-                body["retries"]
-                    .as_i64()
-                    .and_then(|v| i32::try_from(v).ok())
-                    .unwrap_or(0),
-                &s(&body["errorMessage"]),
-                None,
-            ),
-            "throwJobError" => eng.throw_error(
-                &param("jobKey"),
-                &s(&body["errorCode"]),
-                &s(&body["errorMessage"]),
-                None,
-            ),
-            "updateJob" => eng.update_retries(
-                &param("jobKey"),
-                body["changeset"]["retries"]
-                    .as_i64()
-                    .and_then(|v| i32::try_from(v).ok())
-                    .unwrap_or(0),
-                None,
-            ),
-            "correlateMessage" => eng.correlate_message(
-                &s(&body["name"]),
-                &s(&body["correlationKey"]),
-                &vars_json(&body["variables"]),
-            ),
-            "broadcastSignal" => {
-                eng.broadcast_signal(&s(&body["signalName"]), &vars_json(&body["variables"]))
-            }
-            "createElementInstanceVariables" => eng.set_variables(
-                &param("elementInstanceKey"),
-                &vars_json(&body["variables"]),
-                body["local"].as_bool().unwrap_or(false),
-            ),
-            "cancelProcessInstance" => eng.cancel_instance(&param("processInstanceKey")),
-            "assignUserTask" => eng.assign_user_task(
-                &param("userTaskKey"),
-                &s(&body["assignee"]),
-                body["allowOverride"].as_bool().unwrap_or(true),
-            ),
-            "unassignUserTask" => eng.unassign_user_task(&param("userTaskKey")),
-            "updateUserTask" => {
-                eng.update_user_task(&param("userTaskKey"), &body["changeset"].to_string())
-            }
-            "completeUserTask" => {
-                eng.complete_user_task(&param("userTaskKey"), &vars_json(&body["variables"]))
-            }
-            "searchProcessInstances" => eng.search_process_instances(&body.to_string()),
-            "searchUserTasks" => eng.search_user_tasks(&body.to_string()),
-            "searchVariables" => eng.search_variables(&body.to_string(), None),
-            "searchIncidents" => eng.search_incidents(&body.to_string()),
-            other => panic!("no TestEngine adapter for operation `{other}`"),
-        };
-        r.map_err(|_| ())
-    }));
-    match result {
-        Ok(Ok(text)) => Outcome::Accepted(serde_json::from_str(&text).unwrap_or(J::String(text))),
-        Err(payload) if !is_host_rejection(payload.as_ref()) => resume_unwind(payload),
-        Ok(Err(())) | Err(_) => Outcome::Rejected {
-            status: None,
-            title: None,
-        },
-    }
-}
-
-/// Only a panic raised by the facade's host-side `js_err` is a rejection.
-/// Any other panic — a missing path param, an unadapted operation, or a
-/// genuine engine crash — must fail the test, never masquerade as drift.
-fn is_host_rejection(payload: &(dyn std::any::Any + Send)) -> bool {
-    let msg = payload
-        .downcast_ref::<String>()
-        .map(String::as_str)
-        .or_else(|| payload.downcast_ref::<&str>().copied());
-    msg.is_some_and(|m| m.starts_with(HOST_REJECTION_PREFIX))
+/// Send the step's request, byte for byte as the server receives it, through
+/// the `TestEngine`'s transport-free REST driver, `handle()` (#992). Every
+/// positional `TestEngine` method that serves a REST operation is a thin
+/// `handle()` wrapper (the `FACADE` guard in `engine-wasm/src/facade.rs`), so
+/// this is the one wasm implementation of the operation.
+fn wasm_run(
+    eng: &mut TestEngine,
+    ops: &BTreeMap<String, (Method, String)>,
+    step: &Step,
+    vars: &BTreeMap<String, String>,
+) -> Outcome {
+    let req = step_request(ops, step, vars);
+    let headers = json!({ "content-type": req.content_type }).to_string();
+    let res: J =
+        serde_json::from_str(&eng.handle(req.method.as_str(), &req.path, &headers, &req.body))
+            .expect("handle() answers JSON");
+    let status = res["status"]
+        .as_u64()
+        .and_then(|s| u16::try_from(s).ok())
+        .expect("handle() status");
+    outcome(status, res["body"].as_str().unwrap_or_default().as_bytes())
 }
 
 // -------------------------------------------------------------- comparing --
@@ -709,7 +635,7 @@ async fn run_all() -> BTreeMap<String, Vec<String>> {
         let mut wasm_vars = BTreeMap::new();
         for step in &scenario.steps {
             let s_out = server.run(step, &server_vars).await;
-            let w_out = wasm_run(&mut eng, step, &wasm_vars);
+            let w_out = wasm_run(&mut eng, &ops, step, &wasm_vars);
             capture(&s_out, step, &mut server_vars, "server");
             capture(&w_out, step, &mut wasm_vars, "wasm");
             results.insert(
@@ -856,38 +782,48 @@ fn bare_step(op: &str) -> Step {
 }
 
 #[test]
-#[should_panic(expected = "no TestEngine adapter for operation `noSuchOperation`")]
+#[should_panic(expected = "spec has no operationId `noSuchOperation`")]
 fn unadapted_operation_fails_loudly_not_as_rejection() {
     wasm_run(
         &mut TestEngine::new(),
+        &spec_operations(),
         &bare_step("noSuchOperation"),
         &BTreeMap::new(),
     );
 }
 
 #[test]
-#[should_panic(expected = "needs path param jobKey")]
+#[should_panic(expected = "unfilled path parameter")]
 fn missing_path_param_fails_loudly_not_as_rejection() {
     wasm_run(
         &mut TestEngine::new(),
+        &spec_operations(),
         &bare_step("completeJob"),
         &BTreeMap::new(),
     );
 }
 
+/// A wasm rejection carries the HTTP status and ProblemDetail `title`, so the
+/// comparison checks them like the server's (the #1957 bare-string defect).
 #[test]
-fn facade_rejection_is_a_status_less_rejection() {
+fn wasm_rejection_carries_status_and_title() {
     let mut step = bare_step("completeJob");
-    step.params.insert("jobKey".into(), "not-a-key".into());
-    assert!(matches!(
-        wasm_run(&mut TestEngine::new(), &step, &BTreeMap::new()),
+    step.params
+        .insert("jobKey".into(), "2251799813699999".into());
+    step.body = Some(json!({ "variables": {} }));
+    let out = wasm_run(
+        &mut TestEngine::new(),
+        &spec_operations(),
+        &step,
+        &BTreeMap::new(),
+    );
+    assert_eq!(
+        out,
         Outcome::Rejected {
-            status: None,
-            title: None
+            status: Some(404),
+            title: Some("NOT_FOUND".into())
         }
-    ));
-    assert!(is_host_rejection(&format!("{HOST_REJECTION_PREFIX}x")));
-    assert!(!is_host_rejection(&"index out of bounds"));
+    );
 }
 
 #[test]
@@ -1014,7 +950,12 @@ async fn multipart_deploy_fixtures_agree_between_server_and_wasm() {
             fences: 0,
         };
         match server
-            .send(method.clone(), &path, &ct, Body::from(body.clone()))
+            .send(HttpRequest {
+                method: method.clone(),
+                path: path.clone(),
+                content_type: ct.clone(),
+                body: body.clone(),
+            })
             .await
         {
             Outcome::Accepted(v) => {
