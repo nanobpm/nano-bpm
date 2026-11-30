@@ -2542,6 +2542,40 @@ impl Journal {
     /// The RESIDENT instance a key-targeted, completion-capable command
     /// addresses (the cold routing index only names cold ones). Used to walk
     /// its ancestor chain before apply (#2104).
+    /// Whether `command` can drive a token onward and so cascade a
+    /// completion or termination through the call-activity tree (#2104
+    /// review). Fails open towards PREPARATION: every command not named
+    /// here as non-advancing is treated as cascade-capable. Job settlements
+    /// of a resident job that is no longer live (`Completed`/`Errored`/
+    /// `Canceled`, or parked `Failed`) are answered by the engine before any
+    /// token moves (idempotent replay success or a rejection), so they too
+    /// need no tree.
+    fn command_can_cascade(&self, command: &Command) -> bool {
+        match command {
+            Command::ActivateJobsByKey { .. }
+            | Command::UpdateJobTimeout { .. }
+            | Command::UpdateJobRetries { .. }
+            | Command::UpdateJob { .. }
+            | Command::AssignUserTask { .. }
+            | Command::UnassignUserTask { .. }
+            | Command::UpdateUserTask { .. }
+            | Command::SuspendInstance { .. }
+            | Command::DeleteProcessInstanceHistory { .. } => false,
+            Command::CompleteJob { job_key, .. }
+            | Command::FailJob { job_key, .. }
+            | Command::ThrowJobError { job_key, .. } => {
+                self.engine.state().jobs.get(job_key).is_none_or(|job| {
+                    matches!(
+                        job.state,
+                        nanobpmn_engine_core::JobState::Created
+                            | nanobpmn_engine_core::JobState::Activated
+                    )
+                })
+            }
+            _ => true,
+        }
+    }
+
     fn resident_command_instance(&self, command: &Command) -> Option<Key> {
         let state = self.engine.state();
         match command {
@@ -2996,6 +3030,18 @@ impl Journal {
             if self.rehydrate_cold(key) == ColdRehydration::Unreadable {
                 unavailable.get_or_insert(key);
             }
+        }
+        // Commands that cannot advance a token (keyed activation, timeout /
+        // retry / property updates, user-task assignment, suspension, history
+        // deletion) and settlement replays of an already-settled job cannot
+        // complete anything, so they need no ancestor or whole-tree
+        // preparation: an unreadable cold sibling must not reject them
+        // (#2104 review).
+        if !self.command_can_cascade(command) {
+            return match unavailable {
+                Some(instance_key) => Err(EngineError::InstanceUnavailable { instance_key }),
+                None => self.ensure_variables_resident_for_command(command),
+            };
         }
         // #2104: any key-targeted command may complete its instance and
         // cascade releases up the call-activity chain. Walk the chain of every
@@ -7393,6 +7439,121 @@ mod tests {
         force_mixed_residency(&mut journal, &[child], &[true]);
         corrupt_row(&path, "cold", "snapshot", child);
         (journal, path, impaired, healthy)
+    }
+
+    /// #2104 review: commands that cannot advance a token (keyed
+    /// activation, timeout update) and a leased settlement REPLAY of an
+    /// already-completed job must not be rejected because a cold sibling
+    /// call-activity child is unreadable — they never cascade.
+    #[test]
+    fn non_cascading_commands_ignore_an_unreadable_cold_sibling() {
+        let work = ProcessBuilder::new("wk")
+            .start_event("s")
+            .service_task("w", "w")
+            .end_event("e")
+            .connect("s", "w")
+            .connect("w", "e")
+            .build()
+            .unwrap();
+        let top = ProcessBuilder::new("tp")
+            .start_event("s")
+            .parallel_gateway("f")
+            .service_task("a", "mine")
+            .service_task("b", "mine")
+            .call_activity("c", "wk")
+            .end_event("e1")
+            .end_event("e2")
+            .end_event("e3")
+            .connect("s", "f")
+            .connect("f", "a")
+            .connect("f", "b")
+            .connect("f", "c")
+            .connect("a", "e1")
+            .connect("b", "e2")
+            .connect("c", "e3")
+            .build()
+            .unwrap();
+        let path = restart_store_path("non-cascading-sibling");
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+        journal.set_cold_spill(store, 1, 0);
+        for def in [work, top] {
+            let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        }
+        let top_key = journal
+            .apply_synced(Command::create_instance("tp"))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        let activation = journal
+            .apply_synced(Command::activate_jobs_with_options(
+                "mine",
+                "w1",
+                1,
+                60_000,
+                0,
+                nanobpmn_engine_core::JobActivationOptions {
+                    with_lease: true,
+                    ..Default::default()
+                },
+            ))
+            .unwrap()
+            .to_vec();
+        let (settled, token) = activation
+            .iter()
+            .find_map(|e| match e {
+                Event::JobActivated {
+                    job_key,
+                    lease_token: Some(t),
+                    ..
+                } => Some((*job_key, t.clone())),
+                _ => None,
+            })
+            .unwrap();
+        let settle = Command::complete_job(settled).with_lease_token(Some(token));
+        let _ = journal.apply_synced(settle.clone()).unwrap();
+        let other = *journal
+            .engine
+            .state()
+            .jobs
+            .iter()
+            .find(|(k, j)| j.job_type == "mine" && **k != settled)
+            .unwrap()
+            .0;
+        let child = *journal
+            .engine
+            .state()
+            .instances
+            .iter()
+            .find(|(_, i)| i.parent_process_instance_key == Some(top_key))
+            .unwrap()
+            .0;
+        force_mixed_residency(&mut journal, &[child], &[true]);
+        corrupt_row(&path, "cold", "snapshot", child);
+
+        let replay = journal.apply_synced(settle);
+        assert!(
+            replay.as_ref().is_ok_and(|events| events.is_empty()),
+            "a leased settlement replay is an idempotent success: {replay:?}"
+        );
+        let keyed = journal.apply_synced(Command::activate_jobs_by_key(
+            vec![other],
+            "w2",
+            60_000,
+            0,
+            nanobpmn_engine_core::JobActivationOptions::default(),
+        ));
+        assert!(keyed.is_ok(), "keyed activation: {keyed:?}");
+        let timeout = journal.apply_synced(Command::update_job_timeout(other, 120_000));
+        assert!(timeout.is_ok(), "timeout update: {timeout:?}");
+        // A live completion CAN cascade, so it still fails closed.
+        assert!(matches!(
+            journal.apply_synced(Command::complete_job(other)),
+            Err(EngineError::InstanceUnavailable { .. })
+        ));
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     fn armed_timers_of(journal: &Journal, key: Key) -> usize {
