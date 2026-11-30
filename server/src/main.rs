@@ -12154,8 +12154,8 @@ impl ServerImpl {
             return signal_key;
         }
 
-        const SIGNAL_FANOUT_ATTEMPTS: usize = 8;
-        let mut attempt = 0;
+        const SIGNAL_FANOUT_ATTEMPTS: u32 = 8;
+        let mut attempt: u32 = 0;
         // A failed LOCAL apply is ambiguous: it may have committed under a key
         // it never returned, so no unkeyed send may follow it.
         let mut ambiguous = local_failed;
@@ -12168,7 +12168,9 @@ impl ServerImpl {
                 if completed.contains(&p) {
                     continue;
                 }
-                let node = self.partition_write_node(p);
+                // Rotates through `p`'s replicas when this node hosts none, so
+                // retries reach a re-elected leader (#1582).
+                let node = self.route_forward_candidate(p, attempt - 1);
                 if node != topology.node_id {
                     sends.entry(node).or_default().push(p);
                 }
@@ -12188,21 +12190,26 @@ impl ServerImpl {
                         )
                         .await
                     {
-                        Ok(res) if res.status == 200 => {
-                            let (key, applied) = parse_signal_fanout_reply(res.body.as_ref());
-                            if signal_key.is_none() {
-                                signal_key = key;
-                            }
-                            // Only partitions the peer was asked for count.
-                            completed
-                                .extend(applied.into_iter().filter(|p| partitions.contains(p)));
-                        }
                         Ok(res) => {
-                            ambiguous = true;
-                            tracing::warn!("signal fan-out to node {node}: status {}", res.status)
+                            if absorb_signal_fanout_reply(
+                                res.status,
+                                res.body.as_ref(),
+                                partitions,
+                                &mut signal_key,
+                                &mut completed,
+                            ) {
+                                ambiguous = true;
+                                tracing::warn!(
+                                    "signal fan-out to node {node}: status {}",
+                                    res.status
+                                )
+                            }
                         }
                         Err(e) => {
-                            ambiguous = true;
+                            // A pre-send failure (`NotSent`) never reached the
+                            // peer, so it is safe to retry; only an outcome
+                            // that may have committed is ambiguous.
+                            ambiguous |= e.outcome_unknown();
                             tracing::warn!("signal fan-out to node {node} failed: {e}")
                         }
                     },
@@ -29130,6 +29137,28 @@ fn signal_key_of(events: &[Event]) -> Option<u64> {
         Event::SignalBroadcast { signal_key, .. } => Some(*signal_key),
         _ => None,
     })
+}
+
+/// Folds one peer's signal fan-out reply into the broadcast's state (#2168):
+/// adopts the peer's signal key when none is known yet and marks completed
+/// every partition the peer confirms applying (only those it was asked for).
+/// A non-200 reply (a partial failure) still carries its confirmed key and
+/// partitions, so they are kept — dropping them would let a retry re-trigger
+/// delivered partitions or answer 503 despite delivery. Returns whether the
+/// outcome is ambiguous (any non-200: the failed part may have committed).
+fn absorb_signal_fanout_reply(
+    status: u16,
+    body: Option<&serde_json::Value>,
+    asked: &[u64],
+    signal_key: &mut Option<u64>,
+    completed: &mut std::collections::BTreeSet<u64>,
+) -> bool {
+    let (key, applied) = parse_signal_fanout_reply(body);
+    if signal_key.is_none() {
+        *signal_key = key;
+    }
+    completed.extend(applied.into_iter().filter(|p| asked.contains(p)));
+    status != 200
 }
 
 /// Decodes a peer's `BroadcastSignal` reply body `{signalKey,
@@ -65382,6 +65411,36 @@ fn publish_fanout_may_send(message_key: Option<u64>, ambiguous: bool) -> bool {
 #[cfg(test)]
 mod publish_fanout_retry_tests {
     use super::publish_fanout_should_retry as retry;
+
+    /// #2168 review: a peer's partial failure (non-200) still reports the key
+    /// and partitions it confirmed; they must be kept (else a retry re-triggers
+    /// delivered partitions, or the gateway answers 503 despite delivery),
+    /// while the outcome stays ambiguous. Partitions the peer was not asked
+    /// for never count.
+    #[test]
+    fn signal_fanout_partial_failure_keeps_confirmed_key_and_partitions() {
+        use super::absorb_signal_fanout_reply as absorb;
+        let body = serde_json::json!({"signalKey": "77", "appliedPartitions": [1, 5]});
+        let mut key = None;
+        let mut done = std::collections::BTreeSet::new();
+        assert!(absorb(503, Some(&body), &[1, 2], &mut key, &mut done));
+        assert_eq!(key, Some(77));
+        assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![1]);
+
+        // A 200 is not ambiguous and never overwrites a known key.
+        let mut key = Some(9);
+        let mut done = std::collections::BTreeSet::new();
+        assert!(!absorb(200, Some(&body), &[5], &mut key, &mut done));
+        assert_eq!(key, Some(9));
+        assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![5]);
+
+        // A bodiless failure is ambiguous and confirms nothing.
+        let mut key = None;
+        let mut done = std::collections::BTreeSet::new();
+        assert!(absorb(503, None, &[1], &mut key, &mut done));
+        assert_eq!(key, None);
+        assert!(done.is_empty());
+    }
 
     #[test]
     fn no_unkeyed_send_after_an_ambiguous_outcome() {

@@ -9516,3 +9516,20 @@ fn inclusive_join_in_a_subprocess_fires_once_with_a_sibling_scope_timer() {
     assert!(order.contains(&"y"), "{order:?}");
     assert_eq!(join_fire_count(&fired, "g2"), 1, "{fired:#?}");
 }
+
+/// A broadcast's signal key is shared by every partition it fans out to
+/// (#2168), so it may be foreign: a [`Event::SignalCorrelated`] must route by
+/// its subscription / instance / element-instance keys, never the signal key —
+/// otherwise legacy (untagged) replay misroutes the correlation.
+#[test]
+fn signal_correlated_routes_by_local_keys_not_shared_signal_key() {
+    use crate::state::compose_key;
+    let correlated = Event::SignalCorrelated {
+        subscription_key: compose_key(1, 3),
+        signal_key: compose_key(2, 9),
+        instance_key: compose_key(1, 2),
+        element_instance_key: compose_key(1, 4),
+        element_id: "c".into(),
+    };
+    assert_eq!(correlated.owning_partition(), 1);
+}
