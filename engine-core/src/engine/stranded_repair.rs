@@ -35,15 +35,7 @@ impl Engine {
             Lifecycle::Active => {
                 facts.tokens = instance.active.len();
                 for element_id in instance.active.values() {
-                    // A listener-bearing end event is never "plain": a replay
-                    // cut between two listener jobs leaves it with no pending
-                    // work, yet completing it would skip the rest of a start
-                    // chain or restart an end chain. Fail closed (#2104).
-                    if matches!(
-                        self.element_kind(instance_key, element_id),
-                        Some(ElementKind::EndEvent)
-                    ) && !self.has_execution_listeners(instance_key, element_id)
-                    {
+                    if self.is_plain_end_event(instance_key, element_id) {
                         facts.plain_end_tokens += 1;
                     } else {
                         // Not all on end events: nothing to repair.
@@ -78,6 +70,36 @@ impl Engine {
             Lifecycle::Other => {}
         }
         stranded_completion::decide(facts)
+    }
+
+    /// Whether the token on `element_id` is a *plain* end event that the net
+    /// may complete. Fails closed on every shape where a replay prefix can cut
+    /// the activation short with no pending work left to show for it (#2104):
+    ///
+    /// - execution listeners: a cut between two listener jobs would skip the
+    ///   rest of a start chain or restart an end chain;
+    /// - input mappings: `ElementActivated` precedes the input-scope writes,
+    ///   so a cut there leaves the inputs unapplied;
+    /// - a process that can fork (a parallel/inclusive gateway, or any
+    ///   non-exclusive element with several outgoing flows): `SequenceFlowTaken`
+    ///   retains no pending activation, so a cut after the end token's
+    ///   activation can lose a sibling branch that completing would skip.
+    fn is_plain_end_event(&self, instance_key: Key, element_id: &str) -> bool {
+        let Some(process) = self.process_of_instance(instance_key) else {
+            return false;
+        };
+        let Some(element) = process.element(element_id) else {
+            return false;
+        };
+        matches!(element.kind, ElementKind::EndEvent)
+            && element.start_listeners.is_empty()
+            && element.end_listeners.is_empty()
+            && element.io.inputs.is_empty()
+            && !process.elements.values().any(|e| match e.kind {
+                ElementKind::ParallelGateway | ElementKind::InclusiveGateway => true,
+                ElementKind::ExclusiveGateway | ElementKind::EventBasedGateway => false,
+                _ => e.outgoing.len() > 1,
+            })
     }
 
     /// Whether `instance` owns a job that is still pending (created, locked or

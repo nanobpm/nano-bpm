@@ -2662,6 +2662,77 @@ mod stranded_completion_net {
         assert!(engine.stranded_completion_candidates().is_empty());
     }
 
+    /// Replays the parent+`child` history up to (and including) the child's
+    /// `ic_end` `ElementActivated` emitted by instance creation.
+    fn cut_at_end_activation(child: crate::model::ProcessDefinition) -> Engine {
+        let (_, parent) = models();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        log.extend(engine.apply_command(Command::DeployProcess(child)).unwrap());
+        log.extend(
+            engine
+                .apply_command(Command::DeployProcess(parent))
+                .unwrap(),
+        );
+        let tail = engine
+            .apply_command(Command::create_instance("feature"))
+            .unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| {
+                matches!(e, Event::ElementActivated { element_id, .. } if element_id == "ic_end")
+            })
+            .expect("cut point present");
+        log.extend(tail.into_iter().take(cut + 1));
+        replayed(log)
+    }
+
+    /// #2104 review: after a parallel fork, a cut can keep the end token's
+    /// activation but lose the sibling branch's (`SequenceFlowTaken` retains no
+    /// pending activation). Completing the end token would skip that branch.
+    #[test]
+    fn a_forked_child_end_token_is_not_completed() {
+        let child = ProcessBuilder::new("ic")
+            .start_event("s")
+            .parallel_gateway("fork")
+            .end_event("ic_end")
+            .service_task("work", "work")
+            .end_event("work_end")
+            .connect("s", "fork")
+            // `work` first, so the fork activates `ic_end` before `work`.
+            .connect("fork", "work")
+            .connect("fork", "ic_end")
+            .connect("work", "work_end")
+            .build()
+            .unwrap();
+        let engine = cut_at_end_activation(child);
+        assert!(engine.stranded_completion_candidates().is_empty());
+    }
+
+    /// #2104 review: `ElementActivated` precedes the input-scope writes, so a
+    /// cut there leaves an input-mapped end event with its inputs unapplied.
+    #[test]
+    fn an_input_mapped_end_event_is_not_completed() {
+        let child = ProcessBuilder::new("ic")
+            .start_event("s")
+            .end_event("ic_end")
+            .with_io(
+                "ic_end",
+                crate::model::IoMapping {
+                    inputs: vec![crate::model::Mapping {
+                        source: "=1".to_string(),
+                        target: "local".to_string(),
+                    }],
+                    outputs: Vec::new(),
+                },
+            )
+            .connect("s", "ic_end")
+            .build()
+            .unwrap();
+        let engine = cut_at_end_activation(child);
+        assert!(engine.stranded_completion_candidates().is_empty());
+    }
+
     #[test]
     fn healthy_and_working_instances_are_never_candidates() {
         let (child, parent) = models();
