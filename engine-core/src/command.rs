@@ -1464,6 +1464,10 @@ impl Command {
         h.0
     }
 
+    /// The [`Command::kind`] of [`Command::CompleteJob`]; shared with the
+    /// per-command problem override so a rename cannot drift (#1981).
+    pub const COMPLETE_JOB_KIND: &'static str = "complete_job";
+
     /// A stable, allocation-free `&'static str` discriminant for this command,
     /// used as a metrics label so per-command actor cost (wall time and
     /// allocated bytes) can be attributed by kind. Kept in lockstep with the
@@ -1483,7 +1487,7 @@ impl Command {
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",
             Command::EvaluateDecision { .. } => "evaluate_decision",
             Command::CreateInstance { .. } => "create_instance",
-            Command::CompleteJob { .. } => "complete_job",
+            Command::CompleteJob { .. } => Command::COMPLETE_JOB_KIND,
             Command::AssignUserTask { .. } => "assign_user_task",
             Command::UnassignUserTask { .. } => "unassign_user_task",
             Command::UpdateUserTask { .. } => "update_user_task",
