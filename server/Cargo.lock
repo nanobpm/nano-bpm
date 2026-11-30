@@ -1631,6 +1631,7 @@ dependencies = [
  "nano-version-stamp",
  "nanobpm-console-api",
  "nanobpm-gateway-rest",
+ "nanobpmn-agent-command",
  "nanobpmn-engine-core",
  "nanobpmn-engine-wasm",
  "nanobpmn-read-model",
@@ -1649,6 +1650,18 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uuid",
+ "validator",
+]
+
+[[package]]
+name = "nanobpmn-agent-command"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "nanobpm-gateway-rest",
+ "nanobpmn-engine-core",
+ "serde",
+ "serde_json",
  "validator",
 ]
 
