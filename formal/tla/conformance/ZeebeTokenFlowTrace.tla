@@ -24,6 +24,14 @@
 (*   | "fire:<j>"     | ELEMENT_ACTIVATED of a join gateway              |  *)
 (*   | "defer:<j>"    | (unobservable: a join arrival that waits)        |  *)
 (*   | "done"         | ELEMENT_COMPLETED of the process instance        |  *)
+(*   | "complete:<t>" | the completeJob command of task t (evidence)     |  *)
+(*   | "correlate:<c>"| the publishMessage correlating catch c (evidence)|  *)
+(*   | "update"       | an updateVariables command (boundary evidence)   |  *)
+(*                                                                         *)
+(* The two evidence milestones (#1970) come from the capture SCRIPT, not the *)
+(* records: they make every client command's model action (and its outgoing *)
+(* flows) mandatory at its step boundary, so a capture that lost a command's *)
+(* continuation cannot pass as a shorter behaviour the model accepts at rest.*)
 (*                                                                         *)
 (* A step consumes the next |E| trace entries, which must equal its emitted  *)
 (* set E (order WITHIN one step is free: Zeebe writes one command's records  *)
@@ -81,19 +89,31 @@ DrainDecision(f) ==
 \* limit are ignored), so the longest accepted prefix is found per entry and
 \* the first wrong entry — not a valid sibling of its step — is blamed. Full
 \* validation (`MatchLimit = Len(Trace)`) keeps the exact match.
-Match(E) ==
+\* Consume |E| entries starting after trace position `p` (see `Match`).
+MatchAt(p, E) ==
+    LET k == Cardinality(E) IN
+    \/ /\ p + k <= Len(Trace)
+       /\ {Trace[i] : i \in (p + 1)..(p + k)} = E
+       /\ pos' = p + k
+    \/ /\ MatchLimit < Len(Trace)
+       /\ pos < MatchLimit
+       /\ p + k > MatchLimit
+       /\ LET W == {Trace[i] : i \in (p + 1)..MatchLimit} IN
+            /\ W \subseteq E
+            /\ Cardinality(W) = MatchLimit - p
+       /\ pos' = MatchLimit
+
+Match(E) == IF Unconstrained THEN pos' = pos ELSE MatchAt(pos, E)
+
+\* A COMMAND action's label: its evidence `h` must be the very next entry
+\* (the command boundary, #1970), then its continuation E in any order. So a
+\* continuation shifted BEFORE its command (into the previous step) is
+\* rejected rather than consumed together with it as one set.
+MatchLed(h, E) ==
     IF Unconstrained THEN pos' = pos
-    ELSE LET k == Cardinality(E) IN
-         \/ /\ pos + k <= Len(Trace)
-            /\ {Trace[i] : i \in (pos + 1)..(pos + k)} = E
-            /\ pos' = pos + k
-         \/ /\ MatchLimit < Len(Trace)
-            /\ pos < MatchLimit
-            /\ pos + k > MatchLimit
-            /\ LET W == {Trace[i] : i \in (pos + 1)..MatchLimit} IN
-                 /\ W \subseteq E
-                 /\ Cardinality(W) = MatchLimit - pos
-            /\ pos' = MatchLimit
+    ELSE /\ pos < Len(Trace)
+         /\ Trace[pos + 1] = h
+         /\ MatchAt(pos + 1, E)
 
 Decide(D) == IF PrintDecisions THEN \A d \in D : PrintT(<<"DECISION", d>>) ELSE TRUE
 
@@ -104,9 +124,13 @@ TraceNext ==
          /\ Z!DrainVia(f, S)
          /\ Match(DrainEmits(f, S))
          /\ Decide(DrainDecision(f))
-    \/ \E t \in Z!Tasks : Z!CompleteTask(t) /\ Match({"flow:" \o g : g \in Z!Out(t)})
+    \/ \E t \in Z!Tasks : Z!CompleteTask(t)
+         /\ MatchLed("complete:" \o t, {"flow:" \o g : g \in Z!Out(t)})
     \/ \E n \in Z!EvtGateways : \E g \in Z!Out(n) :
-         Z!CorrelateEvent(n, g) /\ Match({})
+         Z!CorrelateEvent(n, g) /\ MatchLed("correlate:" \o Z!Target(g), {})
+    \* updateVariables moves no token (silent in the model) but is still a
+    \* command boundary: the instance must be settled when it lands.
+    \/ Z!Settled /\ ~Unconstrained /\ Match({"update"}) /\ UNCHANGED zvars
     \/ Z!CompleteInstance /\ Match({"done"})
 
 \* Where Zeebe's trace ENDS, the model must be at rest too: settled (no

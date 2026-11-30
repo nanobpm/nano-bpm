@@ -69,8 +69,9 @@ records that action emits (`stepMilestones` projects the records onto the same l
 | `DrainVia(f, S)` into a join that defers     | nothing (silent)                         | nothing (the activation command is rejected, no event)          |
 | `DrainVia(f, S)` into a non-join gateway    | `flow:<g>` for `g ∈ S`                   | `SEQUENCE_FLOW_TAKEN` of each chosen outflow                    |
 | `DrainVia(f, S)` into an end event           | nothing (silent)                         | end-event lifecycle (dropped, see below)                        |
-| `CompleteTask(t)`                           | `flow:<g>` for `g ∈ Out(t)`              | `SEQUENCE_FLOW_TAKEN` after the job completes                   |
-| `CorrelateEvent(n, g)`                      | nothing (silent)                         | the catch event is activated directly; no flow is taken         |
+| `CompleteTask(t)`                           | `complete:<t>` + `flow:<g>` for `g ∈ Out(t)` | the `completeJob` command (evidence) + `SEQUENCE_FLOW_TAKEN` after the job completes |
+| `CorrelateEvent(n, g)`                      | `correlate:<Tgt[g]>`                     | the `publishMessage` command (evidence); the catch is activated directly, no flow is taken |
+| `Settled` (no token moves)                  | `update`                                 | the `updateVariables` command (evidence of its boundary)        |
 | `CompleteInstance`                          | `done`                                   | `ELEMENT_COMPLETED` of the `PROCESS`                            |
 
 **What is dropped, and why that is sound.** The projection keeps only
@@ -89,7 +90,22 @@ behaviour of the model". It doesn't claim the model predicts the dropped
 records. Those are compared record-for-record by the differential harness
 (`formal/traces`, `engine-core/tests/zeebe_traces.rs`).
 
-Order inside one action's label is not checked (`Match` compares sets), because
+**Command evidence (#1970).** `complete:<t>` / `correlate:<c>` are not
+exporter records: `traceMilestones` derives them from the capture *script*
+(`commandEvidence`) and puts each at the head of its captured step. So every
+client command must be matched by its model action, with its continuation
+(outgoing flows), at its own step boundary, and the model must be `Settled`
+before the next command (`CompleteTask` / `CorrelateEvent` require it). A
+capture that recorded a command but lost its continuation used to project to a
+shorter prefix the model accepts at rest; it is now rejected. The golden must
+carry exactly the script's steps, in order, or the runner errors.
+
+A command's evidence must be the *first* entry its action consumes
+(`MatchLed`), so a continuation shifted before its command is rejected.
+`updateVariables` moves no token but emits `update`, matched only when the
+model is `Settled`, so its boundary survives flattening too.
+
+Order inside one action's continuation is not checked (`Match` compares sets), because
 Zeebe writes one command's follow-up records contiguously in an order the model
 abstracts. Order *between* actions is checked. Each label set is consumed whole,
 so a step's records can't interleave with another step's.
@@ -106,10 +122,10 @@ step** (the same client command's processing). This holds for Zeebe because
 and the engine processes all follow-up commands of a client command before it
 returns. The model makes the same assumption: one queued activation per
 arrival, drained by `DrainVia`. Same-step settlement is a **precondition
-supplied by the capture harness**, not something TLC verifies:
-`traceMilestones` flattens captured command boundaries before validation, so
-moving a join firing into a later captured step can leave the validated trace
-unchanged while changing the inferred fire/defer coverage. What TLC *does*
+supplied by the capture harness**. Command boundaries survive into the
+validated trace as the command evidence above, and the model must settle before
+each command, so moving a step's records (a join firing included) into a later
+captured step crosses an evidence milestone and is rejected by TLC. What TLC *does*
 check is the label-level shape: it only accepts a trace where each `fire:<j>`
 is produced by the drain of an arrival, so `fire:<j>` with no arrival, more
 fires than arrivals, or a fire before its arrivals are all **rejected** (see
