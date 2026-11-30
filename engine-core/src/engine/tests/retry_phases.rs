@@ -259,12 +259,11 @@ fn mi_body_end_listener_retry_uses_body_completion() {
     assert!(engine.is_completed(inst), "{:?}", job_types(&engine));
 }
 
-// Finding 6 (review r5796393495): the same restart must evaluate the body's
-// output mappings against the AGGREGATE view `complete_multi_instance_body`
-// uses — the body scope overlaid with the aggregated `outputCollection`. A
-// stale body-local `results` (the input-collection name shadowing the output
-// collection) must not win: without the overlay `=results -> summary` would
-// read the local list and overwrite the collected `summary` with `[]`.
+// #1999: the end-listener restart of an MI body must NOT re-project the
+// activity's output mappings at the body (Zeebe applies them per inner
+// instance only). `summary` keeps the value the LAST inner instance mapped
+// (its view of `results` before its own slot was collected) and the restart
+// leaves it untouched, while the aggregated `results` still reaches the root.
 #[test]
 fn mi_body_end_listener_retry_overlays_aggregated_collection() {
     let def = parse(
@@ -292,6 +291,8 @@ fn mi_body_end_listener_retry_overlays_aggregated_collection() {
     let (mut engine, inst) = start(def, items());
     assert_eq!(complete_all(&mut engine, "handle", &[]), 2);
     let incident = only_incident(&engine, "each");
+    let summary_before = root_var(&engine, inst, "summary");
+    assert!(summary_before.is_some(), "per-child mapping wrote summary");
     // The shadowing body-local collection: `results` defined in the BODY scope
     // (so a body-level read sees it) but nowhere the restart's projection would
     // propagate it to. The aggregate overlay must win over this stale local.
@@ -322,9 +323,10 @@ fn mi_body_end_listener_retry_overlays_aggregated_collection() {
     assert_eq!(root_var(&engine, inst, "results"), Some(collected.clone()));
     assert_eq!(
         root_var(&engine, inst, "summary"),
-        Some(collected),
-        "the restart re-projection reads the aggregated collection, not the stale body-local"
+        summary_before,
+        "the restart must not re-project the output mapping at the body"
     );
+    assert_ne!(root_var(&engine, inst, "summary"), Some(collected));
     assert_eq!(complete_all(&mut engine, "audit", &[]), 1);
     assert!(engine.is_completed(inst), "{:?}", job_types(&engine));
 }
@@ -365,12 +367,12 @@ fn mi_body_start_listener_retry_keeps_body_local_collection() {
     assert!(engine.is_completed(inst), "{:?}", job_types(&engine));
 }
 
-// Finding 6 (review r5796573293): on an END-chain retry the overlay is applied
-// BEFORE the output mappings, so a mapping that targets the collection name
-// wins — exactly as in `complete_multi_instance_body`, where the aggregated
-// `results` is written after the mappings and cannot be clobbered by one.
+// #1999: an output mapping targeting the collection name runs per inner
+// instance (into the body scope); the body's completion then propagates the
+// aggregated `outputCollection`, as Zeebe's `MultiInstanceBodyProcessor`
+// does. The end-listener restart re-projects nothing, so the aggregate stays.
 #[test]
-fn mi_body_end_listener_retry_output_mapping_wins_over_overlay() {
+fn mi_body_end_listener_retry_aggregate_wins_over_child_mapping() {
     let def = parse(
         r#"<bpmn:process id="mib" isExecutable="true">
           <bpmn:startEvent id="s" />
@@ -395,13 +397,11 @@ fn mi_body_end_listener_retry_output_mapping_wins_over_overlay() {
     );
     let (mut engine, inst) = start(def, items());
     assert_eq!(complete_all(&mut engine, "handle", &[]), 2);
-    // First-pass completion order (Zeebe: mappings before listeners): the
-    // mapping's `results = "mapped"` wins over the aggregate write in the
-    // parent scope, and listener 0's view sees the mapped value.
-    assert_eq!(
-        root_var(&engine, inst, "results"),
-        Some(Value::Str("mapped".into()))
-    );
+    let collected = Value::List(vec![
+        Value::Str("done:a".into()),
+        Value::Str("done:b".into()),
+    ]);
+    assert_eq!(root_var(&engine, inst, "results"), Some(collected.clone()));
     let incident = only_incident(&engine, "each");
     resolve(&mut engine, inst, &incident, &[]);
     let incident = only_incident(&engine, "each");
@@ -416,13 +416,10 @@ fn mi_body_end_listener_retry_output_mapping_wins_over_overlay() {
         "{:?}",
         engine.active_incidents()
     );
-    // The restart re-projection applies the overlay BEFORE the output
-    // mappings, so the mapping wins identically: `results` stays "mapped" —
-    // never clobbered back to the aggregate list, never re-nulled.
     assert_eq!(
         root_var(&engine, inst, "results"),
-        Some(Value::Str("mapped".into())),
-        "mapping-wins-over-overlay order is preserved on the restart"
+        Some(collected),
+        "the restart re-projects no body-level mapping over the aggregate"
     );
     assert_eq!(complete_all(&mut engine, "audit", &[]), 1);
     assert!(engine.is_completed(inst), "{:?}", job_types(&engine));

@@ -2804,9 +2804,11 @@ fn mi_sub_process_handler_body_with_end_listener_registers_no_compensation_subsc
 }
 
 /// Review r4478697236 (#901): routing a multi-instance compensation handler
-/// body back to its throw must not drop the body's output mappings. An
-/// aggregate mapping (`results` -> `undoResults`) is written to the parent
-/// scope before the throw resumes — with and without a body end listener.
+/// body back to its throw must not drop the activity's output mappings. As in
+/// Zeebe (#1999) they apply per INNER instance and propagate out of the body,
+/// so the mapped value (`item` -> `undoItem`) and the aggregated
+/// `outputCollection` reach the parent scope before the throw resumes — with
+/// and without a body end listener.
 fn run_mi_handler_output_mapping(with_body_end_listener: bool) {
     let mut b = ProcessBuilder::new("mi-handler-out")
         .start_event("start")
@@ -2830,8 +2832,8 @@ fn run_mi_handler_output_mapping(with_body_end_listener: bool) {
             crate::model::IoMapping {
                 inputs: Vec::new(),
                 outputs: vec![crate::model::Mapping {
-                    source: "=results".to_string(),
-                    target: "undoResults".to_string(),
+                    source: "=item".to_string(),
+                    target: "undoItem".to_string(),
                 }],
             },
         )
@@ -2856,13 +2858,13 @@ fn run_mi_handler_output_mapping(with_body_end_listener: bool) {
     let created = engine
         .apply_command(Command::create_instance_with(
             "mi-handler-out",
-            vars(&[("items", Value::List(vec![Value::Int(1), Value::Int(2)]))]),
+            vars(&[("items", Value::List(vec![Value::Int(7)]))]),
         ))
         .unwrap();
     let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
     complete_one(&mut engine, "book-job");
     let undo_jobs = engine.activate_jobs("undo-job", "w", 10, 60_000, 0);
-    assert_eq!(undo_jobs.len(), 2);
+    assert_eq!(undo_jobs.len(), 1);
     for job in undo_jobs {
         engine
             .apply_command(Command::complete_job(job.key))
@@ -2884,8 +2886,14 @@ fn run_mi_handler_output_mapping(with_body_end_listener: bool) {
     }
     // The throw resumed (token on `mid`) and the mapping reached the root.
     assert_eq!(
-        engine.variables(instance_key).get("undoResults"),
-        Some(&Value::List(vec![Value::Int(1), Value::Int(2)])),
+        engine.variables(instance_key).get("results"),
+        Some(&Value::List(vec![Value::Int(7)])),
+        "the MI handler body's output collection must propagate before the throw resumes: {:?}",
+        engine.variables(instance_key)
+    );
+    assert_eq!(
+        engine.variables(instance_key).get("undoItem"),
+        Some(&Value::Int(7)),
         "MI handler body output mapping must propagate before the throw resumes: {:?}",
         engine.variables(instance_key)
     );
