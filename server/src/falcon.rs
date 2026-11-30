@@ -1575,29 +1575,40 @@ async fn handle_client_frame(
                     return;
                 }
             };
-            let (events, applied, local_failed) = server
-                .broadcast_signal_local(
-                    signal_name,
-                    to_engine_vars(variables),
-                    only_partitions,
-                    operation_reference,
-                    signal_key,
-                )
-                .await;
-            let signal_key = signal_key.or_else(|| crate::signal_key_of(&events));
-            // Correlation may have advanced a token onto a service task.
-            server.signal_jobs_available();
-            conn.send(ServerFrame::CommandResult {
-                corr,
-                // A failed local apply is ambiguous: never a 200 (see
-                // `publish_peer_reply_status`).
-                status: crate::publish_peer_reply_status(!local_failed.is_empty()),
-                body: Some(serde_json::json!({
-                    "signalKey": signal_key.filter(|_| !applied.is_empty()).map(|k| k.to_string()),
-                    "appliedPartitions": applied,
-                    // Itemised so the originator marks only these indeterminate.
-                    "failedPartitions": local_failed,
-                })),
+            // Spawned (#2168 review): the local apply drives follow-up
+            // routing that may forward back to the very peer whose link this
+            // reader serves; holding the reader for it would make two nodes
+            // broadcasting to each other wait on themselves, and stall every
+            // unrelated frame on the link meanwhile.
+            let server = server.clone();
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                let (events, applied, local_failed) = server
+                    .broadcast_signal_local(
+                        signal_name,
+                        to_engine_vars(variables),
+                        only_partitions,
+                        operation_reference,
+                        signal_key,
+                    )
+                    .await;
+                let signal_key = signal_key.or_else(|| crate::signal_key_of(&events));
+                // Correlation may have advanced a token onto a service task.
+                server.signal_jobs_available();
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    // A failed local apply is ambiguous: never a 200 (see
+                    // `publish_peer_reply_status`).
+                    status: crate::publish_peer_reply_status(!local_failed.is_empty()),
+                    body: Some(serde_json::json!({
+                        "signalKey": signal_key
+                            .filter(|_| !applied.is_empty())
+                            .map(|k| k.to_string()),
+                        "appliedPartitions": applied,
+                        // Itemised so the originator marks only these indeterminate.
+                        "failedPartitions": local_failed,
+                    })),
+                });
             });
         }
         ClientFrame::CancelInstance {

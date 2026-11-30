@@ -12111,9 +12111,22 @@ impl ServerImpl {
             .await;
         // A correlated token may advance onto a catch whose subscription lives
         // on another partition: route those follow-ups like a publish does.
+        // The wait is bounded by its own deadline (#2168 review): routing runs
+        // in a detached supervisor that keeps (and records for re-drive)
+        // whatever is still in flight, so a slow peer never holds this
+        // broadcast's reply.
         if Self::has_routable_subscription_events(&events) {
-            self.drive_subscription_routing(Self::routable_events(&events), operation_reference)
-                .await;
+            let routing = self
+                .drive_subscription_routing(Self::routable_events(&events), operation_reference);
+            if tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, routing)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "signal broadcast: follow-up routing not finished within {:?}",
+                    ROUTE_ATTEMPT_OBSERVE
+                );
+            }
         }
         (events, applied, failed)
     }
@@ -59165,7 +59178,17 @@ mod subscription_placement_tests {
             owner(p)
                 .engine_handle_for(p)
                 .expect("local partition")
-                .with_low(|journal| journal.engine().signal_subscriptions().len())
+                // Only OPEN subscriptions: a correlated one is retained
+                // until a later sweep prunes it, so a bare `len()` would race
+                // that sweep.
+                .with_low(|journal| {
+                    journal
+                        .engine()
+                        .signal_subscriptions()
+                        .iter()
+                        .filter(|s| s.state == nanobpmn_engine_core::MessageSubscriptionState::Open)
+                        .count()
+                })
                 .await
         };
         // One waiting instance on every partition, on both nodes.
@@ -59236,6 +59259,118 @@ mod subscription_placement_tests {
             parse_signal_fanout_reply(res.body.as_ref()),
             (None, Vec::new())
         );
+    }
+
+    /// #2168 review: a forwarded broadcast must never block the peer link or
+    /// wait on itself across nodes. Two non-Raft nodes each hold instances
+    /// whose signal catch advances to a message catch subscribed on the OTHER
+    /// node's partitions, and fan a broadcast out to each other at the same
+    /// time. Each peer's follow-up routing forwards back over the very link
+    /// whose reader serves the other broadcast: if the frame handler held the
+    /// reader while routing, the two would wait on each other until the route
+    /// deadline. Both must complete promptly, and an unrelated frame on the
+    /// same links must keep flowing meanwhile.
+    #[tokio::test]
+    async fn concurrent_cross_node_signal_fanouts_never_block_the_peer_link() {
+        let (n0, n1) = two_node_cluster().await;
+        let local0 = n0.engine.topology().local_partitions();
+        let local1 = n1.engine.topology().local_partitions();
+        let key_on = |ok: &dyn Fn(u64) -> bool| {
+            (0..1024u32)
+                .map(|i| format!("k-{i}"))
+                .find(|k| ok(nanobpmn_engine_core::subscription_partition(k, 4)))
+                .expect("a correlation key for the wanted partition")
+        };
+        let owner = |p: u64| if local0.contains(&p) { &n0 } else { &n1 };
+        let mut instances = Vec::new();
+        for p in 0..4u64 {
+            // The message subscription lives on the other node's partitions.
+            let remote = key_on(&|t| local0.contains(&p) != local0.contains(&t));
+            let def = nanobpmn_engine_core::ProcessBuilder::new("go-then-msg")
+                .start_event("s")
+                .signal_intermediate_catch_event("wait", "go")
+                .message_intermediate_catch_event("msg", "m", "k")
+                .end_event("e")
+                .connect("s", "wait")
+                .connect("wait", "msg")
+                .connect("msg", "e")
+                .build()
+                .expect("valid process");
+            let handle = owner(p).engine_handle_for(p).expect("local partition");
+            let key = handle
+                .with_low(move |journal| {
+                    journal
+                        .apply_synced(Command::DeployProcess(def))
+                        .expect("deploy");
+                    let mut vars = std::collections::BTreeMap::new();
+                    vars.insert("k".to_string(), Value::Str(remote));
+                    journal
+                        .apply_synced(Command::create_instance_with("go-then-msg", vars))
+                        .expect("create")
+                        .iter()
+                        .find_map(|e| e.instance_key())
+                        .expect("instance key")
+                })
+                .await;
+            instances.push(key);
+        }
+        let link01 = n0.peers.link(1).await.expect("link to node 1");
+        let link10 = n1.peers.link(0).await.expect("link to node 0");
+        let budget = std::time::Duration::from_millis(1500);
+        let started = std::time::Instant::now();
+        let ping = |link: nano_server_raft::peer::PeerLink| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::timeout(
+                budget,
+                link.get_by_key(crate::falcon::ReadKind::ProcessInstance, 1),
+            )
+            .await
+        };
+        let (a, b, ping0, ping1) = tokio::join!(
+            tokio::time::timeout(
+                budget,
+                link01.broadcast_signal("go".into(), None, local1.clone(), None, Some(11))
+            ),
+            tokio::time::timeout(
+                budget,
+                link10.broadcast_signal("go".into(), None, local0.clone(), None, Some(12))
+            ),
+            ping(link01.clone()),
+            ping(link10.clone()),
+        );
+        let a = a
+            .expect("node 1 answers its broadcast promptly")
+            .expect("reply");
+        let b = b
+            .expect("node 0 answers its broadcast promptly")
+            .expect("reply");
+        assert_eq!(a.status, 200, "{a:?}");
+        assert_eq!(b.status, 200, "{b:?}");
+        ping0
+            .expect("unrelated frame to node 1 keeps flowing")
+            .expect("reply");
+        ping1
+            .expect("unrelated frame to node 0 keeps flowing")
+            .expect("reply");
+        assert!(started.elapsed() < budget, "{:?}", started.elapsed());
+        // Every follow-up message catch's routed open landed (Open) on the
+        // other node's message partition.
+        let mut opened = 0;
+        for p in 0..4u64 {
+            opened += owner(p)
+                .engine_handle_for(p)
+                .expect("local partition")
+                .with_low(|journal| {
+                    journal
+                        .engine()
+                        .message_subscriptions()
+                        .iter()
+                        .filter(|s| s.state == nanobpmn_engine_core::MessageSubscriptionState::Open)
+                        .count()
+                })
+                .await;
+        }
+        assert_eq!(opened, instances.len());
     }
 
     /// #1845: the publication gate is cluster-wide. A create answered EARLY by
