@@ -159,25 +159,28 @@ function connectorOutputMappingRunsEngineSide(TestEngine) {
 // `elementActivated` breakpoint on the call activity pauses the run there, which is
 // the decision point stubCallActivities engineers into Zeebe.
 //
-// Fidelity note: the WASM engine spawns the child *instance* eagerly when the call
-// activity activates, so at the pause the child root already exists — but it is
-// IDLE (no token, no job) until you resume. This differs from Zeebe's stub, which
-// creates no child at all. The recorder's decision point is nonetheless the same:
+// Fidelity note: like Zeebe (#2107), the child process activation is a queued
+// follow-up of the call activity's activation, so at the pause no child instance
+// exists yet — it is created only when you resume. The recorder's decision point:
 // resume to let the child do real work, or don't (mock). A clean "complete the call
 // element with mocked child outputs" is the residual documented in the README.
 function callActivityWaitState(TestEngine) {
   const bps = JSON.stringify([{ kind: "elementActivated", id: "call" }]);
 
-  // The wait state itself: paused on the call activity, with the child spawned but
-  // IDLE — no child job is served yet, so nothing has raced ahead of the decision.
+  // The wait state itself: paused on the call activity, with the child not yet
+  // spawned — no child job is served yet, so nothing has raced ahead of the decision.
   const assertParkedAtDecision = (eng) => {
     const st = j(eng.debugCreateInstance("parent", "{}", bps));
     assert.equal(st.paused, true, "paused at the call activity");
     assert.deepEqual(st.activeElements, ["call"], "the call activity is the pause point");
     const snap = j(eng.snapshot());
-    const childInst = snap.instances.find((i) => i.processId === "child");
-    assert.ok(childInst, "child instance root exists (engine spawns it eagerly)");
-    assert.deepEqual(childInst.activeElements ?? [], [], "child is idle — no token yet");
+    // #2107 (Zeebe order): the child process activation is a queued follow-up
+    // of the call activity's activation, so at the pause no child exists yet.
+    assert.equal(
+      snap.instances.find((i) => i.processId === "child"),
+      undefined,
+      "no child instance yet — its activation is queued behind the pause",
+    );
     assert.equal(
       snap.jobs.filter((x) => x.jobType === "childjob").length,
       0,

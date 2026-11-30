@@ -1965,6 +1965,12 @@ pub struct EventPattern {
     /// (the entry into the body, `start → review`) — #1528.
     #[serde(default)]
     pub from: Option<String>,
+    /// A `ProcessInstanceCreated` carries no `element_id`; its process is
+    /// `process_id`. Scoping on it lets a divergence name ONE instance's
+    /// creation (a call activity's child, #2107) without also matching the
+    /// parent's creation both sides journal.
+    #[serde(default)]
+    pub process_id: Option<String>,
 }
 
 impl EventPattern {
@@ -1979,6 +1985,10 @@ impl EventPattern {
                 .from
                 .as_deref()
                 .is_none_or(|f| body.get("from").and_then(Json::as_str) == Some(f))
+            && self
+                .process_id
+                .as_deref()
+                .is_none_or(|p| body.get("process_id").and_then(Json::as_str) == Some(p))
     }
 }
 
@@ -3564,4 +3574,30 @@ pub fn cross_release_checked(
         observational_filtered: filtered,
         ratified_divergent_entries: ratified_entries,
     })
+}
+
+#[cfg(test)]
+mod event_pattern_tests {
+    use super::{EventPattern, Json};
+
+    fn created(process_id: &str) -> Json {
+        serde_json::json!({"ProcessInstanceCreated": {"instance_key": 1, "process_id": process_id}})
+    }
+
+    /// #2107: a `process_id`-scoped pattern names ONE instance's creation (a
+    /// call activity's child) and never the parent's creation both builds
+    /// journal; an unscoped pattern still matches every creation.
+    #[test]
+    fn process_id_scopes_a_process_instance_created_pattern() {
+        let scoped: EventPattern = serde_json::from_value(
+            serde_json::json!({"variant": "ProcessInstanceCreated", "process_id": "callee"}),
+        )
+        .unwrap();
+        assert!(scoped.matches(&created("callee")));
+        assert!(!scoped.matches(&created("parent")));
+        let unscoped: EventPattern =
+            serde_json::from_value(serde_json::json!({"variant": "ProcessInstanceCreated"}))
+                .unwrap();
+        assert!(unscoped.matches(&created("parent")));
+    }
 }
