@@ -78,13 +78,16 @@ ignored silently:
    Release-note line for the current `upgrade-boundary` entries (the
    `cross-release` command also prints each one as an `UPGRADE BOUNDARY`
    line to call out): "**Behaviour change at the upgrade boundary: this
-   release changes what a multi-instance user task does (each child now
-   creates a real user task, #1528). Raft members re-execute committed
-   commands, so a rolling upgrade would leave replicas' journals and state
-   permanently divergent — do NOT roll this release across the cluster.
-   Upgrade only with the cluster quiesced and ALL members on this release;
-   upgrading the remaining members afterwards does not undo a divergence a
-   mixed-version window already wrote.**"
+   release changes what a task does when one of its boundary timers cannot
+   be armed (e.g. an unparsable `timeCycle`): the task's activation now fails
+   with an incident and creates no job or user task, as Zeebe does, where the
+   previous release created the job and raised the incident beside it
+   (https://github.com/nanobpm/nano-bpm/issues/1917). Raft members re-execute
+   committed commands, so a rolling upgrade would leave replicas' journals
+   and state permanently divergent — do NOT roll this release across the
+   cluster. Upgrade only with the cluster quiesced and ALL members on this
+   release; upgrading the remaining members afterwards does not undo a
+   divergence a mixed-version window already wrote.**"
 
    An entry **expires** (must be removed) once the
    previous release is at or past `introduced_in`, and a **stale** entry —
