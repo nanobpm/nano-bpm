@@ -885,9 +885,7 @@ impl TestEngine {
                 let user_task_key = path_key("userTaskKey", param(0))?;
                 let req = required_body::<models::UserTaskAssignmentRequest>(raw)?;
                 reject_action(present(req.action.as_ref()))?;
-                let assignee = req
-                    .assignee
-                    .clone()
+                let assignee = Some(req.assignee.clone())
                     .filter(|a| !a.is_empty())
                     .ok_or_else(|| {
                         Problem::invalid("assignUserTask: `assignee` must be a non-empty string")
@@ -912,6 +910,7 @@ impl TestEngine {
                     .as_ref()
                     .and_then(|r| present(r.changeset.as_ref()))
                     .map(|c| changeset(&c))
+                    .transpose()?
                     .unwrap_or_default();
                 self.exec(Command::UpdateUserTask {
                     user_task_key,
@@ -1025,14 +1024,16 @@ fn parse_headers(raw: &str) -> Result<BTreeMap<String, String>, Problem> {
 
 /// The engine changeset for a REST user-task `Changeset`. A REST `null` (or an
 /// absent field) preserves the attribute; dates are RFC 3339 strings.
-fn changeset(c: &models::Changeset) -> UserTaskChangeset {
-    UserTaskChangeset {
+fn changeset(c: &models::Changeset) -> Result<UserTaskChangeset, Problem> {
+    use nanobpmn_search::convert::clearable_date;
+    Ok(UserTaskChangeset {
         candidate_groups: present(c.candidate_groups.as_ref()),
         candidate_users: present(c.candidate_users.as_ref()),
-        due_date: present(c.due_date.as_ref()).map(|d| Some(d.to_rfc3339())),
-        follow_up_date: present(c.follow_up_date.as_ref()).map(|d| Some(d.to_rfc3339())),
+        due_date: clearable_date("dueDate", &c.due_date).map_err(Problem::invalid)?,
+        follow_up_date: clearable_date("followUpDate", &c.follow_up_date)
+            .map_err(Problem::invalid)?,
         priority: present(c.priority.as_ref()).map(i32::from),
-    }
+    })
 }
 
 impl TestEngine {
@@ -1075,6 +1076,14 @@ impl TestEngine {
                         || r.runtime_instructions.is_some()
                         || r.await_completion == Some(true),
                 )
+            }
+            I::ProcessInstanceCreationInstructionByVersionTag(r) => {
+                return Err(Problem::invalid(
+                    nanobpmn_search::convert::version_tag_create_rejection(
+                        &r.process_definition_id,
+                        &r.process_definition_version_tag,
+                    ),
+                ));
             }
         };
         // A request feature the in-browser engine does not implement is

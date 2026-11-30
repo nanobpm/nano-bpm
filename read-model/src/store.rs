@@ -1841,6 +1841,14 @@ impl<'a> RootResolver<'a> {
         let mut cache = self.cache.borrow_mut();
         resolve_root_from_row_with_cache(row, &mut **lookup, &mut cache)
     }
+
+    /// Point lookup of the process-instance row for `key` through the same
+    /// lookup the resolver walks, so a projection holding a resolver needs no
+    /// second store handle (e.g. the user task's owning-instance suspension).
+    pub fn process_instance(&self, key: Key) -> Option<ProcessInstanceRow> {
+        let mut lookup = self.lookup.borrow_mut();
+        (*lookup)(key)
+    }
 }
 
 pub struct JobRow {

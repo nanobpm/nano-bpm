@@ -8572,6 +8572,13 @@ impl ServerImpl {
                 b.fetch_variables.as_ref(),
                 b.request_timeout,
             ),
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
+                b,
+            ) => (
+                b.await_completion,
+                b.fetch_variables.as_ref(),
+                b.request_timeout,
+            ),
         };
         let await_completion = await_completion.unwrap_or(false);
 
@@ -8584,6 +8591,9 @@ impl ServerImpl {
                 b,
             ) => b.operation_reference,
             models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
+                b,
+            ) => b.operation_reference,
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
                 b,
             ) => b.operation_reference,
         };
@@ -8599,6 +8609,9 @@ impl ServerImpl {
             models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
                 b,
             ) => b.variables.as_ref(),
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
+                b,
+            ) => b.variables.as_ref(),
         }
         .map(from_object_map)
         .unwrap_or_default();
@@ -8610,6 +8623,9 @@ impl ServerImpl {
                 b,
             ) => (b.tags.clone(), b.business_id.clone()),
             models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
+                b,
+            ) => (b.tags.clone(), b.business_id.clone()),
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
                 b,
             ) => (b.tags.clone(), b.business_id.clone()),
         };
@@ -8632,6 +8648,18 @@ impl ServerImpl {
             models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
                 b,
             ) => (None, Some(b.process_definition_key.0.clone()), None),
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
+                b,
+            ) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    "Invalid data",
+                    400,
+                    nanobpmn_search::convert::version_tag_create_rejection(
+                        &b.process_definition_id,
+                        &b.process_definition_version_tag,
+                    ),
+                )));
+            }
         };
 
         // ADR-0020 Tier-1: shed if the engine's shared write path (raft-log fsync)
@@ -8668,6 +8696,9 @@ impl ServerImpl {
                     b.variables.as_ref()
                 }
                 models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(b) => {
+                    b.variables.as_ref()
+                }
+                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(b) => {
                     b.variables.as_ref()
                 }
             }
@@ -8773,6 +8804,9 @@ impl ServerImpl {
                 models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(b) => {
                     b.variables.as_ref()
                 }
+                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(b) => {
+                    b.variables.as_ref()
+                }
             }
             .and_then(|m| wire_variables(Some(m)));
             let first = if self.placement_mode.balances() {
@@ -8803,6 +8837,9 @@ impl ServerImpl {
                     b.variables.as_ref()
                 }
                 models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(b) => {
+                    b.variables.as_ref()
+                }
+                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(b) => {
                     b.variables.as_ref()
                 }
             }
@@ -9570,7 +9607,16 @@ impl ServerImpl {
 
         // Optional user-task-listener result (Camunda `JobResult` for user-task
         // jobs): a denial and/or corrections. `None` for ordinary completions.
-        let task_result = task_result_from_completion(body);
+        let task_result = match task_result_from_completion(body) {
+            Ok(r) => r,
+            Err(detail) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    "Invalid data",
+                    400,
+                    detail,
+                )));
+            }
+        };
 
         // Engine parity (`EngineError::TaskListenerJobWithVariables`): a
         // task-listener result cannot carry variables. Reject at the boundary
@@ -17136,9 +17182,10 @@ impl ServerImpl {
                     message_name: e.message_name,
                     partition_id: e.partition_id,
                     process_definition_id: e.process_definition_id,
-                    process_definition_key: models::ProcessDefinitionKey(
-                        e.process_definition_key.unwrap_or_default(),
-                    ),
+                    process_definition_key: e
+                        .process_definition_key
+                        .map(models::ProcessDefinitionKey)
+                        .map_or(types::Nullable::Null, types::Nullable::Present),
                     process_instance_key: models::ProcessInstanceKey(
                         e.process_instance_key.to_string(),
                     ),
@@ -18059,7 +18106,7 @@ impl ServerImpl {
             }
         };
 
-        let assignee = body.assignee.clone().unwrap_or_default();
+        let assignee = body.assignee.clone();
         // Per the v2 contract, assignment overrides an existing assignee unless
         // the caller explicitly opts out with allowOverride = false.
         let allow_override = match &body.allow_override {
@@ -18657,22 +18704,35 @@ impl ServerImpl {
             Some(types::Nullable::Null) => Some(Vec::new()),
             None => None,
         };
-        let to_date = |n: &Option<types::Nullable<chrono::DateTime<chrono::Utc>>>| match n {
-            Some(types::Nullable::Present(dt)) => Some(Some(dt.to_rfc3339())),
-            Some(types::Nullable::Null) => Some(None),
-            None => None,
-        };
         let to_priority = |n: &Option<types::Nullable<u8>>| match n {
             Some(types::Nullable::Present(p)) => Some(*p as i32),
             _ => None,
         };
 
+        // Dates are spec `ClearableDateTime`s: `null`/absent preserves, the
+        // empty string clears (one canonical decoder, shared with the wasm engine).
+        let dates = changeset.map(|cs| {
+            Ok::<_, String>((
+                nanobpmn_search::convert::clearable_date("dueDate", &cs.due_date)?,
+                nanobpmn_search::convert::clearable_date("followUpDate", &cs.follow_up_date)?,
+            ))
+        });
+        let (due_date, follow_up_date) = match dates.transpose() {
+            Ok(d) => d.unwrap_or_default(),
+            Err(detail) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    "Invalid data",
+                    400,
+                    detail,
+                )));
+            }
+        };
         let engine_changeset = match changeset {
             Some(cs) => nanobpmn_engine_core::UserTaskChangeset {
                 candidate_groups: to_list(&cs.candidate_groups),
                 candidate_users: to_list(&cs.candidate_users),
-                due_date: to_date(&cs.due_date),
-                follow_up_date: to_date(&cs.follow_up_date),
+                due_date,
+                follow_up_date,
                 priority: to_priority(&cs.priority),
             },
             None => nanobpmn_engine_core::UserTaskChangeset::default(),
@@ -26567,17 +26627,9 @@ impl ServerImpl {
     /// matched by the request filter and resolve each one (#1863).
     async fn resolve_incidents_batch_operation_impl(
         &self,
-        body: &Option<models::ProcessInstanceIncidentResolutionBatchOperationRequest>,
+        req: &models::ProcessInstanceIncidentResolutionBatchOperationRequest,
     ) -> Result<apis::process_instance::ResolveIncidentsBatchOperationResponse, ()> {
         use apis::process_instance::ResolveIncidentsBatchOperationResponse as Resp;
-        let Some(req) = body.as_ref() else {
-            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
-                rejection(
-                    ProblemKind::InvalidArgument,
-                    "A process instance filter is required.".to_string(),
-                ),
-            ));
-        };
         let op_type = models::BatchOperationTypeEnum::ResolveIncident;
         // Incident resolution honours the call-activity hierarchy filters; `state`
         // is ignored/overridden to ACTIVE by the matcher (spec §416-418).
@@ -27474,6 +27526,8 @@ fn decision_instance_result(
             .parse()
             .unwrap_or(models::DecisionInstanceStateEnum::Unknown),
         tenant_id: row.tenant_id.clone(),
+        // Nano has no storage ordinals (8.11); `null` per the spec.
+        storage_ordinal: types::Nullable::Null,
     }
 }
 
@@ -27503,6 +27557,7 @@ fn decision_instance_get_result(
         root_process_instance_key,
         state,
         tenant_id,
+        storage_ordinal,
     } = decision_instance_result(row);
     models::DecisionInstanceGetQueryResult {
         business_id,
@@ -27523,6 +27578,7 @@ fn decision_instance_get_result(
         root_process_instance_key,
         state,
         tenant_id,
+        storage_ordinal,
         evaluated_inputs: decision_instance_inputs(&row.inputs_json),
         matched_rules: decision_instance_rules(&row.rules_json),
     }
@@ -27718,7 +27774,7 @@ fn element_instance_result(
     let root_process_instance_key = roots.root_process_instance_key(row.instance_key);
 
     models::ElementInstanceResult::new(
-        row.process_definition_id.clone(),
+        types::Nullable::Present(row.process_definition_id.clone()),
         start_date,
         end_date,
         row.element_id.clone(),
@@ -27732,7 +27788,9 @@ fn element_instance_result(
         types::Nullable::Present(models::ProcessInstanceKey(
             root_process_instance_key.to_string(),
         )),
-        models::ProcessDefinitionKey(row.process_definition_key.clone()),
+        types::Nullable::Present(models::ProcessDefinitionKey(
+            row.process_definition_key.clone(),
+        )),
         incident_key,
     )
 }
@@ -28262,9 +28320,13 @@ fn job_search_result(
         job_key: models::JobKey(job.key.to_string()),
         kind: job_kind_enum,
         listener_event_type: job_listener_event_type_enum,
-        process_definition_id,
-        process_definition_key: models::ProcessDefinitionKey(process_definition_key),
+        process_definition_id: types::Nullable::Present(process_definition_id),
+        process_definition_key: types::Nullable::Present(models::ProcessDefinitionKey(
+            process_definition_key,
+        )),
         process_instance_key: models::ProcessInstanceKey(job.instance_key.to_string()),
+        // Nano has no storage ordinals (8.11); `null` per the spec.
+        storage_ordinal: types::Nullable::Null,
         root_process_instance_key,
         business_id,
         retries: job.retries,
@@ -28770,11 +28832,13 @@ fn reject_task_result_with_variables(
 /// it. See [`user_task_corrections_from_model`] for the field-by-field mapping.
 fn task_result_from_completion(
     body: &Option<models::JobCompletionRequest>,
-) -> Option<TaskListenerJobResult> {
-    let result = body.as_ref()?.result.as_ref()?;
+) -> Result<Option<TaskListenerJobResult>, String> {
+    let Some(result) = body.as_ref().and_then(|b| b.result.as_ref()) else {
+        return Ok(None);
+    };
     let user = match result {
         models::JobResult::JobResultUserTask(u) => u,
-        models::JobResult::JobResultAdHocSubProcess(_) => return None,
+        models::JobResult::JobResultAdHocSubProcess(_) => return Ok(None),
     };
 
     let denied = match &user.denied {
@@ -28795,7 +28859,7 @@ fn task_result_from_completion(
     };
 
     let corrections = match &user.corrections {
-        Some(types::Nullable::Present(c)) => user_task_corrections_from_model(c),
+        Some(types::Nullable::Present(c)) => user_task_corrections_from_model(c)?,
         _ => UserTaskCorrections::default(),
     };
 
@@ -28806,9 +28870,9 @@ fn task_result_from_completion(
     };
     // An all-default result is an ordinary completion; keep it on the fast path.
     if mapped.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(mapped)
+        Ok(Some(mapped))
     }
 }
 
@@ -28817,7 +28881,9 @@ fn task_result_from_completion(
 /// value *or* an omitted field preserves the persisted attribute (uncorrected,
 /// `None`); an attribute is *cleared* by providing an empty String (assignee,
 /// dates) or an empty list (candidate collections).
-fn user_task_corrections_from_model(c: &models::JobResultCorrections) -> UserTaskCorrections {
+fn user_task_corrections_from_model(
+    c: &models::JobResultCorrections,
+) -> Result<UserTaskCorrections, String> {
     fn opt_string(field: &Option<types::Nullable<String>>) -> Option<String> {
         match field {
             Some(types::Nullable::Present(s)) => Some(s.clone()),
@@ -28832,25 +28898,25 @@ fn user_task_corrections_from_model(c: &models::JobResultCorrections) -> UserTas
             Some(types::Nullable::Null) | None => None,
         }
     }
-    fn opt_date(field: &Option<types::Nullable<chrono::DateTime<chrono::Utc>>>) -> Option<String> {
-        match field {
-            Some(types::Nullable::Present(dt)) => Some(dt.to_rfc3339()),
-            // `null` (and absent) preserve the value; clearing is an empty String.
-            Some(types::Nullable::Null) | None => None,
-        }
-    }
+    // `null` (and absent) preserve the value; the empty String clears it
+    // (the engine's corrections encode a clear as `Some("")`).
+    let opt_date = |name: &str,
+                    field: &Option<types::Nullable<models::ClearableDateTime>>|
+     -> Result<Option<String>, String> {
+        Ok(nanobpmn_search::convert::clearable_date(name, field)?.map(Option::unwrap_or_default))
+    };
     let priority = match &c.priority {
         Some(types::Nullable::Present(p)) => Some(i32::from(*p)),
         _ => None,
     };
-    UserTaskCorrections {
+    Ok(UserTaskCorrections {
         assignee: opt_string(&c.assignee),
         candidate_groups: opt_list(&c.candidate_groups),
         candidate_users: opt_list(&c.candidate_users),
-        due_date: opt_date(&c.due_date),
-        follow_up_date: opt_date(&c.follow_up_date),
+        due_date: opt_date("dueDate", &c.due_date)?,
+        follow_up_date: opt_date("followUpDate", &c.follow_up_date)?,
         priority,
-    }
+    })
 }
 
 fn from_object_map(
@@ -41406,7 +41472,10 @@ mod clustered_startup_tests {
         let items = search(None).await;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].process_definition_id, "waiter");
-        assert_eq!(items[0].process_definition_key.0, source_key);
+        assert_eq!(
+            items[0].process_definition_key,
+            types::Nullable::Present(models::ProcessDefinitionKey(source_key.clone()))
+        );
         let by_source = search(Some(models::CorrelatedMessageSubscriptionFilter {
             process_definition_id: Some(models::StringFilterProperty::String("waiter".to_string())),
             ..models::CorrelatedMessageSubscriptionFilter::new()
@@ -45015,7 +45084,7 @@ mod clustered_startup_tests {
             user_task_key: task_key.to_string(),
         };
         let body = models::UserTaskAssignmentRequest {
-            assignee: Some("alice".into()),
+            assignee: "alice".into(),
             allow_override: None,
             action: None,
         };
@@ -45028,7 +45097,7 @@ mod clustered_startup_tests {
         // The assign really mutated node 0's state: re-assigning with
         // allowOverride=false is now rejected as already-assigned (409).
         let body_no_override = models::UserTaskAssignmentRequest {
-            assignee: Some("bob".into()),
+            assignee: "bob".into(),
             allow_override: Some(types::Nullable::Present(false)),
             action: None,
         };
@@ -45100,7 +45169,7 @@ mod clustered_startup_tests {
         // applies locally and hits the engaged pause -> 503. The adapter must map
         // that typed 503 verbatim instead of collapsing it to (500, None).
         let assign_body = serde_json::to_value(models::UserTaskAssignmentRequest {
-            assignee: Some("alice".into()),
+            assignee: "alice".into(),
             allow_override: None,
             action: None,
         })
@@ -55479,7 +55548,7 @@ mod subscription_placement_tests {
         resolve_req.operation_reference = Some(RESOLVE_REF);
         let apis::process_instance::ResolveIncidentsBatchOperationResponse::Status200_TheBatchOperationRequestWasCreated(created) =
             server
-                .resolve_incidents_batch_operation_impl(&Some(resolve_req))
+                .resolve_incidents_batch_operation_impl(&resolve_req)
                 .await
                 .expect("resolve batch")
         else {
@@ -59916,7 +59985,7 @@ mod task_result_mapping_tests {
     /// so the fast path builds a plain `complete_job_with` command.
     #[test]
     fn plain_and_adhoc_completions_have_no_task_result() {
-        assert!(task_result_from_completion(&None).is_none());
+        assert!(task_result_from_completion(&None).unwrap().is_none());
         let body = models::JobCompletionRequest {
             business_id: None,
             job_lease_token: None,
@@ -59924,7 +59993,7 @@ mod task_result_mapping_tests {
             variables: None,
             result: None,
         };
-        assert!(task_result_from_completion(&Some(body)).is_none());
+        assert!(task_result_from_completion(&Some(body)).unwrap().is_none());
 
         let adhoc = models::JobResultAdHocSubProcess {
             activate_elements: None,
@@ -59939,7 +60008,7 @@ mod task_result_mapping_tests {
             variables: None,
             result: Some(models::JobResult::JobResultAdHocSubProcess(adhoc)),
         };
-        assert!(task_result_from_completion(&Some(body)).is_none());
+        assert!(task_result_from_completion(&Some(body)).unwrap().is_none());
     }
 
     /// A user-task result that neither denies nor corrects is an ordinary
@@ -59955,7 +60024,7 @@ mod task_result_mapping_tests {
                 models::JobResultUserTask::new(),
             )),
         };
-        assert!(task_result_from_completion(&Some(body)).is_none());
+        assert!(task_result_from_completion(&Some(body)).unwrap().is_none());
     }
 
     /// #592 follow-up #3: a user-task-listener denial must be carried to the
@@ -59975,7 +60044,9 @@ mod task_result_mapping_tests {
             variables: None,
             result: Some(models::JobResult::JobResultUserTask(user)),
         };
-        let mapped = task_result_from_completion(&Some(body)).expect("task result");
+        let mapped = task_result_from_completion(&Some(body))
+            .unwrap()
+            .expect("task result");
         assert!(mapped.denied);
         assert_eq!(mapped.denied_reason.as_deref(), Some("needs manager"));
         assert!(mapped.corrections.is_empty());
@@ -60000,7 +60071,7 @@ mod task_result_mapping_tests {
             variables: None,
             result: Some(models::JobResult::JobResultUserTask(user)),
         };
-        assert!(task_result_from_completion(&Some(body)).is_none());
+        assert!(task_result_from_completion(&Some(body)).unwrap().is_none());
 
         // Explicit denied = false with a reason behaves the same way.
         let user = models::JobResultUserTask {
@@ -60016,10 +60087,31 @@ mod task_result_mapping_tests {
             variables: None,
             result: Some(models::JobResult::JobResultUserTask(user)),
         };
-        assert!(task_result_from_completion(&Some(body)).is_none());
+        assert!(task_result_from_completion(&Some(body)).unwrap().is_none());
     }
 
     /// User-task corrections map field-for-field onto the engine's
+    /// 8.11 create-by-version-tag must decode as its own variant, never as
+    /// by-id: the generated untagged enum would otherwise drop the tag and
+    /// silently start the latest version (the schema's `not` is not generated).
+    #[test]
+    fn create_instruction_with_version_tag_decodes_as_by_version_tag() {
+        use models::ProcessInstanceCreationInstruction as I;
+        let tagged: I = serde_json::from_str(
+            r#"{"processDefinitionId":"p","processDefinitionVersionTag":"v1"}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(&tagged, I::ProcessInstanceCreationInstructionByVersionTag(b)
+                if b.process_definition_version_tag == "v1"),
+            "got {tagged:?}"
+        );
+        let by_id: I = serde_json::from_str(r#"{"processDefinitionId":"p"}"#).unwrap();
+        assert!(matches!(by_id, I::ProcessInstanceCreationInstructionById(_)));
+        let by_key: I = serde_json::from_str(r#"{"processDefinitionKey":"1"}"#).unwrap();
+        assert!(matches!(by_key, I::ProcessInstanceCreationInstructionByKey(_)));
+    }
+
     /// `UserTaskCorrections`, honouring the OpenAPI contract
     /// (`spec/jobs.yaml` `JobResultCorrections`): a JSON `null` (or omitted)
     /// field *preserves* the persisted value (`None`, uncorrected), while an
@@ -60034,7 +60126,7 @@ mod task_result_mapping_tests {
             due_date: Some(types::Nullable::Null),
             // present (epoch) date -> corrected to that value.
             follow_up_date: Some(types::Nullable::Present(
-                chrono::Utc.timestamp_opt(0, 0).unwrap(),
+                models::ClearableDateTime::DateTimeUtc(chrono::Utc.timestamp_opt(0, 0).unwrap()),
             )),
             candidate_users: Some(types::Nullable::Present(vec!["u1".to_string()])),
             // empty list clears the candidate groups.
@@ -60054,7 +60146,9 @@ mod task_result_mapping_tests {
             variables: None,
             result: Some(models::JobResult::JobResultUserTask(user)),
         };
-        let mapped = task_result_from_completion(&Some(body)).expect("task result");
+        let mapped = task_result_from_completion(&Some(body))
+            .unwrap()
+            .expect("task result");
         assert!(!mapped.denied);
         let c = &mapped.corrections;
         assert_eq!(c.assignee.as_deref(), Some("alice"));
@@ -60096,7 +60190,7 @@ mod task_result_mapping_tests {
             result: Some(models::JobResult::JobResultUserTask(user)),
         };
         // All-null corrections correct nothing -> ordinary completion (fast path).
-        assert!(task_result_from_completion(&Some(body)).is_none());
+        assert!(task_result_from_completion(&Some(body)).unwrap().is_none());
     }
 
     /// #592 follow-up: a user-task-listener result completed *with* variables is
@@ -61312,26 +61406,18 @@ mod batch_operation_tests {
     }
 
     #[tokio::test]
-    async fn incident_resolution_requires_a_filter_and_mints_the_right_type() {
+    async fn incident_resolution_mints_the_right_type() {
         use apis::process_instance::ResolveIncidentsBatchOperationResponse as Resp;
 
         let server = ServerImpl::default();
 
-        // A missing body is invalid input → 400, never a 500.
-        assert!(matches!(
-            server
-                .resolve_incidents_batch_operation_impl(&None)
-                .await
-                .unwrap(),
-            Resp::Status400_TheProcessInstanceBatchOperationFailed(_)
-        ));
-
-        // A present filter mints a RESOLVE_INCIDENT batch.
+        // The body is required by the spec (8.11), so a missing one is rejected
+        // by the generated router before this handler runs. A present filter mints a RESOLVE_INCIDENT batch.
         let req = models::ProcessInstanceIncidentResolutionBatchOperationRequest::new(
             models::ProcessInstanceFilter::new(),
         );
         let created = match server
-            .resolve_incidents_batch_operation_impl(&Some(req))
+            .resolve_incidents_batch_operation_impl(&req)
             .await
             .unwrap()
         {

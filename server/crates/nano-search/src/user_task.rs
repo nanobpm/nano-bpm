@@ -154,6 +154,8 @@ pub fn match_user_task_fields(
         // tag excludes the row.
         && f.tags.as_ref().is_none_or(|tags| tags.is_empty())
         && query::match_string(&f.tenant_id, "<default>")
+        && f.is_suspended
+            .is_none_or(|want| want == vars.suspended_instances.contains(&task.instance_key))
         && match_instance_variables(
             &f.process_instance_variables,
             vars.process_instance.get(&task.instance_key),
@@ -171,6 +173,9 @@ pub fn match_user_task_fields(
 pub struct UserTaskVariableIndex {
     process_instance: std::collections::HashMap<u64, std::collections::HashMap<String, String>>,
     local: std::collections::HashMap<u64, std::collections::HashMap<String, String>>,
+    /// Owning instances that are suspended — built only when a filter group
+    /// references `isSuspended` (the task inherits its instance's suspension).
+    suspended_instances: std::collections::HashSet<u64>,
 }
 
 impl UserTaskVariableIndex {
@@ -190,6 +195,18 @@ impl UserTaskVariableIndex {
         let root_names = names(|g| &g.process_instance_variables);
         let local_names = names(|g| &g.local_variables);
         let mut idx = UserTaskVariableIndex::default();
+        if groups.iter().any(|g| g.is_suspended.is_some()) {
+            let mut seen = std::collections::HashSet::new();
+            for task in store.user_tasks().iter() {
+                if seen.insert(task.instance_key)
+                    && store
+                        .process_instance(task.instance_key)
+                        .is_some_and(|row| row.suspended_date_ms.is_some())
+                {
+                    idx.suspended_instances.insert(task.instance_key);
+                }
+            }
+        }
         if root_names.is_empty() && local_names.is_empty() {
             return idx;
         }
@@ -241,6 +258,7 @@ pub fn user_task_filter_base(f: &models::UserTaskFilter) -> models::UserTaskFilt
         process_instance_key,
         element_instance_key,
         tags,
+        is_suspended,
         dollar_or: _,
     } = f.clone();
     models::UserTaskFilterFields {
@@ -265,6 +283,7 @@ pub fn user_task_filter_base(f: &models::UserTaskFilter) -> models::UserTaskFilt
         process_instance_key,
         element_instance_key,
         tags,
+        is_suspended,
     }
 }
 
@@ -340,7 +359,13 @@ pub fn user_task_result(
         }
     };
 
+    // A task is suspended exactly when its owning instance is (8.11): the
+    // read-model's `suspended_date_ms` is the single source of truth.
+    let is_suspended = roots
+        .process_instance(task.instance_key)
+        .is_some_and(|row| row.suspended_date_ms.is_some());
     models::UserTaskResult {
+        is_suspended,
         name: types::Nullable::Null,
         state: user_task_state_enum(task.state),
         assignee: match &task.assignee {

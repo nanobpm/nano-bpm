@@ -827,6 +827,8 @@ pub fn process_instance_result(
             .clone()
             .map(types::Nullable::Present)
             .unwrap_or(types::Nullable::Null),
+        // Nano has no storage ordinals (8.11); `null` per the spec.
+        storage_ordinal: types::Nullable::Null,
     }
 }
 

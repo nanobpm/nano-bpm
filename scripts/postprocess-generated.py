@@ -518,6 +518,42 @@ def apply_strict_bodies(server: str, models: str) -> tuple[str, int]:
     return server, count
 
 
+def fix_untagged_creation_instruction_order(models: str) -> tuple[str, bool]:
+    """Try `ProcessInstanceCreationInstructionByVersionTag` before `...ById`.
+
+    Upstream (8.11) splits create-by-id into by-id and by-version-tag variants
+    and keeps them apart with `not: required: [processDefinitionVersionTag]` on
+    the by-id schema. The generator drops `not`, and the by-id struct no longer
+    denies unknown fields, so serde's untagged decode (variants tried in order)
+    would read `{processDefinitionId, processDefinitionVersionTag}` as by-id and
+    silently start the LATEST version, dropping the tag. The by-version-tag
+    variant REQUIRES the tag, so trying it first matches exactly the bodies that
+    carry one and lets every other body fall through unchanged. Fails closed if
+    the enum exists but no longer has the expected shape.
+    """
+    head = "pub enum ProcessInstanceCreationInstruction {"
+    start = models.find(head)
+    if start == -1:
+        return models, False
+    end = models.index("\n}\n", start) + 1
+    body = models[start:end]
+    by_id = "    ProcessInstanceCreationInstructionById(models::ProcessInstanceCreationInstructionById),\n"
+    by_tag = re.search(
+        r"    ProcessInstanceCreationInstructionByVersionTag\(\s*models::ProcessInstanceCreationInstructionByVersionTag,?\s*\),\n",
+        body,
+    )
+    if by_id not in body or by_tag is None:
+        raise SystemExit(
+            "postprocess: ProcessInstanceCreationInstruction no longer has the by-id/by-version-tag "
+            "variants this fix reorders; revisit fix_untagged_creation_instruction_order"
+        )
+    if body.index(by_id) > by_tag.start():
+        return models, True
+    tag_text = by_tag.group(0)
+    body = body.replace(tag_text, "", 1).replace(by_id, tag_text + by_id, 1)
+    return models[:start] + body + models[end:], True
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print(f"usage: {argv[0]} <generated-crate-dir>", file=sys.stderr)
@@ -535,6 +571,7 @@ def main(argv: list[str]) -> int:
     models, optional_props = fix_optional_discriminators(models)
     models, discriminator_keys = fix_discriminator_mapping_values(models)
     models, pagination_structs = fix_pagination_disambiguation(models)
+    models, creation_reordered = fix_untagged_creation_instruction_order(models)
     models, regex_count = fix_html_escaped_regex_patterns(models)
     models, xss_count = fix_default_tenant_xss_false_positive(models)
 
@@ -572,6 +609,7 @@ def main(argv: list[str]) -> int:
     else:
         print("  pagination structs disambiguated: none")
     print(f"  discriminator mapping keys applied: {len(discriminator_keys)}")
+    print(f"  creation instruction by-version-tag tried before by-id: {'yes' if creation_reordered else 'no'}")
     print(f"  HTML-escaped regex patterns unescaped: {regex_count}")
     print(f"  default-tenant XSS false positive fixed: {xss_count}")
     print(f"  optional JSON bodies made bodyless-tolerant: {optional_json_count}")
