@@ -909,6 +909,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanobpmn-agent-command"
+version = "0.1.0"
+dependencies = [
+ "nanobpm-gateway-rest",
+ "nanobpmn-engine-core",
+ "serde",
+ "serde_json",
+ "validator",
+]
+
+[[package]]
 name = "nanobpmn-engine-core"
 version = "0.1.0"
 dependencies = [
@@ -927,6 +938,7 @@ dependencies = [
  "mime",
  "multer",
  "nano-server-storage",
+ "nanobpmn-agent-command",
  "nanobpmn-engine-core",
  "nanobpmn-read-model",
  "nanobpmn-search",

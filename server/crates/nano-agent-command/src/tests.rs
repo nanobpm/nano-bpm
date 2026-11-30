@@ -156,15 +156,16 @@ fn create_rejections() {
         ))
     );
     assert_eq!(
-        create_agent_instance(&body, None).map(|_| ()).unwrap_err().title,
+        create_agent_instance(&body, None)
+            .map(|_| ())
+            .unwrap_err()
+            .title,
         "Invalid job attribution"
     );
     // Empty history and an unknown property are rejected at decode.
     assert!(
-        decode_request::<models::AgentInstanceCreationRequest>(&create_body(
-            serde_json::json!([])
-        ))
-        .is_err()
+        decode_request::<models::AgentInstanceCreationRequest>(&create_body(serde_json::json!([])))
+            .is_err()
     );
     let mut unknown: serde_json::Value =
         serde_json::from_str(&create_body(serde_json::json!([turn("h")]))).expect("json");

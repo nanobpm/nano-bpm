@@ -15,14 +15,13 @@
 //! partition routing / peer forwarding and its legacy-lease-name metric, and the
 //! WASM engine's in-process apply.
 
+pub use nanobpm_gateway_rest::{models as rest_models, strict};
 use nanobpm_gateway_rest::{models, types};
 use nanobpmn_engine_core::{
     AgentHistoryContent, AgentHistoryContentType, AgentHistoryMetrics, AgentHistoryRole,
     AgentHistoryToolCall, AgentHistoryTurn, AgentInstanceLimits, AgentInstanceStatus, AgentTool,
     Command, Event,
 };
-
-pub use nanobpm_gateway_rest::{models as rest_models, strict};
 
 /// An engine key (`u64`, as in `engine-core`).
 pub type Key = u64;
@@ -336,9 +335,12 @@ fn agent_history_role_from(role: &models::AgentInstanceHistoryRoleEnum) -> Agent
 pub fn agent_content_from(c: &models::AgentInstanceMessageContent) -> AgentHistoryContent {
     use models::AgentInstanceMessageContent as M;
     let (content_type, text, document_reference, object) = match c {
-        M::AgentInstanceTextContent(c) => {
-            (AgentHistoryContentType::Text, Some(c.text.clone()), None, None)
-        }
+        M::AgentInstanceTextContent(c) => (
+            AgentHistoryContentType::Text,
+            Some(c.text.clone()),
+            None,
+            None,
+        ),
         M::AgentInstanceDocumentContent(c) => (
             AgentHistoryContentType::Document,
             None,
