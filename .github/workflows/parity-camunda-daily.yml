@@ -64,6 +64,14 @@ jobs:
         env:
           CAMUNDA_REST_ADDRESS: http://localhost:8080
         run: node formal/parity/runtime/run.mjs --backend both --require-camunda
+      - name: Camunda observation path, live (#2143)
+        # Message-start root resolution and final-variable readiness against
+        # the real runtime (the driver tests only cover them with mocks).
+        # CAMUNDA_LIVE_REQUIRED turns the no-runtime skip into a failure.
+        env:
+          CAMUNDA_REST_ADDRESS: http://localhost:8080
+          CAMUNDA_LIVE_REQUIRED: '1'
+        run: node --test formal/parity/runtime/camunda-observation.live.test.mjs
       - name: Extension-acceptance probe (#1261)
         # Every registered Nano-only extension must be REJECTED (or honoured only
         # as inert metadata) by Camunda. A registered extension Camunda ACCEPTS
