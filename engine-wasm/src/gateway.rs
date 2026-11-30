@@ -530,6 +530,14 @@ fn header<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a s
         .map(|(_, v)| v.as_str())
 }
 
+/// axum's `JsonSyntaxError` rejection prefix: the native gateway's text for a
+/// body that does not parse as JSON (#2034).
+const JSON_SYNTAX_REJECTION_PREFIX: &str = "Failed to parse the request body as JSON: ";
+
+/// axum's `InvalidBoundary` multipart rejection text: the native gateway's
+/// answer to a deployment without a usable multipart boundary (#2034).
+const INVALID_BOUNDARY_REJECTION: &str = "Invalid `boundary` for `multipart/form-data` request";
+
 /// Parse a JSON request body into the generated model with the gateway's
 /// strict decoder (an undefined property is rejected, never ignored) and the
 /// generated validation. `Ok(None)` for an absent (empty / `null`) body.
@@ -537,6 +545,15 @@ fn body<T>(raw: &str) -> Result<Option<T>, Problem>
 where
     T: serde::de::DeserializeOwned + Serialize + nanobpmn_search::validator::Validate,
 {
+    // A body that is not JSON at all is rejected with axum's own `Json`
+    // extractor text, exactly as the native gateway answers it (#2034).
+    if !raw.trim().is_empty() {
+        if let Err(e) = serde_json::from_str::<serde_json::Value>(raw) {
+            return Err(Problem::invalid(format!(
+                "{JSON_SYNTAX_REJECTION_PREFIX}{e}"
+            )));
+        }
+    }
     let parsed = nanobpmn_search::strict::decode_strict::<T>(raw.as_bytes())
         .map_err(|e| Problem::invalid(format!("invalid request body: {e}")))?;
     // The in-browser engine has no audit-record execution path, so a caller's
@@ -1194,11 +1211,7 @@ struct Part {
 fn multipart(headers: &BTreeMap<String, String>, raw: &str) -> Result<Upload, Problem> {
     let boundary = header(headers, "content-type")
         .and_then(|ct| multer::parse_boundary(ct).ok())
-        .ok_or_else(|| {
-            Problem::invalid(
-                "createDeployment: expected a multipart/form-data body with a boundary",
-            )
-        })?;
+        .ok_or_else(|| Problem::invalid(INVALID_BOUNDARY_REJECTION))?;
     let body = bytes::Bytes::from(raw.to_owned());
     let stream =
         futures_util::stream::once(std::future::ready(Ok::<_, std::convert::Infallible>(body)));
