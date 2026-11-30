@@ -24,6 +24,7 @@ import type {
   ProjectConfig,
   ProjectDetail,
   RunState,
+  ServerConfig,
 } from "../src/gen";
 
 export interface StubOptions {
@@ -192,6 +193,32 @@ export async function stubConsoleApi(
     }
     if (url.endsWith("/console/api/extensions")) {
       return json({ extensions: [], yolo: false });
+    }
+    if (url.endsWith("/console/api/config/server")) {
+      // The Config view renders `cfg.slaMode.current` as soon as this resolves.
+      // The `{}` catch-all crashed it whenever the fetch beat a spec's final
+      // `noCrash()` (the mobile hamburger → Config navigation), so the spec
+      // failed or passed on timing alone. Typed against the generated contract.
+      const serverConfig: ServerConfig = {
+        slaMode: {
+          current: "latency",
+          description: "",
+          source: "default",
+          switchable: true,
+          options: [
+            { id: "latency", label: "Latency", tagline: "", description: "" },
+            {
+              id: "admission",
+              label: "Admission",
+              tagline: "",
+              description: "",
+            },
+          ],
+        },
+        readOnly: false,
+        params: [],
+      };
+      return json(serverConfig);
     }
     if (url.endsWith("/console/api/mcp/processes")) {
       // The Rust `console_catalog` shape (server/src/mcp/processes_tools.rs).
