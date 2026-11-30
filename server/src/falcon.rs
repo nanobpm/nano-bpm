@@ -873,6 +873,7 @@ async fn handle_client_frame(
         ClientFrame::Deploy { .. } => "deploy",
         ClientFrame::InstallDeployment { .. } => "install_deployment",
         ClientFrame::PublishMessage { .. } => "publish_message",
+        ClientFrame::BroadcastSignal { .. } => "broadcast_signal",
         ClientFrame::CancelInstance { .. } => "cancel_instance",
         ClientFrame::SuspendInstance { .. } => "suspend_instance",
         ClientFrame::ResumeInstance { .. } => "resume_instance",
@@ -1550,6 +1551,50 @@ async fn handle_client_frame(
                     // caller falls back rather than reading a bogus key.
                     "messageKey": message_key.map(|k| k.to_string()),
                     "correlatedInstanceKey": instance.map(|k| k.to_string()),
+                })),
+            });
+        }
+        ClientFrame::BroadcastSignal {
+            corr,
+            signal_name,
+            variables,
+            only_partitions,
+            operation_reference,
+            signal_key,
+        } => {
+            // Only an OMITTED key selects the minting path: a present but
+            // unparseable key is a corrupt broadcast identity (#2168).
+            let signal_key = match signal_key.map(|k| k.parse::<u64>()).transpose() {
+                Ok(k) => k,
+                Err(e) => {
+                    conn.send(ServerFrame::CommandResult {
+                        corr,
+                        status: 400,
+                        body: Some(Value::String(format!("invalid signalKey: {e}"))),
+                    });
+                    return;
+                }
+            };
+            let (events, applied, local_failed) = server
+                .broadcast_signal_local(
+                    signal_name,
+                    to_engine_vars(variables),
+                    only_partitions,
+                    operation_reference,
+                    signal_key,
+                )
+                .await;
+            let signal_key = signal_key.or_else(|| crate::signal_key_of(&events));
+            // Correlation may have advanced a token onto a service task.
+            server.signal_jobs_available();
+            conn.send(ServerFrame::CommandResult {
+                corr,
+                // A failed local apply is ambiguous: never a 200 (see
+                // `publish_peer_reply_status`).
+                status: crate::publish_peer_reply_status(local_failed),
+                body: Some(serde_json::json!({
+                    "signalKey": signal_key.filter(|_| !applied.is_empty()).map(|k| k.to_string()),
+                    "appliedPartitions": applied,
                 })),
             });
         }
@@ -2339,7 +2384,9 @@ where
     };
 }
 
-fn to_engine_vars(variables: Option<Map<String, Value>>) -> BTreeMap<String, crate::Value> {
+pub(crate) fn to_engine_vars(
+    variables: Option<Map<String, Value>>,
+) -> BTreeMap<String, crate::Value> {
     variables
         .map(|map| {
             map.iter()
