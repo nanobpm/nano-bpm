@@ -13067,9 +13067,17 @@ impl ServerImpl {
         others.get(attempt as usize % others.len()).copied()
     }
 
+    /// Whether [`Self::apply_routed_command`] may time out its OBSERVATION of
+    /// the local proposal (#1582): an idempotent (keyed) command, whose retry
+    /// is an exactly-once no-op, or a signal broadcast, whose caller treats a
+    /// timeout as ambiguous rather than retrying (#2168).
+    fn routed_observation_is_bounded(command: &Command) -> bool {
+        Self::routed_command_is_idempotent(command)
+            || matches!(command, Command::BroadcastSignal { .. })
+    }
+
     /// Whether a routed command dedups on a source-minted key, so a retry after
-    /// an unobserved commit is an exactly-once no-op (#1568). Only such
-    /// commands may have their proposal observation time out (#1582).
+    /// an unobserved commit is an exactly-once no-op (#1568).
     /// A zero key is the legacy "no dedup" sentinel the engine skips, so it
     /// is NOT idempotent — the single source of truth is
     /// [`Command::routed_delivery_key`].
@@ -13159,7 +13167,13 @@ impl ServerImpl {
             // after a late commit would mint a second message key / start a
             // duplicate instance, so its outcome must be observed, never
             // timed out into a retryable non-delivery (#1582).
-            if !Self::routed_command_is_idempotent(&command) {
+            // A signal broadcast (#2168) is not keyed per partition, but its
+            // only caller (`apply_keyed_targets`) reads a `Failed` as
+            // AMBIGUOUS — never retried blindly, no unkeyed send after it — so
+            // its observation may be bounded too: a quorum-lost local leader
+            // must not stall delivery to the healthy partitions. The detached
+            // task still routes the late commit's follow-ups.
+            if !Self::routed_observation_is_bounded(&command) {
                 return Self::classify_proposal(
                     part.propose_result_ref(command, now_millis(), operation_reference)
                         .await,
@@ -58201,6 +58215,31 @@ mod subscription_placement_tests {
                 if subscription_key == instance_key + 1 && generation == 4
         ));
         assert!(ServerImpl::routed_command_is_idempotent(&command));
+    }
+
+    /// #2168: a signal broadcast's local proposal observation is bounded
+    /// (its caller treats a timeout as ambiguous, never a blind retry), so a
+    /// quorum-lost local leader cannot stall delivery to healthy partitions;
+    /// an unkeyed publish stays unbounded.
+    #[test]
+    fn broadcast_signal_proposal_observation_is_bounded() {
+        let signal = Command::BroadcastSignal {
+            signal_name: "s".into(),
+            variables: Default::default(),
+            signal_key: None,
+        };
+        assert!(!ServerImpl::routed_command_is_idempotent(&signal));
+        assert!(ServerImpl::routed_observation_is_bounded(&signal));
+        let publish = Command::CorrelateMessage {
+            message_name: "m".into(),
+            correlation_key: "k".into(),
+            variables: Default::default(),
+            business_id: None,
+            message_key: None,
+            time_to_live: None,
+            message_id: None,
+        };
+        assert!(!ServerImpl::routed_observation_is_bounded(&publish));
     }
 
     /// #1582: only keyed (deduped) routed commands may have their proposal
