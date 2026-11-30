@@ -16509,13 +16509,12 @@ impl ServerImpl {
                 // eviction hides the row) independent of definition attribution.
                 let inst = by_instance.get(&row.instance_key)?;
                 let (process_definition_id, process_definition_key) =
-                    match snapshots.get(&(row.message_key, row.subscription_key)) {
-                        Some(key) => ((*definition_ids.get(key)?).to_owned(), key.clone()),
-                        None => (
-                            inst.process_definition_id.clone(),
-                            inst.process_definition_key.clone(),
-                        ),
-                    };
+                    correlation_definition_attribution(
+                        snapshots.get(&(row.message_key, row.subscription_key)),
+                        &definition_ids,
+                        &inst.process_definition_id,
+                        &inst.process_definition_key,
+                    );
                 Some(CorrEntry {
                     message_key: row.message_key,
                     subscription_key: row.subscription_key,
@@ -65284,5 +65283,43 @@ mod process_instance_deletion_tests {
                 .iter()
                 .all(|e| e.instance_key == live)
         );
+    }
+}
+
+/// Definition a correlated subscription is reported against (#2045): the
+/// consumption-time snapshot when its definition still resolves, else the
+/// owning instance's current definition. An unresolvable snapshot (deleted
+/// source definition, lagging definition projection) must never hide the row.
+fn correlation_definition_attribution(
+    snapshot: Option<&String>,
+    definition_ids: &std::collections::HashMap<String, &str>,
+    current_id: &str,
+    current_key: &str,
+) -> (String, String) {
+    match snapshot.and_then(|key| definition_ids.get(key).map(|id| (*id, key))) {
+        Some((id, key)) => (id.to_owned(), key.clone()),
+        None => (current_id.to_owned(), current_key.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod correlation_attribution_tests {
+    use super::correlation_definition_attribution as attr;
+
+    #[test]
+    fn falls_back_when_snapshot_definition_is_unresolvable() {
+        let mut ids = std::collections::HashMap::new();
+        ids.insert("1".to_string(), "source");
+        let current = ("current".to_string(), "2".to_string());
+        assert_eq!(
+            attr(Some(&"1".to_string()), &ids, "current", "2"),
+            ("source".to_string(), "1".to_string())
+        );
+        assert_eq!(
+            attr(Some(&"9".to_string()), &ids, "current", "2"),
+            current,
+            "an unresolvable snapshot falls back instead of dropping the row"
+        );
+        assert_eq!(attr(None, &ids, "current", "2"), current);
     }
 }
