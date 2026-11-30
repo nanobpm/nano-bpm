@@ -273,17 +273,6 @@ const DMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
   </decision>
 </definitions>"#;
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "one linear scenario script; splitting it would scatter the corpus"
-)]
-/// An external (job-backed) agent task and a job-worker ad-hoc container, in
-/// TWO processes, both left running for the ad-hoc / agent commands. Not one
-/// process behind a parallel fork: the corpus harvests the element-instance
-/// keys the commands address from the head engine, and the order a fork mints
-/// its branches' keys is release-specific (#1244 changed it), so a forked
-/// model would address the WRONG branch on a previous release — a corpus
-/// artefact, not an engine divergence (#1698).
 /// #1917: a host task whose boundary `timeCycle` does not parse (`PT1.5H` —
 /// only seconds may be fractional in a `java.time.Duration`).
 const UNARMABLE_BOUNDARY_BPMN: &str = r#"
@@ -321,6 +310,17 @@ const UNARMABLE_BOUNDARY_BPMN: &str = r#"
   </bpmn:definitions>
 "#;
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one linear scenario script; splitting it would scatter the corpus"
+)]
+/// An external (job-backed) agent task and a job-worker ad-hoc container, in
+/// TWO processes, both left running for the ad-hoc / agent commands. Not one
+/// process behind a parallel fork: the corpus harvests the element-instance
+/// keys the commands address from the head engine, and the order a fork mints
+/// its branches' keys is release-specific (#1244 changed it), so a forked
+/// model would address the WRONG branch on a previous release — a corpus
+/// artefact, not an engine divergence (#1698).
 const AGENTS_BPMN: &str = r#"
   <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
                     xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
