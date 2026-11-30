@@ -18886,9 +18886,19 @@ impl ServerImpl {
                 ),
             ));
         }
+        // Admission (#1932): the detached owner task below is bounded by the
+        // same `deploy_owners` slots as a deployment; shed with 503 when
+        // saturated, and hold the permit through replication.
+        let Ok(owner_permit) = self.deploy_owners.clone().try_acquire_owned() else {
+            return Err((
+                503,
+                "Too many deployments are in flight; retry later".to_string(),
+            ));
+        };
         let owner = self.clone();
         let requested = selection.clone();
         let task = tokio::spawn(async move {
+            let _owner_permit = owner_permit;
             // Detached like the deploy owner (#1855): a cancelled caller must not
             // leave partition 0 changed but the other partitions unreplicated.
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
@@ -55323,6 +55333,35 @@ mod subscription_placement_tests {
             .deploy_resources_locally(vec![proc("after")], &empty, Vec::new(), &empty, "<default>")
             .await
             .expect("deploy after drain");
+    }
+
+    /// #2177: definition suspension runs in a detached owner task like a
+    /// deploy, so it takes the same `deploy_owners` permit: when the owner
+    /// slots are saturated it is shed with 503 without spawning anything,
+    /// and the permit is returned once it completes.
+    #[tokio::test]
+    async fn definition_suspension_is_bounded_by_deploy_owner_permits() {
+        let mut server = single_node_multi_partition();
+        server.deploy_owners = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = server
+            .deploy_owners
+            .clone()
+            .try_acquire_owned()
+            .expect("one permit");
+        let err = server
+            .apply_definition_suspension(DefinitionSelection::Key(1), true)
+            .await
+            .expect_err("saturated owners must shed");
+        assert_eq!(err.0, 503);
+        assert_eq!(server.deploy_owners.available_permits(), 0);
+        drop(held);
+        // Unsaturated: admitted (404 for an unknown key), permit returned.
+        let err = server
+            .apply_definition_suspension(DefinitionSelection::Key(1), true)
+            .await
+            .expect_err("unknown key");
+        assert_eq!(err.0, 404);
+        assert_eq!(server.deploy_owners.available_permits(), 1);
     }
 
     /// Signed timeout updates use canonical job lookup and validation; zero is
