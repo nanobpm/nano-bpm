@@ -8,12 +8,6 @@
       "nanoTrace": "231c238877ea6d58"
     },
     {
-      "scenario": "g-18",
-      "issue": "#1534",
-      "reason": "MI outputCollection not body-local + #1518 outputElement nil seed",
-      "nanoTrace": "07450602f7e56bc4"
-    },
-    {
       "scenario": "g-30",
       "issue": "#1999",
       "reason": "MI body re-applies the activity's output mapping at body completion (extra o23 UPDATED)",

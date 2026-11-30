@@ -335,6 +335,7 @@
   "SubProcess.start_event",
   "SuspendInstance",
   "SuspendInstance.instance_key",
+  "Task",
   "Thinking",
   "ThrowJobError",
   "ThrowJobError.error_code",

@@ -31,6 +31,8 @@
       "version": "0.16.0",
       "entries": [
         "unarmable-boundary-timer (#1917)"
+,
+        "forked-parallel-multi-instance (#2108)"
       ]
     }
   ]
