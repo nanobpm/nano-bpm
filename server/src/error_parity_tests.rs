@@ -140,6 +140,118 @@ fn sanitizer_removes_rust_type_names() {
     assert!(!d.contains("u64"), "{d}");
 }
 
+/// Every way `body` fails to be a complete problem detail for `status`.
+fn problem_shape_issues(body: &str, status: StatusCode) -> Vec<String> {
+    let Ok(serde_json::Value::Object(p)) = serde_json::from_str::<serde_json::Value>(body) else {
+        return vec!["body is not a JSON object".into()];
+    };
+    let mut issues = Vec::new();
+    for field in ["type", "title", "detail", "instance"] {
+        if !p.get(field).is_some_and(serde_json::Value::is_string) {
+            issues.push(format!("`{field}` missing or not a string"));
+        }
+    }
+    if p.get("status").and_then(serde_json::Value::as_u64) != Some(u64::from(status.as_u16())) {
+        issues.push(format!("`status` does not match HTTP {}", status.as_u16()));
+    }
+    issues
+}
+
+#[test]
+fn problem_shape_check_rejects_incomplete_bodies() {
+    assert!(!problem_shape_issues("{}", StatusCode::NOT_FOUND).is_empty());
+    assert!(!problem_shape_issues("[]", StatusCode::NOT_FOUND).is_empty());
+    let mismatched = r#"{"type":"about:blank","title":"NOT_FOUND","status":400,"detail":"d","instance":"/v2/x"}"#;
+    assert!(!problem_shape_issues(mismatched, StatusCode::NOT_FOUND).is_empty());
+    let ok = r#"{"type":"about:blank","title":"NOT_FOUND","status":404,"detail":"d","instance":"/v2/x"}"#;
+    assert!(problem_shape_issues(ok, StatusCode::NOT_FOUND).is_empty());
+}
+
+#[test]
+fn quoted_values_never_select_unrelated_diagnostics() {
+    // Regression: substring matching mistook rejected values for diagnostics.
+    let d = sanitize_detail(
+        "Failed to deserialize the JSON body into the target type: a: invalid type: string \"missing field `x`\", expected u64 at line 1 column 9",
+    );
+    assert!(!d.contains("No x provided"), "{d}");
+    let d = sanitize_detail(
+        "invalid value: string \"data did not match any variant of untagged enum X\", expected y",
+    );
+    assert!(!d.contains("accepted shapes"), "{d}");
+    assert!(!is_untagged_mismatch(
+        "invalid value: string \"data did not match any variant of untagged enum X\""
+    ));
+    // The real diagnostics, with and without a field path, still classify.
+    assert_eq!(
+        sanitize_detail("missing field `x` at line 1 column 2"),
+        "No x provided."
+    );
+    assert_eq!(
+        sanitize_detail("sort[0]: missing field `field`"),
+        "No field provided."
+    );
+    assert!(is_untagged_mismatch(
+        "Failed to deserialize the JSON body into the target type: data did not match any variant of untagged enum X"
+    ));
+}
+
+#[tokio::test]
+async fn oversized_problem_detail_is_forwarded_unchanged() {
+    // Regression: a problem detail over the rewrite cap was replaced by a
+    // generic one, losing its detail, extensions and headers.
+    let big = format!(
+        r#"{{"type":"about:blank","title":"Bad","status":400,"detail":"{}","instance":"","extra":1}}"#,
+        "d".repeat(MAX_REWRITE_BYTES * 2)
+    );
+    for streamed in [false, true] {
+        let served = big.clone();
+        let router: Router = layer(Router::new().route(
+            "/v2/big",
+            post(move || {
+                let big = served.clone();
+                async move {
+                    let body = if streamed {
+                        Body::from_stream(futures_util::stream::iter(
+                            big.into_bytes()
+                                .chunks(4096)
+                                .map(|c| {
+                                    Ok::<_, std::io::Error>(axum::body::Bytes::copy_from_slice(c))
+                                })
+                                .collect::<Vec<_>>(),
+                        ))
+                    } else {
+                        Body::from(big)
+                    };
+                    (
+                        StatusCode::BAD_REQUEST,
+                        [("content-type", PROBLEM_JSON), ("x-trace", "keep")],
+                        body,
+                    )
+                }
+            }),
+        ));
+        let res = router
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/v2/big")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("router responds");
+        assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            res.headers().get("x-trace").map(|v| v.as_bytes()),
+            Some(&b"keep"[..])
+        );
+        let bytes = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert_eq!(bytes, big.as_bytes(), "streamed={streamed}");
+    }
+}
+
 #[tokio::test]
 async fn every_operation_answers_malformed_requests_with_clean_problem_details() {
     let ops = spec_operations(false);
@@ -175,6 +287,11 @@ async fn every_operation_answers_malformed_requests_with_clean_problem_details()
                     "{op_id} {case}: {} with content-type {:?}: {}",
                     a.status, a.content_type, a.body
                 ));
+            }
+            if a.content_type == PROBLEM_JSON {
+                for issue in problem_shape_issues(&a.body, a.status) {
+                    failures.push(format!("{op_id} {case}: {issue}: {}", a.body));
+                }
             }
             if a.status == StatusCode::BAD_REQUEST && a.content_type == PROBLEM_JSON {
                 let p: serde_json::Value = serde_json::from_str(&a.body).unwrap_or_default();

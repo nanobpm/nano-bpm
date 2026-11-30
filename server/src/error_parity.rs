@@ -117,26 +117,35 @@ fn parity_status(status: StatusCode) -> StatusCode {
     }
 }
 
+/// Axum extractor rejection prefixes, stripped before classifying a diagnostic.
+const EXTRACTOR_PREFIXES: [&str; 6] = [
+    "Failed to deserialize the JSON body into the target type: ",
+    "Failed to parse the request body as JSON: ",
+    "Failed to deserialize query string: ",
+    "Failed to deserialize form: ",
+    "Failed to buffer the request body: ",
+    "Invalid URL: ",
+];
+
 /// Strips axum extractor prefixes and Rust type names from a rejection text.
 pub(crate) fn sanitize_detail(raw: &str) -> String {
     let mut text = raw.trim().to_string();
-    for prefix in [
-        "Failed to deserialize the JSON body into the target type: ",
-        "Failed to parse the request body as JSON: ",
-        "Failed to deserialize query string: ",
-        "Failed to deserialize form: ",
-        "Failed to buffer the request body: ",
-        "Invalid URL: ",
-    ] {
+    for prefix in EXTRACTOR_PREFIXES {
         if let Some(rest) = text.strip_prefix(prefix) {
             text = rest.to_string();
         }
     }
+    // Classify on the diagnostic's leading phrase only, never a substring:
+    // a quoted rejected value may itself contain these phrases.
+    let diag = diagnostic(&text);
     // `missing field `x`` → Camunda's `No x provided.`
-    if let Some(field) = between(&text, "missing field `", "`") {
+    if let Some(field) = diag
+        .strip_prefix("missing field `")
+        .and_then(|rest| rest.split('`').next())
+    {
         return format!("No {field} provided.");
     }
-    if text.contains("did not match any variant of untagged enum") {
+    if is_untagged_mismatch(diag) {
         return "The request body does not match any of the accepted shapes for this operation."
             .to_string();
     }
@@ -184,10 +193,28 @@ fn rust_type_to_json(word: &str) -> &str {
     }
 }
 
-fn between<'a>(text: &'a str, start: &str, end: &str) -> Option<&'a str> {
-    let from = text.find(start)? + start.len();
-    let len = text[from..].find(end)?;
-    Some(&text[from..from + len])
+/// The serde diagnostic with any leading `a.b[0]: ` field path removed. A path
+/// carries no spaces or quotes, so a rejected value is never mistaken for it.
+fn diagnostic(text: &str) -> &str {
+    if let Some((path, rest)) = text.split_once(": ")
+        && !path.is_empty()
+        && !path.contains([' ', '"', '`', '\''])
+    {
+        return rest;
+    }
+    text
+}
+
+/// Whether `text` (extractor prefixes allowed) is serde's untagged-enum
+/// mismatch diagnostic, matched by its leading phrase.
+fn is_untagged_mismatch(text: &str) -> bool {
+    let mut text = text.trim();
+    for prefix in EXTRACTOR_PREFIXES {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest;
+        }
+    }
+    diagnostic(text).starts_with("data did not match any variant of untagged enum")
 }
 
 /// Camunda's validation wording for a `oneOf` body that matched no variant,
@@ -315,7 +342,7 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     };
     let template = Response::from_parts(parts, Body::empty());
     let raw = String::from_utf8_lossy(&bytes);
-    let detail = if raw.contains("did not match any variant of untagged enum") {
+    let detail = if is_untagged_mismatch(&raw) {
         camunda_detail(&method, &path, &request_bytes).unwrap_or_else(|| sanitize_detail(&raw))
     } else if raw.trim().is_empty() {
         default_detail(status, &method, &path)
@@ -436,16 +463,21 @@ pub(crate) const LEAK_MARKERS: &[&str] = &[
 
 /// A handler- or extractor-built problem detail passes through, except that a
 /// `detail` carrying extractor / Rust text is sanitized and an empty
-/// `instance` is set to the request path (as Camunda does).
+/// `instance` is set to the request path (as Camunda does). A problem detail
+/// larger than [`MAX_REWRITE_BYTES`] is forwarded unchanged, headers included.
 async fn scrub_problem(res: Response, path: &str) -> Response {
     let (parts, body) = res.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, MAX_REWRITE_BYTES).await else {
-        return problem_response(
-            parts.status,
-            "The request could not be processed.",
-            path,
-            None,
-        );
+    let bytes = match read_prefix(body, MAX_REWRITE_BYTES).await {
+        Ok(Prefix::Complete(bytes)) => bytes,
+        Ok(Prefix::Partial(body)) => return Response::from_parts(parts, body),
+        Err(_) => {
+            return problem_response(
+                parts.status,
+                "The request could not be processed.",
+                path,
+                None,
+            );
+        }
     };
     let Ok(serde_json::Value::Object(mut problem)) = serde_json::from_slice(&bytes) else {
         return Response::from_parts(parts, Body::from(bytes));
