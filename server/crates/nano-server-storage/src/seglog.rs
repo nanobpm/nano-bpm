@@ -7306,6 +7306,98 @@ mod tests {
         }
     }
 
+    /// #2165 multi-partition loader: a pre-v5 combined snapshot holding a
+    /// drained instance in ANY entry is refused with the migratable
+    /// `MissingRootCompletionEvidence`, on both the streaming (v3/v4) and the
+    /// legacy monolithic (v2) framing; the same state at v5 loads.
+    #[test]
+    fn pre_v5_multi_snapshot_with_drained_instance_is_refused() {
+        let dir = temp_dir("pre-v5-drained-multi-src");
+        let (mut journal, _) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let key = journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap()
+            .iter()
+            .find_map(|e| e.instance_key())
+            .unwrap();
+        let (mut drained, _) = journal.snapshot_and_rotate().expect("snapshot");
+        drop(journal);
+        let _ = fs::remove_dir_all(&dir);
+        let inst = drained.state.instances.get_mut(&key).expect("instance");
+        inst.active.clear();
+        inst.last_root_completed = None;
+
+        let expect_refused = |err: io::Error, version: u32| {
+            match typed_err(&err) {
+                SnapshotLoadError::MissingRootCompletionEvidence {
+                    found,
+                    instance_keys,
+                } => {
+                    assert_eq!(*found, version);
+                    assert_eq!(instance_keys, &vec![key]);
+                }
+                other => panic!("expected MissingRootCompletionEvidence, got {other:?}"),
+            }
+            assert!(!is_unmigratable_snapshot_error(&err));
+        };
+
+        // Streaming framing (v3, v4 refused; current loads).
+        for version in [3, 4, SNAPSHOT_FORMAT_VERSION] {
+            let dir = temp_dir("pre-v5-drained-multi");
+            fs::create_dir_all(&dir).unwrap();
+            write_multi_snapshot(&dir, vec![(0, 4, demo_snapshot()), (1, 6, drained.clone())])
+                .expect("write multi");
+            set_snapshot_header_version(&dir.join(MULTI_SNAP_NAME), version);
+            if version < ROOT_COMPLETION_EVIDENCE_FORMAT_VERSION {
+                expect_refused(
+                    load_multi_snapshot(&dir).expect_err("pre-v5 candidate refused"),
+                    version,
+                );
+            } else {
+                assert!(load_multi_snapshot(&dir).expect("v5 loads").is_some());
+            }
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Legacy monolithic framing (v2).
+        let dir = temp_dir("pre-v5-drained-multi-mono");
+        fs::create_dir_all(&dir).unwrap();
+        let header = SnapshotHeader {
+            format_version: 2,
+            incarnation: 1,
+            engine_fingerprint: "previous-build".into(),
+        };
+        let payload = MultiPersistedSnapshot {
+            entries: vec![
+                MultiSnapshotEntry {
+                    base_id: None,
+                    partition: 0,
+                    covered: 4,
+                    engine: demo_snapshot(),
+                },
+                MultiSnapshotEntry {
+                    base_id: None,
+                    partition: 1,
+                    covered: 6,
+                    engine: drained,
+                },
+            ],
+        };
+        let mut file = serde_json::to_vec(&header).unwrap();
+        file.push(b'\n');
+        file.extend_from_slice(&serde_json::to_vec(&payload).unwrap());
+        fs::write(dir.join(MULTI_SNAP_NAME), &file).unwrap();
+        expect_refused(
+            load_multi_snapshot(&dir).expect_err("v2 candidate refused"),
+            2,
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// #2003 multi-partition loader: the same refusal applies to every entry.
     #[test]
     fn legacy_race_refusal_covers_every_multi_partition_entry() {
