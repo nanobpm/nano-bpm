@@ -580,10 +580,7 @@ mod tests {
             idx.stranded_child_suspects(Some(25), 1),
             (vec![30], Some(30))
         );
-        assert_eq!(
-            idx.stranded_child_suspects(Some(30), 1),
-            (vec![], Some(35))
-        );
+        assert_eq!(idx.stranded_child_suspects(Some(30), 1), (vec![], Some(35)));
         // Exhausting the index ends the pass.
         assert_eq!(idx.stranded_child_suspects(Some(35), 2), (vec![40], None));
         assert_eq!(idx.stranded_child_suspects(Some(40), 2), (vec![], None));
