@@ -493,13 +493,6 @@ impl Engine {
         )
     }
 
-    /// Completes a call-activity token once its child process instance finished.
-    /// With `propagateAllChildVariables` (the Zeebe default) the child's final
-    /// variables are merged back into the parent scope (child wins on a name
-    /// collision); the call activity's output mappings then project on top
-    /// (isolated scopes). Completes the element, disarms its boundary events and
-    /// takes its outgoing flow. A no-op if the element instance is no longer
-    /// active (a boundary event interrupted the wait before the child finished).
     /// The context a call activity's `zeebe:output` mappings evaluate in (#2109):
     /// the variables visible from the call activity's own element-instance scope
     /// (its locals, then every ancestor up to the root) with the child's
@@ -522,6 +515,13 @@ impl Engine {
         context
     }
 
+    /// Completes a call-activity token once its child process instance finished.
+    /// With `propagateAllChildVariables` (the Zeebe default) the child's final
+    /// variables are merged back into the parent scope (child wins on a name
+    /// collision); the call activity's output mappings then project on top
+    /// (isolated scopes). Completes the element, disarms its boundary events and
+    /// takes its outgoing flow. A no-op if the element instance is no longer
+    /// active (a boundary event interrupted the wait before the child finished).
     pub(super) fn complete_call_activity(
         &mut self,
         instance_key: Key,
