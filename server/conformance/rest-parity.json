@@ -86,12 +86,7 @@
       "body": "{",
       "status": 400,
       "instancesAfter": 0,
-      "compare": [],
-      "bodyGap": {
-        "issue": "https://github.com/nanobpm/nano-bpm/issues/2034",
-        "native": "Failed to parse the request body as JSON: EOF while parsing an object at line 1 column 1",
-        "wasm": "invalid request body: EOF while parsing an object at line 1 column 1"
-      }
+      "compare": []
     },
     {
       "name": "complete-job-empty-body-no-content-type",
@@ -216,12 +211,7 @@
       "body": "{}",
       "status": 400,
       "instancesAfter": 0,
-      "compare": [],
-      "bodyGap": {
-        "issue": "https://github.com/nanobpm/nano-bpm/issues/2034",
-        "native": "Invalid `boundary` for `multipart/form-data` request",
-        "wasm": "createDeployment: expected a multipart/form-data body with a boundary"
-      }
+      "compare": []
     }
   ]
 }
