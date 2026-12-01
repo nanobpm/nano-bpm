@@ -4180,7 +4180,10 @@ fn deferred_start_from_a_delayed_delivery_keeps_the_original_deadline() {
     assert!(
         events.iter().any(|e| matches!(
             e,
-            Event::MessageStartDeferred { deadline: 1_500, .. }
+            Event::MessageStartDeferred {
+                deadline: 1_500,
+                ..
+            }
         )),
         "{events:?}"
     );
