@@ -8479,6 +8479,9 @@ fn project_event(
         // Replicated lenient-completion mode (#1661): engine-internal config.
         | Event::LenientCompletionSet { .. }
         | Event::StrandedRepairBoundaryMarked
+        // A call-activity child's inline seed marker (#2114): the child and
+        // its variables are projected from its `ProcessInstanceCreated`.
+        | Event::CalledProcessSeeded { .. }
         // Engine-internal routed-delivery dedup / close-tombstone ledger
         // (#1497): no read-model projection.
         | Event::RoutedDeliveryRecorded { .. }

@@ -524,6 +524,31 @@ pub enum Event {
         parent_element_instance_key: Option<Key>,
     },
 
+    /// A call activity seeded the variables of the child process instance it is
+    /// spawning (#2114). Zeebe's `CallActivityProcessor.finalizeActivation`
+    /// mints the child key and copies the seed variables into the child scope
+    /// **inline** (its `VARIABLE CREATED` records), while the child `PROCESS`
+    /// activation is a queued follow-up command
+    /// (nano's queued `ActivateCalledProcess` step, #2107). This
+    /// record pins that inline position in the journal: it is written at spawn
+    /// time, ahead of any activation queued before the child's, and journals the
+    /// child key so the allocator replays identically even when the queued
+    /// activation is later dropped. State is unchanged by it — the child instance
+    /// (and its variables, the same map) is materialised by the
+    /// [`Event::ProcessInstanceCreated`] its queued activation writes.
+    CalledProcessSeeded {
+        /// The calling (parent) process instance.
+        instance_key: Key,
+        /// The call activity's element instance in the parent.
+        call_element_instance_key: Key,
+        /// The key minted for the child process instance.
+        child_instance_key: Key,
+        /// The called process id.
+        process_id: String,
+        /// The child's seed variables.
+        variables: BTreeMap<String, Value>,
+    },
+
     /// Variables were merged into a process instance.
     VariablesUpdated {
         instance_key: Key,
@@ -2493,6 +2518,7 @@ impl Event {
     pub fn instance_key(&self) -> Option<Key> {
         match self {
             Event::ProcessInstanceCreated { instance_key, .. }
+            | Event::CalledProcessSeeded { instance_key, .. }
             | Event::VariablesUpdated { instance_key, .. }
             | Event::ScopedVariablesUpdated { instance_key, .. }
             | Event::VariableScopeCreated { instance_key, .. }
@@ -2872,6 +2898,9 @@ impl Event {
     pub fn max_key(&self) -> Key {
         let mut m = self.instance_key().unwrap_or(0);
         match self {
+            Event::CalledProcessSeeded {
+                child_instance_key, ..
+            } => m = m.max(*child_instance_key),
             Event::ProcessDeployed {
                 deployment_key,
                 process_definition_key,

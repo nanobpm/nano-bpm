@@ -831,14 +831,16 @@ enum Step {
     /// `BpmnStateTransitionBehavior.createChildProcessInstance`, which appends
     /// the child's `ACTIVATE_ELEMENT` as a **follow-up command**: it takes its
     /// FIFO turn behind every activation already queued (e.g. the sibling
-    /// branches of the fork that activated the call activity). This step mints
-    /// the child key, journals the [`Event::ProcessInstanceCreated`] and queues
-    /// the child's start event. Dropped by the terminal-scope guard if the call
-    /// activity was torn down before its turn — minting only here means a
-    /// dropped step reserves no key, so live and replayed allocators agree.
+    /// branches of the fork that activated the call activity). This step
+    /// journals the [`Event::ProcessInstanceCreated`] under the child key the
+    /// spawn minted (and journaled in its inline [`Event::CalledProcessSeeded`],
+    /// #2114) and queues the child's start event. Dropped by the terminal-scope
+    /// guard if the call activity was torn down before its turn; the key is
+    /// already journaled, so live and replayed allocators agree.
     ActivateCalledProcess {
         instance_key: Key,
         call_element_instance_key: Key,
+        child_instance_key: Key,
         process_id: String,
         variables: BTreeMap<String, Value>,
         process_definition_key: Key,
@@ -10135,34 +10137,32 @@ impl Engine {
             Step::ActivateCalledProcess {
                 instance_key,
                 call_element_instance_key,
+                child_instance_key: child_key,
                 process_id,
                 variables,
                 process_definition_key,
                 version,
                 start_event,
-            } => {
-                let child_key = self.mint_key();
-                (
-                    vec![Event::ProcessInstanceCreated {
-                        instance_key: child_key,
-                        process_id,
-                        variables,
-                        created_at: self.now,
-                        tags: Vec::new(),
-                        business_id: None,
-                        process_definition_key,
-                        version,
-                        parent_process_instance_key: Some(instance_key),
-                        parent_element_instance_key: Some(call_element_instance_key),
-                    }],
-                    vec![Step::Activate {
-                        instance_key: child_key,
-                        element_id: start_event,
-                        scope: 0,
-                        via: None,
-                    }],
-                )
-            }
+            } => (
+                vec![Event::ProcessInstanceCreated {
+                    instance_key: child_key,
+                    process_id,
+                    variables,
+                    created_at: self.now,
+                    tags: Vec::new(),
+                    business_id: None,
+                    process_definition_key,
+                    version,
+                    parent_process_instance_key: Some(instance_key),
+                    parent_element_instance_key: Some(call_element_instance_key),
+                }],
+                vec![Step::Activate {
+                    instance_key: child_key,
+                    element_id: start_event,
+                    scope: 0,
+                    via: None,
+                }],
+            ),
         }
     }
 

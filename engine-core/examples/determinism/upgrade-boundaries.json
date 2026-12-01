@@ -34,7 +34,8 @@
         "call-activity-child-activation (#2107)",
         "forked-parallel-multi-instance (#2108)"
 ,
-        "multi-instance-body-output-mapping (#1999)"
+        "multi-instance-body-output-mapping (#1999)",
+        "CalledProcessSeeded (#2114)"
       ]
     }
   ]

@@ -43,6 +43,9 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::ClusterVariableCreated { .. }
         | Event::ClusterVariableUpdated { .. }
         | Event::ClusterVariableDeleted { .. } => resource::apply_resource(state, event),
+        // A pure journal-order marker (#2114): the child instance and its
+        // variables are materialised by the later `ProcessInstanceCreated`.
+        Event::CalledProcessSeeded { .. } => {}
         Event::ProcessInstanceCreated { .. }
         | Event::VariablesUpdated { .. }
         | Event::ScopedVariablesUpdated { .. }
