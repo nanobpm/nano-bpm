@@ -50013,13 +50013,24 @@ mod clustered_startup_tests {
         ServerImpl,
         Vec<tokio::task::JoinHandle<()>>,
     ) {
-        boot_rf3_intake_cluster_inner(digest, leader_durable, activation, spill, extra, None).await
+        boot_rf3_intake_cluster_inner(
+            digest,
+            leader_durable,
+            activation,
+            spill,
+            extra,
+            None,
+            false,
+        )
+        .await
     }
 
     /// Backing helper for every RF=3 cluster boot. `journal_root`, when set,
     /// backs each node's partitions with a disk-segmented shared writer under
     /// `<journal_root>/node<i>` (instead of in-memory journals), so a test can
     /// read the persisted record envelopes each replica journaled.
+    /// `legacy_node2` makes node 2 withhold its cluster features from boot, so
+    /// every cluster-wide capability gate stays closed through bootstrap.
     async fn boot_rf3_intake_cluster_inner(
         digest: bool,
         leader_durable: bool,
@@ -50027,6 +50038,7 @@ mod clustered_startup_tests {
         spill: Option<fn() -> SpillConfig>,
         extra: Vec<ProcessDefinition>,
         journal_root: Option<std::path::PathBuf>,
+        legacy_node2: bool,
     ) -> (
         ServerImpl,
         ServerImpl,
@@ -50084,6 +50096,11 @@ mod clustered_startup_tests {
         let mut node0 = build_node(0);
         let mut node1 = build_node(1);
         let mut node2 = build_node(2);
+        if legacy_node2 {
+            node2
+                .advertise_cluster_features
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
 
         // Digest mode = leader-local activation PLUS the soft lease broadcast.
         // Configure the policy directly (the env reader can't be used safely under
@@ -50581,6 +50598,137 @@ mod clustered_startup_tests {
             }
         }
         total
+    }
+
+    /// #1986 regression through the production tick (`tick_partition_via_raft`):
+    /// with no client write and nothing due, an idle cluster records the
+    /// #1949 / #2037 capability latches on every replica as soon as the
+    /// cluster-wide gate opens — and never while it is closed, nor proposes
+    /// further entries once they are recorded (no perpetual no-op proposals).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn idle_tick_activates_capability_latches_once_the_gate_opens() {
+        // Node 2 starts as a legacy member: every gate is closed from boot.
+        // `Always` (fully replicated activation) proposes no lenient-completion
+        // entry, so the only thing that can record a latch is the activation
+        // entry under test.
+        let (n0, n1, n2, _serve) = boot_rf3_intake_cluster_inner(
+            false,
+            false,
+            Some(ActivationPolicy::Always),
+            None,
+            Vec::new(),
+            None,
+            true,
+        )
+        .await;
+        async fn redial(nodes: [&ServerImpl; 3]) {
+            for (i, node) in nodes.iter().enumerate() {
+                for peer in 0..3u32 {
+                    if peer as usize != i {
+                        node.peers.fail_node(peer).await;
+                        node.peers.heal_node(peer).await;
+                    }
+                }
+            }
+        }
+        // Every replica of each partition in `parts`: [remote_buffered, ack_v2].
+        async fn latches(nodes: [&ServerImpl; 3], parts: &[u64]) -> Vec<[bool; 2]> {
+            let mut out = Vec::new();
+            for node in nodes {
+                for &p in parts {
+                    if let Some(h) = node.engine_handle_for(p) {
+                        out.push(
+                            h.with(|j| {
+                                let s = j.engine().state();
+                                [
+                                    s.remote_buffered_delivery_latched,
+                                    s.message_correlation_ack_v2_latched,
+                                ]
+                            })
+                            .await,
+                        );
+                    }
+                }
+            }
+            out
+        }
+        fn log_indexes(nodes: [&ServerImpl; 3], parts: &[u64]) -> Vec<Option<u64>> {
+            let mut out = Vec::new();
+            for node in nodes {
+                for &p in parts {
+                    if let Some(part) = node.raft_registry().get(p) {
+                        out.push(part.raft.metrics().borrow().last_log_index);
+                    }
+                }
+            }
+            out
+        }
+        let nodes = [&n0, &n1, &n2];
+        // Node `p` leads partition `p`. The gate is closed for the groups led
+        // by nodes 0 and 1 (node 2 withholds its features); node 2 itself sees
+        // only upgraded peers, so its own partition 2 is not part of the
+        // closed-gate phase.
+        const GATED: [u64; 2] = [0, 1];
+        const ALL: [u64; 3] = [0, 1, 2];
+
+        let before = latches(nodes, &GATED).await;
+        assert!(
+            before.iter().all(|l| *l == [false, false]),
+            "bootstrap records no capability latch: {before:?}"
+        );
+        let idx_closed = log_indexes(nodes, &GATED);
+        for _ in 0..5 {
+            parity_tick(nodes, now_millis()).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let closed = latches(nodes, &GATED).await;
+        assert!(
+            closed.iter().all(|l| *l == [false, false]),
+            "closed gate: no latch recorded: {closed:?}"
+        );
+        assert_eq!(
+            log_indexes(nodes, &GATED),
+            idx_closed,
+            "closed gate: an idle tick proposes no activation entry"
+        );
+
+        // Every member upgraded: idle ticks alone activate every replica.
+        n2.advertise_cluster_features
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        redial(nodes).await;
+        let mut activated = Vec::new();
+        for _ in 0..100 {
+            parity_tick(nodes, now_millis()).await;
+            activated = latches(nodes, &ALL).await;
+            if !activated.is_empty() && activated.iter().all(|l| *l == [true, true]) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !activated.is_empty() && activated.iter().all(|l| *l == [true, true]),
+            "open gate: idle ticks record both latches on every replica: {activated:?}"
+        );
+
+        // Recorded: further idle ticks append nothing.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let idx_open = log_indexes(nodes, &ALL);
+        for _ in 0..5 {
+            parity_tick(nodes, now_millis()).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            log_indexes(nodes, &ALL),
+            idx_open,
+            "latched: idle ticks propose no further activation entry"
+        );
+        for node in nodes {
+            for p in 0..3u64 {
+                if let Some(part) = node.raft_registry().get(p) {
+                    part.raft.shutdown().await.ok();
+                }
+            }
+        }
     }
 
     /// One replicated clock tick at `now` on every partition (only the leader
@@ -52403,9 +52551,16 @@ mod clustered_startup_tests {
             std::thread::current().id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        let (node0, node1, node2, _h) =
-            boot_rf3_intake_cluster_inner(false, false, None, None, Vec::new(), Some(root.clone()))
-                .await;
+        let (node0, node1, node2, _h) = boot_rf3_intake_cluster_inner(
+            false,
+            false,
+            None,
+            None,
+            Vec::new(),
+            Some(root.clone()),
+            false,
+        )
+        .await;
 
         const REF: i64 = 0x1602_0003;
         // Creates round-robin over the 3 partitions: node 0 leads partition 0
