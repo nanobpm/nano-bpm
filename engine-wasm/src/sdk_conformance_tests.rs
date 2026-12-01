@@ -75,6 +75,7 @@ fn matches(
     expected: &J,
     actual: &J,
     at: &str,
+    res: &BTreeMap<String, String>,
     vars: &BTreeMap<String, String>,
 ) -> Result<(), String> {
     match expected {
@@ -94,7 +95,7 @@ fn matches(
                 .ok_or(format!("{at}: expected an object, got {actual}"))?;
             for (k, v) in o {
                 let got = a.get(k).ok_or(format!("{at}/{k}: missing"))?;
-                matches(v, got, &format!("{at}/{k}"), vars)?;
+                matches(v, got, &format!("{at}/{k}"), res, vars)?;
             }
             Ok(())
         }
@@ -109,12 +110,12 @@ fn matches(
                 ));
             }
             for (i, (e, g)) in items.iter().zip(a).enumerate() {
-                matches(e, g, &format!("{at}/{i}"), vars)?;
+                matches(e, g, &format!("{at}/{i}"), res, vars)?;
             }
             Ok(())
         }
         J::String(s) => {
-            let want = substitute(s, &BTreeMap::new(), vars);
+            let want = substitute(s, res, vars);
             if actual.as_str() == Some(want.as_str()) {
                 Ok(())
             } else {
@@ -166,32 +167,65 @@ fn run_step(
         "{ctx}: status ({})",
         response.body
     );
-    if let Some(want) = expect["headers"].as_object() {
-        for (k, v) in want {
-            let got = envelope["headers"][k.to_ascii_lowercase()].as_str();
-            assert_eq!(got, v.as_str(), "{ctx}: header {k}");
-        }
+    if let Err(e) = check_headers(&expect["headers"], &envelope["headers"], res, vars) {
+        panic!("{ctx}: {e}");
     }
     let body = &expect["body"];
-    if body.is_null() {
+    let has_captures = step["capture"].as_object().is_some_and(|c| !c.is_empty());
+    if body.is_null() && !has_captures {
         if expect.get("body").is_some() {
             assert_eq!(response.body, "", "{ctx}: expected an empty body");
         }
-    } else {
-        let actual: J = serde_json::from_str(&response.body)
-            .unwrap_or_else(|e| panic!("{ctx}: body is not JSON ({e}): {}", response.body));
-        if let Err(e) = matches(body, &actual, "", vars) {
+        return;
+    }
+    if body.is_null() && expect.get("body").is_some() {
+        panic!("{ctx}: a step expecting an empty body cannot capture from it");
+    }
+    let actual: J = serde_json::from_str(&response.body)
+        .unwrap_or_else(|e| panic!("{ctx}: body is not JSON ({e}): {}", response.body));
+    if !body.is_null() {
+        if let Err(e) = matches(body, &actual, "", res, vars) {
             panic!("{ctx}: {e}\nbody: {actual}");
         }
-        for (var, ptr) in step["capture"].as_object().into_iter().flatten() {
-            let ptr = ptr.as_str().expect("capture pointer");
-            let v = actual
-                .pointer(ptr)
-                .unwrap_or_else(|| panic!("{ctx}: capture {var}: {ptr} absent"));
-            let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
-            vars.insert(var.clone(), v);
+    }
+    if let Err(e) = capture(&step["capture"], &actual, vars) {
+        panic!("{ctx}: {e}");
+    }
+}
+
+/// Compare expected headers (substituted like every expected string, README
+/// "Substitution") against the envelope's lower-cased response headers.
+fn check_headers(
+    want: &J,
+    got: &J,
+    res: &BTreeMap<String, String>,
+    vars: &BTreeMap<String, String>,
+) -> Result<(), String> {
+    for (k, v) in want.as_object().into_iter().flatten() {
+        let v = v.as_str().ok_or(format!("header {k}: expected a string"))?;
+        let want = substitute(v, res, vars);
+        let got = got[k.to_ascii_lowercase()].as_str();
+        if got != Some(want.as_str()) {
+            return Err(format!("header {k}: expected {want:?}, got {got:?}"));
         }
     }
+    Ok(())
+}
+
+/// Record each `capture` JSON pointer from the response body into `vars`,
+/// independently of whether the body shape is checked.
+fn capture(spec: &J, actual: &J, vars: &mut BTreeMap<String, String>) -> Result<(), String> {
+    for (var, ptr) in spec.as_object().into_iter().flatten() {
+        let ptr = ptr
+            .as_str()
+            .ok_or(format!("capture {var}: pointer not a string"))?;
+        let v = actual
+            .pointer(ptr)
+            .ok_or(format!("capture {var}: {ptr} absent"))?;
+        let v = v.as_str().map_or_else(|| v.to_string(), str::to_string);
+        vars.insert(var.clone(), v);
+    }
+    Ok(())
 }
 
 /// Every scenario passes against `handle()`, each on a fresh engine.
@@ -271,7 +305,8 @@ fn suite_covers_the_scoped_lifecycle() {
 fn shape_matcher_rejects_mismatches() {
     use serde_json::json;
     let vars = BTreeMap::from([("k".to_string(), "7".to_string())]);
-    let ok = |e: J, a: J| matches(&e, &a, "", &vars).is_ok();
+    let res = BTreeMap::from([("r".to_string(), "<xml/>".to_string())]);
+    let ok = |e: J, a: J| matches(&e, &a, "", &res, &vars).is_ok();
     assert!(ok(json!({ "a": 1 }), json!({ "a": 1, "extra": true })));
     assert!(!ok(json!({ "a": 1 }), json!({ "b": 1 })));
     assert!(!ok(json!({ "a": 1 }), json!({ "a": 2 })));
@@ -281,4 +316,33 @@ fn shape_matcher_rejects_mismatches() {
     assert!(!ok(json!({ "$type": "string" }), json!(1)));
     assert!(ok(json!("${k}"), json!("7")));
     assert!(!ok(json!("${k}"), json!("8")));
+    // Resources expand in expected strings exactly as in requests.
+    assert!(ok(
+        json!({ "x": "{{resource:r}}" }),
+        json!({ "x": "<xml/>" })
+    ));
+    assert!(!ok(json!("{{resource:r}}"), json!("{{resource:r}}")));
+}
+
+/// Expected header values are substituted before comparison (README).
+#[test]
+fn expected_headers_are_substituted() {
+    use serde_json::json;
+    let res = BTreeMap::new();
+    let vars = BTreeMap::from([("mt".to_string(), "application/json".to_string())]);
+    let got = json!({ "content-type": "application/json" });
+    assert!(check_headers(&json!({ "Content-Type": "${mt}" }), &got, &res, &vars).is_ok());
+    assert!(check_headers(&json!({ "Content-Type": "text/plain" }), &got, &res, &vars).is_err());
+}
+
+/// Captures work without a body expectation and fail on an absent pointer.
+#[test]
+fn captures_do_not_depend_on_body_expectation() {
+    use serde_json::json;
+    let mut vars = BTreeMap::new();
+    let body = json!({ "key": 42, "s": "x" });
+    capture(&json!({ "k": "/key", "s": "/s" }), &body, &mut vars).expect("captures");
+    assert_eq!(vars["k"], "42");
+    assert_eq!(vars["s"], "x");
+    assert!(capture(&json!({ "m": "/missing" }), &body, &mut vars).is_err());
 }
