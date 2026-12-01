@@ -224,6 +224,31 @@ mod lease_contract_tests {
         );
     }
 
+    /// #2205: the cluster-wide definition-instance listing round-trips its
+    /// exact wire shape and stays intra-cluster.
+    #[test]
+    fn list_definition_instances_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "listDefinitionInstances", "corr": 5,
+            "processDefinitionKeys": [7, 9], "suspended": true
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::ListDefinitionInstances {
+            corr,
+            process_definition_keys,
+            suspended,
+        } = &frame
+        else {
+            panic!("decodes as a definition-instance listing");
+        };
+        assert_eq!(
+            (*corr, process_definition_keys.as_slice(), *suspended),
+            (5, &[7u64, 9][..], true)
+        );
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #1600 (#1556 step 4): `PublishMessage`, `RouteSubscription` and
     /// `InstallDeployment` gained an additive `operationReference`. A frame
     /// from an older node (no `operationReference`) still decodes — as `None`,
@@ -734,6 +759,21 @@ pub enum ClientFrame {
     SetProcessDefinitionSuspension {
         corr: u64,
         selection: DefinitionSelection,
+        suspended: bool,
+    },
+    /// **Intra-cluster only.** A gateway asks a peer for the keys of the
+    /// process instances its read model projects (its own partitions) that
+    /// belong to one of `process_definition_keys` and are in the state a
+    /// definition suspend/resume with `includeProcessInstances` changes:
+    /// `SUSPENDED` when `suspended`, else `ACTIVE` (#2205). The gateway unions
+    /// every node's answer before it creates the batch, so instances on remote
+    /// partitions are not silently left unchanged. Answered by a
+    /// `CommandResult`: 200 with a JSON array of instance keys. Only sent to a
+    /// peer advertising `FEATURE_DEFINITION_INSTANCE_LISTING` (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    ListDefinitionInstances {
+        corr: u64,
+        process_definition_keys: Vec<u64>,
         suspended: bool,
     },
     /// **Intra-cluster only.** A gateway forwards a by-key process-instance

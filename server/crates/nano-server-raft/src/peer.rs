@@ -1074,6 +1074,23 @@ impl PeerLink {
         .await
     }
 
+    /// Asks this peer for the keys of the instances of `process_definition_keys`
+    /// its read model projects in the state a definition suspend
+    /// (`suspended = false`: ACTIVE) or resume (`suspended = true`: SUSPENDED)
+    /// changes (#2205). A 200 reply carries the keys as a JSON array.
+    pub async fn list_definition_instances(
+        &self,
+        process_definition_keys: Vec<u64>,
+        suspended: bool,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::ListDefinitionInstances {
+            corr,
+            process_definition_keys,
+            suspended,
+        })
+        .await
+    }
+
     /// Broadcasts an already-minted deployment's `ProcessDeployed` events to this
     /// peer so it durably installs the definition(s) on its owned partitions.
     /// `operation_reference` is the deploying request's `operationReference`
