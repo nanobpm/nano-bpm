@@ -18084,7 +18084,13 @@ impl ServerImpl {
         use apis::job::SearchJobsResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let jobs = self.store.jobs();
+        // Indexed candidates (#1890); the shared matcher still runs over them.
+        let jobs = match filter {
+            Some(f) => self
+                .store
+                .jobs_matching(&nanobpmn_search::pushdown::job_pushdown(f)),
+            None => self.store.jobs(),
+        };
 
         let mut matched: Vec<&readstore::JobRow> = jobs
             .iter()
@@ -18124,7 +18130,13 @@ impl ServerImpl {
         use apis::element_instance::SearchElementInstancesResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows = self.store.element_instances();
+        // Indexed candidates (#1890); the shared matcher still runs over them.
+        let rows = match filter {
+            Some(f) => self.store.element_instances_matching(
+                &nanobpmn_search::pushdown::element_instance_pushdown(f),
+            ),
+            None => self.store.element_instances(),
+        };
 
         let mut matched: Vec<&readstore::ElementInstanceRow> = rows
             .iter()

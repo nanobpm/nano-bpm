@@ -8,7 +8,7 @@
 use nanobpmn_engine_core::Key;
 use nanobpmn_read_model::{
     ElementInstanceRow, FormRow, IncidentRow, JobRow, ProcessInstanceRow, ReadStore,
-    ResourceMetaRow, UserTaskRow, VariablePushdown, VariableRow,
+    ResourceMetaRow, RowPushdown, UserTaskRow, VariablePushdown, VariableRow,
 };
 
 /// The read-model queries the shared search/get pipelines need.
@@ -26,6 +26,12 @@ pub trait ReadSource {
     fn incidents(&self) -> Vec<IncidentRow>;
     fn user_tasks(&self) -> Vec<UserTaskRow>;
     fn variables_matching(&self, pushdown: &VariablePushdown) -> Vec<VariableRow>;
+    /// Indexed candidate rows for a search (#1890): a superset of the rows the
+    /// spec matcher admits, narrowed by `pushdown`'s equality predicates.
+    fn process_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ProcessInstanceRow>;
+    fn element_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ElementInstanceRow>;
+    fn jobs_matching(&self, pushdown: &RowPushdown) -> Vec<JobRow>;
+    fn incidents_matching(&self, pushdown: &RowPushdown) -> Vec<IncidentRow>;
     fn form_by_key(&self, key: Key) -> Option<FormRow>;
     fn resource_by_key_meta(&self, key: Key) -> Option<ResourceMetaRow>;
 }
@@ -84,6 +90,34 @@ macro_rules! impl_read_source {
             ) -> Vec<$crate::readstore::VariableRow> {
                 let $s = self;
                 $inner.variables_matching(pushdown)
+            }
+            fn process_instances_matching(
+                &self,
+                pushdown: &$crate::readstore::RowPushdown,
+            ) -> Vec<$crate::readstore::ProcessInstanceRow> {
+                let $s = self;
+                $inner.process_instances_matching(pushdown)
+            }
+            fn element_instances_matching(
+                &self,
+                pushdown: &$crate::readstore::RowPushdown,
+            ) -> Vec<$crate::readstore::ElementInstanceRow> {
+                let $s = self;
+                $inner.element_instances_matching(pushdown)
+            }
+            fn jobs_matching(
+                &self,
+                pushdown: &$crate::readstore::RowPushdown,
+            ) -> Vec<$crate::readstore::JobRow> {
+                let $s = self;
+                $inner.jobs_matching(pushdown)
+            }
+            fn incidents_matching(
+                &self,
+                pushdown: &$crate::readstore::RowPushdown,
+            ) -> Vec<$crate::readstore::IncidentRow> {
+                let $s = self;
+                $inner.incidents_matching(pushdown)
             }
             fn form_by_key(&self, key: u64) -> Option<$crate::readstore::FormRow> {
                 let $s = self;
