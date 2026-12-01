@@ -323,6 +323,92 @@
             "headers": { "content-type": "application/problem+json" },
             "body": { "status": 404, "title": "NOT_FOUND" }
           }
+        },
+        {
+          "name": "complete-malformed-job-key",
+          "request": {
+            "method": "POST",
+            "path": "/v2/jobs/not-a-key/completion",
+            "headers": { "content-type": "application/json" },
+            "body": "{}"
+          },
+          "expect": {
+            "status": 400,
+            "headers": { "content-type": "application/problem+json" },
+            "body": {
+              "status": 400,
+              "title": "Bad Request",
+              "detail": "Failed to convert 'jobKey' with value: 'not-a-key'"
+            }
+          }
+        },
+        {
+          "name": "complete-malformed-job-key-before-media-type",
+          "request": {
+            "method": "POST",
+            "path": "/v2/jobs/not-a-key/completion",
+            "headers": { "content-type": "text/plain" },
+            "body": "{}"
+          },
+          "expect": {
+            "status": 400,
+            "headers": { "content-type": "application/problem+json" },
+            "body": {
+              "status": 400,
+              "title": "Bad Request",
+              "detail": "Failed to convert 'jobKey' with value: 'not-a-key'"
+            }
+          }
+        },
+        {
+          "name": "complete-out-of-range-job-key",
+          "request": {
+            "method": "POST",
+            "path": "/v2/jobs/9223372036854775808/completion",
+            "headers": { "content-type": "application/json" },
+            "body": "{}"
+          },
+          "expect": {
+            "status": 400,
+            "headers": { "content-type": "application/problem+json" },
+            "body": {
+              "status": 400,
+              "title": "Bad Request",
+              "detail": "Failed to convert 'jobKey' with value: '9223372036854775808'"
+            }
+          }
+        },
+        {
+          "name": "get-out-of-range-process-instance-key",
+          "request": {
+            "method": "GET",
+            "path": "/v2/process-instances/9223372036854775808",
+            "headers": { "content-type": "application/json" },
+            "body": "{}"
+          },
+          "expect": {
+            "status": 400,
+            "headers": { "content-type": "application/problem+json" },
+            "body": {
+              "status": 400,
+              "title": "Bad Request",
+              "detail": "Failed to convert 'processInstanceKey' with value: '9223372036854775808'"
+            }
+          }
+        },
+        {
+          "name": "complete-max-long-job-key-is-in-range",
+          "request": {
+            "method": "POST",
+            "path": "/v2/jobs/9223372036854775807/completion",
+            "headers": { "content-type": "application/json" },
+            "body": "{}"
+          },
+          "expect": {
+            "status": 404,
+            "headers": { "content-type": "application/problem+json" },
+            "body": { "status": 404, "title": "NOT_FOUND" }
+          }
         }
       ]
     }
