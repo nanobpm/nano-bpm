@@ -995,3 +995,51 @@ fn a_pre_boundary_history_replays_through_the_journal_identically() {
         );
     }
 }
+
+/// #2118 operator review: a legacy-shaped entry (only the completed child's
+/// key, no `call_releases`) must release identically on a replica that kept
+/// the completed child and on one whose cache evicted it — before and past
+/// the upgrade boundary, with and without consumed child output. The
+/// emitted events derive from replicated journal state only, never from
+/// cache residency.
+#[test]
+fn a_legacy_shaped_entry_releases_identically_resident_or_evicted() {
+    for propagate in [false, true] {
+        for boundary in [false, true] {
+            let h = history(Cut::ChildCompletedParentParked, propagate);
+            let mut outputs = Vec::new();
+            for evict in [false, true] {
+                let mut engine = replica(&h);
+                if boundary {
+                    cross_boundary(&mut engine);
+                }
+                if evict {
+                    force_eviction(&mut engine);
+                    // Only a retained release frees the child's shell; with
+                    // nothing retained the shell is the release's sole
+                    // record and stays pinned.
+                    assert_eq!(
+                        engine.instance(h.child).is_none(),
+                        propagate,
+                        "propagate={propagate} boundary={boundary}: unexpected residency"
+                    );
+                }
+                let json = serde_json::json!({
+                    "RecoverStrandedCompletions": { "instance_keys": [h.child] }
+                })
+                .to_string();
+                let command: Command = serde_json::from_str(&json).unwrap();
+                let events = engine.apply_command_at(command, 3_000).unwrap();
+                assert!(
+                    parent_released(&engine, h.parent),
+                    "propagate={propagate} boundary={boundary} evict={evict}: not released"
+                );
+                outputs.push(serde_json::to_vec(&events).unwrap());
+            }
+            assert_eq!(
+                outputs[0], outputs[1],
+                "propagate={propagate} boundary={boundary}: replicas diverge"
+            );
+        }
+    }
+}

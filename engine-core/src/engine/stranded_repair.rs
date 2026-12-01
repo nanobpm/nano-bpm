@@ -125,6 +125,61 @@ impl Engine {
         stranded_completion::decide(facts) == Repair::ReleaseParent
     }
 
+    /// The parent release a legacy-shaped recovery entry naming the completed
+    /// child `child_key` stands for (#2118), derived only from state every
+    /// replica holds identically — never from cache residency. The
+    /// `(parent, call activity)` pair comes from the child's resident shell
+    /// or, once that shell is evicted, from its durably retained release
+    /// record; the decision reads only parent-side facts; and the released
+    /// output is the retained record's (past the upgrade boundary) or none
+    /// (before it, exactly as the previous release, whose completed shell
+    /// had already dropped its variables).
+    pub(super) fn legacy_call_release_step(&self, child_key: Key) -> Option<Step> {
+        let (parent, call_eik) = match self.state.instances.get(&child_key) {
+            Some(child) => {
+                if child.state != ProcessInstanceState::Completed {
+                    return None;
+                }
+                (
+                    child.parent_process_instance_key?,
+                    child.parent_element_instance_key?,
+                )
+            }
+            None => self
+                .state
+                .pending_call_releases
+                .iter()
+                .find(|(_, r)| r.child_instance_key == child_key)
+                .map(|(eik, r)| (r.parent_instance_key, *eik))?,
+        };
+        if !self.parent_call_release_allowed(parent, call_eik) {
+            return None;
+        }
+        let element_id = self
+            .state
+            .instances
+            .get(&parent)?
+            .active
+            .get(&call_eik)?
+            .clone();
+        let child_variables = if self.state.stranded_repair_boundary {
+            self.state
+                .pending_call_releases
+                .get(&call_eik)
+                .filter(|r| r.parent_instance_key == parent && r.child_instance_key == child_key)
+                .map(|r| r.variables.clone())
+                .unwrap_or_default()
+        } else {
+            Default::default()
+        };
+        Some(Step::CompleteCallActivity {
+            instance_key: parent,
+            element_instance_key: call_eik,
+            element_id,
+            child_variables,
+        })
+    }
+
     /// Whether the stranded-completion safety net would repair `instance_key`
     /// (#2145: such an instance is kept resident by eviction and cold spill).
     pub(super) fn is_stranded(&self, instance_key: Key) -> bool {
@@ -337,7 +392,7 @@ impl Engine {
         let mut released: Vec<(Key, Key)> = Vec::new();
         for key in keys {
             match self.stranded_completion_repair(key) {
-                Repair::None => {}
+                Repair::None | Repair::ReleaseParent => {}
                 Repair::CompleteEndEvents => {
                     if let Some(instance) = self.state.instances.get(&key) {
                         for (eik, element_id) in &instance.active {
@@ -348,55 +403,33 @@ impl Engine {
                             });
                         }
                     }
+                    continue;
                 }
                 Repair::CompleteInstance => {
                     if let Some(step) = self.finish_instance(key, log) {
                         queue.push_back(step);
                     }
+                    continue;
                 }
-                // Legacy entry shape (#2145 replay compatibility): a log
-                // entry written by the previous release names a completed
-                // child in `instance_keys` to mean "release its parent".
-                // Current leaders never do — they put releases in
-                // `call_releases` — but an old journal or a not-yet-upgraded
-                // leader's entry must apply exactly as the previous release
-                // applied it.
-                Repair::ReleaseParent => {
-                    if let Some(mut step) = self.call_activity_completion_step(key) {
-                        // #2118: past the boundary the completed child's
-                        // variables are gone; release with the retained
-                        // output, exactly as the `call_releases` path does,
-                        // so the result never depends on whether the child
-                        // shell is still resident.
-                        if self.state.stranded_repair_boundary {
-                            if let Step::CompleteCallActivity {
-                                instance_key,
-                                element_instance_key,
-                                child_variables,
-                                ..
-                            } = &mut step
-                            {
-                                if let Some(r) = self
-                                    .state
-                                    .pending_call_releases
-                                    .get(element_instance_key)
-                                    .filter(|r| r.parent_instance_key == *instance_key)
-                                {
-                                    child_variables.clone_from(&r.variables);
-                                }
-                            }
-                        }
-                        if let Step::CompleteCallActivity {
-                            instance_key,
-                            element_instance_key,
-                            ..
-                        } = &step
-                        {
-                            released.push((*instance_key, *element_instance_key));
-                        }
-                        queue.push_back(step);
-                    }
+            }
+            // Legacy entry shape (#2145 replay compatibility): a log entry
+            // written by the previous release names a completed child in
+            // `instance_keys` to mean "release its parent". Current leaders
+            // never do — they put releases in `call_releases` — but an old
+            // journal or a not-yet-upgraded leader's entry must apply exactly
+            // as the previous release applied it, and identically on every
+            // replica whether or not the completed child is still cached
+            // (#2118): the release is resolved from replicated state only.
+            if let Some(step) = self.legacy_call_release_step(key) {
+                if let Step::CompleteCallActivity {
+                    instance_key,
+                    element_instance_key,
+                    ..
+                } = &step
+                {
+                    released.push((*instance_key, *element_instance_key));
                 }
+                queue.push_back(step);
             }
         }
         // Before the upgrade boundary the previous release ignored
