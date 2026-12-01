@@ -18961,7 +18961,8 @@ impl ServerImpl {
         if !self.engine.topology().is_local(0) {
             return self.forward_definition_suspension(selection, suspend).await;
         }
-        self.apply_definition_suspension_local(selection, suspend).await
+        self.apply_definition_suspension_local(selection, suspend)
+            .await
     }
 
     /// Apply a definition suspend/resume on this node only; never forwards.
