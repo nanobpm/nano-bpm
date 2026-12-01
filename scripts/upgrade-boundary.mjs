@@ -1,0 +1,63 @@
+#!/usr/bin/env node
+// Upgrade-boundary lookup for scripts/upgrade-harness.sh (#2132).
+//
+// The single source of truth is engine-core/examples/determinism/
+// upgrade-boundaries.json (the same ledger nano-falcon-protocol/build.rs
+// derives the cluster-join gate from). This module applies the join gate's own
+// straddle rule (cluster_join.rs `straddled_boundary`: a boundary B separates
+// versions L < H iff L < B <= H) so the harness never picks an old release a
+// rolling upgrade to HEAD could not cross. No boundary list lives here.
+//
+// CLI:
+//   node scripts/upgrade-boundary.mjs straddled OLD NEW [LEDGER]
+//     prints the first straddled boundary version and exits 0, or prints
+//     nothing and exits 1 when OLD -> NEW crosses no boundary.
+
+import { readFileSync } from "node:fs";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { cmpRelease, parseRelease } from "./allowlist-version.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+export const LEDGER_PATH = resolve(root, "engine-core/examples/determinism/upgrade-boundaries.json");
+
+/** Boundary versions recorded in a parsed ledger, ascending. */
+export function boundaryVersions(ledger) {
+  const out = [];
+  for (const b of ledger.boundaries ?? []) {
+    const v = parseRelease(b.version);
+    if (!v) throw new Error(`malformed boundary version in ledger: ${b.version}`);
+    out.push(v);
+  }
+  return out.sort(cmpRelease);
+}
+
+/**
+ * The first boundary `a` and `b` straddle (as "X.Y.Z"), or null. Mirrors
+ * cluster_join.rs: low < boundary <= high, order-insensitive.
+ */
+export function straddledBoundary(ledger, a, b) {
+  const pa = parseRelease(a);
+  const pb = parseRelease(b);
+  if (!pa || !pb) throw new Error(`not a release version: ${!pa ? a : b}`);
+  const [low, high] = cmpRelease(pa, pb) <= 0 ? [pa, pb] : [pb, pa];
+  for (const v of boundaryVersions(ledger)) {
+    if (cmpRelease(low, v) < 0 && cmpRelease(v, high) <= 0) return v.join(".");
+  }
+  return null;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  const [cmd, oldV, newV, ledgerPath] = process.argv.slice(2);
+  if (cmd !== "straddled" || !oldV || !newV) {
+    console.error("usage: upgrade-boundary.mjs straddled OLD NEW [LEDGER]");
+    process.exit(2);
+  }
+  const ledger = JSON.parse(readFileSync(ledgerPath ?? LEDGER_PATH, "utf8"));
+  const hit = straddledBoundary(ledger, oldV, newV);
+  if (hit) {
+    console.log(hit);
+    process.exit(0);
+  }
+  process.exit(1);
+}

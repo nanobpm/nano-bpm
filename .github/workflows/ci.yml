@@ -474,6 +474,10 @@ jobs:
         # (introduced_in <= previous release) and the pruning job's wiring, so
         # a drift re-opens the every-release-turns-main-red window.
         run: node --test scripts/allowlist-version.test.mjs
+      - name: Upgrade harness picks a rolling-upgradable old release (#2132)
+        # The harness derives upgrade boundaries from upgrade-boundaries.json
+        # with the cluster-join gate's straddle rule, never a local list.
+        run: node --test scripts/upgrade-boundary.test.mjs
       - name: Determinism CI script fails closed (#2004)
         # A failing emit/replay inside a `cell` command substitution must fail
         # the cell, not be masked by the digest printf.
