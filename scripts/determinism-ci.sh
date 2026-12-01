@@ -302,9 +302,15 @@ mixed_binary_split() {
   # migrator), so it is erased only where it is inert: instances that still
   # hold an active element. Events, and the evidence on drained instances,
   # stay compared strictly.
+  # Likewise a pre-#2198 binary never records `start_message_key`: an
+  # instance the previous release started carries no starting-message key,
+  # exactly as it would have on that release (the exclusion only applies to
+  # instances started under HEAD). It is erased from instance state only;
+  # any behavioural difference would still surface in the compared events.
   local inert='if .state.state.instances then
       .state.state.instances |= map_values(
-        if (.active // {}) != {} then del(.last_root_completed) else . end)
+        del(.start_message_key)
+        | if (.active // {}) != {} then del(.last_root_completed) else . end)
     else . end'
   jq -c "$inert" "$out/mixed-boundary.jsonl" >"$out/mixed-boundary.norm.jsonl"
   jq -c "$inert" "$out/head-boundary.jsonl" >"$out/head-boundary.norm.jsonl"
