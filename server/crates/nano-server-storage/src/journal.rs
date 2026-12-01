@@ -1958,6 +1958,13 @@ impl Journal {
         self.engine.install_deployment(events);
     }
 
+    /// Installs a deployment fanned in from `deploying_partition` onto a Raft
+    /// replica engine. See [`Engine::install_deployment_replica`] (#2224).
+    pub fn install_deployment_replica(&mut self, events: &[Event], deploying_partition: u64) {
+        self.engine
+            .install_deployment_replica(events, deploying_partition);
+    }
+
     /// Installs a deployment seed onto a freshly rebuilt engine, keeping every
     /// historical version and never regressing the latest-by-id index
     /// (version-guarded). Used by the Raft rebuild path (#1473) to reseed the

@@ -1969,6 +1969,31 @@ impl Engine {
         }
     }
 
+    /// Installs a deployment fanned in from `deploying_partition`'s owner onto
+    /// a Raft **replica** of this engine's partition (#2224).
+    ///
+    /// A replica of the DEPLOYING partition is a copy of the very state machine
+    /// that emitted these events, so it applies every one of them exactly as
+    /// replay would — message-start subscriptions and timer-start arming
+    /// included. Filtering them out (as [`install_deployment`] does for the
+    /// OTHER partitions, which must not own those start events) leaves the
+    /// replica without its message-start subscriptions: after a leadership
+    /// change of the deploying partition a replicated publication then records
+    /// its delivery but starts no instance, and the replicas diverge from the
+    /// original owner. Any other partition gets the filtered install.
+    ///
+    /// [`install_deployment`]: Self::install_deployment
+    pub fn install_deployment_replica(&mut self, events: &[Event], deploying_partition: u64) {
+        if self.partition_id != deploying_partition {
+            self.install_deployment(events);
+            return;
+        }
+        for event in events {
+            event.advance_allocator(self.partition_id, &mut self.next_local);
+            state::apply(&mut self.state, event);
+        }
+    }
+
     /// Like [`install_deployment`](Self::install_deployment) but applies each
     /// `ProcessDeployed` **only when it is newer** than the definition already
     /// registered for its process id (absent, or a strictly lower version).

@@ -24455,6 +24455,10 @@ impl ServerImpl {
             }
             map.values().cloned().collect()
         };
+        // The deployment was applied by partition 0's owner (`deploy_partition`):
+        // a replica of partition 0 takes every deployment event, message-start
+        // subscriptions included, so it mirrors that owner (#2224).
+        let deploying_partition = 0;
         for handle in handles {
             let events = Arc::clone(events);
             // Engine lifecycle lock SHARED (#1473): a concurrent rebuild's
@@ -24463,7 +24467,9 @@ impl ServerImpl {
             // between, where the swap would silently drop it.
             let _lifecycle = handle.lifecycle_shared().await;
             handle
-                .with(move |journal| journal.install_deployment(&events))
+                .with(move |journal| {
+                    journal.install_deployment_replica(&events, deploying_partition)
+                })
                 .await;
         }
     }
@@ -35293,6 +35299,8 @@ fn ensure_data_dir(dir: &Path) -> Result<(), String> {
 mod clustered_startup_tests {
     use super::*;
 
+    mod message_delivery_rf3;
+    mod rf3_harness;
     mod signal_broadcast_rf3;
 
     // Generous poll budget for cluster-test *preconditions* that gate on
