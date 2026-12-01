@@ -44,6 +44,7 @@ pub(crate) enum Op {
     ThrowJobError,
     CreateElementInstanceVariables,
     BroadcastSignal,
+    EvaluateDecision,
     CompleteUserTask,
     AssignUserTask,
     UnassignUserTask,
@@ -188,6 +189,14 @@ pub(crate) const ROUTES: &[Route] = &[
         200,
         BodyKind::RequiredJson,
         Op::BroadcastSignal,
+    ),
+    route(
+        "POST",
+        "/decision-definitions/evaluation",
+        "evaluateDecision",
+        200,
+        BodyKind::RequiredJson,
+        Op::EvaluateDecision,
     ),
     route(
         "POST",
@@ -743,6 +752,59 @@ impl TestEngine {
         Ok(self.apply(command)?)
     }
 
+    /// `POST /decision-definitions/evaluation`: journal a standalone
+    /// evaluation (by id, latest version, or by key) and shape the REST
+    /// `EvaluateDecisionResult` through the mapping shared with the server
+    /// (#2163). A failed evaluation is still a 200 carrying `failureMessage`.
+    fn evaluate_decision_op(&mut self, raw: &str) -> Handled {
+        use models::DecisionEvaluationInstruction as I;
+        let req = required_body::<I>(raw)?;
+        let (decision, vars, tenant_id) = match &req {
+            I::DecisionEvaluationById(b) => (
+                nanobpmn_engine_core::DecisionReference::Id(b.decision_definition_id.clone()),
+                b.variables.as_ref(),
+                b.tenant_id.clone(),
+            ),
+            I::DecisionEvaluationByKey(b) => (
+                nanobpmn_engine_core::DecisionReference::Key(path_key(
+                    "decisionDefinitionKey",
+                    &b.decision_definition_key.0,
+                )?),
+                b.variables.as_ref(),
+                b.tenant_id.clone(),
+            ),
+        };
+        let events = self.exec(Command::EvaluateDecision {
+            decision,
+            variables: variables(vars),
+        })?;
+        let event = events
+            .iter()
+            .find(|e| matches!(e, Event::DecisionEvaluated { .. }))
+            .ok_or_else(|| Problem::internal("evaluateDecision: no evaluation was recorded"))?;
+        let Event::DecisionEvaluated { decision_key, .. } = event else {
+            return Err(Problem::internal(
+                "evaluateDecision: no evaluation was recorded",
+            ));
+        };
+        let (name, version) = self
+            .engine
+            .state()
+            .decision_by_key(*decision_key)
+            .map(|d| (d.decision_name.clone(), d.version))
+            .ok_or_else(|| {
+                Problem::internal(format!(
+                    "evaluateDecision: evaluated decision {decision_key} is not resolvable"
+                ))
+            })?;
+        let tenant_id =
+            tenant_id.unwrap_or_else(|| nanobpmn_engine_core::DEFAULT_TENANT.to_string());
+        let result =
+            nanobpmn_search::decision::evaluate_decision_result(event, name, version, tenant_id)
+                .ok_or_else(|| Problem::internal("evaluateDecision: no evaluation was recorded"))?;
+        ok_json(&result)
+    }
+
     fn dispatch(
         &mut self,
         op: Op,
@@ -870,6 +932,7 @@ impl TestEngine {
                     signal_key: models::SignalKey(signal_key.to_string()),
                 })
             }
+            Op::EvaluateDecision => self.evaluate_decision_op(raw),
             Op::CompleteUserTask => {
                 let user_task_key = path_key("userTaskKey", param(0))?;
                 let req = body::<models::UserTaskCompletionRequest>(raw)?;

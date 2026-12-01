@@ -192,34 +192,6 @@ impl TestEngine {
         }
     }
 
-    /// Evaluate a deployed decision by id against the given variables — the
-    /// standalone counterpart to a business rule task's in-line evaluation (the
-    /// engine's `EvaluateDecision` command, exactly as the gateway runs it). The
-    /// decision must already be deployed (via `deploy`/`deployDecision`). The
-    /// evaluation is recorded as a decision instance with its own minted
-    /// `decisionEvaluationKey` and no process instance — a failed one too
-    /// (Zeebe parity, #1292). `variables_json` is a JSON object string (`"{}"` /
-    /// `""` for none). Returns
-    /// `{ "decisionId": ..., "decisionKey": ..., "decisionEvaluationKey": ..., "output": <value> }`
-    /// on success, or throws a JS error carrying an "unknown decision" or
-    /// evaluation-failure message.
-    #[wasm_bindgen(js_name = evaluateDecision)]
-    pub fn evaluate_decision(
-        &mut self,
-        decision_id: &str,
-        variables_json: &str,
-    ) -> Result<String, JsValue> {
-        self.guard_paused()?;
-        let variables = parse_vars(variables_json)?;
-        let result = self
-            .evaluate_decision_json(decision_id, variables)
-            .map_err(|e| match e {
-                DecisionEvalError::Engine(e) => engine_err("evaluate error", &e),
-                DecisionEvalError::Evaluation(msg) => js_err(&msg),
-            })?;
-        to_json(&result)
-    }
-
     /// Begin a **debug** run of a `CreateInstance` command: deploy first (as
     /// usual), then call this to start the instance under the stepping executor,
     /// pausing at the first breakpoint (or running to completion if none match).
@@ -815,6 +787,39 @@ impl TestEngine {
 #[cfg(not(feature = "read-model"))]
 #[wasm_bindgen]
 impl TestEngine {
+    /// Evaluate a deployed decision by id against the given variables — the
+    /// standalone counterpart to a business rule task's in-line evaluation (the
+    /// engine's `EvaluateDecision` command, exactly as the gateway runs it). The
+    /// decision must already be deployed (via `deploy`/`deployDecision`). The
+    /// evaluation is recorded as a decision instance with its own minted
+    /// `decisionEvaluationKey` and no process instance — a failed one too
+    /// (Zeebe parity, #1292). `variables_json` is a JSON object string (`"{}"` /
+    /// `""` for none). Returns
+    /// `{ "decisionId": ..., "decisionKey": ..., "decisionEvaluationKey": ..., "output": <value> }`
+    /// on success, or throws a JS error carrying an "unknown decision" or
+    /// evaluation-failure message.
+    ///
+    /// @deprecated Use `handle("POST", "/decision-definitions/evaluation", …)` — the
+    /// REST route this method duplicates (served by the `readmodel` build's
+    /// `handle()`, which routes this method through it and returns the REST
+    /// `EvaluateDecisionResult` — #2163).
+    #[wasm_bindgen(js_name = evaluateDecision)]
+    pub fn evaluate_decision(
+        &mut self,
+        decision_id: &str,
+        variables_json: &str,
+    ) -> Result<String, JsValue> {
+        self.guard_paused()?;
+        let variables = parse_vars(variables_json)?;
+        let result = self
+            .evaluate_decision_json(decision_id, variables)
+            .map_err(|e| match e {
+                DecisionEvalError::Engine(e) => engine_err("evaluate error", &e),
+                DecisionEvalError::Evaluation(msg) => js_err(&msg),
+            })?;
+        to_json(&result)
+    }
+
     /// Parse and deploy a BPMN **or** DMN resource — the one entry point accepts
     /// both (issue #1158). A BPMN process resource deploys as before and returns
     /// `{ "processIds": [...], "snapshot": {...} }`. A DMN decision resource (no
@@ -1517,6 +1522,7 @@ impl TestEngine {
         Ok(())
     }
 
+    #[cfg(not(feature = "read-model"))]
     /// [`evaluateDecision`](Self::evaluate_decision) without the JS boundary
     /// (host-testable): applies `EvaluateDecision` and shapes the result, or
     /// the error message the JS caller sees.
@@ -2275,6 +2281,7 @@ fn engine_err(context: &str, e: &nanobpmn_engine_core::EngineError) -> JsValue {
 /// Why `evaluate_decision_json` failed: a typed engine rejection (thrown with
 /// the shared ProblemDetail fields via [`engine_err`]) kept apart from a DMN
 /// evaluation failure, which is recorded state, not a command rejection.
+#[cfg(not(feature = "read-model"))]
 #[derive(Debug)]
 enum DecisionEvalError {
     Engine(nanobpmn_engine_core::EngineError),
@@ -4390,6 +4397,9 @@ mod tests {
         assert_eq!(decisions[0]["output"], "hallo");
     }
 
+    // The lean build's legacy shape; the `read-model` build serves the REST
+    // `EvaluateDecisionResult` through `handle()` (gateway_tests, #2163).
+    #[cfg(not(feature = "read-model"))]
     #[test]
     fn evaluate_decision_runs_a_deployed_decision() {
         let mut eng = TestEngine::new();
@@ -4406,6 +4416,9 @@ mod tests {
     /// #1292: a standalone evaluation runs the engine's `EvaluateDecision`
     /// command, so it is recorded as a decision instance with its own minted
     /// key (no process instance) — and repeats are distinct instances.
+    // The lean build's legacy shape; the `read-model` build serves the REST
+    // `EvaluateDecisionResult` through `handle()` (gateway_tests, #2163).
+    #[cfg(not(feature = "read-model"))]
     #[test]
     fn evaluate_decision_records_each_evaluation_as_a_decision_instance() {
         let mut eng = TestEngine::new();
@@ -4450,6 +4463,9 @@ mod tests {
     /// A failed standalone evaluation still throws, but is recorded as a FAILED
     /// decision instance (Zeebe `DecisionEvaluation:FAILED`); an unknown
     /// decision throws and records nothing.
+    // The lean build's legacy shape; the `read-model` build serves the REST
+    // `EvaluateDecisionResult` through `handle()` (gateway_tests, #2163).
+    #[cfg(not(feature = "read-model"))]
     #[test]
     fn evaluate_decision_failure_throws_and_is_recorded() {
         let mut eng = TestEngine::new();
