@@ -47,6 +47,24 @@ FEATURES_SRC=server/crates/nano-falcon-protocol/src/cluster_join.rs
 # HEAD's release version (overridable for tests), checked against the ledger.
 NEW_VERSION="${NANO_UPGRADE_NEW_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/server/Cargo.toml" | head -n1)}"
 
+if [ -z "$NEW_VERSION" ]; then
+  echo "::error::could not determine HEAD's release version from server/Cargo.toml" >&2
+  exit 1
+fi
+
+# Fails closed: returns 0 iff OLD -> NEW crosses no ledger boundary; on a
+# crossing prints the boundary to stdout and returns 10; any helper error
+# (usage, missing/malformed ledger, bad version) returns 1 (#2132).
+check_straddle() {
+  local rc=0 out
+  out=$(node "$ROOT/scripts/upgrade-boundary.mjs" straddled "$1" "$NEW_VERSION") || rc=$?
+  case "$rc" in
+    0) echo "$out"; return 10 ;;
+    1) return 0 ;;
+    *) echo "::error::upgrade-boundary check failed (exit $rc) for $1 -> v$NEW_VERSION" >&2; return 1 ;;
+  esac
+}
+
 # shellcheck source=scripts/lib-cargo-target-dir.sh
 . "$ROOT/scripts/lib-cargo-target-dir.sh"
 
@@ -58,8 +76,10 @@ cmd_old_ref() {
     if ! git -C "$ROOT" show "$tag:$FEATURES_SRC" 2>/dev/null | grep -qF "\"$feature\""; then
       # Older tags lie further below every boundary this one straddles, so the
       # newest feature-lacking tag is the only candidate.
-      local boundary
-      if boundary=$(node "$ROOT/scripts/upgrade-boundary.mjs" straddled "$tag" "$NEW_VERSION"); then
+      local boundary rc=0
+      boundary=$(check_straddle "$tag") || rc=$?
+      [ "$rc" -eq 0 ] || [ "$rc" -eq 10 ] || return 1
+      if [ "$rc" -eq 10 ]; then
         echo "::notice::newest tag lacking '$feature' is $tag, but $tag -> v$NEW_VERSION crosses upgrade boundary v$boundary (upgrade-boundaries.json); no rolling-upgradable old release, skipping" >&2
         return 0
       fi
@@ -71,9 +91,21 @@ cmd_old_ref() {
   return 1
 }
 
+# An explicitly passed tag (e.g. workflow_dispatch input) gets the same check
+# as a derived one: a straddling tag errors out here, not at the join gate.
+require_rollable() {
+  local boundary rc=0
+  boundary=$(check_straddle "$1") || rc=$?
+  case "$rc" in
+    0) ;;
+    10) echo "::error::$1 -> v$NEW_VERSION crosses upgrade boundary v$boundary (upgrade-boundaries.json); the cluster-join gate would refuse it" >&2; exit 1 ;;
+    *) exit 1 ;;
+  esac
+}
+
 cmd_build_old() {
   local out="$1" tag="${2:-}"
-  [ -n "$tag" ] || tag=$(cmd_old_ref "$FEATURE")
+  if [ -n "$tag" ]; then require_rollable "$tag"; else tag=$(cmd_old_ref "$FEATURE"); fi
   if [ -z "$tag" ]; then
     echo "::error::no rolling-upgradable old release for '$FEATURE'" >&2
     return 1
@@ -116,7 +148,7 @@ cmd_build_old() {
 
 cmd_run() {
   local out="$1" tag="${2:-}"
-  [ -n "$tag" ] || tag=$(cmd_old_ref "$FEATURE")
+  if [ -n "$tag" ]; then require_rollable "$tag"; else tag=$(cmd_old_ref "$FEATURE"); fi
   if [ -z "$tag" ]; then
     echo "::notice::upgrade scenarios skipped: no release lacking '$FEATURE' can roll to v$NEW_VERSION" >&2
     return 0

@@ -10,8 +10,11 @@
 //
 // CLI:
 //   node scripts/upgrade-boundary.mjs straddled OLD NEW [LEDGER]
-//     prints the first straddled boundary version and exits 0, or prints
-//     nothing and exits 1 when OLD -> NEW crosses no boundary.
+//     exit 0: prints the first straddled boundary version
+//     exit 1: prints nothing; OLD -> NEW crosses no boundary
+//     exit 2: usage error; exit 3: any other error (missing/unparsable
+//     ledger, malformed version). Callers must branch on the exact code and
+//     fail closed on anything but 0/1 (#2132).
 
 import { readFileSync } from "node:fs";
 import { resolve, dirname } from "node:path";
@@ -53,8 +56,14 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     console.error("usage: upgrade-boundary.mjs straddled OLD NEW [LEDGER]");
     process.exit(2);
   }
-  const ledger = JSON.parse(readFileSync(ledgerPath ?? LEDGER_PATH, "utf8"));
-  const hit = straddledBoundary(ledger, oldV, newV);
+  let hit;
+  try {
+    const ledger = JSON.parse(readFileSync(ledgerPath ?? LEDGER_PATH, "utf8"));
+    hit = straddledBoundary(ledger, oldV, newV);
+  } catch (e) {
+    console.error(`upgrade-boundary: ${e instanceof Error ? e.message : e}`);
+    process.exit(3);
+  }
   if (hit) {
     console.log(hit);
     process.exit(0);

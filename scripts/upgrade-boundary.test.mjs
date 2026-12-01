@@ -43,3 +43,30 @@ test("harness derives boundaries from the ledger helper, not a local list", () =
   assert.match(sh, /upgrade-boundary\.mjs" straddled/);
   assert.doesNotMatch(sh, /0\.16\.0|0\.12\.0/);
 });
+
+test("CLI fails closed with a distinct code on errors", () => {
+  const cli = resolve(root, "scripts/upgrade-boundary.mjs");
+  assert.equal(spawnSync("node", [cli, "straddled", "0.1.0", "0.2.0", "/nonexistent/ledger.json"]).status, 3);
+  assert.equal(spawnSync("node", [cli, "straddled", "not-a-version", "0.2.0"]).status, 3);
+  assert.equal(spawnSync("node", [cli, "straddled", "0.1.0", ""]).status, 2);
+});
+
+test("harness fails closed on helper errors and empty NEW_VERSION", () => {
+  const sh = resolve(root, "scripts/upgrade-harness.sh");
+  const bad = spawnSync("bash", [sh, "build-old", "/tmp/unused", "v0.0.1"], {
+    env: { ...process.env, NANO_UPGRADE_NEW_VERSION: "garbage" }, encoding: "utf8",
+  });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /upgrade-boundary check failed/);
+  const src = readFileSync(sh, "utf8");
+  assert.match(src, /could not determine HEAD's release version/);
+});
+
+test("harness rejects an explicit straddling tag", () => {
+  const sh = resolve(root, "scripts/upgrade-harness.sh");
+  const r = spawnSync("bash", [sh, "build-old", "/tmp/unused", "v0.0.27"], {
+    env: { ...process.env, NANO_UPGRADE_NEW_VERSION: "0.0.28" }, encoding: "utf8",
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /crosses upgrade boundary v0\.0\.28/);
+});
