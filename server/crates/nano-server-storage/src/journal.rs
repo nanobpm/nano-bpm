@@ -4936,6 +4936,10 @@ impl Journal {
             .values()
             .any(|t| t.state == nanobpmn_engine_core::TimerState::Created && t.due_at <= now);
         hot_due
+            // Deferred message starts past their TTL (#2137) are swept by
+            // `TriggerTimers` too; without this the Raft tick never issues it
+            // while a holder parks on a service task with no BPMN timers.
+            || self.engine.state().has_expired_deferred_start(now)
             || self
                 .cold
                 .as_ref()

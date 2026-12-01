@@ -2918,12 +2918,14 @@ pub struct State {
     /// Message starts waiting for a held lock (#2137), in publish order:
     /// `process_id` → `correlation_key` → queue. Derived only from
     /// [`crate::Event::MessageStartDeferred`] /
-    /// [`crate::Event::MessageStartDeferredRemoved`].
+    /// [`crate::Event::MessageStartDeferredRemoved`]. A `VecDeque` so the
+    /// common removal (the queue head: released in publish order) is O(1).
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
-    pub message_start_deferred: BTreeMap<String, BTreeMap<String, Vec<DeferredMessageStart>>>,
+    pub message_start_deferred:
+        BTreeMap<String, BTreeMap<String, std::collections::VecDeque<DeferredMessageStart>>>,
     /// Instances on this partition holding a message-start lock (#2137),
     /// keyed by instance key: released when the instance ends. Derived from
     /// [`crate::Event::MessageStartEventCorrelated`] (with a lock partition)
@@ -3854,6 +3856,17 @@ pub struct InstanceSnapshot {
 }
 
 impl State {
+    /// Whether any deferred message start (#2137) has passed its TTL at
+    /// `now` — the same `deadline <= now` boundary the `TriggerTimers` sweep
+    /// expires on. Hosts that gate `TriggerTimers` on due work must include
+    /// this, or expired payloads accumulate behind a long-running holder.
+    pub fn has_expired_deferred_start(&self, now: u64) -> bool {
+        self.message_start_deferred
+            .values()
+            .flat_map(|by_key| by_key.values())
+            .any(|queue| queue.iter().any(|d| d.deadline <= now))
+    }
+
     /// A fresh, empty state.
     pub fn new() -> Self {
         Self::default()

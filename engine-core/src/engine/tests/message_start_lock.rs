@@ -391,3 +391,18 @@ fn ttl_maintenance_expires_deferred_starts_while_the_holder_runs() {
         "holder runs"
     );
 }
+
+/// Raft tick pre-check (#2137): hosts gate `TriggerTimers` on
+/// due work, so expired deferred starts must count as due work even with no
+/// BPMN timer armed — same `deadline <= now` boundary as the sweep.
+#[test]
+fn expired_deferred_start_counts_as_due_work_for_tick_gating() {
+    let mut engine = deployed();
+    engine.apply_command_at(publish("k", 1, 0), 1_000).unwrap();
+    engine
+        .apply_command_at(publish("k", 2, 1_000), 2_000)
+        .unwrap();
+    assert!(engine.state().timers.is_empty(), "no BPMN timers armed");
+    assert!(!engine.state().has_expired_deferred_start(2_999));
+    assert!(engine.state().has_expired_deferred_start(3_000));
+}

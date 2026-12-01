@@ -2238,60 +2238,76 @@ impl Engine {
         if lock_held {
             return;
         }
-        let deferred: Vec<state::DeferredMessageStart> = self
+        // Borrow the queue: read deadlines/keys only, and clone just the one
+        // start we dispatch (not the whole backlog with its variables).
+        let Some(deferred) = self
             .state
             .message_start_deferred
             .get(&process_id)
             .and_then(|m| m.get(&correlation_key))
-            .cloned()
-            .unwrap_or_default();
+        else {
+            return;
+        };
         if deferred.is_empty() {
             return;
         }
         let deadlines: Vec<u64> = deferred.iter().map(|d| d.deadline).collect();
         let next = message_start_lock::next_live_deferred(&deadlines, self.now);
         let drop_until = next.unwrap_or(deferred.len());
-        for (i, d) in deferred.into_iter().enumerate() {
-            if i < drop_until || Some(i) == next {
-                self.emit(
-                    log,
-                    Event::MessageStartDeferredRemoved {
-                        partition: self.partition_id,
-                        process_id: process_id.clone(),
-                        correlation_key: correlation_key.clone(),
-                        message_key: d.message_key,
-                    },
-                );
-            }
-            if Some(i) == next {
-                self.emit(
-                    log,
-                    Event::MessageStartLockAcquired {
-                        partition: self.partition_id,
-                        process_id: process_id.clone(),
-                        correlation_key: correlation_key.clone(),
-                        message_key: d.message_key,
-                    },
-                );
-                self.start_or_dispatch_instance(
-                    log,
-                    queue,
-                    process_id.clone(),
-                    d.start_element_id,
-                    d.variables,
-                    Vec::new(),
-                    d.business_id,
-                    Some(MessageStartCorrelation {
-                        message_key: d.message_key,
-                        process_definition_key: d.process_definition_key,
-                        message_name: d.message_name,
-                        correlation_key: correlation_key.clone(),
-                        lock_partition: Some(self.partition_id),
-                    }),
-                );
-                return;
-            }
+        let removed: Vec<Key> = deferred
+            .iter()
+            .take(drop_until)
+            .map(|d| d.message_key)
+            .collect();
+        let selected = next.and_then(|i| deferred.get(i)).cloned();
+        for message_key in removed {
+            self.emit(
+                log,
+                Event::MessageStartDeferredRemoved {
+                    partition: self.partition_id,
+                    process_id: process_id.clone(),
+                    correlation_key: correlation_key.clone(),
+                    message_key,
+                },
+            );
         }
+        let Some(d) = selected else {
+            return;
+        };
+        self.emit(
+            log,
+            Event::MessageStartDeferredRemoved {
+                partition: self.partition_id,
+                process_id: process_id.clone(),
+                correlation_key: correlation_key.clone(),
+                message_key: d.message_key,
+            },
+        );
+        self.emit(
+            log,
+            Event::MessageStartLockAcquired {
+                partition: self.partition_id,
+                process_id: process_id.clone(),
+                correlation_key: correlation_key.clone(),
+                message_key: d.message_key,
+            },
+        );
+        self.start_or_dispatch_instance(
+            log,
+            queue,
+            process_id,
+            d.start_element_id,
+            d.variables,
+            Vec::new(),
+            d.business_id,
+            Some(MessageStartCorrelation {
+                message_key: d.message_key,
+                process_definition_key: d.process_definition_key,
+                message_name: d.message_name,
+                correlation_key,
+                lock_partition: Some(self.partition_id),
+            }),
+        );
     }
 
     /// Registers one deployment bundle under a single shared deployment key

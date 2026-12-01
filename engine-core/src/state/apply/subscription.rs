@@ -572,7 +572,7 @@ pub(super) fn apply_message_start_lock(state: &mut State, event: &Event) {
                 .or_default()
                 .entry(correlation_key.clone())
                 .or_default()
-                .push(DeferredMessageStart {
+                .push_back(DeferredMessageStart {
                     message_key: *message_key,
                     message_name: message_name.clone(),
                     start_element_id: start_element_id.clone(),
@@ -590,7 +590,17 @@ pub(super) fn apply_message_start_lock(state: &mut State, event: &Event) {
         } => {
             if let Some(by_key) = state.message_start_deferred.get_mut(process_id) {
                 if let Some(queue) = by_key.get_mut(correlation_key) {
-                    queue.retain(|d| d.message_key != *message_key);
+                    // Fast path: removals arrive in publish order (lock
+                    // release drops the expired prefix, then the started
+                    // head), so the head usually matches — O(1) instead of
+                    // rescanning the backlog per event.
+                    if queue.front().is_some_and(|d| d.message_key == *message_key) {
+                        queue.pop_front();
+                    } else if let Some(pos) =
+                        queue.iter().position(|d| d.message_key == *message_key)
+                    {
+                        queue.remove(pos);
+                    }
                     if queue.is_empty() {
                         by_key.remove(correlation_key);
                     }
