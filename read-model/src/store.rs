@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 25;
+const SCHEMA_VERSION: i64 = 26;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -98,7 +98,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 3004682065198814397;
+const SCHEMA_FINGERPRINT: i64 = 5709713884223412325;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -187,6 +187,10 @@ CREATE TABLE process_definitions (
 -- UNIQUE enforces one row per (process_id, version) so a redeploy of the same
 -- version can never create ambiguous \"latest version per id\" rows, and the
 -- index also backs the MAX(version)/ORDER BY lookups below.
+-- Partial index over suspended versions only (#2186): the SUSPENDED state
+-- search reads it instead of scanning every deployed version.
+CREATE INDEX idx_process_definitions_suspended ON process_definitions(suspended)
+    WHERE suspended = 1;
 CREATE UNIQUE INDEX idx_process_definitions_id_version
     ON process_definitions(process_id, version);
 CREATE TABLE process_instances (
@@ -206,6 +210,11 @@ CREATE TABLE process_instances (
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
+-- Partial index over suspended instances only (#2186): the `isSuspended`
+-- user-task search and `suspended_process_instance_keys` read it instead of
+-- scanning every instance.
+CREATE INDEX idx_process_instances_suspended ON process_instances(suspended_date_ms)
+    WHERE suspended_date_ms IS NOT NULL;
 CREATE TABLE jobs (
     business_id            TEXT,
     key                    INTEGER PRIMARY KEY,
@@ -3629,6 +3638,29 @@ impl ReadStore {
         rows.filter_map(Result::ok).collect()
     }
 
+    /// The user tasks whose owning instance is suspended (#2186), read through
+    /// the partial `idx_process_instances_suspended` index and the
+    /// `idx_user_tasks_instance` index: its cost tracks the suspended instances
+    /// and their tasks, not every stored task. Suspension derives exactly as in
+    /// [`Self::suspended_process_instance_keys`] (terminal state wins).
+    pub fn suspended_user_tasks(&self) -> Vec<UserTaskRow> {
+        let keys = self.suspended_process_instance_keys();
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(&format!(
+                "SELECT {USER_TASK_COLS} FROM user_tasks WHERE instance_key = ?1"
+            ))
+            .or_corrupt("prepare suspended user_tasks");
+        let mut out = Vec::new();
+        for key in keys {
+            let rows = stmt
+                .query_map(params![key as i64], map_user_task)
+                .or_corrupt("query suspended user_tasks");
+            out.extend(rows.filter_map(Result::ok));
+        }
+        out
+    }
+
     pub fn user_task(&self, key: Key) -> Option<UserTaskRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
@@ -3898,26 +3930,26 @@ impl ReadStore {
     pub fn process_definition_by_key(&self, key: Key) -> Option<ProcessDefinitionRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
-            .prepare(
-                "SELECT key, process_id, version, name, \
-                 (version = (SELECT MAX(version) FROM process_definitions \
-                             WHERE process_id = pd.process_id)) AS is_latest, \
-                 suspended \
-                 FROM process_definitions pd WHERE key = ?1",
-            )
+            .prepare(PROCESS_DEFINITION_BY_KEY_SQL)
             .or_corrupt("prepare process_definition_by_key");
-        stmt.query_row([key as i64], |r| {
-            Ok(ProcessDefinitionRow {
-                key: r.get::<_, i64>(0)? as Key,
-                process_id: r.get(1)?,
-                version: r.get(2)?,
-                name: r.get(3)?,
-                is_latest: r.get::<_, i64>(4)? != 0,
-                suspended: r.get::<_, i64>(5)? != 0,
-            })
-        })
-        .optional()
-        .or_corrupt("query process_definition_by_key")
+        stmt.query_row([key as i64], map_process_definition)
+            .optional()
+            .or_corrupt("query process_definition_by_key")
+    }
+
+    /// Every suspended process-definition version (#2186), read through the
+    /// partial `idx_process_definitions_suspended` index rather than a scan of
+    /// every deployed version. `is_latest` derives exactly as in
+    /// [`Self::process_definition_by_key`].
+    pub fn suspended_process_definitions(&self) -> Vec<ProcessDefinitionRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(SUSPENDED_PROCESS_DEFINITIONS_SQL)
+            .or_corrupt("prepare suspended process_definitions");
+        let rows = stmt
+            .query_map([], map_process_definition)
+            .or_corrupt("query suspended process_definitions");
+        rows.filter_map(Result::ok).collect()
     }
 
     pub fn decision_requirements(&self) -> Vec<DecisionRequirementsRow> {
@@ -4247,6 +4279,35 @@ macro_rules! process_instances_select {
          FROM process_instances"
     };
 }
+/// One process-definition row with its per-id `is_latest` (correlated
+/// `MAX(version)` over `idx_process_definitions_id_version`), shared by the
+/// point lookup and the suspended-version search.
+macro_rules! process_definition_select {
+    () => {
+        "SELECT key, process_id, version, name, \
+         (version = (SELECT MAX(version) FROM process_definitions \
+                     WHERE process_id = pd.process_id)) AS is_latest, \
+         suspended \
+         FROM process_definitions pd"
+    };
+}
+/// One version by key.
+const PROCESS_DEFINITION_BY_KEY_SQL: &str = concat!(process_definition_select!(), " WHERE key = ?1");
+/// The suspended versions, through `idx_process_definitions_suspended`.
+const SUSPENDED_PROCESS_DEFINITIONS_SQL: &str =
+    concat!(process_definition_select!(), " WHERE suspended = 1");
+
+fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefinitionRow> {
+    Ok(ProcessDefinitionRow {
+        key: r.get::<_, i64>(0)? as Key,
+        process_id: r.get(1)?,
+        version: r.get(2)?,
+        name: r.get(3)?,
+        is_latest: r.get::<_, i64>(4)? != 0,
+        suspended: r.get::<_, i64>(5)? != 0,
+    })
+}
+
 const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
 /// Point lookup of one process instance by key, shared by the live-store and
 /// archive lookups.
@@ -20587,5 +20648,160 @@ mod event_gateway_subscription_tests {
             assert!(store.event_waits().is_empty());
             assert!(store.correlated_message_subscriptions().is_empty());
         }
+    }
+}
+
+/// #2186: the suspended-task and suspended-definition searches read through
+/// partial indexes, never a scan of every stored task / version. Pinned on
+/// the query plan (deterministic, not wall-clock) and on behaviour.
+#[cfg(test)]
+mod suspension_index_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use nanobpmn_engine_core::{Event, ProcessBuilder};
+
+    use super::{
+        Key, PROCESS_DEFINITION_BY_KEY_SQL, ReadStore, SUSPENDED_PROCESS_DEFINITIONS_SQL,
+        SUSPENDED_PROCESS_INSTANCES_SQL, USER_TASK_COLS,
+    };
+
+    /// The query plan SQLite chooses (binding `?1` when the SQL has one).
+    fn plan(store: &ReadStore, sql: &str) -> String {
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args: Vec<i64> = if sql.contains("?1") { vec![1] } else { Vec::new() };
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    }
+
+    fn created(instance_key: Key) -> Event {
+        Event::ProcessInstanceCreated {
+            instance_key,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        }
+    }
+
+    fn task(user_task_key: Key, instance_key: Key) -> Event {
+        Event::UserTaskCreated {
+            user_task_key,
+            instance_key,
+            element_instance_key: user_task_key,
+            element_id: "t".to_string(),
+            created_at: 0,
+            assignee: None,
+            candidate_groups: Vec::new(),
+            candidate_users: Vec::new(),
+            due_date: None,
+            follow_up_date: None,
+            priority: 0,
+            form_key: None,
+            external_form_reference: None,
+        }
+    }
+
+    fn deployed(key: Key, version: i32) -> Event {
+        let process = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        Event::ProcessDeployed {
+            deployment_key: 0,
+            process_definition_key: key,
+            version,
+            process,
+        }
+    }
+
+    #[test]
+    fn suspended_searches_use_partial_indexes() {
+        let store = ReadStore::open(None).unwrap();
+        let instances = plan(&store, SUSPENDED_PROCESS_INSTANCES_SQL);
+        assert!(
+            instances.contains("idx_process_instances_suspended"),
+            "{instances}"
+        );
+        let tasks = plan(
+            &store,
+            &format!("SELECT {USER_TASK_COLS} FROM user_tasks WHERE instance_key = ?1"),
+        );
+        assert!(tasks.contains("idx_user_tasks_instance"), "{tasks}");
+        assert!(!tasks.contains("SCAN user_tasks"), "{tasks}");
+        let defs = plan(&store, SUSPENDED_PROCESS_DEFINITIONS_SQL);
+        assert!(defs.contains("idx_process_definitions_suspended"), "{defs}");
+        assert!(!defs.contains("SCAN pd"), "{defs}");
+        let by_key = plan(&store, PROCESS_DEFINITION_BY_KEY_SQL);
+        assert!(!by_key.contains("SCAN pd"), "{by_key}");
+    }
+
+    #[test]
+    fn suspended_user_tasks_are_exactly_those_of_suspended_live_instances() {
+        let store = ReadStore::open(None).unwrap();
+        let mut events = Vec::new();
+        for i in 1..=3 {
+            events.push(created(i));
+            events.push(task(10 * i, i));
+            events.push(task(10 * i + 1, i));
+        }
+        events.push(Event::ProcessInstanceSuspended {
+            instance_key: 2,
+            at: 1,
+        });
+        events.push(Event::ProcessInstanceSuspended {
+            instance_key: 3,
+            at: 1,
+        });
+        // Canceled while suspended: terminal state wins, not suspended.
+        events.push(Event::ProcessInstanceTerminated { instance_key: 3 });
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let mut keys: Vec<Key> = store.suspended_user_tasks().iter().map(|t| t.key).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![20, 21]);
+        // Same answer as the full scan filtered by the derived state.
+        let suspended = store.suspended_process_instance_keys();
+        let mut scanned: Vec<Key> = store
+            .user_tasks()
+            .iter()
+            .filter(|t| suspended.contains(&t.instance_key))
+            .map(|t| t.key)
+            .collect();
+        scanned.sort_unstable();
+        assert_eq!(keys, scanned);
+    }
+
+    #[test]
+    fn suspended_process_definitions_carry_is_latest() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&deployed(1, 1), &deployed(2, 2), &deployed(3, 3)])
+            .unwrap();
+        let change = |key, suspended| Event::ProcessDefinitionSuspensionChanged {
+            process_definition_key: key,
+            suspended,
+            revision: 1,
+        };
+        store.export(&[&change(1, true), &change(3, true)]).unwrap();
+        let mut rows = store.suspended_process_definitions();
+        rows.sort_by_key(|r| r.key);
+        let got: Vec<(Key, bool, bool)> =
+            rows.iter().map(|r| (r.key, r.is_latest, r.suspended)).collect();
+        assert_eq!(got, vec![(1, false, true), (3, true, true)]);
+        let all: Vec<Key> = store
+            .process_definitions()
+            .iter()
+            .filter(|d| d.suspended)
+            .map(|d| d.key)
+            .collect();
+        assert_eq!(all.len(), 2);
     }
 }
