@@ -25223,7 +25223,7 @@ impl ServerImpl {
             .await;
         // One read on the leader: variable/cold spill + what (if anything) is due
         // now. Only the leader runs this gate; followers never propose, so safe.
-        let (timers_due, jobs_due, lenient_now, stranded) = handle
+        let (timers_due, jobs_due, lenient_now, stranded, latches) = handle
             .with(move |journal| {
                 // The tick pre-check gate runs on the single-writer engine actor
                 // every tick per led partition; profiled here to attribute its
@@ -25254,6 +25254,10 @@ impl ServerImpl {
                         .and_then(|j| j.deadline)
                         .is_some_and(|d| d <= now)
                 });
+                let latches = CapabilityLatches {
+                    remote_buffered_delivery: state.remote_buffered_delivery_latched,
+                    message_correlation_ack_v2: state.message_correlation_ack_v2_latched,
+                };
                 // #2087 stranded-completion safety net (rate-limited inside).
                 let stranded = journal.stranded_completions_due(now);
                 cmd_profile::finish(timer, "tick_precheck");
@@ -25262,11 +25266,45 @@ impl ServerImpl {
                     jobs_due,
                     journal.engine().replicated_lenient_completion(),
                     stranded,
+                    latches,
                 )
             })
             .await;
         self.reconcile_lenient_completion_via_raft(&part, lenient_now, now)
             .await;
+        // #1986: the capability envelopes (#1949, #2037) are stamped only on a
+        // proposed entry, so on an otherwise idle partition the enabling
+        // envelope — and the backlog scan it seeds — would wait for the next
+        // client command. Propose an idle `TriggerTimers` (a no-op apart from
+        // the latch and the backlog scan) once the cluster-wide gate opens
+        // while a latch is still unrecorded. The batcher re-decides the
+        // envelope for the entry itself; this only makes an entry exist.
+        // The gate is asked of the partition itself — the exact predicate its
+        // batcher stamps the envelope with — never re-derived here, so an open
+        // gate always yields a stamped entry that records the latch, and the
+        // tick stops proposing once it lands (no perpetual no-op proposals).
+        let activation_due = !latches.all_recorded() && {
+            use nano_falcon_protocol::cluster_join as cj;
+            let gate = |latched: bool, feature: &'static str| {
+                let part = &part;
+                async move { !latched && part.capability_gate_open(feature).await }
+            };
+            capability_activation_due(
+                latches,
+                CapabilityLatches {
+                    remote_buffered_delivery: gate(
+                        latches.remote_buffered_delivery,
+                        cj::FEATURE_MESSAGE_CORRELATION_ACK,
+                    )
+                    .await,
+                    message_correlation_ack_v2: gate(
+                        latches.message_correlation_ack_v2,
+                        cj::FEATURE_MESSAGE_CORRELATION_ACK_V2,
+                    )
+                    .await,
+                },
+            )
+        };
 
         let mut produced = false;
         let mut routable: Vec<Event> = Vec::new();
@@ -25284,7 +25322,7 @@ impl ServerImpl {
                 routable.extend(resp.events.iter().filter(|e| e.is_routable()).cloned());
             }
         }
-        if timers_due
+        if (timers_due || activation_due)
             && let Ok(resp) = part
                 .propose_result(Command::TriggerTimers { now }, now)
                 .await
@@ -29300,6 +29338,38 @@ async fn remote_buffered_delivery_gate(
         nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK,
     )
     .await
+}
+
+/// The one-way replicated capability latches (#1949, #2037) a partition
+/// records on the first entry applied under an enabling envelope — or, used
+/// as the second argument of [`capability_activation_due`], whether the
+/// cluster-wide gate for each is open.
+///
+/// The `event-gateway-runtime-v1` latch (#2004) is deliberately NOT here: it
+/// is recorded only when an event-based gateway activates under an enabling
+/// envelope (`event_gateway_runtime_decision`), never by an idle entry, and
+/// until then nothing depends on it — an idle activation entry could not
+/// record it and would be re-proposed every tick (pinned by
+/// `capability_gate_open_matches_what_an_idle_activation_entry_latches`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CapabilityLatches {
+    remote_buffered_delivery: bool,
+    message_correlation_ack_v2: bool,
+}
+
+impl CapabilityLatches {
+    fn all_recorded(self) -> bool {
+        self.remote_buffered_delivery && self.message_correlation_ack_v2
+    }
+}
+
+/// Whether a led partition must propose an entry so a capability that just
+/// became available is activated without waiting for a client command
+/// (#1986): some gate is open whose latch is not yet recorded. Pure, so the
+/// decision is tested apart from the async gate probes.
+fn capability_activation_due(latches: CapabilityLatches, gates: CapabilityLatches) -> bool {
+    (gates.remote_buffered_delivery && !latches.remote_buffered_delivery)
+        || (gates.message_correlation_ack_v2 && !latches.message_correlation_ack_v2)
 }
 
 /// The non-Raft cluster-wide rolling-upgrade gate for the event-gateway
@@ -36274,6 +36344,29 @@ mod clustered_startup_tests {
         let _transport = server.raft_transport_for_start().await;
         assert!(server.peers.requires_feature(F));
         assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+    }
+
+    /// #1986: an idle led partition proposes an activation entry exactly when
+    /// a cluster-wide capability gate is open and its latch is unrecorded.
+    #[test]
+    fn capability_activation_is_due_only_for_an_open_unrecorded_gate() {
+        let l = |bits: u8| CapabilityLatches {
+            remote_buffered_delivery: bits & 1 != 0,
+            message_correlation_ack_v2: bits & 2 != 0,
+        };
+        for latch in 0u8..4 {
+            for gate in 0u8..4 {
+                assert_eq!(
+                    capability_activation_due(l(latch), l(gate)),
+                    gate & !latch != 0,
+                    "latches {latch:02b} gates {gate:02b}"
+                );
+            }
+        }
+        // Already activated: never a perpetual no-op proposal.
+        assert!(!capability_activation_due(l(3), l(3)));
+        assert!(l(3).all_recorded());
+        assert!(!l(1).all_recorded());
     }
 
     /// #1949 cluster-wide capability gate (ADR 0066), non-Raft path: a
@@ -49969,13 +50062,24 @@ mod clustered_startup_tests {
         ServerImpl,
         Vec<tokio::task::JoinHandle<()>>,
     ) {
-        boot_rf3_intake_cluster_inner(digest, leader_durable, activation, spill, extra, None).await
+        boot_rf3_intake_cluster_inner(
+            digest,
+            leader_durable,
+            activation,
+            spill,
+            extra,
+            None,
+            false,
+        )
+        .await
     }
 
     /// Backing helper for every RF=3 cluster boot. `journal_root`, when set,
     /// backs each node's partitions with a disk-segmented shared writer under
     /// `<journal_root>/node<i>` (instead of in-memory journals), so a test can
     /// read the persisted record envelopes each replica journaled.
+    /// `legacy_node2` makes node 2 withhold its cluster features from boot, so
+    /// every cluster-wide capability gate stays closed through bootstrap.
     async fn boot_rf3_intake_cluster_inner(
         digest: bool,
         leader_durable: bool,
@@ -49983,6 +50087,7 @@ mod clustered_startup_tests {
         spill: Option<fn() -> SpillConfig>,
         extra: Vec<ProcessDefinition>,
         journal_root: Option<std::path::PathBuf>,
+        legacy_node2: bool,
     ) -> (
         ServerImpl,
         ServerImpl,
@@ -50040,6 +50145,11 @@ mod clustered_startup_tests {
         let mut node0 = build_node(0);
         let mut node1 = build_node(1);
         let mut node2 = build_node(2);
+        if legacy_node2 {
+            node2
+                .advertise_cluster_features
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+        }
 
         // Digest mode = leader-local activation PLUS the soft lease broadcast.
         // Configure the policy directly (the env reader can't be used safely under
@@ -50537,6 +50647,140 @@ mod clustered_startup_tests {
             }
         }
         total
+    }
+
+    /// #1986 regression through the production tick (`tick_partition_via_raft`):
+    /// with no client write and nothing due, an idle cluster records the
+    /// #1949 / #2037 capability latches on every replica as soon as the
+    /// cluster-wide gate opens — and never while it is closed, nor proposes
+    /// further entries once they are recorded (no perpetual no-op proposals).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn idle_tick_activates_capability_latches_once_the_gate_opens() {
+        // Node 2 starts as a legacy member: every gate is closed from boot.
+        // `Always` (fully replicated activation) proposes no lenient-completion
+        // entry, so the only thing that can record a latch is the activation
+        // entry under test.
+        let (n0, n1, n2, _serve) = boot_rf3_intake_cluster_inner(
+            false,
+            false,
+            Some(ActivationPolicy::Always),
+            None,
+            Vec::new(),
+            None,
+            true,
+        )
+        .await;
+        async fn redial(nodes: [&ServerImpl; 3]) {
+            for (i, node) in nodes.iter().enumerate() {
+                for peer in 0..3u32 {
+                    if peer as usize != i {
+                        node.peers.fail_node(peer).await;
+                        node.peers.heal_node(peer).await;
+                    }
+                }
+            }
+        }
+        // Every replica of each partition in `parts`: [remote_buffered, ack_v2].
+        async fn latches(nodes: [&ServerImpl; 3], parts: &[u64]) -> Vec<[bool; 2]> {
+            let mut out = Vec::new();
+            for node in nodes {
+                for &p in parts {
+                    if let Some(h) = node.engine_handle_for(p) {
+                        out.push(
+                            h.with(|j| {
+                                let s = j.engine().state();
+                                [
+                                    s.remote_buffered_delivery_latched,
+                                    s.message_correlation_ack_v2_latched,
+                                ]
+                            })
+                            .await,
+                        );
+                    }
+                }
+            }
+            out
+        }
+        fn log_indexes(nodes: [&ServerImpl; 3], parts: &[u64]) -> Vec<Option<u64>> {
+            let mut out = Vec::new();
+            for node in nodes {
+                for &p in parts {
+                    if let Some(part) = node.raft_registry().get(p) {
+                        out.push(part.raft.metrics().borrow().last_log_index);
+                    }
+                }
+            }
+            out
+        }
+        let nodes = [&n0, &n1, &n2];
+        // Node `p` leads partition `p`. The gate is closed for the groups led
+        // by nodes 0 and 1 (node 2 withholds its features); node 2 itself sees
+        // only upgraded peers, so its own partition 2 is not part of the
+        // closed-gate phase.
+        const GATED: [u64; 2] = [0, 1];
+        const ALL: [u64; 3] = [0, 1, 2];
+
+        let before = latches(nodes, &GATED).await;
+        assert!(
+            before.iter().all(|l| *l == [false, false]),
+            "bootstrap records no capability latch: {before:?}"
+        );
+        // Every replica must have applied the bootstrap log before the
+        // baseline, or a lagging follower advances it spuriously.
+        parity_barrier(nodes).await;
+        let idx_closed = log_indexes(nodes, &GATED);
+        for _ in 0..5 {
+            parity_tick(nodes, now_millis()).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let closed = latches(nodes, &GATED).await;
+        assert!(
+            closed.iter().all(|l| *l == [false, false]),
+            "closed gate: no latch recorded: {closed:?}"
+        );
+        assert_eq!(
+            log_indexes(nodes, &GATED),
+            idx_closed,
+            "closed gate: an idle tick proposes no activation entry"
+        );
+
+        // Every member upgraded: idle ticks alone activate every replica.
+        n2.advertise_cluster_features
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        redial(nodes).await;
+        let mut activated = Vec::new();
+        for _ in 0..100 {
+            parity_tick(nodes, now_millis()).await;
+            activated = latches(nodes, &ALL).await;
+            if !activated.is_empty() && activated.iter().all(|l| *l == [true, true]) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !activated.is_empty() && activated.iter().all(|l| *l == [true, true]),
+            "open gate: idle ticks record both latches on every replica: {activated:?}"
+        );
+
+        // Recorded: further idle ticks append nothing.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let idx_open = log_indexes(nodes, &ALL);
+        for _ in 0..5 {
+            parity_tick(nodes, now_millis()).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        assert_eq!(
+            log_indexes(nodes, &ALL),
+            idx_open,
+            "latched: idle ticks propose no further activation entry"
+        );
+        for node in nodes {
+            for p in 0..3u64 {
+                if let Some(part) = node.raft_registry().get(p) {
+                    part.raft.shutdown().await.ok();
+                }
+            }
+        }
     }
 
     /// One replicated clock tick at `now` on every partition (only the leader
@@ -52359,9 +52603,16 @@ mod clustered_startup_tests {
             std::thread::current().id()
         ));
         let _ = std::fs::remove_dir_all(&root);
-        let (node0, node1, node2, _h) =
-            boot_rf3_intake_cluster_inner(false, false, None, None, Vec::new(), Some(root.clone()))
-                .await;
+        let (node0, node1, node2, _h) = boot_rf3_intake_cluster_inner(
+            false,
+            false,
+            None,
+            None,
+            Vec::new(),
+            Some(root.clone()),
+            false,
+        )
+        .await;
 
         const REF: i64 = 0x1602_0003;
         // Creates round-robin over the 3 partitions: node 0 leads partition 0
