@@ -523,6 +523,20 @@ pub enum Command {
     BroadcastSignal {
         signal_name: String,
         variables: BTreeMap<String, Value>,
+        /// A signal key already minted for this broadcast by another partition
+        /// (#2168, the signal analogue of `CorrelateMessage::message_key`,
+        /// #1434). Signal subscriptions live on each waiting instance's
+        /// partition, so a cluster broadcast applies one `BroadcastSignal` on
+        /// EVERY partition; the host carries the key the first applied
+        /// partition minted onto the others, so every `SignalBroadcast` /
+        /// `SignalCorrelated` record of one broadcast carries the single key
+        /// the client receives. `None` (and every command serialized before
+        /// the field existed) mints a fresh key here.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        signal_key: Option<Key>,
     },
     /// Evaluate root-level **conditional start events** (#932, Zeebe
     /// `ConditionalEvaluation:EVALUATE`, `POST /v2/conditionals/evaluation`).

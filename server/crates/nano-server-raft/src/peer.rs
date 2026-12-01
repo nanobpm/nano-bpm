@@ -1108,6 +1108,29 @@ impl PeerLink {
         .await
     }
 
+    /// Fans a broadcast signal out to this peer (#2168) so it correlates the
+    /// signal on `only_partitions` (the partitions it is expected to lead).
+    /// The peer answers with `{signalKey, appliedPartitions}`. `signal_key` is
+    /// the broadcast's already-minted key, reused by the peer.
+    pub async fn broadcast_signal(
+        &self,
+        signal_name: String,
+        variables: Option<serde_json::Map<String, Value>>,
+        only_partitions: Vec<u64>,
+        operation_reference: Option<i64>,
+        signal_key: Option<u64>,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::BroadcastSignal {
+            corr,
+            signal_name,
+            variables,
+            only_partitions,
+            operation_reference,
+            signal_key: signal_key.map(|k| k.to_string()),
+        })
+        .await
+    }
+
     /// Forwards a `failJob` to the peer that owns the job's partition.
     pub async fn fail_job(
         &self,

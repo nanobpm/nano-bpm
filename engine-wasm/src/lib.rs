@@ -1315,6 +1315,7 @@ impl TestEngine {
         self.guard_paused()?;
         let variables = parse_vars(variables_json)?;
         self.apply(Command::BroadcastSignal {
+            signal_key: None,
             signal_name: signal_name.to_string(),
             variables,
         })

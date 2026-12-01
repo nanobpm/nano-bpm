@@ -230,6 +230,7 @@ fn run_scenario(path: &Path) -> (Key, Vec<Event>) {
                 }
             }
             "broadcastSignal" => run.apply(Command::BroadcastSignal {
+                signal_key: None,
                 signal_name: s("name"),
                 variables: v,
             }),

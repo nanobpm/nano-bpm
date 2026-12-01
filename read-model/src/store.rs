@@ -20266,6 +20266,7 @@ mod event_gateway_subscription_tests {
         for trigger in [
             Command::TriggerTimers { now: 70_000 },
             Command::BroadcastSignal {
+                signal_key: None,
                 signal_name: "S1".into(),
                 variables: BTreeMap::new(),
             },

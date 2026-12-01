@@ -698,6 +698,7 @@ pub fn replay_instance_with_mocks(
                         &mut engine,
                         &mut produced,
                         Command::BroadcastSignal {
+                            signal_key: None,
                             signal_name,
                             variables: input.vars,
                         },

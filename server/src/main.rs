@@ -12081,6 +12081,220 @@ impl ServerImpl {
         Ok((message_key, instance))
     }
 
+    /// Broadcasts a signal on the listed `partitions` of THIS node (#2168):
+    /// applies one `BroadcastSignal` per partition through
+    /// [`Self::apply_routed_command`] (proposed through that partition's Raft
+    /// log, so every replica journals the identical outcome), threading the
+    /// broadcast's single signal key — the first applied partition mints it
+    /// (unless the cluster fan-out already did) and every later one reuses it.
+    /// A partition this node does not lead is skipped (`NotHere`); the cluster
+    /// fan-out reaches its leader. Returns the produced events, the partitions
+    /// that applied, and the partitions whose local apply FAILED (indeterminate:
+    /// each may have committed under a key it never returned).
+    pub(crate) async fn broadcast_signal_local(
+        &self,
+        signal_name: String,
+        variables: std::collections::BTreeMap<String, Value>,
+        partitions: Vec<u64>,
+        operation_reference: Option<i64>,
+        signal_key: Option<u64>,
+    ) -> (Vec<Event>, Vec<u64>, Vec<u64>) {
+        let (events, applied, failed) =
+            apply_keyed_targets(partitions, signal_key, signal_key_of, |target, key| {
+                let command = Command::BroadcastSignal {
+                    signal_name: signal_name.clone(),
+                    variables: variables.clone(),
+                    signal_key: key,
+                };
+                self.apply_routed_command(target, command, operation_reference)
+            })
+            .await;
+        // A correlated token may advance onto a catch whose subscription lives
+        // on another partition: route those follow-ups like a publish does.
+        // The wait is bounded by its own deadline (#2168 review): routing runs
+        // in a detached supervisor that keeps (and records for re-drive)
+        // whatever is still in flight, so a slow peer never holds this
+        // broadcast's reply.
+        if Self::has_routable_subscription_events(&events) {
+            let routing = self
+                .drive_subscription_routing(Self::routable_events(&events), operation_reference);
+            if tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, routing)
+                .await
+                .is_err()
+            {
+                tracing::warn!(
+                    "signal broadcast: follow-up routing not finished within {:?}",
+                    ROUTE_ATTEMPT_OBSERVE
+                );
+            }
+        }
+        (events, applied, failed)
+    }
+
+    /// Broadcasts a signal across the **whole cluster** (#2168). Signal
+    /// subscriptions live on each waiting instance's partition, so the
+    /// broadcast must apply on EVERY partition. This node applies the
+    /// partitions it leads, then fans the rest out to their write nodes with a
+    /// [`ClientFrame::BroadcastSignal`] scoped to exactly the partitions each
+    /// still owes, carrying the broadcast's one signal key (minted by the first
+    /// applied partition anywhere). A partition is marked completed the moment
+    /// a node reports applying it, and is never re-sent, so a retry or a
+    /// leadership move cannot apply it twice. Sends stop once an outcome is
+    /// ambiguous while no key is known (a second, unrelated key would be
+    /// minted), mirroring [`Self::correlate_message_cluster`]. A partition
+    /// whose outcome is unknown (a failed local apply, a non-200 peer reply,
+    /// or a send whose outcome is unknown) is INDETERMINATE: it may have
+    /// committed, and `BroadcastSignal` does not deduplicate by key, so it is
+    /// never re-sent — not even after a leadership move. Returns the signal
+    /// key and whether any partition's outcome is unknown.
+    async fn broadcast_signal_cluster(
+        &self,
+        signal_name: String,
+        variables: Option<serde_json::Map<String, serde_json::Value>>,
+        operation_reference: Option<i64>,
+    ) -> SignalBroadcastOutcome {
+        let topology = self.engine.topology();
+        let all: Vec<u64> = (0..topology.num_partitions).collect();
+        let (events, applied, local_failed) = self
+            .broadcast_signal_local(
+                signal_name.clone(),
+                falcon::to_engine_vars(variables.clone()),
+                all.clone(),
+                operation_reference,
+                None,
+            )
+            .await;
+        let mut signal_key = signal_key_of(&events);
+        let mut completed: std::collections::BTreeSet<u64> = applied.into_iter().collect();
+        let mut indeterminate: std::collections::BTreeSet<u64> = local_failed.into_iter().collect();
+        if !self.peers.has_peers() {
+            return SignalBroadcastOutcome {
+                signal_key,
+                indeterminate: !indeterminate.is_empty(),
+            };
+        }
+
+        const SIGNAL_FANOUT_ATTEMPTS: u32 = 8;
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            // The partitions each write node still owes this attempt.
+            let mut sends: std::collections::BTreeMap<u32, Vec<u64>> =
+                std::collections::BTreeMap::new();
+            for &p in &all {
+                if !signal_partition_owed(p, &completed, &indeterminate) {
+                    continue;
+                }
+                // Rotates through `p`'s replicas when this node hosts none, so
+                // retries reach a re-elected leader (#1582).
+                let node = self.route_forward_candidate(p, attempt - 1);
+                if node != topology.node_id {
+                    sends.entry(node).or_default().push(p);
+                }
+            }
+            for (node, partitions) in &sends {
+                if !publish_fanout_may_send(signal_key, !indeterminate.is_empty()) {
+                    break;
+                }
+                match self.peers.link(*node).await {
+                    Ok(link) => match link
+                        .broadcast_signal(
+                            signal_name.clone(),
+                            variables.clone(),
+                            partitions.clone(),
+                            operation_reference,
+                            signal_key,
+                        )
+                        .await
+                    {
+                        Ok(res) => {
+                            if absorb_signal_fanout_reply(
+                                res.status,
+                                res.body.as_ref(),
+                                partitions,
+                                &mut signal_key,
+                                &mut completed,
+                                &mut indeterminate,
+                            ) {
+                                tracing::warn!(
+                                    "signal fan-out to node {node}: status {}",
+                                    res.status
+                                )
+                            }
+                        }
+                        Err(e) => {
+                            // A pre-send failure (`NotSent`) never reached the
+                            // peer, so it is safe to retry; only an outcome
+                            // that may have committed is ambiguous.
+                            if e.outcome_unknown() {
+                                mark_indeterminate(partitions, &completed, &mut indeterminate);
+                            }
+                            tracing::warn!("signal fan-out to node {node} failed: {e}")
+                        }
+                    },
+                    Err(e) => {
+                        tracing::warn!("signal fan-out: node {node} unreachable: {e}")
+                    }
+                }
+            }
+            // A partition this node writes itself but did not apply (a
+            // leadership gap) is owed too: retry until every partition is
+            // applied somewhere, the fan-out turns ambiguous with no key
+            // known, or attempts run out (best-effort, matching the no-buffer correlate-and-drop model).
+            let owed: Vec<u64> = all
+                .iter()
+                .copied()
+                .filter(|p| signal_partition_owed(*p, &completed, &indeterminate))
+                .collect();
+            let ambiguous = !indeterminate.is_empty();
+            if !signal_fanout_should_retry(
+                owed.len(),
+                signal_key.is_some(),
+                ambiguous,
+                attempt,
+                SIGNAL_FANOUT_ATTEMPTS,
+            ) {
+                if !owed.is_empty() {
+                    tracing::warn!(
+                        signal_name = %signal_name,
+                        "signal broadcast did not reach partitions {owed:?}"
+                    );
+                }
+                break;
+            }
+            for &node in sends.keys() {
+                self.peers.drop_link(node).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            // Owed partitions this node now leads apply locally, keyed.
+            let local: Vec<u64> = owed
+                .iter()
+                .copied()
+                .filter(|p| self.partition_write_node(*p) == topology.node_id)
+                .collect();
+            if !local.is_empty() && publish_fanout_may_send(signal_key, ambiguous) {
+                let (events, applied, failed) = self
+                    .broadcast_signal_local(
+                        signal_name.clone(),
+                        falcon::to_engine_vars(variables.clone()),
+                        local,
+                        operation_reference,
+                        signal_key,
+                    )
+                    .await;
+                if signal_key.is_none() {
+                    signal_key = signal_key_of(&events);
+                }
+                completed.extend(applied);
+                indeterminate.extend(failed);
+            }
+        }
+        SignalBroadcastOutcome {
+            signal_key,
+            indeterminate: !indeterminate.is_empty(),
+        }
+    }
+
     // ---- Cross-partition subscription routing (stage 2, s2-subindex) -------
     //
     // The host half of the engine's two-phase placement protocol. When a token
@@ -12882,9 +13096,17 @@ impl ServerImpl {
         others.get(attempt as usize % others.len()).copied()
     }
 
+    /// Whether [`Self::apply_routed_command`] may time out its OBSERVATION of
+    /// the local proposal (#1582): an idempotent (keyed) command, whose retry
+    /// is an exactly-once no-op, or a signal broadcast, whose caller treats a
+    /// timeout as ambiguous rather than retrying (#2168).
+    fn routed_observation_is_bounded(command: &Command) -> bool {
+        Self::routed_command_is_idempotent(command)
+            || matches!(command, Command::BroadcastSignal { .. })
+    }
+
     /// Whether a routed command dedups on a source-minted key, so a retry after
-    /// an unobserved commit is an exactly-once no-op (#1568). Only such
-    /// commands may have their proposal observation time out (#1582).
+    /// an unobserved commit is an exactly-once no-op (#1568).
     /// A zero key is the legacy "no dedup" sentinel the engine skips, so it
     /// is NOT idempotent — the single source of truth is
     /// [`Command::routed_delivery_key`].
@@ -12902,6 +13124,22 @@ impl ServerImpl {
                     | Command::ConfirmMessageSubscriptionResume { .. }
                     | Command::SettleMessageCorrelationReceipt { .. }
             )
+    }
+
+    /// Awaits the detached proposer's routing-completion barrier (#2168),
+    /// bounded by [`ROUTE_ATTEMPT_OBSERVE`]: the apply already committed, so a
+    /// slow route is logged (the detached task still owns and finishes it)
+    /// rather than reported as a failure that would hide the committed key.
+    async fn await_routing_barrier(target: u64, done: tokio::sync::oneshot::Receiver<()>) {
+        if tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, done)
+            .await
+            .is_err()
+        {
+            tracing::warn!(
+                "partition {target}: follow-up routing not finished within {:?}",
+                ROUTE_ATTEMPT_OBSERVE
+            );
+        }
     }
 
     /// Removes the routable follow-ups from a proposal result whose detached
@@ -12974,7 +13212,13 @@ impl ServerImpl {
             // after a late commit would mint a second message key / start a
             // duplicate instance, so its outcome must be observed, never
             // timed out into a retryable non-delivery (#1582).
-            if !Self::routed_command_is_idempotent(&command) {
+            // A signal broadcast (#2168) is not keyed per partition, but its
+            // only caller (`apply_keyed_targets`) reads a `Failed` as
+            // AMBIGUOUS — never retried blindly, no unkeyed send after it — so
+            // its observation may be bounded too: a quorum-lost local leader
+            // must not stall delivery to the healthy partitions. The detached
+            // task still routes the late commit's follow-ups.
+            if !Self::routed_observation_is_bounded(&command) {
                 return Self::classify_proposal(
                     part.propose_result_ref(command, now_millis(), operation_reference)
                         .await,
@@ -12997,6 +13241,14 @@ impl ServerImpl {
             // completes (#1582). A routed follow-up is keyed and deduped (#1568),
             // so a later publish re-driving it is an exactly-once no-op.
             let (tx, rx) = tokio::sync::oneshot::channel();
+            // A signal broadcast confirms delivery to its client, so it must
+            // not answer before its follow-up subscription opens are routed
+            // (#2168 review): else an immediate publish can miss the catch.
+            // The detached task signals this barrier once routing finished;
+            // the observer awaits it only AFTER being answered, so the
+            // proposal is already free (no re-entrant deadlock, see above).
+            let wants_barrier = matches!(command, Command::BroadcastSignal { .. });
+            let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
             let server = self.clone();
             tokio::spawn(async move {
                 let result = part
@@ -13013,9 +13265,16 @@ impl ServerImpl {
                         .await;
                     server.signal_jobs_available();
                 }
+                let _ = done_tx.send(());
             });
             return match tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, rx).await {
-                Ok(Ok(result)) => Self::classify_proposal(result),
+                Ok(Ok(result)) => {
+                    let applied = Self::classify_proposal(result);
+                    if wants_barrier && matches!(applied, RoutedApply::Applied(_)) {
+                        Self::await_routing_barrier(target, done_rx).await;
+                    }
+                    applied
+                }
                 Ok(Err(_)) => RoutedApply::Failed(500, "raft proposal task ended".into()),
                 Err(_) => RoutedApply::Failed(
                     503,
@@ -15047,6 +15306,72 @@ impl ServerImpl {
             models::MessageKey(message_key.to_string()),
         );
         Ok(Resp::Status200_TheMessageWasPublished(result))
+    }
+
+    /// `POST /v2/signals/broadcast` (#2168): broadcasts a signal to every open
+    /// signal subscription on every partition of the cluster and returns the
+    /// broadcast's one signal key. Signals are not buffered: a broadcast with
+    /// no matching subscription is accepted and dropped. 503 when no
+    /// partition could be reached to apply it.
+    async fn broadcast_signal_impl(
+        &self,
+        body: &models::SignalBroadcastRequest,
+    ) -> Result<apis::signal::BroadcastSignalResponse, ()> {
+        use apis::signal::BroadcastSignalResponse as Resp;
+        // Nano is single-tenant: a broadcast scoped to any other tenant cannot
+        // be honoured, and signal start events CREATE instances, so reject it
+        // rather than broadcast unscoped across `<default>` (#932 class).
+        if let Some(other) = body.tenant_id.as_deref().filter(|t| *t != "<default>") {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                format!(
+                    "Tenant '{other}' is not supported: this engine is single-tenant \
+                     and only broadcasts signals for tenant '<default>'."
+                ),
+            )));
+        }
+        let outcome = self
+            .broadcast_signal_cluster(
+                body.signal_name.clone(),
+                wire_variables(body.variables.as_ref()),
+                None,
+            )
+            .await;
+        let signal_key = match outcome.reply() {
+            SignalBroadcastReply::Delivered(key) => key,
+            // Confirmed non-delivery: nothing committed, a retry is safe.
+            SignalBroadcastReply::NotDelivered => {
+                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
+                    "could not reach a node leading any partition for the signal; retry"
+                        .to_string(),
+                )));
+            }
+            // A partition may have committed under a key it never returned: a
+            // retry could fire an already-delivered boundary again, so report
+            // the unknown outcome without advising one (mirrors the create
+            // path, #1582).
+            SignalBroadcastReply::Unknown => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Signal outcome unknown",
+                        500,
+                        "the signal broadcast's outcome is unknown: a partition may have \
+                         applied it; it was not retried, so no signal is delivered twice"
+                            .to_string(),
+                    )),
+                );
+            }
+        };
+        // Correlation may have advanced a token onto a service task, creating a
+        // new activatable job: wake any long-pollers.
+        self.signal_jobs_available();
+        Ok(Resp::Status200_TheSignalWasBroadcast(
+            models::SignalBroadcastResult {
+                tenant_id: nanobpmn_engine_core::DEFAULT_TENANT.to_string(),
+                signal_key: models::SignalKey(signal_key.to_string()),
+            },
+        ))
     }
 
     /// Correlates a message to a matching open subscription. Unlike
@@ -28901,6 +29226,177 @@ fn message_key_of(events: &[Event]) -> Option<u64> {
         Event::MessagePublished { message_key, .. } => Some(*message_key),
         _ => None,
     })
+}
+
+/// The broadcast's signal key from a `BroadcastSignal`'s events: the heading
+/// [`Event::SignalBroadcast`] carries it (#2168). `None` when no local
+/// partition applied the broadcast.
+fn signal_key_of(events: &[Event]) -> Option<u64> {
+    events.iter().find_map(|e| match e {
+        Event::SignalBroadcast { signal_key, .. } => Some(*signal_key),
+        _ => None,
+    })
+}
+
+/// Folds one peer's signal fan-out reply into the broadcast's state (#2168):
+/// adopts the peer's signal key when none is known yet and marks completed
+/// every partition the peer confirms applying (only those it was asked for).
+/// A non-200 reply (a partial failure) still carries its confirmed key and
+/// partitions, so they are kept — dropping them would let a retry re-trigger
+/// delivered partitions or answer 503 despite delivery. Returns whether the
+/// outcome is ambiguous (any non-200: the failed part may have committed);
+/// then every asked partition it did not confirm becomes indeterminate.
+fn absorb_signal_fanout_reply(
+    status: u16,
+    body: Option<&serde_json::Value>,
+    asked: &[u64],
+    signal_key: &mut Option<u64>,
+    completed: &mut std::collections::BTreeSet<u64>,
+    indeterminate: &mut std::collections::BTreeSet<u64>,
+) -> bool {
+    let (key, applied) = parse_signal_fanout_reply(body);
+    if signal_key.is_none() {
+        *signal_key = key;
+    }
+    completed.extend(applied.into_iter().filter(|p| asked.contains(p)));
+    if status == 200 {
+        return false;
+    }
+    match parse_signal_fanout_failed(body) {
+        // The peer named the partitions whose apply failed: only those may
+        // have committed. A partition it skipped (`NotHere`) or never reached
+        // stays owed, so a keyed retry still delivers it.
+        Some(failed) => {
+            let failed: Vec<u64> = failed.into_iter().filter(|p| asked.contains(p)).collect();
+            mark_indeterminate(&failed, completed, indeterminate);
+        }
+        // No itemised reply: every asked partition the peer did not confirm
+        // may have committed.
+        None => mark_indeterminate(asked, completed, indeterminate),
+    }
+    true
+}
+
+/// Decodes a peer's `failedPartitions` (#2168): `None` when the reply does
+/// not itemise its failures (an older peer or a malformed body), so the
+/// caller falls back to whole-batch uncertainty (fail closed).
+fn parse_signal_fanout_failed(body: Option<&serde_json::Value>) -> Option<Vec<u64>> {
+    let arr = body?.get("failedPartitions")?.as_array()?;
+    let mut out = Vec::with_capacity(arr.len());
+    for p in arr {
+        out.push(p.as_u64()?);
+    }
+    Some(out)
+}
+
+/// Marks every partition of `asked` not confirmed in `completed` as
+/// indeterminate (#2168): its outcome is unknown, so it is never re-sent.
+fn mark_indeterminate(
+    asked: &[u64],
+    completed: &std::collections::BTreeSet<u64>,
+    indeterminate: &mut std::collections::BTreeSet<u64>,
+) {
+    indeterminate.extend(asked.iter().copied().filter(|p| !completed.contains(p)));
+}
+
+/// Whether partition `p` is still owed the broadcast (#2168): neither
+/// confirmed applied nor indeterminate. An indeterminate partition may have
+/// committed and `BroadcastSignal` does not deduplicate, so re-sending it
+/// (e.g. to a newly elected leader) could fire a boundary twice.
+fn signal_partition_owed(
+    p: u64,
+    completed: &std::collections::BTreeSet<u64>,
+    indeterminate: &std::collections::BTreeSet<u64>,
+) -> bool {
+    !completed.contains(&p) && !indeterminate.contains(&p)
+}
+
+/// Whether the signal fan-out retries another round (#2168). It stops once
+/// nothing is owed or attempts run out. Ambiguity (an indeterminate
+/// partition) stops it only while no key is known: a keyed re-send to an
+/// untouched owed partition is safe (it can mint no second key, and the
+/// indeterminate partitions themselves are never re-sent), so a timeout on
+/// one partition must not starve partitions caught in a leadership gap.
+fn signal_fanout_should_retry(
+    owed: usize,
+    key_known: bool,
+    ambiguous: bool,
+    attempt: u32,
+    max_attempts: u32,
+) -> bool {
+    owed > 0 && attempt < max_attempts && (key_known || !ambiguous)
+}
+
+#[cfg(test)]
+mod signal_fanout_retry_tests {
+    use super::signal_fanout_should_retry as retry;
+
+    /// #2168 adversarial review: p0 applied (key known), p1 timed out
+    /// (indeterminate), p2 owed after a leadership gap -> keep retrying p2.
+    #[test]
+    fn keyed_ambiguous_fanout_still_retries_owed_partitions() {
+        assert!(retry(1, true, true, 1, 8));
+    }
+
+    #[test]
+    fn unkeyed_ambiguous_fanout_stops() {
+        assert!(!retry(1, false, true, 1, 8));
+    }
+
+    #[test]
+    fn stops_when_nothing_owed_or_attempts_exhausted() {
+        assert!(!retry(0, true, false, 1, 8));
+        assert!(!retry(2, true, false, 8, 8));
+        assert!(retry(2, false, false, 7, 8));
+    }
+}
+
+/// The cluster-wide result of a signal broadcast (#2168).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SignalBroadcastOutcome {
+    /// The broadcast's key, when any partition confirmed applying it.
+    signal_key: Option<u64>,
+    /// Whether any partition's outcome is unknown (it may have committed).
+    indeterminate: bool,
+}
+
+/// How the gateway answers a signal broadcast (#2168).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignalBroadcastReply {
+    /// Delivered under this key (200).
+    Delivered(u64),
+    /// Confirmed not delivered anywhere: a retry is safe (503).
+    NotDelivered,
+    /// Possibly delivered without a known key: a retry could deliver twice,
+    /// so none is advised (500).
+    Unknown,
+}
+
+impl SignalBroadcastOutcome {
+    fn reply(self) -> SignalBroadcastReply {
+        match (self.signal_key, self.indeterminate) {
+            (Some(key), _) => SignalBroadcastReply::Delivered(key),
+            (None, false) => SignalBroadcastReply::NotDelivered,
+            (None, true) => SignalBroadcastReply::Unknown,
+        }
+    }
+}
+
+/// Decodes a peer's `BroadcastSignal` reply body `{signalKey,
+/// appliedPartitions}` (#2168): the key it minted or reused (`None` when it
+/// applied nothing) and the partitions it applied. A malformed body reads as
+/// "applied nothing", so the partitions stay owed.
+fn parse_signal_fanout_reply(body: Option<&serde_json::Value>) -> (Option<u64>, Vec<u64>) {
+    let key = body
+        .and_then(|b| b.get("signalKey"))
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<u64>().ok());
+    let applied = body
+        .and_then(|b| b.get("appliedPartitions"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|p| p.as_u64()).collect())
+        .unwrap_or_default();
+    (key, applied)
 }
 
 /// Maps the stub `Err(())` returned by every operation to `501 Not Implemented`.
@@ -57955,6 +58451,31 @@ mod subscription_placement_tests {
         assert!(ServerImpl::routed_command_is_idempotent(&command));
     }
 
+    /// #2168: a signal broadcast's local proposal observation is bounded
+    /// (its caller treats a timeout as ambiguous, never a blind retry), so a
+    /// quorum-lost local leader cannot stall delivery to healthy partitions;
+    /// an unkeyed publish stays unbounded.
+    #[test]
+    fn broadcast_signal_proposal_observation_is_bounded() {
+        let signal = Command::BroadcastSignal {
+            signal_name: "s".into(),
+            variables: Default::default(),
+            signal_key: None,
+        };
+        assert!(!ServerImpl::routed_command_is_idempotent(&signal));
+        assert!(ServerImpl::routed_observation_is_bounded(&signal));
+        let publish = Command::CorrelateMessage {
+            message_name: "m".into(),
+            correlation_key: "k".into(),
+            variables: Default::default(),
+            business_id: None,
+            message_key: None,
+            time_to_live: None,
+            message_id: None,
+        };
+        assert!(!ServerImpl::routed_observation_is_bounded(&publish));
+    }
+
     /// #1582: only keyed (deduped) routed commands may have their proposal
     /// observation time out; an unkeyed publish must not, or a late commit
     /// plus a republish would create duplicate message-start instances.
@@ -58657,6 +59178,231 @@ mod subscription_placement_tests {
         serve_cluster_node(n0.clone(), l0);
         serve_cluster_node(n1.clone(), l1);
         (n0, n1)
+    }
+
+    /// #2168: `POST /v2/signals/broadcast` reaches EVERY partition of a
+    /// multi-node cluster. Signal subscriptions live on each waiting
+    /// instance's partition, so a broadcast entering through node 1 must
+    /// correlate the catches parked on node 0's partitions too, under one
+    /// signal key. A peer handed that key over the fan-out frame reuses it on
+    /// every partition it applies and reports exactly those partitions.
+    #[tokio::test]
+    async fn signal_broadcast_reaches_every_partition_of_a_two_node_cluster() {
+        let (n0, n1) = two_node_cluster().await;
+        let local0 = n0.engine.topology().local_partitions();
+        let local1 = n1.engine.topology().local_partitions();
+        assert!(
+            !local0.is_empty() && !local1.is_empty(),
+            "{local0:?} {local1:?}"
+        );
+        let owner = |p: u64| if local0.contains(&p) { &n0 } else { &n1 };
+        let catcher = || {
+            nanobpmn_engine_core::ProcessBuilder::new("await-go")
+                .start_event("s")
+                .signal_intermediate_catch_event("wait", "go")
+                .end_event("e")
+                .connect("s", "wait")
+                .connect("wait", "e")
+                .build()
+                .expect("valid signal catch process")
+        };
+        let open_signal_subs = |p: u64| async move {
+            owner(p)
+                .engine_handle_for(p)
+                .expect("local partition")
+                // Only OPEN subscriptions: a correlated one is retained
+                // until a later sweep prunes it, so a bare `len()` would race
+                // that sweep.
+                .with_low(|journal| {
+                    journal
+                        .engine()
+                        .signal_subscriptions()
+                        .iter()
+                        .filter(|s| s.state == nanobpmn_engine_core::MessageSubscriptionState::Open)
+                        .count()
+                })
+                .await
+        };
+        // One waiting instance on every partition, on both nodes.
+        let mut instances = Vec::new();
+        for p in 0..4u64 {
+            let handle = owner(p).engine_handle_for(p).expect("local partition");
+            let def = catcher();
+            let key = handle
+                .with_low(move |journal| {
+                    journal
+                        .apply_synced(Command::DeployProcess(def))
+                        .expect("deploy");
+                    journal
+                        .apply_synced(Command::create_instance("await-go"))
+                        .expect("create")
+                        .iter()
+                        .find_map(|e| e.instance_key())
+                        .expect("instance key")
+                })
+                .await;
+            instances.push((p, key));
+            assert_eq!(
+                open_signal_subs(p).await,
+                1,
+                "partition {p} waits on the signal"
+            );
+        }
+
+        let resp = n1
+            .broadcast_signal_impl(&models::SignalBroadcastRequest {
+                signal_name: "go".into(),
+                variables: None,
+                tenant_id: None,
+            })
+            .await
+            .expect("broadcast returns");
+        let apis::signal::BroadcastSignalResponse::Status200_TheSignalWasBroadcast(result) = resp
+        else {
+            panic!("expected a 200 broadcast, got {resp:?}");
+        };
+        assert!(result.signal_key.0.parse::<u64>().is_ok(), "{result:?}");
+
+        for (p, _) in &instances {
+            assert_eq!(
+                open_signal_subs(*p).await,
+                0,
+                "the catch on partition {p} correlated"
+            );
+        }
+
+        // The fan-out frame: node 1 hands node 0 a pre-minted key; node 0
+        // reuses it and reports the partitions it applied.
+        let link = n1.peers.link(0).await.expect("link to node 0");
+        let res = link
+            .broadcast_signal("other".into(), None, local0.clone(), None, Some(4242))
+            .await
+            .expect("fan-out reply");
+        assert_eq!(res.status, 200, "{res:?}");
+        let (key, applied) = parse_signal_fanout_reply(res.body.as_ref());
+        assert_eq!(key, Some(4242), "{res:?}");
+        assert_eq!(applied, local0);
+        // A partition node 0 does not lead is not applied there.
+        let res = link
+            .broadcast_signal("other".into(), None, local1.clone(), None, Some(4242))
+            .await
+            .expect("fan-out reply");
+        assert_eq!(
+            parse_signal_fanout_reply(res.body.as_ref()),
+            (None, Vec::new())
+        );
+    }
+
+    /// #2168 review: a forwarded broadcast must never block the peer link or
+    /// wait on itself across nodes. Two non-Raft nodes each hold instances
+    /// whose signal catch advances to a message catch subscribed on the OTHER
+    /// node's partitions, and fan a broadcast out to each other at the same
+    /// time. Each peer's follow-up routing forwards back over the very link
+    /// whose reader serves the other broadcast: if the frame handler held the
+    /// reader while routing, the two would wait on each other until the route
+    /// deadline. Both must complete promptly, and an unrelated frame on the
+    /// same links must keep flowing meanwhile.
+    #[tokio::test]
+    async fn concurrent_cross_node_signal_fanouts_never_block_the_peer_link() {
+        let (n0, n1) = two_node_cluster().await;
+        let local0 = n0.engine.topology().local_partitions();
+        let local1 = n1.engine.topology().local_partitions();
+        let key_on = |ok: &dyn Fn(u64) -> bool| {
+            (0..1024u32)
+                .map(|i| format!("k-{i}"))
+                .find(|k| ok(nanobpmn_engine_core::subscription_partition(k, 4)))
+                .expect("a correlation key for the wanted partition")
+        };
+        let owner = |p: u64| if local0.contains(&p) { &n0 } else { &n1 };
+        let mut instances = Vec::new();
+        for p in 0..4u64 {
+            // The message subscription lives on the other node's partitions.
+            let remote = key_on(&|t| local0.contains(&p) != local0.contains(&t));
+            let def = nanobpmn_engine_core::ProcessBuilder::new("go-then-msg")
+                .start_event("s")
+                .signal_intermediate_catch_event("wait", "go")
+                .message_intermediate_catch_event("msg", "m", "k")
+                .end_event("e")
+                .connect("s", "wait")
+                .connect("wait", "msg")
+                .connect("msg", "e")
+                .build()
+                .expect("valid process");
+            let handle = owner(p).engine_handle_for(p).expect("local partition");
+            let key = handle
+                .with_low(move |journal| {
+                    journal
+                        .apply_synced(Command::DeployProcess(def))
+                        .expect("deploy");
+                    let mut vars = std::collections::BTreeMap::new();
+                    vars.insert("k".to_string(), Value::Str(remote));
+                    journal
+                        .apply_synced(Command::create_instance_with("go-then-msg", vars))
+                        .expect("create")
+                        .iter()
+                        .find_map(|e| e.instance_key())
+                        .expect("instance key")
+                })
+                .await;
+            instances.push(key);
+        }
+        let link01 = n0.peers.link(1).await.expect("link to node 1");
+        let link10 = n1.peers.link(0).await.expect("link to node 0");
+        let budget = std::time::Duration::from_millis(1500);
+        let started = std::time::Instant::now();
+        let ping = |link: nano_server_raft::peer::PeerLink| async move {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            tokio::time::timeout(
+                budget,
+                link.get_by_key(crate::falcon::ReadKind::ProcessInstance, 1),
+            )
+            .await
+        };
+        let (a, b, ping0, ping1) = tokio::join!(
+            tokio::time::timeout(
+                budget,
+                link01.broadcast_signal("go".into(), None, local1.clone(), None, Some(11))
+            ),
+            tokio::time::timeout(
+                budget,
+                link10.broadcast_signal("go".into(), None, local0.clone(), None, Some(12))
+            ),
+            ping(link01.clone()),
+            ping(link10.clone()),
+        );
+        let a = a
+            .expect("node 1 answers its broadcast promptly")
+            .expect("reply");
+        let b = b
+            .expect("node 0 answers its broadcast promptly")
+            .expect("reply");
+        assert_eq!(a.status, 200, "{a:?}");
+        assert_eq!(b.status, 200, "{b:?}");
+        ping0
+            .expect("unrelated frame to node 1 keeps flowing")
+            .expect("reply");
+        ping1
+            .expect("unrelated frame to node 0 keeps flowing")
+            .expect("reply");
+        assert!(started.elapsed() < budget, "{:?}", started.elapsed());
+        // Every follow-up message catch's routed open landed (Open) on the
+        // other node's message partition.
+        let mut opened = 0;
+        for p in 0..4u64 {
+            opened += owner(p)
+                .engine_handle_for(p)
+                .expect("local partition")
+                .with_low(|journal| {
+                    journal
+                        .engine()
+                        .message_subscriptions()
+                        .iter()
+                        .filter(|s| s.state == nanobpmn_engine_core::MessageSubscriptionState::Open)
+                        .count()
+                })
+                .await;
+        }
+        assert_eq!(opened, instances.len());
     }
 
     /// #1845: the publication gate is cluster-wide. A create answered EARLY by
@@ -59844,6 +60590,29 @@ mod expression_conditional_tests {
             n,
             "stateless keys must never collide within a run"
         );
+    }
+
+    /// Nano is single-tenant: a signal broadcast scoped to any tenant other
+    /// than `<default>` is rejected with a `400` instead of broadcasting
+    /// unscoped (signal start events create instances); an explicit
+    /// `<default>` is accepted.
+    #[tokio::test]
+    async fn signal_broadcast_rejects_a_non_default_tenant() {
+        use apis::signal::BroadcastSignalResponse as Resp;
+        let srv = server();
+        let body = |tenant: &str| models::SignalBroadcastRequest {
+            signal_name: "go".into(),
+            variables: None,
+            tenant_id: Some(tenant.to_string()),
+        };
+        match srv.broadcast_signal_impl(&body("tenant-a")).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_eq!(p.status, 400),
+            other => panic!("expected 400, got {other:?}"),
+        }
+        match srv.broadcast_signal_impl(&body("<default>")).await.unwrap() {
+            Resp::Status200_TheSignalWasBroadcast(r) => assert_eq!(r.tenant_id, "<default>"),
+            other => panic!("expected 200, got {other:?}"),
+        }
     }
 
     /// Nano is single-tenant: a conditional evaluation scoped to any tenant
@@ -64963,36 +65732,58 @@ fn publish_fanout_should_retry(
 /// lead (`NotHere`) is not a failure: the cluster fan-out reaches its leader.
 async fn apply_publish_targets<F, Fut>(
     targets: Vec<u64>,
-    mut message_key: Option<u64>,
-    mut apply: F,
+    message_key: Option<u64>,
+    apply: F,
 ) -> (Vec<Event>, bool)
 where
     F: FnMut(u64, Option<u64>) -> Fut,
     Fut: std::future::Future<Output = RoutedApply>,
 {
+    let (events, _, failed) =
+        apply_keyed_targets(targets, message_key, message_key_of, apply).await;
+    (events, !failed.is_empty())
+}
+
+/// The single keyed per-partition apply loop shared by the message publish
+/// (#1434) and the signal broadcast (#2168): applies `apply` on each target
+/// in order, threading the one key `key_of` reads from the first applied
+/// partition's events. Once a target FAILS without a known key, no later
+/// target is applied unkeyed. Returns the produced events, the targets that
+/// applied, and the targets that FAILED (indeterminate: each may have
+/// committed under a key it never returned).
+async fn apply_keyed_targets<F, Fut>(
+    targets: Vec<u64>,
+    mut key: Option<u64>,
+    key_of: fn(&[Event]) -> Option<u64>,
+    mut apply: F,
+) -> (Vec<Event>, Vec<u64>, Vec<u64>)
+where
+    F: FnMut(u64, Option<u64>) -> Fut,
+    Fut: std::future::Future<Output = RoutedApply>,
+{
     let mut all_events: Vec<Event> = Vec::new();
-    let mut failed = false;
+    let mut applied: Vec<u64> = Vec::new();
+    let mut failed: Vec<u64> = Vec::new();
     for target in targets {
-        if !publish_fanout_may_send(message_key, failed) {
+        if !publish_fanout_may_send(key, !failed.is_empty()) {
             break;
         }
-        match apply(target, message_key).await {
+        match apply(target, key).await {
             RoutedApply::Applied(events) => {
-                if message_key.is_none() {
-                    message_key = message_key_of(&events);
+                if key.is_none() {
+                    key = key_of(&events);
                 }
+                applied.push(target);
                 all_events.extend(events)
             }
             RoutedApply::NotHere => {}
             RoutedApply::Failed(status, message) => {
-                failed = true;
-                tracing::warn!(
-                    "message correlation on partition {target} failed ({status}): {message}"
-                );
+                failed.push(target);
+                tracing::warn!("keyed apply on partition {target} failed ({status}): {message}");
             }
         }
     }
-    (all_events, failed)
+    (all_events, applied, failed)
 }
 
 /// The status a peer's `PublishMessage` handler answers with. A failed local
@@ -65017,6 +65808,129 @@ fn publish_fanout_may_send(message_key: Option<u64>, ambiguous: bool) -> bool {
 mod publish_fanout_retry_tests {
     use super::publish_fanout_should_retry as retry;
 
+    /// #2168 review: a peer's partial failure (non-200) still reports the key
+    /// and partitions it confirmed; they must be kept (else a retry re-triggers
+    /// delivered partitions, or the gateway answers 503 despite delivery),
+    /// while the outcome stays ambiguous. Partitions the peer was not asked
+    /// for never count.
+    #[test]
+    fn signal_fanout_partial_failure_keeps_confirmed_key_and_partitions() {
+        use super::absorb_signal_fanout_reply as absorb;
+        let body = serde_json::json!({"signalKey": "77", "appliedPartitions": [1, 5]});
+        let mut key = None;
+        let mut done = std::collections::BTreeSet::new();
+        let mut unknown = std::collections::BTreeSet::new();
+        assert!(absorb(
+            503,
+            Some(&body),
+            &[1, 2],
+            &mut key,
+            &mut done,
+            &mut unknown
+        ));
+        assert_eq!(key, Some(77));
+        assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![1]);
+        // The unconfirmed partition may have committed: never re-sent.
+        assert_eq!(unknown.into_iter().collect::<Vec<_>>(), vec![2]);
+
+        // A 200 is not ambiguous and never overwrites a known key.
+        let mut key = Some(9);
+        let mut done = std::collections::BTreeSet::new();
+        let mut unknown = std::collections::BTreeSet::new();
+        assert!(!absorb(
+            200,
+            Some(&body),
+            &[5],
+            &mut key,
+            &mut done,
+            &mut unknown
+        ));
+        assert_eq!(key, Some(9));
+        assert_eq!(done.into_iter().collect::<Vec<_>>(), vec![5]);
+        assert!(unknown.is_empty());
+
+        // A bodiless failure is ambiguous and confirms nothing.
+        let mut key = None;
+        let mut done = std::collections::BTreeSet::new();
+        let mut unknown = std::collections::BTreeSet::new();
+        assert!(absorb(503, None, &[1], &mut key, &mut done, &mut unknown));
+        assert_eq!(key, None);
+        assert!(done.is_empty());
+        assert_eq!(unknown.into_iter().collect::<Vec<_>>(), vec![1]);
+    }
+
+    /// #2168 review: a keyed peer skips p0 (`NotHere`), fails p1 and applies
+    /// p2. Only p1 is indeterminate; the untouched p0 stays owed. A malformed
+    /// failure list falls back to whole-batch uncertainty.
+    #[test]
+    fn signal_fanout_mixed_outcome_marks_only_failed_partitions() {
+        use super::{absorb_signal_fanout_reply as absorb, signal_partition_owed as owed};
+        let body = serde_json::json!({
+            "signalKey": "7", "appliedPartitions": [2], "failedPartitions": [1, 9]
+        });
+        let mut key = None;
+        let mut done = std::collections::BTreeSet::new();
+        let mut unknown = std::collections::BTreeSet::new();
+        assert!(absorb(
+            503,
+            Some(&body),
+            &[0, 1, 2],
+            &mut key,
+            &mut done,
+            &mut unknown
+        ));
+        assert_eq!(unknown.iter().copied().collect::<Vec<_>>(), vec![1]);
+        assert!(owed(0, &done, &unknown), "skipped partition stays owed");
+        assert!(!owed(2, &done, &unknown));
+
+        let bad = serde_json::json!({"appliedPartitions": [2], "failedPartitions": ["x"]});
+        let mut done = std::collections::BTreeSet::new();
+        let mut unknown = std::collections::BTreeSet::new();
+        assert!(absorb(
+            503,
+            Some(&bad),
+            &[0, 1, 2],
+            &mut key,
+            &mut done,
+            &mut unknown
+        ));
+        assert_eq!(unknown.into_iter().collect::<Vec<_>>(), vec![0, 1]);
+    }
+
+    /// #2168 review: p0 succeeds, p1's outcome is unknown (timeout). After a
+    /// leadership move, p1 must NOT be owed again (BroadcastSignal does not
+    /// deduplicate, so a re-send could fire a boundary twice), while an
+    /// untouched partition stays owed.
+    #[test]
+    fn indeterminate_partition_is_never_owed_again() {
+        use super::{mark_indeterminate, signal_partition_owed as owed};
+        let done: std::collections::BTreeSet<u64> = [0].into_iter().collect();
+        let mut unknown = std::collections::BTreeSet::new();
+        mark_indeterminate(&[0, 1], &done, &mut unknown);
+        assert_eq!(unknown.iter().copied().collect::<Vec<_>>(), vec![1]);
+        assert!(!owed(0, &done, &unknown), "applied");
+        assert!(!owed(1, &done, &unknown), "indeterminate: never re-sent");
+        assert!(owed(2, &done, &unknown), "untouched: still delivered");
+    }
+
+    /// #2168 review: only a CONFIRMED non-delivery is retryable (503); an
+    /// unknown outcome without a key must not advise a retry.
+    #[test]
+    fn signal_broadcast_reply_reserves_retry_for_confirmed_non_delivery() {
+        use super::{SignalBroadcastOutcome as O, SignalBroadcastReply as R};
+        let o = |signal_key, indeterminate| {
+            O {
+                signal_key,
+                indeterminate,
+            }
+            .reply()
+        };
+        assert_eq!(o(Some(4), false), R::Delivered(4));
+        assert_eq!(o(Some(4), true), R::Delivered(4));
+        assert_eq!(o(None, false), R::NotDelivered);
+        assert_eq!(o(None, true), R::Unknown);
+    }
+
     #[test]
     fn no_unkeyed_send_after_an_ambiguous_outcome() {
         use super::publish_fanout_may_send as may_send;
@@ -65025,6 +65939,44 @@ mod publish_fanout_retry_tests {
         assert!(
             !may_send(None, true),
             "an ambiguous peer may have minted a key we never saw"
+        );
+    }
+
+    /// #2168: the signal broadcast threads ONE key through every partition it
+    /// applies — the first applied partition mints it, every later one is
+    /// handed it — skips partitions it does not lead, and reports exactly the
+    /// partitions that applied.
+    #[tokio::test]
+    async fn keyed_targets_thread_the_first_minted_signal_key() {
+        use nanobpmn_engine_core::Event;
+
+        use super::{RoutedApply, apply_keyed_targets, signal_key_of};
+        let mut handed: Vec<(u64, Option<u64>)> = Vec::new();
+        let (events, applied, failed) =
+            apply_keyed_targets(vec![0, 1, 2, 3], None, signal_key_of, |target, key| {
+                handed.push((target, key));
+                let outcome = if target == 1 {
+                    RoutedApply::NotHere
+                } else {
+                    RoutedApply::Applied(vec![Event::SignalBroadcast {
+                        signal_key: key.unwrap_or(100 + target),
+                        signal_name: "go".into(),
+                    }])
+                };
+                async move { outcome }
+            })
+            .await;
+        assert_eq!(
+            handed,
+            vec![(0, None), (1, Some(100)), (2, Some(100)), (3, Some(100))]
+        );
+        assert_eq!(applied, vec![0, 2, 3]);
+        assert!(failed.is_empty());
+        assert_eq!(events.len(), 3);
+        assert!(
+            events
+                .iter()
+                .all(|e| signal_key_of(std::slice::from_ref(e)) == Some(100))
         );
     }
 

@@ -2323,6 +2323,7 @@ fn adhoc_subprocess_tool_arms_and_disarms_its_event_subprocesses() {
     // subscription remains open alongside the running `esp-work` job.
     engine
         .apply_command(Command::BroadcastSignal {
+            signal_key: None,
             signal_name: "tool-signal".into(),
             variables: BTreeMap::new(),
         })

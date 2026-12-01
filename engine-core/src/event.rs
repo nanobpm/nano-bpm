@@ -2817,6 +2817,19 @@ impl Event {
                     .max(*instance_key)
                     .max(*element_instance_key),
             ),
+            // A broadcast's signal key is shared by every partition the
+            // cluster fan-out reaches (#2168), so it may be foreign: route by
+            // the correlation's own (instance-partition) keys.
+            Event::SignalCorrelated {
+                subscription_key,
+                instance_key,
+                element_instance_key,
+                ..
+            } => crate::state::partition_of(
+                (*subscription_key)
+                    .max(*instance_key)
+                    .max(*element_instance_key),
+            ),
             Event::MessageStartEventCorrelated { instance_key, .. } => {
                 crate::state::partition_of(*instance_key)
             }

@@ -818,13 +818,14 @@ impl Engine {
 
     /// The set of instance keys holding a token that can resume the flow without
     /// job activation: an armed (`Created`) timer or an open message
-    /// subscription. Empty (and allocation-free on the fast path) when no timers
+    /// subscription (message, conditional or signal). Empty (and allocation-free on the fast path) when no timers
     /// or subscriptions exist — the common case under a create-heavy backlog.
     pub(crate) fn instances_with_async_token(&self) -> std::collections::BTreeSet<Key> {
         let mut guarded = std::collections::BTreeSet::new();
         if self.state.timers.is_empty()
             && self.state.message_subscriptions.is_empty()
             && self.state.conditional_subscriptions.is_empty()
+            && self.state.signal_subscriptions.is_empty()
         {
             return guarded;
         }
@@ -845,6 +846,17 @@ impl Engine {
         // variable update flips its condition), so keep those instances resident.
         for sub in self.state.conditional_subscriptions.values() {
             if sub.state == state::MessageSubscriptionState::Open {
+                guarded.insert(sub.instance_key);
+            }
+        }
+        // A signal catch/boundary resumes on a broadcast, also without job
+        // activation (#2126 review): shedding its variables would let the
+        // broadcast advance it against the empty spill placeholder.
+        for sub in self.state.signal_subscriptions.values() {
+            if matches!(
+                sub.state,
+                state::MessageSubscriptionState::Open | state::MessageSubscriptionState::Opening
+            ) {
                 guarded.insert(sub.instance_key);
             }
         }

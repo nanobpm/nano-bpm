@@ -119,6 +119,40 @@ mod lease_contract_tests {
         );
     }
 
+    /// #2168: the cluster signal fan-out frame round-trips in its camelCase
+    /// wire spelling, carrying the broadcast's pre-minted key and the scoped
+    /// partition list.
+    #[test]
+    fn broadcast_signal_round_trips_on_the_wire() {
+        let wire = serde_json::json!({
+            "type": "broadcastSignal", "corr": 3, "signalName": "go",
+            "variables": {"a": 1}, "onlyPartitions": [1, 2],
+            "operationReference": 7, "signalKey": "2251799813685249"
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::BroadcastSignal {
+            signal_name,
+            only_partitions,
+            signal_key,
+            ..
+        } = &frame
+        else {
+            panic!("decodes as a signal broadcast");
+        };
+        assert_eq!(signal_name, "go");
+        assert_eq!(only_partitions, &vec![1, 2]);
+        assert_eq!(signal_key.as_deref(), Some("2251799813685249"));
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+
+        // Unset key / reference are not serialized.
+        let minimal = serde_json::json!({
+            "type": "broadcastSignal", "corr": 4, "signalName": "go",
+            "variables": null, "onlyPartitions": [0]
+        });
+        let frame: ClientFrame = serde_json::from_value(minimal.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&frame).unwrap(), minimal);
+    }
+
     /// #1845: the cluster publication-gate probe round-trips on the wire in
     /// its camelCase spelling.
     #[test]
@@ -565,6 +599,41 @@ pub enum ClientFrame {
         /// first send with no key yet) mints a fresh key on the peer.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_key: Option<String>,
+    },
+    /// **Intra-cluster only.** A gateway fans a broadcast signal out to this
+    /// peer (#2168) so it correlates the signal against the open signal
+    /// subscriptions on the partitions it leads. Signal subscriptions live on
+    /// each waiting instance's partition, so a broadcast must reach EVERY
+    /// partition. Local-only: the peer applies on its own led partitions and
+    /// does **not** re-forward, so there is no fan-out loop. Answered by a
+    /// `CommandResult` carrying `{signalKey, appliedPartitions}`.
+    ///
+    /// Mixed-version: a peer predating this frame cannot decode it; the
+    /// broadcast REST endpoint answered 501 before, so the upgrade boundary is
+    /// the single cluster upgrade that introduces it (no capability latch).
+    #[serde(rename_all = "camelCase")]
+    BroadcastSignal {
+        corr: u64,
+        signal_name: String,
+        #[serde(default)]
+        variables: Option<Map<String, Value>>,
+        /// The partitions the peer applies on: the ones the fan-out has not
+        /// yet delivered, so a partition committed by one node is never
+        /// re-applied by another after a leadership move (as `PublishMessage`'s
+        /// `onlyPartitions`, #1307).
+        #[serde(default)]
+        only_partitions: Vec<u64>,
+        /// The broadcasting request's `operationReference`, stamped on every
+        /// record the broadcast produces on the peer's partitions.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_reference: Option<i64>,
+        /// The broadcast's signal key, already minted by the gateway or an
+        /// earlier fan-out send: the peer reuses it on every partition it
+        /// applies, so the whole broadcast shares the key the client received.
+        /// A decimal string like every other key on the wire. `None` (a first
+        /// send with no key yet) mints a fresh key on the peer.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signal_key: Option<String>,
     },
     /// **Intra-cluster only.** A gateway forwards a by-key process-instance
     /// cancellation to the peer that owns the instance's partition. Answered by a

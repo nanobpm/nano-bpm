@@ -737,6 +737,7 @@ fn broadcast_signal_cross_instance_cascade_stamps_all_soft_job_deadlines() {
         &mut leader,
         &mut follower,
         Command::BroadcastSignal {
+            signal_key: None,
             signal_name: "abort_all".into(),
             variables: BTreeMap::new(),
         },

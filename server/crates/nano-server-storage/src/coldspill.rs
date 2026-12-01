@@ -33,6 +33,9 @@ struct ColdFacets {
     /// (message name, correlation key) of each *open* subscription, for
     /// `CorrelateMessage`.
     messages: Vec<(String, String)>,
+    /// Signal name of each *open* signal subscription, for `BroadcastSignal`
+    /// (#2126).
+    signals: Vec<String>,
     /// `due_at` of each *armed* (`Created`) timer, for `TriggerTimers`.
     timers: Vec<u64>,
     /// Keys of every user task the instance owns, for user-task commands.
@@ -58,6 +61,7 @@ pub struct ColdIndex {
     by_job: BTreeMap<Key, Key>,
     by_job_type: BTreeMap<String, BTreeSet<Key>>,
     by_message: BTreeMap<(String, String), BTreeSet<Key>>,
+    by_signal: BTreeMap<String, BTreeSet<Key>>,
     by_timer: BTreeMap<u64, BTreeSet<Key>>,
     by_user_task: BTreeMap<Key, Key>,
     by_incident: BTreeMap<Key, Key>,
@@ -90,6 +94,15 @@ impl ColdIndex {
                 let id = (sub.message_name.clone(), sub.correlation_key.clone());
                 self.by_message.entry(id.clone()).or_default().insert(key);
                 facets.messages.push(id);
+            }
+        }
+        for sub in &snapshot.signal_subscriptions {
+            if sub.state == MessageSubscriptionState::Open {
+                self.by_signal
+                    .entry(sub.signal_name.clone())
+                    .or_default()
+                    .insert(key);
+                facets.signals.push(sub.signal_name.clone());
             }
         }
         for timer in &snapshot.timers {
@@ -144,6 +157,14 @@ impl ColdIndex {
                 set.remove(&key);
                 if set.is_empty() {
                     self.by_message.remove(&id);
+                }
+            }
+        }
+        for name in facets.signals {
+            if let Some(set) = self.by_signal.get_mut(&name) {
+                set.remove(&key);
+                if set.is_empty() {
+                    self.by_signal.remove(&name);
                 }
             }
         }
@@ -320,6 +341,13 @@ impl ColdIndex {
             } => {
                 targets.extend(self.instances_for_message(message_name, correlation_key));
             }
+            // A cold instance parked on a signal catch/boundary must be paged
+            // in before a broadcast applies, or it silently misses the signal
+            // and a replica holding it resident journals different events for
+            // the same command (#2126).
+            Command::BroadcastSignal { signal_name, .. } => {
+                targets.extend(self.instances_for_signal(signal_name));
+            }
             _ => {}
         }
         targets
@@ -415,6 +443,15 @@ impl ColdIndex {
     pub fn instances_for_message(&self, message_name: &str, correlation_key: &str) -> Vec<Key> {
         let id = (message_name.to_string(), correlation_key.to_string());
         match self.by_message.get(&id) {
+            Some(set) => set.iter().copied().collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Cold instances holding an open signal subscription for `signal_name`
+    /// (#2126), ascending — the ones a `BroadcastSignal` must rehydrate.
+    pub fn instances_for_signal(&self, signal_name: &str) -> Vec<Key> {
+        match self.by_signal.get(signal_name) {
             Some(set) => set.iter().copied().collect(),
             None => Vec::new(),
         }
@@ -653,6 +690,43 @@ mod tests {
         idx.remove(200);
         assert!(idx.instances_for_job_type("payment", 10).is_empty());
         assert_eq!(idx.len(), 0);
+    }
+
+    /// #2126: an open signal subscription routes a `BroadcastSignal` for its
+    /// name to the cold instance; a closed one, another name, or a removed
+    /// instance does not.
+    #[test]
+    fn routes_open_signal_subscriptions_then_clears_on_remove() {
+        use nanobpmn_engine_core::SignalSubscription;
+        let mut idx = ColdIndex::default();
+        let mut snap = snapshot_with_job(400, 401, "work");
+        for (key, name, state) in [
+            (410, "go", MessageSubscriptionState::Open),
+            (411, "closed", MessageSubscriptionState::Correlated),
+        ] {
+            snap.signal_subscriptions.push(SignalSubscription {
+                key,
+                instance_key: 400,
+                element_instance_key: 0,
+                element_id: "s".into(),
+                signal_name: name.into(),
+                state,
+                kind: MessageSubscriptionKind::IntermediateCatch,
+            });
+        }
+        idx.insert(&snap);
+        let cast = |name: &str| Command::BroadcastSignal {
+            signal_name: name.into(),
+            variables: Default::default(),
+            signal_key: None,
+        };
+        assert_eq!(idx.instances_for_signal("go"), vec![400]);
+        assert_eq!(idx.command_targets(&cast("go")), vec![400]);
+        assert!(idx.command_targets(&cast("closed")).is_empty());
+        assert!(idx.command_targets(&cast("other")).is_empty());
+        idx.remove(400);
+        assert!(idx.command_targets(&cast("go")).is_empty());
+        assert!(idx.by_signal.is_empty());
     }
 
     #[test]

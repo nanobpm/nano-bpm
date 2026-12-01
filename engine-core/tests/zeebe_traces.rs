@@ -636,6 +636,7 @@ impl<'a> NanoRun<'a> {
             "broadcastSignal" => {
                 let name = step["name"].as_str().expect("name");
                 self.apply(Command::BroadcastSignal {
+                    signal_key: None,
                     signal_name: name.to_string(),
                     variables: vars,
                 })

@@ -3950,3 +3950,36 @@ fn legacy_lenient_flag_applies_before_cutover_without_replicated_state() {
     let job = engine.pending_jobs()[0].key;
     assert!(engine.apply_command(Command::complete_job(job)).is_ok());
 }
+
+/// #2126 review: a task with a signal boundary resumes on a broadcast, with no
+/// job activation (the only other variable-restore path). Like a timer or
+/// message waiter, it must never have its variables shed, or the boundary
+/// would advance against the empty spill placeholder.
+#[test]
+fn variable_spill_never_selects_a_signal_subscriber() {
+    let def = ProcessBuilder::new("sigwait")
+        .start_event("start")
+        .service_task("task", "work")
+        .signal_boundary_event("sb", "task", "go")
+        .end_event("end")
+        .end_event("signalled")
+        .connect("start", "task")
+        .connect("task", "end")
+        .connect("sb", "signalled")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let mut vars = BTreeMap::new();
+    vars.insert("k".to_string(), Value::Int(7));
+    let events = engine
+        .apply_command(Command::create_instance_with("sigwait", vars))
+        .unwrap();
+    let key = events.iter().find_map(|e| e.instance_key()).unwrap();
+    assert!(
+        engine.spillable_instances(10).is_empty(),
+        "an instance with an open signal subscription is not a spill candidate"
+    );
+    assert_eq!(engine.resident_spillable_count(), 0);
+    assert!(engine.instance(key).is_some());
+}
