@@ -3485,6 +3485,17 @@ pub(crate) fn raft_group_missing(p: u64) -> (u16, String) {
     (503, format!("partition {p} has no Raft group; retry"))
 }
 
+/// Test-only (#2181) rendezvous: (reached-notifier, release-waiter).
+#[cfg(test)]
+type BroadcastRoutingGate = Arc<
+    std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+>;
+
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
@@ -3920,10 +3931,12 @@ pub struct ServerImpl {
     /// Test-only: panic the pump right after an apply produced follow-ups.
     #[cfg(test)]
     fail_routing_cascade_for_test: Arc<std::sync::atomic::AtomicBool>,
-    /// Test-only (#2181): parks the signal-broadcast submitter right after its
-    /// partitions committed, so a test can cancel it at exactly that point.
+    /// Test-only (#2181): when armed, the detached signal-broadcast task
+    /// reports (first sender) after its durable apply and before routing its
+    /// follow-ups, then waits for the release (receiver) — so a test can
+    /// cancel the submitter at exactly that point.
     #[cfg(test)]
-    park_broadcast_after_commit_for_test: Arc<std::sync::atomic::AtomicBool>,
+    broadcast_routing_gate_for_test: BroadcastRoutingGate,
     /// Per-partition lock serializing a core REBUILD (promote / rebuild-as-receiver /
     /// shutdown auto-recovery): the old core is fully shut down and awaited, then the
     /// new core is constructed and registered, all under the partition's lock. Without
@@ -4602,9 +4615,7 @@ impl ServerImpl {
             #[cfg(test)]
             fail_routing_cascade_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
-            park_broadcast_after_commit_for_test: Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
+            broadcast_routing_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             partition_rebuild_locks: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -12117,15 +12128,6 @@ impl ServerImpl {
                 self.apply_routed_command(target, command, operation_reference)
             })
             .await;
-        // Every applied partition has committed here; a submitter cancelled
-        // from this point on (#2181) must not lose the committed follow-ups.
-        #[cfg(test)]
-        if self
-            .park_broadcast_after_commit_for_test
-            .load(std::sync::atomic::Ordering::SeqCst)
-        {
-            std::future::pending::<()>().await;
-        }
         // A correlated token may advance onto a catch whose subscription lives
         // on another partition. Those follow-ups are NOT routed here: this
         // future is a cancellable client request, so the detached task inside
@@ -13318,6 +13320,18 @@ impl ServerImpl {
             };
             let _ = tx.send(applied);
             if !follow_ups.is_empty() {
+                #[cfg(test)]
+                {
+                    let gate = server
+                        .broadcast_routing_gate_for_test
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some((reached, release)) = gate {
+                        let _ = reached.send(());
+                        let _ = release.await;
+                    }
+                }
                 server
                     .route_late_follow_ups(follow_ups, operation_reference)
                     .await;
@@ -59157,28 +59171,44 @@ mod subscription_placement_tests {
         }
         let (order, instance_key) = chosen.expect("a cross-partition placement within 64 creates");
 
-        server
-            .park_broadcast_after_commit_for_test
-            .store(true, std::sync::atomic::Ordering::SeqCst);
+        // Arm the gate: the detached task stops after its durable apply,
+        // before routing; the submitter is cancelled while it is held there.
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *server
+            .broadcast_routing_gate_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((reached_tx, release_rx));
         let all: Vec<u64> = (0..4).collect();
-        let cancelled = tokio::time::timeout(
-            Duration::from_millis(200),
-            server.broadcast_signal_local(
-                "go-signal".into(),
-                std::collections::BTreeMap::new(),
-                all,
-                None,
-                None,
-            ),
-        )
-        .await;
+        let submitter = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                server
+                    .broadcast_signal_local(
+                        "go-signal".into(),
+                        std::collections::BTreeMap::new(),
+                        all,
+                        None,
+                        None,
+                    )
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), reached_rx)
+            .await
+            .expect("the detached task reached the routing gate")
+            .expect("gate sender kept");
+        submitter.abort();
         assert!(
-            cancelled.is_err(),
-            "the submitter was cancelled after commit"
+            submitter
+                .await
+                .expect_err("submitter aborted")
+                .is_cancelled(),
+            "the submitter was cancelled after commit, before routing"
         );
-        server
-            .park_broadcast_after_commit_for_test
-            .store(false, std::sync::atomic::Ordering::SeqCst);
+        release_tx
+            .send(())
+            .expect("detached task still owns routing");
 
         // The routed Opening arms the canonical subscription on the
         // correlation key's partition; unrouted, it never appears there.
