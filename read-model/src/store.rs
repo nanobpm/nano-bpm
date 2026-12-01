@@ -3336,6 +3336,24 @@ impl ReadStore {
         reconciled
     }
 
+    /// One page of process instances, newest first (`key DESC` — keys are
+    /// monotonic), skipping `offset` rows and returning at most `limit`. Rides
+    /// the integer PRIMARY KEY index, so it is `O(offset + limit)` in SQLite —
+    /// the unfiltered console instance list must never load and sort every row
+    /// in memory (that made the console hang on large datasets, #2169).
+    pub fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(NEWEST_PROCESS_INSTANCES_SQL)
+            .or_corrupt("prepare newest_process_instances");
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let rows = stmt
+            .query_map(params![limit, offset], map_instance)
+            .or_corrupt("query newest_process_instances");
+        rows.filter_map(Result::ok).collect()
+    }
+
     pub fn process_instances(&self) -> Vec<ProcessInstanceRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
@@ -4130,6 +4148,11 @@ fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefiniti
 }
 
 const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
+/// Newest-first bounded page (`?1` = LIMIT, `?2` = OFFSET).
+const NEWEST_PROCESS_INSTANCES_SQL: &str = concat!(
+    process_instances_select!(),
+    " ORDER BY key DESC LIMIT ?1 OFFSET ?2"
+);
 /// Point lookup of one process instance by key, shared by the live-store and
 /// archive lookups.
 const PROCESS_INSTANCE_BY_KEY_SQL: &str = concat!(process_instances_select!(), " WHERE key = ?1");

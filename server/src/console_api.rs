@@ -443,11 +443,14 @@ impl apis::instances::Instances for ServerImpl {
             has_incident: query_params.has_incident,
             ..nanobpm_gateway_rest::models::ProcessInstanceFilter::new()
         };
+        // No console filter → pass `None` so the page is pushed into the
+        // store's bounded `key DESC LIMIT/OFFSET` query (#2169).
+        let filter = (filter.state.is_some() || filter.has_incident.is_some()).then_some(filter);
         let source = self.read_source();
         let dto = nano_server_console::instances(page, page_size, |offset, limit| {
             nanobpmn_search::process_instance::process_instance_rows_page(
                 &source,
-                Some(&filter),
+                filter.as_ref(),
                 offset,
                 limit,
             )

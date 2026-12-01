@@ -670,6 +670,28 @@ impl ReadModel {
 
     // --- counts: sum across shards ---
 
+    /// Total process instances across every shard (`COUNT(*)` per shard).
+    pub fn instance_count(&self) -> usize {
+        self.shards.iter().map(|s| s.instance_count()).sum()
+    }
+
+    /// One newest-first page across every shard: each shard contributes at
+    /// most `offset + limit` rows via its indexed `key DESC LIMIT` query, so the
+    /// merge is bounded by `shards * (offset + limit)`, never the whole table.
+    pub fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
+        if let [only] = self.shards.as_slice() {
+            return only.newest_process_instances(offset, limit);
+        }
+        let window = offset.saturating_add(limit);
+        let mut all: Vec<ProcessInstanceRow> = self
+            .shards
+            .iter()
+            .flat_map(|s| s.newest_process_instances(0, window))
+            .collect();
+        all.sort_by_key(|r| std::cmp::Reverse(r.key));
+        all.into_iter().skip(offset).take(limit).collect()
+    }
+
     pub fn active_instance_count(&self) -> usize {
         self.shards.iter().map(|s| s.active_instance_count()).sum()
     }
@@ -839,6 +861,35 @@ mod tests {
             version: 0,
             parent_process_instance_key: Some(parent_pi),
             parent_element_instance_key: Some(parent_ei),
+        }
+    }
+
+    /// The bounded newest-first page merges shards exactly like a full
+    /// load-sort-slice would, for every offset/limit window.
+    #[test]
+    fn newest_process_instances_merges_shards_like_a_full_sort() {
+        let s0 = shard();
+        let s1 = shard();
+        for k in [1u64, 4, 5, 9] {
+            s0.export(&[&created(k)]).unwrap();
+        }
+        for k in [2u64, 3, 7, 8] {
+            s1.export(&[&created(k)]).unwrap();
+        }
+        let model = ReadModel::from_shards(vec![(0, s0), (1, s1)]);
+        assert_eq!(model.instance_count(), 8);
+        let mut all: Vec<u64> = model.process_instances().iter().map(|r| r.key).collect();
+        all.sort_by_key(|k| std::cmp::Reverse(*k));
+        for offset in 0..10 {
+            for limit in 0..10 {
+                let got: Vec<u64> = model
+                    .newest_process_instances(offset, limit)
+                    .iter()
+                    .map(|r| r.key)
+                    .collect();
+                let want: Vec<u64> = all.iter().copied().skip(offset).take(limit).collect();
+                assert_eq!(got, want, "offset {offset} limit {limit}");
+            }
         }
     }
 

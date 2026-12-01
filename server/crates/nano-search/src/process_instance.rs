@@ -71,12 +71,23 @@ fn matched_process_instances<'a, S: ReadSource + ?Sized>(
 /// for the pager. The console's instance list (`GET /console/api/instances`)
 /// uses this so it filters with exactly the `searchProcessInstances` algebra
 /// (#2169) — one filter implementation, no console-only predicate to drift.
+///
+/// With no filter there is no predicate to apply, so the page is pushed into
+/// the store (`key DESC LIMIT/OFFSET` over the primary-key index) and the total
+/// is a `COUNT(*)`: the unfiltered list (and the console's poll) stays bounded
+/// instead of loading every row. A filtered page scans via the shared matcher.
 pub fn process_instance_rows_page<S: ReadSource + ?Sized>(
     store: &S,
     filter: Option<&models::ProcessInstanceFilter>,
     offset: usize,
     limit: usize,
 ) -> (Vec<readstore::ProcessInstanceRow>, usize) {
+    if filter.is_none() {
+        return (
+            store.newest_process_instances(offset, limit),
+            store.instance_count(),
+        );
+    }
     let instances = store.process_instances();
     let mut page_keys: Vec<u64> = matched_process_instances(store, &instances, filter)
         .into_iter()
@@ -957,6 +968,23 @@ mod rows_page_tests {
     ) -> (Vec<Key>, usize) {
         let (rows, total) = process_instance_rows_page(store, f, offset, limit);
         (rows.iter().map(|r| r.key).collect(), total)
+    }
+
+    /// The unfiltered fast path (pushed into SQL) and the matcher scan with an
+    /// empty filter (which matches everything) must agree on every page.
+    #[test]
+    fn unfiltered_fast_path_matches_the_matcher_scan() {
+        let store = store_with(1..=7);
+        let empty = models::ProcessInstanceFilter::new();
+        for offset in 0..9 {
+            for limit in 0..9 {
+                assert_eq!(
+                    page(&store, None, offset, limit),
+                    page(&store, Some(&empty), offset, limit),
+                    "offset {offset} limit {limit}"
+                );
+            }
+        }
     }
 
     #[test]
