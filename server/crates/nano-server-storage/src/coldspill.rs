@@ -114,6 +114,12 @@ impl ColdIndex {
                 let id = (sub.message_name.clone(), sub.correlation_key.clone());
                 self.by_message.entry(id.clone()).or_default().insert(key);
                 facets.messages.push(id);
+            } else if sub.state == MessageSubscriptionState::Opening {
+                // #2178 review: a cross-partition catch parks its token here
+                // while the canonical subscription lives on the message
+                // partition. It is a wait (not a stranded suspect), but no
+                // local message routes to it, so it gets no routing entry.
+                blocking_wait |= !is_scope_trigger(&sub.kind);
             }
         }
         for sub in &snapshot.signal_subscriptions {
@@ -824,6 +830,58 @@ mod tests {
         assert_eq!(idx.by_signal.get("go").map(|s| s.len()), Some(1));
         assert_eq!(idx.by_timer.get(&7).map(|s| s.len()), Some(1));
         assert_eq!(idx.by_message.len(), 1);
+    }
+
+    /// #2178 review: a cross-partition message catch parks its token in an
+    /// instance-partition `Opening` subscription. That is a wait, so the
+    /// instance is not a stranded suspect, but no local message routes to it.
+    #[test]
+    fn cross_partition_opening_message_catch_is_a_wait_without_routing() {
+        let sub = |key: Key, kind| MessageSubscription {
+            key: key + 2,
+            instance_key: key,
+            element_instance_key: 0,
+            element_id: "m".into(),
+            message_name: "msg".into(),
+            correlation_key: "ck".into(),
+            state: MessageSubscriptionState::Opening,
+            kind,
+            correlated_message_keys: Default::default(),
+            awaiting_ack: None,
+            rescan_from: None,
+            resume_pending: false,
+            resume_generation: 0,
+            deferred: false,
+            last_answered_delivery: 0,
+        };
+        let idle = |key: Key| {
+            let mut snap = snapshot_with_job(key, key + 1, "w");
+            snap.jobs[0].state = JobState::Completed;
+            snap
+        };
+        let mut idx = ColdIndex::default();
+        let mut catch = idle(10);
+        catch
+            .message_subscriptions
+            .push(sub(10, MessageSubscriptionKind::IntermediateCatch));
+        idx.insert(&catch);
+        // An Opening event sub-process trigger is still not a wait.
+        let mut trigger = idle(20);
+        trigger.message_subscriptions.push(sub(
+            20,
+            MessageSubscriptionKind::EventSubProcess {
+                esp_element_id: "esp".into(),
+                interrupting: false,
+            },
+        ));
+        idx.insert(&trigger);
+        assert_eq!(idx.stranded_child_suspects(None, 10), (vec![20], None));
+        assert!(idx.by_message.is_empty());
+        for _ in 0..3 {
+            idx.remove(10);
+            idx.insert(&catch);
+            assert_eq!(idx.stranded_child_suspects(None, 10), (vec![20], None));
+        }
     }
 
     #[test]
