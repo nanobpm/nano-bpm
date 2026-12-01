@@ -4592,11 +4592,13 @@ mod read_channel_tests {
 
     #[test]
     fn get_operations_map_the_shared_lookup_onto_null_and_errors() {
-        // 404 ⇒ JSON `null` (absent or malformed form/resource key, absent agent
-        // instance); 400 ⇒ an error (malformed agent instance key).
+        // 404 ⇒ JSON `null` (absent form key, absent or malformed resource key,
+        // absent agent instance); 400 ⇒ an error (a non-numeric `formKey`, a
+        // spec `LongKey` the shared guard rejects as native REST does, #2102;
+        // a malformed agent instance key).
         let mut eng = TestEngine::new();
         assert_eq!(eng.get_form_by_key_json("999999").unwrap(), "null");
-        assert_eq!(eng.get_form_by_key_json("not-a-key").unwrap(), "null");
+        assert!(eng.get_form_by_key_json("not-a-key").is_err());
         assert_eq!(eng.get_resource_by_key_json("999999").unwrap(), "null");
         assert_eq!(eng.get_resource_by_key_json("x").unwrap(), "null");
         assert_eq!(eng.get_agent_instance_json("999999").unwrap(), "null");
