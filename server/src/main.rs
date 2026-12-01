@@ -12070,6 +12070,27 @@ impl ServerImpl {
             if hash_partition != 0 {
                 writers.push(self.partition_write_node(0));
             }
+            // A writer resolved to THIS node may be only the static-owner
+            // fallback of a leaderless Raft group: its local apply would then
+            // skip (`NotHere`) after the other partition buffered, answering
+            // 200 while one partition never saw the message (and a retry with
+            // the same messageId would 409). Require a confirmed local writer
+            // for every target before anything applies (#1943 review).
+            let mut targets = vec![hash_partition];
+            if hash_partition != 0 {
+                targets.push(0);
+            }
+            for &p in &targets {
+                if self.partition_write_node(p) == topology.node_id
+                    && !self.local_write_confirmed(p)
+                {
+                    tracing::warn!(
+                        "message buffering pre-flight: partition {p} has no elected leader; \
+                         not applying a buffered publication anywhere"
+                    );
+                    return Err(CorrelateError::SubscriptionOpenPending);
+                }
+            }
             let mut links = std::collections::BTreeMap::new();
             for &w in &writers {
                 if w == topology.node_id || links.contains_key(&w) {
@@ -13381,6 +13402,19 @@ impl ServerImpl {
             .and_then(|part| part.raft.metrics().borrow().current_leader)
             .and_then(|leader| u32::try_from(leader).ok())
             .unwrap_or_else(|| topology.owner_of(p))
+    }
+
+    /// Whether THIS node can provably write partition `p` right now: it leads
+    /// `p`'s Raft group, or (no Raft group hosted here) it is the static owner.
+    /// Unlike [`Self::partition_write_node`] this never accepts the
+    /// static-owner fallback of a leaderless group (#1943 review).
+    fn local_write_confirmed(&self, p: u64) -> bool {
+        let topology = self.engine.topology();
+        let leader = self
+            .raft
+            .get(p)
+            .map(|part| part.raft.metrics().borrow().current_leader);
+        local_write_confirmed_decision(leader, topology.owner_of(p), topology.node_id)
     }
 
     /// The node a routed-forward `attempt` addresses for partition `p` (#1582).
@@ -30037,6 +30071,21 @@ pub(crate) use nanobpmn_read_model::json_to_value;
 /// keeps a single source of truth with the projection.
 pub(crate) use nanobpmn_read_model::value_to_json;
 
+/// Pure decision behind `local_write_confirmed`: `hosted_leader` is `None` when
+/// no Raft group for the partition is hosted here (static ownership is then
+/// authoritative), else `Some(current_leader)`; a leaderless group
+/// (`Some(None)`) or one led elsewhere is never a confirmed local writer.
+fn local_write_confirmed_decision(
+    hosted_leader: Option<Option<u64>>,
+    static_owner: u32,
+    self_id: u32,
+) -> bool {
+    match hosted_leader {
+        None => static_owner == self_id,
+        Some(leader) => leader == Some(u64::from(self_id)),
+    }
+}
+
 /// The minted message key from a `CorrelateMessage`'s events: the heading
 /// [`Event::MessagePublished`] carries it. `None` when this node applied no
 /// local `CorrelateMessage` — it owns neither the correlation-key hash
@@ -38077,6 +38126,17 @@ mod clustered_startup_tests {
             n, 0,
             "partition 0 must not apply before the hash pre-flight"
         );
+    }
+
+    /// #1943 review: a leaderless Raft group this node statically owns must
+    /// not count as a confirmed local writer (the static-owner fallback).
+    #[test]
+    fn leaderless_partition_is_not_a_confirmed_local_writer() {
+        assert!(!local_write_confirmed_decision(Some(None), 1, 1));
+        assert!(!local_write_confirmed_decision(Some(Some(0)), 1, 1));
+        assert!(local_write_confirmed_decision(Some(Some(1)), 0, 1));
+        assert!(local_write_confirmed_decision(None, 1, 1));
+        assert!(!local_write_confirmed_decision(None, 0, 1));
     }
 
     /// #1943 review: when this gateway writes the hash partition but the
