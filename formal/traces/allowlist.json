@@ -1,11 +1,4 @@
 {
   "doc": "Known nano-vs-Zeebe trace divergences. Each entry: {scenario, issue: \"#N\", reason, ignoreRecords?, reorderRecords?, nanoTrace?}. A listed scenario that no longer diverges is STALE and fails engine-core/tests/zeebe_traces.rs — delete it. `ignoreRecords` (record-field matchers) narrows the entry: only matching records may differ; every other record of every step must still equal Zeebe. `reorderRecords` ({steps: [i..], match: [matchers]}) tolerates only the ORDER of matching records, only in the listed steps — they are still compared as a multiset. `nanoTrace` (#1521) pins the fingerprint of nano's divergent trace: any change in nano's behaviour on that scenario fails until re-reviewed and re-pinned; generated-budget (g-*) entries must carry it (or ignoreRecords).",
-  "entries": [
-    {
-      "scenario": "g-1",
-      "issue": "#1534",
-      "reason": "MI outputCollection not body-local (#1534) + #1518 outputElement nil seed",
-      "nanoTrace": "37765f12fb5ecfa0"
-    }
-  ]
+  "entries": []
 }
