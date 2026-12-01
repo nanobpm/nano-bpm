@@ -45912,6 +45912,136 @@ mod clustered_startup_tests {
         }
     }
 
+    /// #2159: every user-task mutation (assign / complete / unassign /
+    /// update) and the ad-hoc activate endpoint surfaces an UNAVAILABLE
+    /// rejection from the owning partition as HTTP 503 with the canonical
+    /// `UNAVAILABLE` title (never a 500, never title drift), on BOTH the
+    /// direct path (the request lands on the owner) and the forwarded path (a
+    /// non-owner forwards to the owner and maps the peer's 503 back).
+    ///
+    /// The owner is put into a hand-off completion-pause, whose local apply
+    /// returns `(503, ..)` — the same `apply_partition_command` arm an engine
+    /// `EngineError::InstanceUnavailable` rejection reaches via
+    /// `engine_error_status` (pinned in `engine_error_status` tests).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn user_task_and_ad_hoc_handlers_map_unavailable_to_503_direct_and_forwarded() {
+        let (node0, node1, node2, mut handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+        let nodes = [&node0, &node1, &node2];
+        let partition = 0u64;
+        let leader_idx = nodes
+            .iter()
+            .position(|n| {
+                n.raft_registry()
+                    .get(partition)
+                    .and_then(|part| part.raft.metrics().borrow().current_leader)
+                    == Some(n.engine.topology().node_id as u64)
+            })
+            .expect("partition 0 has an elected leader");
+        let leader = nodes[leader_idx];
+        let follower = nodes[(leader_idx + 1) % nodes.len()];
+        assert!(
+            follower.route_by_leader(nanobpmn_engine_core::compose_key(partition, 1)).is_some(),
+            "the follower forwards partition-0 keys to the leader"
+        );
+
+        // Generous deadline: lifted explicitly by `release_handoff_lease`
+        // below, so the test never waits on it (see the #1306 sibling test).
+        let generous = std::time::Duration::from_secs(60);
+        leader.set_handoff_catchup_ceiling_for_test(generous);
+        leader.set_handoff_write_pause_for_test(generous);
+        assert!(leader.acquire_handoff_lease(partition));
+        assert!(leader.handoff_completion_paused(partition));
+
+        let key = nanobpmn_engine_core::compose_key(partition, 1).to_string();
+        let unavailable = ProblemKind::Unavailable.title();
+
+        for (path, server) in [("direct", leader), ("forwarded", follower)] {
+            use apis::{ad_hoc_sub_process as ah, user_task as ut};
+
+            let r = server
+                .assign_user_task_impl(
+                    &models::AssignUserTaskPathParams { user_task_key: key.clone() },
+                    &models::UserTaskAssignmentRequest {
+                        assignee: "alice".into(),
+                        allow_override: None,
+                        action: None,
+                    },
+                )
+                .await
+                .expect("assign handler");
+            match r {
+                ut::AssignUserTaskResponse::Status503_TheServiceIsCurrentlyUnavailable(p) => {
+                    assert_eq!((p.status, p.title.as_str()), (503, unavailable), "{path} assign");
+                }
+                other => panic!("{path} assign: expected 503, got {other:?}"),
+            }
+
+            let r = server
+                .complete_user_task_impl(
+                    &models::CompleteUserTaskPathParams { user_task_key: key.clone() },
+                    &None,
+                )
+                .await
+                .expect("complete handler");
+            match r {
+                ut::CompleteUserTaskResponse::Status503_TheServiceIsCurrentlyUnavailable(p) => {
+                    assert_eq!((p.status, p.title.as_str()), (503, unavailable), "{path} complete");
+                }
+                other => panic!("{path} complete: expected 503, got {other:?}"),
+            }
+
+            let r = server
+                .unassign_user_task_impl(&models::UnassignUserTaskPathParams {
+                    user_task_key: key.clone(),
+                })
+                .await
+                .expect("unassign handler");
+            match r {
+                ut::UnassignUserTaskResponse::Status503_TheServiceIsCurrentlyUnavailable(p) => {
+                    assert_eq!((p.status, p.title.as_str()), (503, unavailable), "{path} unassign");
+                }
+                other => panic!("{path} unassign: expected 503, got {other:?}"),
+            }
+
+            let r = server
+                .update_user_task_impl(
+                    &models::UpdateUserTaskPathParams { user_task_key: key.clone() },
+                    &None,
+                )
+                .await
+                .expect("update handler");
+            match r {
+                ut::UpdateUserTaskResponse::Status503_TheServiceIsCurrentlyUnavailable(p) => {
+                    assert_eq!((p.status, p.title.as_str()), (503, unavailable), "{path} update");
+                }
+                other => panic!("{path} update: expected 503, got {other:?}"),
+            }
+
+            let r = server
+                .activate_ad_hoc_sub_process_activities_impl(
+                    &models::ActivateAdHocSubProcessActivitiesPathParams {
+                        ad_hoc_sub_process_instance_key: key.clone(),
+                    },
+                    &models::AdHocSubProcessActivateActivitiesInstruction::new(vec![
+                        models::AdHocSubProcessActivateActivityReference::new("toolA".into()),
+                    ]),
+                )
+                .await
+                .expect("ad-hoc handler");
+            match r {
+                ah::ActivateAdHocSubProcessActivitiesResponse::Status503_TheServiceIsCurrentlyUnavailable(p) => {
+                    assert_eq!((p.status, p.title.as_str()), (503, unavailable), "{path} ad-hoc");
+                }
+                other => panic!("{path} ad-hoc: expected 503, got {other:?}"),
+            }
+        }
+
+        leader.release_handoff_lease(partition);
+        for h in handles.drain(..) {
+            h.abort();
+        }
+    }
+
     #[tokio::test]
     async fn topology_reports_every_node_and_its_partitions() {
         // A 2-node, 4-partition cluster: ownership is p % num_nodes, so node 0
