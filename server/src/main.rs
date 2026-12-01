@@ -765,7 +765,7 @@ impl ServerImpl {
         };
         let link = self.peer_link(node).await?;
         match link.apply_cluster_variable(p, command).await {
-            Ok(r) if r.status == 200 => serde_json::from_value(r.body.unwrap_or_default())
+            Ok(r) if r.status == 200 => decode_peer_body(r.body.unwrap_or_default())
                 .map_err(|e| (502, format!("malformed cluster-variable reply: {e}"))),
             Ok(r) => Err((r.status, peer_detail(&r))),
             Err(e) => Err((503, e.to_string())),
@@ -11511,7 +11511,7 @@ impl ServerImpl {
                 .forward_get(node, crate::falcon::ReadKind::ProcessInstance, key)
                 .await;
             return Ok(match (status, body) {
-                (200, Some(b)) => match serde_json::from_value(b) {
+                (200, Some(b)) => match decode_peer_body(b) {
                     Ok(r) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(r),
                     Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Peer error", 500, e.to_string()),
@@ -14694,8 +14694,7 @@ impl ServerImpl {
                     crate::falcon::record_peer_backlog(node, backlog);
                 }
                 let jobs_val = body.get("jobs").cloned().unwrap_or(body);
-                serde_json::from_value::<Vec<models::ActivatedJobResult>>(jobs_val)
-                    .unwrap_or_default()
+                decode_peer_vec::<models::ActivatedJobResult>(jobs_val).unwrap_or_default()
             }
             _ => Vec::new(),
         }
@@ -14994,9 +14993,10 @@ impl ServerImpl {
         };
         match res {
             Ok(r) if is_ok_status(r.status) => {
-                match r.body.and_then(|b| {
-                    serde_json::from_value::<models::CreateProcessInstanceResult>(b).ok()
-                }) {
+                match r
+                    .body
+                    .and_then(|b| decode_peer_body::<models::CreateProcessInstanceResult>(b).ok())
+                {
                     Some(result) => ForwardCreateOutcome::Created(result),
                     None => ForwardCreateOutcome::Error(
                         500,
@@ -15234,7 +15234,7 @@ impl ServerImpl {
             match res {
                 Ok(r) if is_ok_status(r.status) => {
                     return match r.body.and_then(|b| {
-                        serde_json::from_value::<models::CreateProcessInstanceResult>(b).ok()
+                        decode_peer_body::<models::CreateProcessInstanceResult>(b).ok()
                     }) {
                         Some(result) => Resp::Status200_TheProcessInstanceWasCreated(result),
                         None => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
@@ -15548,7 +15548,7 @@ impl ServerImpl {
                 .forward_get(node, crate::falcon::ReadKind::Incident, key)
                 .await;
             return Ok(match (status, body) {
-                (200, Some(b)) => match serde_json::from_value(b) {
+                (200, Some(b)) => match decode_peer_body(b) {
                     Ok(r) => Resp::Status200_TheIncidentIsSuccessfullyReturned(r),
                     Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Peer error", 500, e.to_string()),
@@ -17373,7 +17373,7 @@ impl ServerImpl {
                 .forward_get(node, crate::falcon::ReadKind::ElementInstance, key)
                 .await;
             return Ok(match (status, body) {
-                (200, Some(b)) => match serde_json::from_value(b) {
+                (200, Some(b)) => match decode_peer_body(b) {
                     Ok(r) => Resp::Status200_TheElementInstanceIsSuccessfullyReturned(r),
                     Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Peer error", 500, e.to_string()),
@@ -18363,7 +18363,7 @@ impl ServerImpl {
                         .forward_get(node, crate::falcon::ReadKind::UserTask, user_task_key)
                         .await;
                     return Ok(match (status, body) {
-                        (200, Some(b)) => match serde_json::from_value(b) {
+                        (200, Some(b)) => match decode_peer_body(b) {
                             Ok(r) => Resp::Status200_TheUserTaskIsSuccessfullyReturned(r),
                             Err(e) => {
                                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
@@ -18430,8 +18430,7 @@ impl ServerImpl {
                         .forward_get(node, crate::falcon::ReadKind::UserTask, user_task_key)
                         .await;
                     match (status, body) {
-                        (200, Some(b)) => match serde_json::from_value::<models::UserTaskResult>(b)
-                        {
+                        (200, Some(b)) => match decode_peer_body::<models::UserTaskResult>(b) {
                             Ok(r) => match r.form_key {
                                 types::Nullable::Present(fk) => match fk.0.parse::<u64>() {
                                     Ok(k) => Some(k),
@@ -18843,7 +18842,7 @@ impl ServerImpl {
                         .forward_get(node, crate::falcon::ReadKind::Variable, key)
                         .await;
                     return Ok(match (status, body) {
-                        (200, Some(b)) => match serde_json::from_value(b) {
+                        (200, Some(b)) => match decode_peer_body(b) {
                             Ok(r) => Resp::Status200_TheVariableIsSuccessfullyReturned(r),
                             Err(e) => {
                                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
@@ -29352,6 +29351,50 @@ fn wire_variables(
 /// by-key handlers reply `204`; both mean the command applied.
 fn is_ok_status(status: u16) -> bool {
     status == 200 || status == 204
+}
+
+/// Decodes a peer's response body into a typed REST model, tolerating fields
+/// the peer's build predates. During a rolling upgrade a peer on the previous
+/// release answers with the shape of ITS spec: a field this build's spec has
+/// since made required (e.g. the nullable `storageOrdinal`, Camunda 8.11) is
+/// simply absent, and a strict decode turned every forwarded read into a 500
+/// (#2177 upgrade harness). An absent top-level field is read as `null` — the
+/// "unknown" the old peer could not report. A non-nullable field still fails to
+/// decode (null is rejected), so this never invents a value. Every peer-body
+/// decode goes through here so the tolerance cannot drift between sites.
+fn decode_peer_body<T: serde::de::DeserializeOwned>(
+    mut body: serde_json::Value,
+) -> Result<T, serde_json::Error> {
+    // Bounded: each pass fills one previously-absent field, or stops.
+    for _ in 0..64 {
+        match serde_json::from_value::<T>(body.clone()) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let msg = e.to_string();
+                let missing = msg
+                    .strip_prefix("missing field `")
+                    .and_then(|rest| rest.split_once('`'))
+                    .map(|(name, _)| name.to_string());
+                match (missing, body.as_object_mut()) {
+                    (Some(name), Some(obj)) if !obj.contains_key(&name) => {
+                        obj.insert(name, serde_json::Value::Null);
+                    }
+                    _ => return Err(e),
+                }
+            }
+        }
+    }
+    serde_json::from_value::<T>(body)
+}
+
+/// [`decode_peer_body`] over a JSON array of peer results (element-wise).
+fn decode_peer_vec<T: serde::de::DeserializeOwned>(
+    body: serde_json::Value,
+) -> Result<Vec<T>, serde_json::Error> {
+    match body {
+        serde_json::Value::Array(items) => items.into_iter().map(decode_peer_body).collect(),
+        other => serde_json::from_value(other),
+    }
 }
 
 /// Extracts a human-readable detail from a peer's error `CommandResult` body
@@ -60699,6 +60742,65 @@ mod adhoc_result_mapping_tests {
         assert!(mapped.completion_condition_fulfilled);
         assert!(!mapped.cancel_remaining_instances);
         assert!(!mapped.is_empty());
+    }
+}
+
+/// #2177 upgrade harness: a previous-release peer answers forwarded reads in
+/// the shape of ITS spec, without fields this build's spec has since made
+/// required (the nullable `storageOrdinal`). Peer-body decoding must accept
+/// that shape (absent → null) and must still reject a missing non-nullable field.
+#[cfg(test)]
+mod peer_body_decode_tests {
+    use super::*;
+
+    /// A `ProcessInstanceResult` exactly as a pre-8.11-spec peer serializes it.
+    fn old_peer_process_instance() -> serde_json::Value {
+        serde_json::json!({
+            "processDefinitionId": "demo",
+            "processDefinitionName": null,
+            "processDefinitionVersion": 1,
+            "processDefinitionVersionTag": null,
+            "startDate": "2026-12-01T00:00:00Z",
+            "endDate": null,
+            "state": "ACTIVE",
+            "suspendedDate": null,
+            "hasIncident": false,
+            "tenantId": "<default>",
+            "processInstanceKey": "2251799813685249",
+            "processDefinitionKey": "1",
+            "parentProcessInstanceKey": null,
+            "parentElementInstanceKey": null,
+            "rootProcessInstanceKey": null,
+            "tags": [],
+            "businessId": null
+        })
+    }
+
+    #[test]
+    fn old_peer_body_without_a_newly_required_nullable_field_decodes() {
+        // The strict decode is what turned forwarded reads into 500s.
+        assert!(
+            serde_json::from_value::<models::ProcessInstanceResult>(old_peer_process_instance())
+                .is_err()
+        );
+        let r: models::ProcessInstanceResult =
+            decode_peer_body(old_peer_process_instance()).expect("old peer shape decodes");
+        assert!(matches!(r.storage_ordinal, types::Nullable::Null));
+        let v: Vec<models::ProcessInstanceResult> =
+            decode_peer_vec(serde_json::Value::Array(vec![
+                old_peer_process_instance(),
+                old_peer_process_instance(),
+            ]))
+            .expect("old peer array decodes");
+        assert_eq!(v.len(), 2);
+    }
+
+    #[test]
+    fn a_missing_non_nullable_field_is_still_rejected() {
+        let mut body = old_peer_process_instance();
+        body.as_object_mut()
+            .map(|o| o.remove("processDefinitionId"));
+        assert!(decode_peer_body::<models::ProcessInstanceResult>(body).is_err());
     }
 }
 
