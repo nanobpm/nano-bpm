@@ -253,7 +253,7 @@
           }
         ],
         "unbalanced": {
-          "reason": "#2118: a child whose call activity propagates its variables (or has output mappings) now journals its output as CallReleaseOutputsRetained just before it completes, so the stranded-completion repair can release the parent with the child's real output even after the completed child is evicted. The previous release journals no such record, so head's event has no prev counterpart. The scenario runs after key-shifting scenarios, so its keys are re-minted."
+          "reason": "#2118: a child whose parent is parked on its call activity now journals a release record (with its output when the call propagates its variables or has output mappings) as CallReleaseOutputsRetained just before it completes, so the stranded-completion repair can release the parent with the child's real output even after the completed child is evicted. The previous release journals no such record, so head's event has no prev counterpart. The scenario runs after key-shifting scenarios, so its keys are re-minted."
         }
       },
       "introduced_in": "v0.16.0",

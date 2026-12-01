@@ -1873,8 +1873,9 @@ pub enum Event {
     /// A completing call-activity child's output was retained for its
     /// parent's release (#2118). Written just before the child's
     /// `ProcessInstanceCompleted` (which drops the child's variables, ADR
-    /// 0012), only when the parent's call activity consumes the child's
-    /// output (variable propagation or output mappings). The record is the
+    /// 0012), whenever the parent is parked on its call activity; the
+    /// variables are empty unless that call consumes the child's output
+    /// (variable propagation or output mappings). The record is the
     /// durable, replicated source a lost release is replayed from: it
     /// survives the child's eviction and every replica holds it at the same
     /// log index. It is consumed when the call-activity element instance

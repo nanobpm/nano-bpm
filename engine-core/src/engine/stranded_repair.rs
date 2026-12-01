@@ -120,45 +120,37 @@ impl Engine {
     }
 
     /// The parent release a legacy-shaped recovery entry naming the completed
-    /// child `child_key` stands for (#2118), derived only from state every
-    /// replica holds identically — never from cache residency. The
-    /// `(parent, call activity)` pair comes from the child's resident shell
-    /// or, once that shell is evicted, from its durably retained release
-    /// record; the decision reads only parent-side facts; and the released
-    /// output is the retained record's, or none when no record was retained.
+    /// child `child_key` stands for (#2118): a pure function of replicated
+    /// journal state. The `(parent, call activity)` pair and the released
+    /// output come ONLY from the child's durably retained release record
+    /// (`CallReleaseOutputsRetained`, written at every child completion whose
+    /// parent is parked on its call activity), never from whether the child
+    /// or the parent shell happens to be cached on this replica. A child
+    /// with no record — cancelled, never completed, or already released —
+    /// yields no repair on every replica alike.
     ///
     /// `by_child` is a lazily built `child instance key -> call activity`
     /// view of the retained releases, shared across one entry's keys, so an
-    /// entry naming `N` evicted children costs `O(R + N log R)` rather than
-    /// a linear scan of all `R` releases per child.
+    /// entry naming `N` children costs `O(R + N log R)` rather than a linear
+    /// scan of all `R` releases per child.
     pub(super) fn legacy_call_release_step(
         &self,
         child_key: Key,
         by_child: &mut Option<std::collections::BTreeMap<Key, Key>>,
     ) -> Option<Step> {
-        let (parent, call_eik) = match self.state.instances.get(&child_key) {
-            Some(child) => {
-                if child.state != ProcessInstanceState::Completed {
-                    return None;
-                }
-                (
-                    child.parent_process_instance_key?,
-                    child.parent_element_instance_key?,
-                )
-            }
-            None => {
-                let index = by_child.get_or_insert_with(|| {
-                    self.state
-                        .pending_call_releases
-                        .iter()
-                        .map(|(eik, r)| (r.child_instance_key, *eik))
-                        .collect()
-                });
-                let call_eik = *index.get(&child_key)?;
-                let record = self.state.pending_call_releases.get(&call_eik)?;
-                (record.parent_instance_key, call_eik)
-            }
-        };
+        let index = by_child.get_or_insert_with(|| {
+            self.state
+                .pending_call_releases
+                .iter()
+                .map(|(eik, r)| (r.child_instance_key, *eik))
+                .collect()
+        });
+        let call_eik = *index.get(&child_key)?;
+        let record = self.state.pending_call_releases.get(&call_eik)?;
+        if record.child_instance_key != child_key {
+            return None;
+        }
+        let parent = record.parent_instance_key;
         if !self.parent_call_release_allowed(parent, call_eik) {
             return None;
         }
@@ -169,18 +161,11 @@ impl Engine {
             .active
             .get(&call_eik)?
             .clone();
-        let child_variables = self
-            .state
-            .pending_call_releases
-            .get(&call_eik)
-            .filter(|r| r.parent_instance_key == parent && r.child_instance_key == child_key)
-            .map(|r| r.variables.clone())
-            .unwrap_or_default();
         Some(Step::CompleteCallActivity {
             instance_key: parent,
             element_instance_key: call_eik,
             element_id,
-            child_variables,
+            child_variables: record.variables.clone(),
         })
     }
 

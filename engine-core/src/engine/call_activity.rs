@@ -38,24 +38,29 @@ impl Engine {
     }
 
     /// The durable record of a completing child's output for its parent's
-    /// release (#2118), or `None` when nothing needs retaining: the child has
-    /// no parent parked on its call activity, or that call activity consumes
-    /// none of the child's output (a lost release of such a call is replayed
-    /// with no child variables). Must be read before `ProcessInstanceCompleted`
+    /// release (#2118), or `None` when the child has no parent parked on its
+    /// call activity. A call activity that consumes none of the child's output
+    /// retains an empty record. Must be read before `ProcessInstanceCompleted`
     /// drops the child's variables.
     pub(super) fn call_release_retained_event(&self, child_instance_key: Key) -> Option<Event> {
         let child = self.state.instances.get(&child_instance_key)?;
         let parent = child.parent_process_instance_key?;
         let call_eik = child.parent_element_instance_key?;
         let element_id = self.state.instances.get(&parent)?.active.get(&call_eik)?;
-        if !self.call_consumes_child_output(parent, element_id) {
-            return None;
-        }
+        // Always retained while the parent is parked, so a legacy-shaped
+        // repair resolves from this record alone, never from whether the
+        // child shell is still cached (#2118). A call that consumes none of
+        // the child's output retains no variables.
+        let variables = if self.call_consumes_child_output(parent, element_id) {
+            (*child.variables).clone()
+        } else {
+            Default::default()
+        };
         Some(Event::CallReleaseOutputsRetained {
             instance_key: parent,
             call_element_instance_key: call_eik,
             child_instance_key,
-            variables: (*child.variables).clone(),
+            variables,
         })
     }
 

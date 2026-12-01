@@ -129,9 +129,12 @@ single v0.16.0 boundary: no rolling upgrade across it, and no capability latch.
 
 Call this out in the release notes of the v0.16.0 upgrade boundary
 (https://github.com/nanobpm/nano-bpm/issues/2118). A call-activity child whose
-call activity consumes its output (child-variable propagation or output
-mappings) now journals the additive `Event::CallReleaseOutputsRetained` just
-before its `ProcessInstanceCompleted`. The record holds the child's variables
+parent is parked on its call activity now journals the additive
+`Event::CallReleaseOutputsRetained` just before its `ProcessInstanceCompleted`
+(with the child's variables when the call consumes them through
+child-variable propagation or output mappings, empty otherwise). A repair
+resolves a lost release from this record alone, never from whether the child
+or parent shell is cached on a replica. The record holds the child's variables
 until the parent's call activity consumes them, so the stranded-completion net
 can release a parent with the child's real output, independent of the
 completed child's shell. The ad-hoc tool bridge journals the additive

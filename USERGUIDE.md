@@ -723,9 +723,11 @@ The automatic repair of call-activity children stuck at their end event
   its end event, its variables are retained (also when an older binary evicted
   the instance to cold storage before the upgrade), and the repair releases
   the parent with the child's output, exactly as the lost completion would
-  have. Since #2118, a child whose call activity propagates child variables
-  or has output mappings journals its output (`CallReleaseOutputsRetained`)
-  just before it completes. If the release is then lost, the repair releases
+  have. Since #2118, every child whose parent is parked on its call activity
+  journals a release record (`CallReleaseOutputsRetained`, carrying its
+  output when the call propagates child variables or has output mappings)
+  just before it completes, and the repair derives the release from that
+  record alone, identically on every replica. If the release is then lost, the repair releases
   the parent with that retained output, even on a replica that has already
   evicted the completed child. A child that completed under an older binary
   has no retained output and its variables are gone. For such a child, the

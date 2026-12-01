@@ -3008,9 +3008,8 @@ impl Journal {
             } => {
                 let mut keys = Vec::new();
                 let parents = call_releases.iter().map(|(parent, _)| *parent);
-                // #2118 review: a legacy-named child that was evicted on this
-                // replica is resolved through its retained release record, so
-                // its parent's variables must be prepared too.
+                // #2118: a legacy-named child is resolved through its retained
+                // release record, so its parent's variables are prepared too.
                 let retained = self.retained_release_parents(instance_keys);
                 let starts: Vec<Key> = instance_keys
                     .iter()
@@ -3072,25 +3071,20 @@ impl Journal {
         Ok(())
     }
 
-    /// Parents of named children that are no longer instances on this
-    /// replica but still have a retained call-release record (#2118): the
-    /// legacy recovery path resolves those through the record, so command
-    /// preparation must reach the same parent a child-retaining replica
-    /// reaches through the child's parent link.
+    /// Parents of named children that carry a retained call-release record
+    /// (#2118): the legacy recovery path resolves every named child through
+    /// that record alone, so command preparation pages in the same parents
+    /// on every replica — never filtered by whether the child is cached here.
     fn retained_release_parents(&self, instance_keys: &[Key]) -> Vec<Key> {
-        let state = self.engine.state();
-        let evicted: BTreeSet<Key> = instance_keys
-            .iter()
-            .copied()
-            .filter(|k| !state.instances.contains_key(k))
-            .collect();
-        if evicted.is_empty() {
+        if instance_keys.is_empty() {
             return Vec::new();
         }
-        state
+        let named: BTreeSet<Key> = instance_keys.iter().copied().collect();
+        self.engine
+            .state()
             .pending_call_releases
             .values()
-            .filter(|r| evicted.contains(&r.child_instance_key))
+            .filter(|r| named.contains(&r.child_instance_key))
             .map(|r| r.parent_instance_key)
             .collect()
     }
@@ -3265,9 +3259,9 @@ impl Journal {
             // included) in, so the parent-side re-check reads the same state
             // on every replica whatever its residency.
             let mut released: Vec<Key> = call_releases.iter().map(|(parent, _)| *parent).collect();
-            // #2118 review: a legacy-named child evicted on this replica is
-            // released through its retained record; page that parent (and
-            // its tree) in exactly like a leader-named one.
+            // #2118: a legacy-named child is released through its retained
+            // record; page that parent (and its tree) in exactly like a
+            // leader-named one.
             released.extend(self.retained_release_parents(instance_keys));
             for parent in &released {
                 if let Some(key) = self.rehydrate_ancestor_chain(Some(*parent)) {
@@ -8079,6 +8073,9 @@ mod tests {
             .position(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == leaf))
             .unwrap();
         log.extend(tail.into_iter().take(cut + 1));
+        // A pre-#2118 journal: no retained release record, so the completed
+        // leaf's shell is the release's only evidence (the pin under test).
+        log.retain(|e| !matches!(e, Event::CallReleaseOutputsRetained { .. }));
 
         // #2145: the LEADER decides once, from its own all-resident state;
         // every replica below applies that one logged entry.

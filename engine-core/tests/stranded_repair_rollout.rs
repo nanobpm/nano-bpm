@@ -264,12 +264,12 @@ fn repair_is_independent_of_eviction_after_it() {
     }
 }
 
-/// The completed child of a still-parked parent is the only record of the
-/// lost release: no eviction path may drop it (or spill its parent) until
+/// In a pre-#2118 journal (no retained release record) the completed child
+/// of a still-parked parent is the only record of the lost release: no eviction path may drop it (or spill its parent) until
 /// the parent's call activity is released.
 #[test]
 fn a_completed_child_awaiting_release_survives_every_eviction_path() {
-    let h = history(Cut::ChildCompletedParentParked, false);
+    let h = legacy(history(Cut::ChildCompletedParentParked, false));
     let mut engine = replica(&h);
     assert!(!engine.evict_instance(h.child));
     assert_eq!(engine.evict_instances(&[h.child]), 0);
@@ -291,7 +291,7 @@ fn a_completed_child_awaiting_release_survives_every_eviction_path() {
 /// (#2145 review).
 #[test]
 fn a_completed_child_survives_eviction_while_its_parent_is_suspended() {
-    let h = history(Cut::ChildCompletedParentParked, false);
+    let h = legacy(history(Cut::ChildCompletedParentParked, false));
     let mut engine = replica(&h);
     engine
         .apply_command(Command::suspend_instance(h.parent))
@@ -312,7 +312,7 @@ fn a_completed_child_survives_eviction_while_its_parent_is_suspended() {
 /// every cold-aware eviction path must keep the completed child (#2145 review).
 #[test]
 fn a_completed_child_of_a_cold_parent_survives_every_cold_aware_eviction() {
-    let h = history(Cut::ChildCompletedParentParked, false);
+    let h = legacy(history(Cut::ChildCompletedParentParked, false));
     let mut engine = replica(&h);
     let parent = engine
         .snapshot_instance_unpinned(h.parent)
@@ -321,9 +321,11 @@ fn a_completed_child_of_a_cold_parent_survives_every_cold_aware_eviction() {
     assert_eq!(engine.evict_completed_with(&cold), 0);
     assert_eq!(engine.evict_instances_with(&[h.child], &cold), 0);
     assert!(engine.retire_instances_with(&[h.child], &cold).is_empty());
-    assert!(engine
-        .retire_below_with(Key::MAX, usize::MAX, &cold)
-        .is_empty());
+    assert!(
+        engine
+            .retire_below_with(Key::MAX, usize::MAX, &cold)
+            .is_empty()
+    );
     // The parent comes back; the lost release is still repairable.
     engine.rehydrate_instance(parent);
     assert_eq!(engine.stranded_completion_candidates(), vec![h.child]);
@@ -397,11 +399,7 @@ fn repair_output_matches_the_healthy_run_in_legacy_vocabulary() {
         }
         // The output the release overwrites (`result`) and everything else
         // ends up exactly as the never-stranded run left it.
-        assert_eq!(
-            state_json(&repaired),
-            state_json(&healthy),
-            "{cut:?}"
-        );
+        assert_eq!(state_json(&repaired), state_json(&healthy), "{cut:?}");
     }
 }
 
@@ -523,11 +521,7 @@ fn a_legacy_shaped_entry_releases_the_parent_as_the_previous_release_did() {
         let mut current = replica(&h);
         let c = repair_command(&mut current);
         current.apply_command_at(c, 3_000).unwrap();
-        assert_eq!(
-            state_json(&legacy_applied),
-            state_json(&current),
-            "{cut:?}"
-        );
+        assert_eq!(state_json(&legacy_applied), state_json(&current), "{cut:?}");
     }
 }
 
@@ -562,7 +556,7 @@ fn a_release_named_both_ways_uses_the_retained_output_in_every_layout() {
     for evict in [false, true] {
         let mut engine = replica(&h);
         let eik = call_eik(&engine, h.child);
-            if evict {
+        if evict {
             force_eviction(&mut engine);
             assert!(engine.instance(h.child).is_none());
         }
@@ -593,9 +587,11 @@ fn a_retained_release_parent_is_never_a_spill_candidate() {
     let mut engine = replica(&h);
     engine.evict_completed();
     assert!(engine.instance(h.child).is_none());
-    assert!(!engine
-        .cold_spillable_instances(usize::MAX)
-        .contains(&h.parent));
+    assert!(
+        !engine
+            .cold_spillable_instances(usize::MAX)
+            .contains(&h.parent)
+    );
     assert!(engine.snapshot_instance(h.parent).is_none());
 }
 
@@ -633,9 +629,19 @@ fn replica_in(h: &History, layout: Layout) -> (Engine, Vec<String>) {
     );
     if evict_child && engine.evict_instance_unpinned(h.child) {
         engine = runner::load_snapshot(&runner::save_snapshot(&engine).unwrap()).unwrap();
-        // The release evidence is really gone from this replica.
         assert!(engine.instance(h.child).is_none(), "{layout:?}");
-        assert!(engine.stranded_completion_command().is_none(), "{layout:?}");
+        // #2118: the shell is gone, but a retained release record (journaled
+        // at completion) still carries the release; without one the
+        // evidence is really gone from this replica.
+        let retained = h
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::CallReleaseOutputsRetained { .. }));
+        assert_eq!(
+            engine.stranded_completion_command().is_some(),
+            retained && h.events.iter().any(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == h.child)),
+            "{layout:?}"
+        );
     }
     let spill: &[Key] = match layout {
         Layout::ChildCold => &[h.child],
@@ -712,14 +718,12 @@ const EVERY_LAYOUT: &[Layout] = &[
     Layout::ChildEvictedParentCold,
 ];
 
-const SCENARIOS: &[Scenario] = &[
-    Scenario {
-        name: "eviction before repair",
-        log: eviction_before_repair_log,
-        layouts: EVERY_LAYOUT,
-        expected: |_, propagate| consumed_output(propagate),
-    },
-];
+const SCENARIOS: &[Scenario] = &[Scenario {
+    name: "eviction before repair",
+    log: eviction_before_repair_log,
+    layouts: EVERY_LAYOUT,
+    expected: |_, propagate| consumed_output(propagate),
+}];
 
 /// One replica's run: built in `layout`, then RECOVERED (a snapshot restart
 /// of the binary that wrote the layout, its cold tier retained on disk across
@@ -845,13 +849,11 @@ fn a_legacy_shaped_entry_releases_identically_resident_or_evicted() {
                 let mut engine = replica(&h);
                 if evict {
                     force_eviction(&mut engine);
-                    // Only a retained release frees the child's shell; with
-                    // nothing retained the shell is the release's sole
-                    // record and stays pinned.
-                    assert_eq!(
+                    // The retained release record frees the child's shell
+                    // whether or not the call consumes its output.
+                    assert!(
                         engine.instance(h.child).is_none(),
-                        propagate,
-                        "propagate={propagate}: unexpected residency"
+                        "propagate={propagate}: child shell still pinned"
                     );
                 }
                 let json = serde_json::json!({
@@ -870,6 +872,106 @@ fn a_legacy_shaped_entry_releases_identically_resident_or_evicted() {
                 outputs[0], outputs[1],
                 "propagate={propagate}: replicas diverge"
             );
+        }
+    }
+}
+
+/// The child's fate before a legacy-shaped repair names it.
+#[derive(Clone, Copy, Debug)]
+enum ChildFate {
+    /// Cancelled while the parent was parked on its call activity.
+    Cancelled,
+    /// Completed, release lost, with output the call consumes.
+    CompletedConsumed,
+    /// Completed, release lost, with output the call ignores.
+    CompletedIgnored,
+}
+
+fn fate_history(fate: ChildFate) -> History {
+    match fate {
+        ChildFate::CompletedConsumed => history(Cut::ChildCompletedParentParked, true),
+        ChildFate::CompletedIgnored => history(Cut::ChildCompletedParentParked, false),
+        ChildFate::Cancelled => {
+            let mut h = history(Cut::ChildOnEndEvent, true);
+            // Rewind to before the child's job completed, then cancel it.
+            let mut engine = Engine::new();
+            let job_done = h
+                .events
+                .iter()
+                .position(|e| matches!(e, Event::JobCompleted { .. }))
+                .unwrap();
+            h.events.truncate(job_done);
+            engine.apply_replayed_events(h.events.clone());
+            let cancel = engine
+                .apply_command_at(Command::cancel_instance(h.child), 2_000)
+                .unwrap();
+            h.events.extend(cancel);
+            h
+        }
+    }
+}
+
+/// #2118 (operator review): repair events are a pure function of replicated
+/// journal state. A legacy-shaped repair naming the child — after it was
+/// cancelled, or completed with its release lost — emits byte-identical
+/// events on every replica whatever its cache layout:
+/// child {resident, evicted} x parent {resident, evicted (cold, paged back
+/// in by the host before the command, as the journal does)}.
+#[test]
+fn legacy_repair_events_are_identical_across_child_and_parent_residency() {
+    for fate in [
+        ChildFate::Cancelled,
+        ChildFate::CompletedConsumed,
+        ChildFate::CompletedIgnored,
+    ] {
+        let h = fate_history(fate);
+        let mut reference: Option<(Vec<Event>, serde_json::Value)> = None;
+        for evict_child in [false, true] {
+            for evict_parent in [false, true] {
+                let mut engine = replica(&h);
+                if evict_child {
+                    assert!(
+                        engine.evict_instance_unpinned(h.child),
+                        "{fate:?}: child evictable"
+                    );
+                }
+                if evict_parent {
+                    if let Some(cold) = engine.snapshot_instance_unpinned(h.parent) {
+                        assert!(engine.instance(h.parent).is_none());
+                        engine.rehydrate_instance(cold);
+                    }
+                }
+                let events = engine
+                    .apply_command_at(
+                        Command::RecoverStrandedCompletions {
+                            instance_keys: vec![h.child],
+                            call_releases: Vec::new(),
+                        },
+                        3_000,
+                    )
+                    .unwrap();
+                // Settle the cache identically before comparing state.
+                engine.evict_completed();
+                let observed = (events, state_json(&engine));
+                let layout =
+                    format!("{fate:?} child_evicted={evict_child} parent_evicted={evict_parent}");
+                match &reference {
+                    None => reference = Some(observed),
+                    Some(r) => {
+                        assert_eq!(observed.0, r.0, "{layout}: repair events diverged");
+                        assert_eq!(observed.1, r.1, "{layout}: state diverged");
+                    }
+                }
+            }
+        }
+        let (events, _) = reference.unwrap();
+        let released = events.iter().any(|e| {
+            matches!(e, Event::ElementCompleted { instance_key, element_id, .. }
+                if *instance_key == h.parent && element_id == "implement")
+        });
+        match fate {
+            ChildFate::Cancelled => assert!(!released, "a cancelled child releases nothing"),
+            _ => assert!(released, "{fate:?}: lost release repaired"),
         }
     }
 }
