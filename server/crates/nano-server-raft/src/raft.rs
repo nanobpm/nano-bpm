@@ -3521,6 +3521,24 @@ struct Batcher {
     /// The proposing node's engine: terminal job commands are stamped from it
     /// before entering the log (see [`stamp_for_proposal`]).
     engine: DeepthiHandle,
+    /// The group and transport the batcher's capability gates read, kept so
+    /// [`RaftPartition::capability_gate_open`] answers from the SAME
+    /// predicate the batcher stamps envelopes with (#1986).
+    gate_raft: openraft::Raft<RaftConfig>,
+    gate_transport: Arc<dyn RaftTransport>,
+}
+
+/// The cluster-wide rolling-upgrade gate for a replicated capability envelope
+/// (ADR 0066): every member of this group AND every cluster member advertises
+/// `feature`. The single predicate the batcher stamps envelopes with and the
+/// idle-activation tick asks through
+/// [`RaftPartition::capability_gate_open`] (#1986), so the two never disagree.
+async fn cluster_capability_gate(
+    raft: &openraft::Raft<RaftConfig>,
+    transport: &dyn RaftTransport,
+    feature: &'static str,
+) -> bool {
+    all_members_support(raft, transport, feature).await && transport.cluster_supports(feature).await
 }
 
 /// Whether every member of `raft`'s current membership other than itself is
@@ -3612,6 +3630,8 @@ impl Batcher {
         let (hi_tx, mut hi_rx) = tokio::sync::mpsc::unbounded_channel::<Submission>();
         let (lo_tx, mut lo_rx) = tokio::sync::mpsc::unbounded_channel::<Submission>();
         let max_bytes = max_entry_bytes();
+        let gate_raft = raft.clone();
+        let gate_transport = transport.clone();
         tokio::spawn(async move {
             // Whether this batcher has committed a digest cutover (#1692)
             // since the rolling-upgrade gate last opened — and, if so, the
@@ -3718,17 +3738,12 @@ impl Batcher {
                 // ack and resume handshake are applied by the subscription's
                 // other partition, whose group may include members outside
                 // this one.
-                if all_members_support(
+                if cluster_capability_gate(
                     &raft,
                     transport.as_ref(),
                     nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK,
                 )
                 .await
-                    && transport
-                        .cluster_supports(
-                            nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK,
-                        )
-                        .await
                 {
                     items
                         .iter_mut()
@@ -3739,17 +3754,12 @@ impl Batcher {
                 // a command record the `event-gateway-runtime-v1` latch — in
                 // the entry, for every replica — only once every member, of
                 // this group and of the cluster, advertises the capability.
-                if all_members_support(
+                if cluster_capability_gate(
                     &raft,
                     transport.as_ref(),
                     nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME,
                 )
                 .await
-                    && transport
-                        .cluster_supports(
-                            nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME,
-                        )
-                        .await
                 {
                     items
                         .iter_mut()
@@ -3758,17 +3768,12 @@ impl Batcher {
                 // Rolling-upgrade gate for the v2 ack output (#2037): the
                 // same cluster-wide decision, for the v2 capability, so a v1
                 // member never receives an ack carrying the resolved element.
-                if all_members_support(
+                if cluster_capability_gate(
                     &raft,
                     transport.as_ref(),
                     nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
                 )
                 .await
-                    && transport
-                        .cluster_supports(
-                            nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
-                        )
-                        .await
                 {
                     items
                         .iter_mut()
@@ -3872,6 +3877,8 @@ impl Batcher {
             hi_tx,
             lo_tx,
             engine,
+            gate_raft,
+            gate_transport,
         }
     }
 
@@ -4978,6 +4985,19 @@ impl RaftPartition {
     /// [`ReplicatedItem`] so the caller can distinguish a successful apply
     /// (events) from an engine rejection (`error`). Used by the server write path
     /// to map 404/409 statuses through the Raft log.
+    /// Whether the batcher would stamp `feature`'s capability envelope on an
+    /// entry proposed now — the exact predicate it uses (#1986), so a caller
+    /// proposing an entry only to activate a capability never proposes one the
+    /// batcher then leaves unstamped (a perpetual no-op proposal loop).
+    pub async fn capability_gate_open(&self, feature: &'static str) -> bool {
+        cluster_capability_gate(
+            &self.batcher.gate_raft,
+            self.batcher.gate_transport.as_ref(),
+            feature,
+        )
+        .await
+    }
+
     pub async fn propose_result(
         &self,
         command: Command,
@@ -10146,6 +10166,118 @@ mod tests {
             vec![(false, 1); 3],
             "a legacy member elsewhere in the cluster keeps the legacy race"
         );
+    }
+
+    /// #1986: `capability_gate_open` is the batcher's own stamping predicate,
+    /// so on an IDLE group a single activation entry (a no-op `TriggerTimers`)
+    /// records exactly the latches whose gate it reports open, on every
+    /// replica — including when the group-level and cluster-level answers
+    /// disagree (a legacy member elsewhere in the cluster). A gate reported
+    /// open whose entry went unstamped would make the server tick re-propose
+    /// forever; a gate reported closed that stamps would leave a latch late.
+    /// The #2004 event-gateway latch is NOT recorded by an idle entry even
+    /// with its gate open (it latches on a gateway activation), which is why
+    /// the tick's `CapabilityLatches` excludes it.
+    #[tokio::test]
+    async fn capability_gate_open_matches_what_an_idle_activation_entry_latches() {
+        use nano_falcon_protocol::cluster_join as cj;
+
+        use crate::raft_net::LocalCluster;
+        let new_cluster = LocalCluster::default();
+        let mixed_cluster = LocalCluster::default();
+        let elsewhere_cluster = LocalCluster::default();
+        let cases: Vec<(&str, LocalCluster, Arc<dyn RaftTransport>, bool)> = vec![
+            ("all new", new_cluster.clone(), Arc::new(new_cluster), true),
+            (
+                "mixed group",
+                mixed_cluster.clone(),
+                Arc::new(MixedVersion {
+                    inner: mixed_cluster,
+                    legacy: 1,
+                }),
+                false,
+            ),
+            (
+                "legacy elsewhere",
+                elsewhere_cluster.clone(),
+                Arc::new(LegacyElsewhere {
+                    inner: elsewhere_cluster,
+                }),
+                false,
+            ),
+        ];
+        for (name, cluster, transport, expect_open) in cases {
+            let mut parts = Vec::new();
+            for id in 0u64..3 {
+                let p = RaftPartition::bootstrap_member(
+                    id,
+                    0,
+                    DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+                    transport.clone(),
+                    None,
+                    false,
+                )
+                .await
+                .expect("boot member");
+                cluster.register(0, id, p.raft.clone());
+                parts.push(p);
+            }
+            let mut members = BTreeMap::new();
+            for id in 0u64..3 {
+                members.insert(id, BasicNode::new(format!("local-{id}")));
+            }
+            parts[0].initialize(members).await.expect("form group");
+            assert!(
+                wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                    == Some(0))
+                .await
+            );
+            let gates = [
+                parts[0]
+                    .capability_gate_open(cj::FEATURE_MESSAGE_CORRELATION_ACK)
+                    .await,
+                parts[0]
+                    .capability_gate_open(cj::FEATURE_MESSAGE_CORRELATION_ACK_V2)
+                    .await,
+            ];
+            assert_eq!(gates, [expect_open; 2], "{name}: gate verdicts");
+            assert_eq!(
+                parts[0]
+                    .capability_gate_open(cj::FEATURE_EVENT_GATEWAY_RUNTIME)
+                    .await,
+                expect_open,
+                "{name}: event-gateway gate verdict"
+            );
+            // The idle activation entry — no client command at all.
+            parts[0]
+                .propose(Command::TriggerTimers { now: 1_000 }, 1_000)
+                .await
+                .expect("activation entry");
+            wait_all_applied(&parts).await;
+            for p in &parts {
+                let latched = p
+                    .sm_engine()
+                    .with(|j| {
+                        let s = j.engine().state();
+                        [
+                            s.remote_buffered_delivery_latched,
+                            s.message_correlation_ack_v2_latched,
+                            s.event_gateway_runtime_latched,
+                        ]
+                    })
+                    .await;
+                assert_eq!(
+                    latched,
+                    [gates[0], gates[1], false],
+                    "{name}: replica latches match the gate verdict; the #2004 \
+                     event-gateway latch is never recorded by an idle entry, so \
+                     the server tick must not try to activate it"
+                );
+            }
+            for p in parts {
+                p.raft.shutdown().await.ok();
+            }
+        }
     }
 
     /// A transport whose group members are all upgraded, but some OTHER

@@ -25230,21 +25230,32 @@ impl ServerImpl {
         // the latch and the backlog scan) once the cluster-wide gate opens
         // while a latch is still unrecorded. The batcher re-decides the
         // envelope for the entry itself; this only makes an entry exist.
-        let activation_due = !latches.all_recorded()
-            && capability_activation_due(
+        // The gate is asked of the partition itself — the exact predicate its
+        // batcher stamps the envelope with — never re-derived here, so an open
+        // gate always yields a stamped entry that records the latch, and the
+        // tick stops proposing once it lands (no perpetual no-op proposals).
+        let activation_due = !latches.all_recorded() && {
+            use nano_falcon_protocol::cluster_join as cj;
+            let gate = |latched: bool, feature: &'static str| {
+                let part = &part;
+                async move { !latched && part.capability_gate_open(feature).await }
+            };
+            capability_activation_due(
                 latches,
                 CapabilityLatches {
-                    remote_buffered_delivery: !latches.remote_buffered_delivery
-                        && remote_buffered_delivery_gate(self.engine.topology(), &self.peers).await,
-                    message_correlation_ack_v2: !latches.message_correlation_ack_v2
-                        && cluster_feature_gate(
-                            self.engine.topology(),
-                            &self.peers,
-                            nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
-                        )
-                        .await,
+                    remote_buffered_delivery: gate(
+                        latches.remote_buffered_delivery,
+                        cj::FEATURE_MESSAGE_CORRELATION_ACK,
+                    )
+                    .await,
+                    message_correlation_ack_v2: gate(
+                        latches.message_correlation_ack_v2,
+                        cj::FEATURE_MESSAGE_CORRELATION_ACK_V2,
+                    )
+                    .await,
                 },
-            );
+            )
+        };
 
         let mut produced = false;
         let mut routable: Vec<Event> = Vec::new();
@@ -29284,6 +29295,13 @@ async fn remote_buffered_delivery_gate(
 /// records on the first entry applied under an enabling envelope — or, used
 /// as the second argument of [`capability_activation_due`], whether the
 /// cluster-wide gate for each is open.
+///
+/// The `event-gateway-runtime-v1` latch (#2004) is deliberately NOT here: it
+/// is recorded only when an event-based gateway activates under an enabling
+/// envelope (`event_gateway_runtime_decision`), never by an idle entry, and
+/// until then nothing depends on it — an idle activation entry could not
+/// record it and would be re-proposed every tick (pinned by
+/// `capability_gate_open_matches_what_an_idle_activation_entry_latches`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct CapabilityLatches {
     remote_buffered_delivery: bool,
@@ -36283,31 +36301,23 @@ mod clustered_startup_tests {
     /// a cluster-wide capability gate is open and its latch is unrecorded.
     #[test]
     fn capability_activation_is_due_only_for_an_open_unrecorded_gate() {
-        let l = |r, v| CapabilityLatches {
-            remote_buffered_delivery: r,
-            message_correlation_ack_v2: v,
+        let l = |bits: u8| CapabilityLatches {
+            remote_buffered_delivery: bits & 1 != 0,
+            message_correlation_ack_v2: bits & 2 != 0,
         };
-        for latch_r in [false, true] {
-            for latch_v in [false, true] {
-                for gate_r in [false, true] {
-                    for gate_v in [false, true] {
-                        let due = capability_activation_due(l(latch_r, latch_v), l(gate_r, gate_v));
-                        assert_eq!(
-                            due,
-                            (gate_r && !latch_r) || (gate_v && !latch_v),
-                            "latches ({latch_r},{latch_v}) gates ({gate_r},{gate_v})"
-                        );
-                    }
-                }
+        for latch in 0u8..4 {
+            for gate in 0u8..4 {
+                assert_eq!(
+                    capability_activation_due(l(latch), l(gate)),
+                    gate & !latch != 0,
+                    "latches {latch:02b} gates {gate:02b}"
+                );
             }
         }
-        // Idle upgraded partition: gates open, nothing latched -> propose.
-        assert!(capability_activation_due(l(false, false), l(true, true)));
         // Already activated: never a perpetual no-op proposal.
-        assert!(!capability_activation_due(l(true, true), l(true, true)));
-        assert!(l(true, true).all_recorded());
-        // Mixed-version cluster: gates closed -> nothing proposed.
-        assert!(!capability_activation_due(l(false, false), l(false, false)));
+        assert!(!capability_activation_due(l(3), l(3)));
+        assert!(l(3).all_recorded());
+        assert!(!l(1).all_recorded());
     }
 
     /// #1949 cluster-wide capability gate (ADR 0066), non-Raft path: a
