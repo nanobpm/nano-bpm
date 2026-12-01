@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="Definitions_fuzz_2330415" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="fuzz" isExecutable="true">
+    <bpmn:startEvent id="start" />
+    <bpmn:serviceTask id="t1"><bpmn:extensionElements><zeebe:taskDefinition type="t1" /></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:parallelGateway id="p4" />
+    <bpmn:callActivity id="ca6"><bpmn:extensionElements><zeebe:calledElement processId="fuzz_ca6" propagateAllParentVariables="false" propagateAllChildVariables="false" /><zeebe:ioMapping><zeebe:input source="=cfg" target="cfg" /><zeebe:output source="=result" target="o6" /></zeebe:ioMapping></bpmn:extensionElements></bpmn:callActivity>
+    <bpmn:callActivity id="ca10"><bpmn:extensionElements><zeebe:calledElement processId="fuzz_ca10" propagateAllParentVariables="false" propagateAllChildVariables="false" /><zeebe:ioMapping><zeebe:input source="=cfg" target="cfg" /><zeebe:output source="=result" target="o10" /></zeebe:ioMapping></bpmn:extensionElements></bpmn:callActivity>
+    <bpmn:parallelGateway id="pj5" />
+    <bpmn:sequenceFlow id="f1" sourceRef="p4" targetRef="ca6" />
+    <bpmn:sequenceFlow id="f2" sourceRef="ca6" targetRef="pj5" />
+    <bpmn:sequenceFlow id="f3" sourceRef="p4" targetRef="ca10" />
+    <bpmn:sequenceFlow id="f4" sourceRef="ca10" targetRef="pj5" />
+    <bpmn:sequenceFlow id="f5" sourceRef="t1" targetRef="p4" />
+    <bpmn:endEvent id="end" />
+    <bpmn:sequenceFlow id="f6" sourceRef="start" targetRef="t1" />
+    <bpmn:sequenceFlow id="f7" sourceRef="pj5" targetRef="end" />
+  </bpmn:process>
+  <bpmn:process id="fuzz_ca6" isExecutable="true">
+    <bpmn:startEvent id="cs7" />
+    <bpmn:serviceTask id="ct8"><bpmn:extensionElements><zeebe:taskDefinition type="ct8" /></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:endEvent id="ce9" />
+    <bpmn:sequenceFlow id="f8" sourceRef="cs7" targetRef="ct8" />
+    <bpmn:sequenceFlow id="f9" sourceRef="ct8" targetRef="ce9" />
+  </bpmn:process>
+  <bpmn:process id="fuzz_ca10" isExecutable="true">
+    <bpmn:startEvent id="cs11" />
+    <bpmn:serviceTask id="ct12"><bpmn:extensionElements><zeebe:taskDefinition type="ct12" /></bpmn:extensionElements></bpmn:serviceTask>
+    <bpmn:endEvent id="ce13" />
+    <bpmn:sequenceFlow id="f10" sourceRef="cs11" targetRef="ct12" />
+    <bpmn:sequenceFlow id="f11" sourceRef="ct12" targetRef="ce13" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_1">
+    <bpmndi:BPMNPlane id="BPMNPlane_1" bpmnElement="fuzz">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="160" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="t1_di" bpmnElement="t1"><dc:Bounds x="246" y="160" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="p4_di" bpmnElement="p4"><dc:Bounds x="396" y="175" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ca6_di" bpmnElement="ca6"><dc:Bounds x="496" y="100" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ca10_di" bpmnElement="ca10"><dc:Bounds x="496" y="220" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="pj5_di" bpmnElement="pj5"><dc:Bounds x="646" y="175" width="50" height="50" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="746" y="182" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="421" y="175" /><di:waypoint x="421" y="140" /><di:waypoint x="496" y="140" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="596" y="140" /><di:waypoint x="671" y="140" /><di:waypoint x="671" y="175" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f3_di" bpmnElement="f3"><di:waypoint x="421" y="225" /><di:waypoint x="421" y="260" /><di:waypoint x="496" y="260" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f4_di" bpmnElement="f4"><di:waypoint x="596" y="260" /><di:waypoint x="671" y="260" /><di:waypoint x="671" y="225" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f5_di" bpmnElement="f5"><di:waypoint x="346" y="200" /><di:waypoint x="396" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f6_di" bpmnElement="f6"><di:waypoint x="196" y="200" /><di:waypoint x="246" y="200" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f7_di" bpmnElement="f7"><di:waypoint x="696" y="200" /><di:waypoint x="746" y="200" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_2">
+    <bpmndi:BPMNPlane id="BPMNPlane_2" bpmnElement="fuzz_ca6">
+      <bpmndi:BPMNShape id="cs7_di" bpmnElement="cs7"><dc:Bounds x="160" y="122" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ct8_di" bpmnElement="ct8"><dc:Bounds x="246" y="100" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ce9_di" bpmnElement="ce9"><dc:Bounds x="396" y="122" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f8_di" bpmnElement="f8"><di:waypoint x="196" y="140" /><di:waypoint x="246" y="140" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f9_di" bpmnElement="f9"><di:waypoint x="346" y="140" /><di:waypoint x="396" y="140" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+  <bpmndi:BPMNDiagram id="BPMNDiagram_3">
+    <bpmndi:BPMNPlane id="BPMNPlane_3" bpmnElement="fuzz_ca10">
+      <bpmndi:BPMNShape id="cs11_di" bpmnElement="cs11"><dc:Bounds x="160" y="122" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ct12_di" bpmnElement="ct12"><dc:Bounds x="246" y="100" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="ce13_di" bpmnElement="ce13"><dc:Bounds x="396" y="122" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f10_di" bpmnElement="f10"><di:waypoint x="196" y="140" /><di:waypoint x="246" y="140" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f11_di" bpmnElement="f11"><di:waypoint x="346" y="140" /><di:waypoint x="396" y="140" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>
