@@ -137,6 +137,7 @@ impl Engine {
             pending_timer_fires: std::collections::VecDeque::new(),
             timer_holds: std::collections::BTreeSet::new(),
             buffer_scan_from: 0,
+            pending_lock_releases: Vec::new(),
             buffer_requeue: std::collections::VecDeque::new(),
             pending_correlation_ack: None,
             remote_buffered_delivery: true,

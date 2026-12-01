@@ -845,6 +845,19 @@ pub enum Command {
         #[cfg_attr(feature = "serde", serde(default))]
         delivery_key: Key,
     },
+    /// Release the message-start lock `(process_id, correlation_key)` held by
+    /// message `message_key` on this partition (#2137), routed by the host
+    /// from the instance partition's
+    /// [`crate::Event::MessageStartLockReleaseDispatched`] once the instance
+    /// `instance_key` ended. Idempotent by content: a lock no longer held by
+    /// `message_key` is left alone, so a re-delivery is a no-op. Starts the
+    /// next deferred message start for that lock, if any is still live.
+    ReleaseMessageStartLock {
+        process_id: String,
+        correlation_key: String,
+        message_key: Key,
+        instance_key: Key,
+    },
     /// External "activate ad-hoc activities" command (#614 gap 3, Zeebe
     /// `AdHocSubProcessInstructionActivateProcessor` — REST
     /// `POST /element-instances/ad-hoc-activities/{key}/activation`): activate
@@ -1527,6 +1540,17 @@ impl Command {
                 h.opt(business_id.as_deref());
                 h.key(*delivery_key);
             }
+            Command::ReleaseMessageStartLock {
+                process_id,
+                correlation_key,
+                message_key,
+                instance_key,
+            } => {
+                h.str(process_id);
+                h.str(correlation_key);
+                h.key(*message_key);
+                h.key(*instance_key);
+            }
             Command::ActivateAdHocActivities {
                 ad_hoc_instance_key,
                 ..
@@ -1609,6 +1633,7 @@ impl Command {
             Command::MigrateInstance { .. } => "migrate_instance",
             Command::ModifyInstance { .. } => "modify_instance",
             Command::DispatchStartInstance { .. } => "dispatch_start_instance",
+            Command::ReleaseMessageStartLock { .. } => "release_message_start_lock",
             Command::ActivateAdHocActivities { .. } => "activate_ad_hoc_sub_process_activities",
             Command::CreateAgentInstance { .. } => "create_agent_instance",
             Command::UpdateAgentInstance { .. } => "update_agent_instance",

@@ -501,3 +501,106 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
         _ => unreachable!(),
     }
 }
+
+/// Message-start lock bookkeeping (#2137).
+pub(super) fn apply_message_start_lock(state: &mut State, event: &Event) {
+    match event {
+        Event::MessageStartEventCorrelated {
+            message_key,
+            process_id,
+            instance_key,
+            correlation_key,
+            lock_partition: Some(lock_partition),
+            ..
+        } => {
+            state.message_start_lock_holders.insert(
+                *instance_key,
+                MessageStartLockHolder {
+                    lock_partition: *lock_partition,
+                    process_id: process_id.clone(),
+                    correlation_key: correlation_key.clone(),
+                    message_key: *message_key,
+                },
+            );
+        }
+        Event::MessageStartLockAcquired {
+            process_id,
+            correlation_key,
+            message_key,
+            ..
+        } => {
+            state
+                .message_start_locks
+                .entry(process_id.clone())
+                .or_default()
+                .insert(correlation_key.clone(), *message_key);
+        }
+        Event::MessageStartDeferred {
+            process_id,
+            correlation_key,
+            message_key,
+            message_name,
+            start_element_id,
+            process_definition_key,
+            variables,
+            business_id,
+            deadline,
+            ..
+        } => {
+            state
+                .message_start_deferred
+                .entry(process_id.clone())
+                .or_default()
+                .entry(correlation_key.clone())
+                .or_default()
+                .push(DeferredMessageStart {
+                    message_key: *message_key,
+                    message_name: message_name.clone(),
+                    start_element_id: start_element_id.clone(),
+                    process_definition_key: *process_definition_key,
+                    variables: variables.clone(),
+                    business_id: business_id.clone(),
+                    deadline: *deadline,
+                });
+        }
+        Event::MessageStartDeferredRemoved {
+            process_id,
+            correlation_key,
+            message_key,
+            ..
+        } => {
+            if let Some(by_key) = state.message_start_deferred.get_mut(process_id) {
+                if let Some(queue) = by_key.get_mut(correlation_key) {
+                    queue.retain(|d| d.message_key != *message_key);
+                    if queue.is_empty() {
+                        by_key.remove(correlation_key);
+                    }
+                }
+                if by_key.is_empty() {
+                    state.message_start_deferred.remove(process_id);
+                }
+            }
+        }
+        Event::MessageStartLockReleased {
+            process_id,
+            correlation_key,
+            message_key,
+            instance_key,
+            ..
+        } => {
+            state.message_start_lock_holders.remove(instance_key);
+            if let Some(by_key) = state.message_start_locks.get_mut(process_id) {
+                if by_key.get(correlation_key) == Some(message_key) {
+                    by_key.remove(correlation_key);
+                }
+                if by_key.is_empty() {
+                    state.message_start_locks.remove(process_id);
+                }
+            }
+        }
+        Event::MessageStartLockReleaseDispatched { instance_key, .. } => {
+            state.message_start_lock_holders.remove(instance_key);
+        }
+        _ => {}
+    }
+}

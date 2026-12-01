@@ -2737,6 +2737,32 @@ pub fn record_job_settlement(state: &mut State, job_key: Key, entry: JobSettleme
     }
 }
 
+/// A message start waiting for its `(process_id, correlation_key)` lock
+/// (#2137); see [`crate::Event::MessageStartDeferred`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DeferredMessageStart {
+    pub message_key: Key,
+    pub message_name: String,
+    pub start_element_id: ElementId,
+    pub process_definition_key: Key,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub variables: BTreeMap<String, Value>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub business_id: Option<String>,
+    pub deadline: u64,
+}
+
+/// The message-start lock a live instance holds (#2137).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct MessageStartLockHolder {
+    pub lock_partition: u64,
+    pub process_id: String,
+    pub correlation_key: String,
+    pub message_key: Key,
+}
+
 /// A published message held in the buffer until `deadline` (#1874, Zeebe
 /// `MessageState`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2879,6 +2905,34 @@ pub struct State {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub buffered_messages: BTreeMap<Key, BufferedMessage>,
+    /// Message-start locks held on this partition (#2137, Zeebe
+    /// `MessageCorrelationKeyCheck`): `process_id` → `correlation_key` → the
+    /// message key whose start holds it. Derived only from
+    /// [`crate::Event::MessageStartLockAcquired`] /
+    /// [`crate::Event::MessageStartLockReleased`].
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub message_start_locks: BTreeMap<String, BTreeMap<String, Key>>,
+    /// Message starts waiting for a held lock (#2137), in publish order:
+    /// `process_id` → `correlation_key` → queue. Derived only from
+    /// [`crate::Event::MessageStartDeferred`] /
+    /// [`crate::Event::MessageStartDeferredRemoved`].
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub message_start_deferred: BTreeMap<String, BTreeMap<String, Vec<DeferredMessageStart>>>,
+    /// Instances on this partition holding a message-start lock (#2137),
+    /// keyed by instance key: released when the instance ends. Derived from
+    /// [`crate::Event::MessageStartEventCorrelated`] (with a lock partition)
+    /// and removed by the release events.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub message_start_lock_holders: BTreeMap<Key, MessageStartLockHolder>,
     /// Index of buffered messages carrying a `messageId` (#1874), keyed by
     /// `(message_name, correlation_key, message_id)` → message key (Zeebe's
     /// messageId column family). Makes publish-time dedup `O(log n)` instead

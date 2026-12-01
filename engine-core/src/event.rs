@@ -237,6 +237,15 @@ pub struct MessageStartCorrelation {
     pub process_definition_key: Key,
     pub message_name: String,
     pub correlation_key: String,
+    /// The partition holding the one-active-instance-per-correlation-key
+    /// lock this start took (#2137): the instance releases it there when it
+    /// ends. `None` when no lock was taken (an empty correlation key, or a
+    /// record written before #2137).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub lock_partition: Option<u64>,
 }
 
 /// A fact emitted by the engine. The ordering of a command's returned events is
@@ -1743,6 +1752,78 @@ pub enum Event {
         element_id: ElementId,
         message_name: String,
         correlation_key: String,
+        /// The partition holding the message-start lock this instance took
+        /// (#2137); the instance releases it when it ends. `None` when no
+        /// lock was taken (empty correlation key, or a pre-#2137 record).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        lock_partition: Option<u64>,
+    },
+    /// A message start took the one-active-instance-per-correlation-key lock
+    /// for `(process_id, correlation_key)` on `partition` (#2137, Zeebe
+    /// `MessageCorrelationKeyCheck`). `message_key` identifies the holder:
+    /// only the release naming it frees the lock.
+    MessageStartLockAcquired {
+        partition: u64,
+        process_id: String,
+        correlation_key: String,
+        message_key: Key,
+    },
+    /// A message matched a message start event while the
+    /// `(process_id, correlation_key)` lock was held, and has a time-to-live
+    /// (#2137): its start waits on `partition` until the holder ends and is
+    /// dropped if `deadline` passes first. Carries the whole start payload.
+    MessageStartDeferred {
+        partition: u64,
+        process_id: String,
+        correlation_key: String,
+        message_key: Key,
+        message_name: String,
+        start_element_id: ElementId,
+        process_definition_key: Key,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        )]
+        variables: BTreeMap<String, Value>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        business_id: Option<String>,
+        deadline: u64,
+    },
+    /// A deferred message start (#2137) left the wait queue on `partition`:
+    /// it was started on a lock release, or its message had expired.
+    MessageStartDeferredRemoved {
+        partition: u64,
+        process_id: String,
+        correlation_key: String,
+        message_key: Key,
+    },
+    /// The instance `instance_key`, started by message `message_key`, ended
+    /// and released the `(process_id, correlation_key)` lock on `partition`
+    /// (#2137). Idempotent: a lock no longer held by `message_key` is left
+    /// alone.
+    MessageStartLockReleased {
+        partition: u64,
+        process_id: String,
+        correlation_key: String,
+        message_key: Key,
+        instance_key: Key,
+    },
+    /// A message-started instance ended on this partition while its lock
+    /// lives on `lock_partition` (#2137): the host routes a
+    /// [`crate::Command::ReleaseMessageStartLock`] there.
+    MessageStartLockReleaseDispatched {
+        lock_partition: u64,
+        process_id: String,
+        correlation_key: String,
+        message_key: Key,
+        instance_key: Key,
+        delivery_key: Key,
     },
     /// A Raft applied-entry record (#1405): the LAST record of the single
     /// atomic journal frame that carries every event of one committed Raft log
@@ -2651,7 +2732,12 @@ impl Event {
             | Event::ClusterVariableUpdated { .. }
             | Event::ClusterVariableDeleted { .. }
             | Event::StartInstanceDispatched { .. }
-            | Event::ProcessDefinitionSuspensionChanged { .. } => None,
+            | Event::ProcessDefinitionSuspensionChanged { .. }
+            | Event::MessageStartLockAcquired { .. }
+            | Event::MessageStartDeferred { .. }
+            | Event::MessageStartDeferredRemoved { .. }
+            | Event::MessageStartLockReleased { .. }
+            | Event::MessageStartLockReleaseDispatched { .. } => None,
         }
     }
 
@@ -2734,6 +2820,7 @@ impl Event {
                 | Event::MessageCorrelationSettled { .. }
                 | Event::MessageSubscriptionClosing { .. }
                 | Event::StartInstanceDispatched { .. }
+                | Event::MessageStartLockReleaseDispatched { .. }
         )
     }
 
@@ -2750,7 +2837,8 @@ impl Event {
             Event::MessageSubscriptionOpening { delivery_key, .. }
             | Event::RemoteMessageCorrelation { delivery_key, .. }
             | Event::MessageSubscriptionClosing { delivery_key, .. }
-            | Event::StartInstanceDispatched { delivery_key, .. } => *delivery_key,
+            | Event::StartInstanceDispatched { delivery_key, .. }
+            | Event::MessageStartLockReleaseDispatched { delivery_key, .. } => *delivery_key,
             _ => return None,
         };
         (k != 0).then_some(k)
@@ -2881,6 +2969,17 @@ impl Event {
                     .max(*element_instance_key),
             ),
             Event::MessageStartEventCorrelated { instance_key, .. } => {
+                crate::state::partition_of(*instance_key)
+            }
+            // Message-start lock records (#2137) belong to the lock partition,
+            // recorded explicitly: the shared publication key (#1434) and the
+            // holder's instance key may be foreign.
+            Event::MessageStartLockAcquired { partition, .. }
+            | Event::MessageStartDeferred { partition, .. }
+            | Event::MessageStartDeferredRemoved { partition, .. }
+            | Event::MessageStartLockReleased { partition, .. } => *partition,
+            // Emitted on the (ending) instance's partition.
+            Event::MessageStartLockReleaseDispatched { instance_key, .. } => {
                 crate::state::partition_of(*instance_key)
             }
             _ => crate::state::partition_of(self.max_key()),

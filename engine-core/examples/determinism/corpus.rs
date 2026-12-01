@@ -784,6 +784,12 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "process_id": "starters", "start_element_id": "ms", "variables": {},
         "tags": [], "business_id": null
     }}));
+    // A routed message-start lock release (#2137) for a lock this partition
+    // does not hold: the idempotent no-op path of the recipient.
+    g.push_json(json!({"ReleaseMessageStartLock": {
+        "process_id": "starters", "correlation_key": "k", "message_key": 1,
+        "instance_key": 1
+    }}));
 
     // ---- Scalar-list routing (#1755) ---------------------------------------
     // `list contains` coerces a non-null scalar to a singleton list (DMN: a

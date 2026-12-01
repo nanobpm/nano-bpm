@@ -59,6 +59,72 @@
     }
   },
   {
+    "MessageStartEventCorrelated": {
+      "correlation_key": "c",
+      "element_id": "start",
+      "instance_key": 22,
+      "lock_partition": 1,
+      "message_key": 20,
+      "message_name": "m",
+      "process_definition_key": 21,
+      "process_id": "p",
+      "subscription_key": 21
+    }
+  },
+  {
+    "MessageStartLockAcquired": {
+      "correlation_key": "c",
+      "message_key": 20,
+      "partition": 1,
+      "process_id": "p"
+    }
+  },
+  {
+    "MessageStartDeferred": {
+      "business_id": "b",
+      "correlation_key": "c",
+      "deadline": 60000,
+      "message_key": 26,
+      "message_name": "m",
+      "partition": 1,
+      "process_definition_key": 21,
+      "process_id": "p",
+      "start_element_id": "start",
+      "variables": {
+        "x": {
+          "Int": 1
+        }
+      }
+    }
+  },
+  {
+    "MessageStartDeferredRemoved": {
+      "correlation_key": "c",
+      "message_key": 26,
+      "partition": 1,
+      "process_id": "p"
+    }
+  },
+  {
+    "MessageStartLockReleased": {
+      "correlation_key": "c",
+      "instance_key": 22,
+      "message_key": 20,
+      "partition": 1,
+      "process_id": "p"
+    }
+  },
+  {
+    "MessageStartLockReleaseDispatched": {
+      "correlation_key": "c",
+      "delivery_key": 27,
+      "instance_key": 22,
+      "lock_partition": 1,
+      "message_key": 20,
+      "process_id": "p"
+    }
+  },
+  {
     "MessageBuffered": {
       "correlated_instances": [
         22
