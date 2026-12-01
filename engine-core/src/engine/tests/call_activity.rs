@@ -2985,3 +2985,53 @@ mod stranded_completion_net {
         assert!(events.is_empty(), "{events:?}");
     }
 }
+
+#[test]
+fn a_call_activity_journals_the_child_seed_inline_before_the_child_activation() {
+    // Zeebe parity (#2114): `CallActivityProcessor.finalizeActivation` mints the
+    // child key and copies its seed variables inline, while the child PROCESS
+    // activation is a queued follow-up. The seed record must precede the
+    // child's creation, name the same child key and carry the same variables.
+    let mut engine = deploy_native_call(Default::default(), phase_process("phase", "work"));
+    let created = engine
+        .apply_command(Command::create_instance_with(
+            "orch",
+            vars(&[("cfg", Value::Int(1))]),
+        ))
+        .unwrap();
+    let parent_key = parent_key_of(&created, "orch");
+    let seed_at = created
+        .iter()
+        .position(|e| matches!(e, Event::CalledProcessSeeded { .. }))
+        .expect("the spawn journals the child seed");
+    let created_at = created
+        .iter()
+        .position(|e| {
+            matches!(e, Event::ProcessInstanceCreated { process_id, .. } if process_id == "phase")
+        })
+        .expect("the child is created");
+    assert!(
+        seed_at < created_at,
+        "seed is inline, ahead of the queued child activation"
+    );
+    let (
+        Event::CalledProcessSeeded {
+            instance_key,
+            child_instance_key,
+            variables: seed,
+            ..
+        },
+        Event::ProcessInstanceCreated {
+            instance_key: child_key,
+            variables,
+            ..
+        },
+    ) = (&created[seed_at], &created[created_at])
+    else {
+        unreachable!()
+    };
+    assert_eq!(*instance_key, parent_key);
+    assert_eq!(child_instance_key, child_key);
+    assert_eq!(seed, variables);
+    assert_eq!(seed.get("cfg"), Some(&Value::Int(1)));
+}

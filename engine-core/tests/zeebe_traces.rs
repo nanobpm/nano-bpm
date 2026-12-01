@@ -890,10 +890,25 @@ impl<'a> NanoRun<'a> {
             _ => {}
         }
         match e {
+            // Zeebe copies a call-activity child's seed variables inline at
+            // spawn (#2114), ahead of the queued child PROCESS activation: the
+            // child's VARIABLE CREATED records render here, at the seed record.
+            Event::CalledProcessSeeded {
+                child_instance_key,
+                process_id,
+                variables,
+                ..
+            } => self.variable_records(
+                *child_instance_key,
+                process_id.clone(),
+                variables,
+                *child_instance_key,
+            ),
             Event::ProcessInstanceCreated {
                 instance_key,
                 process_id,
                 variables,
+                parent_process_instance_key,
                 ..
             } => {
                 self.element_ids.insert(*instance_key, process_id.clone());
@@ -911,12 +926,17 @@ impl<'a> NanoRun<'a> {
                         *instance_key,
                     ),
                 ];
-                out.extend(self.variable_records(
-                    *instance_key,
-                    process_id.clone(),
-                    variables,
-                    *instance_key,
-                ));
+                // A call-activity child's seed was rendered at its inline
+                // `CalledProcessSeeded` record (#2114); only a top-level
+                // instance's creation variables render here.
+                if parent_process_instance_key.is_none() {
+                    out.extend(self.variable_records(
+                        *instance_key,
+                        process_id.clone(),
+                        variables,
+                        *instance_key,
+                    ));
+                }
                 out
             }
             Event::ProcessInstanceCompleted { instance_key } => {
