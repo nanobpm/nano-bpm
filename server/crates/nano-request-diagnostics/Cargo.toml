@@ -1,0 +1,16 @@
+[package]
+name = "nanobpmn-request-diagnostics"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The ONE formatter/sanitiser of request-decoding diagnostics shared by the REST gateway's error-parity layer and the in-browser engine-wasm (#2173), so both surfaces give the same public ProblemDetail detail."
+
+# Dependency-free leaf crate: links into the lean wasm32 engine-wasm build.
+[dependencies]
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

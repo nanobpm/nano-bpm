@@ -10,6 +10,7 @@ description = "The AgentInstance CREATE/UPDATE request -> engine Command convers
 # model, so the LEAN engine-wasm build links it without SQLite.
 [dependencies]
 nanobpm-gateway-rest = { path = "../../../generated", default-features = false }
+nanobpmn-request-diagnostics = { path = "../nano-request-diagnostics" }
 nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
 serde = "1"
 serde_json = "1"

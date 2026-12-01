@@ -169,6 +169,17 @@ fn create_rejections() {
     unknown["bogus"] = serde_json::json!(1);
     assert!(decode_request::<models::AgentInstanceCreationRequest>(&unknown.to_string()).is_err());
     assert!(decode_request::<models::AgentInstanceCreationRequest>("").is_err());
+    // Whitespace is a JSON syntax error (as the gateway's `Json` extractor
+    // answers it), never the absent-body rejection (#2173).
+    let ws = decode_request::<models::AgentInstanceCreationRequest>(" \n ").expect_err("ws");
+    assert_ne!(ws.detail, "request body is required");
+    let syntax = serde_json::from_str::<serde_json::Value>(" \n ").expect_err("syntax");
+    assert_eq!(
+        Some(ws.detail),
+        crate::json_syntax_detail(" \n ", Some(&syntax.to_string()))
+    );
+    let empty = decode_request::<models::AgentInstanceCreationRequest>("").expect_err("empty");
+    assert_eq!(empty.detail, "request body is required");
 }
 
 #[test]

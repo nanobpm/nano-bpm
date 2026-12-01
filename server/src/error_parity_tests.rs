@@ -8,6 +8,7 @@ use axum::body::Body;
 use axum::extract::DefaultBodyLimit;
 use axum::http::{Method, Request, StatusCode};
 use axum::routing::post;
+use nanobpmn_request_diagnostics::LEAK_MARKERS;
 use tower::ServiceExt;
 
 use super::*;
@@ -563,4 +564,90 @@ async fn duplicate_resource_409_is_already_exists_and_wrong_state_is_invalid_sta
     ));
     let a = send(&router, Method::POST, "/v2/state", None, Body::empty()).await;
     assert_eq!(problem(&a)["title"], "INVALID_STATE");
+}
+
+/// REST/WASM decode-error parity (#2173): a missing `jobKey`, an unknown
+/// property and a wrong type give the SAME public error (status, title,
+/// detail) through the gateway's real router + error-parity layer as through
+/// the WASM engine's decoder (`nanobpmn_agent_command::decode_request`, whose
+/// [`Rejection`](nanobpmn_agent_command::Rejection) engine-wasm throws as a
+/// 400 ProblemDetail). Both format the diagnostic with the ONE shared
+/// `nanobpmn_request_diagnostics::public_detail`.
+#[tokio::test]
+async fn agent_write_decode_errors_match_the_wasm_surface() {
+    use nanobpm_gateway_rest::models::{AgentInstanceCreationRequest, AgentInstanceUpdateRequest};
+    use nanobpmn_agent_command::decode_request;
+
+    let turn = serde_json::json!({
+        "historyItemId": "h1",
+        "loopIteration": 1,
+        "producedAt": "2026-01-02T05:04:05.250+02:00",
+        "role": "CONFIGURATION",
+        "content": [{ "contentType": "TEXT", "text": "hi" }],
+    });
+    let base = serde_json::json!({
+        "elementInstanceKey": "7",
+        "jobKey": "9",
+        "jobLeaseToken": "lease",
+        "history": [turn],
+    });
+    let mut missing_job_key = base.clone();
+    missing_job_key
+        .as_object_mut()
+        .expect("object")
+        .remove("jobKey");
+    let mut unknown_property = base.clone();
+    unknown_property["bogus"] = serde_json::json!(1);
+    let mut wrong_type = base.clone();
+    wrong_type["jobKey"] = serde_json::json!(true);
+    let mut nested_wrong_type = base.clone();
+    nested_wrong_type["history"][0]["loopIteration"] = serde_json::json!("one");
+
+    let app = app();
+    for (method, path) in [
+        (Method::POST, "/v2/agent-instances"),
+        (Method::PATCH, "/v2/agent-instances/2251799813685249"),
+    ] {
+        for (case, body) in [
+            ("missing jobKey", missing_job_key.to_string()),
+            ("unknown property", unknown_property.to_string()),
+            ("wrong type", wrong_type.to_string()),
+            ("nested wrong type", nested_wrong_type.to_string()),
+            // A non-empty body that is not JSON: whitespace is a syntax
+            // error on both surfaces, never an absent body.
+            ("whitespace-only body", "  \n\t ".to_string()),
+            ("null body", "null".to_string()),
+        ] {
+            let raw = body;
+            let wasm = if method == Method::POST {
+                decode_request::<AgentInstanceCreationRequest>(&raw).map(|_| ())
+            } else {
+                decode_request::<AgentInstanceUpdateRequest>(&raw).map(|_| ())
+            }
+            .expect_err(case);
+            let a = send(
+                &app,
+                method.clone(),
+                path,
+                Some("application/json"),
+                Body::from(raw),
+            )
+            .await;
+            assert_eq!(
+                a.status,
+                StatusCode::BAD_REQUEST,
+                "{path} {case}: {}",
+                a.body
+            );
+            let p = problem(&a);
+            assert_eq!(p["status"], 400, "{path} {case}");
+            assert_eq!(p["title"], wasm.title, "{path} {case}");
+            assert_eq!(p["detail"], wasm.detail.as_str(), "{path} {case}");
+            assert!(!leaks(&wasm.detail), "{path} {case}: {}", wasm.detail);
+        }
+    }
+    // The missing-property wording is Camunda's, on both surfaces.
+    let wasm = decode_request::<AgentInstanceCreationRequest>(&missing_job_key.to_string())
+        .expect_err("missing jobKey");
+    assert_eq!(wasm.detail, "No jobKey provided.");
 }

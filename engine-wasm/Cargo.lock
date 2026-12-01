@@ -914,6 +914,7 @@ version = "0.1.0"
 dependencies = [
  "nanobpm-gateway-rest",
  "nanobpmn-engine-core",
+ "nanobpmn-request-diagnostics",
  "serde",
  "serde_json",
  "validator",
@@ -941,6 +942,7 @@ dependencies = [
  "nanobpmn-agent-command",
  "nanobpmn-engine-core",
  "nanobpmn-read-model",
+ "nanobpmn-request-diagnostics",
  "nanobpmn-search",
  "serde",
  "serde_json",
@@ -961,6 +963,10 @@ dependencies = [
  "sqlite-wasm-rs",
  "tracing",
 ]
+
+[[package]]
+name = "nanobpmn-request-diagnostics"
+version = "0.1.0"
 
 [[package]]
 name = "nanobpmn-search"

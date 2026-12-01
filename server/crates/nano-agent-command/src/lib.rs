@@ -22,6 +22,7 @@ use nanobpmn_engine_core::{
     AgentHistoryToolCall, AgentHistoryTurn, AgentInstanceLimits, AgentInstanceStatus, AgentTool,
     Command, Event,
 };
+pub use nanobpmn_request_diagnostics::{json_syntax_detail, public_detail};
 
 /// An engine key (`u64`, as in `engine-core`).
 pub type Key = u64;
@@ -83,14 +84,22 @@ pub fn resolve_lease_token(
 
 /// Decode a JSON request body into the generated model exactly as the gateway's
 /// strict extractor does — an undefined property is rejected, never ignored —
-/// then run the generated validation. An absent body is rejected (both agent
-/// operations require one).
+/// then run the generated validation. A decode rejection's `detail` is the
+/// shared [`public_detail`] of the decoder's diagnostic, the same text the
+/// gateway's error-parity layer answers with (#2173). A non-empty body that is
+/// not JSON (whitespace-only included) is the gateway's JSON syntax rejection
+/// via [`json_syntax_detail`]; only a zero-byte body is absent, and an absent
+/// body is rejected (both agent operations require one).
 pub fn decode_request<T>(raw: &str) -> Result<T, Rejection>
 where
     T: serde::de::DeserializeOwned + serde::Serialize + validator::Validate,
 {
+    let syntax = serde_json::from_str::<serde_json::Value>(raw).err();
+    if let Some(detail) = json_syntax_detail(raw, syntax.map(|e| e.to_string()).as_deref()) {
+        return Err(Rejection::new(detail));
+    }
     let parsed = strict::decode_strict::<T>(raw.as_bytes())
-        .map_err(|e| Rejection::new(format!("invalid request body: {e}")))?
+        .map_err(|e| Rejection::new(public_detail(&e)))?
         .ok_or_else(|| Rejection::new("request body is required"))?;
     parsed
         .validate()

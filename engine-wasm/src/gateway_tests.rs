@@ -899,7 +899,12 @@ fn unsupported_media_type_is_rejected_before_any_mutation() {
         );
         let p = json_body(&res);
         assert_eq!(p["status"], json!(415));
-        assert_eq!(p["detail"], json!(UNSUPPORTED_MEDIA_TYPE_DETAIL));
+        assert_eq!(
+            p["detail"],
+            json!(nanobpmn_request_diagnostics::sanitize_detail(
+                UNSUPPORTED_MEDIA_TYPE_DETAIL
+            ))
+        );
     }
     let search = call(&mut eng, "POST", "/v2/process-instances/search", &json!({}));
     assert_eq!(
@@ -1029,13 +1034,14 @@ fn whitespace_only_optional_body_is_rejected_before_mutation() {
     for ws in [" ", "\n", " \t\r\n "] {
         let res = eng.handle_request("POST", &path, &headers, ws);
         assert_eq!(res.status, 400, "{ws:?}: {}", res.body);
-        // The served native detail (#2158): serde's syntax diagnostic with
-        // axum's extractor prefix stripped by `error_parity`.
-        assert!(
-            json_body(&res)["detail"]
-                .as_str()
-                .unwrap_or_default()
-                .starts_with("EOF while parsing a value at line "),
+        // The axum `Json` rejection text, formatted by the shared public
+        // formatter exactly as the gateway's error-parity layer does (#2173).
+        let syntax = serde_json::from_str::<J>(ws).expect_err("whitespace is not JSON");
+        assert_eq!(
+            json_body(&res)["detail"],
+            nanobpmn_request_diagnostics::public_detail(&format!(
+                "Failed to parse the request body as JSON: {syntax}"
+            )),
             "{ws:?}: {}",
             res.body
         );
@@ -1129,4 +1135,44 @@ fn evaluate_decision_failure_and_unknown_decision() {
         &json!({ "decisionDefinitionId": "nope" }),
     );
     assert_eq!(res.status, 404, "{}", res.body);
+}
+
+/// REST/WASM decode-error parity (#2173): the driver's request-decoding
+/// rejections carry the detail of the ONE shared formatter
+/// (`nanobpmn_request_diagnostics::public_detail`) the gateway's error-parity
+/// layer answers with, never a surface-local prefix or raw serde wording.
+#[test]
+fn request_decoding_errors_use_the_shared_public_formatter() {
+    use nanobpmn_request_diagnostics::{leaks, public_detail};
+
+    let mut eng = TestEngine::new();
+    deploy(&mut eng);
+    let headers = json!({ "Content-Type": "application/json" }).to_string();
+    for (case, body) in [
+        ("missing property", json!({ "variables": {} })),
+        (
+            "unknown property",
+            json!({ "processDefinitionId": "p", "bogus": 1 }),
+        ),
+        ("wrong type", json!({ "processDefinitionId": true })),
+    ] {
+        let raw = body.to_string();
+        let res = eng.handle_request("POST", "/v2/process-instances", &headers, &raw);
+        assert_eq!(res.status, 400, "{case}: {}", res.body);
+        let detail = json_body(&res)["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        assert!(!leaks(&detail), "{case}: {detail}");
+        assert!(
+            !detail.starts_with("invalid request body"),
+            "{case}: {detail}"
+        );
+        if let Err(e) = nanobpmn_search::strict::decode_strict::<
+            models::ProcessInstanceCreationInstruction,
+        >(raw.as_bytes())
+        {
+            assert_eq!(detail, public_detail(&e), "{case}");
+        }
+    }
 }

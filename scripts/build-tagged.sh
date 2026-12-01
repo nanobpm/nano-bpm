@@ -79,7 +79,7 @@ make -s generate
 if [ "$CONSOLE" = 1 ]; then
   # Hash each input separately: a ref predating an input (e.g. nano-search)
   # gets a deterministic MISSING marker instead of aborting under pipefail.
-  KEY=$( for p in console process-explorer engine-wasm spec server/crates/nano-search server/crates/nano-agent-command read-model engine-core scripts spec-patches openapi-generator-config.yaml Makefile; do
+  KEY=$( for p in console process-explorer engine-wasm spec server/crates/nano-search server/crates/nano-agent-command server/crates/nano-request-diagnostics read-model engine-core scripts spec-patches openapi-generator-config.yaml Makefile; do
       git rev-parse --verify --quiet "$FULL:$p" 2>/dev/null || echo "MISSING:$p"
     done | sha256sum | cut -c1-16 )
   CACHED_DIST="$DIST_CACHE/$KEY"
