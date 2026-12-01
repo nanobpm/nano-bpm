@@ -3485,6 +3485,17 @@ pub(crate) fn raft_group_missing(p: u64) -> (u16, String) {
     (503, format!("partition {p} has no Raft group; retry"))
 }
 
+/// Test-only (#2181) rendezvous: (reached-notifier, release-waiter).
+#[cfg(test)]
+type BroadcastRoutingGate = Arc<
+    std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+>;
+
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
@@ -3920,6 +3931,12 @@ pub struct ServerImpl {
     /// Test-only: panic the pump right after an apply produced follow-ups.
     #[cfg(test)]
     fail_routing_cascade_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only (#2181): when armed, the detached signal-broadcast task
+    /// reports (first sender) after its durable apply and before routing its
+    /// follow-ups, then waits for the release (receiver) — so a test can
+    /// cancel the submitter at exactly that point.
+    #[cfg(test)]
+    broadcast_routing_gate_for_test: BroadcastRoutingGate,
     /// Per-partition lock serializing a core REBUILD (promote / rebuild-as-receiver /
     /// shutdown auto-recovery): the old core is fully shut down and awaited, then the
     /// new core is constructed and registered, all under the partition's lock. Without
@@ -4597,6 +4614,8 @@ impl ServerImpl {
             fail_routing_pump_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             fail_routing_cascade_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            broadcast_routing_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             partition_rebuild_locks: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -12110,24 +12129,10 @@ impl ServerImpl {
             })
             .await;
         // A correlated token may advance onto a catch whose subscription lives
-        // on another partition: route those follow-ups like a publish does.
-        // The wait is bounded by its own deadline (#2168 review): routing runs
-        // in a detached supervisor that keeps (and records for re-drive)
-        // whatever is still in flight, so a slow peer never holds this
-        // broadcast's reply.
-        if Self::has_routable_subscription_events(&events) {
-            let routing = self
-                .drive_subscription_routing(Self::routable_events(&events), operation_reference);
-            if tokio::time::timeout(ROUTE_ATTEMPT_OBSERVE, routing)
-                .await
-                .is_err()
-            {
-                tracing::warn!(
-                    "signal broadcast: follow-up routing not finished within {:?}",
-                    ROUTE_ATTEMPT_OBSERVE
-                );
-            }
-        }
+        // on another partition. Those follow-ups are NOT routed here: this
+        // future is a cancellable client request, so the detached task inside
+        // `apply_routed_command` owns them from commit on (#2181), and has
+        // already routed them (bounded barrier) before answering.
         (events, applied, failed)
     }
 
@@ -13285,9 +13290,74 @@ impl ServerImpl {
                 ),
             };
         }
-        let Some(handle) = self.engine.local_for_partition(target) else {
+        let Some(handle) = self.engine.local_for_partition(target).cloned() else {
             return RoutedApply::NotHere;
         };
+        if !matches!(command, Command::BroadcastSignal { .. }) {
+            // Every other direct-path caller is itself a detached routing pump
+            // that owns (and records for re-drive) the follow-ups it gets back.
+            return Self::apply_direct(&handle, target, command, operation_reference).await;
+        }
+        // A signal broadcast's submitter is a cancellable client request
+        // (#2181): once the apply commits, its subscription follow-ups must
+        // be durable whatever happens to that future. A detached task owns
+        // the apply AND the routing of its follow-ups — exactly like the Raft
+        // path above — and the observer gets the result with the routable
+        // follow-ups stripped, then awaits the routing barrier so the
+        // broadcast still confirms only after its catches are opened.
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = self.clone();
+        tokio::spawn(async move {
+            let applied = Self::apply_direct(&handle, target, command, operation_reference).await;
+            let (applied, follow_ups) = match applied {
+                RoutedApply::Applied(mut events) => {
+                    let follow_ups = Self::routable_events(&events);
+                    events.retain(|e| !Self::is_routable_event(e));
+                    (RoutedApply::Applied(events), follow_ups)
+                }
+                other => (other, Vec::new()),
+            };
+            let _ = tx.send(applied);
+            if !follow_ups.is_empty() {
+                #[cfg(test)]
+                {
+                    let gate = server
+                        .broadcast_routing_gate_for_test
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .take();
+                    if let Some((reached, release)) = gate {
+                        let _ = reached.send(());
+                        let _ = release.await;
+                    }
+                }
+                server
+                    .route_late_follow_ups(follow_ups, operation_reference)
+                    .await;
+                server.signal_jobs_available();
+            }
+            let _ = done_tx.send(());
+        });
+        match rx.await {
+            Ok(applied) => {
+                if matches!(applied, RoutedApply::Applied(_)) {
+                    Self::await_routing_barrier(target, done_rx).await;
+                }
+                applied
+            }
+            Err(_) => RoutedApply::Failed(500, "direct apply task ended".into()),
+        }
+    }
+
+    /// Applies `command` on the locally owned engine of `target` (the
+    /// non-Raft path of [`Self::apply_routed_command`]) and awaits durability.
+    async fn apply_direct(
+        handle: &DeepthiHandle,
+        target: u64,
+        command: Command,
+        operation_reference: Option<i64>,
+    ) -> RoutedApply {
         let (result, commit) = handle
             .with(move |journal| {
                 match journal.apply_command_ref_at(command, now_millis(), operation_reference) {
@@ -59040,6 +59110,150 @@ mod subscription_placement_tests {
         );
     }
 
+    /// A signal catch followed by a message catch keyed on `orderId`.
+    const SIGNAL_THEN_MESSAGE_BPMN: &str = r#"
+      <bpmn:definitions
+          xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+          xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="signal-then-message">
+          <bpmn:startEvent id="s" />
+          <bpmn:intermediateCatchEvent id="go">
+            <bpmn:signalEventDefinition signalRef="Signal_1" />
+          </bpmn:intermediateCatchEvent>
+          <bpmn:intermediateCatchEvent id="await">
+            <bpmn:messageEventDefinition messageRef="Message_1" />
+          </bpmn:intermediateCatchEvent>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="go" />
+          <bpmn:sequenceFlow id="f1" sourceRef="go" targetRef="await" />
+          <bpmn:sequenceFlow id="f2" sourceRef="await" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="Signal_1" name="go-signal" />
+        <bpmn:message id="Message_1" name="after-signal">
+          <bpmn:extensionElements>
+            <zeebe:subscription correlationKey="=orderId" />
+          </bpmn:extensionElements>
+        </bpmn:message>
+      </bpmn:definitions>"#;
+
+    /// #2181: once a signal broadcast committed, its subscription follow-ups
+    /// are durable whatever happens to the submitter. The submitter is parked
+    /// right after commit and cancelled; the signal-to-message catch must
+    /// still reach `Open` (not stay `Opening`) and correlate.
+    #[tokio::test]
+    async fn signal_broadcast_follow_ups_survive_submitter_cancellation() {
+        let server = single_node_multi_partition();
+        server
+            .deploy_centralized(
+                vec![(
+                    "signal-then-message.bpmn".into(),
+                    SIGNAL_THEN_MESSAGE_BPMN.into(),
+                )],
+                "<default>".into(),
+            )
+            .await
+            .expect("deploy succeeds");
+        let mut chosen: Option<(String, nanobpmn_engine_core::Key)> = None;
+        for i in 0..64u32 {
+            let order = format!("sig-order-{i}");
+            let mut variables = std::collections::BTreeMap::new();
+            variables.insert("orderId".to_string(), Value::Str(order.clone()));
+            let (key, _completed) = server
+                .create_for_stream(Some("signal-then-message".into()), None, variables)
+                .await
+                .expect("create succeeds");
+            if nanobpmn_engine_core::subscription_partition(&order, 4)
+                != nanobpmn_engine_core::partition_of(key)
+            {
+                chosen = Some((order, key));
+                break;
+            }
+        }
+        let (order, instance_key) = chosen.expect("a cross-partition placement within 64 creates");
+
+        // Arm the gate: the detached task stops after its durable apply,
+        // before routing; the submitter is cancelled while it is held there.
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *server
+            .broadcast_routing_gate_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((reached_tx, release_rx));
+        let all: Vec<u64> = (0..4).collect();
+        let submitter = {
+            let server = server.clone();
+            tokio::spawn(async move {
+                server
+                    .broadcast_signal_local(
+                        "go-signal".into(),
+                        std::collections::BTreeMap::new(),
+                        all,
+                        None,
+                        None,
+                    )
+                    .await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), reached_rx)
+            .await
+            .expect("the detached task reached the routing gate")
+            .expect("gate sender kept");
+        submitter.abort();
+        assert!(
+            submitter
+                .await
+                .expect_err("submitter aborted")
+                .is_cancelled(),
+            "the submitter was cancelled after commit, before routing"
+        );
+        release_tx
+            .send(())
+            .expect("detached task still owns routing");
+
+        // The routed Opening arms the canonical subscription on the
+        // correlation key's partition; unrouted, it never appears there.
+        let handle = server
+            .engine_handle_for(nanobpmn_engine_core::subscription_partition(&order, 4))
+            .expect("subscription partition is local");
+        let mut open = false;
+        for _ in 0..300 {
+            open = handle
+                .with(move |j| {
+                    j.state().message_subscriptions.values().any(|s| {
+                        s.instance_key == instance_key
+                            && s.state == nanobpmn_engine_core::MessageSubscriptionState::Open
+                    })
+                })
+                .await;
+            if open {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            open,
+            "the committed Opening reached Open despite the cancel"
+        );
+
+        let (_mk, correlated) = server
+            .correlate_message_local(
+                "after-signal".into(),
+                order,
+                std::collections::BTreeMap::new(),
+                None,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("correlation with a valid business id");
+        assert_eq!(correlated, Some(instance_key), "the catch correlates");
+        let (_vars, completed) = server
+            .await_completion_for_stream(instance_key, None, Some(2000))
+            .await;
+        assert!(completed, "instance completes after the correlation");
+    }
+
     #[tokio::test]
     async fn message_start_correlation_reaches_partition_zero() {
         // The route-to-one publish target set always includes partition 0, where
@@ -65459,6 +65673,10 @@ mod no_direct_engine_apply_guard {
         // applies through: proposes via the target's Raft leader, applies
         // locally only when Raft is off. #1307.
         "ServerImpl::apply_routed_command",
+        // The non-Raft branch of `apply_routed_command`, factored out so a
+        // detached task can own a signal broadcast's apply (#2181). Only
+        // reached when Raft is off.
+        "ServerImpl::apply_direct",
         // `activate_on` is an intentional leader-local activation step.
         "ServerImpl::activate_on",
     ];
