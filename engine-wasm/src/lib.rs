@@ -4974,8 +4974,6 @@ mod read_channel_tests {
             None,
             None,
             None,
-            None,
-            None,
         )
         .unwrap();
         assert_eq!(
