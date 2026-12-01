@@ -4,7 +4,8 @@
 //   * prebuilt cargo tools only through .github/actions/cargo-tool (cached on
 //     tool@version, retried taiki-e/install-action on a miss) — never a direct
 //     taiki-e/install-action, whose uncached fetch 403'd in the engine-core job;
-//   * curl/wget only with --retry N + --retry-all-errors (curl) / --tries=N + --retry-on-http-error (wget),
+//   * curl/wget only with --retry N + --retry-all-errors + --fail/-f (curl; without
+//     --fail an HTTP 403 is a successful exit, never retried) / --tries=N + --retry-on-http-error (wget),
 //     so a 403/5xx is retried rather than fatal;
 //   * Maven jobs restore ~/.m2 (setup-java `cache: maven`) and the JVM client
 //     configures resolver retries in .mvn/maven.config.
@@ -24,7 +25,7 @@ const code = (text) =>
 export function unretriedFetch(text) {
   return code(text)
     .filter(({ c }) => {
-      if (/(^|[\s;&|(])curl\s+(-|https?:|["$])/.test(c)) return !(/--retry[=\s]+0*[1-9]\d*\b/.test(c) && /--retry-all-errors\b/.test(c));
+      if (/(^|[\s;&|(])curl\s+(-|https?:|["$])/.test(c)) return !(/--retry[=\s]+0*[1-9]\d*\b/.test(c) && /--retry-all-errors\b/.test(c) && /\s(--fail(-with-body)?|-[a-zA-Z]*f[a-zA-Z]*)(?=\s|$)/.test(c));
       if (/(^|[\s;&|(])wget\s+(-|https?:|["$])/.test(c))
         return !(/(--tries[=\s]|\s-t\s*)0*[1-9]\d*\b/.test(c) && /--retry-on-http-error[=\s]\S*(403|5\d\d)/.test(c));
       return false;
@@ -94,6 +95,12 @@ test('unretriedFetch flags bare curl/wget and accepts retried ones', () => {
   assert.deepEqual(unretriedFetch('run: curl -fsSL https://x -o y'), ['line 1']);
   assert.deepEqual(unretriedFetch('curl -fsSL --retry 5 https://x'), ['line 1'], '--retry alone does not retry a 403');
   assert.deepEqual(unretriedFetch('curl -fsSL --retry 5 --retry-all-errors https://x'), []);
+  assert.deepEqual(unretriedFetch('curl --retry 5 --retry-all-errors https://x'), ['line 1'], 'without --fail a 403 exits 0 and is not retried');
+  assert.deepEqual(unretriedFetch('curl -sSL --retry 5 --retry-all-errors https://x'), ['line 1']);
+  assert.deepEqual(unretriedFetch('curl --fail --retry 5 --retry-all-errors https://x'), []);
+  assert.deepEqual(unretriedFetch('curl --fail-with-body --retry 5 --retry-all-errors https://x'), []);
+  assert.deepEqual(unretriedFetch('curl --fail-early --retry 5 --retry-all-errors https://x'), ['line 1'], '--fail-early is not HTTP-failure handling');
+  assert.deepEqual(unretriedFetch('curl -sSf --retry 5 --retry-all-errors https://x'), []);
   assert.deepEqual(unretriedFetch('curl -fsSL --retry 0 --retry-all-errors https://x -o y'), ['line 1'], '--retry 0 disables retries');
   assert.deepEqual(unretriedFetch('curl -fsSL --retry 00 --retry-all-errors https://x'), ['line 1']);
   assert.deepEqual(unretriedFetch('x\n  wget https://x'), ['line 2']);
