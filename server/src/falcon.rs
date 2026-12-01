@@ -878,6 +878,7 @@ async fn handle_client_frame(
         ClientFrame::SuspendInstance { .. } => "suspend_instance",
         ClientFrame::ResumeInstance { .. } => "resume_instance",
         ClientFrame::DeleteInstanceHistory { .. } => "delete_instance_history",
+        ClientFrame::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
         ClientFrame::RouteSubscription { .. } => "route_subscription",
@@ -1472,6 +1473,41 @@ async fn handle_client_frame(
                     body: Some(Value::String(message)),
                 }),
             };
+        }
+        ClientFrame::SetProcessDefinitionSuspension {
+            corr,
+            selection,
+            suspended,
+        } => {
+            // A non-owner gateway forwarded this to the deploy-partition owner
+            // (#2179). Apply it locally only: a node that no longer owns
+            // partition 0 answers 503 and never forwards again, so two nodes
+            // that disagree on the owner cannot loop the frame.
+            let frame = match server
+                .apply_definition_suspension_local(selection, suspended)
+                .await
+            {
+                Ok(outcomes) => match serde_json::to_value(&outcomes) {
+                    Ok(body) => ServerFrame::CommandResult {
+                        corr,
+                        status: 200,
+                        body: Some(body),
+                    },
+                    Err(e) => ServerFrame::CommandResult {
+                        corr,
+                        status: 500,
+                        body: Some(Value::String(format!(
+                            "definition suspension outcome encoding failed: {e}"
+                        ))),
+                    },
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
         }
         ClientFrame::InstallDeployment {
             corr,

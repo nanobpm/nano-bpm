@@ -1058,6 +1058,22 @@ impl PeerLink {
         .await
     }
 
+    /// Forwards a process-definition suspend/resume (#2179) to this peer (the
+    /// deploy-partition owner), which applies it like a deployment and fans
+    /// it out. A 200 reply carries the outcomes as a JSON array.
+    pub async fn set_process_definition_suspension(
+        &self,
+        selection: nano_falcon_protocol::DefinitionSelection,
+        suspended: bool,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::SetProcessDefinitionSuspension {
+            corr,
+            selection,
+            suspended,
+        })
+        .await
+    }
+
     /// Broadcasts an already-minted deployment's `ProcessDeployed` events to this
     /// peer so it durably installs the definition(s) on its owned partitions.
     /// `operation_reference` is the deploying request's `operationReference`

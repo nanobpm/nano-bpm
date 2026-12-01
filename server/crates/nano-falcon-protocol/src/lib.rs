@@ -178,6 +178,52 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #2179: the definition-suspension forward round-trips its exact wire
+    /// shape (both selection forms) and its outcome body.
+    #[test]
+    fn set_process_definition_suspension_wire_shape() {
+        let by_key = serde_json::json!({
+            "type": "setProcessDefinitionSuspension", "corr": 3, "suspended": true,
+            "selection": {"by": "key", "processDefinitionKey": 42}
+        });
+        let frame: ClientFrame = serde_json::from_value(by_key.clone()).unwrap();
+        let ClientFrame::SetProcessDefinitionSuspension {
+            corr,
+            selection,
+            suspended,
+        } = &frame
+        else {
+            panic!("decodes as a definition-suspension forward");
+        };
+        assert_eq!(
+            (*corr, selection, *suspended),
+            (
+                3,
+                &DefinitionSelection::Key {
+                    process_definition_key: 42
+                },
+                true
+            )
+        );
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), by_key);
+        let by_id = serde_json::json!({
+            "type": "setProcessDefinitionSuspension", "corr": 4, "suspended": false,
+            "selection": {"by": "id", "processDefinitionId": "p", "version": 2}
+        });
+        let frame: ClientFrame = serde_json::from_value(by_id.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&frame).unwrap(), by_id);
+        let outcome = DefinitionSuspensionOutcome {
+            process_definition_key: 7,
+            version: 1,
+            changed: true,
+        };
+        assert_eq!(
+            serde_json::to_value(outcome).unwrap(),
+            serde_json::json!({"processDefinitionKey": 7, "version": 1, "changed": true})
+        );
+    }
+
     /// #1600 (#1556 step 4): `PublishMessage`, `RouteSubscription` and
     /// `InstallDeployment` gained an additive `operationReference`. A frame
     /// from an older node (no `operationReference`) still decodes — as `None`,
@@ -675,6 +721,20 @@ pub enum ClientFrame {
         /// The REST request's `operationReference` (#1606).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_reference: Option<i64>,
+    },
+    /// **Intra-cluster only.** A gateway that does not own the deploy partition
+    /// (partition 0) forwards a process-definition suspend (`suspended = true`)
+    /// or resume (#2177, #2179) to its owner, which applies it like a
+    /// deployment and fans it out. Answered by a `CommandResult`: 200 with a
+    /// JSON array of [`DefinitionSuspensionOutcome`]s, or 400/404/503/5xx with
+    /// the detail string. Only sent to an owner advertising
+    /// `FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD`, so an older peer never
+    /// receives a variant it cannot decode (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    SetProcessDefinitionSuspension {
+        corr: u64,
+        selection: DefinitionSelection,
+        suspended: bool,
     },
     /// **Intra-cluster only.** A gateway forwards a by-key process-instance
     /// resumption to the peer that owns the instance's partition. Answered by a
@@ -1216,6 +1276,37 @@ pub struct ModifyInstanceInstructions {
     /// Move instructions (Camunda 8.9 `moveInstructions`).
     #[serde(default)]
     pub move_instructions: Vec<nanobpmn_engine_core::MoveInstruction>,
+}
+
+/// Which process-definition versions a suspend/resume request (#2177)
+/// selects: one version by key, or by BPMN id (every version, or one). The
+/// single type shared by the REST handlers, the intra-cluster
+/// [`ClientFrame::SetProcessDefinitionSuspension`] forward and the owner's
+/// apply, so the three cannot drift.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "by", rename_all = "camelCase")]
+pub enum DefinitionSelection {
+    #[serde(rename_all = "camelCase")]
+    Key { process_definition_key: u64 },
+    #[serde(rename_all = "camelCase")]
+    Id {
+        process_definition_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant_id: Option<String>,
+    },
+}
+
+/// One selected version and whether a suspend/resume request changed its
+/// suspension state (`false` = it was already in the requested state). The
+/// body of a successful [`ClientFrame::SetProcessDefinitionSuspension`] reply.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefinitionSuspensionOutcome {
+    pub process_definition_key: u64,
+    pub version: i32,
+    pub changed: bool,
 }
 
 /// Which Falcon channel a connection arrived on. The public `/falcon` channel is
