@@ -3379,8 +3379,10 @@ pub struct State {
     /// (#2118), keyed by the parent's call-activity element-instance key.
     /// A **replicated** record derived only from
     /// [`crate::Event::CallReleaseOutputsRetained`]; removed when that
-    /// element instance completes or terminates, or the parent reaches a
-    /// terminal state. Lets the stranded-completion net release a parent with
+    /// element instance completes or terminates, when
+    /// [`crate::Event::CallReleaseStarted`] marks the ad-hoc tool bridge
+    /// seeding the call scope from it, or when the parent reaches a terminal
+    /// state. Lets the stranded-completion net release a parent with
     /// the child's real output, independent of the completed child's shell.
     /// Additive; omitted when empty.
     #[cfg_attr(

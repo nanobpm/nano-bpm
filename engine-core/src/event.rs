@@ -1885,7 +1885,9 @@ pub enum Event {
     /// durable, replicated source a lost release is replayed from: it
     /// survives the child's eviction and every replica holds it at the same
     /// log index. It is consumed when the call-activity element instance
-    /// completes or terminates, or when the parent reaches a terminal state.
+    /// completes or terminates, when the ad-hoc tool bridge seeds the call
+    /// scope from it (`CallReleaseStarted`), or when the parent reaches a
+    /// terminal state.
     /// Additive variant (old journals never contain it).
     CallReleaseOutputsRetained {
         /// The calling (parent) process instance.
