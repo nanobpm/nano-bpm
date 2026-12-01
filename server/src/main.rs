@@ -12043,7 +12043,77 @@ impl ServerImpl {
                     .collect()
             })
             .unwrap_or_default();
-        let (mut message_key, mut instance, local_failed) = self
+        // Dedup ordering (#1943): a `message_id` is checked on the hash
+        // partition, and Zeebe rejects a duplicate before ANY partition
+        // applies. When a peer writes the hash partition, apply there FIRST
+        // so a 409 is surfaced before this node's partition 0 (message-start
+        // subscriptions) correlates or starts an instance.
+        let mut completed: std::collections::HashSet<u64> = std::collections::HashSet::new();
+        let mut pre_key: Option<u64> = None;
+        let mut pre_instance: Option<u64> = None;
+        if buffering.message_id.is_some() && self.peers.has_peers() {
+            let topology = self.engine.topology();
+            let hash_partition = nanobpmn_engine_core::subscription_partition(
+                &correlation_key,
+                topology.num_partitions,
+            );
+            let node = self.partition_write_node(hash_partition);
+            if node != topology.node_id {
+                let link = self.peers.link(node).await.map_err(|e| {
+                    tracing::warn!("message dedup pre-flight: node {node} unreachable: {e}");
+                    CorrelateError::SubscriptionOpenPending
+                })?;
+                if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_BUFFERING) {
+                    tracing::warn!(
+                        "message dedup pre-flight: node {node} does not support message \
+                         buffering; not sending a buffered publication to it"
+                    );
+                    return Err(CorrelateError::SubscriptionOpenPending);
+                }
+                let res = link
+                    .publish_message(
+                        name.clone(),
+                        correlation_key.clone(),
+                        variables.clone(),
+                        business_id.clone(),
+                        Some(vec![hash_partition]),
+                        operation_reference,
+                        None,
+                        buffering.time_to_live,
+                        buffering.message_id.clone(),
+                    )
+                    .await
+                    .map_err(|e| {
+                        tracing::warn!("message dedup pre-flight to node {node} failed: {e}");
+                        CorrelateError::SubscriptionOpenPending
+                    })?;
+                if res.status == 409
+                    && let Some(error) = buffering.already_exists(&name, &correlation_key)
+                {
+                    return Err(CorrelateError::Engine(error));
+                }
+                let body = res.body.as_ref();
+                let field = |k: &str| {
+                    body.and_then(|b| b.get(k))
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse::<u64>().ok())
+                };
+                pre_key = field("messageKey");
+                pre_instance = field("correlatedInstanceKey");
+                if res.status != 200 || (pre_key.is_none() && pre_instance.is_none()) {
+                    // Not provably applied (a non-leader no-op or a failure):
+                    // fail closed with a retryable error rather than applying
+                    // partition 0 ahead of an unchecked dedup.
+                    tracing::warn!(
+                        "message dedup pre-flight to node {node}: status {}, not applied",
+                        res.status
+                    );
+                    return Err(CorrelateError::SubscriptionOpenPending);
+                }
+                completed.insert(hash_partition);
+            }
+        }
+        let (local_key, local_instance, local_failed) = self
             .correlate_message_local_tracked(
                 name.clone(),
                 correlation_key.clone(),
@@ -12051,10 +12121,13 @@ impl ServerImpl {
                 business_id.clone(),
                 None,
                 operation_reference,
-                None,
+                // Partition 0 records the key the hash partition minted.
+                pre_key,
                 &buffering,
             )
             .await?;
+        let mut message_key = pre_key.or(local_key);
+        let mut instance = pre_instance.or(local_instance);
 
         if self.peers.has_peers() {
             let topology = self.engine.topology();
@@ -12098,7 +12171,6 @@ impl ServerImpl {
             // instances for one request (#1307).
             const PUBLISH_FANOUT_ATTEMPTS: usize = 8;
             let mut attempt = 0;
-            let mut completed: std::collections::HashSet<u64> = std::collections::HashSet::new();
             loop {
                 attempt += 1;
                 // The partitions each addressed node is asked to apply this
@@ -29163,10 +29235,6 @@ fn completion_command(
     job_command_with_lease(command, lease_token).with_business_id(business_id)
 }
 
-/// HTTP status for a job-completion business-id rejection (Camunda 8.10
-/// `JobCompletionRequest.businessId`), or `None` for any other error. Shared by
-/// the REST and stream mappings: an empty id is INVALID_ARGUMENT (400); a
-/// child instance or a differing already-assigned id is INVALID_STATE (409).
 /// The status a peer's `PublishMessage` handler rejects an engine error with:
 /// the business-id contract, plus a duplicate `messageId` as 409 (#1943) so
 /// the originator can surface ALREADY_EXISTS. Anything else is invalid data.
@@ -29177,6 +29245,10 @@ pub(crate) fn publish_rejection_status(e: &EngineError) -> u16 {
     }
 }
 
+/// HTTP status for a job-completion business-id rejection (Camunda 8.10
+/// `JobCompletionRequest.businessId`), or `None` for any other error. Shared by
+/// the REST and stream mappings: an empty id is INVALID_ARGUMENT (400); a
+/// child instance or a differing already-assigned id is INVALID_STATE (409).
 fn business_id_rejection_status(e: &EngineError) -> Option<u16> {
     match e {
         EngineError::BusinessIdInvalid { .. } => Some(400),
@@ -37733,6 +37805,120 @@ mod clustered_startup_tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         assert_eq!(stamped, types::Nullable::Present("order-7".to_string()));
+    }
+
+    /// #1943 (red-first): a duplicate `messageId` whose hash partition lives on
+    /// a PEER must be rejected before the gateway's own partition 0 applies it
+    /// — otherwise the message-start subscription there starts an instance and
+    /// the client is still told ALREADY_EXISTS.
+    #[tokio::test]
+    async fn duplicate_message_id_with_remote_hash_partition_has_no_local_side_effect() {
+        let proc = ProcessBuilder::new("order-flow")
+            .message_start_event("start", "order-placed")
+            .service_task("work", "dedup-work")
+            .end_event("end")
+            .connect("start", "work")
+            .connect("work", "end")
+            .build()
+            .expect("valid message-start process");
+        let mut names = std::collections::HashMap::new();
+        names.insert("order-flow".to_string(), "order.bpmn".to_string());
+        // The EMPTY correlation key: a message start with no key has no
+        // one-active-instance-per-key guard, so an unguarded duplicate would
+        // visibly start a second instance. Pick a partition count where its
+        // hash partition is owned by node 1 (owner_of(p) = p % 2).
+        let key = String::new();
+        let partitions = (2..64u64)
+            .find(|n| nanobpmn_engine_core::subscription_partition("", *n) % 2 == 1)
+            .expect("a partition count placing the empty key on node 1");
+
+        let node1_topology = cluster::Topology {
+            node_id: 1,
+            peers: vec!["unused".into(), "unused".into()],
+            num_partitions: partitions,
+            replication_factor: 1,
+        };
+        let node1 = build_server_in_memory(
+            node1_topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect(),
+            node1_topology,
+        );
+        let node1_url = serve_node(&node1).await;
+
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://unused".into(), node1_url],
+            num_partitions: partitions,
+            replication_factor: 1,
+        };
+        let node0 = build_server_in_memory(
+            topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect(),
+            topology,
+        );
+        node0
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy message-start process on the partition-0 owner");
+        let buffering = MessageBuffering {
+            time_to_live: Some(60_000),
+            message_id: Some("dup-1".into()),
+        };
+        // A message start may place its instance on any partition of either
+        // node (and routes it asynchronously), so count cluster-wide after the
+        // routing settles.
+        let instances = || async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let mut n = 0;
+            for node in [&node0, &node1] {
+                for h in node.engine.all() {
+                    n += h.with(|j| j.engine().state().instances.len()).await;
+                }
+            }
+            n
+        };
+        node0
+            .publish_message_cluster(
+                "order-placed".into(),
+                key.clone(),
+                None,
+                None,
+                None,
+                buffering.clone(),
+            )
+            .await
+            .expect("first publication succeeds");
+        let after_first = instances().await;
+        assert_eq!(after_first, 1, "the first publication starts one instance");
+        let duplicate = node0
+            .publish_message_cluster("order-placed".into(), key, None, None, None, buffering)
+            .await;
+        assert!(
+            matches!(
+                duplicate,
+                Err(CorrelateError::Engine(
+                    EngineError::MessageAlreadyExists { .. }
+                ))
+            ),
+            "a duplicate messageId is ALREADY_EXISTS, got {duplicate:?}"
+        );
+        assert_eq!(
+            instances().await,
+            after_first,
+            "a rejected duplicate must not start an instance on partition 0"
+        );
     }
 
     #[tokio::test]
