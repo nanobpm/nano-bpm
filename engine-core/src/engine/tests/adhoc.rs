@@ -5031,3 +5031,90 @@ fn adhoc_cancel_remaining_terminates_a_two_level_subprocess_tool_depth_first() {
     );
     assert!(engine.is_completed(inst));
 }
+
+/// #2118 review: a journal cut AFTER the ad-hoc call-activity tool bridge
+/// seeded the tool child's scope (`ScopedVariablesUpdated`) but BEFORE its
+/// `ElementCompleted` must not let the stranded-completion net replay the
+/// retained release: re-running the bridge would evaluate the chained output
+/// mappings against the already-seeded scope and change the result
+/// (`summary` would become the child's summary instead of the healthy
+/// single-pass `null`). The seed consumes the retained record, so the net
+/// fails closed for this intermediate state.
+#[test]
+fn a_cut_after_the_adhoc_tool_seed_does_not_replay_the_retained_release() {
+    let mut engine = Engine::new();
+    let mut journal = Vec::new();
+    for def in adhoc_agent_with_chained_output_call_activity_tool() {
+        journal.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+    }
+    journal.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "parent",
+                vars(&[("askedAbout", Value::Str("a mortgage".into()))]),
+            ))
+            .unwrap(),
+    );
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .unwrap();
+    journal.extend(
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("CallSpecialist")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+    );
+    let child_jobs = engine.activate_jobs("probe-child", "W", 10, 1_000, 0);
+    journal.extend(
+        engine
+            .apply_command(Command::complete_job_with(
+                child_jobs[0].key,
+                vars(&[
+                    ("status", Value::Str("resolved".into())),
+                    ("summary", Value::Str("Monthly payment is $1,516.".into())),
+                ]),
+            ))
+            .unwrap(),
+    );
+    let call_eik = journal
+        .iter()
+        .find_map(|e| match e {
+            Event::CallReleaseOutputsRetained {
+                call_element_instance_key,
+                ..
+            } => Some(*call_element_instance_key),
+            _ => None,
+        })
+        .expect("the tool child's output is retained");
+    // The LAST write to the tool scope: the bridge's seed (input mappings
+    // write it earlier, at activation).
+    let cut = journal
+        .iter()
+        .rposition(|e| {
+            matches!(e, Event::ScopedVariablesUpdated { scope_key, .. } if *scope_key == call_eik)
+        })
+        .expect("the bridge seeds the tool scope");
+    assert!(
+        journal[cut + 1..].iter().any(|e| matches!(e,
+            Event::ElementCompleted { element_instance_key, .. } if *element_instance_key == call_eik)),
+        "the cut precedes the tool's completion"
+    );
+    let mut replica = Engine::new();
+    replica.apply_replayed_events(journal[..=cut].to_vec());
+    replica
+        .apply_command(Command::MarkStrandedRepairBoundary)
+        .unwrap();
+    assert_eq!(
+        replica.stranded_completion_command(),
+        None,
+        "the net must not re-run the bridge over the seeded scope"
+    );
+}

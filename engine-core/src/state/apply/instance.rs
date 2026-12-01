@@ -182,6 +182,19 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             scope_key,
             variables,
         } => {
+            // #2118: a write to a call activity's own scope after its child's
+            // output was retained is the release's bridge seeding that scope
+            // (the ad-hoc call-activity tool path). From here the release is
+            // in progress, not lost: replaying it would re-evaluate the output
+            // mappings against the seeded scope. Consume the record so a
+            // journal cut at this point fails closed instead.
+            if state
+                .pending_call_releases
+                .get(scope_key)
+                .is_some_and(|r| r.parent_instance_key == *instance_key)
+            {
+                state.pending_call_releases.remove(scope_key);
+            }
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 // A write targeting the root scope lands in the shared `variables`
                 // Arc (the flat fast path); any other scope holds its own local map.
