@@ -879,6 +879,7 @@ async fn handle_client_frame(
         ClientFrame::ResumeInstance { .. } => "resume_instance",
         ClientFrame::DeleteInstanceHistory { .. } => "delete_instance_history",
         ClientFrame::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
+        ClientFrame::ListDefinitionInstances { .. } => "list_definition_instances",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
         ClientFrame::RouteSubscription { .. } => "route_subscription",
@@ -1508,6 +1509,25 @@ async fn handle_client_frame(
                 },
             };
             conn.send(frame);
+        }
+        ClientFrame::ListDefinitionInstances {
+            corr,
+            process_definition_keys,
+            suspended,
+        } => {
+            // A gateway collecting a definition suspend/resume batch (#2205):
+            // answer from this node's own read model only, never fan out again.
+            let from = if suspended {
+                nanobpmn_engine_core::ProcessInstanceState::Suspended
+            } else {
+                nanobpmn_engine_core::ProcessInstanceState::Active
+            };
+            let keys = server.local_definition_instance_keys(&process_definition_keys, from);
+            conn.send(ServerFrame::CommandResult {
+                corr,
+                status: 200,
+                body: Some(Value::from(keys)),
+            });
         }
         ClientFrame::InstallDeployment {
             corr,

@@ -19117,18 +19117,15 @@ impl ServerImpl {
             .map_err(|e| (502u16, format!("malformed suspension response: {e}")))
     }
 
-    /// The process instances `includeProcessInstances` changes (#2177): every
-    /// instance of a selected version that is in the state the transition
-    /// leaves (`ACTIVE` for a suspension, `SUSPENDED` for a resumption).
-    fn definition_suspension_instance_items(
+    /// The keys of the instances of `process_definition_keys` in state `from`
+    /// that THIS node's read model projects (its own partitions), sorted.
+    pub(crate) fn local_definition_instance_keys(
         &self,
-        outcomes: &[DefinitionSuspensionOutcome],
+        process_definition_keys: &[u64],
         from: ProcessInstanceState,
-    ) -> Vec<BatchItem> {
-        let keys: std::collections::BTreeSet<String> = outcomes
-            .iter()
-            .map(|o| o.process_definition_key.to_string())
-            .collect();
+    ) -> Vec<u64> {
+        let keys: std::collections::BTreeSet<String> =
+            process_definition_keys.iter().map(u64::to_string).collect();
         let mut items: Vec<u64> = self
             .store
             .process_instances()
@@ -19137,7 +19134,93 @@ impl ServerImpl {
             .map(|i| i.key)
             .collect();
         items.sort_unstable();
-        items.into_iter().map(BatchItem::process_instance).collect()
+        items
+    }
+
+    /// Fails closed (503) unless every peer can answer
+    /// `ListDefinitionInstances` (#2205). Checked BEFORE the definition is
+    /// changed, so an `includeProcessInstances` request never reports success
+    /// while skipping the instances on a peer it cannot ask.
+    async fn check_definition_instance_listing(&self) -> Result<(), (u16, String)> {
+        for node in self.engine.peer_nodes() {
+            let link = self.peer_link(node).await.map_err(|(_, m)| {
+                (
+                    503,
+                    format!("includeProcessInstances unavailable: peer {node} unreachable: {m}"),
+                )
+            })?;
+            if !link
+                .supports(nano_falcon_protocol::cluster_join::FEATURE_DEFINITION_INSTANCE_LISTING)
+            {
+                return Err((
+                    503,
+                    format!(
+                        "includeProcessInstances unavailable: peer {node} cannot list its \
+                         instances yet (rolling upgrade in progress)"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// The process instances `includeProcessInstances` changes (#2177): every
+    /// instance of a selected version that is in the state the transition
+    /// leaves (`ACTIVE` for a suspension, `SUSPENDED` for a resumption),
+    /// collected from EVERY node's read model (#2205) — each node projects only
+    /// its own partitions, so the gateway's view alone misses remote instances.
+    /// Any peer that cannot answer fails the collection (503): a retry is safe,
+    /// the definition change is idempotent.
+    async fn definition_suspension_instance_items(
+        &self,
+        outcomes: &[DefinitionSuspensionOutcome],
+        from: ProcessInstanceState,
+    ) -> Result<Vec<BatchItem>, (u16, String)> {
+        let def_keys: Vec<u64> = outcomes.iter().map(|o| o.process_definition_key).collect();
+        let mut all: std::collections::BTreeSet<u64> = self
+            .local_definition_instance_keys(&def_keys, from)
+            .into_iter()
+            .collect();
+        let suspended = from == ProcessInstanceState::Suspended;
+        for node in self.engine.peer_nodes() {
+            let link = self.peer_link(node).await.map_err(|(_, m)| {
+                (
+                    503,
+                    format!("instance collection: peer {node} unreachable: {m}"),
+                )
+            })?;
+            let res = link
+                .list_definition_instances(def_keys.clone(), suspended)
+                .await
+                .map_err(|e| {
+                    (
+                        503,
+                        format!("instance collection from peer {node} failed: {e}"),
+                    )
+                })?;
+            if res.status != 200 {
+                return Err((
+                    503,
+                    format!(
+                        "instance collection from peer {node} answered {}",
+                        res.status
+                    ),
+                ));
+            }
+            let keys: Vec<u64> = res
+                .body
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| {
+                    (
+                        502,
+                        format!("malformed instance listing from peer {node}: {e}"),
+                    )
+                })?
+                .unwrap_or_default();
+            all.extend(keys);
+        }
+        Ok(all.into_iter().map(BatchItem::process_instance).collect())
     }
 
     /// `POST /v2/process-definitions/suspension` (`suspendProcessDefinitions`,
@@ -19178,6 +19261,14 @@ impl ServerImpl {
                 b.include_process_instances,
             ),
         };
+        if include.unwrap_or(false)
+            && let Err((_, d)) = self.check_definition_instance_listing().await
+        {
+            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                ProblemKind::Unavailable,
+                d,
+            )));
+        }
         let outcomes = match self.apply_definition_suspension(selection, true).await {
             Ok(o) => o,
             Err((404, d)) => {
@@ -19202,8 +19293,18 @@ impl ServerImpl {
             }
         };
         let batch_operation_key = if include.unwrap_or(false) {
-            let items =
-                self.definition_suspension_instance_items(&outcomes, ProcessInstanceState::Active);
+            let items = match self
+                .definition_suspension_instance_items(&outcomes, ProcessInstanceState::Active)
+                .await
+            {
+                Ok(items) => items,
+                Err((_, d)) => {
+                    return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                        ProblemKind::Unavailable,
+                        d,
+                    )));
+                }
+            };
             let key = self.drive_process_instance_batch(
                 models::BatchOperationTypeEnum::SuspendProcessInstance,
                 items,
@@ -19279,6 +19380,14 @@ impl ServerImpl {
                 b.include_process_instances,
             ),
         };
+        if include.unwrap_or(false)
+            && let Err((_, d)) = self.check_definition_instance_listing().await
+        {
+            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                ProblemKind::Unavailable,
+                d,
+            )));
+        }
         let outcomes = match self.apply_definition_suspension(selection, false).await {
             Ok(o) => o,
             Err((404, d)) => {
@@ -19303,8 +19412,18 @@ impl ServerImpl {
             }
         };
         let batch_operation_key = if include.unwrap_or(false) {
-            let items = self
-                .definition_suspension_instance_items(&outcomes, ProcessInstanceState::Suspended);
+            let items = match self
+                .definition_suspension_instance_items(&outcomes, ProcessInstanceState::Suspended)
+                .await
+            {
+                Ok(items) => items,
+                Err((_, d)) => {
+                    return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                        ProblemKind::Unavailable,
+                        d,
+                    )));
+                }
+            };
             let key = self.drive_process_instance_batch(
                 models::BatchOperationTypeEnum::ResumeProcessInstance,
                 items,
@@ -60487,6 +60606,223 @@ mod subscription_placement_tests {
             parse_signal_fanout_reply(res.body.as_ref()),
             (None, Vec::new())
         );
+    }
+
+    /// #2205: `includeProcessInstances` on a definition suspend/resume changes
+    /// the instances on EVERY node's partitions, not just the gateway's. The
+    /// instances are spread over a two-node cluster; the suspension enters
+    /// through node 1 and the resumption through node 0, and each must reach
+    /// all of them.
+    #[tokio::test]
+    async fn definition_suspension_include_instances_spans_a_two_node_cluster() {
+        use apis::process_definition::ResumeProcessDefinitionsResponse as Resume;
+        use apis::process_definition::SuspendProcessDefinitionsResponse as Suspend;
+        let (n0, n1) = two_node_cluster().await;
+        n0.deploy_centralized(
+            vec![("work.bpmn".into(), SERVICE_THEN_CATCH_BPMN.into())],
+            "<default>".into(),
+        )
+        .await
+        .expect("deploy");
+        let create_body =
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
+                models::ProcessInstanceCreationInstructionById::new("work-then-wait".to_string()),
+            );
+        let mut def_key = String::new();
+        let mut instances = std::collections::BTreeSet::new();
+        for _ in 0..8 {
+            let created = match n0.create_process_instance_impl(&create_body).await {
+                Ok(apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(r)) => r,
+                other => panic!("expected 200 create, got {other:?}"),
+            };
+            def_key = created.process_definition_key.0.clone();
+            instances.insert(created.process_instance_key.0.parse::<u64>().expect("key"));
+        }
+        let in_state = |state: ProcessInstanceState| {
+            let mut keys = std::collections::BTreeSet::new();
+            for node in [&n0, &n1] {
+                for i in node.store.process_instances() {
+                    if i.state == state && instances.contains(&i.key) {
+                        keys.insert(i.key);
+                    }
+                }
+            }
+            keys
+        };
+        let (in_state, total) = (&in_state, instances.len());
+        let wait_all = |state: ProcessInstanceState| async move {
+            for _ in 0..1000 {
+                if in_state(state).len() == total {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            false
+        };
+        assert!(
+            wait_all(ProcessInstanceState::Active).await,
+            "every instance is projected ACTIVE"
+        );
+        let on_node1 = n1
+            .store
+            .process_instances()
+            .iter()
+            .filter(|i| instances.contains(&i.key))
+            .count();
+        assert!(
+            on_node1 > 0 && on_node1 < instances.len(),
+            "instances span both nodes ({on_node1} of {} on node 1)",
+            instances.len()
+        );
+
+        let mut by_key = models::ProcessDefinitionSuspensionInstructionByKey::new(
+            models::ProcessDefinitionKey(def_key),
+        );
+        by_key.include_process_instances = Some(true);
+        match n1
+            .suspend_process_definitions_impl(
+                &models::ProcessDefinitionSuspensionInstruction::ProcessDefinitionSuspensionInstructionByKey(by_key),
+            )
+            .await
+            .unwrap()
+        {
+            Suspend::Status200_TheSuspensionRequestWasAccepted(r) => {
+                assert!(matches!(r.batch_operation_key, types::Nullable::Present(_)));
+            }
+            other => panic!("expected 200 suspension, got {other:?}"),
+        }
+        assert!(
+            wait_all(ProcessInstanceState::Suspended).await,
+            "every instance, on both nodes, is suspended: {:?}",
+            in_state(ProcessInstanceState::Suspended)
+        );
+
+        let mut by_id =
+            models::ProcessDefinitionResumptionInstructionById::new("work-then-wait".to_string());
+        by_id.include_process_instances = Some(true);
+        match n0
+            .resume_process_definitions_impl(
+                &models::ProcessDefinitionResumptionInstruction::ProcessDefinitionResumptionInstructionById(by_id),
+            )
+            .await
+            .unwrap()
+        {
+            Resume::Status200_TheResumptionRequestWasAccepted(r) => {
+                assert!(matches!(r.batch_operation_key, types::Nullable::Present(_)));
+            }
+            other => panic!("expected 200 resumption, got {other:?}"),
+        }
+        assert!(
+            wait_all(ProcessInstanceState::Active).await,
+            "every instance, on both nodes, is resumed: {:?}",
+            in_state(ProcessInstanceState::Active)
+        );
+    }
+
+    /// #2205 review: `includeProcessInstances` fails closed. A peer that cannot
+    /// be asked during the preflight makes BOTH handlers answer 503 before the
+    /// definition changes (a later plain request still reports the change), and
+    /// a peer lost after the preflight fails the instance collection with 503,
+    /// which the handlers map to 503 before any batch operation is created.
+    #[tokio::test]
+    async fn definition_suspension_include_instances_fails_closed_on_unreachable_peer() {
+        use apis::process_definition::ResumeProcessDefinitionsResponse as Resume;
+        use apis::process_definition::SuspendProcessDefinitionsResponse as Suspend;
+        let (n0, n1) = two_node_cluster().await;
+        n0.deploy_centralized(
+            vec![("work.bpmn".into(), SERVICE_THEN_CATCH_BPMN.into())],
+            "<default>".into(),
+        )
+        .await
+        .expect("deploy");
+        let suspend = |include: bool| {
+            let n1 = &n1;
+            async move {
+                let mut b = models::ProcessDefinitionSuspensionInstructionById::new(
+                    "work-then-wait".to_string(),
+                );
+                b.include_process_instances = Some(include);
+                n1.suspend_process_definitions_impl(
+                    &models::ProcessDefinitionSuspensionInstruction::ProcessDefinitionSuspensionInstructionById(b),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let resume = |include: bool| {
+            let n1 = &n1;
+            async move {
+                let mut b = models::ProcessDefinitionResumptionInstructionById::new(
+                    "work-then-wait".to_string(),
+                );
+                b.include_process_instances = Some(include);
+                n1.resume_process_definitions_impl(
+                    &models::ProcessDefinitionResumptionInstruction::ProcessDefinitionResumptionInstructionById(b),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Preflight failure on suspend: 503, definition untouched.
+        n1.peers.fail_node(0).await;
+        match suspend(true).await {
+            Suspend::Status503_TheServiceIsCurrentlyUnavailable(_) => {}
+            other => panic!("expected 503 suspension, got {other:?}"),
+        }
+        n1.peers.heal_node(0).await;
+        let def_key = match suspend(false).await {
+            Suspend::Status200_TheSuspensionRequestWasAccepted(r) => {
+                assert_eq!(
+                    r.process_definitions[0].outcome, "SUSPENDED",
+                    "the failed includeProcessInstances request must not have suspended it"
+                );
+                assert!(matches!(r.batch_operation_key, types::Nullable::Null));
+                r.process_definitions[0]
+                    .process_definition_key
+                    .0
+                    .parse::<u64>()
+                    .expect("key")
+            }
+            other => panic!("expected 200 suspension, got {other:?}"),
+        };
+
+        // Preflight failure on resume: 503, definition stays suspended.
+        n1.peers.fail_node(0).await;
+        match resume(true).await {
+            Resume::Status503_TheServiceIsCurrentlyUnavailable(_) => {}
+            other => panic!("expected 503 resumption, got {other:?}"),
+        }
+        n1.peers.heal_node(0).await;
+        match resume(false).await {
+            Resume::Status200_TheResumptionRequestWasAccepted(r) => assert_eq!(
+                r.process_definitions[0].outcome, "RESUMED",
+                "the failed includeProcessInstances request must not have resumed it"
+            ),
+            other => panic!("expected 200 resumption, got {other:?}"),
+        }
+
+        // A peer lost after the preflight fails the collection (no partial
+        // item list, so no batch operation), for both directions.
+        n1.peers.fail_node(0).await;
+        let outcomes = [DefinitionSuspensionOutcome {
+            process_definition_key: def_key,
+            version: 1,
+            changed: true,
+        }];
+        for from in [
+            ProcessInstanceState::Active,
+            ProcessInstanceState::Suspended,
+        ] {
+            match n1
+                .definition_suspension_instance_items(&outcomes, from)
+                .await
+            {
+                Err((503, _)) => {}
+                other => panic!("expected a 503 collection failure, got {other:?}"),
+            }
+        }
+        drop(n0);
     }
 
     /// #2168 review: a forwarded broadcast must never block the peer link or
