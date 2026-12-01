@@ -5,8 +5,8 @@
 # the tree clean. Real generated files are never touched (#2222).
 #
 # Nested calls (NANO_FMT_STUBS_OWNER inherited from an outer wrapper) run the
-# command directly. Independent concurrent callers are serialized on a lock
-# directory, so one caller's cleanup can never remove stubs another still
+# command directly. Independent concurrent callers are serialized on a kernel
+# file lock, so one caller's cleanup can never remove stubs another still
 # needs. Stubs created externally (a manual `fmt-stub-codegen.sh` run: the
 # state file exists but no wrapper owns it) are used and left in place.
 set -euo pipefail
@@ -18,23 +18,22 @@ fi
 repo_root=$(git rev-parse --show-toplevel)
 git_dir() { (cd "$repo_root" && git rev-parse --path-format=absolute --git-path "$1"); }
 state_file=$(git_dir fmt-stubs.created)
-lock_dir=$(git_dir fmt-stubs.lock)
+lock_file=$(git_dir fmt-stubs.lock)
 
-# Acquire the lock; reclaim it if its holder is gone (killed with SIGKILL).
-while ! mkdir "$lock_dir" 2>/dev/null; do
-	holder=$(cat "$lock_dir/pid" 2>/dev/null || true)
-	if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
-		rm -rf "$lock_dir"
-		continue
-	fi
-	sleep 0.2
-done
-echo $$ >"$lock_dir/pid"
+# Acquire an exclusive kernel lock (flock(2)) on fd 9. The kernel drops it
+# when the holder dies, however it dies, so there is no stale lock to reclaim
+# and no window where a lock exists without an owner. flock(1) where present
+# (Linux), else perl's flock (macOS, Git for Windows).
+exec 9>"$lock_file"
+if command -v flock >/dev/null 2>&1; then
+	flock 9
+else
+	perl -e 'use Fcntl qw(:flock); open(my $f, ">&=", 9) or die "fd 9: $!"; flock($f, LOCK_EX) or die "flock: $!"'
+fi
 
 owned=0
 cleanup() {
 	if [ "$owned" = 1 ]; then "$repo_root/scripts/fmt-stub-codegen.sh" --cleanup || true; fi
-	rm -rf "$lock_dir"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -44,4 +43,4 @@ if [ ! -f "$state_file" ]; then
 	"$repo_root/scripts/fmt-stub-codegen.sh"
 fi
 export NANO_FMT_STUBS_OWNER=$$
-"$@"
+"$@" 9>&-

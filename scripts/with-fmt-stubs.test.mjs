@@ -89,6 +89,40 @@ test('overlapping independent invocations never remove stubs the other still nee
     const codes = await Promise.all([go(`${check}; sleep 0.3`), go(`sleep 0.1; ${check}; sleep 1; ${check}`)]);
     assert.deepEqual(codes, [0, 0]);
     assert.deepEqual(stubsPresent(dir), []);
-    assert.equal(existsSync(join(dir, '.git', 'fmt-stubs.lock')), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a lock left by a killed holder never blocks a later caller', () => {
+  const dir = freshRepo();
+  try {
+    // A SIGKILLed holder leaves the lock file (and possibly stubs) behind.
+    const r1 = spawnSync(join(dir, 'scripts', 'with-fmt-stubs.sh'), ['sh', '-c', 'kill -9 $PPID'], { cwd: dir, encoding: 'utf8' });
+    assert.equal(r1.signal ?? 'SIGKILL', 'SIGKILL');
+    writeFileSync(join(dir, '.git', 'fmt-stubs.lock'), '');
+    const r = spawnSync(join(dir, 'scripts', 'with-fmt-stubs.sh'), ['true'], { cwd: dir, encoding: 'utf8', timeout: 10000 });
+    assert.equal(r.status, 0, r.stderr);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the perl fallback serializes overlapping callers when flock(1) is absent', async () => {
+  const dir = freshRepo();
+  try {
+    const { spawn } = await import('node:child_process');
+    const bin = join(dir, 'nobin');
+    mkdirSync(bin);
+    // A PATH holding every tool the scripts need except flock.
+    for (const tool of ['bash', 'sh', 'git', 'perl', 'cat', 'mkdir', 'rm', 'sleep', 'printf', 'dirname', 'mv', 'touch', 'grep', 'sed']) {
+      const p = spawnSync('sh', ['-c', `command -v ${tool}`], { encoding: 'utf8' }).stdout.trim();
+      if (p) execFileSync('ln', ['-s', p, join(bin, tool)]);
+    }
+    const env = { ...process.env, PATH: bin };
+    const check = `for p in ${STUBS.join(' ')}; do [ -f "$p" ] || exit 7; done`;
+    const go = (cmd) => new Promise((res) => {
+      const c = spawn(join(dir, 'scripts', 'with-fmt-stubs.sh'), ['sh', '-c', cmd], { cwd: dir, env });
+      c.on('exit', (code) => res(code));
+    });
+    const codes = await Promise.all([go(`${check}; sleep 0.3`), go(`sleep 0.1; ${check}; sleep 1; ${check}`)]);
+    assert.deepEqual(codes, [0, 0]);
+    assert.deepEqual(stubsPresent(dir), []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
