@@ -335,6 +335,13 @@
       "count": 1,
       "reason": "gates the definition-suspension Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 2177
+    },
+    {
+      "file": "engine-core/src/engine/message_start_lock.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the message-start lock Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 2137
     }
   ]
 }

@@ -8271,6 +8271,8 @@ fn message_start_correlation_is_recorded() {
             element_id: "start".into(),
             message_name: "order-placed".into(),
             correlation_key: "c-1".into(),
+            // The start took the one-active-instance-per-key lock (#2137).
+            lock_partition: Some(0),
         }
     );
 }
@@ -8296,6 +8298,7 @@ fn dispatched_message_start_records_the_correlation_on_the_target() {
                 process_definition_key: 7,
                 message_name: "order-placed".into(),
                 correlation_key: "c".into(),
+                lock_partition: None,
             }),
             delivery_key: 0,
         })
@@ -8348,6 +8351,7 @@ fn dispatched_message_start_pins_the_correlated_definition_across_redeploy() {
                 process_definition_key: v1,
                 message_name: "order-placed".into(),
                 correlation_key: "c".into(),
+                lock_partition: None,
             }),
             delivery_key: 0,
         })
@@ -8697,6 +8701,7 @@ fn message_correlation_records_route_by_own_keys_not_shared_message_key() {
             element_id: "s".into(),
             message_name: "m".into(),
             correlation_key: "c".into(),
+            lock_partition: None,
         },
         Event::MessageCorrelated {
             subscription_key: own(3),

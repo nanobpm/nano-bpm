@@ -35,6 +35,7 @@ mod flow_scope;
 pub(crate) mod gateway_route;
 pub(crate) mod join_guard;
 mod memory;
+pub(crate) mod message_start_lock;
 mod mi_start;
 mod migration;
 mod modify;
@@ -368,6 +369,10 @@ pub struct Engine {
     /// opened message subscriptions that may correlate a **buffered** message
     /// (#1874). Per-command scratch: reset by every `plan_command_at`.
     buffer_scan_from: usize,
+    /// Message-start locks (#2137) released on this partition during the
+    /// current drain, whose next deferred start runs on the next quiescent
+    /// pass. Per-command scratch.
+    pending_lock_releases: Vec<(String, String)>,
     /// Still-open persistent subscriptions that took a buffered message and
     /// may take the next one (#1874). Per-command scratch.
     buffer_requeue: VecDeque<Key>,
@@ -910,6 +915,7 @@ impl Engine {
             pending_timer_fires: VecDeque::new(),
             timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
+            pending_lock_releases: Vec::new(),
             buffer_requeue: VecDeque::new(),
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
@@ -1272,6 +1278,7 @@ impl Engine {
             pending_timer_fires: VecDeque::new(),
             timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
+            pending_lock_releases: Vec::new(),
             buffer_requeue: VecDeque::new(),
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
@@ -2148,9 +2155,195 @@ impl Engine {
                     element_id: start_event,
                     message_name: m.message_name,
                     correlation_key: m.correlation_key,
+                    lock_partition: m.lock_partition,
                 },
             );
         }
+    }
+
+    /// Releases the message-start lock (#2137) `instance_key` holds, if any,
+    /// as it ends: inline when the lock lives on this partition (and starts
+    /// the next deferred message start on the next quiescent pass), else by a
+    /// routed [`Event::MessageStartLockReleaseDispatched`].
+    fn release_message_start_lock_of(&mut self, log: &mut Vec<Event>, instance_key: Key) {
+        let Some(holder) = self
+            .state
+            .message_start_lock_holders
+            .get(&instance_key)
+            .cloned()
+        else {
+            return;
+        };
+        self.release_message_start_lock(
+            log,
+            holder.lock_partition,
+            holder.process_id,
+            holder.correlation_key,
+            holder.message_key,
+            instance_key,
+        );
+    }
+
+    /// The single release path for a message-start lock (#2137): inline when
+    /// the lock lives on this partition (the next deferred start runs on the
+    /// next quiescent pass), else by a routed
+    /// [`Event::MessageStartLockReleaseDispatched`]. Used both when a holder
+    /// ends and when a lock-bearing start mints no instance (a dispatch
+    /// suppressed by definition suspension), so no path can strand a lock.
+    fn release_message_start_lock(
+        &mut self,
+        log: &mut Vec<Event>,
+        lock_partition: u64,
+        process_id: String,
+        correlation_key: String,
+        message_key: Key,
+        instance_key: Key,
+    ) {
+        if lock_partition == self.partition_id {
+            self.emit(
+                log,
+                Event::MessageStartLockReleased {
+                    partition: self.partition_id,
+                    process_id: process_id.clone(),
+                    correlation_key: correlation_key.clone(),
+                    message_key,
+                    instance_key,
+                },
+            );
+            self.pending_lock_releases
+                .push((process_id, correlation_key));
+        } else {
+            let delivery_key = self.mint_key();
+            self.emit(
+                log,
+                Event::MessageStartLockReleaseDispatched {
+                    lock_partition,
+                    process_id,
+                    correlation_key,
+                    message_key,
+                    instance_key,
+                    delivery_key,
+                },
+            );
+        }
+    }
+
+    /// Starts the next deferred message start (#2137) waiting on every lock
+    /// released since the last pass, dropping the expired ones ahead of it.
+    /// Returns whether any event was emitted.
+    fn start_next_deferred_message_starts(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &mut VecDeque<Step>,
+    ) -> bool {
+        let from = log.len();
+        let released = std::mem::take(&mut self.pending_lock_releases);
+        for (process_id, correlation_key) in released {
+            self.start_next_deferred_message_start(log, queue, process_id, correlation_key);
+        }
+        log.len() > from
+    }
+
+    /// The collector for one released lock: gathers the deferred queue's
+    /// deadlines lazily, asks [`message_start_lock::next_startable_deferred`] which entry
+    /// starts, drops the expired ones before it and starts that one under a
+    /// fresh lock.
+    fn start_next_deferred_message_start(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &mut VecDeque<Step>,
+        process_id: String,
+        correlation_key: String,
+    ) {
+        let lock_held = self
+            .state
+            .message_start_locks
+            .get(&process_id)
+            .is_some_and(|m| m.contains_key(&correlation_key));
+        if lock_held {
+            return;
+        }
+        // Borrow the queue: read deadlines/keys only, and clone just the one
+        // start we dispatch (not the whole backlog with its variables).
+        let Some(deferred) = self
+            .state
+            .message_start_deferred
+            .get(&process_id)
+            .and_then(|m| m.get(&correlation_key))
+        else {
+            return;
+        };
+        if deferred.is_empty() {
+            return;
+        }
+        // Scan lazily to the first live entry: no copy of the backlog, so
+        // draining N live starts costs O(1) per release, not O(N).
+        // A start whose pinned definition was suspended after it was
+        // deferred is dropped like an expired one (r4749974818): a publish to
+        // a suspended definition starts no instance either.
+        let now = self.now;
+        let suspended = &self.state.suspended_process_definitions;
+        let next = message_start_lock::next_startable_deferred(
+            deferred
+                .iter()
+                .map(|d| (d.deadline, suspended.contains(&d.process_definition_key))),
+            now,
+        );
+        let drop_until = next.unwrap_or(deferred.len());
+        let removed: Vec<Key> = deferred
+            .iter()
+            .take(drop_until)
+            .map(|d| d.message_key)
+            .collect();
+        let selected = next.and_then(|i| deferred.get(i)).cloned();
+        for message_key in removed {
+            self.emit(
+                log,
+                Event::MessageStartDeferredRemoved {
+                    partition: self.partition_id,
+                    process_id: process_id.clone(),
+                    correlation_key: correlation_key.clone(),
+                    message_key,
+                },
+            );
+        }
+        let Some(d) = selected else {
+            return;
+        };
+        self.emit(
+            log,
+            Event::MessageStartDeferredRemoved {
+                partition: self.partition_id,
+                process_id: process_id.clone(),
+                correlation_key: correlation_key.clone(),
+                message_key: d.message_key,
+            },
+        );
+        self.emit(
+            log,
+            Event::MessageStartLockAcquired {
+                partition: self.partition_id,
+                process_id: process_id.clone(),
+                correlation_key: correlation_key.clone(),
+                message_key: d.message_key,
+            },
+        );
+        self.start_or_dispatch_instance(
+            log,
+            queue,
+            process_id,
+            d.start_element_id,
+            d.variables,
+            Vec::new(),
+            d.business_id,
+            Some(MessageStartCorrelation {
+                message_key: d.message_key,
+                process_definition_key: d.process_definition_key,
+                message_name: d.message_name,
+                correlation_key,
+                lock_partition: Some(self.partition_id),
+            }),
+        );
     }
 
     /// Registers one deployment bundle under a single shared deployment key
@@ -3027,6 +3220,7 @@ impl Engine {
         self.gateway_trigger_payloads.clear();
         self.pending_timer_fires.clear();
         self.buffer_scan_from = 0;
+        self.pending_lock_releases.clear();
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
         self.buffer_candidates.clear();
@@ -4111,6 +4305,35 @@ impl Engine {
                         Event::MessageExpired {
                             message_key,
                             partition: self.partition_id,
+                        },
+                    );
+                }
+                // Expire deferred message starts (#2137) past their TTL even
+                // while the lock's holder is still running: otherwise every
+                // TTL publish against a long-lived holder would stay queued
+                // (heap and snapshot growth) until the lock is released.
+                let mut expired_starts: Vec<(String, String, Key)> = Vec::new();
+                for (process_id, by_key) in &self.state.message_start_deferred {
+                    for (correlation_key, deferred) in by_key {
+                        for d in deferred {
+                            if d.deadline <= now {
+                                expired_starts.push((
+                                    process_id.clone(),
+                                    correlation_key.clone(),
+                                    d.message_key,
+                                ));
+                            }
+                        }
+                    }
+                }
+                for (process_id, correlation_key, message_key) in expired_starts {
+                    self.emit(
+                        &mut log,
+                        Event::MessageStartDeferredRemoved {
+                            partition: self.partition_id,
+                            process_id,
+                            correlation_key,
+                            message_key,
                         },
                     );
                 }
@@ -5465,6 +5688,52 @@ impl Engine {
                 };
                 started.sort_unstable();
                 for (process_id, start_element_id, process_definition_key) in started {
+                    // One active instance per (process, correlation key)
+                    // (#2137, Zeebe `MessageCorrelationKeyCheck`).
+                    let lock_held = self
+                        .state
+                        .message_start_locks
+                        .get(&process_id)
+                        .is_some_and(|m| m.contains_key(&correlation_key));
+                    let decision = message_start_lock::publish_decision(
+                        correlation_key.is_empty(),
+                        lock_held,
+                        time_to_live,
+                    );
+                    let lock_partition = match decision {
+                        message_start_lock::PublishDecision::StartUnlocked => None,
+                        message_start_lock::PublishDecision::StartAndLock => {
+                            self.emit(
+                                &mut log,
+                                Event::MessageStartLockAcquired {
+                                    partition: self.partition_id,
+                                    process_id: process_id.clone(),
+                                    correlation_key: correlation_key.clone(),
+                                    message_key,
+                                },
+                            );
+                            Some(self.partition_id)
+                        }
+                        message_start_lock::PublishDecision::Defer => {
+                            self.emit(
+                                &mut log,
+                                Event::MessageStartDeferred {
+                                    partition: self.partition_id,
+                                    process_id,
+                                    correlation_key: correlation_key.clone(),
+                                    message_key,
+                                    message_name: message_name.clone(),
+                                    start_element_id,
+                                    process_definition_key,
+                                    variables: variables.clone(),
+                                    business_id: business_id.clone(),
+                                    deadline: now.saturating_add(time_to_live),
+                                },
+                            );
+                            continue;
+                        }
+                        message_start_lock::PublishDecision::Drop => continue,
+                    };
                     self.start_or_dispatch_instance(
                         &mut log,
                         &mut queue,
@@ -5478,6 +5747,7 @@ impl Engine {
                             process_definition_key,
                             message_name: message_name.clone(),
                             correlation_key: correlation_key.clone(),
+                            lock_partition,
                         }),
                     );
                 }
@@ -7257,7 +7527,23 @@ impl Engine {
                 // Routed from the deploy partition's StartInstanceDispatched: mint
                 // the start-triggered instance here, in this partition's namespace,
                 // so start-triggered load spreads across the cluster.
-                if definition_suspension::creation_allowed(target_suspended) {
+                if !definition_suspension::creation_allowed(target_suspended) {
+                    // The suppressed start mints no holder, so release the
+                    // message-start lock it carries (r4749974872); otherwise
+                    // the key stays locked forever.
+                    if let Some(m) = message_start.as_ref() {
+                        if let Some(lock_partition) = m.lock_partition {
+                            self.release_message_start_lock(
+                                &mut log,
+                                lock_partition,
+                                process_id.clone(),
+                                m.correlation_key.clone(),
+                                m.message_key,
+                                0,
+                            );
+                        }
+                    }
+                } else {
                     self.start_message_or_plain_instance(
                         &mut log,
                         &mut queue,
@@ -7278,6 +7564,40 @@ impl Engine {
                             subscription_key: None,
                             close_tombstone: false,
                         },
+                    );
+                }
+            }
+
+            Command::ReleaseMessageStartLock {
+                process_id,
+                correlation_key,
+                message_key,
+                instance_key,
+            } => {
+                // Routed from the instance partition (#2137). Idempotent: only
+                // the holder's release frees the lock.
+                let held_by_it = self
+                    .state
+                    .message_start_locks
+                    .get(&process_id)
+                    .and_then(|m| m.get(&correlation_key))
+                    == Some(&message_key);
+                if held_by_it {
+                    self.emit(
+                        &mut log,
+                        Event::MessageStartLockReleased {
+                            partition: self.partition_id,
+                            process_id: process_id.clone(),
+                            correlation_key: correlation_key.clone(),
+                            message_key,
+                            instance_key,
+                        },
+                    );
+                    self.start_next_deferred_message_start(
+                        &mut log,
+                        &mut queue,
+                        process_id,
+                        correlation_key,
                     );
                 }
             }
@@ -7932,6 +8252,17 @@ impl Engine {
             // already drained gets its buffered-correlation opportunity before
             // the sweep completes the scope and disarms it. A correlation
             // enqueues work; drain it (the sweeps re-run after).
+            // A message-start lock released during this drain (#2137) starts
+            // the next deferred message start for it.
+            if queue.is_empty() && !self.pending_lock_releases.is_empty() {
+                let released_from = log.len();
+                if self.start_next_deferred_message_starts(log, &mut queue) {
+                    if let Drive::Pause = driver.after_step(&log[released_from..]) {
+                        return Some(Paused { queue, cursor });
+                    }
+                    continue;
+                }
+            }
             if queue.is_empty() {
                 let buffered_from = log.len();
                 self.correlate_buffered_messages(log, &mut queue);
@@ -7991,6 +8322,11 @@ impl Engine {
             // completion (and any cascade up the parent chain) before quiescing.
             if !followups.is_empty() {
                 queue.extend(followups);
+                continue;
+            }
+            // A completion may have released a message-start lock (#2137):
+            // start the next deferred message start before quiescing.
+            if !self.pending_lock_releases.is_empty() {
                 continue;
             }
             // Quiescent: fire the next due timer of a `TriggerTimers` batch, if
@@ -20495,8 +20831,12 @@ impl Engine {
                 _ => {}
             }
         }
+        let ended = event.terminal_instance_key();
         state::apply(&mut self.state, &event);
         log.push(event);
+        if let Some(instance_key) = ended {
+            self.release_message_start_lock_of(log, instance_key);
+        }
         if let Some((instance_key, job_key, lease, commit)) = resolution {
             self.settle_job_history(log, instance_key, job_key, &lease, commit);
         }

@@ -1,0 +1,51 @@
+{
+  "name": "message-start-buffered-one-instance-per-key",
+  "bpmn": "process.bpmn",
+  "processId": "parity-msg-start-one-per-key",
+  "start": {
+    "op": "publishMessage",
+    "name": "parity-msg-start-one-per-key-start",
+    "correlationKey": "parity-msg-start-one-per-key",
+    "variables": {
+      "n": 1
+    },
+    "timeToLive": 600000
+  },
+  "steps": [
+    {
+      "op": "publishMessage",
+      "name": "parity-msg-start-one-per-key-start",
+      "correlationKey": "parity-msg-start-one-per-key",
+      "variables": {
+        "n": 2
+      },
+      "timeToLive": 600000
+    },
+    {
+      "op": "activateAndComplete",
+      "jobType": "msg-start-one-per-key-a",
+      "expectJobs": 1,
+      "variables": {}
+    },
+    {
+      "op": "activateAndComplete",
+      "jobType": "msg-start-one-per-key-a",
+      "expectJobs": 1,
+      "variables": {}
+    }
+  ],
+  "expect": {
+    "completed": true,
+    "variables": {
+      "n": 1
+    },
+    "jobsCreated": {
+      "msg-start-one-per-key-a": 1
+    },
+    "completedElements": {
+      "StartEvent_MS": 1,
+      "Task_A": 1,
+      "EndEvent_1": 1
+    }
+  }
+}

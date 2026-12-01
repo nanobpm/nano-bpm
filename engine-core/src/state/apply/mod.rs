@@ -157,7 +157,16 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::RoutedDeliveryRecorded { .. } => subscription::apply_subscription(state, event),
         // A history-only record (#1300): the instance it names was already
         // created by the preceding `ProcessInstanceCreated`.
-        Event::MessageStartEventCorrelated { .. } => {}
+        // …except that a start which took the message-start lock (#2137)
+        // makes its instance the lock's holder, released when it ends.
+        Event::MessageStartEventCorrelated { .. }
+        | Event::MessageStartLockAcquired { .. }
+        | Event::MessageStartDeferred { .. }
+        | Event::MessageStartDeferredRemoved { .. }
+        | Event::MessageStartLockReleased { .. }
+        | Event::MessageStartLockReleaseDispatched { .. } => {
+            subscription::apply_message_start_lock(state, event)
+        }
         // The resume handshake (#1949) is a routing record only: the state it
         // re-offers lives on the message partition.
         Event::MessageSubscriptionResuming { .. } | Event::MessageCorrelationSettled { .. } => {}

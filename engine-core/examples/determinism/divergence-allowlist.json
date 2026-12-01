@@ -124,6 +124,121 @@
       "issue": "#1999",
       "upgrade": "upgrade-boundary",
       "rationale": "upgrade-boundary: Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a mixed-version cluster would journal different events for the same MI body completion — the old build re-applies the activity's output mappings at body completion (an extra variable write, or an IO_MAPPING_ERROR incident on an empty loop) where the new build propagates only the output collection — so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
+    },
+    {
+      "scenario": "message-start-lock",
+      "expected": {
+        "remint_keys": true,
+        "only_in_prev": [
+          {
+            "variant": "ProcessInstanceCreated",
+            "process_id": "msl-process"
+          },
+          {
+            "variant": "MessageStartEventCorrelated"
+          },
+          {
+            "variant": "ElementActivating",
+            "element_id": "msl-start"
+          },
+          {
+            "variant": "ElementActivated",
+            "element_id": "msl-start"
+          },
+          {
+            "variant": "ElementCompleting",
+            "element_id": "msl-start"
+          },
+          {
+            "variant": "ElementCompleted",
+            "element_id": "msl-start"
+          },
+          {
+            "variant": "SequenceFlowTaken",
+            "from": "msl-start"
+          },
+          {
+            "variant": "ElementActivating",
+            "element_id": "msl-wait"
+          },
+          {
+            "variant": "ElementActivated",
+            "element_id": "msl-wait"
+          },
+          {
+            "variant": "MessageSubscriptionCreated",
+            "element_id": "msl-wait"
+          }
+        ],
+        "only_in_head": [
+          {
+            "variant": "MessageStartLockAcquired"
+          },
+          {
+            "variant": "ProcessInstanceCreated",
+            "process_id": "msl-process"
+          },
+          {
+            "variant": "MessageStartEventCorrelated"
+          },
+          {
+            "variant": "ElementActivating",
+            "element_id": "msl-start"
+          },
+          {
+            "variant": "ElementActivated",
+            "element_id": "msl-start"
+          },
+          {
+            "variant": "ElementCompleting",
+            "element_id": "msl-start"
+          },
+          {
+            "variant": "ElementCompleted",
+            "element_id": "msl-start"
+          },
+          {
+            "variant": "SequenceFlowTaken",
+            "from": "msl-start"
+          },
+          {
+            "variant": "ElementActivating",
+            "element_id": "msl-wait"
+          },
+          {
+            "variant": "ElementActivated",
+            "element_id": "msl-wait"
+          },
+          {
+            "variant": "MessageSubscriptionCreated",
+            "element_id": "msl-wait"
+          }
+        ],
+        "unbalanced": {
+          "reason": "Zeebe MessageCorrelationKeyCheck parity (#2137): only one ACTIVE instance of a process per non-empty message-start correlation key. Head takes the lock on the first publish (MessageStartLockAcquired, a variant the previous release never emits) and starts nothing for the second same-key publish while that instance is active (no time-to-live: dropped), where the previous release started a second instance. The instance-start patterns are declared on BOTH sides because the first instance is common to both builds while the second exists only on prev: the scenario-level multiset keeps the first instance balanced, and prev's second instance is the unbalanced surplus. The publish's message_key is a raw (never re-minted) sequence key that the earlier ratified scenarios (call-activity-child-activation, unarmable-boundary-timer) already shift on the previous release, so it is normalized for this scenario's message events only."
+        },
+        "field_overrides": [
+          {
+            "variant": "MessagePublished",
+            "field": "message_key",
+            "value": 0
+          },
+          {
+            "variant": "MessageStartEventCorrelated",
+            "field": "message_key",
+            "value": 0
+          },
+          {
+            "variant": "MessageStartLockAcquired",
+            "field": "message_key",
+            "value": 0
+          }
+        ]
+      },
+      "introduced_in": "v0.16.0",
+      "issue": "#2137",
+      "upgrade": "upgrade-boundary",
+      "rationale": "upgrade-boundary: project policy, no capability gate (operator decision on https://github.com/nanobpm/nano-bpm/pull/2194). Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a mixed-version cluster would journal different events for the same publish — the new build takes a message-start lock and defers or drops a repeat same-key publish while the holder is active, where the old build starts another instance — so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
     }
   ]
 }

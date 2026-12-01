@@ -218,6 +218,10 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         Command::DispatchStartInstance { .. } => Surface::NotSurfaced {
             reason: "engine-internal message/timer start dispatch; instances start via createInstance",
         },
+        Command::ReleaseMessageStartLock { .. } => Surface::NotSurfaced {
+            reason: "internal cross-partition message-start lock release; the single-partition \
+                 test engine releases inline",
+        },
         Command::ActivateAdHocActivities { .. } => Surface::NotSurfaced {
             reason: "external ad-hoc activity activation is a server/REST seam; the studio wasm engine \
                  drives ad-hoc tools through the agent-job path, not this direct command",
