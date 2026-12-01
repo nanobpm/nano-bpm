@@ -362,7 +362,30 @@ impl Engine {
                 // leader's entry must apply exactly as the previous release
                 // applied it.
                 Repair::ReleaseParent => {
-                    if let Some(step) = self.call_activity_completion_step(key) {
+                    if let Some(mut step) = self.call_activity_completion_step(key) {
+                        // #2118: past the boundary the completed child's
+                        // variables are gone; release with the retained
+                        // output, exactly as the `call_releases` path does,
+                        // so the result never depends on whether the child
+                        // shell is still resident.
+                        if self.state.stranded_repair_boundary {
+                            if let Step::CompleteCallActivity {
+                                instance_key,
+                                element_instance_key,
+                                child_variables,
+                                ..
+                            } = &mut step
+                            {
+                                if let Some(r) = self
+                                    .state
+                                    .pending_call_releases
+                                    .get(element_instance_key)
+                                    .filter(|r| r.parent_instance_key == *instance_key)
+                                {
+                                    child_variables.clone_from(&r.variables);
+                                }
+                            }
+                        }
                         if let Step::CompleteCallActivity {
                             instance_key,
                             element_instance_key,

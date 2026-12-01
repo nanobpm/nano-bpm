@@ -585,6 +585,53 @@ fn a_release_named_both_ways_is_applied_once() {
     assert_eq!(state_json(&engine), state_json(&current));
 }
 
+/// #2118 review: a mixed entry with consumed output releases identically
+/// whether the completed child shell is resident or already evicted.
+#[test]
+fn a_release_named_both_ways_uses_the_retained_output_in_every_layout() {
+    let h = history(Cut::ChildCompletedParentParked, true);
+    let mut results = Vec::new();
+    for evict in [false, true] {
+        let mut engine = replica(&h);
+        let eik = call_eik(&engine, h.child);
+        cross_boundary(&mut engine);
+        if evict {
+            force_eviction(&mut engine);
+            assert!(engine.instance(h.child).is_none());
+        }
+        let events = engine
+            .apply_command_at(
+                Command::RecoverStrandedCompletions {
+                    instance_keys: vec![h.child],
+                    call_releases: vec![(h.parent, eik)],
+                },
+                3_000,
+            )
+            .unwrap();
+        let result = engine
+            .instance(h.parent)
+            .and_then(|p| p.variables.get("result").cloned());
+        assert_eq!(result, Some(Value::Int(42)), "evict={evict}");
+        results.push(events);
+    }
+    assert_eq!(results[0], results[1]);
+}
+
+/// #2118 review: after the child shell is evicted, the retained release
+/// still pins its parent in spill candidate selection, so candidates and
+/// `snapshot_instance` agree.
+#[test]
+fn a_retained_release_parent_is_never_a_spill_candidate() {
+    let h = history(Cut::ChildCompletedParentParked, true);
+    let mut engine = replica(&h);
+    engine.evict_completed();
+    assert!(engine.instance(h.child).is_none());
+    assert!(!engine
+        .cold_spillable_instances(usize::MAX)
+        .contains(&h.parent));
+    assert!(engine.snapshot_instance(h.parent).is_none());
+}
+
 // ---- 1. table-driven rollout scenarios (#2178) ----------------------------
 //
 // Every rollout property reduces to one shape: several replicas start from

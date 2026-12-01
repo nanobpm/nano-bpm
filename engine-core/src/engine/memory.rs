@@ -982,6 +982,12 @@ impl Engine {
                 pinned.insert(*parent);
             }
         }
+        // #2118: a retained, unconsumed release pins its parent even after
+        // the completed child shell is evicted (no `children_by_parent`
+        // entry is left to visit above), matching `snapshot_instance`.
+        for release in self.state.pending_call_releases.values() {
+            pinned.insert(release.parent_instance_key);
+        }
         if !self.state.event_gateway_runtime_latched {
             for (key, instance) in &self.state.instances {
                 if self.state.is_legacy_event_gateway_blocker(instance) {
