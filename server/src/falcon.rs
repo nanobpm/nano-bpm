@@ -1532,6 +1532,8 @@ async fn handle_client_frame(
             only_partitions,
             operation_reference,
             message_key,
+            time_to_live,
+            message_id,
         } => {
             // Only an OMITTED key selects the minting path: a present but
             // unparseable key is a corrupt publication identity and must be
@@ -1557,16 +1559,22 @@ async fn handle_client_frame(
                     only_partitions,
                     operation_reference,
                     message_key,
+                    // Zeebe buffering (#1943), threaded from the gateway.
+                    &crate::MessageBuffering {
+                        time_to_live,
+                        message_id,
+                    },
                 )
                 .await
             {
                 Ok(correlated) => correlated,
                 Err(e) => {
                     // No generated validator guards Falcon frames: the engine's
-                    // business-id check is the gate (#1295 review).
+                    // business-id check is the gate (#1295 review). A duplicate
+                    // `messageId` answers 409 (#1943).
                     conn.send(ServerFrame::CommandResult {
                         corr,
-                        status: crate::business_id_rejection_status(&e).unwrap_or(400),
+                        status: crate::publish_rejection_status(&e),
                         body: Some(Value::String(e.to_string())),
                     });
                     return;
@@ -3602,6 +3610,8 @@ mod registry_tests {
             only_partitions: None,
             operation_reference: None,
             message_key: None,
+            time_to_live: None,
+            message_id: None,
         };
         let status_of = |frame: Option<ServerFrame>| match frame {
             Some(ServerFrame::CommandResult { status, .. }) => status,
@@ -3649,6 +3659,8 @@ mod registry_tests {
             only_partitions: None,
             operation_reference: None,
             message_key,
+            time_to_live: None,
+            message_id: None,
         };
         let status_of = |frame: Option<ServerFrame>| match frame {
             Some(ServerFrame::CommandResult { status, .. }) => status,
@@ -3666,6 +3678,52 @@ mod registry_tests {
                 &conn,
                 "w",
                 publish(corr, key),
+                Channel::Cluster,
+            )
+            .await;
+            assert_eq!(status_of(rx.try_recv().ok()), want, "corr {corr}");
+        }
+    }
+
+    /// #1943: a peer `PublishMessage` carries the publication's `timeToLive`
+    /// / `messageId` into the engine: a buffered message's id published again
+    /// is rejected 409 (ALREADY_EXISTS) so the originating gateway can surface
+    /// it, while an id-less or TTL-less republish still applies (200).
+    #[tokio::test]
+    async fn publish_message_threads_buffering_and_rejects_a_duplicate_id_409() {
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, mut rx) = test_connection_with_rx(7, 8);
+        let publish = |corr: u64, time_to_live: Option<u64>, message_id: Option<&str>| {
+            ClientFrame::PublishMessage {
+                corr,
+                name: "m".into(),
+                correlation_key: "k".into(),
+                variables: None,
+                business_id: None,
+                only_partitions: None,
+                operation_reference: None,
+                message_key: None,
+                time_to_live,
+                message_id: message_id.map(Into::into),
+            }
+        };
+        let status_of = |frame: Option<ServerFrame>| match frame {
+            Some(ServerFrame::CommandResult { status, .. }) => status,
+            other => panic!("expected a CommandResult, got {other:?}"),
+        };
+        for (corr, ttl, id, want) in [
+            (1, Some(60_000), Some("id-1"), 200),
+            (2, Some(60_000), Some("id-1"), 409),
+            (3, Some(60_000), Some("id-2"), 200),
+            (4, None, None, 200),
+        ] {
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                publish(corr, ttl, id),
                 Channel::Cluster,
             )
             .await;

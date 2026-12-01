@@ -191,6 +191,8 @@ async fn publish_message_only_partitions_scopes_the_peer_apply() {
             Some(vec![1]),
             None,
             None,
+            None,
+            None,
         )
         .await
         .expect("scoped publish returns a result");
@@ -207,6 +209,8 @@ async fn publish_message_only_partitions_scopes_the_peer_apply() {
         .publish_message(
             "order-placed".to_string(),
             order_id,
+            None,
+            None,
             None,
             None,
             None,
@@ -313,6 +317,8 @@ async fn forwarded_publish_persists_operation_reference_on_the_peer() {
             None,
             None,
             Some(REF),
+            None,
+            None,
             None,
         )
         .await

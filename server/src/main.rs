@@ -2964,6 +2964,39 @@ enum CorrelateError {
     SubscriptionOpenPending,
 }
 
+/// The Zeebe message-buffering options of one publication (#1874, #1943):
+/// `time_to_live` (ms) buffers an unmatched message on the partition owning
+/// `hash(correlation_key)`, and `message_id` deduplicates a still-buffered
+/// publication (ALREADY_EXISTS, 409). Threaded unchanged through every publish
+/// hop (REST -> cluster fan-out -> peer frame -> `CorrelateMessage`). The
+/// default (no TTL, no id) is the correlate-and-drop publish; message
+/// correlation (`/v2/messages/correlation`) always uses it (Zeebe TTL 0).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MessageBuffering {
+    pub(crate) time_to_live: Option<u64>,
+    pub(crate) message_id: Option<String>,
+}
+
+impl MessageBuffering {
+    /// Whether a peer must honour `message-buffering-v1` to apply this
+    /// publication faithfully: a legacy peer decodes but ignores both fields.
+    fn requires_peer_support(&self) -> bool {
+        self.time_to_live.is_some_and(|ttl| ttl > 0) || self.message_id.is_some()
+    }
+
+    /// The engine rejection a duplicate `message_id` surfaces as, rebuilt from
+    /// a 409 reply (a routed apply or a peer frame carries only the status).
+    fn already_exists(&self, name: &str, correlation_key: &str) -> Option<EngineError> {
+        self.message_id
+            .as_ref()
+            .map(|id| EngineError::MessageAlreadyExists {
+                message_name: name.to_string(),
+                correlation_key: correlation_key.to_string(),
+                message_id: id.clone(),
+            })
+    }
+}
+
 impl From<EngineError> for CorrelateError {
     fn from(e: EngineError) -> Self {
         Self::Engine(e)
@@ -11750,6 +11783,7 @@ impl ServerImpl {
             only_partitions,
             operation_reference,
             message_key,
+            &MessageBuffering::default(),
         )
         .await
         .map(|(events, _)| events)
@@ -11772,6 +11806,7 @@ impl ServerImpl {
         only_partitions: Option<&[u64]>,
         operation_reference: Option<i64>,
         message_key: Option<u64>,
+        buffering: &MessageBuffering,
     ) -> Result<(Vec<Event>, bool), EngineError> {
         // Reject an out-of-range business id before touching any partition, with
         // the engine's own rule: one partition must not apply the publish while
@@ -11792,6 +11827,11 @@ impl ServerImpl {
             targets.retain(|p| only.contains(p));
         }
 
+        // A duplicate `message_id` (#1943) is rejected by the hash partition —
+        // the first target, so no other target is applied after it (the keyless
+        // failure ends the loop) — with a 409 the caller must surface as
+        // ALREADY_EXISTS rather than as an ambiguous failed write.
+        let duplicate = std::sync::atomic::AtomicBool::new(false);
         let (all_events, failed) = apply_publish_targets(targets, message_key, |target, key| {
             let command = Command::CorrelateMessage {
                 message_name: name.clone(),
@@ -11802,12 +11842,27 @@ impl ServerImpl {
                 // mints it (unless the cluster fan-out already did), every
                 // later target reuses it.
                 message_key: key,
-                time_to_live: None,
-                message_id: None,
+                time_to_live: buffering.time_to_live,
+                message_id: buffering.message_id.clone(),
             };
-            self.apply_routed_command(target, command, operation_reference)
+            let duplicate = &duplicate;
+            async move {
+                let applied = self
+                    .apply_routed_command(target, command, operation_reference)
+                    .await;
+                if matches!(applied, RoutedApply::Failed(409, _)) {
+                    duplicate.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                applied
+            }
         })
         .await;
+        if duplicate.load(std::sync::atomic::Ordering::Relaxed)
+            && all_events.is_empty()
+            && let Some(error) = buffering.already_exists(&name, &correlation_key)
+        {
+            return Err(error);
+        }
         // Drive the token advance for any subscription whose instance lives on
         // another partition (the publish settled it here via
         // `RemoteMessageCorrelation`), plus any start-instance dispatch a
@@ -11854,6 +11909,7 @@ impl ServerImpl {
             only_partitions,
             operation_reference,
             message_key,
+            &MessageBuffering::default(),
         )
         .await
         .map(|(key, instance, _)| (key, instance))
@@ -11871,6 +11927,7 @@ impl ServerImpl {
         only_partitions: Option<Vec<u64>>,
         operation_reference: Option<i64>,
         message_key: Option<u64>,
+        buffering: &MessageBuffering,
     ) -> Result<(Option<u64>, Option<u64>, bool), EngineError> {
         let (events, local_failed) = self
             .correlate_message_everywhere_tracked(
@@ -11881,6 +11938,7 @@ impl ServerImpl {
                 only_partitions.as_deref(),
                 operation_reference,
                 message_key,
+                buffering,
             )
             .await?;
         let message_key = message_key_of(&events);
@@ -11921,6 +11979,34 @@ impl ServerImpl {
         variables: Option<serde_json::Map<String, serde_json::Value>>,
         business_id: Option<String>,
         operation_reference: Option<i64>,
+    ) -> Result<(Option<u64>, Option<u64>), CorrelateError> {
+        self.publish_message_cluster(
+            name,
+            correlation_key,
+            variables,
+            business_id,
+            operation_reference,
+            MessageBuffering::default(),
+        )
+        .await
+    }
+
+    /// [`Self::correlate_message_cluster`] carrying the publication's Zeebe
+    /// buffering options (#1943) through every hop: the local apply, and each
+    /// peer fan-out frame. A peer that does not advertise
+    /// `message-buffering-v1` would silently ignore them, so a buffering
+    /// publication is never sent to one (the partition stays owed, and the
+    /// gateway answers 503 rather than dropping the TTL / id). A duplicate
+    /// `message_id` (local or on the peer owning the hash partition) is
+    /// [`EngineError::MessageAlreadyExists`].
+    async fn publish_message_cluster(
+        &self,
+        name: String,
+        correlation_key: String,
+        variables: Option<serde_json::Map<String, serde_json::Value>>,
+        business_id: Option<String>,
+        operation_reference: Option<i64>,
+        buffering: MessageBuffering,
     ) -> Result<(Option<u64>, Option<u64>), CorrelateError> {
         // Publication gate (#1604): a create answers at commit and routes its
         // cross-partition subscription opens afterwards, so a publish issued
@@ -11966,6 +12052,7 @@ impl ServerImpl {
                 None,
                 operation_reference,
                 None,
+                &buffering,
             )
             .await?;
 
@@ -12055,6 +12142,19 @@ impl ServerImpl {
                         break;
                     }
                     match self.peers.link(*node).await {
+                        Ok(link)
+                            if buffering.requires_peer_support()
+                                && !link.supports(
+                                    nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_BUFFERING,
+                                ) =>
+                        {
+                            // Nothing was sent: the partitions stay owed (a
+                            // known non-delivery, never ambiguous).
+                            tracing::warn!(
+                                "message fan-out: node {node} does not support message \
+                                 buffering; not sending a buffered publication to it"
+                            )
+                        }
                         Ok(link) => match link
                             .publish_message(
                                 name.clone(),
@@ -12067,9 +12167,21 @@ impl ServerImpl {
                                 // or by an earlier send) so the peer's
                                 // partitions record the same one (#1434).
                                 message_key,
+                                buffering.time_to_live,
+                                buffering.message_id.clone(),
                             )
                             .await
                         {
+                            // The peer owning the hash partition rejected a
+                            // duplicate `message_id` (#1943): nothing applied
+                            // there, so report ALREADY_EXISTS, not a failure.
+                            Ok(res)
+                                if res.status == 409
+                                    && let Some(error) =
+                                        buffering.already_exists(&name, &correlation_key) =>
+                            {
+                                return Err(CorrelateError::Engine(error));
+                            }
                             Ok(res) if res.status == 200 => {
                                 let body = res.body.as_ref();
                                 // When this node owns no target partition it minted
@@ -15388,20 +15500,43 @@ impl ServerImpl {
         let variables = wire_variables(body.variables.as_ref());
 
         let body_name = body.name.clone();
+        // Zeebe buffering (#1943): `timeToLive` (REST default 0 — never
+        // buffer) and `messageId` ride every publish hop to the engine.
+        let time_to_live = match body.time_to_live.map(u64::try_from).transpose() {
+            Ok(ttl) => ttl,
+            Err(_) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
+                    "timeToLive must not be negative".to_string(),
+                )));
+            }
+        };
+        let buffering = MessageBuffering {
+            time_to_live,
+            message_id: body.message_id.clone(),
+        };
         // The synced spec's `MessagePublicationRequest` has no
         // `operationReference` yet (it arrives with the camunda#67491
         // re-sync); the request-mapping seam passes `None` until then.
         let (message_key, _instance) = match self
-            .correlate_message_cluster(
+            .publish_message_cluster(
                 body_name,
                 correlation_key,
                 variables,
                 body.business_id.clone(),
                 None,
+                buffering,
             )
             .await
         {
             Ok(correlated) => correlated,
+            // A `messageId` still buffered for this name + correlation key
+            // (Zeebe ALREADY_EXISTS).
+            Err(CorrelateError::Engine(e @ EngineError::MessageAlreadyExists { .. })) => {
+                return Ok(Resp::Status409_AMessageWithTheSameMessageIdIsStillBuffered(
+                    rejection(ProblemKind::AlreadyExists, e.to_string()),
+                ));
+            }
             Err(e @ CorrelateError::SubscriptionOpenPending) => {
                 return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                     ProblemKind::Unavailable,
@@ -29032,6 +29167,16 @@ fn completion_command(
 /// `JobCompletionRequest.businessId`), or `None` for any other error. Shared by
 /// the REST and stream mappings: an empty id is INVALID_ARGUMENT (400); a
 /// child instance or a differing already-assigned id is INVALID_STATE (409).
+/// The status a peer's `PublishMessage` handler rejects an engine error with:
+/// the business-id contract, plus a duplicate `messageId` as 409 (#1943) so
+/// the originator can surface ALREADY_EXISTS. Anything else is invalid data.
+pub(crate) fn publish_rejection_status(e: &EngineError) -> u16 {
+    match e {
+        EngineError::MessageAlreadyExists { .. } => 409,
+        _ => business_id_rejection_status(e).unwrap_or(400),
+    }
+}
+
 fn business_id_rejection_status(e: &EngineError) -> Option<u16> {
     match e {
         EngineError::BusinessIdInvalid { .. } => Some(400),
@@ -56115,6 +56260,168 @@ mod subscription_placement_tests {
             "the rejection names the offending resource, got: {}",
             pd.detail
         );
+    }
+
+    /// A REST publication request carrying the Zeebe buffering options.
+    fn buffered_publication(
+        name: &str,
+        correlation_key: &str,
+        time_to_live: Option<i64>,
+        message_id: Option<&str>,
+    ) -> models::MessagePublicationRequest {
+        models::MessagePublicationRequest {
+            name: name.to_string(),
+            correlation_key: Some(correlation_key.to_string()),
+            time_to_live,
+            message_id: message_id.map(Into::into),
+            variables: None,
+            tenant_id: None,
+            business_id: None,
+        }
+    }
+
+    /// #1943 (red-first): `timeToLive` on `POST /v2/messages/publication` is
+    /// threaded through the cluster publish into the engine, so a message
+    /// published BEFORE its instance exists is buffered on the hash partition
+    /// and correlates to the instance created afterwards (cross-partition).
+    #[tokio::test]
+    async fn rest_publish_with_time_to_live_buffers_for_a_later_instance() {
+        let server = single_node_multi_partition();
+        server
+            .deploy_centralized(
+                vec![("await-payment.bpmn".into(), MESSAGE_CATCH_BPMN.into())],
+                "<default>".into(),
+            )
+            .await
+            .expect("deploy");
+        let order = "order-buffered-1943".to_string();
+        let resp = server
+            .publish_message_impl(&buffered_publication(
+                "payment-received",
+                &order,
+                Some(60_000),
+                None,
+            ))
+            .await
+            .expect("handler returns response");
+        assert!(
+            matches!(
+                resp,
+                apis::message::PublishMessageResponse::Status200_TheMessageWasPublished(_)
+            ),
+            "got {resp:?}"
+        );
+        let mut variables = std::collections::BTreeMap::new();
+        variables.insert("orderId".to_string(), Value::Str(order.clone()));
+        let (instance_key, _) = server
+            .create_for_stream(Some("await-payment".into()), None, variables)
+            .await
+            .expect("create succeeds");
+        let (_vars, completed) = server
+            .await_completion_for_stream(instance_key, None, Some(2000))
+            .await;
+        assert!(
+            completed,
+            "the buffered message correlates to the instance created after it"
+        );
+    }
+
+    /// #1943: without `timeToLive` (REST default 0) a publish is still
+    /// correlate-and-drop — a later instance stays parked.
+    #[tokio::test]
+    async fn rest_publish_without_time_to_live_is_not_buffered() {
+        let server = single_node_multi_partition();
+        server
+            .deploy_centralized(
+                vec![("await-payment.bpmn".into(), MESSAGE_CATCH_BPMN.into())],
+                "<default>".into(),
+            )
+            .await
+            .expect("deploy");
+        let order = "order-unbuffered-1943".to_string();
+        for ttl in [None, Some(0)] {
+            let resp = server
+                .publish_message_impl(&buffered_publication("payment-received", &order, ttl, None))
+                .await
+                .expect("handler returns response");
+            assert!(matches!(
+                resp,
+                apis::message::PublishMessageResponse::Status200_TheMessageWasPublished(_)
+            ));
+        }
+        let mut variables = std::collections::BTreeMap::new();
+        variables.insert("orderId".to_string(), Value::Str(order));
+        let (instance_key, _) = server
+            .create_for_stream(Some("await-payment".into()), None, variables)
+            .await
+            .expect("create succeeds");
+        let (_vars, completed) = server
+            .await_completion_for_stream(instance_key, None, Some(300))
+            .await;
+        assert!(!completed, "an unbuffered publish was dropped");
+    }
+
+    /// #1943: a `messageId` still buffered for the same name + correlation
+    /// key is 409 ALREADY_EXISTS (Zeebe parity); a different id, or a TTL-0
+    /// (never buffered) republish, is accepted; a negative TTL is 400; and
+    /// once the clock tick expires the buffered message the id is free again.
+    #[tokio::test]
+    async fn rest_publish_duplicate_message_id_is_409_until_expiry() {
+        use apis::message::PublishMessageResponse as Resp;
+        let server = single_node_multi_partition();
+        let publish = |ttl: Option<i64>, id: Option<&'static str>| {
+            let server = server.clone();
+            async move {
+                server
+                    .publish_message_impl(&buffered_publication("m-1943", "k-1943", ttl, id))
+                    .await
+                    .expect("handler returns response")
+            }
+        };
+        assert!(matches!(
+            publish(Some(60_000), Some("id-1")).await,
+            Resp::Status200_TheMessageWasPublished(_)
+        ));
+        let duplicate = publish(Some(60_000), Some("id-1")).await;
+        let Resp::Status409_AMessageWithTheSameMessageIdIsStillBuffered(problem) = &duplicate
+        else {
+            panic!("a still-buffered messageId must be 409, got {duplicate:?}");
+        };
+        assert_eq!(problem.status, 409);
+        assert!(matches!(
+            publish(Some(60_000), Some("id-2")).await,
+            Resp::Status200_TheMessageWasPublished(_)
+        ));
+        // TTL 0 never buffers, so its id never conflicts.
+        for _ in 0..2 {
+            assert!(matches!(
+                publish(None, Some("id-unbuffered")).await,
+                Resp::Status200_TheMessageWasPublished(_)
+            ));
+        }
+        assert!(matches!(
+            publish(Some(-1), None).await,
+            Resp::Status400_TheProvidedDataIsNotValid(_)
+        ));
+
+        // The existing timer tick expires the buffered message (#1874 sweep),
+        // freeing its id.
+        let later = now_millis() + 120_000;
+        server.clock_tick(TickPath::Local, later, true).await;
+        let expired = server
+            .engine
+            .all()
+            .iter()
+            .map(|h| h.with(|j| j.engine().state().buffered_messages.len()));
+        let mut remaining = 0;
+        for count in expired {
+            remaining += count.await;
+        }
+        assert_eq!(remaining, 0, "the tick expired every buffered message");
+        assert!(matches!(
+            publish(Some(60_000), Some("id-1")).await,
+            Resp::Status200_TheMessageWasPublished(_)
+        ));
     }
 
     #[tokio::test]
