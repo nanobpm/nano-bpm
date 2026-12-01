@@ -89,6 +89,8 @@ impl Engine {
             // the parent's stale values instead of the child's. Fail
             // closed; the healthy path (and the end-event replay,
             // where the child still holds its variables) is unaffected.
+            // #2118: unless the child's output was retained durably
+            // (`CallReleaseOutputsRetained`) — then the release replays it.
             //
             // Only past the upgrade boundary entry: before it, the previous
             // release's semantics apply, so a retained pre-boundary log
@@ -98,7 +100,9 @@ impl Engine {
                 || self.state.instances.get(&parent).is_some_and(|p| {
                     p.active.get(&call_eik).is_some_and(|id| {
                         self.has_execution_listeners(parent, id)
-                            || (boundary && self.call_consumes_child_output(parent, id))
+                            || (boundary
+                                && self.call_consumes_child_output(parent, id)
+                                && !self.state.pending_call_releases.contains_key(&call_eik))
                     })
                 });
         }
@@ -133,7 +137,7 @@ impl Engine {
     /// (ADR 0012), so a release replayed later would silently lose that
     /// output — the parent would continue with the values the child should
     /// have REPLACED (#2145). Unknown definitions count as consuming.
-    fn call_consumes_child_output(&self, instance_key: Key, element_id: &str) -> bool {
+    pub(super) fn call_consumes_child_output(&self, instance_key: Key, element_id: &str) -> bool {
         self.process_of_instance(instance_key)
             .and_then(|p| p.element(element_id))
             .is_none_or(|e| match &e.kind {
@@ -293,6 +297,13 @@ impl Engine {
                 }
             }
         }
+        // #2118: a retained release is named by its parent's call activity,
+        // so it is found even when the completed child's shell is gone.
+        for (call_eik, record) in &self.state.pending_call_releases {
+            if self.parent_call_release_allowed(record.parent_instance_key, *call_eik) {
+                call_releases.push((record.parent_instance_key, *call_eik));
+            }
+        }
         call_releases.sort_unstable();
         call_releases.dedup();
         if instance_keys.is_empty() && call_releases.is_empty() {
@@ -389,13 +400,20 @@ impl Engine {
             else {
                 continue;
             };
-            // The call consumes no child output (checked above), so the
-            // release needs none of the completed child's variables.
+            // Either the call consumes no child output (checked above), or
+            // the child's output was retained durably (#2118): release with it.
+            let child_variables = self
+                .state
+                .pending_call_releases
+                .get(&call_eik)
+                .filter(|r| r.parent_instance_key == parent)
+                .map(|r| r.variables.clone())
+                .unwrap_or_default();
             queue.push_back(Step::CompleteCallActivity {
                 instance_key: parent,
                 element_instance_key: call_eik,
                 element_id,
-                child_variables: Default::default(),
+                child_variables,
             });
         }
     }

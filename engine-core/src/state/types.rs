@@ -3375,6 +3375,32 @@ pub struct State {
     /// `serde(default)`: older snapshots load `false` (pre-boundary).
     #[cfg_attr(feature = "serde", serde(default))]
     pub stranded_repair_boundary: bool,
+    /// Retained child outputs of call-activity releases not yet consumed
+    /// (#2118), keyed by the parent's call-activity element-instance key.
+    /// A **replicated** record derived only from
+    /// [`crate::Event::CallReleaseOutputsRetained`]; removed when that
+    /// element instance completes or terminates, or the parent reaches a
+    /// terminal state. Lets the stranded-completion net release a parent with
+    /// the child's real output, independent of the completed child's shell.
+    /// Additive; omitted when empty.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub pending_call_releases: BTreeMap<Key, PendingCallRelease>,
+}
+
+/// One retained call-activity release (#2118): see
+/// [`State::pending_call_releases`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PendingCallRelease {
+    /// The parent process instance parked on the call activity.
+    pub parent_instance_key: Key,
+    /// The completed child whose output this is.
+    pub child_instance_key: Key,
+    /// The child's variables at completion.
+    pub variables: BTreeMap<String, Value>,
 }
 
 /// Bound on [`State::recently_terminated`]. The window it must cover is one
@@ -3839,6 +3865,9 @@ impl State {
         self.recently_terminated.push_back(instance_key);
         // #1608: a terminal instance's pending loss report no longer matters.
         self.pending_orphan_supersedes.remove(&instance_key);
+        // #2118: a terminal parent consumes no retained release.
+        self.pending_call_releases
+            .retain(|_, r| r.parent_instance_key != instance_key);
         self.fold_settlement_terminal(instance_key);
         if let Some(t) = self.variables_lost_quarantined.get_mut(&instance_key) {
             t.terminal = true;

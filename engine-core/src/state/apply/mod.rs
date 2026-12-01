@@ -196,6 +196,22 @@ pub fn apply(state: &mut State, event: &Event) {
         Event::StrandedRepairBoundaryMarked => {
             state.stranded_repair_boundary = true;
         }
+        // A retained call-activity release (#2118).
+        Event::CallReleaseOutputsRetained {
+            instance_key,
+            call_element_instance_key,
+            child_instance_key,
+            variables,
+        } => {
+            state.pending_call_releases.insert(
+                *call_element_instance_key,
+                crate::state::PendingCallRelease {
+                    parent_instance_key: *instance_key,
+                    child_instance_key: *child_instance_key,
+                    variables: variables.clone(),
+                },
+            );
+        }
     }
 }
 

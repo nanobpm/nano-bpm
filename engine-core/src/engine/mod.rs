@@ -18624,6 +18624,8 @@ impl Engine {
             // job's `IncidentResolved` cannot resurrect the just-cancelled job
             // (the reducer only re-pools a still-`Failed` job).
             events.extend(self.resolve_instance_incidents(instance_key));
+            // #2118: retain the child's output for its parent's release.
+            events.extend(self.call_release_retained_event(instance_key));
             events.push(Event::ProcessInstanceCompleted { instance_key });
             return (events, release_parent.into_iter().collect());
         }
@@ -20181,9 +20183,15 @@ impl Engine {
         // Captured before `ProcessInstanceCompleted` drops the child's
         // variables so the call activity's output mappings still see them.
         let step = self.call_activity_completion_step(instance_key);
+        // #2118: retain the child's output durably until the parent consumes
+        // it, so a release lost after the completion is replayed with it.
+        let retained = self.call_release_retained_event(instance_key);
         // The process scope completes: disarm its event sub-process
         // start-event triggers (#1555).
         for event in self.disarm_event_subprocess_events(instance_key, 0) {
+            self.emit(log, event);
+        }
+        if let Some(event) = retained {
             self.emit(log, event);
         }
         self.emit(log, Event::ProcessInstanceCompleted { instance_key });

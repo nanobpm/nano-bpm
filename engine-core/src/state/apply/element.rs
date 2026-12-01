@@ -73,6 +73,9 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             element_instance_key,
             ..
         } => {
+            // #2118: a call activity leaving its token consumes (or drops)
+            // its retained release.
+            state.pending_call_releases.remove(element_instance_key);
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 // #2165: remember a root-scope completion as the last step;
                 // anything else (a nested or terminated element) clears it.

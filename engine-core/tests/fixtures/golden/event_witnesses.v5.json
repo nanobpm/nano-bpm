@@ -36,6 +36,18 @@
     }
   },
   {
+    "CallReleaseOutputsRetained": {
+      "call_element_instance_key": 61,
+      "child_instance_key": 62,
+      "instance_key": 60,
+      "variables": {
+        "x": {
+          "Int": 1
+        }
+      }
+    }
+  },
+  {
     "CompensationScopeSubscriptionCompleted": {
       "instance_key": 1,
       "scope_subscription_key": 3,

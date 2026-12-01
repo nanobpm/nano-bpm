@@ -125,6 +125,19 @@ engine by journal replay (#1071) and every replica derives the same evidence.
 A pre-v5 snapshot with no such instance loads unchanged. This is part of the
 single v0.16.0 boundary: no rolling upgrade across it, and no capability latch.
 
+### 1d. Upgrade note: retained call-activity release output (#2118)
+
+Call this out in the release notes of the v0.16.0 upgrade boundary
+(https://github.com/nanobpm/nano-bpm/issues/2118). A call-activity child whose
+call activity consumes its output (child-variable propagation or output
+mappings) now journals the additive `Event::CallReleaseOutputsRetained` just
+before its `ProcessInstanceCompleted`. The record holds the child's variables
+until the parent's call activity consumes them, so the stranded-completion net
+can release a parent with the child's real output, independent of the
+completed child's shell. A previous-release binary cannot decode it. This is
+part of the single v0.16.0 boundary: no rolling upgrade across it, and no
+capability latch.
+
 ### 2. Tag every bumped train from the merge commit
 
 ```bash

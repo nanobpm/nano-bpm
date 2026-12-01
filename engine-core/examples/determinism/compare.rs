@@ -304,6 +304,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("terminal_epoch", FieldRule::TerminalEpoch),
     ("lenient_completion", FieldRule::Exact),
     ("stranded_repair_boundary", FieldRule::Exact),
+    ("pending_call_releases", FieldRule::EntityMap),
 ];
 
 /// Every serialized field of `ProcessInstance` (`src/state/types.rs`): the

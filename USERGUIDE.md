@@ -734,11 +734,18 @@ The automatic repair of call-activity children stuck at their end event
   its end event, its variables are retained (also when an older binary evicted
   the instance to cold storage before the upgrade), and the repair releases
   the parent with the child's output, exactly as the lost completion would
-  have. When a child had already completed but never released its parent, the
-  child's variables are gone. If the call activity propagates child variables
-  or has output mappings, the repair then leaves the parent waiting on the
-  call activity rather than continuing it with stale values. Resolve such an
-  instance by hand.
+  have. Since #2118, a child whose call activity propagates child variables
+  or has output mappings journals its output (`CallReleaseOutputsRetained`)
+  just before it completes. If the release is then lost, the repair releases
+  the parent with that retained output, even on a replica that has already
+  evicted the completed child. A child that completed under an older binary
+  has no retained output and its variables are gone. For such a child, the
+  repair leaves the parent waiting on the call activity rather than
+  continuing it with stale values. Resolve such an instance by hand.
+- **Output-retention record.** The `CallReleaseOutputsRetained` event is
+  new in v0.16.0 and part of its upgrade boundary (no rolling upgrade
+  across it). Exporters and read models ignore it. The child's variables
+  are projected from the child's own variable events.
 - **Replicas never diverge.** The partition leader decides the repair and
   writes that decision into the replicated log, naming a lost release by the
   parent's call activity. Every replica applies the logged decision; none

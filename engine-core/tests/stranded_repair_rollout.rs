@@ -196,6 +196,14 @@ fn history(cut: Cut, propagate_child_output: bool) -> History {
     }
 }
 
+/// `h` as a previous-release binary journaled it: before #2118 no
+/// completion retained the child's output for its parent's release.
+fn legacy(mut h: History) -> History {
+    h.events
+        .retain(|e| !matches!(e, Event::CallReleaseOutputsRetained { .. }));
+    h
+}
+
 fn replica(h: &History) -> Engine {
     let mut engine = Engine::new();
     engine.apply_replayed_events(h.events.clone());
@@ -399,6 +407,12 @@ fn variant_of(event: &Event) -> String {
     }
 }
 
+/// The one post-v4 variant a repair may emit: the retained child output
+/// (#2118) that every output-consuming child completion journals, healthy or
+/// repaired. It ships inside the v0.16.0 upgrade boundary (no rolling upgrade
+/// across it, RELEASE.md §1c), so no previous-release reader ever sees it.
+const RETAINED_RELEASE: &str = "CallReleaseOutputsRetained";
+
 #[test]
 fn repair_output_matches_the_healthy_run_in_legacy_vocabulary() {
     // Event variants that predate the repair (#2087 added no event variant).
@@ -412,7 +426,7 @@ fn repair_output_matches_the_healthy_run_in_legacy_vocabulary() {
         for event in &events {
             let variant = variant_of(event);
             assert!(
-                legacy.contains(&variant),
+                legacy.contains(&variant) || variant == RETAINED_RELEASE,
                 "{cut:?}: repair emitted {variant}, unknown to legacy readers"
             );
             // A legacy reader decodes it through the replay decoder.
@@ -436,7 +450,7 @@ fn repair_output_matches_the_healthy_run_in_legacy_vocabulary() {
 /// silently rewrites legacy output — and eviction still keeps the evidence.
 #[test]
 fn a_lost_release_that_would_drop_child_output_fails_closed() {
-    let h = history(Cut::ChildCompletedParentParked, true);
+    let h = legacy(history(Cut::ChildCompletedParentParked, true));
     let mut engine = replica(&h);
     cross_boundary(&mut engine);
     assert!(engine.stranded_completion_candidates().is_empty());
@@ -455,6 +469,59 @@ fn a_lost_release_that_would_drop_child_output_fails_closed() {
         "the parked parent's only release record was evicted"
     );
     assert!(engine.instance(h.parent).is_some(), "parent spilled away");
+}
+
+/// #2118: a lost release of an output-consuming call is repaired WITH the
+/// child's output once that output was retained durably
+/// (`CallReleaseOutputsRetained`): the parent ends exactly as the healthy run
+/// left it — nonempty output included — on a replica that kept the completed
+/// child and on one whose cache evicted it before the repair.
+#[test]
+fn a_lost_release_with_retained_output_is_repaired_with_the_child_output() {
+    let h = history(Cut::ChildCompletedParentParked, true);
+    assert!(
+        h.events
+            .iter()
+            .any(|e| matches!(e, Event::CallReleaseOutputsRetained { child_instance_key, variables, .. }
+                if *child_instance_key == h.child && variables.get("result") == Some(&Value::Int(42)))),
+        "the child's output is journaled before its completion"
+    );
+    let mut healthy = replica(&history(Cut::None, true));
+    cross_boundary(&mut healthy);
+    let mut kept = replica(&h);
+    let mut evicted = replica(&h);
+    force_eviction(&mut evicted);
+    assert!(
+        evicted.instance(h.child).is_none(),
+        "the retained record frees the completed child's shell"
+    );
+    assert!(evicted.instance(h.parent).is_some(), "parent kept resident");
+    // The leader decides from either cache layout, naming the parent's call.
+    let command = repair_command(&mut kept);
+    assert_eq!(repair_command(&mut evicted), command);
+    let mut outputs = Vec::new();
+    for engine in [&mut kept, &mut evicted] {
+        let events = engine.apply_command(command.clone()).unwrap();
+        assert!(parent_released(engine, h.parent));
+        let result = engine
+            .instance(h.parent)
+            .and_then(|p| p.variables.get("result").cloned());
+        assert_eq!(result, Some(Value::Int(42)), "child output replaced");
+        assert!(engine.stranded_completion_command().is_none());
+        outputs.push(events);
+    }
+    assert_eq!(outputs[0], outputs[1], "replicas emit identical repairs");
+    // The record is consumed by the release.
+    let mut kept_state = state_json(&kept);
+    assert!(kept_state["state"].get("pending_call_releases").is_none());
+    // Same end state as the never-stranded run, once each has dropped its
+    // completed child shell.
+    for engine in [&mut kept, &mut evicted, &mut healthy] {
+        engine.evict_completed();
+    }
+    kept_state = state_json(&kept);
+    assert_eq!(kept_state, state_json(&healthy));
+    assert_eq!(state_json(&evicted), state_json(&healthy));
 }
 
 /// Replay compatibility of the already-shipped command shape (#2145
@@ -832,7 +899,7 @@ fn every_rollout_scenario_converges_byte_identically_on_every_replica() {
 /// applies it (#2145).
 #[test]
 fn the_boundary_entry_alone_switches_the_repair_semantics() {
-    let h = history(Cut::ChildCompletedParentParked, true);
+    let h = legacy(history(Cut::ChildCompletedParentParked, true));
     let before = log_of(&[(2_000, legacy_entry(h.child))]);
     let after = log_of(&[
         (2_000, Command::MarkStrandedRepairBoundary),

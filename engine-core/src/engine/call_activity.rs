@@ -37,6 +37,28 @@ impl Engine {
         })
     }
 
+    /// The durable record of a completing child's output for its parent's
+    /// release (#2118), or `None` when nothing needs retaining: the child has
+    /// no parent parked on its call activity, or that call activity consumes
+    /// none of the child's output (a lost release of such a call is replayed
+    /// with no child variables). Must be read before `ProcessInstanceCompleted`
+    /// drops the child's variables.
+    pub(super) fn call_release_retained_event(&self, child_instance_key: Key) -> Option<Event> {
+        let child = self.state.instances.get(&child_instance_key)?;
+        let parent = child.parent_process_instance_key?;
+        let call_eik = child.parent_element_instance_key?;
+        let element_id = self.state.instances.get(&parent)?.active.get(&call_eik)?;
+        if !self.call_consumes_child_output(parent, element_id) {
+            return None;
+        }
+        Some(Event::CallReleaseOutputsRetained {
+            instance_key: parent,
+            call_element_instance_key: call_eik,
+            child_instance_key,
+            variables: (*child.variables).clone(),
+        })
+    }
+
     /// The live call-activity child instance parked on `call_eik` (a parent's
     /// call-activity element instance), if any. A call activity spawns exactly
     /// one child, found here by its `parentElementInstanceKey` back-link.
@@ -123,6 +145,15 @@ impl Engine {
     /// [`Self::child_awaits_release`]) counts too: the stranded-completion
     /// safety net releases the parent through the same resident lookup.
     pub(super) fn has_live_resident_child(&self, instance_key: Key) -> bool {
+        // #2118: a retained, unconsumed release keeps its parent resident.
+        if self
+            .state
+            .pending_call_releases
+            .values()
+            .any(|r| r.parent_instance_key == instance_key)
+        {
+            return true;
+        }
         self.state
             .children_by_parent
             .get(&instance_key)
@@ -158,6 +189,17 @@ impl Engine {
         ) else {
             return false;
         };
+        // #2118: once the child's output is retained durably, the shell is
+        // no longer the release's only record — the parent is kept resident
+        // by the retained record instead (`has_live_resident_child`).
+        if self
+            .state
+            .pending_call_releases
+            .get(&call_eik)
+            .is_some_and(|r| r.parent_instance_key == parent && r.child_instance_key == child_key)
+        {
+            return false;
+        }
         // Active OR Suspended: suspending a parked parent keeps its call
         // token in `active`, and the release is still owed once it resumes —
         // evicting the child meanwhile would lose the only record of it.

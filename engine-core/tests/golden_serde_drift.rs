@@ -1215,6 +1215,14 @@ fn build_event_witnesses() -> Vec<Event> {
         },
         // The #1661 replicated lenient-completion flip (ADR 0066 slice 2).
         Event::LenientCompletionSet { lenient: true },
+        // The #2118 retained call-activity release output, journaled just
+        // before an output-consuming child's completion.
+        Event::CallReleaseOutputsRetained {
+            instance_key: 60,
+            call_element_instance_key: 61,
+            child_instance_key: 62,
+            variables: vars.clone(),
+        },
         // The #901 bottom-to-top scope-subscription completion frame.
         Event::CompensationScopeSubscriptionCompleted {
             instance_key: 1,
