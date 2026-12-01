@@ -754,20 +754,23 @@ impl TestEngine {
     ) -> HttpResponse {
         let t = split_target(target);
         let instance = format!("/v2{}", t.path);
-        let outcome = t.query.and_then(|query| {
-            // First of all, as the native gateway's error-parity guard: a
-            // non-numeric `LongKey` path parameter is Camunda's conversion 400,
-            // before routing, media-type or body checks (#2102).
-            if let Some((name, value)) =
-                nanobpmn_request_diagnostics::invalid_long_key_param(method, &instance)
-            {
-                return Err(Problem {
-                    status: 400,
-                    title: BAD_REQUEST_TITLE.to_string(),
-                    detail: format!("Failed to convert '{name}' with value: '{value}'"),
-                    untagged_mismatch: false,
-                });
-            }
+        // First of all, as the native gateway's error-parity guard: a
+        // non-numeric `LongKey` path parameter is Camunda's conversion 400,
+        // before query decoding, routing, media-type or body checks (#2102).
+        // It inspects the path only, so a malformed query string cannot
+        // bypass it.
+        let key_guard = nanobpmn_request_diagnostics::invalid_long_key_param(method, &instance)
+            .map(|(name, value)| Problem {
+                status: 400,
+                title: BAD_REQUEST_TITLE.to_string(),
+                detail: format!("Failed to convert '{name}' with value: '{value}'"),
+                untagged_mismatch: false,
+            });
+        let outcome = match key_guard {
+            Some(p) => Err(p),
+            None => t.query,
+        }
+        .and_then(|query| {
             let headers = parse_headers(headers_json)?;
             let (route, params) = resolve(method, t.path)?;
             // Before ANY dispatch: a mutation with an unsupported media type

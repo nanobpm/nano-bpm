@@ -845,7 +845,7 @@ fn activation_long_poll_returns_immediately_and_repolls_on_virtual_clock() {
 }
 
 /// #2102: a non-numeric `LongKey` path parameter is the native gateway's
-/// conversion 400 on the WASM surface too, checked BEFORE the media type (so
+/// conversion 400 on the WASM surface too, checked BEFORE query decoding, the media type (so
 /// `text/plain` is not a 415), the body, routing to the handler, and for
 /// `HEAD` as `GET`. Same wire shape as `error_parity_tests` on the server.
 #[test]
@@ -865,6 +865,20 @@ fn malformed_long_key_is_a_conversion_400_before_media_type() {
         (
             "HEAD",
             "/v2/process-instances/not-a-key",
+            &jsonct,
+            "processInstanceKey",
+        ),
+        // A malformed query string must not bypass the path guard: native
+        // checks the URI path before any query extraction.
+        (
+            "POST",
+            "/v2/jobs/not-a-key/completion?x=%ZZ",
+            &jsonct,
+            "jobKey",
+        ),
+        (
+            "GET",
+            "/v2/process-instances/not-a-key?a=%ZZ",
             &jsonct,
             "processInstanceKey",
         ),
