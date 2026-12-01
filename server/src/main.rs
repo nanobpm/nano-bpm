@@ -2655,6 +2655,16 @@ mod cluster_variable_tests {
     /// an owned actor), so this pins the accessor contract the fix relies on:
     /// `engine_handle_for` serves a led-but-not-owned partition from its replica
     /// actor where `local_for_partition` does not.
+    #[test]
+    fn deploys_through_raft_fails_closed_before_partition_0_is_registered() {
+        // #2224: the boot window (Raft configured, group not yet registered)
+        // must not enable direct partition-0 deploy/suspension writes.
+        assert!(super::deploys_through_raft_decision(false, true, true));
+        assert!(super::deploys_through_raft_decision(true, false, false));
+        assert!(!super::deploys_through_raft_decision(false, true, false));
+        assert!(!super::deploys_through_raft_decision(false, false, true));
+    }
+
     #[tokio::test]
     async fn engine_handle_for_reaches_a_promoted_partitions_replica_actor() {
         // This node owns partition 0 and merely REPLICATES partition 1.
@@ -3610,6 +3620,17 @@ mod duration_and_metric_tests {
 /// for it. During `raft_bootstrap` (the registry fills asynchronously after the
 /// HTTP listener is up) or a group's stop, this is transient: a retryable 503,
 /// never an internal 500 (#1888). The single source for every such site.
+/// Pure decision behind `ServerImpl::deploys_through_raft` (#2224): partition
+/// 0's member is registered, OR the node runs Raft and is in partition 0's
+/// replica set (the group is merely not registered yet — fail closed).
+pub(crate) fn deploys_through_raft_decision(
+    p0_registered: bool,
+    raft_replicated: bool,
+    p0_replica: bool,
+) -> bool {
+    p0_registered || (raft_replicated && p0_replica)
+}
+
 pub(crate) fn raft_group_missing(p: u64) -> (u16, String) {
     (503, format!("partition {p} has no Raft group; retry"))
 }
@@ -21104,8 +21125,18 @@ impl ServerImpl {
     /// of them may also take it through the in-memory fan-in (an engine that
     /// already holds a definition treats the logged deploy as an idempotent
     /// redeploy and emits nothing — the replicas would diverge).
+    ///
+    /// Fails closed across the asynchronous Raft bootstrap window: a
+    /// Raft-configured node in partition 0's replica set answers true before
+    /// `raft_bootstrap` registers the group, so the deploy/suspension paths
+    /// reject (503, group missing) instead of writing partition 0 directly,
+    /// and the fan-in never installs into it.
     fn deploys_through_raft(&self) -> bool {
-        self.raft.get(0).is_some()
+        deploys_through_raft_decision(
+            self.raft.get(0).is_some(),
+            self.raft_replicated(),
+            self.engine.topology().is_replica(0),
+        )
     }
 
     /// The node a deployment must run on: partition 0's current Raft leader
