@@ -1051,10 +1051,7 @@ impl TestEngine {
             Op::SearchAgentInstances => {
                 let q = search::<models::AgentInstanceSearchQuery>(raw)?;
                 let result = nanobpmn_search::agent::search_agent_instances(q.as_ref(), || {
-                    self.read_model.try_agent_instances(
-                        &nanobpmn_read_model::AgentInstanceFilter::default(),
-                        None,
-                    )
+                    self.read_model.try_agent_instances()
                 })
                 .map_err(source_failure)?;
                 ok_json(&result)
@@ -1065,7 +1062,7 @@ impl TestEngine {
                 let result = nanobpmn_search::agent::search_agent_instance_history(
                     key,
                     q.as_ref(),
-                    |filter| self.read_model.try_agent_history(filter, None),
+                    |agent, statuses| self.read_model.try_agent_history_of(agent, statuses),
                 )
                 .map_err(source_failure)?;
                 ok_json(&result)

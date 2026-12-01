@@ -1339,95 +1339,6 @@ fn instance_state_from(code: i64) -> ProcessInstanceState {
     }
 }
 
-/// Server-side filter for the console's paged process-instance list
-/// ([`ReadStore::process_instances_page`] / [`ReadStore::process_instance_count`]).
-///
-/// Both dimensions are optional; `None` means "no constraint on that dimension"
-/// (so `InstanceFilter::default()` == today's unfiltered list, byte-for-byte).
-/// The two present dimensions combine with **AND**.
-///
-/// This is the single source of truth for the filter derivation: the SQL page
-/// query, the SQL count, and the multi-shard in-memory merge
-/// (`server::readstore`) all derive from the same [`sql_predicate`] /
-/// [`matches`] pair, so a filtered page and its pager total can never drift, and
-/// a single-shard node filters identically to a sharded one.
-///
-/// [`sql_predicate`]: InstanceFilter::sql_predicate
-/// [`matches`]: InstanceFilter::matches
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InstanceFilter {
-    /// Restrict to a single lifecycle state (`None` = any state).
-    pub state: Option<ProcessInstanceState>,
-    /// Restrict to instances with (`Some(true)`) / without (`Some(false)`) an
-    /// open incident (`None` = no incident constraint).
-    pub has_incident: Option<bool>,
-}
-
-impl InstanceFilter {
-    /// True when no dimension constrains the result — the unfiltered path.
-    pub fn is_unfiltered(&self) -> bool {
-        self.state.is_none() && self.has_incident.is_none()
-    }
-
-    /// SQL predicate fragment (without a leading `WHERE`) built from **literal
-    /// integer codes** — `state` is a typed enum mapped through the canonical
-    /// [`instance_state_code`] and `has_incident` a bool, so no user-supplied
-    /// string ever reaches SQL (no injection surface). Empty when unfiltered.
-    fn sql_predicate(&self) -> String {
-        let mut clauses: Vec<String> = Vec::new();
-        if let Some(state) = self.state {
-            clauses.push(format!("state = {}", instance_state_code(state)));
-            // `Active` and `Suspended` share base code 0 (see
-            // [`instance_state_code`]), so `state = 0` alone cannot tell them
-            // apart. Disambiguate by the nullable `suspended_date_ms` column —
-            // the single source of truth `map_instance` derives `Suspended` from
-            // — so a console filter for one never returns the other. Every other
-            // state has a distinct code and needs no extra clause.
-            match state {
-                ProcessInstanceState::Active => {
-                    clauses.push("suspended_date_ms IS NULL".to_string());
-                }
-                ProcessInstanceState::Suspended => {
-                    clauses.push("suspended_date_ms IS NOT NULL".to_string());
-                }
-                _ => {}
-            }
-        }
-        if let Some(has_incident) = self.has_incident {
-            clauses.push(format!("has_incident = {}", i64::from(has_incident)));
-        }
-        clauses.join(" AND ")
-    }
-
-    /// The `WHERE …` clause (with a leading space + `WHERE`) to splice into a
-    /// query, or the empty string when unfiltered.
-    fn where_clause(&self) -> String {
-        let predicate = self.sql_predicate();
-        if predicate.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {predicate}")
-        }
-    }
-
-    /// In-memory row predicate used by the multi-shard merge — must stay
-    /// semantically identical to [`sql_predicate`](Self::sql_predicate) so a
-    /// sharded node filters exactly like a single-shard node.
-    pub fn matches(&self, row: &ProcessInstanceRow) -> bool {
-        if let Some(state) = self.state
-            && row.state != state
-        {
-            return false;
-        }
-        if let Some(has_incident) = self.has_incident
-            && row.has_incident != has_incident
-        {
-            return false;
-        }
-        true
-    }
-}
-
 const fn job_state_code(s: JobState) -> i64 {
     match s {
         JobState::Created => 0,
@@ -3425,6 +3336,24 @@ impl ReadStore {
         reconciled
     }
 
+    /// One page of process instances, newest first (`key DESC` — keys are
+    /// monotonic), skipping `offset` rows and returning at most `limit`. Rides
+    /// the integer PRIMARY KEY index, so it is `O(offset + limit)` in SQLite —
+    /// the unfiltered console instance list must never load and sort every row
+    /// in memory (that made the console hang on large datasets, #2169).
+    pub fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(NEWEST_PROCESS_INSTANCES_SQL)
+            .or_corrupt("prepare newest_process_instances");
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let offset = i64::try_from(offset).unwrap_or(i64::MAX);
+        let rows = stmt
+            .query_map(params![limit, offset], map_instance)
+            .or_corrupt("query newest_process_instances");
+        rows.filter_map(Result::ok).collect()
+    }
+
     pub fn process_instances(&self) -> Vec<ProcessInstanceRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
@@ -3433,50 +3362,6 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_instance)
             .or_corrupt("query process_instances");
-        rows.filter_map(Result::ok).collect()
-    }
-
-    /// Number of process instances matching `filter` — the page count for the
-    /// console's paginated instance list. With [`InstanceFilter::default`] this
-    /// is the cheap unfiltered `COUNT(*)`; with a filter it applies the **same**
-    /// predicate the page query uses, so the pager total tracks the filtered set
-    /// (never a desynced unfiltered count).
-    pub fn process_instance_count(&self, filter: &InstanceFilter) -> i64 {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let sql = format!(
-            "SELECT COUNT(*) FROM process_instances{}",
-            filter.where_clause()
-        );
-        conn.cquery_row(&sql, [], |r| r.get(0)).unwrap_or(0)
-    }
-
-    /// One page of process instances matching `filter`, newest first. Orders by
-    /// `key DESC` — keys are monotonic so this is newest-first (the same
-    /// ordering the retention prune uses) and rides the integer PRIMARY KEY
-    /// index, so it is `O(limit + offset)` in SQLite rather than loading and
-    /// sorting every row in memory (which is what made the console hang on large
-    /// datasets). The filter predicate is single-sourced with
-    /// [`process_instance_count`](Self::process_instance_count).
-    pub fn process_instances_page(
-        &self,
-        limit: i64,
-        offset: i64,
-        filter: &InstanceFilter,
-    ) -> Vec<ProcessInstanceRow> {
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let sql = format!(
-            "SELECT key, process_id, process_definition_id, process_definition_key, \
-                 version, state, start_date_ms, has_incident, tags, business_id, \
-                 parent_process_instance_key, parent_element_instance_key, suspended_date_ms \
-                 FROM process_instances{} ORDER BY key DESC LIMIT ?1 OFFSET ?2",
-            filter.where_clause()
-        );
-        let mut stmt = conn
-            .prepare(&sql)
-            .or_corrupt("prepare process_instances_page");
-        let rows = stmt
-            .query_map(params![limit, offset], map_instance)
-            .or_corrupt("query process_instances_page");
         rows.filter_map(Result::ok).collect()
     }
 
@@ -4263,6 +4148,11 @@ fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefiniti
 }
 
 const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
+/// Newest-first bounded page (`?1` = LIMIT, `?2` = OFFSET).
+const NEWEST_PROCESS_INSTANCES_SQL: &str = concat!(
+    process_instances_select!(),
+    " ORDER BY key DESC LIMIT ?1 OFFSET ?2"
+);
 /// Point lookup of one process instance by key, shared by the live-store and
 /// archive lookups.
 const PROCESS_INSTANCE_BY_KEY_SQL: &str = concat!(process_instances_select!(), " WHERE key = ?1");
@@ -8751,263 +8641,6 @@ fn transition_agent_history(
     Ok(())
 }
 
-/// Sort direction for the agent search surfaces.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SortOrder {
-    Asc,
-    Desc,
-}
-
-impl SortOrder {
-    /// The SQL keyword — a fixed string literal, never user data (no injection).
-    fn keyword(self) -> &'static str {
-        match self {
-            SortOrder::Asc => "ASC",
-            SortOrder::Desc => "DESC",
-        }
-    }
-}
-
-/// A sortable AgentInstance field (the 8.10 `AgentInstanceSearchQuerySortRequest`
-/// keys). Each maps to a fixed column name — never a user-supplied string — so
-/// splicing it into `ORDER BY` carries no injection surface.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AgentInstanceSortField {
-    AgentInstanceKey,
-    AgentDefinitionKey,
-    Status,
-    ElementId,
-    ProcessInstanceKey,
-    RootProcessInstanceKey,
-    ProcessDefinitionKey,
-    TenantId,
-    CreationDate,
-    LastUpdatedDate,
-    CompletionDate,
-}
-
-impl AgentInstanceSortField {
-    fn column(self) -> &'static str {
-        match self {
-            AgentInstanceSortField::AgentInstanceKey => "agent_instance_key",
-            AgentInstanceSortField::AgentDefinitionKey => "agent_definition_key",
-            AgentInstanceSortField::Status => "status",
-            AgentInstanceSortField::ElementId => "element_id",
-            AgentInstanceSortField::ProcessInstanceKey => "process_instance_key",
-            AgentInstanceSortField::RootProcessInstanceKey => "root_process_instance_key",
-            AgentInstanceSortField::ProcessDefinitionKey => "process_definition_key",
-            AgentInstanceSortField::TenantId => "tenant_id",
-            AgentInstanceSortField::CreationDate => "creation_date_ms",
-            AgentInstanceSortField::LastUpdatedDate => "last_updated_date_ms",
-            AgentInstanceSortField::CompletionDate => "completion_date_ms",
-        }
-    }
-}
-
-/// Filter for [`ReadStore::agent_instances`]. Every dimension is optional; a
-/// `None` field imposes no constraint. Mirrors the 8.10 filterable fields.
-#[derive(Clone, Debug, Default)]
-pub struct AgentInstanceFilter {
-    pub agent_instance_key: Option<Key>,
-    pub agent_definition_key: Option<Key>,
-    pub status: Option<AgentInstanceStatus>,
-    pub element_id: Option<String>,
-    pub process_instance_key: Option<Key>,
-    pub root_process_instance_key: Option<Key>,
-    pub process_definition_key: Option<Key>,
-    pub tenant_id: Option<String>,
-    pub process_definition_id: Option<String>,
-    pub process_definition_version: Option<i32>,
-    pub process_definition_version_tag: Option<String>,
-    pub element_instance_keys: Vec<Key>,
-    pub creation_date_ms: Option<u64>,
-    pub last_updated_date_ms: Option<u64>,
-    pub completion_date_ms: Option<u64>,
-}
-
-impl AgentInstanceFilter {
-    /// Builds the `WHERE …` clause (empty when unfiltered) plus the bound values.
-    /// Values are always **bound parameters**, never interpolated, so no
-    /// user-supplied string reaches the SQL text.
-    fn where_clause(&self) -> (String, Vec<rusqlite::types::Value>) {
-        use rusqlite::types::Value;
-        let mut clauses: Vec<String> = Vec::new();
-        let mut values: Vec<Value> = Vec::new();
-        let push_int = |clauses: &mut Vec<String>, values: &mut Vec<Value>, col: &str, v: i64| {
-            clauses.push(format!("{col} = ?{}", values.len() + 1));
-            values.push(Value::Integer(v));
-        };
-        if let Some(v) = self.agent_instance_key {
-            push_int(&mut clauses, &mut values, "agent_instance_key", v as i64);
-        }
-        if let Some(v) = self.agent_definition_key {
-            push_int(&mut clauses, &mut values, "agent_definition_key", v as i64);
-        }
-        if let Some(v) = self.process_instance_key {
-            push_int(&mut clauses, &mut values, "process_instance_key", v as i64);
-        }
-        if let Some(v) = self.root_process_instance_key {
-            push_int(
-                &mut clauses,
-                &mut values,
-                "root_process_instance_key",
-                v as i64,
-            );
-        }
-        if let Some(v) = self.process_definition_key {
-            push_int(
-                &mut clauses,
-                &mut values,
-                "process_definition_key",
-                v as i64,
-            );
-        }
-        if let Some(status) = self.status {
-            clauses.push(format!("status = ?{}", values.len() + 1));
-            values.push(Value::Text(status.as_str().to_string()));
-        }
-        if let Some(element_id) = &self.element_id {
-            clauses.push(format!("element_id = ?{}", values.len() + 1));
-            values.push(Value::Text(element_id.clone()));
-        }
-        if let Some(tenant_id) = &self.tenant_id {
-            clauses.push(format!("tenant_id = ?{}", values.len() + 1));
-            values.push(Value::Text(tenant_id.clone()));
-        }
-        for (col, value) in [
-            ("process_definition_id", &self.process_definition_id),
-            (
-                "process_definition_version_tag",
-                &self.process_definition_version_tag,
-            ),
-        ] {
-            if let Some(value) = value {
-                clauses.push(format!("{col} = ?{}", values.len() + 1));
-                values.push(Value::Text(value.clone()));
-            }
-        }
-        for (col, value) in [
-            (
-                "process_definition_version",
-                self.process_definition_version.map(i64::from),
-            ),
-            ("creation_date_ms", self.creation_date_ms.map(|v| v as i64)),
-            (
-                "last_updated_date_ms",
-                self.last_updated_date_ms.map(|v| v as i64),
-            ),
-            (
-                "completion_date_ms",
-                self.completion_date_ms.map(|v| v as i64),
-            ),
-        ] {
-            if let Some(value) = value {
-                push_int(&mut clauses, &mut values, col, value);
-            }
-        }
-        for key in &self.element_instance_keys {
-            clauses.push(format!(
-                "EXISTS (SELECT 1 FROM json_each(element_instance_keys_json) WHERE value = ?{})",
-                values.len() + 1,
-            ));
-            values.push(Value::Integer(*key as i64));
-        }
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!(" WHERE {}", clauses.join(" AND "))
-        };
-        (where_sql, values)
-    }
-}
-
-/// A sortable AgentHistory field (the 8.10 history-search sort keys:
-/// `producedAt`, `historyItemKey`, `loopIteration`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum AgentHistorySortField {
-    ProducedAt,
-    HistoryItemKey,
-    LoopIteration,
-}
-
-impl AgentHistorySortField {
-    fn column(self) -> &'static str {
-        match self {
-            AgentHistorySortField::ProducedAt => "produced_at_ms",
-            AgentHistorySortField::HistoryItemKey => "agent_history_key",
-            AgentHistorySortField::LoopIteration => "loop_iteration",
-        }
-    }
-}
-
-/// Filter for [`ReadStore::agent_history`]. `commit_status` carries the derived
-/// commit-status filter: **`None` means the default — COMMITTED only** — so
-/// PENDING/DISCARDED turns surface only when a caller asks for them explicitly.
-#[derive(Clone, Debug, Default)]
-pub struct AgentHistoryFilter {
-    pub agent_instance_key: Option<Key>,
-    pub process_instance_key: Option<Key>,
-    pub history_item_key: Option<Key>,
-    pub element_instance_key: Option<Key>,
-    pub job_key: Option<Key>,
-    pub role: Option<AgentHistoryRole>,
-    pub loop_iteration: Option<i32>,
-    pub produced_at_ms: Option<u64>,
-    /// The commit statuses to include. `None` (the default) restricts the result
-    /// to `COMMITTED`; `Some(list)` returns exactly the listed statuses (an empty
-    /// list is treated as the COMMITTED default rather than "match nothing").
-    pub commit_status: Option<Vec<AgentHistoryCommitStatus>>,
-}
-
-impl AgentHistoryFilter {
-    fn where_clause(&self) -> (String, Vec<rusqlite::types::Value>) {
-        use rusqlite::types::Value;
-        let mut clauses: Vec<String> = Vec::new();
-        let mut values: Vec<Value> = Vec::new();
-        if let Some(v) = self.agent_instance_key {
-            clauses.push(format!("agent_instance_key = ?{}", values.len() + 1));
-            values.push(Value::Integer(v as i64));
-        }
-        if let Some(v) = self.process_instance_key {
-            clauses.push(format!("process_instance_key = ?{}", values.len() + 1));
-            values.push(Value::Integer(v as i64));
-        }
-        for (col, value) in [
-            ("agent_history_key", self.history_item_key.map(|v| v as i64)),
-            (
-                "element_instance_key",
-                self.element_instance_key.map(|v| v as i64),
-            ),
-            ("job_key", self.job_key.map(|v| v as i64)),
-            ("loop_iteration", self.loop_iteration.map(i64::from)),
-            ("produced_at_ms", self.produced_at_ms.map(|v| v as i64)),
-        ] {
-            if let Some(value) = value {
-                clauses.push(format!("{col} = ?{}", values.len() + 1));
-                values.push(Value::Integer(value));
-            }
-        }
-        if let Some(role) = self.role {
-            clauses.push(format!("role = ?{}", values.len() + 1));
-            values.push(Value::Text(role.as_str().into()));
-        }
-        // Default filter = COMMITTED (an omitted or empty commit_status).
-        let statuses: Vec<AgentHistoryCommitStatus> = match &self.commit_status {
-            Some(list) if !list.is_empty() => list.clone(),
-            _ => vec![AgentHistoryCommitStatus::Committed],
-        };
-        let placeholders: Vec<String> = statuses
-            .iter()
-            .map(|s| {
-                values.push(Value::Text(s.as_str().to_string()));
-                format!("?{}", values.len())
-            })
-            .collect();
-        clauses.push(format!("commit_status IN ({})", placeholders.join(", ")));
-        (format!(" WHERE {}", clauses.join(" AND ")), values)
-    }
-}
-
 /// A projected AgentInstance row (the read-model shape the 8.10
 /// `/v2/agent-instances` REST layer serves).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9241,38 +8874,21 @@ fn read_agent_prompt(
 }
 
 impl ReadStore {
-    /// Search AgentInstance rows by `filter`, ordered by `sort` (field +
-    /// direction), or by `agent_instance_key ASC` when `sort` is `None`. The
-    /// order field maps to a fixed column and the direction to a fixed keyword,
-    /// so the only interpolation is compile-time-known text; all filter values
-    /// are bound parameters.
-    pub fn agent_instances(
-        &self,
-        filter: &AgentInstanceFilter,
-        sort: Option<(AgentInstanceSortField, SortOrder)>,
-    ) -> Vec<AgentInstanceRow> {
-        self.try_agent_instances(filter, sort)
+    /// Every AgentInstance row, ordered by `agent_instance_key ASC`. Filtering,
+    /// sorting and paging belong to the shared search layer
+    /// (`nanobpmn_search::agent`), the one filter implementation (#2169).
+    pub fn agent_instances(&self) -> Vec<AgentInstanceRow> {
+        self.try_agent_instances()
             .or_corrupt("query agent_instances")
     }
 
-    /// Search agents without hiding malformed persisted projections.
-    pub fn try_agent_instances(
-        &self,
-        filter: &AgentInstanceFilter,
-        sort: Option<(AgentInstanceSortField, SortOrder)>,
-    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+    /// [`Self::agent_instances`] without hiding malformed persisted projections.
+    pub fn try_agent_instances(&self) -> rusqlite::Result<Vec<AgentInstanceRow>> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let (where_sql, values) = filter.where_clause();
-        let (col, dir) = match sort {
-            Some((field, order)) => (field.column(), order.keyword()),
-            None => ("agent_instance_key", "ASC"),
-        };
-        let sql = format!(
-            "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances{where_sql} \
-             ORDER BY {col} {dir}, agent_instance_key ASC"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(values), map_agent_instance)?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances ORDER BY agent_instance_key ASC"
+        ))?;
+        let rows = stmt.query_map([], map_agent_instance)?;
         rows.collect()
     }
 
@@ -9295,39 +8911,44 @@ impl ReadStore {
         .optional()
     }
 
-    /// Search AgentHistory turns by `filter`, ordered by `sort`, or by the
-    /// engine's canonical `(loop_iteration, produced_at_ms, agent_history_key)`
-    /// order when `sort` is `None`. With no `commit_status` in the filter only
-    /// COMMITTED turns are returned (see [`AgentHistoryFilter`]).
-    pub fn agent_history(
+    /// One agent's history turns whose commit status is in `commit_statuses`
+    /// (an empty slice matches nothing), in the engine's canonical
+    /// `(loop_iteration, produced_at_ms, agent_history_key)` order. The
+    /// COMMITTED-only default and every other filter property belong to the
+    /// shared search layer (`nanobpmn_search::agent`, #2169); this is only the
+    /// indexed per-agent pre-selection.
+    pub fn agent_history_of(
         &self,
-        filter: &AgentHistoryFilter,
-        sort: Option<(AgentHistorySortField, SortOrder)>,
+        agent_instance_key: Key,
+        commit_statuses: &[AgentHistoryCommitStatus],
     ) -> Vec<AgentHistoryRow> {
-        self.try_agent_history(filter, sort)
+        self.try_agent_history_of(agent_instance_key, commit_statuses)
             .or_corrupt("query agent_history")
     }
 
-    /// Search history without silently dropping malformed rows.
-    pub fn try_agent_history(
+    /// [`Self::agent_history_of`] without silently dropping malformed rows.
+    pub fn try_agent_history_of(
         &self,
-        filter: &AgentHistoryFilter,
-        sort: Option<(AgentHistorySortField, SortOrder)>,
+        agent_instance_key: Key,
+        commit_statuses: &[AgentHistoryCommitStatus],
     ) -> rusqlite::Result<Vec<AgentHistoryRow>> {
+        use rusqlite::types::Value;
+        if commit_statuses.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut values: Vec<Value> = Vec::with_capacity(commit_statuses.len() + 1);
+        values.push(Value::Integer(agent_instance_key as i64));
+        let mut placeholders: Vec<String> = Vec::with_capacity(commit_statuses.len());
+        for status in commit_statuses {
+            values.push(Value::Text(status.as_str().to_string()));
+            placeholders.push(format!("?{}", values.len()));
+        }
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let (where_sql, values) = filter.where_clause();
-        let order_sql = match sort {
-            Some((field, order)) => {
-                format!(
-                    "{} {}, agent_history_key ASC",
-                    field.column(),
-                    order.keyword()
-                )
-            }
-            None => "loop_iteration ASC, produced_at_ms ASC, agent_history_key ASC".to_string(),
-        };
         let sql = format!(
-            "SELECT {AGENT_HISTORY_COLS} FROM agent_history{where_sql} ORDER BY {order_sql}"
+            "SELECT {AGENT_HISTORY_COLS} FROM agent_history \
+             WHERE agent_instance_key = ?1 AND commit_status IN ({}) \
+             ORDER BY loop_iteration ASC, produced_at_ms ASC, agent_history_key ASC",
+            placeholders.join(", ")
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values), map_agent_history)?;
@@ -12717,244 +12338,6 @@ mod definition_xml_tests {
             endtimeless_terminal_job_predicate("state"),
             format!("state IN ({failed}, {errored})")
         );
-    }
-
-    #[test]
-    fn process_instances_page_returns_newest_first_bounded_pages() {
-        use super::InstanceFilter;
-        let store = ReadStore::open(None).unwrap();
-        // Keys 1..=5, created oldest→newest; keys are monotonic so newest = key 5.
-        for k in 1..=5u64 {
-            store.export(&[&created_event(k)]).unwrap();
-        }
-
-        assert_eq!(store.process_instance_count(&InstanceFilter::default()), 5);
-
-        // First page: the 2 newest, descending by key.
-        let page0 = store.process_instances_page(2, 0, &InstanceFilter::default());
-        assert_eq!(page0.iter().map(|r| r.key).collect::<Vec<_>>(), vec![5, 4]);
-
-        // Second page picks up where the first left off.
-        let page1 = store.process_instances_page(2, 2, &InstanceFilter::default());
-        assert_eq!(page1.iter().map(|r| r.key).collect::<Vec<_>>(), vec![3, 2]);
-
-        // Final partial page.
-        let page2 = store.process_instances_page(2, 4, &InstanceFilter::default());
-        assert_eq!(page2.iter().map(|r| r.key).collect::<Vec<_>>(), vec![1]);
-
-        // Offset past the end yields nothing.
-        assert!(
-            store
-                .process_instances_page(2, 6, &InstanceFilter::default())
-                .is_empty()
-        );
-    }
-
-    /// A `ProcessInstanceCreated` with an explicit key so filter tests can wire
-    /// up several instances and then transition/incident a subset.
-    #[test]
-    fn process_instances_page_and_count_apply_state_and_incident_filter() {
-        use nanobpmn_engine_core::ProcessInstanceState;
-
-        use super::InstanceFilter;
-        let store = ReadStore::open(None).unwrap();
-        // Five Active instances, keys 1..=5.
-        for k in 1..=5u64 {
-            store.export(&[&created_event(k)]).unwrap();
-        }
-        // Complete key 2 and key 4 → Completed.
-        store
-            .export(&[&Event::ProcessInstanceCompleted { instance_key: 2 }])
-            .unwrap();
-        store
-            .export(&[&Event::ProcessInstanceCompleted { instance_key: 4 }])
-            .unwrap();
-        // Terminate key 1 → Terminated.
-        store
-            .export(&[&Event::ProcessInstanceTerminated { instance_key: 1 }])
-            .unwrap();
-        // Raise an incident on (still Active) key 5.
-        store
-            .export(&[&Event::IncidentRaised {
-                incident_key: 900,
-                instance_key: 5,
-                element_instance_key: 5001,
-                element_id: "t".to_string(),
-                kind: nanobpmn_engine_core::IncidentKind::JobNoRetries,
-                reason: "boom".to_string(),
-                job_key: Some(42),
-                created_at: 5,
-                redrive: None,
-            }])
-            .unwrap();
-        // Final states: 1=Terminated, 2=Completed, 3=Active, 4=Completed,
-        // 5=Active(+incident).
-
-        let active = InstanceFilter {
-            state: Some(ProcessInstanceState::Active),
-            has_incident: None,
-        };
-        let completed = InstanceFilter {
-            state: Some(ProcessInstanceState::Completed),
-            has_incident: None,
-        };
-        let terminated = InstanceFilter {
-            state: Some(ProcessInstanceState::Terminated),
-            has_incident: None,
-        };
-        let has_incident = InstanceFilter {
-            state: None,
-            has_incident: Some(true),
-        };
-        let active_incident = InstanceFilter {
-            state: Some(ProcessInstanceState::Active),
-            has_incident: Some(true),
-        };
-
-        // Filtered page returns only matching rows, newest-first, bounded.
-        let page = store.process_instances_page(50, 0, &active);
-        assert_eq!(page.iter().map(|r| r.key).collect::<Vec<_>>(), vec![5, 3]);
-        // Filtered count matches the number of filtered rows (pager-desync guard).
-        assert_eq!(store.process_instance_count(&active), 2);
-
-        assert_eq!(
-            store
-                .process_instances_page(50, 0, &completed)
-                .iter()
-                .map(|r| r.key)
-                .collect::<Vec<_>>(),
-            vec![4, 2]
-        );
-        assert_eq!(store.process_instance_count(&completed), 2);
-
-        assert_eq!(
-            store
-                .process_instances_page(50, 0, &terminated)
-                .iter()
-                .map(|r| r.key)
-                .collect::<Vec<_>>(),
-            vec![1]
-        );
-        assert_eq!(store.process_instance_count(&terminated), 1);
-
-        // Has-incident on its own.
-        assert_eq!(
-            store
-                .process_instances_page(50, 0, &has_incident)
-                .iter()
-                .map(|r| r.key)
-                .collect::<Vec<_>>(),
-            vec![5]
-        );
-        assert_eq!(store.process_instance_count(&has_incident), 1);
-
-        // state + has_incident combine with AND.
-        assert_eq!(
-            store
-                .process_instances_page(50, 0, &active_incident)
-                .iter()
-                .map(|r| r.key)
-                .collect::<Vec<_>>(),
-            vec![5]
-        );
-        assert_eq!(store.process_instance_count(&active_incident), 1);
-        // Completed + has_incident: no completed instance carries an incident.
-        let completed_incident = InstanceFilter {
-            state: Some(ProcessInstanceState::Completed),
-            has_incident: Some(true),
-        };
-        assert!(
-            store
-                .process_instances_page(50, 0, &completed_incident)
-                .is_empty()
-        );
-        assert_eq!(store.process_instance_count(&completed_incident), 0);
-
-        // Filtered paging is still bounded/offset-correct.
-        let terminal_page = store.process_instances_page(1, 1, &completed);
-        assert_eq!(
-            terminal_page.iter().map(|r| r.key).collect::<Vec<_>>(),
-            vec![2]
-        );
-
-        // Empty/None filter == unfiltered result (regression guard).
-        let unfiltered = store.process_instances_page(50, 0, &InstanceFilter::default());
-        assert_eq!(
-            unfiltered.iter().map(|r| r.key).collect::<Vec<_>>(),
-            vec![5, 4, 3, 2, 1]
-        );
-        assert_eq!(store.process_instance_count(&InstanceFilter::default()), 5);
-    }
-
-    #[test]
-    fn state_filter_disambiguates_active_from_suspended_via_suspended_date() {
-        use nanobpmn_engine_core::ProcessInstanceState;
-
-        use super::InstanceFilter;
-        let store = ReadStore::open(None).unwrap();
-        // Three Active instances, keys 1..=3.
-        for k in 1..=3u64 {
-            store.export(&[&created_event(k)]).unwrap();
-        }
-        // Suspend key 2 → base state code stays 0 (Active), but the nullable
-        // `suspended_date_ms` column disambiguates it as Suspended.
-        store
-            .export(&[&Event::ProcessInstanceSuspended {
-                instance_key: 2,
-                at: 1_700_000_000_000,
-            }])
-            .unwrap();
-
-        let active = InstanceFilter {
-            state: Some(ProcessInstanceState::Active),
-            has_incident: None,
-        };
-        let suspended = InstanceFilter {
-            state: Some(ProcessInstanceState::Suspended),
-            has_incident: None,
-        };
-
-        // SQL page + count filter for Active must exclude the suspended row…
-        assert_eq!(
-            store
-                .process_instances_page(50, 0, &active)
-                .iter()
-                .map(|r| r.key)
-                .collect::<Vec<_>>(),
-            vec![3, 1]
-        );
-        assert_eq!(store.process_instance_count(&active), 2);
-        // …and the Suspended filter must return only the suspended row (not the
-        // active ones that share base code 0).
-        assert_eq!(
-            store
-                .process_instances_page(50, 0, &suspended)
-                .iter()
-                .map(|r| r.key)
-                .collect::<Vec<_>>(),
-            vec![2]
-        );
-        assert_eq!(store.process_instance_count(&suspended), 1);
-
-        // Page + count agree with the in-memory `matches` predicate used by the
-        // multi-shard merge, so a sharded node filters identically (pager-desync
-        // guard for the shared derivation).
-        for (filter, expect) in [(&active, [3u64, 1].as_slice()), (&suspended, &[2])] {
-            let all = store.process_instances_page(50, 0, &InstanceFilter::default());
-            let merged: Vec<u64> = all
-                .into_iter()
-                .filter(|r| filter.matches(r))
-                .map(|r| r.key)
-                .collect();
-            assert_eq!(merged, expect);
-        }
-
-        // Resuming key 2 clears the suspension: it returns to the Active set.
-        store
-            .export(&[&Event::ProcessInstanceResumed { instance_key: 2 }])
-            .unwrap();
-        assert_eq!(store.process_instance_count(&active), 3);
-        assert_eq!(store.process_instance_count(&suspended), 0);
     }
 
     /// #1939: `variableKey` must be globally unique across the gateway's shards
@@ -18587,10 +17970,18 @@ mod agent_projection_tests {
         AgentInstanceStatus, AgentType, Event, Key,
     };
 
-    use super::{
-        AgentHistoryFilter, AgentHistorySortField, AgentInstanceFilter, AgentInstanceSortField,
-        ReadStore, SortOrder,
-    };
+    use super::{AgentHistoryRow, ReadStore};
+
+    /// One agent's history pre-selection: `(agent_instance_key, commit statuses)`.
+    struct HistoryQuery(Key, Vec<AgentHistoryCommitStatus>);
+
+    fn query_history(store: &ReadStore, q: &HistoryQuery) -> Vec<AgentHistoryRow> {
+        store.agent_history_of(q.0, &q.1)
+    }
+
+    fn try_history(store: &ReadStore, q: &HistoryQuery) -> rusqlite::Result<Vec<AgentHistoryRow>> {
+        store.try_agent_history_of(q.0, &q.1)
+    }
 
     fn instance(
         key: Key,
@@ -18770,17 +18161,13 @@ mod agent_projection_tests {
                 )
                 .unwrap();
         }
-        let filter = AgentHistoryFilter {
-            agent_instance_key: Some(1),
-            commit_status: Some(vec![AgentHistoryCommitStatus::Pending]),
-            ..Default::default()
-        };
+        let filter = HistoryQuery(1, vec![AgentHistoryCommitStatus::Pending]);
         assert_eq!(
             serde_json::to_value(store.agent_instance(1).unwrap().system_prompt).unwrap(),
             blocks
         );
         assert_eq!(
-            serde_json::to_value(&store.agent_history(&filter, None)[0].system_prompt).unwrap(),
+            serde_json::to_value(&query_history(&store, &filter)[0].system_prompt).unwrap(),
             blocks
         );
         for corrupt in [
@@ -18800,12 +18187,8 @@ mod agent_projection_tests {
                     .unwrap();
             }
             assert!(store.try_agent_instance(1).is_err());
-            assert!(
-                store
-                    .try_agent_instances(&AgentInstanceFilter::default(), None)
-                    .is_err()
-            );
-            assert!(store.try_agent_history(&filter, None).is_err());
+            assert!(store.try_agent_instances().is_err());
+            assert!(try_history(&store, &filter).is_err());
         }
     }
 
@@ -18877,13 +18260,9 @@ mod agent_projection_tests {
                 record: fresh,
             }])
             .unwrap();
-        let rows = store.agent_history(
-            &AgentHistoryFilter {
-                agent_instance_key: Some(1),
-                commit_status: Some(vec![AgentHistoryCommitStatus::Pending]),
-                ..Default::default()
-            },
-            None,
+        let rows = query_history(
+            &store,
+            &HistoryQuery(1, vec![AgentHistoryCommitStatus::Pending]),
         );
         assert_eq!(rows[0].input_tokens, Some(2));
         assert_eq!(rows[0].output_tokens, Some(0));
@@ -18910,12 +18289,8 @@ mod agent_projection_tests {
             .unwrap()
             .execute("UPDATE agent_history SET metrics_json = NULL", [])
             .unwrap();
-        let filter = AgentHistoryFilter {
-            agent_instance_key: Some(1),
-            commit_status: Some(vec![AgentHistoryCommitStatus::Pending]),
-            ..Default::default()
-        };
-        let rows = store.agent_history(&filter, None);
+        let filter = HistoryQuery(1, vec![AgentHistoryCommitStatus::Pending]);
+        let rows = query_history(&store, &filter);
         let metrics: AgentHistoryMetrics =
             serde_json::from_str(rows[0].metrics_json.as_deref().unwrap()).unwrap();
         assert_eq!(metrics.input_tokens, Some(2));
@@ -18931,12 +18306,8 @@ mod agent_projection_tests {
             instance_key: 42,
             record: history,
         }]);
-        let filter = AgentHistoryFilter {
-            agent_instance_key: Some(1),
-            commit_status: Some(vec![AgentHistoryCommitStatus::Pending]),
-            ..Default::default()
-        };
-        let rows = store.try_agent_history(&filter, None).unwrap();
+        let filter = HistoryQuery(1, vec![AgentHistoryCommitStatus::Pending]);
+        let rows = try_history(&store, &filter).unwrap();
         assert_eq!(rows[0].loop_iteration, i32::MAX);
     }
 
@@ -18976,17 +18347,13 @@ mod agent_projection_tests {
                 record: history,
             },
         ]);
-        let filter = AgentHistoryFilter {
-            agent_instance_key: Some(1),
-            commit_status: Some(vec![AgentHistoryCommitStatus::Pending]),
-            ..Default::default()
-        };
+        let filter = HistoryQuery(1, vec![AgentHistoryCommitStatus::Pending]);
         assert_eq!(
             store.agent_instance(1).unwrap().job_lease,
             "lease:opaque/0007"
         );
         assert_eq!(
-            store.agent_history(&filter, None)[0].job_lease,
+            query_history(&store, &filter)[0].job_lease,
             "lease:opaque/0007"
         );
         {
@@ -19001,7 +18368,7 @@ mod agent_projection_tests {
             }
         }
         assert_eq!(store.agent_instance(1).unwrap().job_lease, "314");
-        assert_eq!(store.agent_history(&filter, None)[0].job_lease, "314");
+        assert_eq!(query_history(&store, &filter)[0].job_lease, "314");
         {
             let conn = store.conn.lock().unwrap();
             super::reconcile_to_schema(&conn).unwrap();
@@ -19011,55 +18378,11 @@ mod agent_projection_tests {
             }
         }
         assert_eq!(store.agent_instance(1).unwrap().job_lease, "0007");
-        assert_eq!(store.agent_history(&filter, None)[0].job_lease, "0007");
+        assert_eq!(query_history(&store, &filter)[0].job_lease, "0007");
     }
 
     #[test]
-    fn canonical_agent_and_history_filters_apply_every_supplied_identity() {
-        let mut agent = instance(1, "agent", AgentInstanceStatus::Thinking, 100);
-        agent.element_instance_keys.push(2002);
-        agent.process_definition_version_tag = Some("v1".into());
-        let mut history = record(10, 1, 3, 200, AgentHistoryRole::Assistant);
-        history.job_key = 700;
-        let store = store_with(&[
-            Event::AgentInstanceCreated {
-                instance_key: 42,
-                agent_instance: agent,
-            },
-            Event::AgentHistoryCreated {
-                instance_key: 42,
-                record: history,
-            },
-        ]);
-        let mut filter = AgentInstanceFilter {
-            process_definition_id: Some("proc".into()),
-            process_definition_version: Some(1),
-            process_definition_version_tag: Some("v1".into()),
-            element_instance_keys: vec![1001, 2002],
-            creation_date_ms: Some(100),
-            last_updated_date_ms: Some(100),
-            ..Default::default()
-        };
-        assert_eq!(store.agent_instances(&filter, None).len(), 1);
-        filter.element_instance_keys.push(9999);
-        assert!(store.agent_instances(&filter, None).is_empty());
-        let mut filter = AgentHistoryFilter {
-            history_item_key: Some(10),
-            element_instance_key: Some(1001),
-            job_key: Some(700),
-            loop_iteration: Some(3),
-            produced_at_ms: Some(200),
-            role: Some(AgentHistoryRole::Assistant),
-            commit_status: Some(vec![AgentHistoryCommitStatus::Pending]),
-            ..Default::default()
-        };
-        assert_eq!(store.agent_history(&filter, None).len(), 1);
-        filter.job_key = Some(701);
-        assert!(store.agent_history(&filter, None).is_empty());
-    }
-
-    #[test]
-    fn projects_agent_instances_and_searches_by_filter() {
+    fn projects_agent_instances_in_key_order() {
         let store = store_with(&[
             Event::AgentInstanceCreated {
                 instance_key: 42,
@@ -19072,32 +18395,15 @@ mod agent_projection_tests {
         ]);
 
         // Unfiltered: both instances project.
-        let all = store.agent_instances(&AgentInstanceFilter::default(), None);
+        let all = store.agent_instances();
         assert_eq!(all.len(), 2);
 
-        // Filter by element_id returns just that instance.
-        let by_element = store.agent_instances(
-            &AgentInstanceFilter {
-                element_id: Some("agent-b".to_string()),
-                ..Default::default()
-            },
-            None,
-        );
-        assert_eq!(by_element.len(), 1);
-        assert_eq!(by_element[0].agent_instance_key, 2);
-        assert_eq!(by_element[0].status, AgentInstanceStatus::Completed);
-        assert_eq!(by_element[0].completion_date_ms, Some(700));
-
-        // Filter by status.
-        let thinking = store.agent_instances(
-            &AgentInstanceFilter {
-                status: Some(AgentInstanceStatus::Thinking),
-                ..Default::default()
-            },
-            None,
-        );
-        assert_eq!(thinking.len(), 1);
-        assert_eq!(thinking[0].agent_instance_key, 1);
+        // Projected in key order with their mutable state.
+        assert_eq!(all[0].agent_instance_key, 1);
+        assert_eq!(all[0].status, AgentInstanceStatus::Thinking);
+        assert_eq!(all[1].agent_instance_key, 2);
+        assert_eq!(all[1].status, AgentInstanceStatus::Completed);
+        assert_eq!(all[1].completion_date_ms, Some(700));
 
         // By-key lookup.
         assert_eq!(store.agent_instance(1).unwrap().element_id, "agent-a");
@@ -19151,7 +18457,7 @@ mod agent_projection_tests {
     }
 
     #[test]
-    fn instance_sort_by_each_field_works() {
+    fn agent_instances_are_returned_in_key_order() {
         let store = store_with(&[
             Event::AgentInstanceCreated {
                 instance_key: 42,
@@ -19162,55 +18468,18 @@ mod agent_projection_tests {
                 agent_instance: instance(1, "a", AgentInstanceStatus::Thinking, 300),
             },
         ]);
-
-        let by_key_asc = store.agent_instances(
-            &AgentInstanceFilter::default(),
-            Some((AgentInstanceSortField::AgentInstanceKey, SortOrder::Asc)),
-        );
         assert_eq!(
-            by_key_asc
+            store
+                .agent_instances()
                 .iter()
                 .map(|r| r.agent_instance_key)
                 .collect::<Vec<_>>(),
             vec![1, 2]
         );
-
-        let by_creation_desc = store.agent_instances(
-            &AgentInstanceFilter::default(),
-            Some((AgentInstanceSortField::CreationDate, SortOrder::Desc)),
-        );
-        assert_eq!(
-            by_creation_desc
-                .iter()
-                .map(|r| r.agent_instance_key)
-                .collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-
-        // Every declared sort field must produce a stable, non-panicking order.
-        for field in [
-            AgentInstanceSortField::AgentInstanceKey,
-            AgentInstanceSortField::AgentDefinitionKey,
-            AgentInstanceSortField::Status,
-            AgentInstanceSortField::ElementId,
-            AgentInstanceSortField::ProcessInstanceKey,
-            AgentInstanceSortField::RootProcessInstanceKey,
-            AgentInstanceSortField::ProcessDefinitionKey,
-            AgentInstanceSortField::TenantId,
-            AgentInstanceSortField::CreationDate,
-            AgentInstanceSortField::LastUpdatedDate,
-            AgentInstanceSortField::CompletionDate,
-        ] {
-            let rows = store.agent_instances(
-                &AgentInstanceFilter::default(),
-                Some((field, SortOrder::Asc)),
-            );
-            assert_eq!(rows.len(), 2, "sort by {field:?} must return all rows");
-        }
     }
 
     #[test]
-    fn history_default_filter_returns_only_committed() {
+    fn history_of_selects_exactly_the_requested_commit_statuses() {
         // Three turns; commit #10, discard #12, leave #11 pending.
         let store = store_with(&[
             Event::AgentHistoryCreated {
@@ -19237,13 +18506,10 @@ mod agent_projection_tests {
             },
         ]);
 
-        // No commit_status filter → COMMITTED only.
-        let committed = store.agent_history(
-            &AgentHistoryFilter {
-                agent_instance_key: Some(1),
-                ..Default::default()
-            },
-            None,
+        // COMMITTED only.
+        let committed = query_history(
+            &store,
+            &HistoryQuery(1, vec![AgentHistoryCommitStatus::Committed]),
         );
         assert_eq!(
             committed
@@ -19254,14 +18520,9 @@ mod agent_projection_tests {
         );
 
         // Explicit PENDING filter surfaces the still-pending turn.
-        let pending = store.agent_history(
-            &AgentHistoryFilter {
-                agent_instance_key: Some(1),
-                process_instance_key: None,
-                commit_status: Some(vec![AgentHistoryCommitStatus::Pending]),
-                ..Default::default()
-            },
-            None,
+        let pending = query_history(
+            &store,
+            &HistoryQuery(1, vec![AgentHistoryCommitStatus::Pending]),
         );
         assert_eq!(
             pending
@@ -19272,14 +18533,9 @@ mod agent_projection_tests {
         );
 
         // Explicit DISCARDED filter surfaces the discarded turn.
-        let discarded = store.agent_history(
-            &AgentHistoryFilter {
-                agent_instance_key: Some(1),
-                process_instance_key: None,
-                commit_status: Some(vec![AgentHistoryCommitStatus::Discarded]),
-                ..Default::default()
-            },
-            None,
+        let discarded = query_history(
+            &store,
+            &HistoryQuery(1, vec![AgentHistoryCommitStatus::Discarded]),
         );
         assert_eq!(
             discarded
@@ -19289,27 +18545,21 @@ mod agent_projection_tests {
             vec![12]
         );
 
-        // Empty list is treated as the COMMITTED default, not "match nothing".
-        let empty = store.agent_history(
-            &AgentHistoryFilter {
-                agent_instance_key: Some(1),
-                process_instance_key: None,
-                commit_status: Some(vec![]),
-                ..Default::default()
-            },
-            None,
-        );
-        assert_eq!(
-            empty
-                .iter()
-                .map(|r| r.agent_history_key)
-                .collect::<Vec<_>>(),
-            vec![10]
+        // An empty status set matches nothing (the COMMITTED default lives in
+        // the shared search layer, `nanobpmn_search::agent`).
+        assert!(query_history(&store, &HistoryQuery(1, vec![])).is_empty());
+        // Another agent's turns are never selected.
+        assert!(
+            query_history(
+                &store,
+                &HistoryQuery(2, vec![AgentHistoryCommitStatus::Committed])
+            )
+            .is_empty()
         );
     }
 
     #[test]
-    fn history_sort_by_each_field_works() {
+    fn history_of_returns_the_canonical_turn_order() {
         // All three committed so the default filter returns them.
         let store = store_with(&[
             Event::AgentHistoryCreated {
@@ -19330,42 +18580,15 @@ mod agent_projection_tests {
                 agent_history_keys: vec![30, 31, 32],
             },
         ]);
-        let filter = AgentHistoryFilter {
-            agent_instance_key: Some(1),
-            ..Default::default()
-        };
+        let q = HistoryQuery(1, vec![AgentHistoryCommitStatus::Committed]);
 
-        let by_produced = store.agent_history(
-            &filter,
-            Some((AgentHistorySortField::ProducedAt, SortOrder::Asc)),
-        );
+        // (loop_iteration, produced_at_ms, agent_history_key) ascending.
         assert_eq!(
-            by_produced
-                .iter()
-                .map(|r| r.produced_at_ms)
-                .collect::<Vec<_>>(),
-            vec![100, 200, 300]
-        );
-
-        let by_key = store.agent_history(
-            &filter,
-            Some((AgentHistorySortField::HistoryItemKey, SortOrder::Desc)),
-        );
-        assert_eq!(
-            by_key
+            query_history(&store, &q)
                 .iter()
                 .map(|r| r.agent_history_key)
                 .collect::<Vec<_>>(),
-            vec![32, 31, 30]
-        );
-
-        let by_iter = store.agent_history(
-            &filter,
-            Some((AgentHistorySortField::LoopIteration, SortOrder::Asc)),
-        );
-        assert_eq!(
-            by_iter.iter().map(|r| r.loop_iteration).collect::<Vec<_>>(),
-            vec![0, 1, 2]
+            vec![31, 32, 30]
         );
     }
 
@@ -19388,18 +18611,10 @@ mod agent_projection_tests {
 
         // Redeliver every event: counts stay put and the commit status is preserved.
         store.export(&[&created, &turn, &commit]).unwrap();
-        assert_eq!(
-            store
-                .agent_instances(&AgentInstanceFilter::default(), None)
-                .len(),
-            1
-        );
-        let committed = store.agent_history(
-            &AgentHistoryFilter {
-                agent_instance_key: Some(1),
-                ..Default::default()
-            },
-            None,
+        assert_eq!(store.agent_instances().len(), 1);
+        let committed = query_history(
+            &store,
+            &HistoryQuery(1, vec![AgentHistoryCommitStatus::Committed]),
         );
         assert_eq!(committed.len(), 1);
         assert_eq!(
@@ -19415,14 +18630,9 @@ mod agent_projection_tests {
                 agent_history_keys: vec![10],
             }])
             .unwrap();
-        let still = store.agent_history(
-            &AgentHistoryFilter {
-                agent_instance_key: Some(1),
-                process_instance_key: None,
-                commit_status: Some(vec![AgentHistoryCommitStatus::Discarded]),
-                ..Default::default()
-            },
-            None,
+        let still = query_history(
+            &store,
+            &HistoryQuery(1, vec![AgentHistoryCommitStatus::Discarded]),
         );
         assert!(
             still.is_empty(),
@@ -20673,5 +19883,36 @@ mod suspension_index_tests {
         );
         let by_key = plan(&store, PROCESS_DEFINITION_BY_KEY_SQL);
         assert!(!by_key.contains("SCAN pd"), "{by_key}");
+    }
+}
+
+/// #2169: the read model only pre-selects rows; filtering belongs to the shared
+/// search layer (`nanobpmn_search`), the one filter implementation. A
+/// read-model-side REST filter type is a second implementation that drifts
+/// from it, so the retired ones must not come back.
+#[cfg(test)]
+mod no_duplicate_filter_layer {
+    #[test]
+    fn read_model_carries_no_retired_search_filter_types() {
+        let source = include_str!("store.rs");
+        for retired in [
+            "AgentInstanceFilter",
+            "AgentHistoryFilter",
+            "InstanceFilter",
+            "AgentInstanceSortField",
+            "AgentHistorySortField",
+            "process_instances_page",
+        ] {
+            for decl in ["pub struct ", "pub enum ", "pub fn "] {
+                let needle = format!("{decl}{retired}");
+                assert_eq!(
+                    source.matches(needle.as_str()).count(),
+                    // This test's own `format!` builds the needle at run time,
+                    // so the literal never appears in the source.
+                    0,
+                    "{needle} is back in the read model; filter through nanobpmn_search instead"
+                );
+            }
+        }
     }
 }

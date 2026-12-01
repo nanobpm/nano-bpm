@@ -15,6 +15,10 @@ use nanobpmn_read_model::{
 pub trait ReadSource {
     fn process_instances(&self) -> Vec<ProcessInstanceRow>;
     fn process_instance(&self, key: Key) -> Option<ProcessInstanceRow>;
+    /// Total number of process instances (unfiltered).
+    fn instance_count(&self) -> usize;
+    /// Unfiltered newest-first (`key DESC`) page, bounded in the store.
+    fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow>;
     /// Keys of every instance whose derived state is `Suspended` (bulk).
     fn suspended_process_instance_keys(&self) -> Vec<Key>;
     fn element_instances(&self) -> Vec<ElementInstanceRow>;
@@ -41,6 +45,18 @@ macro_rules! impl_read_source {
             fn process_instance(&self, key: u64) -> Option<$crate::readstore::ProcessInstanceRow> {
                 let $s = self;
                 $inner.process_instance(key)
+            }
+            fn instance_count(&self) -> usize {
+                let $s = self;
+                $inner.instance_count()
+            }
+            fn newest_process_instances(
+                &self,
+                offset: usize,
+                limit: usize,
+            ) -> Vec<$crate::readstore::ProcessInstanceRow> {
+                let $s = self;
+                $inner.newest_process_instances(offset, limit)
             }
             fn suspended_process_instance_keys(&self) -> Vec<u64> {
                 let $s = self;
