@@ -18,8 +18,9 @@
 //! - a restart: the leader's durable journal recovers the record.
 //!
 //! Each asserts that the owed dispatch is delivered **exactly once** (one
-//! message-start instance — the process ends at once, so the #2137 lock is
-//! released and a duplicate delivery would visibly start a second instance),
+//! message-start instance — the process parks at a service task and holds
+//! the #2137 lock, so a duplicate delivery would be journaled as a deferred
+//! start, which `DeliveryView.deferred` counts),
 //! the hash partition buffers it once, every further retry answers
 //! ALREADY_EXISTS, and every replica of every partition ends identical.
 
@@ -186,8 +187,9 @@ async fn assert_replicas_identical(nodes: [&ServerImpl; 3]) {
                 h.with(|j| {
                     let s = j.state();
                     format!(
-                        "{:?}|{:?}|{:?}|{:?}|{:?}",
+                        "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}",
                         s.message_start_subscriptions,
+                        s.suspended_process_definitions,
                         s.instances
                             .values()
                             .map(|i| (i.key, i.process_id.clone(), format!("{:?}", i.state)))
@@ -435,6 +437,66 @@ async fn rf3_message_start_after_partition_zero_leader_change_starts_once() {
     );
     await_delivered_once(&nodes).await;
     assert_replicas_identical(nodes).await;
+
+    shutdown(nodes, handles).await;
+}
+
+/// #2224: a definition suspension is a command in partition 0's Raft log.
+/// After partition 0's leadership moves, a suspend and a resume issued
+/// through a node that does NOT lead partition 0 are forwarded to the new
+/// owner (`deploy_target_node`), and every replica of partition 0 folds the
+/// same suspended flag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_definition_suspension_after_partition_zero_leader_change_replicates() {
+    let (n0, n1, n2, handles, _key) = boot(None).await;
+    let nodes = [&n0, &n1, &n2];
+
+    transfer_leadership(nodes, 0, 2).await;
+    await_agreed_leaders(&nodes).await;
+    let selection = || nano_falcon_protocol::DefinitionSelection::Id {
+        process_definition_id: "delivery-starter".into(),
+        version: None,
+        tenant_id: None,
+    };
+    let suspended_on = |n: &ServerImpl| {
+        let h = n.engine_handle_for(0).expect("replica of partition 0");
+        async move {
+            h.with(|j| j.state().suspended_process_definitions.clone())
+                .await
+        }
+    };
+
+    for (suspend, gateway) in [(true, &n1), (false, &n0)] {
+        let mut outcome = None;
+        for _ in 0..RETRY_ROUNDS {
+            match gateway
+                .apply_definition_suspension(selection(), suspend)
+                .await
+            {
+                Err((503, _)) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                other => {
+                    outcome = Some(other);
+                    break;
+                }
+            }
+        }
+        let outcomes = outcome
+            .expect("the suspension settles")
+            .expect("the forwarded suspension applies");
+        assert_eq!(outcomes.len(), 1, "{outcomes:?}");
+        assert!(outcomes[0].changed, "{outcomes:?}");
+        let def_key = outcomes[0].process_definition_key;
+        applied_barrier(&nodes).await;
+        for n in nodes {
+            assert_eq!(
+                suspended_on(n).await.contains(&def_key),
+                suspend,
+                "node {} folds suspended={suspend} from partition 0's log",
+                node_id(n)
+            );
+        }
+        assert_replicas_identical(nodes).await;
+    }
 
     shutdown(nodes, handles).await;
 }
