@@ -131,8 +131,9 @@ Call this out in the release notes of the v0.16.0 upgrade boundary
 (https://github.com/nanobpm/nano-bpm/issues/2118). A call-activity child whose
 parent is parked on its call activity now journals the additive
 `Event::CallReleaseOutputsRetained` just before its `ProcessInstanceCompleted`
-(with the child's variables when the call consumes them through
-child-variable propagation or output mappings, empty otherwise). A repair
+(always carrying the child's complete variable map, even when propagation is
+disabled and there are no output mappings, because a later migration can make
+the parked call consume that output). A repair
 resolves a lost release from this record alone, never from whether the child
 or parent shell is cached on a replica. The record holds the child's variables
 until the parent's call activity consumes them, so the stranded-completion net
