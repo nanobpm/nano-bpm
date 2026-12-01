@@ -576,53 +576,72 @@ impl StalledDeliveries {
 /// running the lanes concurrently and each lane serially keeps at most one
 /// delivery per subscription in flight and preserves its order.
 ///
-/// A pure, total kernel (plain slices, indexed loops, no maps, no panics):
-/// the same inputs always yield the same lanes, so the lane assignment is
-/// deterministic across passes, restarts and replays.
+/// This is the impure collector: it maps each raw key to a dense index
+/// (first-seen order) in O(n) expected time and hands the plain index
+/// slices to the pure kernel [`redrive_lanes_dense`], so a large recovery
+/// backlog costs linear, not quadratic, work.
 pub(crate) fn redrive_lanes(targets: &[u64], subscriptions: &[u64]) -> Vec<Vec<usize>> {
+    let n = targets.len().min(subscriptions.len());
+    let mut target_ids: HashMap<u64, usize> = HashMap::with_capacity(n);
+    let mut sub_ids: HashMap<u64, usize> = HashMap::with_capacity(n);
+    let mut dense_targets = Vec::with_capacity(n);
+    let mut dense_subs = Vec::with_capacity(n);
+    for i in 0..n {
+        let next = target_ids.len();
+        dense_targets.push(*target_ids.entry(targets[i]).or_insert(next));
+        let sub = subscriptions[i];
+        dense_subs.push(if sub == 0 {
+            None
+        } else {
+            let next = sub_ids.len();
+            Some(*sub_ids.entry(sub).or_insert(next))
+        });
+    }
+    redrive_lanes_dense(&dense_targets, &dense_subs, target_ids.len(), sub_ids.len())
+}
+
+/// Pure, total kernel of [`redrive_lanes`] over dense indices:
+/// `targets[i] < num_targets` and `subscriptions[i]` (if any)
+/// `< num_subscriptions`. Indexed owner/lane tables make it O(n); plain
+/// slices, indexed loops, no maps, no panics (out-of-range indices are
+/// treated as a fresh lane / no owner), so the same inputs always yield the
+/// same lanes across passes, restarts and replays.
+pub(crate) fn redrive_lanes_dense(
+    targets: &[usize],
+    subscriptions: &[Option<usize>],
+    num_targets: usize,
+    num_subscriptions: usize,
+) -> Vec<Vec<usize>> {
     let n = if targets.len() < subscriptions.len() {
         targets.len()
     } else {
         subscriptions.len()
     };
-    let mut lane_targets: Vec<u64> = Vec::new();
+    let mut lane_of_target: Vec<Option<usize>> = vec![None; num_targets];
+    let mut owner: Vec<Option<usize>> = vec![None; num_subscriptions];
     let mut lanes: Vec<Vec<usize>> = Vec::new();
-    // (subscription key, lane) for every subscription seen so far.
-    let mut owner: Vec<(u64, usize)> = Vec::new();
     let mut i = 0;
     while i < n {
         let (target, subscription) = (targets[i], subscriptions[i]);
-        let mut lane = None;
-        if subscription != 0 {
-            let mut j = 0;
-            while j < owner.len() {
-                if owner[j].0 == subscription {
-                    lane = Some(owner[j].1);
-                    break;
-                }
-                j += 1;
-            }
-        }
+        let mut lane = subscription.and_then(|s| owner.get(s).copied().flatten());
         if lane.is_none() {
-            let mut j = 0;
-            while j < lane_targets.len() {
-                if lane_targets[j] == target {
-                    lane = Some(j);
-                    break;
-                }
-                j += 1;
-            }
+            lane = lane_of_target.get(target).copied().flatten();
         }
         let lane = match lane {
             Some(l) => l,
             None => {
-                lane_targets.push(target);
                 lanes.push(Vec::new());
-                lanes.len() - 1
+                let l = lanes.len() - 1;
+                if let Some(slot) = lane_of_target.get_mut(target) {
+                    *slot = Some(l);
+                }
+                l
             }
         };
-        if subscription != 0 && !owner.iter().any(|(s, _)| *s == subscription) {
-            owner.push((subscription, lane));
+        if let Some(slot) = subscription.and_then(|s| owner.get_mut(s))
+            && slot.is_none()
+        {
+            *slot = Some(lane);
         }
         if let Some(l) = lanes.get_mut(lane) {
             l.push(i);
@@ -726,6 +745,19 @@ mod tests {
         );
         // Mismatched lengths are total: the extra tail is ignored.
         assert_eq!(lanes(&[1, 1, 1], &[5]), vec![vec![0]]);
+    }
+
+    /// #1979 (Copilot r4762042344): a large backlog of distinct
+    /// subscriptions is partitioned via indexed tables (linear); the old owner
+    /// scan did ~2e10 comparisons here and ran for minutes.
+    #[test]
+    fn redrive_lanes_large_backlog_is_linear() {
+        let n = 200_000u64;
+        let t: Vec<u64> = (0..n).map(|i| i % 8).collect();
+        let s: Vec<u64> = (1..=n).collect();
+        let l = lanes(&t, &s);
+        assert_eq!(l.len(), 8);
+        assert_eq!(l.iter().map(Vec::len).sum::<usize>(), n as usize);
     }
 
     /// #1979: exhaustive over small inputs — every index exactly once, a
