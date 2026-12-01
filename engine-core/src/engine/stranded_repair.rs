@@ -134,7 +134,16 @@ impl Engine {
     /// output is the retained record's (past the upgrade boundary) or none
     /// (before it, exactly as the previous release, whose completed shell
     /// had already dropped its variables).
-    pub(super) fn legacy_call_release_step(&self, child_key: Key) -> Option<Step> {
+    ///
+    /// `by_child` is a lazily built `child instance key -> call activity`
+    /// view of the retained releases, shared across one entry's keys, so an
+    /// entry naming `N` evicted children costs `O(R + N log R)` rather than
+    /// a linear scan of all `R` releases per child.
+    pub(super) fn legacy_call_release_step(
+        &self,
+        child_key: Key,
+        by_child: &mut Option<std::collections::BTreeMap<Key, Key>>,
+    ) -> Option<Step> {
         let (parent, call_eik) = match self.state.instances.get(&child_key) {
             Some(child) => {
                 if child.state != ProcessInstanceState::Completed {
@@ -145,12 +154,18 @@ impl Engine {
                     child.parent_element_instance_key?,
                 )
             }
-            None => self
-                .state
-                .pending_call_releases
-                .iter()
-                .find(|(_, r)| r.child_instance_key == child_key)
-                .map(|(eik, r)| (r.parent_instance_key, *eik))?,
+            None => {
+                let index = by_child.get_or_insert_with(|| {
+                    self.state
+                        .pending_call_releases
+                        .iter()
+                        .map(|(eik, r)| (r.child_instance_key, *eik))
+                        .collect()
+                });
+                let call_eik = *index.get(&child_key)?;
+                let record = self.state.pending_call_releases.get(&call_eik)?;
+                (record.parent_instance_key, call_eik)
+            }
         };
         if !self.parent_call_release_allowed(parent, call_eik) {
             return None;
@@ -390,6 +405,8 @@ impl Engine {
         // Calls already released by a legacy-shaped key, so a mixed entry
         // never queues the same release twice.
         let mut released: Vec<(Key, Key)> = Vec::new();
+        // Built on the first evicted legacy key only (#2118).
+        let mut legacy_by_child = None;
         for key in keys {
             match self.stranded_completion_repair(key) {
                 Repair::None | Repair::ReleaseParent => {}
@@ -420,7 +437,7 @@ impl Engine {
             // as the previous release applied it, and identically on every
             // replica whether or not the completed child is still cached
             // (#2118): the release is resolved from replicated state only.
-            if let Some(step) = self.legacy_call_release_step(key) {
+            if let Some(step) = self.legacy_call_release_step(key, &mut legacy_by_child) {
                 if let Step::CompleteCallActivity {
                     instance_key,
                     element_instance_key,
