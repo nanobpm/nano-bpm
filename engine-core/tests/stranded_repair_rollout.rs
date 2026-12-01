@@ -496,6 +496,16 @@ fn a_lost_release_with_retained_output_is_repaired_with_the_child_output() {
         "the retained record frees the completed child's shell"
     );
     assert!(evicted.instance(h.parent).is_some(), "parent kept resident");
+    // The outstanding release survives a snapshot restart after its child
+    // shell is gone: the retained record is the only copy of the output.
+    let mut evicted = runner::load_snapshot(&runner::save_snapshot(&evicted).unwrap()).unwrap();
+    assert!(evicted.instance(h.child).is_none());
+    assert!(
+        state_json(&evicted)["state"]
+            .get("pending_call_releases")
+            .is_some(),
+        "snapshot restart dropped the retained release"
+    );
     // The leader decides from either cache layout, naming the parent's call.
     let command = repair_command(&mut kept);
     assert_eq!(repair_command(&mut evicted), command);

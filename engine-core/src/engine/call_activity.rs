@@ -154,6 +154,14 @@ impl Engine {
         {
             return true;
         }
+        self.has_live_or_awaiting_resident_child(instance_key)
+    }
+
+    /// The child-only half of [`Self::has_live_resident_child`]: a live
+    /// resident child or a completed child awaiting its release. Batched
+    /// callers (`resume_pinned_instances`) pin retained-release parents in a
+    /// single pass and use this to avoid an O(parents × releases) scan.
+    pub(super) fn has_live_or_awaiting_resident_child(&self, instance_key: Key) -> bool {
         self.state
             .children_by_parent
             .get(&instance_key)

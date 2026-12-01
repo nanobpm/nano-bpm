@@ -978,7 +978,8 @@ impl Engine {
         // child finishes (a parent of a *cold* child is paged back in with
         // the child by the host: see the journal's ancestor rehydration).
         for parent in self.state.children_by_parent.keys() {
-            if self.has_live_resident_child(*parent) {
+            // Retained releases are pinned in one pass below.
+            if self.has_live_or_awaiting_resident_child(*parent) {
                 pinned.insert(*parent);
             }
         }
