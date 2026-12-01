@@ -429,7 +429,10 @@ async fn rf3_message_start_after_partition_zero_leader_change_starts_once() {
     transfer_leadership(nodes, 0, 2).await;
     await_agreed_leaders(&nodes).await;
     let published = publish_until_settled(&n1, &key).await;
-    assert!(published.is_ok(), "the publication is delivered: {published:?}");
+    assert!(
+        published.is_ok(),
+        "the publication is delivered: {published:?}"
+    );
     await_delivered_once(&nodes).await;
     assert_replicas_identical(nodes).await;
 

@@ -20677,83 +20677,80 @@ impl ServerImpl {
                 // the local apply and the Raft path (#2224), so both report the
                 // same resolution.
                 #[allow(clippy::type_complexity)]
-                let resolve = move |engine: &Journal| -> (
-                    Resolved,
-                    ResolvedDrgs,
-                    ResolvedDecisions,
-                    ResolvedForms,
-                    ResolvedResources,
-                ) {
-                    let resolved: Resolved = requested_ids
-                        .iter()
-                        .filter_map(|id| {
-                            engine
-                                .state()
-                                .processes
-                                .get(id)
-                                .map(|d| (id.clone(), d.key, d.version))
-                        })
-                        .collect();
-                    let resolved_drgs: ResolvedDrgs = requested_drg_ids
-                        .iter()
-                        .filter_map(|id| {
-                            engine
-                                .state()
-                                .decision_requirements
-                                .get(id)
-                                .map(|d| (id.clone(), d.drg.name.clone(), d.key, d.version))
-                        })
-                        .collect();
-                    let resolved_decisions: ResolvedDecisions = requested_drg_ids
-                        .iter()
-                        .filter_map(|id| engine.state().decision_requirements.get(id))
-                        .flat_map(|drg| {
-                            drg.drg
-                                .decisions
-                                .iter()
-                                .filter_map(|d| {
-                                    engine.state().decisions.get(&d.id).map(|dep| {
-                                        (
-                                            dep.decision_id.clone(),
-                                            dep.decision_name.clone(),
-                                            dep.key,
-                                            dep.version,
-                                            drg.drg.id.clone(),
-                                            drg.key,
-                                        )
+                let resolve =
+                    move |engine: &Journal| -> (
+                        Resolved,
+                        ResolvedDrgs,
+                        ResolvedDecisions,
+                        ResolvedForms,
+                        ResolvedResources,
+                    ) {
+                        let resolved: Resolved = requested_ids
+                            .iter()
+                            .filter_map(|id| {
+                                engine
+                                    .state()
+                                    .processes
+                                    .get(id)
+                                    .map(|d| (id.clone(), d.key, d.version))
+                            })
+                            .collect();
+                        let resolved_drgs: ResolvedDrgs = requested_drg_ids
+                            .iter()
+                            .filter_map(|id| {
+                                engine
+                                    .state()
+                                    .decision_requirements
+                                    .get(id)
+                                    .map(|d| (id.clone(), d.drg.name.clone(), d.key, d.version))
+                            })
+                            .collect();
+                        let resolved_decisions: ResolvedDecisions = requested_drg_ids
+                            .iter()
+                            .filter_map(|id| engine.state().decision_requirements.get(id))
+                            .flat_map(|drg| {
+                                drg.drg
+                                    .decisions
+                                    .iter()
+                                    .filter_map(|d| {
+                                        engine.state().decisions.get(&d.id).map(|dep| {
+                                            (
+                                                dep.decision_id.clone(),
+                                                dep.decision_name.clone(),
+                                                dep.key,
+                                                dep.version,
+                                                drg.drg.id.clone(),
+                                                drg.key,
+                                            )
+                                        })
                                     })
+                                    .collect::<Vec<_>>()
+                            })
+                            .collect();
+                        let resolved_forms: ResolvedForms = requested_form_ids
+                            .iter()
+                            .filter_map(|id| {
+                                engine.state().forms.get(id).map(|f| {
+                                    (id.clone(), f.key, f.version, f.resource_name.clone())
                                 })
-                                .collect::<Vec<_>>()
-                        })
-                        .collect();
-                    let resolved_forms: ResolvedForms = requested_form_ids
-                        .iter()
-                        .filter_map(|id| {
-                            engine
-                                .state()
-                                .forms
-                                .get(id)
-                                .map(|f| (id.clone(), f.key, f.version, f.resource_name.clone()))
-                        })
-                        .collect();
-                    let resolved_resources: ResolvedResources = requested_resource_ids
-                        .iter()
-                        .filter_map(|id| {
-                            engine
-                                .state()
-                                .resources
-                                .get(id)
-                                .map(|r| (id.clone(), r.key, r.version, r.resource_name.clone()))
-                        })
-                        .collect();
-                    (
-                        resolved,
-                        resolved_drgs,
-                        resolved_decisions,
-                        resolved_forms,
-                        resolved_resources,
-                    )
-                };
+                            })
+                            .collect();
+                        let resolved_resources: ResolvedResources = requested_resource_ids
+                            .iter()
+                            .filter_map(|id| {
+                                engine.state().resources.get(id).map(|r| {
+                                    (id.clone(), r.key, r.version, r.resource_name.clone())
+                                })
+                            })
+                            .collect();
+                        (
+                            resolved,
+                            resolved_drgs,
+                            resolved_decisions,
+                            resolved_forms,
+                            resolved_resources,
+                        )
+                    };
                 // One mixed deployment = ONE command = ONE deployment key shared
                 // by every co-deployed resource, so `bindingType: deployment`
                 // forms / linked resources resolve (#1193). Never split it into
@@ -20835,10 +20832,7 @@ impl ServerImpl {
                 });
                 match task.await {
                     Ok(r) => r,
-                    Err(e) => Err((
-                        DEPLOY_INVALID,
-                        format!("deployment owner task failed: {e}"),
-                    )),
+                    Err(e) => Err((DEPLOY_INVALID, format!("deployment owner task failed: {e}"))),
                 }
             };
         let (
@@ -49220,8 +49214,8 @@ mod clustered_startup_tests {
         let node0 = build_node(0);
         let node1 = build_node(1);
 
-        // Deploy a service-task process on the owner (parks at the job) and
-        // replicate the definition to node 1's owned partitions.
+        // A service-task process (parks at the job), deployed once the groups
+        // are formed.
         let proc = ProcessBuilder::new("intake")
             .start_event("start")
             .service_task("work", "do-work")
@@ -49232,20 +49226,6 @@ mod clustered_startup_tests {
             .expect("valid process");
         let mut names = std::collections::HashMap::new();
         names.insert("intake".to_string(), "intake.bpmn".to_string());
-        let (_r, events) = node0
-            .deploy_resources_locally(
-                vec![proc],
-                &names,
-                Vec::new(),
-                &std::collections::HashMap::new(),
-                "<default>",
-            )
-            .await
-            .expect("deploy on the owner");
-        node1
-            .install_replicated_deployment(events.to_vec(), None)
-            .await;
-
         for (server, listener) in [(node0.clone(), l0), (node1.clone(), l1)] {
             let registry = falcon::Registry::new();
             falcon::spawn_dispatcher(server.clone(), registry.clone());
@@ -49255,8 +49235,8 @@ mod clustered_startup_tests {
             });
         }
 
-        // Both nodes bootstrap (building follower replica engine actors, seeded
-        // with the deployment) and form every group over the Falcon protocol.
+        // Both nodes bootstrap (building follower replica engine actors) and
+        // form every group over the Falcon protocol.
         tokio::join!(node0.raft_bootstrap(), node1.raft_bootstrap());
 
         // Wait until node 0 leads its owned partitions (0 & 2).
@@ -49277,6 +49257,19 @@ mod clustered_startup_tests {
             }
             assert!(ok, "node 0 must lead partition {p}");
         }
+        // Deploy through partition 0's Raft log (#2224): node 1's replica of
+        // partition 0 folds it from the log, its owned partitions get it
+        // through the peer broadcast.
+        node0
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy through partition 0's leader");
 
         // Drive a create through node 0. The create replicates to node 1 and
         // commits via quorum (the registry is populated, so the write path routes
@@ -49448,19 +49441,6 @@ mod clustered_startup_tests {
         let mut names = std::collections::HashMap::new();
         names.insert("intake".to_string(), "intake.bpmn".to_string());
         names.insert("soft-intake".to_string(), "soft-intake.bpmn".to_string());
-        let (_r, events) = node0
-            .deploy_resources_locally(
-                vec![proc, soft_proc],
-                &names,
-                Vec::new(),
-                &std::collections::HashMap::new(),
-                "<default>",
-            )
-            .await
-            .expect("deploy on the owner");
-        node1
-            .install_replicated_deployment(events.to_vec(), None)
-            .await;
 
         for (server, listener) in [(node0.clone(), l0), (node1.clone(), l1)] {
             let registry = falcon::Registry::new();
@@ -49489,6 +49469,19 @@ mod clustered_startup_tests {
             }
             assert!(ok, "node 0 must lead partition {p}");
         }
+        // Deploy through partition 0's Raft log once the groups are formed
+        // (#2224): node 1's replica of partition 0 folds it from the log, its
+        // owned partitions get it through the peer broadcast.
+        node0
+            .deploy_resources_locally(
+                vec![proc, soft_proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy through partition 0's leader");
 
         let (mut instance_key, _completed) = node0
             .create_for_stream(
@@ -49843,23 +49836,6 @@ mod clustered_startup_tests {
             .expect("valid process");
         let mut names = std::collections::HashMap::new();
         names.insert("intake".to_string(), "intake.bpmn".to_string());
-        let (_r, events) = node0
-            .deploy_resources_locally(
-                vec![proc],
-                &names,
-                Vec::new(),
-                &std::collections::HashMap::new(),
-                "<default>",
-            )
-            .await
-            .expect("deploy on the owner");
-        node1
-            .install_replicated_deployment(events.to_vec(), None)
-            .await;
-        node2
-            .install_replicated_deployment(events.to_vec(), None)
-            .await;
-
         let served = [
             (node0.clone(), listeners.remove(0)),
             (node1.clone(), listeners.remove(0)),
@@ -49895,6 +49871,18 @@ mod clustered_startup_tests {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
         assert!(ok, "node 0 must lead partition 0");
+        // Deploy through partition 0's Raft log once the groups are formed
+        // (#2224), so every replica of partition 0 folds it from the log.
+        node0
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy through partition 0's leader");
 
         let (instance_key, _completed) = node0
             .create_for_stream(Some("intake".into()), None, Default::default())
