@@ -30,6 +30,29 @@ use nanobpm_console_api::types::Nullable;
 
 use crate::ServerImpl;
 
+/// Maps a console `state` filter string onto the REST state filter the shared
+/// search layer applies (#2169). Accepts exactly the spec's enum values
+/// (`Active` / `Suspended` / `Completed` / `Terminated`) — the names the
+/// console projects for a row — so "filter by what you see" holds. An
+/// unrecognized value yields `None`, i.e. no state constraint (unfiltered).
+fn console_instance_state_filter(
+    state: &str,
+) -> Option<nanobpm_gateway_rest::models::ProcessInstanceStateFilterProperty> {
+    use nanobpm_gateway_rest::models::ProcessInstanceStateEnum as S;
+    let state = match state {
+        "Active" => S::Active,
+        "Suspended" => S::Suspended,
+        "Completed" => S::Completed,
+        "Terminated" => S::Terminated,
+        _ => return None,
+    };
+    Some(
+        nanobpm_gateway_rest::models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(
+            state,
+        ),
+    )
+}
+
 // --- conversion helpers ---------------------------------------------------
 
 /// Serialize a hand-written DTO and deserialize it into the generated model.
@@ -412,14 +435,26 @@ impl apis::instances::Instances for ServerImpl {
     ) -> Result<apis::instances::ListInstancesResponse, ()> {
         let page = query_params.page.map(|p| p as i64).unwrap_or(0);
         let page_size = query_params.page_size.map(|p| p as i64).unwrap_or(50);
-        let filter = crate::readstore::InstanceFilter {
+        let filter = nanobpm_gateway_rest::models::ProcessInstanceFilter {
             state: query_params
                 .state
                 .as_deref()
-                .and_then(nano_server_console::parse_instance_state_filter),
+                .and_then(console_instance_state_filter),
             has_incident: query_params.has_incident,
+            ..nanobpm_gateway_rest::models::ProcessInstanceFilter::new()
         };
-        let dto = nano_server_console::instances(self, page, page_size, filter);
+        // No console filter → pass `None` so the page is pushed into the
+        // store's bounded `key DESC LIMIT/OFFSET` query (#2169).
+        let filter = (filter.state.is_some() || filter.has_incident.is_some()).then_some(filter);
+        let source = self.read_source();
+        let dto = nano_server_console::instances(page, page_size, |offset, limit| {
+            nanobpmn_search::process_instance::process_instance_rows_page(
+                &source,
+                filter.as_ref(),
+                offset,
+                limit,
+            )
+        });
         Ok(
             apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(from_dto(
                 dto,

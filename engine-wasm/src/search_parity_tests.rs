@@ -767,11 +767,12 @@ fn agent_searches_match_the_server_for_every_spec_operator_sort_and_page() {
         }),
         server: Box::new(|b| {
             let body = server_body::<models::AgentInstanceHistorySearchQuery>(b)?;
-            let r =
-                nanobpmn_search::agent::search_agent_instance_history(key, body.as_ref(), |f| {
-                    rm.try_agent_history(f)
-                })
-                .map_err(|e| e.to_string())?;
+            let r = nanobpmn_search::agent::search_agent_instance_history(
+                key,
+                body.as_ref(),
+                |agent, statuses| rm.try_agent_history_of(agent, statuses),
+            )
+            .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(r).unwrap())
         }),
         sample: history_sample,
