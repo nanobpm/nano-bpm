@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nanobpmn_engine_core::{Event, Key, ReadQuery, partition_of};
+use nanobpmn_engine_core::{AgentHistoryCommitStatus, Event, Key, ReadQuery, partition_of};
 // Re-export the shared read-model surface so `crate::readstore::ProcessInstanceRow`
 // (and friends) resolve exactly as before the extraction.
 pub use nanobpmn_read_model::*;
@@ -516,7 +516,7 @@ impl ReadModel {
     pub fn try_agent_instances(&self) -> rusqlite::Result<Vec<AgentInstanceRow>> {
         let mut rows = Vec::new();
         for shard in &self.shards {
-            rows.extend(shard.try_agent_instances(&AgentInstanceFilter::default(), None)?);
+            rows.extend(shard.try_agent_instances()?);
         }
         Ok(rows)
     }
@@ -543,28 +543,34 @@ impl ReadModel {
         Ok(None)
     }
 
-    /// The agent history turns matching `filter` across all shards. The
-    /// `commit_status` default (COMMITTED-only when unset) lives in
-    /// [`AgentHistoryFilter`], so passing the filter through preserves it as the
-    /// single source of truth; the REST handler sorts and paginates the result.
-    /// Panics on query failure; request handlers use [`Self::try_agent_history`].
+    /// One agent's history turns whose commit status is in `commit_statuses`,
+    /// across all shards. The COMMITTED-only default, every other filter
+    /// property, the sort and the paging live in the shared search layer
+    /// (`nanobpmn_search::agent`, #2169).
+    /// Panics on query failure; request handlers use [`Self::try_agent_history_of`].
     // expect_used: documented panic-on-query-failure convenience wrapper over the
-    // typed `try_agent_history`; request handlers use the typed variant.
+    // typed `try_agent_history_of`; request handlers use the typed variant.
     #[allow(
         clippy::expect_used,
-        reason = "documented panicking wrapper over try_agent_history"
+        reason = "documented panicking wrapper over try_agent_history_of"
     )]
-    pub fn agent_history(&self, filter: &AgentHistoryFilter) -> Vec<AgentHistoryRow> {
-        self.try_agent_history(filter).expect("query agent_history")
+    pub fn agent_history_of(
+        &self,
+        agent_instance_key: Key,
+        commit_statuses: &[AgentHistoryCommitStatus],
+    ) -> Vec<AgentHistoryRow> {
+        self.try_agent_history_of(agent_instance_key, commit_statuses)
+            .expect("query agent_history")
     }
 
-    pub fn try_agent_history(
+    pub fn try_agent_history_of(
         &self,
-        filter: &AgentHistoryFilter,
+        agent_instance_key: Key,
+        commit_statuses: &[AgentHistoryCommitStatus],
     ) -> rusqlite::Result<Vec<AgentHistoryRow>> {
         let mut rows = Vec::new();
         for shard in &self.shards {
-            rows.extend(shard.try_agent_history(filter, None)?);
+            rows.extend(shard.try_agent_history_of(agent_instance_key, commit_statuses)?);
         }
         Ok(rows)
     }
@@ -683,13 +689,6 @@ impl ReadModel {
             .sum()
     }
 
-    pub fn process_instance_count(&self, filter: &InstanceFilter) -> i64 {
-        self.shards
-            .iter()
-            .map(|s| s.process_instance_count(filter))
-            .sum()
-    }
-
     /// Sum of every shard's `exported_position`. Monotonic across all shards, so
     /// it is a valid change cursor for the console's instance stream. NOTE: this
     /// is NOT the compaction watermark — segment deletion uses the per-partition
@@ -710,30 +709,6 @@ impl ReadModel {
             }
         }
         v
-    }
-
-    // --- paged: single-shard pushes down to SQL; multi merges + slices ---
-
-    pub fn process_instances_page(
-        &self,
-        limit: i64,
-        offset: i64,
-        filter: &InstanceFilter,
-    ) -> Vec<ProcessInstanceRow> {
-        if self.shards.len() == 1 {
-            return self.shards[0].process_instances_page(limit, offset, filter);
-        }
-        let mut all: Vec<ProcessInstanceRow> = self
-            .process_instances()
-            .into_iter()
-            .filter(|row| filter.matches(row))
-            .collect();
-        // Newest-first by key (keys are monotonic per partition), matching the
-        // single-store `ORDER BY key DESC`.
-        all.sort_by_key(|b| std::cmp::Reverse(b.key));
-        let start = offset.max(0) as usize;
-        let take = limit.max(0) as usize;
-        all.into_iter().skip(start).take(take).collect()
     }
 }
 
@@ -764,16 +739,16 @@ mod tests {
             .execute_batch("DROP TABLE agent_instances; DROP TABLE agent_history;")
             .unwrap();
         let model = ReadModel::from_shards(vec![(0, shard()), (1, broken)]);
-        let filter = AgentHistoryFilter::default();
+        let committed = [AgentHistoryCommitStatus::Committed];
         let fallible = [
             model.try_agent_instances().is_err(),
             model.try_agent_instance(1).is_err(),
-            model.try_agent_history(&filter).is_err(),
+            model.try_agent_history_of(1, &committed).is_err(),
         ];
         let fail_loudly = [
             catch_unwind(AssertUnwindSafe(|| model.agent_instances())).is_err(),
             catch_unwind(AssertUnwindSafe(|| model.agent_instance(1))).is_err(),
-            catch_unwind(AssertUnwindSafe(|| model.agent_history(&filter))).is_err(),
+            catch_unwind(AssertUnwindSafe(|| model.agent_history_of(1, &committed))).is_err(),
         ];
         drop(model);
         drop(connection);
@@ -847,124 +822,6 @@ mod tests {
             version: 0,
             parent_process_instance_key: None,
             parent_element_instance_key: None,
-        }
-    }
-
-    /// A sharded read model must filter and count identically to a single-shard
-    /// model holding the same data: the multi-partition merge path applies the
-    /// same [`InstanceFilter`] predicate SQLite does, so a filtered page + total
-    /// are byte-for-byte equal across the single- and multi-shard paths.
-    #[test]
-    fn multi_shard_filtered_page_and_count_match_single_shard() {
-        use nanobpmn_engine_core::{IncidentKind, ProcessInstanceState, compose_key};
-
-        // Instances spread across partitions 0, 1, 2. Local counters chosen so
-        // the raw keys interleave when sorted descending.
-        let p0a = compose_key(0, 10);
-        let p0b = compose_key(0, 40);
-        let p1a = compose_key(1, 20);
-        let p1b = compose_key(1, 50);
-        let p2a = compose_key(2, 30);
-
-        // The event stream, applied identically to every store.
-        let raise = |instance_key: Key, incident_key: u64| Event::IncidentRaised {
-            incident_key,
-            instance_key,
-            element_instance_key: instance_key + 1,
-            element_id: "t".to_string(),
-            kind: IncidentKind::JobNoRetries,
-            reason: "boom".to_string(),
-            job_key: Some(42),
-            created_at: 5,
-            redrive: None,
-        };
-
-        let per_partition: Vec<Vec<Event>> = vec![
-            // partition 0
-            vec![
-                created(p0a),
-                created(p0b),
-                Event::ProcessInstanceCompleted { instance_key: p0b },
-                raise(p0a, 900),
-            ],
-            // partition 1
-            vec![
-                created(p1a),
-                created(p1b),
-                Event::ProcessInstanceTerminated { instance_key: p1a },
-            ],
-            // partition 2
-            vec![created(p2a), raise(p2a, 901)],
-        ];
-
-        // Single-shard reference: everything in one store.
-        let single = shard();
-        for events in &per_partition {
-            let refs: Vec<&Event> = events.iter().collect();
-            single.export(&refs).unwrap();
-        }
-        let single_model = ReadModel::from_shards(vec![(0, single)]);
-
-        // Multi-shard: one store per partition, each seeing only its events.
-        let shards: Vec<(u64, Arc<ReadStore>)> = per_partition
-            .iter()
-            .enumerate()
-            .map(|(pid, events)| {
-                let s = shard();
-                let refs: Vec<&Event> = events.iter().collect();
-                s.export(&refs).unwrap();
-                (pid as u64, s)
-            })
-            .collect();
-        let multi_model = ReadModel::from_shards(shards);
-        assert!(multi_model.shards().len() > 1, "must exercise merge path");
-
-        let filters = [
-            InstanceFilter::default(),
-            InstanceFilter {
-                state: Some(ProcessInstanceState::Active),
-                has_incident: None,
-            },
-            InstanceFilter {
-                state: Some(ProcessInstanceState::Completed),
-                has_incident: None,
-            },
-            InstanceFilter {
-                state: Some(ProcessInstanceState::Terminated),
-                has_incident: None,
-            },
-            InstanceFilter {
-                state: None,
-                has_incident: Some(true),
-            },
-            InstanceFilter {
-                state: Some(ProcessInstanceState::Active),
-                has_incident: Some(true),
-            },
-        ];
-
-        for filter in &filters {
-            assert_eq!(
-                single_model.process_instance_count(filter),
-                multi_model.process_instance_count(filter),
-                "count parity for {filter:?}"
-            );
-            for &(limit, offset) in &[(100, 0), (2, 0), (2, 2), (1, 1)] {
-                let single_keys: Vec<Key> = single_model
-                    .process_instances_page(limit, offset, filter)
-                    .into_iter()
-                    .map(|r| r.key)
-                    .collect();
-                let multi_keys: Vec<Key> = multi_model
-                    .process_instances_page(limit, offset, filter)
-                    .into_iter()
-                    .map(|r| r.key)
-                    .collect();
-                assert_eq!(
-                    single_keys, multi_keys,
-                    "page parity for {filter:?} limit={limit} offset={offset}"
-                );
-            }
         }
     }
 

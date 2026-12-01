@@ -2748,49 +2748,26 @@ pub struct ActiveElementDto {
     element_name: Option<String>,
 }
 
-/// Parses a console `state` filter string into an engine
-/// [`ProcessInstanceState`]. Accepts exactly the spec's enum values
-/// (`Active` / `Suspended` / `Completed` / `Terminated`) — the same names the
-/// console projects for a row (see [`InstanceDto`]) — so "filter by what you
-/// see" holds. An unrecognized value yields `None`, i.e. no state constraint
-/// (unfiltered).
-pub fn parse_instance_state_filter(
-    state: &str,
-) -> Option<nanobpmn_engine_core::ProcessInstanceState> {
-    use nanobpmn_engine_core::ProcessInstanceState;
-    match state {
-        "Active" => Some(ProcessInstanceState::Active),
-        "Suspended" => Some(ProcessInstanceState::Suspended),
-        "Completed" => Some(ProcessInstanceState::Completed),
-        "Terminated" => Some(ProcessInstanceState::Terminated),
-        _ => None,
-    }
-}
-
 /// `GET /console/api/instances?page=N&pageSize=M&state=…&hasIncident=…` — one
 /// page of process instances, newest first, plus the total count for the pager.
-/// Pagination and filtering are pushed into SQLite
-/// (`process_instances_page` / `process_instance_count`) so a node with a large
-/// read model returns a bounded, correctly-counted page instead of
-/// materializing and sorting every row (which made the Process Explorer hang).
-/// The `filter` (state + has-incident) is applied server-side so the pager
-/// total and page boundaries stay correct.
+/// The caller supplies `fetch(offset, limit)`, which returns the page's rows
+/// and the filtered total from the shared search layer
+/// (`nanobpmn_search::process_instance::process_instance_rows_page`, #2169),
+/// so the console filters with exactly the `searchProcessInstances` algebra and
+/// the pager total always tracks the filtered set.
 pub fn instances(
-    server: &dyn ConsoleServer,
     page: i64,
     page_size: i64,
-    filter: nano_server_storage::readstore::InstanceFilter,
+    fetch: impl FnOnce(usize, usize) -> (Vec<nano_server_storage::readstore::ProcessInstanceRow>, usize),
 ) -> InstancePage {
     let page = page.max(0);
     let page_size = page_size.clamp(1, 500);
-    let total = server.store().process_instance_count(&filter);
-    let rows =
-        server
-            .store()
-            .process_instances_page(page_size, page.saturating_mul(page_size), &filter);
+    let offset = usize::try_from(page.saturating_mul(page_size)).unwrap_or(usize::MAX);
+    let limit = usize::try_from(page_size).unwrap_or(0);
+    let (rows, total) = fetch(offset, limit);
     InstancePage {
         items: rows.iter().map(InstanceDto::from).collect(),
-        total,
+        total: i64::try_from(total).unwrap_or(i64::MAX),
         page,
         page_size,
     }

@@ -18696,8 +18696,8 @@ impl ServerImpl {
         };
 
         let result =
-            nanobpmn_search::agent::search_agent_instance_history(key, body.as_ref(), |filter| {
-                self.store.try_agent_history(filter)
+            nanobpmn_search::agent::search_agent_instance_history(key, body.as_ref(), |agent, statuses| {
+                self.store.try_agent_history_of(agent, statuses)
             })
             .map_err(|_| ())?;
         Ok(Resp::Status200_TheAgentInstanceHistorySearchResult(result))
