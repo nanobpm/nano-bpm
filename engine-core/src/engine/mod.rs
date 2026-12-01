@@ -2166,7 +2166,11 @@ impl Engine {
     /// the next deferred message start on the next quiescent pass), else by a
     /// routed [`Event::MessageStartLockReleaseDispatched`].
     fn release_message_start_lock_of(&mut self, log: &mut Vec<Event>, instance_key: Key) {
-        let Some(holder) = self.state.message_start_lock_holders.get(&instance_key).cloned()
+        let Some(holder) = self
+            .state
+            .message_start_lock_holders
+            .get(&instance_key)
+            .cloned()
         else {
             return;
         };

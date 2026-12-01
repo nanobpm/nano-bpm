@@ -46,20 +46,31 @@ fn complete_one(engine: &mut Engine, now: u64) -> Vec<Event> {
     let jobs = engine.activate_jobs("w", "worker", 1, 60_000, now);
     assert_eq!(jobs.len(), 1, "exactly one job activatable");
     engine
-        .apply_command_at(Command::complete_job_with(jobs[0].key, BTreeMap::new()), now)
+        .apply_command_at(
+            Command::complete_job_with(jobs[0].key, BTreeMap::new()),
+            now,
+        )
         .unwrap()
 }
 
 fn n_of(engine: &Engine, inst: Key) -> Option<Value> {
-    engine.instance(inst).and_then(|i| i.variables.get("n").cloned())
+    engine
+        .instance(inst)
+        .and_then(|i| i.variables.get("n").cloned())
 }
 
 #[test]
 fn second_publish_waits_for_the_active_instance_then_starts() {
     let mut engine = deployed();
-    let first = started(&engine.apply_command_at(publish("k", 1, 600_000), 1_000).unwrap());
+    let first = started(
+        &engine
+            .apply_command_at(publish("k", 1, 600_000), 1_000)
+            .unwrap(),
+    );
     assert_eq!(first.len(), 1);
-    let second = engine.apply_command_at(publish("k", 2, 600_000), 2_000).unwrap();
+    let second = engine
+        .apply_command_at(publish("k", 2, 600_000), 2_000)
+        .unwrap();
     assert!(started(&second).is_empty(), "the lock is held: {second:?}");
     assert!(second
         .iter()
@@ -67,7 +78,11 @@ fn second_publish_waits_for_the_active_instance_then_starts() {
 
     let completed = complete_one(&mut engine, 3_000);
     let next = started(&completed);
-    assert_eq!(next.len(), 1, "the deferred message starts the next instance");
+    assert_eq!(
+        next.len(),
+        1,
+        "the deferred message starts the next instance"
+    );
     assert_eq!(n_of(&engine, next[0]), Some(Value::Int(2)));
     complete_one(&mut engine, 4_000);
     assert!(engine.state().message_start_locks.is_empty());
@@ -90,8 +105,12 @@ fn ttl_zero_publish_while_locked_is_dropped() {
 fn expired_deferred_start_is_dropped_on_release() {
     let mut engine = deployed();
     engine.apply_command_at(publish("k", 1, 0), 1_000).unwrap();
-    engine.apply_command_at(publish("k", 2, 1_000), 2_000).unwrap();
-    engine.apply_command_at(publish("k", 3, 600_000), 2_500).unwrap();
+    engine
+        .apply_command_at(publish("k", 2, 1_000), 2_000)
+        .unwrap();
+    engine
+        .apply_command_at(publish("k", 3, 600_000), 2_500)
+        .unwrap();
     let completed = complete_one(&mut engine, 10_000);
     let next = started(&completed);
     assert_eq!(next.len(), 1);
@@ -102,17 +121,31 @@ fn expired_deferred_start_is_dropped_on_release() {
 #[test]
 fn other_keys_and_empty_key_are_not_locked() {
     let mut engine = deployed();
-    assert_eq!(started(&engine.apply_command_at(publish("a", 1, 0), 1).unwrap()).len(), 1);
-    assert_eq!(started(&engine.apply_command_at(publish("b", 1, 0), 2).unwrap()).len(), 1);
-    assert_eq!(started(&engine.apply_command_at(publish("", 1, 0), 3).unwrap()).len(), 1);
-    assert_eq!(started(&engine.apply_command_at(publish("", 2, 0), 4).unwrap()).len(), 1);
+    assert_eq!(
+        started(&engine.apply_command_at(publish("a", 1, 0), 1).unwrap()).len(),
+        1
+    );
+    assert_eq!(
+        started(&engine.apply_command_at(publish("b", 1, 0), 2).unwrap()).len(),
+        1
+    );
+    assert_eq!(
+        started(&engine.apply_command_at(publish("", 1, 0), 3).unwrap()).len(),
+        1
+    );
+    assert_eq!(
+        started(&engine.apply_command_at(publish("", 2, 0), 4).unwrap()).len(),
+        1
+    );
 }
 
 #[test]
 fn cancelled_holder_releases_the_lock() {
     let mut engine = deployed();
     let first = started(&engine.apply_command_at(publish("k", 1, 0), 1_000).unwrap());
-    engine.apply_command_at(publish("k", 2, 600_000), 2_000).unwrap();
+    engine
+        .apply_command_at(publish("k", 2, 600_000), 2_000)
+        .unwrap();
     let cancelled = engine
         .apply_command_at(
             Command::CancelInstance {
@@ -142,7 +175,11 @@ fn lock_state_replays() {
         .unwrap();
     log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
     log.extend(engine.apply_command_at(publish("k", 1, 0), 1_000).unwrap());
-    log.extend(engine.apply_command_at(publish("k", 2, 600_000), 2_000).unwrap());
+    log.extend(
+        engine
+            .apply_command_at(publish("k", 2, 600_000), 2_000)
+            .unwrap(),
+    );
     let replayed = Engine::replay(log.clone());
     assert_eq!(
         replayed.state().message_start_locks,
@@ -194,19 +231,24 @@ fn remote_instance_routes_the_release_to_the_lock_partition() {
             break;
         }
     }
-    let (key, Event::StartInstanceDispatched {
-        process_id,
-        start_element_id,
-        variables,
-        message_start,
-        delivery_key,
-        ..
-    }) = dispatched.unwrap()
+    let (
+        key,
+        Event::StartInstanceDispatched {
+            process_id,
+            start_element_id,
+            variables,
+            message_start,
+            delivery_key,
+            ..
+        },
+    ) = dispatched.unwrap()
     else {
         unreachable!()
     };
     assert_eq!(message_start.as_ref().unwrap().lock_partition, Some(0));
-    let deferred = lock_p.apply_command_at(publish(&key, 2, 600_000), 2_000).unwrap();
+    let deferred = lock_p
+        .apply_command_at(publish(&key, 2, 600_000), 2_000)
+        .unwrap();
     assert!(deferred
         .iter()
         .any(|e| matches!(e, Event::MessageStartDeferred { .. })));
@@ -244,8 +286,9 @@ fn remote_instance_routes_the_release_to_the_lock_partition() {
             _ => None,
         })
         .expect("the instance partition routes the release");
-    assert!(completed.iter().any(|e| e.is_routable()
-        && matches!(e, Event::MessageStartLockReleaseDispatched { .. })));
+    assert!(completed
+        .iter()
+        .any(|e| e.is_routable() && matches!(e, Event::MessageStartLockReleaseDispatched { .. })));
     let released = lock_p.apply_command_at(release.clone(), 4_000).unwrap();
     assert!(released
         .iter()

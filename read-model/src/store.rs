@@ -8494,6 +8494,13 @@ fn project_event(
         | Event::SequenceFlowTaken { .. }
         | Event::SignalBroadcast { .. }
         | Event::StartInstanceDispatched { .. }
+        // Engine-internal message-start lock bookkeeping (#2137); the
+        // correlation itself projects via `MessageStartEventCorrelated`.
+        | Event::MessageStartLockAcquired { .. }
+        | Event::MessageStartDeferred { .. }
+        | Event::MessageStartDeferredRemoved { .. }
+        | Event::MessageStartLockReleased { .. }
+        | Event::MessageStartLockReleaseDispatched { .. }
         // Engine-internal settlement ledger (#1181); the terminal job event
         // that follows carries everything the read model projects.
         | Event::JobSettlementRecorded { .. }
@@ -11808,6 +11815,7 @@ mod definition_xml_tests {
                 element_id: "start".into(),
                 message_name: "order-placed".into(),
                 correlation_key: "c-1".into(),
+                lock_partition: None,
             }])
             .unwrap();
         let corr = store.correlated_message_subscriptions();
@@ -15266,6 +15274,7 @@ mod element_instance_tests {
                     element_id: "start".into(),
                     message_name: "order-placed".into(),
                     correlation_key: "c-1".into(),
+                    lock_partition: None,
                 },
             ])
             .unwrap();
@@ -17293,6 +17302,7 @@ mod element_instance_tests {
                     element_id: "start".into(),
                     message_name: "order-placed".into(),
                     correlation_key: "c-1".into(),
+                    lock_partition: None,
                 },
             ])
             .unwrap();
