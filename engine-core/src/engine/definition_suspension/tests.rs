@@ -38,3 +38,11 @@ fn revision_ordering_is_strict_with_a_legacy_boundary() {
     // A duplicate never re-applies.
     assert!(!revision_applies(5, 5));
 }
+
+#[test]
+fn seed_carries_every_transitioned_or_suspended_version() {
+    assert!(!seed_carries_suspension(false, false));
+    assert!(seed_carries_suspension(true, false));
+    assert!(seed_carries_suspension(false, true));
+    assert!(seed_carries_suspension(true, true));
+}

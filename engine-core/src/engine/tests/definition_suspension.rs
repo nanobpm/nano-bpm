@@ -254,6 +254,32 @@ fn conditional_start_skips_a_suspended_definition() {
     ));
 }
 
+/// The legacy resumption twin: a replica that still holds a legacy
+/// suspension the owner later resumed (both revision 0) converges on the
+/// seed instead of staying suspended forever (#2186).
+#[test]
+fn seed_carries_a_legacy_unrevisioned_resumption() {
+    let mut owner = Engine::new();
+    let (v1, _) = deploy_two_versions(&mut owner);
+    owner.install_deployment(&[change(v1, true, 0), change(v1, false, 0)]);
+
+    let mut replica = Engine::new();
+    deploy_two_versions(&mut replica);
+    replica.install_deployment(&[change(v1, true, 0)]);
+    replica.install_deployment(&seed(&owner));
+    assert_eq!(suspension_state(&replica), suspension_state(&owner));
+    assert!(create_by_key(&mut replica, v1).is_ok());
+}
+
+/// A never-transitioned version contributes nothing to the seed, so a
+/// never-suspended deployment seed stays decodable by old-binary peers.
+#[test]
+fn seed_omits_never_transitioned_versions() {
+    let mut owner = Engine::new();
+    deploy_two_versions(&mut owner);
+    assert!(seed(&owner).is_empty());
+}
+
 /// A call activity runs the highest active callee version, and raises a
 /// called-element incident when every version is suspended.
 #[test]
@@ -491,4 +517,119 @@ fn legacy_unrevisioned_records_apply_only_before_the_upgrade_boundary() {
     assert_eq!(set(&mut engine, v1, true), vec![change(v1, true, 1)]);
     engine.install_deployment(&[change(v1, false, 0)]);
     assert!(engine.state().suspended_process_definitions.contains(&v1));
+}
+
+/// The owner-side deployment seed of every version's suspension state
+/// (#2186 audit): what a freshly seeded replica receives.
+fn seed(engine: &Engine) -> Vec<Event> {
+    engine.state().definition_suspension_seed()
+}
+
+/// Projects a replica's suspension state for comparison.
+fn suspension_state(engine: &Engine) -> (std::collections::BTreeSet<Key>, BTreeMap<Key, u64>) {
+    (
+        engine.state().suspended_process_definitions.clone(),
+        engine.state().process_definition_suspension_revisions.clone(),
+    )
+}
+
+/// #2186 audit finding: a version suspended by a pre-revision (`revision: 0`)
+/// record is suspended at revision 0. The seed used to skip every revision-0
+/// version, so a replica seeded from that owner silently lost the suspension
+/// and admitted new instances the owner rejects.
+#[test]
+fn seed_carries_a_legacy_unrevisioned_suspension() {
+    let mut owner = Engine::new();
+    let (v1, _) = deploy_two_versions(&mut owner);
+    owner.install_deployment(&[change(v1, true, 0)]);
+    assert!(owner.state().suspended_process_definitions.contains(&v1));
+
+    let mut replica = Engine::new();
+    deploy_two_versions(&mut replica);
+    replica.install_deployment(&seed(&owner));
+    assert_eq!(suspension_state(&replica), suspension_state(&owner));
+    assert!(matches!(
+        create_by_key(&mut replica, v1),
+        Err(EngineError::ProcessDefinitionSuspended { .. })
+    ));
+}
+
+/// Replica-identical (#2186): for EVERY owner command sequence of up to four
+/// suspend/resume requests over two versions, every way a replica can come
+/// to know that history reaches the owner's exact suspension state:
+/// in-order replay, reversed delivery, a duplicated journal, a snapshot
+/// (round-tripped) taken at every cut followed by the tail, and a stale
+/// replica at every cut receiving the owner's deployment seed. Nothing is
+/// lost (a suspension survives every path) and nothing diverges.
+#[test]
+fn suspension_state_is_replica_identical_across_every_delivery_path() {
+    let mut base = Engine::new();
+    let (v1, v2) = deploy_two_versions(&mut base);
+    let versions = [v1, v2];
+    let ops: Vec<(usize, bool)> = (0..2)
+        .flat_map(|v| [(v, true), (v, false)])
+        .collect();
+    let mut sequences: Vec<Vec<(usize, bool)>> = vec![Vec::new()];
+    let mut frontier = sequences.clone();
+    for _ in 0..4 {
+        let mut next = Vec::new();
+        for seq in &frontier {
+            for op in &ops {
+                let mut s = seq.clone();
+                s.push(*op);
+                next.push(s);
+            }
+        }
+        sequences.extend(next.iter().cloned());
+        frontier = next;
+    }
+    assert_eq!(sequences.len(), 1 + 4 + 16 + 64 + 256);
+    let fresh = || Engine::from_snapshot(base.snapshot());
+
+    for seq in &sequences {
+        let mut owner = fresh();
+        let mut journal: Vec<Event> = Vec::new();
+        for (v, suspend) in seq {
+            journal.extend(set(&mut owner, versions[*v], *suspend));
+        }
+        let want = suspension_state(&owner);
+        let check = |name: &str, replica: &Engine| {
+            assert_eq!(suspension_state(replica), want, "{name}: {seq:?}");
+        };
+
+        let mut in_order = fresh();
+        in_order.install_deployment(&journal);
+        check("in-order", &in_order);
+
+        let mut reversed = fresh();
+        let rev: Vec<Event> = journal.iter().rev().cloned().collect();
+        reversed.install_deployment(&rev);
+        check("reversed", &reversed);
+
+        let mut duplicated = fresh();
+        duplicated.install_deployment(&journal);
+        duplicated.install_deployment(&journal);
+        check("duplicated", &duplicated);
+
+        for cut in 0..=journal.len() {
+            let mut prefix = fresh();
+            prefix.install_deployment(&journal[..cut]);
+            // Through the persisted (JSON) snapshot form, not just a clone.
+            let persisted = serde_json::to_string(&prefix.snapshot()).unwrap();
+            let mut restored = Engine::from_snapshot(serde_json::from_str(&persisted).unwrap());
+            restored.install_deployment(&journal[cut..]);
+            check("snapshot+tail", &restored);
+            // Overlapping replay of the whole journal is harmless.
+            restored.install_deployment(&journal);
+            check("snapshot+overlap", &restored);
+
+            prefix.install_deployment(&seed(&owner));
+            check("stale+seed", &prefix);
+            // A stale seed (the prefix's own) never undoes the owner's state.
+            let mut seeded = fresh();
+            seeded.install_deployment(&seed(&owner));
+            seeded.install_deployment(&seed(&prefix));
+            check("seed+stale seed", &seeded);
+        }
+    }
 }

@@ -53,6 +53,17 @@ pub fn revision_applies(stored: u64, incoming: u64) -> bool {
     incoming > stored || (incoming == 0 && stored == 0)
 }
 
+/// Whether the deployment seed carries a version's suspension state (#2186):
+/// exactly when the version ever transitioned (`transitioned`: a revision is
+/// recorded, including the legacy revision `0`) or is currently suspended.
+/// A never-transitioned, active version is skipped: the receiver's default
+/// already matches, and omitting it keeps a never-suspended seed decodable by
+/// old-binary peers. A legacy (revision-0) suspension or resumption is
+/// carried, so a seeded replica can never lose or keep a stale suspension.
+pub fn seed_carries_suspension(transitioned: bool, suspended: bool) -> bool {
+    transitioned || suspended
+}
+
 #[cfg(test)]
 mod tests;
 

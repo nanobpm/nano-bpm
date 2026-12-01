@@ -2796,7 +2796,9 @@ pub struct State {
     /// The revision of the last applied `ProcessDefinitionSuspensionChanged`
     /// per definition key (#2177): only a strictly newer revision applies, so
     /// reordered or re-seeded transitions converge on every replica. Absent =
-    /// `0` (never transitioned, or only pre-revision legacy records).
+    /// never transitioned (revision `0`); present with `0` = only pre-revision
+    /// legacy records applied, which the deployment seed must still carry
+    /// (#2186).
     #[cfg_attr(feature = "serde", serde(default))]
     pub process_definition_suspension_revisions: BTreeMap<Key, u64>,
     pub instances: BTreeMap<Key, ProcessInstance>,
@@ -4136,6 +4138,36 @@ impl State {
             .get(&key)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// The deployment-seed records of every version's suspension state
+    /// (#2177, #2186): one `ProcessDefinitionSuspensionChanged` per version
+    /// that carries state, stamped with its stored revision so applying it
+    /// never overrides a newer transition the receiver holds. The single
+    /// derivation the server's deployment seed and the replica tests use.
+    pub fn definition_suspension_seed(&self) -> Vec<crate::event::Event> {
+        let mut keys: Vec<Key> = self
+            .process_definition_suspension_revisions
+            .keys()
+            .chain(self.suspended_process_definitions.iter())
+            .copied()
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        keys.into_iter()
+            .filter(|key| {
+                crate::engine::definition_suspension::seed_carries_suspension(
+                    self.process_definition_suspension_revisions
+                        .contains_key(key),
+                    self.suspended_process_definitions.contains(key),
+                )
+            })
+            .map(|key| crate::event::Event::ProcessDefinitionSuspensionChanged {
+                process_definition_key: key,
+                suspended: self.suspended_process_definitions.contains(&key),
+                revision: self.definition_suspension_revision(key),
+            })
+            .collect()
     }
 
     /// The highest deployed version of `process_id` that is NOT suspended

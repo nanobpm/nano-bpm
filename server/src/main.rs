@@ -5032,27 +5032,13 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
         });
     }
     // Re-emit every process version's suspension state (#2177) after the
-    // versions themselves. Both states are emitted — not only the suspended
-    // ones — so a seeded replica that still holds a stale `suspended` from
-    // before a resumption it missed converges too (the apply is idempotent).
-    //
-    // Versions never transitioned (revision 0) are skipped: the receiver's
-    // default is already "active at revision 0", and a revision-0 event can
-    // never override a newer one it holds. Emitting them anyway would put a
-    // variant OLD-binary peers cannot decode into every seed broadcast and
-    // break a mixed-binary rolling upgrade (upgrade-harness).
-    for key in seed_versions(&state.process_versions, &state.processes, |d| d.key).into_keys() {
-        if state.definition_suspension_revision(key) == 0 {
-            continue;
-        }
-        events.push(Event::ProcessDefinitionSuspensionChanged {
-            process_definition_key: key,
-            suspended: state.suspended_process_definitions.contains(&key),
-            // The seed carries the version's revision, so applying it never
-            // overrides a newer transition the target already holds (#2177).
-            revision: state.definition_suspension_revision(key),
-        });
-    }
+    // versions themselves, through the engine's single seed derivation
+    // (#2186): every version that ever transitioned (including a legacy
+    // revision-0 suspension or resumption) or is suspended, stamped with its
+    // revision so applying it never overrides a newer transition. A
+    // never-transitioned version is omitted, so a never-suspended seed stays
+    // decodable by OLD-binary peers in a mixed-binary rolling upgrade.
+    events.extend(state.definition_suspension_seed());
     events
 }
 
