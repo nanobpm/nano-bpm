@@ -45920,9 +45920,14 @@ mod clustered_startup_tests {
     /// non-owner forwards to the owner and maps the peer's 503 back).
     ///
     /// The owner is put into a hand-off completion-pause, whose local apply
-    /// returns `(503, ..)` — the same `apply_partition_command` arm an engine
-    /// `EngineError::InstanceUnavailable` rejection reaches via
-    /// `engine_error_status` (pinned in `engine_error_status` tests).
+    /// returns `(503, "partition {p} handing off; retry")`. That pause is a
+    /// stand-in 503 source: in the Raft path an engine
+    /// `EngineError::InstanceUnavailable` is environmental, so it aborts the
+    /// apply (`nano-server-raft` `raft.rs`) instead of becoming a replicated
+    /// rejection, and its `ProblemKind::Unavailable` → 503 mapping is pinned
+    /// separately by the `engine_error_status` / rejection-mapping unit tests.
+    /// Every response also asserts the pause's exact `detail`, so a pre-send
+    /// forwarding failure (which also yields a 503 `UNAVAILABLE`) cannot pass.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn user_task_and_ad_hoc_handlers_map_unavailable_to_503_direct_and_forwarded() {
         let (node0, node1, node2, mut handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
@@ -45940,7 +45945,9 @@ mod clustered_startup_tests {
         let leader = nodes[leader_idx];
         let follower = nodes[(leader_idx + 1) % nodes.len()];
         assert!(
-            follower.route_by_leader(nanobpmn_engine_core::compose_key(partition, 1)).is_some(),
+            follower
+                .route_by_leader(nanobpmn_engine_core::compose_key(partition, 1))
+                .is_some(),
             "the follower forwards partition-0 keys to the leader"
         );
 
@@ -45954,13 +45961,16 @@ mod clustered_startup_tests {
 
         let key = nanobpmn_engine_core::compose_key(partition, 1).to_string();
         let unavailable = ProblemKind::Unavailable.title();
+        let handing_off = format!("partition {partition} handing off; retry");
 
         for (path, server) in [("direct", leader), ("forwarded", follower)] {
             use apis::{ad_hoc_sub_process as ah, user_task as ut};
 
             let r = server
                 .assign_user_task_impl(
-                    &models::AssignUserTaskPathParams { user_task_key: key.clone() },
+                    &models::AssignUserTaskPathParams {
+                        user_task_key: key.clone(),
+                    },
                     &models::UserTaskAssignmentRequest {
                         assignee: "alice".into(),
                         allow_override: None,
@@ -45971,21 +45981,39 @@ mod clustered_startup_tests {
                 .expect("assign handler");
             match r {
                 ut::AssignUserTaskResponse::Status503_TheServiceIsCurrentlyUnavailable(p) => {
-                    assert_eq!((p.status, p.title.as_str()), (503, unavailable), "{path} assign");
+                    assert_eq!(
+                        (p.status, p.title.as_str()),
+                        (503, unavailable),
+                        "{path} assign"
+                    );
+                    assert_eq!(
+                        p.detail, handing_off,
+                        "{path} assign reached the paused owner"
+                    );
                 }
                 other => panic!("{path} assign: expected 503, got {other:?}"),
             }
 
             let r = server
                 .complete_user_task_impl(
-                    &models::CompleteUserTaskPathParams { user_task_key: key.clone() },
+                    &models::CompleteUserTaskPathParams {
+                        user_task_key: key.clone(),
+                    },
                     &None,
                 )
                 .await
                 .expect("complete handler");
             match r {
                 ut::CompleteUserTaskResponse::Status503_TheServiceIsCurrentlyUnavailable(p) => {
-                    assert_eq!((p.status, p.title.as_str()), (503, unavailable), "{path} complete");
+                    assert_eq!(
+                        (p.status, p.title.as_str()),
+                        (503, unavailable),
+                        "{path} complete"
+                    );
+                    assert_eq!(
+                        p.detail, handing_off,
+                        "{path} complete reached the paused owner"
+                    );
                 }
                 other => panic!("{path} complete: expected 503, got {other:?}"),
             }
@@ -45998,21 +46026,39 @@ mod clustered_startup_tests {
                 .expect("unassign handler");
             match r {
                 ut::UnassignUserTaskResponse::Status503_TheServiceIsCurrentlyUnavailable(p) => {
-                    assert_eq!((p.status, p.title.as_str()), (503, unavailable), "{path} unassign");
+                    assert_eq!(
+                        (p.status, p.title.as_str()),
+                        (503, unavailable),
+                        "{path} unassign"
+                    );
+                    assert_eq!(
+                        p.detail, handing_off,
+                        "{path} unassign reached the paused owner"
+                    );
                 }
                 other => panic!("{path} unassign: expected 503, got {other:?}"),
             }
 
             let r = server
                 .update_user_task_impl(
-                    &models::UpdateUserTaskPathParams { user_task_key: key.clone() },
+                    &models::UpdateUserTaskPathParams {
+                        user_task_key: key.clone(),
+                    },
                     &None,
                 )
                 .await
                 .expect("update handler");
             match r {
                 ut::UpdateUserTaskResponse::Status503_TheServiceIsCurrentlyUnavailable(p) => {
-                    assert_eq!((p.status, p.title.as_str()), (503, unavailable), "{path} update");
+                    assert_eq!(
+                        (p.status, p.title.as_str()),
+                        (503, unavailable),
+                        "{path} update"
+                    );
+                    assert_eq!(
+                        p.detail, handing_off,
+                        "{path} update reached the paused owner"
+                    );
                 }
                 other => panic!("{path} update: expected 503, got {other:?}"),
             }
@@ -46031,6 +46077,7 @@ mod clustered_startup_tests {
             match r {
                 ah::ActivateAdHocSubProcessActivitiesResponse::Status503_TheServiceIsCurrentlyUnavailable(p) => {
                     assert_eq!((p.status, p.title.as_str()), (503, unavailable), "{path} ad-hoc");
+                    assert_eq!(p.detail, handing_off, "{path} ad-hoc reached the paused owner");
                 }
                 other => panic!("{path} ad-hoc: expected 503, got {other:?}"),
             }
