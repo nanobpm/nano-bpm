@@ -2978,10 +2978,18 @@ impl Event {
             | Event::MessageStartDeferred { partition, .. }
             | Event::MessageStartDeferredRemoved { partition, .. }
             | Event::MessageStartLockReleased { partition, .. } => *partition,
-            // Emitted on the (ending) instance's partition.
-            Event::MessageStartLockReleaseDispatched { instance_key, .. } => {
-                crate::state::partition_of(*instance_key)
-            }
+            // Emitted on the source partition, whose own minted `delivery_key`
+            // proves it: `instance_key` is `0` when a suspended definition
+            // suppressed the start (no instance minted), so it cannot route.
+            Event::MessageStartLockReleaseDispatched {
+                delivery_key,
+                instance_key,
+                ..
+            } => crate::state::partition_of(if *delivery_key != 0 {
+                *delivery_key
+            } else {
+                *instance_key
+            }),
             _ => crate::state::partition_of(self.max_key()),
         }
     }

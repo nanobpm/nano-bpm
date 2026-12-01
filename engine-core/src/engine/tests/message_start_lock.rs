@@ -557,3 +557,25 @@ fn suppressed_dispatch_releases_its_message_start_lock() {
         .iter()
         .any(|e| matches!(e, Event::MessageStartLockAcquired { .. })));
 }
+
+/// A release dispatched for a suppressed start (no instance minted, so
+/// `instance_key == 0`) must still belong to the emitting partition: its
+/// source-minted `delivery_key` carries that ownership, so a shared-journal
+/// split keeps it with its source and restores its key watermark (#2137).
+#[test]
+fn suppressed_dispatch_release_is_owned_by_its_delivery_key_partition() {
+    let source_partition = 3u64;
+    let delivery_key = (source_partition << crate::state::LOCAL_BITS) | 42;
+    let event = Event::MessageStartLockReleaseDispatched {
+        lock_partition: 0,
+        process_id: "p".into(),
+        correlation_key: "c".into(),
+        message_key: 7,
+        instance_key: 0,
+        delivery_key,
+    };
+    assert_eq!(event.owning_partition(), source_partition);
+    let mut next_local = 0;
+    event.advance_allocator(source_partition, &mut next_local);
+    assert_eq!(next_local, 42);
+}
