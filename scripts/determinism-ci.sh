@@ -259,8 +259,9 @@ cmd_prev_release() {
 # previous release's run up to the ratified divergence allowlist (the
 # allowlist's staleness check reads the whole run, so it is not re-applied
 # HEAD-vs-stitched: the stitched suffix already is HEAD). Then the
-# upgraded replica crosses the stranded-repair upgrade boundary (#2145), which
-# the previous release cannot decode and so never saw, and must emit exactly
+# upgraded replica applies a stranded-completion repair (#2145), which the
+# previous release cannot decode and so never saw (it ships inside the v0.16.0
+# quiesced upgrade boundary, with no capability gate), and must emit exactly
 # what a HEAD-only replica emits for the same entries — events AND a state
 # checkpoint after every entry, so a snapshot handoff that lost an instance,
 # a child or its output diverges here even when the tail's repair is a no-op.
@@ -322,12 +323,10 @@ mixed_binary_split() {
   echo "mixed-binary: upgraded replica agrees with HEAD across the boundary"
 }
 
-# boundary_tail — the stranded-repair upgrade boundary (#2145) and a repair
-# naming no live instance (a deterministic no-op on any state).
+# boundary_tail — a stranded-completion repair (#2145) naming no live
+# instance (a deterministic no-op on any state), applied after the upgrade.
 boundary_tail() {
   local max=18446744073709551615
-  printf '{"now":9000000000000,"command":"MarkStrandedRepairBoundary"}\n'
-  printf '{"now":9000000000001,"command":"MarkStrandedRepairBoundary"}\n'
   printf '{"now":9000000000002,"command":{"RecoverStrandedCompletions":{"instance_keys":[%s],"call_releases":[[%s,%s]]}}}\n' "$max" "$max" "$max"
 }
 

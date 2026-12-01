@@ -2478,15 +2478,6 @@ mod stranded_completion_net {
         );
         let candidates = engine.stranded_completion_candidates();
         assert_eq!(candidates, vec![child_key]);
-        // #2145: the first decision is the upgrade boundary, then the repair.
-        assert_eq!(
-            engine.stranded_completion_command(),
-            Some(Command::MarkStrandedRepairBoundary)
-        );
-        let marked = engine
-            .apply_command(Command::MarkStrandedRepairBoundary)
-            .unwrap();
-        assert_eq!(marked, vec![Event::StrandedRepairBoundaryMarked]);
         let command = engine.stranded_completion_command().unwrap();
         engine.apply_command(command.clone()).unwrap();
         assert!(engine.is_completed(child_key));

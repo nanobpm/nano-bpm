@@ -6440,7 +6440,6 @@
     },
     "signal_subscriptions": {},
     "start_timers": {},
-    "stranded_repair_boundary": false,
     "suspended_process_definitions": [],
     "terminal_epoch": 5,
     "timers": {

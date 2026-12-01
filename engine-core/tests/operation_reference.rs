@@ -255,23 +255,11 @@ fn envelope_decodes_regardless_of_property_order_and_whitespace() {
 }
 
 /// A unit variant's bare form is a JSON string, not an object (#2145 review):
-/// a known one decodes, an unknown one is the typed fail-closed
+/// an unknown one is the typed fail-closed
 /// `UnknownVariant` (never a droppable torn tail), and a torn string or any
 /// other non-object scalar stays `Malformed`.
 #[test]
-fn bare_unit_variant_records_decode_and_unknown_ones_fail_closed() {
-    assert_eq!(
-        decode_record_json(r#""StrandedRepairBoundaryMarked""#).unwrap(),
-        Record::bare(Event::StrandedRepairBoundaryMarked)
-    );
-    assert_eq!(
-        decode_record_json(r#"{"event":"StrandedRepairBoundaryMarked","operation_reference":3}"#)
-            .unwrap(),
-        Record {
-            event: Event::StrandedRepairBoundaryMarked,
-            operation_reference: Some(3),
-        }
-    );
+fn bare_unknown_unit_variant_records_fail_closed() {
     match decode_record_json(r#""FromAFutureRelease""#) {
         Err(EventDecodeError::UnknownVariant { variant, .. }) => {
             assert_eq!(variant, "FromAFutureRelease")

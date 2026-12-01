@@ -193,9 +193,34 @@ pub fn apply(state: &mut State, event: &Event) {
         Event::LenientCompletionSet { lenient } => {
             state.lenient_completion |= *lenient;
         }
-        // The stranded-repair upgrade boundary (#2145): one-way.
-        Event::StrandedRepairBoundaryMarked => {
-            state.stranded_repair_boundary = true;
+        // A retained call-activity release (#2118).
+        Event::CallReleaseOutputsRetained {
+            instance_key,
+            call_element_instance_key,
+            child_instance_key,
+            variables,
+        } => {
+            state.insert_pending_call_release(
+                *call_element_instance_key,
+                crate::state::PendingCallRelease {
+                    parent_instance_key: *instance_key,
+                    child_instance_key: *child_instance_key,
+                    variables: variables.clone(),
+                },
+            );
+        }
+        // The retained release began its bridge (#2118): consume the record.
+        Event::CallReleaseStarted {
+            instance_key,
+            call_element_instance_key,
+        } => {
+            if state
+                .pending_call_releases
+                .get(call_element_instance_key)
+                .is_some_and(|r| r.parent_instance_key == *instance_key)
+            {
+                state.remove_pending_call_release(*call_element_instance_key);
+            }
         }
     }
 }

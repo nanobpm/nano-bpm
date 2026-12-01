@@ -5031,3 +5031,173 @@ fn adhoc_cancel_remaining_terminates_a_two_level_subprocess_tool_depth_first() {
     );
     assert!(engine.is_completed(inst));
 }
+
+/// #2118 review: a journal cut AFTER the ad-hoc call-activity tool bridge
+/// seeded the tool child's scope (`ScopedVariablesUpdated`) but BEFORE its
+/// `ElementCompleted` must not let the stranded-completion net replay the
+/// retained release: re-running the bridge would evaluate the chained output
+/// mappings against the already-seeded scope and change the result
+/// (`summary` would become the child's summary instead of the healthy
+/// single-pass `null`). The seed consumes the retained record, so the net
+/// fails closed for this intermediate state.
+#[test]
+fn a_cut_after_the_adhoc_tool_seed_does_not_replay_the_retained_release() {
+    let mut engine = Engine::new();
+    let mut journal = Vec::new();
+    for def in adhoc_agent_with_chained_output_call_activity_tool() {
+        journal.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+    }
+    journal.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "parent",
+                vars(&[("askedAbout", Value::Str("a mortgage".into()))]),
+            ))
+            .unwrap(),
+    );
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .unwrap();
+    journal.extend(
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("CallSpecialist")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+    );
+    let child_jobs = engine.activate_jobs("probe-child", "W", 10, 1_000, 0);
+    journal.extend(
+        engine
+            .apply_command(Command::complete_job_with(
+                child_jobs[0].key,
+                vars(&[
+                    ("status", Value::Str("resolved".into())),
+                    ("summary", Value::Str("Monthly payment is $1,516.".into())),
+                ]),
+            ))
+            .unwrap(),
+    );
+    let call_eik = journal
+        .iter()
+        .find_map(|e| match e {
+            Event::CallReleaseOutputsRetained {
+                call_element_instance_key,
+                ..
+            } => Some(*call_element_instance_key),
+            _ => None,
+        })
+        .expect("the tool child's output is retained");
+    // The LAST write to the tool scope: the bridge's seed (input mappings
+    // write it earlier, at activation).
+    let cut = journal
+        .iter()
+        .rposition(|e| {
+            matches!(e, Event::ScopedVariablesUpdated { scope_key, .. } if *scope_key == call_eik)
+        })
+        .expect("the bridge seeds the tool scope");
+    assert!(
+        journal[cut + 1..].iter().any(|e| matches!(e,
+            Event::ElementCompleted { element_instance_key, .. } if *element_instance_key == call_eik)),
+        "the cut precedes the tool's completion"
+    );
+    let mut replica = Engine::new();
+    replica.apply_replayed_events(journal[..=cut].to_vec());
+    assert_eq!(
+        replica.stranded_completion_command(),
+        None,
+        "the net must not re-run the bridge over the seeded scope"
+    );
+}
+
+/// #2118 review: an ordinary local variable write to the call activity's
+/// scope (`SetVariables` emits `ScopedVariablesUpdated` there too) BEFORE the
+/// release begins must not drop the retained child output — it may be the
+/// only copy once the child shell is evicted. Only the release-specific
+/// `CallReleaseStarted` marker consumes the record.
+#[test]
+fn a_local_variable_write_before_the_release_keeps_the_retained_output() {
+    let mut engine = Engine::new();
+    let mut journal = Vec::new();
+    for def in adhoc_agent_with_chained_output_call_activity_tool() {
+        journal.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+    }
+    journal.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "parent",
+                vars(&[("askedAbout", Value::Str("a mortgage".into()))]),
+            ))
+            .unwrap(),
+    );
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .unwrap();
+    journal.extend(
+        engine
+            .apply_command(Command::complete_job_with_result(
+                agent.key,
+                BTreeMap::new(),
+                crate::model::AdHocJobResult {
+                    activate_elements: vec![activate_element("CallSpecialist")],
+                    ..Default::default()
+                },
+            ))
+            .unwrap(),
+    );
+    let child_jobs = engine.activate_jobs("probe-child", "W", 10, 1_000, 0);
+    journal.extend(
+        engine
+            .apply_command(Command::complete_job_with(
+                child_jobs[0].key,
+                vars(&[("status", Value::Str("resolved".into()))]),
+            ))
+            .unwrap(),
+    );
+    let (parent, call_eik) = journal
+        .iter()
+        .find_map(|e| match e {
+            Event::CallReleaseOutputsRetained {
+                instance_key,
+                call_element_instance_key,
+                ..
+            } => Some((*instance_key, *call_element_instance_key)),
+            _ => None,
+        })
+        .expect("the tool child's output is retained");
+    let started = journal
+        .iter()
+        .position(|e| {
+            matches!(e, Event::CallReleaseStarted { call_element_instance_key, .. }
+                if *call_element_instance_key == call_eik)
+        })
+        .expect("the release marks its start");
+    let mut prefix = journal[..started].to_vec();
+    prefix.push(Event::ScopedVariablesUpdated {
+        instance_key: parent,
+        scope_key: call_eik,
+        variables: vars(&[("note", Value::Str("operator edit".into()))]),
+    });
+    let mut replica = Engine::new();
+    replica.apply_replayed_events(prefix);
+    assert!(
+        replica.state.pending_call_releases.contains_key(&call_eik),
+        "a local variable write must not consume the retained release"
+    );
+    replica.apply_replayed_events(vec![Event::CallReleaseStarted {
+        instance_key: parent,
+        call_element_instance_key: call_eik,
+    }]);
+    assert!(
+        !replica.state.pending_call_releases.contains_key(&call_eik),
+        "the release-specific marker consumes it"
+    );
+}

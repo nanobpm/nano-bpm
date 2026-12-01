@@ -187,8 +187,7 @@ impl Engine {
             | Command::CompleteAgentInstance { .. }
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
-            | Command::SetLenientCompletion { .. }
-            | Command::MarkStrandedRepairBoundary => false,
+            | Command::SetLenientCompletion { .. } => false,
         }
     }
 

@@ -1346,6 +1346,25 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         .build()
         .expect("msl-process");
     g.push(Command::DeployProcess(msl));
+    // `call-release-output-retained`'s DEPLOYMENTS likewise go ahead of the
+    // child spawn (raw-compared deployment keys); its instance runs last.
+    g.scenario("call-release-output-retained");
+    let cro_callee = ProcessBuilder::new("cro-callee")
+        .start_event("cros")
+        .end_event("croe")
+        .connect("cros", "croe")
+        .build()
+        .expect("cro-callee");
+    g.push(Command::DeployProcess(cro_callee));
+    let cro_parent = ProcessBuilder::new("cro-parent")
+        .start_event("crps")
+        .call_activity_with_propagation("cro-call", "cro-callee", true, true)
+        .end_event("crpe")
+        .connect("crps", "cro-call")
+        .connect("cro-call", "crpe")
+        .build()
+        .expect("cro-parent");
+    g.push(Command::DeployProcess(cro_parent));
     g.scenario("call-activity-child-activation");
     g.push(create(
         "ca-parent",
@@ -1355,10 +1374,6 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // A healthy corpus has nothing stranded, so the replay of every current
     // instance key (and an unknown one) is a deterministic no-op.
     g.scenario("recover-stranded-completions");
-    // #2145: the upgrade boundary — before the replay it switches to the
-    // leader-decided semantics, and a second mark is an idempotent no-op.
-    g.push(Command::MarkStrandedRepairBoundary);
-    g.push(Command::MarkStrandedRepairBoundary);
     g.push(Command::RecoverStrandedCompletions {
         instance_keys: vec![sc_instance, u64::MAX],
         call_releases: vec![(sc_instance, u64::MAX), (u64::MAX, u64::MAX)],
@@ -1406,6 +1421,27 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         assert_eq!(
             msl_starts, 1,
             "a held message-start lock starts no second same-key instance"
+        );
+    }
+
+    // ---- Retained call-release output (#2118) -----------------------------
+    // A child whose call activity propagates its variables journals its
+    // output (`CallReleaseOutputsRetained`) just before it completes, so the
+    // stranded-completion repair can release the parent with the real output.
+    // The previous release journals no such record: a ratified
+    // upgrade-boundary divergence (`divergence-allowlist.json`), never a
+    // rolling upgrade. It runs last, after the scenarios that shift keys, and
+    // so declares re-minted keys.
+    g.scenario("call-release-output-retained");
+    let cro = g.push(create(
+        "cro-parent",
+        vars(&[("cro", Value::Str("v".into()))]),
+    ));
+    if g.exclude.is_empty() {
+        assert!(
+            cro.iter()
+                .any(|e| e.get("CallReleaseOutputsRetained").is_some()),
+            "a propagating child journals its retained call-release output"
         );
     }
 

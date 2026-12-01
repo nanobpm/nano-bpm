@@ -265,7 +265,6 @@
   "IntermediateCatch",
   "JobWorker",
   "Latest",
-  "MarkStrandedRepairBoundary",
   "Message",
   "Message.correlation_key",
   "Message.message_name",

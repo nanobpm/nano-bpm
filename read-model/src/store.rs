@@ -8385,7 +8385,10 @@ fn project_event(
         | Event::RaftEntryApplied { .. }
         // Replicated lenient-completion mode (#1661): engine-internal config.
         | Event::LenientCompletionSet { .. }
-        | Event::StrandedRepairBoundaryMarked
+        // A retained call-activity release (#2118): engine-internal; the
+        // child's variables are projected from its own variable events.
+        | Event::CallReleaseOutputsRetained { .. }
+        | Event::CallReleaseStarted { .. }
         // A call-activity child's inline seed marker (#2114): the child and
         // its variables are projected from its `ProcessInstanceCreated`.
         | Event::CalledProcessSeeded { .. }

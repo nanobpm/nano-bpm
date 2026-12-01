@@ -3007,10 +3007,19 @@ impl Journal {
                 call_releases,
             } => {
                 let mut keys = Vec::new();
-                let parents = call_releases.iter().map(|(parent, _)| parent);
-                for key in instance_keys.iter().chain(parents) {
+                let parents = call_releases.iter().map(|(parent, _)| *parent);
+                // #2118: a legacy-named child is resolved through its retained
+                // release record, so its parent's variables are prepared too.
+                let retained = self.retained_release_parents(instance_keys);
+                let starts: Vec<Key> = instance_keys
+                    .iter()
+                    .copied()
+                    .chain(parents)
+                    .chain(retained)
+                    .collect();
+                for key in starts {
                     let mut hops = BTreeSet::new();
-                    let mut cur = Some(*key);
+                    let mut cur = Some(key);
                     while let Some(k) = cur {
                         if !hops.insert(k) {
                             break;
@@ -3060,6 +3069,24 @@ impl Journal {
             self.ensure_instance_variables_resident(instance_key)?;
         }
         Ok(())
+    }
+
+    /// Parents of named children that carry a retained call-release record
+    /// (#2118): the legacy recovery path resolves every named child through
+    /// that record alone, so command preparation pages in the same parents
+    /// on every replica — never filtered by whether the child is cached here.
+    fn retained_release_parents(&self, instance_keys: &[Key]) -> Vec<Key> {
+        if instance_keys.is_empty() {
+            return Vec::new();
+        }
+        let named: BTreeSet<Key> = instance_keys.iter().copied().collect();
+        self.engine
+            .state()
+            .pending_call_releases
+            .values()
+            .filter(|r| named.contains(&r.child_instance_key))
+            .map(|r| r.parent_instance_key)
+            .collect()
     }
 
     fn ensure_instance_variables_resident(&mut self, instance_key: Key) -> Result<(), EngineError> {
@@ -3231,7 +3258,11 @@ impl Journal {
             // it, its ancestors and its whole call tree (live children
             // included) in, so the parent-side re-check reads the same state
             // on every replica whatever its residency.
-            let released: Vec<Key> = call_releases.iter().map(|(parent, _)| *parent).collect();
+            let mut released: Vec<Key> = call_releases.iter().map(|(parent, _)| *parent).collect();
+            // #2118: a legacy-named child is released through its retained
+            // record; page that parent (and its tree) in exactly like a
+            // leader-named one.
+            released.extend(self.retained_release_parents(instance_keys));
             for parent in &released {
                 if let Some(key) = self.rehydrate_ancestor_chain(Some(*parent)) {
                     unavailable.get_or_insert(key);
@@ -4902,21 +4933,7 @@ impl Journal {
         if self.strict_cold_reads() {
             return None;
         }
-        let mut command = self.stranded_completions_due(now)?;
-        if matches!(command, Command::MarkStrandedRepairBoundary) {
-            // #2145: cross the upgrade boundary, then repair in the same call.
-            match self.apply_command_at(command, now) {
-                // Durability rides with the repair's commit that follows,
-                // exactly as the caller treats the repair's own commit.
-                Ok((_, commit)) => commit.detach(),
-                Err(err) => {
-                    tracing::error!(error = %err, "stranded-completion safety net: boundary rejected");
-                    return None;
-                }
-            }
-            self.stranded_sweep_at = None;
-            command = self.stranded_completions_due(now)?;
-        }
+        let command = self.stranded_completions_due(now)?;
         match self.apply_command_at(command, now) {
             Ok(applied) => Some(applied),
             Err(err) => {
@@ -8056,12 +8073,12 @@ mod tests {
             .position(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == leaf))
             .unwrap();
         log.extend(tail.into_iter().take(cut + 1));
+        // A pre-#2118 journal: no retained release record, so the completed
+        // leaf's shell is the release's only evidence (the pin under test).
+        log.retain(|e| !matches!(e, Event::CallReleaseOutputsRetained { .. }));
 
-        // #2145: the upgrade boundary entry is already in the log, so every
-        // replica applies the leader-decided semantics. The LEADER decides
-        // once, from its own all-resident state; every replica below applies
-        // that one logged entry.
-        log.push(Event::StrandedRepairBoundaryMarked);
+        // #2145: the LEADER decides once, from its own all-resident state;
+        // every replica below applies that one logged entry.
         let command = Journal::in_memory_from_events(0, log.clone())
             .engine
             .stranded_completion_command()
@@ -8298,6 +8315,121 @@ mod tests {
             match &reference {
                 None => reference = Some(run),
                 Some(r) => assert_eq!(&run, r, "{spilled:?}: replica diverged"),
+            }
+        }
+    }
+
+    /// #2118 review: a legacy `instance_keys` repair names a completed child
+    /// that one replica evicted (its release resolved through the retained
+    /// record) while the parent's root variables are spilled. Command
+    /// preparation must restore the retained parent's variables, or the
+    /// release merges output into the empty spill placeholder and the
+    /// replicas diverge.
+    #[test]
+    fn legacy_repair_of_an_evicted_child_restores_spilled_parent_variables() {
+        use std::collections::BTreeMap;
+
+        use nanobpmn_engine_core::Value;
+        let child = ProcessBuilder::new("ic")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("ic_end")
+            .connect("s", "work")
+            .connect("work", "ic_end")
+            .build()
+            .unwrap();
+        // A parallel side branch parks a job on the parent, which makes its
+        // variables spillable while the call activity is still waiting.
+        let parent = ProcessBuilder::new("feature")
+            .start_event("start")
+            .parallel_gateway("fork")
+            .call_activity_with_propagation("implement", "ic", true, true)
+            .service_task("after", "after-job")
+            .end_event("end")
+            .service_task("side", "side-job")
+            .end_event("side_end")
+            .connect("start", "fork")
+            .connect("fork", "implement")
+            .connect("implement", "after")
+            .connect("after", "end")
+            .connect("fork", "side")
+            .connect("side", "side_end")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        for def in [child, parent] {
+            log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        }
+        log.extend(
+            engine
+                .apply_command(Command::create_instance_with(
+                    "feature",
+                    BTreeMap::from([
+                        ("result".to_string(), Value::Str("legacy".into())),
+                        ("keep".to_string(), Value::Str("parent-only".into())),
+                    ]),
+                ))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine
+            .state()
+            .jobs
+            .values()
+            .find(|j| j.job_type == "work")
+            .unwrap()
+            .key;
+        let ic = engine.state().jobs[&job].instance_key;
+        let pk = engine.state().instances[&ic]
+            .parent_process_instance_key
+            .unwrap();
+        let tail = engine
+            .apply_command(Command::complete_job_with(
+                job,
+                BTreeMap::from([("result".to_string(), Value::Int(42))]),
+            ))
+            .unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == ic))
+            .unwrap();
+        log.extend(tail.into_iter().take(cut + 1));
+
+        let mut reference: Option<String> = None;
+        for (evict, spill) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut journal = Journal::in_memory_from_events(0, log.clone());
+            let store =
+                Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+            journal.set_spill(store, 0);
+            if evict {
+                assert_eq!(journal.evict_instances(&[ic]), 1, "child evicted");
+            }
+            if spill {
+                journal.force_spill_scan();
+                assert!(journal.engine.is_variables_spilled(pk), "parent spilled");
+            }
+            journal
+                .apply_command(Command::RecoverStrandedCompletions {
+                    instance_keys: vec![ic],
+                    call_releases: Vec::new(),
+                })
+                .expect("legacy repair applies")
+                .1
+                .blocking_wait();
+            let jobs = journal.activate_jobs("after-job", "w", 1, 60_000, 0);
+            assert_eq!(jobs.len(), 1, "evict={evict} spill={spill}: not released");
+            let vars = journal.instance(pk).map(|i| i.variables.clone()).unwrap();
+            assert_eq!(vars.get("result"), Some(&Value::Int(42)));
+            assert_eq!(vars.get("keep"), Some(&Value::Str("parent-only".into())));
+            let state = format!("{vars:?}");
+            match &reference {
+                None => reference = Some(state),
+                Some(r) => assert_eq!(&state, r, "evict={evict} spill={spill}: diverged"),
             }
         }
     }
