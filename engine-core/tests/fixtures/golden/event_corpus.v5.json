@@ -5667,5 +5667,214 @@
       "retries": 3,
       "scope": 0
     }
+  },
+  {
+    "DeploymentCreated": {
+      "deployment_key": 151
+    }
+  },
+  {
+    "ProcessDeployed": {
+      "deployment_key": 151,
+      "process": {
+        "adhoc": [],
+        "elements": {
+          "await": {
+            "end_listeners": [],
+            "id": "await",
+            "io": {
+              "inputs": [],
+              "outputs": []
+            },
+            "kind": {
+              "MessageIntermediateCatchEvent": {
+                "correlation_key": "=orderId",
+                "message_name": "kick"
+              }
+            },
+            "multi_instance": null,
+            "name": null,
+            "outgoing": [
+              {
+                "condition": null,
+                "is_default": false,
+                "to": "end"
+              }
+            ],
+            "parent": null,
+            "properties": {},
+            "retries": null,
+            "start_listeners": [],
+            "task_listeners": [],
+            "timer": null
+          },
+          "end": {
+            "end_listeners": [],
+            "id": "end",
+            "io": {
+              "inputs": [],
+              "outputs": []
+            },
+            "kind": "EndEvent",
+            "multi_instance": null,
+            "name": null,
+            "outgoing": [],
+            "parent": null,
+            "properties": {},
+            "retries": null,
+            "start_listeners": [],
+            "task_listeners": [],
+            "timer": null
+          },
+          "ms": {
+            "end_listeners": [],
+            "id": "ms",
+            "io": {
+              "inputs": [],
+              "outputs": []
+            },
+            "kind": {
+              "MessageStartEvent": {
+                "message_name": "kick"
+              }
+            },
+            "multi_instance": null,
+            "name": null,
+            "outgoing": [
+              {
+                "condition": null,
+                "is_default": false,
+                "to": "await"
+              }
+            ],
+            "parent": null,
+            "properties": {},
+            "retries": null,
+            "start_listeners": [],
+            "task_listeners": [],
+            "timer": null
+          }
+        },
+        "id": "kicked",
+        "name": null,
+        "start_event": "ms",
+        "start_form_id": null,
+        "xml": ""
+      },
+      "process_definition_key": 152,
+      "version": 1
+    }
+  },
+  {
+    "MessageStartSubscriptionCreated": {
+      "message_name": "kick",
+      "process_definition_key": 152,
+      "process_id": "kicked",
+      "start_element_id": "ms",
+      "tool_name": null,
+      "tool_properties": {}
+    }
+  },
+  {
+    "MessagePublished": {
+      "correlation_key": "o-1",
+      "message_key": 153,
+      "message_name": "kick"
+    }
+  },
+  {
+    "ProcessInstanceCreated": {
+      "business_id": null,
+      "created_at": 1700000000034,
+      "instance_key": 154,
+      "parent_element_instance_key": null,
+      "parent_process_instance_key": null,
+      "process_definition_key": 152,
+      "process_id": "kicked",
+      "tags": [],
+      "variables": {
+        "orderId": {
+          "Str": "o-1"
+        }
+      },
+      "version": 1
+    }
+  },
+  {
+    "MessageStartEventCorrelated": {
+      "correlation_key": "o-1",
+      "element_id": "ms",
+      "instance_key": 154,
+      "message_key": 153,
+      "message_name": "kick",
+      "process_definition_key": 152,
+      "process_id": "kicked",
+      "subscription_key": 152
+    }
+  },
+  {
+    "ElementActivating": {
+      "element_id": "ms",
+      "element_instance_key": 155,
+      "instance_key": 154,
+      "scope": 0
+    }
+  },
+  {
+    "ElementActivated": {
+      "element_id": "ms",
+      "element_instance_key": 155,
+      "instance_key": 154,
+      "scope": 0
+    }
+  },
+  {
+    "ElementCompleting": {
+      "element_id": "ms",
+      "element_instance_key": 155,
+      "instance_key": 154
+    }
+  },
+  {
+    "ElementCompleted": {
+      "element_id": "ms",
+      "element_instance_key": 155,
+      "instance_key": 154
+    }
+  },
+  {
+    "SequenceFlowTaken": {
+      "from": "ms",
+      "instance_key": 154,
+      "to": "await"
+    }
+  },
+  {
+    "ElementActivating": {
+      "element_id": "await",
+      "element_instance_key": 156,
+      "instance_key": 154,
+      "scope": 0
+    }
+  },
+  {
+    "ElementActivated": {
+      "element_id": "await",
+      "element_instance_key": 156,
+      "instance_key": 154,
+      "scope": 0
+    }
+  },
+  {
+    "MessageSubscriptionCreated": {
+      "correlation_key": "o-1",
+      "element_id": "await",
+      "element_instance_key": 156,
+      "instance_key": 154,
+      "kind": "IntermediateCatch",
+      "message_name": "kick",
+      "start_message_key": 153,
+      "subscription_key": 157
+    }
   }
 ]

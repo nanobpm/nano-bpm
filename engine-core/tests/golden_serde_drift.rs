@@ -1116,6 +1116,58 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
         "the paused gateway snapshot must persist its pending trigger"
     );
 
+    // Message-started instance witness (#2198): a publication starts the
+    // instance through its message start event and the instance then waits on
+    // a catch for the same message name, so the snapshot pins a non-`None`
+    // `start_message_key` on both the instance and its subscription (and the
+    // journal pins it on `MessageSubscriptionCreated`).
+    let kicked: ProcessDefinition = ProcessBuilder::new("kicked")
+        .message_start_event("ms", "kick")
+        .message_intermediate_catch_event("await", "kick", "=orderId")
+        .end_event("end")
+        .connect("ms", "await")
+        .connect("await", "end")
+        .build()
+        .expect("build message-started process");
+    journal.extend(
+        engine
+            .apply_command_at(Command::DeployProcess(kicked), T0 + 33)
+            .expect("deploy message-started process"),
+    );
+    let mut kick_vars = BTreeMap::new();
+    kick_vars.insert("orderId".to_string(), Value::Str("o-1".to_string()));
+    let kicked_events = engine
+        .apply_command_at(
+            Command::correlate_message_with("kick", "o-1", kick_vars),
+            T0 + 34,
+        )
+        .expect("start the message-started instance");
+    let kicked_inst = kicked_events
+        .iter()
+        .find_map(|e| match e {
+            Event::MessageStartEventCorrelated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .expect("the publication starts an instance");
+    journal.extend(kicked_events);
+    let kicked_snap = engine.snapshot();
+    assert!(
+        kicked_snap
+            .state
+            .instances
+            .get(&kicked_inst)
+            .is_some_and(|i| i.start_message_key.is_some()),
+        "the snapshot must persist the instance's starting message key"
+    );
+    assert!(
+        kicked_snap
+            .state
+            .message_subscriptions
+            .values()
+            .any(|s| s.instance_key == kicked_inst && s.start_message_key.is_some()),
+        "the snapshot must persist the subscription's starting message key"
+    );
+
     let snapshot = engine.snapshot();
     (snapshot, journal)
 }
@@ -1146,6 +1198,20 @@ fn build_event_witnesses() -> Vec<Event> {
             index: 41,
             raft_state: "{\"opaque\":true}".to_string(),
             start_dispatch_rr: 7,
+        },
+        // The #2198 cross-partition subscription opening of a message-started
+        // instance: carries the starting message key the routed subscription
+        // must never correlate. The executed corpus is single-partition.
+        Event::MessageSubscriptionOpening {
+            subscription_key: 50,
+            instance_key: 51,
+            element_instance_key: 52,
+            element_id: "await".into(),
+            message_name: "kick".to_string(),
+            correlation_key: "o-1".to_string(),
+            kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+            delivery_key: 50,
+            start_message_key: Some(53),
         },
         // The #1661 replicated lenient-completion flip (ADR 0066 slice 2).
         Event::LenientCompletionSet { lenient: true },

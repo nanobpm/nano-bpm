@@ -2358,6 +2358,7 @@ mod tests {
 
         InstanceSnapshot {
             instance: ProcessInstance {
+                start_message_key: None,
                 key,
                 process_id: "order".to_string(),
                 process_definition_key: 0,

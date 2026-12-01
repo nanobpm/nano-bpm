@@ -9961,6 +9961,7 @@ mod tests {
                     correlation_key: order,
                     kind: MessageSubscriptionKind::IntermediateCatch,
                     delivery_key: compose_key(1, 13),
+                    start_message_key: None,
                 },
                 2_000,
             )
