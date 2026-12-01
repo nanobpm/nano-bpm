@@ -85,6 +85,10 @@ pub(crate) const FACADE: &[(&str, Facade)] = &[
         Facade::Route("POST", "/signals/broadcast"),
     ),
     (
+        "evaluateDecision",
+        Facade::Route("POST", "/decision-definitions/evaluation"),
+    ),
+    (
         "completeUserTask",
         Facade::Route("POST", "/user-tasks/{userTaskKey}/completion"),
     ),
@@ -156,7 +160,6 @@ pub(crate) const FACADE: &[(&str, Facade)] = &[
         ),
     ),
     // --- kept: no handle() route yet ----------------------------------------
-    ("evaluateDecision", Facade::Kept(NO_ROUTE)),
     ("correlateMessage", Facade::Kept(NO_ROUTE)),
     ("publishMessage", Facade::Kept(NO_ROUTE)),
     ("updateRetries", Facade::Kept(NO_ROUTE)),
@@ -829,6 +832,38 @@ impl TestEngine {
             Some(&req),
         )?;
         self.snapshot_json(None)
+    }
+
+    /// Evaluate a deployed decision by id through
+    /// `POST /decision-definitions/evaluation`. Returns the REST
+    /// `EvaluateDecisionResult` body (#2163). A failed evaluation is recorded as
+    /// a FAILED decision instance, as over REST, but — unlike REST's 200 with a
+    /// `failureMessage` — throws a JS error carrying that message, as this
+    /// method always has.
+    #[wasm_bindgen(js_name = evaluateDecision)]
+    pub fn evaluate_decision(
+        &mut self,
+        decision_id: &str,
+        variables_json: &str,
+    ) -> Result<String, JsValue> {
+        self.guard_paused()?;
+        let req =
+            json!({ "decisionDefinitionId": decision_id, "variables": vars(variables_json)? });
+        let result = self.write_route(
+            "evaluate error",
+            "POST",
+            "/decision-definitions/evaluation",
+            Some(&req),
+        )?;
+        if let Some(message) = result["failureMessage"].as_str() {
+            return Err(js_err(&format!(
+                "evaluate error: failed to evaluate decision '{}': {message}",
+                result["failedDecisionDefinitionId"]
+                    .as_str()
+                    .unwrap_or(decision_id)
+            )));
+        }
+        to_json(&result)
     }
 
     /// Complete a user task through `POST /user-tasks/{userTaskKey}/completion`.

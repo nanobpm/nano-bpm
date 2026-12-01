@@ -19154,113 +19154,19 @@ impl ServerImpl {
                 format!("evaluated decision {decision_key} is not resolvable on partition {owner}"),
             ));
         };
-        let evaluation_key = event
-            .decision_evaluation_key()
-            .expect("DecisionEvaluated identifies its evaluation");
-        let Event::DecisionEvaluated {
-            decision_key: root_decision_key,
-            decision_id: root_decision_id,
-            decision_output,
-            evaluated_decisions: audit,
-            failure,
-            decision_requirements_key,
-            decision_requirements_id,
-            ..
-        } = event
-        else {
-            unreachable!()
-        };
-
-        // Map the native DMN audit trail onto the REST result.
-        let evaluated_decisions: Vec<models::EvaluatedDecisionResult> = audit
-            .iter()
-            .enumerate()
-            .map(|(i, ed)| {
-                let matched_rules = ed
-                    .matched_rules
-                    .iter()
-                    .map(|rule| {
-                        let evaluated_outputs = rule
-                            .evaluated_outputs
-                            .iter()
-                            .map(|out| {
-                                models::EvaluatedDecisionOutputItem::new(
-                                    out.output_id.clone(),
-                                    out.output_name.clone().unwrap_or_default(),
-                                    dmn_value_to_string(&out.output_value),
-                                    nanobpm_gateway_rest::types::Nullable::Present(
-                                        rule.rule_id.clone(),
-                                    ),
-                                    nanobpm_gateway_rest::types::Nullable::Present(
-                                        rule.rule_index as i32,
-                                    ),
-                                )
-                            })
-                            .collect();
-                        models::MatchedDecisionRuleItem::new(
-                            rule.rule_id.clone(),
-                            rule.rule_index as i32,
-                            evaluated_outputs,
-                        )
-                    })
-                    .collect();
-                let evaluated_inputs = ed
-                    .evaluated_inputs
-                    .iter()
-                    .map(|inp| {
-                        models::EvaluatedDecisionInputItem::new(
-                            inp.input_id.clone(),
-                            inp.input_name.clone().unwrap_or_default(),
-                            dmn_value_to_string(&inp.input_value),
-                        )
-                    })
-                    .collect();
-                models::EvaluatedDecisionResult::new(
-                    ed.decision_id.clone(),
-                    ed.decision_name.clone(),
-                    ed.decision_version,
-                    dmn_decision_type_name(&ed.decision_type).to_string(),
-                    dmn_value_to_string(&ed.decision_output),
-                    tenant_id.clone(),
-                    matched_rules,
-                    evaluated_inputs,
-                    models::DecisionDefinitionKey(ed.decision_key.to_string()),
-                    nanobpmn_engine_core::dmn::decision_evaluation_instance_key(
-                        evaluation_key,
-                        i + 1,
-                    ),
-                )
-            })
-            .collect();
-
-        let (failed_id, failure_message) = match &failure {
-            Some(f) => (
-                nanobpm_gateway_rest::types::Nullable::Present(f.failed_decision_id.clone()),
-                nanobpm_gateway_rest::types::Nullable::Present(f.message.clone()),
-            ),
-            None => (
-                nanobpm_gateway_rest::types::Nullable::Null,
-                nanobpm_gateway_rest::types::Nullable::Null,
-            ),
-        };
-
-        // Zeebe reports the evaluation key as both `decisionEvaluationKey` and
-        // the deprecated `decisionInstanceKey`.
-        let result = models::EvaluateDecisionResult::new(
-            root_decision_id,
-            models::DecisionDefinitionKey(root_decision_key.to_string()),
+        // The REST shape comes from the ONE mapping shared with engine-wasm's
+        // `handle()` driver (#2163).
+        let Some(result) = nanobpmn_search::decision::evaluate_decision_result(
+            &event,
             decision_name,
             decision_version,
-            models::DecisionEvaluationKey(evaluation_key.to_string()),
-            models::DecisionInstanceKey(evaluation_key.to_string()),
-            decision_requirements_id,
-            models::DecisionRequirementsKey(decision_requirements_key.to_string()),
-            evaluated_decisions,
-            failed_id,
-            failure_message,
-            dmn_value_to_string(&decision_output),
             tenant_id,
-        );
+        ) else {
+            return Ok(failed(
+                500,
+                "EvaluateDecision journaled no identifiable evaluation".to_string(),
+            ));
+        };
         Ok(Resp::Status200_TheDecisionWasEvaluated(result))
     }
 
@@ -29202,18 +29108,6 @@ pub(crate) use nanobpmn_read_model::json_to_value;
 /// needs the identical encoding); re-exported here so the gateway's REST mapping
 /// keeps a single source of truth with the projection.
 pub(crate) use nanobpmn_read_model::value_to_json;
-
-/// Serialises a DMN [`Value`] into the JSON-document string the REST decision
-/// evaluation result carries in its `output`/`inputValue`/`outputValue` fields
-/// (Zeebe encodes these as JSON strings, e.g. `"hallo"`, `42`, `{"x":1}`).
-fn dmn_value_to_string(value: &Value) -> String {
-    serde_json::to_string(&value_to_json(value)).unwrap_or_else(|_| "null".to_string())
-}
-
-/// The Zeebe/Camunda REST name for a DMN decision logic type. Moved to the shared
-/// `nanobpmn-read-model` crate (used by the decision-instance projection) and
-/// re-exported here for the gateway's REST mapping.
-pub(crate) use nanobpmn_read_model::dmn_decision_type_name;
 
 /// The minted message key from a `CorrelateMessage`'s events: the heading
 /// [`Event::MessagePublished`] carries it. `None` when this node applied no
