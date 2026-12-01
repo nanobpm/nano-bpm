@@ -41,15 +41,25 @@ pub(crate) fn publish_decision(
     }
 }
 
+/// Whether a deferred start whose message expires at `deadline` is still
+/// live at `now`. The lock-release collector applies this lazily to each
+/// queued deadline in turn, stopping at the first live one, so it never
+/// copies the backlog; [`next_live_deferred`] is the slice form of the same
+/// scan, used by the tests and proofs.
+pub(crate) fn deferred_is_live(deadline: u64, now: u64) -> bool {
+    deadline > now
+}
+
 /// On a lock release: the index of the first deferred start (in publish
 /// order) whose message is still live at `now` (`deadline > now`), or `None`
 /// when every deferred start has expired. Every entry before the returned
 /// index (all of them on `None`) has expired and is dropped.
+#[cfg(any(test, kani))]
 pub(crate) fn next_live_deferred(deadlines: &[u64], now: u64) -> Option<usize> {
     let mut i = 0;
     while i < deadlines.len() {
         if let Some(&deadline) = deadlines.get(i) {
-            if deadline > now {
+            if deferred_is_live(deadline, now) {
                 return Some(i);
             }
         }

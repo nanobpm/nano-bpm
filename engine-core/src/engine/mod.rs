@@ -2220,7 +2220,7 @@ impl Engine {
     }
 
     /// The collector for one released lock: gathers the deferred queue's
-    /// deadlines, asks [`message_start_lock::next_live_deferred`] which entry
+    /// deadlines lazily, asks [`message_start_lock::deferred_is_live`] which entry
     /// starts, drops the expired ones before it and starts that one under a
     /// fresh lock.
     fn start_next_deferred_message_start(
@@ -2251,8 +2251,12 @@ impl Engine {
         if deferred.is_empty() {
             return;
         }
-        let deadlines: Vec<u64> = deferred.iter().map(|d| d.deadline).collect();
-        let next = message_start_lock::next_live_deferred(&deadlines, self.now);
+        // Scan lazily to the first live entry: no copy of the backlog, so
+        // draining N live starts costs O(1) per release, not O(N).
+        let now = self.now;
+        let next = deferred
+            .iter()
+            .position(|d| message_start_lock::deferred_is_live(d.deadline, now));
         let drop_until = next.unwrap_or(deferred.len());
         let removed: Vec<Key> = deferred
             .iter()
