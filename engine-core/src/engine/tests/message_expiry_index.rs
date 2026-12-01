@@ -5,6 +5,7 @@
 //! deferred start expiring from the middle of its queue (mixed TTLs) is
 //! removed in `O(log n)`, on the writer and on replay alike.
 use super::*;
+use crate::state::DeferredMessageStart;
 
 const MESSAGES: u64 = 2_000;
 const SWEEPS: u64 = 50;
@@ -173,9 +174,80 @@ fn mixed_ttl_deferred_starts_expire_from_the_middle_of_the_queue() {
             assert_eq!(replayed.state(), engine.state(), "replay at sweep {sweep}");
             let restored = Engine::from_snapshot(engine.snapshot());
             assert_eq!(restored.state(), engine.state(), "restore at sweep {sweep}");
+            #[cfg(feature = "serde")]
+            {
+                // Persisted shape: the queue stays a plain JSON sequence, and a
+                // JSON round-trip (index fields absent, slots renumbered over
+                // the middle-removal gaps) restores identical state; the
+                // remaining sweeps then run on the reloaded engine.
+                let json = serde_json::to_value(engine.snapshot()).unwrap();
+                let queue = &json["state"]["message_start_deferred"]["p"]["k"];
+                assert!(queue.is_array(), "deferred queue persists as a sequence");
+                assert_eq!(
+                    queue.as_array().unwrap().len() as u64,
+                    deferred_len(&engine)
+                );
+                let reloaded = Engine::from_snapshot(serde_json::from_value(json).unwrap());
+                assert_eq!(
+                    reloaded.state(),
+                    engine.state(),
+                    "JSON restore at sweep {sweep}"
+                );
+                assert_indexes_exact(&reloaded);
+                engine = reloaded;
+            }
         }
     }
     assert_eq!(deferred_len(&engine), 0);
     assert!(engine.state().deferred_starts_by_deadline.is_empty());
     assert!(engine.state().deferred_start_deadlines.is_empty());
+}
+
+/// The expiry indexes key each deferred start by its full
+/// `(process_id, correlation_key, message_key)` identity, not the message key
+/// alone: today one message name has one start subscription, but a message key
+/// shared by two queues must never let one entry overwrite or erase the
+/// other's index entry (the indexes would silently drift from the queues).
+#[test]
+fn deferred_start_indexes_key_on_the_full_queue_identity() {
+    let start = |key: Key, deadline: u64| DeferredMessageStart {
+        message_key: key,
+        message_name: "go".into(),
+        start_element_id: "ms".into(),
+        process_definition_key: 1,
+        variables: BTreeMap::new(),
+        business_id: None,
+        deadline,
+    };
+    let mut state = State::new();
+    state.push_deferred_start("p", "k", start(7, 1_000));
+    state.push_deferred_start("q", "k", start(7, 1_000));
+    state.push_deferred_start("p", "j", start(8, 2_000));
+    assert_eq!(state.deferred_start_deadlines.len(), 3);
+    assert_eq!(
+        state.expired_deferred_starts(1_000),
+        vec![("p".into(), "k".into(), 7), ("q".into(), "k".into(), 7)]
+    );
+    // Removing one queue's entry leaves the other's indexed.
+    assert!(state.remove_deferred_start("p", "k", 7).is_some());
+    assert_eq!(
+        state.expired_deferred_starts(1_000),
+        vec![("q".into(), "k".into(), 7)]
+    );
+    assert!(state.has_expired_deferred_start(1_000));
+    let mut rebuilt = state.clone();
+    rebuilt.rebuild_message_expiry_indexes();
+    assert_eq!(
+        rebuilt.deferred_starts_by_deadline,
+        state.deferred_starts_by_deadline
+    );
+    assert_eq!(
+        rebuilt.deferred_start_deadlines,
+        state.deferred_start_deadlines
+    );
+    assert!(state.remove_deferred_start("q", "k", 7).is_some());
+    assert!(!state.has_expired_deferred_start(1_000));
+    assert!(state.remove_deferred_start("p", "j", 8).is_some());
+    assert!(state.deferred_starts_by_deadline.is_empty());
+    assert!(state.deferred_start_deadlines.is_empty());
 }
