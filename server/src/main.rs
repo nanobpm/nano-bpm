@@ -60729,6 +60729,112 @@ mod subscription_placement_tests {
         );
     }
 
+    /// #2205 review: `includeProcessInstances` fails closed. A peer that cannot
+    /// be asked during the preflight makes BOTH handlers answer 503 before the
+    /// definition changes (a later plain request still reports the change), and
+    /// a peer lost after the preflight fails the instance collection with 503,
+    /// which the handlers map to 503 before any batch operation is created.
+    #[tokio::test]
+    async fn definition_suspension_include_instances_fails_closed_on_unreachable_peer() {
+        use apis::process_definition::ResumeProcessDefinitionsResponse as Resume;
+        use apis::process_definition::SuspendProcessDefinitionsResponse as Suspend;
+        let (n0, n1) = two_node_cluster().await;
+        n0.deploy_centralized(
+            vec![("work.bpmn".into(), SERVICE_THEN_CATCH_BPMN.into())],
+            "<default>".into(),
+        )
+        .await
+        .expect("deploy");
+        let suspend = |include: bool| {
+            let n1 = &n1;
+            async move {
+                let mut b = models::ProcessDefinitionSuspensionInstructionById::new(
+                    "work-then-wait".to_string(),
+                );
+                b.include_process_instances = Some(include);
+                n1.suspend_process_definitions_impl(
+                    &models::ProcessDefinitionSuspensionInstruction::ProcessDefinitionSuspensionInstructionById(b),
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let resume = |include: bool| {
+            let n1 = &n1;
+            async move {
+                let mut b = models::ProcessDefinitionResumptionInstructionById::new(
+                    "work-then-wait".to_string(),
+                );
+                b.include_process_instances = Some(include);
+                n1.resume_process_definitions_impl(
+                    &models::ProcessDefinitionResumptionInstruction::ProcessDefinitionResumptionInstructionById(b),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Preflight failure on suspend: 503, definition untouched.
+        n1.peers.fail_node(0).await;
+        match suspend(true).await {
+            Suspend::Status503_TheServiceIsCurrentlyUnavailable(_) => {}
+            other => panic!("expected 503 suspension, got {other:?}"),
+        }
+        n1.peers.heal_node(0).await;
+        let def_key = match suspend(false).await {
+            Suspend::Status200_TheSuspensionRequestWasAccepted(r) => {
+                assert_eq!(
+                    r.process_definitions[0].outcome, "SUSPENDED",
+                    "the failed includeProcessInstances request must not have suspended it"
+                );
+                assert!(matches!(r.batch_operation_key, types::Nullable::Null));
+                r.process_definitions[0]
+                    .process_definition_key
+                    .0
+                    .parse::<u64>()
+                    .expect("key")
+            }
+            other => panic!("expected 200 suspension, got {other:?}"),
+        };
+
+        // Preflight failure on resume: 503, definition stays suspended.
+        n1.peers.fail_node(0).await;
+        match resume(true).await {
+            Resume::Status503_TheServiceIsCurrentlyUnavailable(_) => {}
+            other => panic!("expected 503 resumption, got {other:?}"),
+        }
+        n1.peers.heal_node(0).await;
+        match resume(false).await {
+            Resume::Status200_TheResumptionRequestWasAccepted(r) => assert_eq!(
+                r.process_definitions[0].outcome, "RESUMED",
+                "the failed includeProcessInstances request must not have resumed it"
+            ),
+            other => panic!("expected 200 resumption, got {other:?}"),
+        }
+
+        // A peer lost after the preflight fails the collection (no partial
+        // item list, so no batch operation), for both directions.
+        n1.peers.fail_node(0).await;
+        let outcomes = [DefinitionSuspensionOutcome {
+            process_definition_key: def_key,
+            version: 1,
+            changed: true,
+        }];
+        for from in [
+            ProcessInstanceState::Active,
+            ProcessInstanceState::Suspended,
+        ] {
+            match n1
+                .definition_suspension_instance_items(&outcomes, from)
+                .await
+            {
+                Err((503, _)) => {}
+                other => panic!("expected a 503 collection failure, got {other:?}"),
+            }
+        }
+        drop(n0);
+    }
+
     /// #2168 review: a forwarded broadcast must never block the peer link or
     /// wait on itself across nodes. Two non-Raft nodes each hold instances
     /// whose signal catch advances to a message catch subscribed on the OTHER
