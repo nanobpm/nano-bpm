@@ -3010,7 +3010,7 @@ impl MessageBuffering {
             message_id: id.clone(),
             message_key,
             remaining_ttl: self.resume_ttl(remaining_ttl).unwrap_or(0),
-            deadline: deadline.or(self.deadline).unwrap_or(0),
+            deadline: deadline.or(self.deadline),
         })
     }
 
@@ -12278,15 +12278,15 @@ impl ServerImpl {
         // The original publication's remaining window when this is a resumed
         // retry: partition 0 is then sent THAT TTL, never the retry's, so the
         // resumed delivery cannot outlive the original (#1943 review).
-        let mut resume_remaining: Option<(u64, u64)> = None;
+        let mut resume_remaining: Option<(u64, Option<u64>)> = None;
         let resume_or_reject =
-            |existing: u64, remaining: u64, deadline: u64| -> Result<u64, CorrelateError> {
+            |existing: u64, remaining: u64, deadline: Option<u64>| -> Result<u64, CorrelateError> {
                 match buffering.already_exists_with_key(
                     &name,
                     &correlation_key,
                     existing,
                     Some(remaining),
-                    Some(deadline),
+                    deadline,
                 ) {
                     Some(error) if hash_partition == 0 => Err(CorrelateError::Engine(error)),
                     _ => Ok(existing),
@@ -12453,7 +12453,7 @@ impl ServerImpl {
         // From here on only partition 0 can still be owed on a resumed retry:
         // send it the original's remaining window (#1943 review).
         let buffering = match resume_remaining {
-            Some((remaining, deadline)) => buffering.resumed(Some(remaining), Some(deadline)),
+            Some((remaining, deadline)) => buffering.resumed(Some(remaining), deadline),
             None => buffering,
         };
         // The local apply is scoped to the partitions not yet completed, so a
@@ -38651,7 +38651,7 @@ mod clustered_startup_tests {
             message_id: "m-1".into(),
             message_key: 7,
             remaining_ttl: 500,
-            deadline: 1_500,
+            deadline: Some(1_500),
         }
         .to_string();
         let Some(EngineError::MessageAlreadyExists {
@@ -38663,10 +38663,40 @@ mod clustered_startup_tests {
         else {
             panic!("a rendered ALREADY_EXISTS round-trips");
         };
-        assert_eq!((message_key, remaining_ttl, deadline), (7, 500, 1_500));
-        let resumed = buffering.resumed(Some(remaining_ttl), Some(deadline));
+        assert_eq!(
+            (message_key, remaining_ttl, deadline),
+            (7, 500, Some(1_500))
+        );
+        let resumed = buffering.resumed(Some(remaining_ttl), deadline);
         assert_eq!(resumed.time_to_live, Some(500));
         assert_eq!(resumed.deadline, Some(1_500));
+    }
+
+    /// #1943 adversarial review: when neither the peer's rejection nor this
+    /// publication knows the deadline, the rebuilt ALREADY_EXISTS keeps it
+    /// unknown (`None`) through a render/parse round trip, never "expires at
+    /// 0" — which a re-parsing node would treat as already expired and drop.
+    #[test]
+    fn already_exists_with_unknown_deadline_never_reads_as_expired() {
+        let buffering = MessageBuffering {
+            time_to_live: Some(60_000),
+            message_id: Some("m-1".into()),
+            deadline: None,
+        };
+        let rebuilt = buffering
+            .already_exists_with_key("m", "k", 7, Some(500), None)
+            .expect("a message_id publication rebuilds ALREADY_EXISTS");
+        let text = rebuilt.to_string();
+        let Some(EngineError::MessageAlreadyExists { deadline, .. }) =
+            buffering.already_exists("m", "k", &text)
+        else {
+            panic!("a rendered ALREADY_EXISTS round-trips");
+        };
+        assert_eq!(deadline, None);
+        assert_eq!(
+            nanobpmn_engine_core::message_already_exists_deadline(&text),
+            None
+        );
     }
 
     /// #1943 review: a retry through ANOTHER gateway (one holding no

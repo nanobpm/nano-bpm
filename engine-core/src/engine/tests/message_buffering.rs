@@ -4103,7 +4103,7 @@ fn duplicate_message_id_rejection_carries_the_absolute_deadline() {
     assert!(matches!(
         err,
         EngineError::MessageAlreadyExists {
-            deadline: 2_000,
+            deadline: Some(2_000),
             remaining_ttl: 500,
             ..
         }
@@ -4119,4 +4119,27 @@ fn duplicate_message_id_rejection_carries_the_absolute_deadline() {
         crate::message_already_exists_deadline("anything else"),
         None
     );
+}
+
+/// An ALREADY_EXISTS whose deadline is unknown (a peer on an older build did
+/// not report it) must round-trip as `None`, never as "expires at 0" — which a
+/// re-parsing host would read as an already-expired publication and silently
+/// drop the resumed delivery (#1943 adversarial review).
+#[test]
+fn already_exists_unknown_deadline_round_trips_as_none() {
+    let err = EngineError::MessageAlreadyExists {
+        message_name: "payment-received".into(),
+        correlation_key: "o-1".into(),
+        message_id: "m-1".into(),
+        message_key: 42,
+        remaining_ttl: 500,
+        deadline: None,
+    };
+    let text = err.to_string();
+    assert_eq!(crate::message_already_exists_deadline(&text), None);
+    assert_eq!(
+        crate::message_already_exists_remaining_ttl(&text),
+        Some(500)
+    );
+    assert_eq!(crate::message_already_exists_key(&text), Some(42));
 }

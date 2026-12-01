@@ -5591,7 +5591,7 @@ impl Engine {
                                 // a resumed delivery must never outlive it
                                 // (#1943 review).
                                 remaining_ttl: existing.deadline.saturating_sub(now),
-                                deadline: existing.deadline,
+                                deadline: Some(existing.deadline),
                             });
                         }
                     }
@@ -5620,7 +5620,7 @@ impl Engine {
                                 message_id: id.to_string(),
                                 message_key: key,
                                 remaining_ttl: deadline.saturating_sub(now),
-                                deadline,
+                                deadline: Some(deadline),
                             });
                         }
                     }
@@ -21894,8 +21894,11 @@ pub enum EngineError {
         /// The existing publication's absolute expiry (engine clock, ms)
         /// (#1943 review): a host resuming its partition-0 delivery carries it
         /// on the delivery command, so a delayed delivery is still checked
-        /// against the original window when it applies.
-        deadline: u64,
+        /// against the original window when it applies. `None` when unknown
+        /// (a peer on an older build did not report it): the rendered message
+        /// then omits the segment, so "unknown" never reads back as
+        /// "expired at 0".
+        deadline: Option<u64>,
     },
     /// `CorrelateMessage` retried a `message_id` that is still buffered for the
     /// same message name and correlation key, but with a different `field`
@@ -22504,10 +22507,16 @@ impl std::fmt::Display for EngineError {
                 message_key,
                 remaining_ttl,
                 deadline,
-            } => write!(
-                f,
-                "a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published{MESSAGE_DEADLINE_MARKER}{deadline}{MESSAGE_REMAINING_TTL_MARKER}{remaining_ttl}ms{MESSAGE_KEY_MARKER}{message_key})"
-            ),
+            } => {
+                write!(
+                    f,
+                    "a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published"
+                )?;
+                if let Some(deadline) = deadline {
+                    write!(f, "{MESSAGE_DEADLINE_MARKER}{deadline}")?;
+                }
+                write!(f, "{MESSAGE_REMAINING_TTL_MARKER}{remaining_ttl}ms{MESSAGE_KEY_MARKER}{message_key})")
+            }
             EngineError::MessageRetryMismatch {
                 message_name,
                 correlation_key,
