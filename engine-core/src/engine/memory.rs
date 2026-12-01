@@ -103,6 +103,8 @@ impl Engine {
         snapshot.state.deferred_jobs = deferred.into_iter().collect();
         // The parent -> children index (#1827) is serde-skipped too.
         snapshot.state.rebuild_children_index();
+        // And the retained-release parent index (#2118).
+        snapshot.state.rebuild_pending_call_release_index();
         // So is the buffered messageId index (#1874).
         snapshot.state.rebuild_buffered_message_id_index();
         // And the deferred-start expiry index (#2204).
@@ -978,9 +980,16 @@ impl Engine {
         // child finishes (a parent of a *cold* child is paged back in with
         // the child by the host: see the journal's ancestor rehydration).
         for parent in self.state.children_by_parent.keys() {
-            if self.has_live_resident_child(*parent) {
+            // Retained releases are pinned in one pass below.
+            if self.has_live_or_awaiting_resident_child(*parent) {
                 pinned.insert(*parent);
             }
+        }
+        // #2118: a retained, unconsumed release pins its parent even after
+        // the completed child shell is evicted (no `children_by_parent`
+        // entry is left to visit above), matching `snapshot_instance`.
+        for release in self.state.pending_call_releases.values() {
+            pinned.insert(release.parent_instance_key);
         }
         if !self.state.event_gateway_runtime_latched {
             for (key, instance) in &self.state.instances {

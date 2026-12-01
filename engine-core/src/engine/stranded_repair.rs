@@ -89,16 +89,14 @@ impl Engine {
             // the parent's stale values instead of the child's. Fail
             // closed; the healthy path (and the end-event replay,
             // where the child still holds its variables) is unaffected.
-            //
-            // Only past the upgrade boundary entry: before it, the previous
-            // release's semantics apply, so a retained pre-boundary log
-            // replays to exactly the state that release produced.
-            let boundary = self.state.stranded_repair_boundary;
+            // #2118: unless the child's output was retained durably
+            // (`CallReleaseOutputsRetained`) — then the release replays it.
             facts.parent_call_owns_work = self.element_owns_pending_work(parent, call_eik)
                 || self.state.instances.get(&parent).is_some_and(|p| {
                     p.active.get(&call_eik).is_some_and(|id| {
                         self.has_execution_listeners(parent, id)
-                            || (boundary && self.call_consumes_child_output(parent, id))
+                            || (self.call_consumes_child_output(parent, id)
+                                && !self.state.pending_call_releases.contains_key(&call_eik))
                     })
                 });
         }
@@ -121,6 +119,56 @@ impl Engine {
         stranded_completion::decide(facts) == Repair::ReleaseParent
     }
 
+    /// The parent release a legacy-shaped recovery entry naming the completed
+    /// child `child_key` stands for (#2118): a pure function of replicated
+    /// journal state. The `(parent, call activity)` pair and the released
+    /// output come ONLY from the child's durably retained release record
+    /// (`CallReleaseOutputsRetained`, written at every child completion whose
+    /// parent is parked on its call activity), never from whether the child
+    /// or the parent shell happens to be cached on this replica. A child
+    /// with no record — cancelled, never completed, or already released —
+    /// yields no repair on every replica alike.
+    ///
+    /// `by_child` is a lazily built `child instance key -> call activity`
+    /// view of the retained releases, shared across one entry's keys, so an
+    /// entry naming `N` children costs `O(R + N log R)` rather than a linear
+    /// scan of all `R` releases per child.
+    pub(super) fn legacy_call_release_step(
+        &self,
+        child_key: Key,
+        by_child: &mut Option<std::collections::BTreeMap<Key, Key>>,
+    ) -> Option<Step> {
+        let index = by_child.get_or_insert_with(|| {
+            self.state
+                .pending_call_releases
+                .iter()
+                .map(|(eik, r)| (r.child_instance_key, *eik))
+                .collect()
+        });
+        let call_eik = *index.get(&child_key)?;
+        let record = self.state.pending_call_releases.get(&call_eik)?;
+        if record.child_instance_key != child_key {
+            return None;
+        }
+        let parent = record.parent_instance_key;
+        if !self.parent_call_release_allowed(parent, call_eik) {
+            return None;
+        }
+        let element_id = self
+            .state
+            .instances
+            .get(&parent)?
+            .active
+            .get(&call_eik)?
+            .clone();
+        Some(Step::CompleteCallActivity {
+            instance_key: parent,
+            element_instance_key: call_eik,
+            element_id,
+            child_variables: record.variables.clone(),
+        })
+    }
+
     /// Whether the stranded-completion safety net would repair `instance_key`
     /// (#2145: such an instance is kept resident by eviction and cold spill).
     pub(super) fn is_stranded(&self, instance_key: Key) -> bool {
@@ -133,7 +181,7 @@ impl Engine {
     /// (ADR 0012), so a release replayed later would silently lose that
     /// output — the parent would continue with the values the child should
     /// have REPLACED (#2145). Unknown definitions count as consuming.
-    fn call_consumes_child_output(&self, instance_key: Key, element_id: &str) -> bool {
+    pub(super) fn call_consumes_child_output(&self, instance_key: Key, element_id: &str) -> bool {
         self.process_of_instance(instance_key)
             .and_then(|p| p.element(element_id))
             .is_none_or(|e| match &e.kind {
@@ -271,11 +319,6 @@ impl Engine {
     /// or `None` when nothing is stranded. A lost release is named by its
     /// PARENT's call activity, so a follower whose cache no longer holds the
     /// completed child still applies the same release.
-    ///
-    /// Until the upgrade boundary is in the log, the decision is the boundary
-    /// itself ([`crate::Command::MarkStrandedRepairBoundary`]): the repair is
-    /// proposed only after every replica has switched semantics at that one
-    /// log index.
     pub fn stranded_completion_command(&self) -> Option<crate::Command> {
         let mut instance_keys = Vec::new();
         let mut call_releases = Vec::new();
@@ -293,13 +336,17 @@ impl Engine {
                 }
             }
         }
+        // #2118: a retained release is named by its parent's call activity,
+        // so it is found even when the completed child's shell is gone.
+        for (call_eik, record) in &self.state.pending_call_releases {
+            if self.parent_call_release_allowed(record.parent_instance_key, *call_eik) {
+                call_releases.push((record.parent_instance_key, *call_eik));
+            }
+        }
         call_releases.sort_unstable();
         call_releases.dedup();
         if instance_keys.is_empty() && call_releases.is_empty() {
             return None;
-        }
-        if !self.state.stranded_repair_boundary {
-            return Some(crate::Command::MarkStrandedRepairBoundary);
         }
         Some(crate::Command::RecoverStrandedCompletions {
             instance_keys,
@@ -324,9 +371,11 @@ impl Engine {
         // Calls already released by a legacy-shaped key, so a mixed entry
         // never queues the same release twice.
         let mut released: Vec<(Key, Key)> = Vec::new();
+        // Built on the first evicted legacy key only (#2118).
+        let mut legacy_by_child = None;
         for key in keys {
             match self.stranded_completion_repair(key) {
-                Repair::None => {}
+                Repair::None | Repair::ReleaseParent => {}
                 Repair::CompleteEndEvents => {
                     if let Some(instance) = self.state.instances.get(&key) {
                         for (eik, element_id) in &instance.active {
@@ -337,38 +386,34 @@ impl Engine {
                             });
                         }
                     }
+                    continue;
                 }
                 Repair::CompleteInstance => {
                     if let Some(step) = self.finish_instance(key, log) {
                         queue.push_back(step);
                     }
-                }
-                // Legacy entry shape (#2145 replay compatibility): a log
-                // entry written by the previous release names a completed
-                // child in `instance_keys` to mean "release its parent".
-                // Current leaders never do — they put releases in
-                // `call_releases` — but an old journal or a not-yet-upgraded
-                // leader's entry must apply exactly as the previous release
-                // applied it.
-                Repair::ReleaseParent => {
-                    if let Some(step) = self.call_activity_completion_step(key) {
-                        if let Step::CompleteCallActivity {
-                            instance_key,
-                            element_instance_key,
-                            ..
-                        } = &step
-                        {
-                            released.push((*instance_key, *element_instance_key));
-                        }
-                        queue.push_back(step);
-                    }
+                    continue;
                 }
             }
-        }
-        // Before the upgrade boundary the previous release ignored
-        // `call_releases` (it never wrote them); apply exactly as it did.
-        if !self.state.stranded_repair_boundary {
-            return;
+            // Legacy entry shape (#2145 replay compatibility): a log entry
+            // written by the previous release names a completed child in
+            // `instance_keys` to mean "release its parent". Current leaders
+            // never do — they put releases in `call_releases` — but an old
+            // journal or a not-yet-upgraded leader's entry must apply exactly
+            // as the previous release applied it, and identically on every
+            // replica whether or not the completed child is still cached
+            // (#2118): the release is resolved from replicated state only.
+            if let Some(step) = self.legacy_call_release_step(key, &mut legacy_by_child) {
+                if let Step::CompleteCallActivity {
+                    instance_key,
+                    element_instance_key,
+                    ..
+                } = &step
+                {
+                    released.push((*instance_key, *element_instance_key));
+                }
+                queue.push_back(step);
+            }
         }
         let mut releases = call_releases.to_vec();
         releases.sort_unstable();
@@ -389,13 +434,20 @@ impl Engine {
             else {
                 continue;
             };
-            // The call consumes no child output (checked above), so the
-            // release needs none of the completed child's variables.
+            // Either the call consumes no child output (checked above), or
+            // the child's output was retained durably (#2118): release with it.
+            let child_variables = self
+                .state
+                .pending_call_releases
+                .get(&call_eik)
+                .filter(|r| r.parent_instance_key == parent)
+                .map(|r| r.variables.clone())
+                .unwrap_or_default();
             queue.push_back(Step::CompleteCallActivity {
                 instance_key: parent,
                 element_instance_key: call_eik,
                 element_id,
-                child_variables: Default::default(),
+                child_variables,
             });
         }
     }

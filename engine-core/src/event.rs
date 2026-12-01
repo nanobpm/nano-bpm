@@ -1906,13 +1906,46 @@ pub enum Event {
     /// the same log index, a snapshot carries it and a journal replay restores
     /// it. Additive variant (old journals never contain it).
     LenientCompletionSet { lenient: bool },
-    /// The stranded-repair upgrade boundary was crossed (#2145) by a
-    /// replicated [`crate::Command::MarkStrandedRepairBoundary`]. From this
-    /// record on, `RecoverStrandedCompletions` applies the leader-decided
-    /// semantics; before it, the previous release's. Engine state: a snapshot
-    /// carries it and a journal replay restores it at the same position.
+    /// A completing call-activity child's output was retained for its
+    /// parent's release (#2118). Written just before the child's
+    /// `ProcessInstanceCompleted` (which drops the child's variables, ADR
+    /// 0012), whenever the parent is parked on its call activity. The
+    /// variables are always the child's complete variable map, even when the
+    /// call disables propagation and has no output mappings: a later
+    /// migration can change the parked call so that it consumes that output,
+    /// and the release must then see the child's real values. The record is the
+    /// durable, replicated source a lost release is replayed from: it
+    /// survives the child's eviction and every replica holds it at the same
+    /// log index. It is consumed when the call-activity element instance
+    /// completes or terminates, when the ad-hoc tool bridge seeds the call
+    /// scope from it (`CallReleaseStarted`), or when the parent reaches a
+    /// terminal state.
     /// Additive variant (old journals never contain it).
-    StrandedRepairBoundaryMarked,
+    CallReleaseOutputsRetained {
+        /// The calling (parent) process instance.
+        instance_key: Key,
+        /// The parent's call-activity element instance awaiting release.
+        call_element_instance_key: Key,
+        /// The completing child process instance.
+        child_instance_key: Key,
+        /// The child's variables at completion.
+        variables: BTreeMap<String, Value>,
+    },
+    /// The release of a retained call-activity output began writing into the
+    /// parent (#2118): the ad-hoc call-activity tool bridge is about to seed
+    /// the call activity's own scope. From here the release is in progress,
+    /// not lost, so this record consumes the retained
+    /// [`Event::CallReleaseOutputsRetained`] and a journal cut after it fails
+    /// closed instead of re-running the bridge over the seeded scope. A
+    /// release-specific marker, so an ordinary local variable write to the
+    /// call scope never drops the retained output. Additive variant (old
+    /// journals never contain it).
+    CallReleaseStarted {
+        /// The calling (parent) process instance.
+        instance_key: Key,
+        /// The parent's call-activity element instance being released.
+        call_element_instance_key: Key,
+    },
     RaftEntryApplied {
         index: u64,
         raft_state: String,
@@ -2656,6 +2689,8 @@ impl Event {
         match self {
             Event::ProcessInstanceCreated { instance_key, .. }
             | Event::CalledProcessSeeded { instance_key, .. }
+            | Event::CallReleaseOutputsRetained { instance_key, .. }
+            | Event::CallReleaseStarted { instance_key, .. }
             | Event::VariablesUpdated { instance_key, .. }
             | Event::ScopedVariablesUpdated { instance_key, .. }
             | Event::VariableScopeCreated { instance_key, .. }
@@ -2783,7 +2818,6 @@ impl Event {
             | Event::ProcessStartTimerFired { .. }
             | Event::RaftEntryApplied { .. }
             | Event::LenientCompletionSet { .. }
-            | Event::StrandedRepairBoundaryMarked
             | Event::RoutedDeliveryRecorded { .. }
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }
@@ -3066,6 +3100,15 @@ impl Event {
             Event::CalledProcessSeeded {
                 child_instance_key, ..
             } => m = m.max(*child_instance_key),
+            Event::CallReleaseOutputsRetained {
+                call_element_instance_key,
+                child_instance_key,
+                ..
+            } => m = m.max(*call_element_instance_key).max(*child_instance_key),
+            Event::CallReleaseStarted {
+                call_element_instance_key,
+                ..
+            } => m = m.max(*call_element_instance_key),
             Event::ProcessDeployed {
                 deployment_key,
                 process_definition_key,
@@ -3783,7 +3826,7 @@ pub fn decode_record_json(line: &str) -> Result<Record, EventDecodeError> {
             // keep only the last) so each `event` occurrence is classified.
             return match top_level_members(line) {
                 // Not an object. A unit variant's bare form is a complete JSON
-                // string (`"StrandedRepairBoundaryMarked"`), so the bare-event
+                // string (e.g. `"SomeUnitVariant"`), so the bare-event
                 // decoder classifies exactly that shape: a known unit variant
                 // decodes, an unknown one is the typed fail-closed
                 // `UnknownVariant`. Anything else (a torn tail, including a torn

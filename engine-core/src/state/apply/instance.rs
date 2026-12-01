@@ -837,6 +837,10 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
 
         Event::ProcessInstanceTerminated { instance_key } => {
             state.note_terminated(*instance_key);
+            // #2118: a cancelled child's retained output must never release
+            // its parent (a cut after `CallReleaseOutputsRetained`, then a
+            // cancel). Keyed by child, so it holds with the shell evicted.
+            state.remove_pending_call_release_of_child(*instance_key);
             let terminal_pid = non_terminal_process_id(state, instance_key);
             // Close any incident still active on the instance: with the instance
             // gone the parked tokens are gone too, so `hasIncident` must clear.

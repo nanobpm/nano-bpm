@@ -23850,10 +23850,7 @@ impl ServerImpl {
     /// sent an ack-paced remote buffered delivery (its snapshot carries the
     /// in-flight `awaiting_ack` state a legacy peer would drop), and
     /// `message-correlation-ack-v2` (#2037) once any hosted partition has
-    /// recorded the v2 latch (its log then carries v2 ack output), and
-    /// `stranded-completion-recovery-v2` (#2145) once any hosted partition is
-    /// past the stranded-repair boundary (sticky across compaction/restart,
-    /// so a v1 peer can never receive a post-boundary snapshot).
+    /// recorded the v2 latch (its log then carries v2 ack output).
     ///
     /// `None` = UNKNOWN: some partition's engine actor is dead or did not answer
     /// within [`ENGINE_HEALTH_PROBE_BOUND`]. The probe is bounded and uses
@@ -23868,7 +23865,6 @@ impl ServerImpl {
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
             FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC,
-            FEATURE_STRANDED_COMPLETION_RECOVERY_V2 as SR2,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
@@ -23877,7 +23873,7 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 7] = [LC, CV, MB, MCA, EGR, MCA2, SR2];
+        const FEATURES: [&str; 6] = [LC, CV, MB, MCA, EGR, MCA2];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
@@ -23905,7 +23901,6 @@ impl ServerImpl {
                         engine.message_correlation_ack_required(),
                         engine.event_gateway_runtime_latched(),
                         engine.message_correlation_ack_v2_required(),
-                        engine.stranded_repair_boundary_required(),
                     ]
                 }),
             )
@@ -25226,22 +25221,11 @@ impl ServerImpl {
 
         let mut produced = false;
         let mut routable: Vec<Event> = Vec::new();
-        // Rolling-upgrade gate (#2087): only once every peer decodes the
-        // replay command; until then the scan simply retries next interval.
-        // This gates only WHEN the leader proposes. Which semantics a replica
-        // applies is decided by the log alone: the leader's first proposal is
-        // the single `MarkStrandedRepairBoundary` entry, and its repair
-        // follows on the next sweep. Apply never consults capabilities or
-        // replica-local residency (#2145).
+        // No capability gate: the repair ships inside the v0.16.0 upgrade
+        // boundary (quiesced all-nodes upgrade), so every member decodes it.
+        // Apply never consults capabilities or replica-local residency
+        // (#2145).
         if let Some(stranded) = stranded
-            && self
-                .peers
-                .all_peers_support(
-                    // #2145: the boundary entry and the leader-decided shape
-                    // (`call_releases`) need v2 to decode and apply.
-                    nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY_V2,
-                )
-                .await
             && let Ok(resp) = part.propose_result(stranded, now).await
             && resp.error.is_none()
             && !resp.events.is_empty()
@@ -36326,33 +36310,6 @@ mod clustered_startup_tests {
         );
         assert!(
             journal.engine().message_correlation_ack_v2_required(),
-            "precondition"
-        );
-        let topology = cluster::Topology {
-            node_id: 0,
-            peers: vec![
-                "http://127.0.0.1:1".to_string(),
-                "http://127.0.0.1:2".to_string(),
-            ],
-            num_partitions: 1,
-            replication_factor: 2,
-        };
-        let server = build_server_in_memory(vec![journal], topology);
-        assert!(!server.peers.requires_feature(F), "precondition");
-        let _transport = server.raft_transport_for_start().await;
-        assert!(server.peers.requires_feature(F));
-        assert_eq!(server.required_cluster_features().await, Some(vec![F]));
-    }
-
-    /// #2145 review finding: once the stranded-repair boundary is compacted
-    /// into a snapshot, the AppendEntries-derived requirement is gone; the
-    /// recovered state must still refuse v1-only peers after restart.
-    #[tokio::test]
-    async fn raft_start_requires_stranded_repair_v2_from_recovered_state() {
-        use nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY_V2 as F;
-        let journal = Journal::in_memory_from_events(0, vec![Event::StrandedRepairBoundaryMarked]);
-        assert!(
-            journal.engine().stranded_repair_boundary_required(),
             "precondition"
         );
         let topology = cluster::Topology {

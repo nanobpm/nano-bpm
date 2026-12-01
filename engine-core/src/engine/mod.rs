@@ -1116,14 +1116,6 @@ impl Engine {
         self.state.message_correlation_ack_v2_latched
     }
 
-    /// Whether this partition's retained log/snapshot is past the
-    /// stranded-repair upgrade boundary (#2145): its state then depends on
-    /// `stranded-completion-recovery-v2` semantics. One-way, and survives
-    /// compaction because it lives in the snapshotted state.
-    pub fn stranded_repair_boundary_required(&self) -> bool {
-        self.state.stranded_repair_boundary
-    }
-
     /// The worker a terminal job event attributes (#963): the replicated
     /// command's stamp when present (authoritative on every replica, including
     /// a "resolved absent" `worker: None`), else the live job's attribution for
@@ -8015,12 +8007,6 @@ impl Engine {
                 // strand a leader-local activation it never saw.
                 if lenient {
                     self.emit(&mut log, Event::LenientCompletionSet { lenient });
-                }
-            }
-            Command::MarkStrandedRepairBoundary => {
-                // One-way and idempotent (#2145): the boundary is crossed once.
-                if !self.state.stranded_repair_boundary {
-                    self.emit(&mut log, Event::StrandedRepairBoundaryMarked);
                 }
             }
         }
@@ -18704,6 +18690,8 @@ impl Engine {
             // job's `IncidentResolved` cannot resurrect the just-cancelled job
             // (the reducer only re-pools a still-`Failed` job).
             events.extend(self.resolve_instance_incidents(instance_key));
+            // #2118: retain the child's output for its parent's release.
+            events.extend(self.call_release_retained_event(instance_key));
             events.push(Event::ProcessInstanceCompleted { instance_key });
             return (events, release_parent.into_iter().collect());
         }
@@ -20261,9 +20249,15 @@ impl Engine {
         // Captured before `ProcessInstanceCompleted` drops the child's
         // variables so the call activity's output mappings still see them.
         let step = self.call_activity_completion_step(instance_key);
+        // #2118: retain the child's output durably until the parent consumes
+        // it, so a release lost after the completion is replayed with it.
+        let retained = self.call_release_retained_event(instance_key);
         // The process scope completes: disarm its event sub-process
         // start-event triggers (#1555).
         for event in self.disarm_event_subprocess_events(instance_key, 0) {
+            self.emit(log, event);
+        }
+        if let Some(event) = retained {
             self.emit(log, event);
         }
         self.emit(log, Event::ProcessInstanceCompleted { instance_key });
@@ -20526,6 +20520,20 @@ impl Engine {
         let mut seed = child_variables.clone();
         seed.extend(output_updates.clone());
         let mut events = Vec::new();
+        // #2118: mark the retained release as in progress before the seed, so
+        // a journal cut past this point fails closed (see
+        // `Event::CallReleaseStarted`).
+        if self
+            .state
+            .pending_call_releases
+            .get(&child_eik)
+            .is_some_and(|r| r.parent_instance_key == instance_key)
+        {
+            events.push(Event::CallReleaseStarted {
+                instance_key,
+                call_element_instance_key: child_eik,
+            });
+        }
         if !seed.is_empty() {
             events.push(Event::ScopedVariablesUpdated {
                 instance_key,

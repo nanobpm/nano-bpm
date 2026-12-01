@@ -708,42 +708,41 @@ cluster that mixes the previous release and the current build.
 #### Stranded-completion repair during an upgrade
 
 The automatic repair of call-activity children stuck at their end event
-(`stranded-completion-recovery-v2`, #2087 and #2145) is safe to roll:
+(#2087, #2145 and #2118) is part of the single v0.16.0 upgrade boundary:
 
-- **Mixed versions.** The leader proposes the repair only once every member
-  advertises `stranded-completion-recovery-v2`; followers apply the leader's
-  decision rather than re-deriving it. A member that advertises only
-  `stranded-completion-recovery-v1` (the #2087 release) does not count, so a
-  cluster that mixes v1 and v2 binaries proposes no repair: the stuck
-  instances stay stuck on every replica until every member runs v2.
-- **One upgrade boundary, in the log.** The first thing an all-v2 leader
-  proposes is a single upgrade boundary entry (`MarkStrandedRepairBoundary`).
-  Every repair entry before it applies with the v1 meaning, and every entry
-  after it with the v2 meaning, on every replica, whichever binary applies
-  it and whenever that replica upgraded. A retained pre-boundary log,
-  replayed by a v2 binary, therefore rebuilds exactly the state the v1
-  release produced, and a follower that upgrades mid-log applies the same
-  events as the leader. The boundary is engine state: snapshots carry it and
-  journal replay restores it.
-- **Output vocabulary.** Apart from the one boundary record, the repair writes
+- **No rolling upgrade across it.** Upgrade every member to v0.16.0 at once
+  (a quiesced, all-nodes upgrade), never one node at a time. There is no
+  capability gate and no latch: a v0.16.0 member assumes every other member
+  runs v0.16.0, so an older binary never sees the repair command or its
+  events (`CallReleaseOutputsRetained`, `CallReleaseStarted`).
+- **Output vocabulary.** Apart from those two records, the repair writes
   only event types the previous release already reads (element and instance
   completion, variable updates, job creation). It leaves the same state,
   variables included, that a completion that was never lost would have left.
-  Exporters and read models need no change; they ignore the boundary record.
 - **Output is never silently replaced.** When the child is still resting on
   its end event, its variables are retained (also when an older binary evicted
   the instance to cold storage before the upgrade), and the repair releases
   the parent with the child's output, exactly as the lost completion would
-  have. When a child had already completed but never released its parent, the
-  child's variables are gone. If the call activity propagates child variables
-  or has output mappings, the repair then leaves the parent waiting on the
-  call activity rather than continuing it with stale values. Resolve such an
-  instance by hand.
+  have. Since #2118, every child whose parent is parked on its call activity
+  journals a release record (`CallReleaseOutputsRetained`, carrying its
+  output when the call propagates child variables or has output mappings)
+  just before it completes, and the repair derives the release from that
+  record alone, identically on every replica. If the release is then lost, the repair releases
+  the parent with that retained output, even on a replica that has already
+  evicted the completed child. A child that completed under an older binary
+  has no retained output and its variables are gone. For such a child, the
+  repair leaves the parent waiting on the call activity rather than
+  continuing it with stale values. Resolve such an instance by hand.
+- **Output-retention records.** The `CallReleaseOutputsRetained` and
+  `CallReleaseStarted` events are new in v0.16.0 and part of its upgrade
+  boundary (no rolling upgrade across it). Exporters and read models ignore
+  them. The child's variables
+  are projected from the child's own variable events.
 - **Replicas never diverge.** The partition leader decides the repair and
   writes that decision into the replicated log, naming a lost release by the
   parent's call activity. Every replica applies the logged decision; none
-  re-derives it from its own cache, so a replica whose older binary evicted or
-  spilled the evidence ends in exactly the same state as the leader.
+  re-derives it from its own cache, so a replica that evicted or spilled the
+  evidence ends in exactly the same state as the leader.
 - **Cache eviction.** A stranded instance, and a completed child still waiting
   to release its parent, are never evicted or spilled to cold storage, so
   every replica finds and repairs the same instances. This includes a

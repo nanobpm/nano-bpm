@@ -3385,15 +3385,52 @@ pub struct State {
     /// `serde(default)`: older snapshots load strict (`false`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub lenient_completion: bool,
-    /// Whether the stranded-repair upgrade boundary has been crossed (#2145).
-    /// Replicated engine state derived only from
-    /// [`crate::Event::StrandedRepairBoundaryMarked`], so every replica — and
-    /// every replay of a retained log — switches
-    /// `RecoverStrandedCompletions` to the leader-decided semantics at the
-    /// same log index, never on its binary version or cache contents.
-    /// `serde(default)`: older snapshots load `false` (pre-boundary).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub stranded_repair_boundary: bool,
+    /// Retained child outputs of call-activity releases not yet consumed
+    /// (#2118), keyed by the parent's call-activity element-instance key.
+    /// A **replicated** record derived only from
+    /// [`crate::Event::CallReleaseOutputsRetained`]; removed when that
+    /// element instance completes or terminates, when
+    /// [`crate::Event::CallReleaseStarted`] marks the ad-hoc tool bridge
+    /// seeding the call scope from it, or when the parent reaches a terminal
+    /// state. Lets the stranded-completion net release a parent with
+    /// the child's real output, independent of the completed child's shell.
+    /// Additive; omitted when empty.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub pending_call_releases: BTreeMap<Key, PendingCallRelease>,
+    /// Reverse index of parent process instance key → the call element
+    /// instance keys of its [`State::pending_call_releases`] (#2118). A
+    /// terminal parent drops its releases in `O(its releases)` rather than a
+    /// scan of every pending release. Derived only from
+    /// `pending_call_releases` and maintained by
+    /// [`State::insert_pending_call_release`] /
+    /// [`State::remove_pending_call_release`], their sole writers. In-memory
+    /// only: rebuilt by [`State::rebuild_pending_call_release_index`] on
+    /// snapshot restore, so every replica derives the same index.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub pending_call_releases_by_parent: BTreeMap<Key, std::collections::BTreeSet<Key>>,
+    /// Reverse index of completed child instance key → the call element
+    /// instance key of the [`State::pending_call_releases`] record holding its
+    /// output (#2118). A terminated child invalidates its record in
+    /// `O(log R)` without needing the child's (possibly evicted) shell.
+    /// Derived like [`State::pending_call_releases_by_parent`]; in-memory only.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub pending_call_releases_by_child: BTreeMap<Key, Key>,
+}
+
+/// One retained call-activity release (#2118): see
+/// [`State::pending_call_releases`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct PendingCallRelease {
+    /// The parent process instance parked on the call activity.
+    pub parent_instance_key: Key,
+    /// The completed child whose output this is.
+    pub child_instance_key: Key,
+    /// The child's variables at completion.
+    pub variables: BTreeMap<String, Value>,
 }
 
 /// Bound on [`State::recently_terminated`]. The window it must cover is one
@@ -3858,6 +3895,8 @@ impl State {
         self.recently_terminated.push_back(instance_key);
         // #1608: a terminal instance's pending loss report no longer matters.
         self.pending_orphan_supersedes.remove(&instance_key);
+        // #2118: a terminal parent consumes no retained release.
+        self.remove_pending_call_releases_of_parent(instance_key);
         self.fold_settlement_terminal(instance_key);
         if let Some(t) = self.variables_lost_quarantined.get_mut(&instance_key) {
             t.terminal = true;
@@ -4281,6 +4320,98 @@ impl State {
             if children.is_empty() {
                 self.children_by_parent.remove(&parent);
             }
+        }
+    }
+
+    /// Records a retained call release (#2118), keeping
+    /// [`State::pending_call_releases_by_parent`] in step.
+    pub fn insert_pending_call_release(&mut self, call_eik: Key, release: PendingCallRelease) {
+        self.remove_pending_call_release(call_eik);
+        self.pending_call_releases_by_parent
+            .entry(release.parent_instance_key)
+            .or_default()
+            .insert(call_eik);
+        self.pending_call_releases_by_child
+            .insert(release.child_instance_key, call_eik);
+        self.pending_call_releases.insert(call_eik, release);
+    }
+
+    /// Drops the retained call release of `call_eik` (#2118), keeping
+    /// [`State::pending_call_releases_by_parent`] in step.
+    pub fn remove_pending_call_release(&mut self, call_eik: Key) -> Option<PendingCallRelease> {
+        let release = self.pending_call_releases.remove(&call_eik)?;
+        if self
+            .pending_call_releases_by_child
+            .get(&release.child_instance_key)
+            == Some(&call_eik)
+        {
+            self.pending_call_releases_by_child
+                .remove(&release.child_instance_key);
+        }
+        if let Some(eiks) = self
+            .pending_call_releases_by_parent
+            .get_mut(&release.parent_instance_key)
+        {
+            eiks.remove(&call_eik);
+            if eiks.is_empty() {
+                self.pending_call_releases_by_parent
+                    .remove(&release.parent_instance_key);
+            }
+        }
+        Some(release)
+    }
+
+    /// Drops every retained call release owed to `parent` (#2118) in
+    /// `O(its releases)` through [`State::pending_call_releases_by_parent`].
+    /// Returns how many release records it visited (all of them its own).
+    pub fn remove_pending_call_releases_of_parent(&mut self, parent: Key) -> usize {
+        let mut visited = 0;
+        if let Some(eiks) = self.pending_call_releases_by_parent.remove(&parent) {
+            for eik in eiks {
+                visited += 1;
+                if let Some(release) = self.pending_call_releases.remove(&eik) {
+                    if self
+                        .pending_call_releases_by_child
+                        .get(&release.child_instance_key)
+                        == Some(&eik)
+                    {
+                        self.pending_call_releases_by_child
+                            .remove(&release.child_instance_key);
+                    }
+                }
+            }
+        }
+        visited
+    }
+
+    /// Drops the retained call release holding `child`'s output (#2118): a
+    /// cancelled child must never release its parent's call activity.
+    pub fn remove_pending_call_release_of_child(
+        &mut self,
+        child: Key,
+    ) -> Option<PendingCallRelease> {
+        let call_eik = *self.pending_call_releases_by_child.get(&child)?;
+        self.remove_pending_call_release(call_eik)
+    }
+
+    /// Whether `parent` has any retained, unconsumed call release (#2118).
+    pub fn has_pending_call_release_for_parent(&self, parent: Key) -> bool {
+        self.pending_call_releases_by_parent.contains_key(&parent)
+    }
+
+    /// Re-derives [`State::pending_call_releases_by_parent`] from
+    /// `pending_call_releases`. The index is serde-skipped, so a restored
+    /// snapshot carries it empty.
+    pub fn rebuild_pending_call_release_index(&mut self) {
+        self.pending_call_releases_by_parent.clear();
+        self.pending_call_releases_by_child.clear();
+        for (eik, release) in &self.pending_call_releases {
+            self.pending_call_releases_by_child
+                .insert(release.child_instance_key, *eik);
+            self.pending_call_releases_by_parent
+                .entry(release.parent_instance_key)
+                .or_default()
+                .insert(*eik);
         }
     }
 
@@ -5405,5 +5536,67 @@ mod routed_ledger_eviction_tests {
         let back = RoutedDeliveries::from(order);
         assert_eq!(back, l);
         assert_eq!(back.evictable_len(), 2);
+    }
+}
+
+#[cfg(test)]
+mod pending_call_release_index_tests {
+    use super::{Key, PendingCallRelease, State};
+
+    fn release(parent: Key, child: Key) -> PendingCallRelease {
+        PendingCallRelease {
+            parent_instance_key: parent,
+            child_instance_key: child,
+            variables: Default::default(),
+        }
+    }
+
+    fn rebuilt(state: &State) -> State {
+        let mut copy = state.clone();
+        copy.rebuild_pending_call_release_index();
+        copy
+    }
+
+    /// #2118: terminating a parent visits only its own pending releases, no
+    /// matter how many other parents' releases have accumulated.
+    #[test]
+    fn terminating_a_parent_visits_only_its_own_releases() {
+        const OTHERS: Key = 10_000;
+        let mut state = State::default();
+        for i in 0..OTHERS {
+            state.insert_pending_call_release(1_000_000 + i, release(i, 2_000_000 + i));
+        }
+        let parent = 5_000_000;
+        state.insert_pending_call_release(7_000_001, release(parent, 8_000_001));
+        state.insert_pending_call_release(7_000_002, release(parent, 8_000_002));
+        assert_eq!(state.remove_pending_call_releases_of_parent(parent), 2);
+        assert!(!state.has_pending_call_release_for_parent(parent));
+        assert_eq!(state.pending_call_releases.len(), OTHERS as usize);
+        // The terminal path goes through the index too.
+        state.note_terminated(3);
+        assert_eq!(state.pending_call_releases.len(), OTHERS as usize - 1);
+        assert!(!state.pending_call_releases.contains_key(&1_000_003));
+        assert_eq!(state, rebuilt(&state));
+    }
+
+    /// The index stays identical to its from-scratch derivation (the
+    /// snapshot-restore path) across every writer.
+    #[test]
+    fn index_matches_rebuild_across_writers() {
+        let mut state = State::default();
+        state.insert_pending_call_release(10, release(1, 100));
+        state.insert_pending_call_release(11, release(1, 101));
+        state.insert_pending_call_release(12, release(2, 102));
+        assert_eq!(state, rebuilt(&state));
+        // Re-inserting a key under a different parent moves it.
+        state.insert_pending_call_release(11, release(2, 103));
+        assert_eq!(state, rebuilt(&state));
+        assert!(state.remove_pending_call_release(10).is_some());
+        assert!(!state.has_pending_call_release_for_parent(1));
+        assert_eq!(state, rebuilt(&state));
+        assert!(state.remove_pending_call_release(10).is_none());
+        state.remove_pending_call_releases_of_parent(2);
+        assert!(state.pending_call_releases.is_empty());
+        assert!(state.pending_call_releases_by_parent.is_empty());
     }
 }
