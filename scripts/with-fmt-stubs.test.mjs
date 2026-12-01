@@ -65,3 +65,30 @@ test('re-entrant under an outer owner: inner run leaves the outer stubs for the 
     assert.deepEqual(stubsPresent(dir), []);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
+
+test('nested call under a wrapper leaves the stubs for the outer cleanup', () => {
+  const dir = freshRepo();
+  try {
+    const inner = join(dir, 'scripts', 'with-fmt-stubs.sh');
+    const r = run(dir, `"${inner}" true && for p in ${STUBS.join(' ')}; do [ -f "$p" ] || exit 7; done`);
+    assert.equal(r.status, 0, r.stderr);
+    assert.deepEqual(stubsPresent(dir), []);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('overlapping independent invocations never remove stubs the other still needs', async () => {
+  const dir = freshRepo();
+  try {
+    const { spawn } = await import('node:child_process');
+    const check = `for p in ${STUBS.join(' ')}; do [ -f "$p" ] || exit 7; done`;
+    const go = (cmd) => new Promise((res) => {
+      const c = spawn(join(dir, 'scripts', 'with-fmt-stubs.sh'), ['sh', '-c', cmd], { cwd: dir });
+      c.on('exit', (code) => res(code));
+    });
+    // The first finishes (and cleans up) while the second is still running.
+    const codes = await Promise.all([go(`${check}; sleep 0.3`), go(`sleep 0.1; ${check}; sleep 1; ${check}`)]);
+    assert.deepEqual(codes, [0, 0]);
+    assert.deepEqual(stubsPresent(dir), []);
+    assert.equal(existsSync(join(dir, '.git', 'fmt-stubs.lock')), false);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
