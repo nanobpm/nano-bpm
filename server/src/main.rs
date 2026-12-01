@@ -12061,6 +12061,7 @@ impl ServerImpl {
         let mut completed: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut pre_key: Option<u64> = None;
         let mut pre_instance: Option<u64> = None;
+        let mut owed_claim: Option<OwedClaim> = None;
         let owed_key: Option<OwedPublicationKey> = buffering
             .message_id
             .as_ref()
@@ -12122,16 +12123,16 @@ impl ServerImpl {
                 links.insert(w, link);
             }
             let node = writers[0];
-            if let Some((owed_key, _)) = owed_key
+            owed_claim = owed_key
                 .as_ref()
-                .and_then(|k| self.owed_publications.get(k))
-            {
+                .and_then(|k| self.owed_publications.take(k));
+            if let Some(claimed_key) = owed_claim.as_ref().and_then(OwedClaim::message_key) {
                 // A retry of a publication whose hash partition already
                 // committed (an earlier attempt answered a retryable error
                 // because a remote partition was not ready): do not re-apply
                 // the hash partition (its dedup would 409 and block the retry);
                 // deliver only what is still owed, under the same key.
-                pre_key = Some(owed_key);
+                pre_key = Some(claimed_key);
             } else if let Some(link) = links.get(&node) {
                 let res = link
                     .publish_message(
@@ -12278,6 +12279,10 @@ impl ServerImpl {
             // cannot commit the same partition twice and start duplicate
             // instances for one request (#1307).
             const PUBLISH_FANOUT_ATTEMPTS: usize = 8;
+            // Partitions whose send's outcome is unknown (may have committed):
+            // never recorded as owed, so a retry never resends them (#1943).
+            let mut ambiguous_partitions: std::collections::HashSet<u64> =
+                std::collections::HashSet::new();
             let mut attempt = 0;
             loop {
                 attempt += 1;
@@ -12400,6 +12405,7 @@ impl ServerImpl {
                             }
                             Ok(res) => {
                                 ambiguous = true;
+                                ambiguous_partitions.extend(partitions.iter().copied());
                                 tracing::warn!(
                                     "message fan-out to node {node}: status {}",
                                     res.status
@@ -12407,6 +12413,7 @@ impl ServerImpl {
                             }
                             Err(e) => {
                                 ambiguous = true;
+                                ambiguous_partitions.extend(partitions.iter().copied());
                                 tracing::warn!("message fan-out to node {node} failed: {e}")
                             }
                         },
@@ -12449,13 +12456,21 @@ impl ServerImpl {
             // error instead, and remember what is owed so a retry with the same
             // `messageId` delivers it rather than 409-ing on the hash partition.
             if buffering.requires_peer_support() {
-                let owed: Vec<u64> = target_partitions
+                let resolved: Vec<bool> = target_partitions
                     .iter()
-                    .copied()
-                    .filter(|p| {
-                        !completed.contains(p) && self.partition_write_node(*p) != topology.node_id
+                    .map(|p| {
+                        completed.contains(p) || self.partition_write_node(*p) == topology.node_id
                     })
                     .collect();
+                let ambiguous_flags: Vec<bool> = target_partitions
+                    .iter()
+                    .map(|p| ambiguous_partitions.contains(p))
+                    .collect();
+                let (owed, any_ambiguous) =
+                    split_owed_partitions(&target_partitions, &resolved, &ambiguous_flags);
+                if let Some(claim) = owed_claim.take() {
+                    claim.settle();
+                }
                 if let Some(key) = owed_key.clone() {
                     self.owed_publications.set(
                         key,
@@ -12465,10 +12480,10 @@ impl ServerImpl {
                         },
                     );
                 }
-                if !owed.is_empty() {
+                if !owed.is_empty() || any_ambiguous {
                     tracing::warn!(
-                        "buffered publication: partitions {owed:?} not delivered; \
-                         answering a retryable error"
+                        "buffered publication: partitions {owed:?} not delivered \
+                         (ambiguous outcome: {any_ambiguous}); answering a retryable error"
                     );
                     return Err(CorrelateError::SubscriptionOpenPending);
                 }
@@ -29390,9 +29405,6 @@ fn completion_command(
     job_command_with_lease(command, lease_token).with_business_id(business_id)
 }
 
-/// The status a peer's `PublishMessage` handler rejects an engine error with:
-/// the business-id contract, plus a duplicate `messageId` as 409 (#1943) so
-/// the originator can surface ALREADY_EXISTS. Anything else is invalid data.
 /// Identity of a buffered publication with a `messageId`: name, correlation
 /// key, message id (#1943).
 type OwedPublicationKey = (String, String, String);
@@ -29409,12 +29421,20 @@ pub(crate) struct OwedPublications(
 );
 
 impl OwedPublications {
-    fn get(&self, key: &OwedPublicationKey) -> Option<(u64, Vec<u64>)> {
-        self.0
+    /// Atomically claims the owed entry for `key`: it is REMOVED from the map,
+    /// so a concurrent retry of the same publication cannot also deliver it.
+    /// Dropping the claim without [`OwedClaim::settle`] (an early error return)
+    /// puts the entry back, so the owed partitions are never forgotten.
+    fn take(&self, key: &OwedPublicationKey) -> Option<OwedClaim> {
+        let value = self
+            .0
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .get(key)
-            .cloned()
+            .remove(key)?;
+        Some(OwedClaim {
+            map: self.clone(),
+            entry: Some((key.clone(), value)),
+        })
     }
 
     fn set(&self, key: OwedPublicationKey, value: Option<(u64, Vec<u64>)>) {
@@ -29430,6 +29450,67 @@ impl OwedPublications {
     }
 }
 
+/// A claimed [`OwedPublications`] entry (#1943). Reinserted on drop unless
+/// settled, so an early error between claiming and settling cannot lose it.
+pub(crate) struct OwedClaim {
+    map: OwedPublications,
+    entry: Option<(OwedPublicationKey, OwedPublication)>,
+}
+
+impl OwedClaim {
+    fn message_key(&self) -> Option<u64> {
+        self.entry.as_ref().map(|(_, (k, _))| *k)
+    }
+
+    /// The caller now owns the entry's fate (it records the new owed set).
+    fn settle(mut self) {
+        self.entry = None;
+    }
+}
+
+impl Drop for OwedClaim {
+    fn drop(&mut self) {
+        if let Some((key, value)) = self.entry.take() {
+            self.map
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(key)
+                .or_insert(value);
+        }
+    }
+}
+
+/// Splits a buffered publication's unresolved target partitions (#1943):
+/// returns the partitions KNOWN not to have applied (safe to resend on a
+/// retry: a null-key 200, a failed dial, an unsupported link) and whether any
+/// partition is AMBIGUOUS (a non-200 or transport error after the frame left:
+/// it may have committed, and only the hash partition dedups by messageId, so
+/// it must never be resent). `resolved[i]` / `ambiguous[i]` describe
+/// `targets[i]`; a missing flag counts as unresolved and ambiguous (fail closed).
+fn split_owed_partitions(
+    targets: &[u64],
+    resolved: &[bool],
+    ambiguous: &[bool],
+) -> (Vec<u64>, bool) {
+    let mut owed = Vec::new();
+    let mut any_ambiguous = false;
+    for (i, &target) in targets.iter().enumerate() {
+        if resolved.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        if ambiguous.get(i).copied().unwrap_or(true) {
+            any_ambiguous = true;
+        } else {
+            owed.push(target);
+        }
+    }
+    (owed, any_ambiguous)
+}
+
+/// The status a peer's `PublishMessage` handler rejects an engine error with:
+/// the business-id contract, plus a duplicate `messageId` as 409 (#1943) so
+/// the originator can surface ALREADY_EXISTS. Anything else is invalid data.
 pub(crate) fn publish_rejection_status(e: &EngineError) -> u16 {
     match e {
         EngineError::MessageAlreadyExists { .. } => 409,
@@ -38303,6 +38384,45 @@ mod clustered_startup_tests {
             buffered += h.with(|j| j.engine().state().buffered_messages.len()).await;
         }
         assert_eq!(buffered, 0, "the hash partition must not buffer it");
+    }
+
+    /// An ambiguous partition (may have committed) is never recorded as owed,
+    /// so a retry never resends it; known non-deliveries are (#1943).
+    #[test]
+    fn split_owed_partitions_never_owes_an_ambiguous_partition() {
+        assert_eq!(
+            split_owed_partitions(&[5, 0], &[true, false], &[false, true]),
+            (vec![], true)
+        );
+        assert_eq!(
+            split_owed_partitions(&[5, 0], &[true, false], &[false, false]),
+            (vec![0], false)
+        );
+        assert_eq!(
+            split_owed_partitions(&[5, 0], &[true, true], &[false, true]),
+            (vec![], false)
+        );
+        // A missing flag fails closed: unresolved and ambiguous.
+        assert_eq!(split_owed_partitions(&[5, 0], &[true], &[]), (vec![], true));
+    }
+
+    /// Claiming an owed entry removes it (a concurrent retry cannot also
+    /// deliver it); an unsettled claim is put back on drop (#1943).
+    #[test]
+    fn owed_publication_claim_is_exclusive_and_restored_unless_settled() {
+        let owed = OwedPublications::default();
+        let key: OwedPublicationKey = ("n".into(), "c".into(), "m".into());
+        owed.set(key.clone(), Some((7, vec![0])));
+        let claim = owed.take(&key).expect("first claim");
+        assert_eq!(claim.message_key(), Some(7));
+        assert!(
+            owed.take(&key).is_none(),
+            "a concurrent retry must not claim it too"
+        );
+        drop(claim);
+        let claim = owed.take(&key).expect("an unsettled claim is restored");
+        claim.settle();
+        assert!(owed.take(&key).is_none(), "a settled claim is not restored");
     }
 
     /// #1943 review: when the partition-0 writer is remote and NOT ready (it
