@@ -1117,6 +1117,9 @@ impl PeerLink {
     /// publishing request's `operationReference` (#1600), stamped on every
     /// record the publish produces on the peer's partitions. `message_key` is
     /// the publication's already-minted key (#1434), reused by the peer.
+    /// `time_to_live` / `message_id` are the publication's Zeebe buffering
+    /// options (#1943); only send them to a peer that `supports`
+    /// `message-buffering-v1` (an older peer ignores them).
     #[allow(clippy::too_many_arguments)]
     pub async fn publish_message(
         &self,
@@ -1127,6 +1130,9 @@ impl PeerLink {
         only_partitions: Option<Vec<u64>>,
         operation_reference: Option<i64>,
         message_key: Option<u64>,
+        time_to_live: Option<u64>,
+        message_id: Option<String>,
+        deadline: Option<u64>,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::PublishMessage {
             corr,
@@ -1137,6 +1143,9 @@ impl PeerLink {
             only_partitions,
             operation_reference,
             message_key: message_key.map(|k| k.to_string()),
+            time_to_live,
+            message_id,
+            deadline,
         })
         .await
     }

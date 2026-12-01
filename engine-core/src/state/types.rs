@@ -2899,6 +2899,16 @@ pub struct BufferedMessage {
     /// does not sort in arrival order. Derived on apply, so replay restores it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub seq: u64,
+    /// The requested time-to-live (ms) of the original publication (#1943),
+    /// so a retry with a different TTL is rejected. `0` = unknown (a legacy
+    /// record), never compared.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub time_to_live: u64,
+    /// The original publication's business id (#1943 review), so a retry
+    /// with a different one is rejected. Compared only on a record that also
+    /// knows its TTL (a legacy record knows neither).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub business_id: Option<String>,
 }
 
 impl BufferedMessage {
@@ -3020,6 +3030,15 @@ pub struct State {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub buffered_messages: BTreeMap<Key, BufferedMessage>,
+    /// Partition-0 deliveries of buffered publications with a `message_id`
+    /// (#1943), keyed by message key → deadline. Derived only from
+    /// [`crate::Event::MessageDeliveryRecorded`]. `serde(default)`: snapshots
+    /// written before it load empty.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub delivered_messages: BTreeMap<Key, u64>,
     /// Message-start locks held on this partition (#2137, Zeebe
     /// `MessageCorrelationKeyCheck`): `process_id` → `correlation_key` → the
     /// message key whose start holds it. Derived only from
@@ -4336,6 +4355,20 @@ impl State {
                 self.buffered_message_ids.remove(&k);
             }
         }
+    }
+
+    /// Whether partition 0 already delivered the publication `message_key`
+    /// and its record is still live at `now` (#1943).
+    /// The deadline of a partition-0 delivery record still live at `now`.
+    pub fn message_delivery_deadline(&self, message_key: Key, now: u64) -> Option<u64> {
+        self.delivered_messages
+            .get(&message_key)
+            .copied()
+            .filter(|deadline| *deadline > now)
+    }
+
+    pub fn message_delivery_recorded(&self, message_key: Key, now: u64) -> bool {
+        self.message_delivery_deadline(message_key, now).is_some()
     }
 
     /// The buffered message with this `messageId` for `name` + `correlation_key`

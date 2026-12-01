@@ -309,6 +309,23 @@
           schema:
             $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
 
+# --- publishMessage: duplicate messageId conflict (#1943) -------------------
+#
+# Zeebe's MessagePublishProcessor rejects a publication whose messageId is still
+# buffered (same name + correlation key) with ALREADY_EXISTS, which the Camunda
+# gateway's error mapper turns into HTTP 409. The vendored response table for
+# publishMessage omits 409, so overlay it here (keeping spec/ byte-identical to
+# upstream) rather than collapsing the rejection into a misleading 400/500.
+- file: messages.yaml
+  target: paths./messages/publication.post.responses
+  merge:
+    "409":
+      description: A message with the same messageId is still buffered.
+      content:
+        application/problem+json:
+          schema:
+            $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+
 # --- job commands: 504 for an unknown-outcome peer forward (#2093) -----------
 #
 # On a cluster, a job command (complete / fail / throwError) received by a

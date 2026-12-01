@@ -512,6 +512,19 @@ pub enum Command {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         message_id: Option<String>,
+        /// The publication's absolute expiry (engine clock, ms) as fixed by the
+        /// partition that buffered it (#1943 review). Carried on the
+        /// partition-0 delivery of a multi-partition publish so a delayed or
+        /// retried delivery is checked against the ORIGINAL window, not one
+        /// restarted at delivery time: at or past it, partition 0 neither
+        /// correlates nor starts an instance. Part of the replicated command,
+        /// so replay decides identically. `None` (and every command serialized
+        /// before the field existed) = no externally fixed deadline.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        deadline: Option<u64>,
     },
     /// Broadcast a signal and correlate it to **every** open subscription whose
     /// signal name matches, across all instances. A signal intermediate catch
@@ -2218,6 +2231,7 @@ impl Command {
             message_key: None,
             time_to_live: None,
             message_id: None,
+            deadline: None,
         }
     }
 
@@ -2236,6 +2250,7 @@ impl Command {
             message_key: None,
             time_to_live: None,
             message_id: None,
+            deadline: None,
         }
     }
 

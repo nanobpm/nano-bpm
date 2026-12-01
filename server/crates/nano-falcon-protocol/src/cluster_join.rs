@@ -88,6 +88,14 @@ pub const FEATURE_CLUSTER_PUBLICATION_GATE: &str = "cluster-publication-gate-v1"
 /// not advertise this.
 pub const FEATURE_MESSAGE_BUFFERING: &str = "message-buffering-v1";
 
+/// Buffered peer publication (#1943): this binary's `PublishMessage` peer
+/// handler honours the frame's `time_to_live` / `message_id`. A binary that
+/// only advertises [`FEATURE_MESSAGE_BUFFERING`] (#1874) applies replicated
+/// `CorrelateMessage` buffering but its `PublishMessage` handler ignores the
+/// new frame fields, answering 200 without buffering or deduplicating — so a
+/// buffered publication is only ever sent to a peer advertising this.
+pub const FEATURE_PEER_PUBLISH_BUFFERING: &str = "peer-publish-buffering-v1";
+
 /// Cancel of a SUSPENDED root instance (#1863): this binary applies
 /// `Command::CancelInstance { terminate_suspended: true }` by terminating a
 /// SUSPENDED instance. An older binary ignores the flag and REJECTS the
@@ -167,6 +175,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_TERMINAL_DEADLINES,
     FEATURE_CLUSTER_PUBLICATION_GATE,
     FEATURE_MESSAGE_BUFFERING,
+    FEATURE_PEER_PUBLISH_BUFFERING,
     FEATURE_CANCEL_SUSPENDED_INSTANCE,
     FEATURE_MESSAGE_CORRELATION_ACK,
     FEATURE_MESSAGE_CORRELATION_ACK_V2,
@@ -656,5 +665,19 @@ mod tests {
                 "{local} vs {peer}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod peer_publish_buffering_tests {
+    use super::*;
+
+    /// #1943 review: buffered peer publication needs its own capability —
+    /// `message-buffering-v1` was already advertised by binaries whose
+    /// `PublishMessage` handler ignores the TTL / messageId frame fields.
+    #[test]
+    fn peer_publish_buffering_is_distinct_and_advertised() {
+        assert_ne!(FEATURE_PEER_PUBLISH_BUFFERING, FEATURE_MESSAGE_BUFFERING);
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_PEER_PUBLISH_BUFFERING));
     }
 }

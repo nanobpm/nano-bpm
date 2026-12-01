@@ -136,6 +136,20 @@ ignored silently:
    this release across the cluster. Upgrade only with the cluster quiesced
    and ALL members on this release.**"
 
+   Release-note line for the #1943 ledger entry (`message-delivery-record`,
+   v0.16.0): "**Behaviour change at the upgrade boundary: partition 0 now
+   records each multi-partition buffered publication carrying a `messageId`
+   (`MessageDeliveryRecorded`) and rejects a re-delivery of the same
+   publication as ALREADY_EXISTS, so a retried publish never starts its
+   message-start instances twice
+   (https://github.com/nanobpm/nano-bpm/issues/1943). Raft members
+   re-execute committed commands, so do NOT roll this release across the
+   cluster. Upgrade only with the cluster quiesced and ALL members on this
+   release.**" It has no allowlist entry: the corpus runs a single-partition
+   engine, where partition 0 is always the buffering partition and never
+   emits the record, so an entry would be stale; the ledger records the
+   boundary (already enforced at v0.16.0).
+
    An entry **expires** (must be removed) once the
    previous release is at or past `introduced_in`, and a **stale** entry —
    one the run never needs — fails too, so the file cannot drift. The

@@ -20,6 +20,13 @@ fn is_zero_key(k: &Key) -> bool {
     *k == 0
 }
 
+/// `skip_serializing_if` predicate for an additive `u64` field whose zero is
+/// the legacy/absent sentinel.
+#[cfg(feature = "serde")]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// One activation instruction of a [`crate::command::Command::ModifyInstance`]: place a new
 /// token at `element_id`, first merging `variables` into the instance's root
 /// scope. Mirrors Zeebe's `ProcessInstanceModificationActivateInstruction`:
@@ -1525,10 +1532,39 @@ pub enum Event {
             serde(default, skip_serializing_if = "Vec::is_empty")
         )]
         correlated_instances: Vec<Key>,
+        /// The publication's time-to-live (ms) as requested (#1943): a retry of
+        /// the same `message_id` must repeat it. `0` on a record written before
+        /// the field existed (TTL unknown; not compared).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        time_to_live: u64,
+        /// The publication's business id (#1943 review): a retry of the same
+        /// `message_id` must repeat it. `None` on a record written before the
+        /// field existed.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        business_id: Option<String>,
     },
     /// A buffered message passed its deadline and was removed from the buffer
     /// (#1874, Zeebe `MessageIntent.EXPIRED`). Emitted by `TriggerTimers`.
     MessageExpired { message_key: Key, partition: u64 },
+    /// Partition 0 delivered a **buffered** publication carrying a `message_id`
+    /// whose hash partition is another partition (#1943): the message-start
+    /// copy of a multi-partition publish. Recorded under the publication's
+    /// `message_key` (minted by the hash partition) until `deadline`, so a
+    /// retry that re-delivers the same publication to partition 0 — after an
+    /// earlier attempt answered a retryable error — is rejected as
+    /// ALREADY_EXISTS instead of starting its message-start instances twice,
+    /// whichever gateway (or restarted node) sends it. `recorded_at` is the
+    /// apply clock: the fold prunes every record whose `deadline` has passed
+    /// by then, so the set stays bounded by the live time-to-live window.
+    MessageDeliveryRecorded {
+        message_key: Key,
+        partition: u64,
+        deadline: u64,
+        recorded_at: u64,
+    },
     /// A buffered message was correlated to a subscription opened after it was
     /// published (#1874, Zeebe `MessageSubscriptionCreateProcessor` →
     /// `correlateNextMessage`). Records `instance_key` against the message so
@@ -2732,6 +2768,7 @@ impl Event {
             // correlation record that follows names the instance.
             | Event::MessageBuffered { .. }
             | Event::MessageExpired { .. }
+            | Event::MessageDeliveryRecorded { .. }
             | Event::BufferedMessageCorrelated { .. }
             | Event::MessageCorrelationAcknowledged { .. }
             | Event::MessageSubscriptionResumed { .. }
@@ -2939,6 +2976,7 @@ impl Event {
             // may all be foreign.
             Event::MessageBuffered { partition, .. }
             | Event::MessageExpired { partition, .. }
+            | Event::MessageDeliveryRecorded { partition, .. }
             | Event::BufferedMessageCorrelated { partition, .. }
             | Event::MessageCorrelationAcknowledging { partition, .. }
             | Event::MessageCorrelationAcknowledged { partition, .. }
@@ -3225,6 +3263,7 @@ impl Event {
             Event::MessagePublished { message_key, .. }
             | Event::MessageBuffered { message_key, .. }
             | Event::MessageExpired { message_key, .. }
+            | Event::MessageDeliveryRecorded { message_key, .. }
             | Event::BufferedMessageCorrelated { message_key, .. } => m = m.max(*message_key),
             Event::MessageCorrelationAcknowledging {
                 subscription_key,
