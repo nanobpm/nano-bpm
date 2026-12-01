@@ -63,14 +63,7 @@ pub fn invalid_long_key_param(method: &str, path: &str) -> Option<(String, Strin
     } else {
         method
     };
-    let segments: Vec<&str> = path.split('/').collect();
-    let matches = |template: &str| {
-        let t: Vec<&str> = template.split('/').collect();
-        t.len() == segments.len()
-            && t.iter()
-                .zip(&segments)
-                .all(|(t, s)| if *t == "{}" { !s.is_empty() } else { t == s })
-    };
+    let matches = |template: &str| template_matches(template, path);
     let specificity = |template: &str| template.split('/').filter(|t| *t != "{}").count();
     let best = long_key_routes()
         .filter(|(_, p, _)| matches(p))
@@ -79,7 +72,7 @@ pub fn invalid_long_key_param(method: &str, path: &str) -> Option<(String, Strin
     let (_, _, keys) =
         long_key_routes().find(|(m, p, _)| matches(p) && specificity(p) == best && *m == method)?;
     keys.iter().find_map(|(index, name)| {
-        let value = percent_decode(segments.get(*index)?);
+        let value = percent_decode(path.split('/').nth(*index)?);
         value
             .parse::<i64>()
             .is_err()
