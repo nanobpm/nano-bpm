@@ -14,7 +14,8 @@
 #
 # Existing real files are NEVER clobbered: only missing paths get stubs, and the
 # paths created are recorded in a state file so `--cleanup` can remove exactly
-# those (used by .githooks/pre-push via a trap — a leaked placeholder with a
+# those (owned by scripts/with-fmt-stubs.sh, which `make fmt` / `make fmt-check` and
+# the pre-push hook run through — a leaked placeholder with a
 # fresh mtime would defeat the Makefile's timestamp-based regeneration; CI
 # runners are ephemeral and never clean up).
 set -euo pipefail

@@ -10,27 +10,9 @@ set -e
 repo_root=$(git rev-parse --show-toplevel)
 cd "$repo_root"
 
-# rustfmt must resolve the server crate's module tree, which includes the
-# gitignored codegen module `stub_impls`, and (since ADR 0064 made server/ a
-# cargo workspace) the generated/ + generated-console/ path-dep manifests. In a
-# built tree the real files exist; if they do not (e.g. a fresh clone before
-# the first build) `scripts/fmt-stub-codegen.sh` drops throwaway stubs for the
-# parse-only check — the same ones the CI fmt job uses — never clobbering a real
-# generated file.
-#
-# The cleanup runs from a `trap` so an interrupt (Ctrl-C during fmt-check) or any
-# early exit still removes stubs we created. Without it, a leaked placeholder is
-# left behind with a fresh mtime, which defeats the Makefile's timestamp-based
-# regeneration of stub_impls.rs and makes the next build compile the placeholder
-# (the FORCE-stub-check guard on the $(STUB_IMPLS) rule is the Makefile-side
-# backstop that re-checks the content and regenerates regardless of mtime).
-cleanup() {
-	./scripts/fmt-stub-codegen.sh --cleanup
-	return 0
-}
-trap cleanup EXIT INT TERM
-./scripts/fmt-stub-codegen.sh
-
+# `make fmt-check` provides the parse-only codegen stubs itself in an unbuilt
+# tree (scripts/with-fmt-stubs.sh) and removes exactly the ones it created, so
+# the hook needs no stub handling of its own (#2222).
 status=0
 make fmt-check || status=$?
 

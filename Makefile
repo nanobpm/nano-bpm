@@ -149,6 +149,10 @@ setup: check-deps git-merge-drivers ## Verify the toolchain, provision the Pytho
 	@echo
 	@echo "Setup complete. Build everything with: make all"
 
+.PHONY: bootstrap
+bootstrap: setup ## Minimal fresh-clone setup: `make setup` (codegen; needs Java + uv) plus a console/dist stub if the frontend is unbuilt
+	@[ -f "$(PROJECT_ROOT)/console/dist/index.html" ] || { mkdir -p "$(PROJECT_ROOT)/console/dist" && echo stub > "$(PROJECT_ROOT)/console/dist/index.html" && echo "  stubbed console/dist (build the real console with: cd console && npm install && npm run build)"; }
+
 .PHONY: git-merge-drivers
 git-merge-drivers: ## Register the `keep-ours` merge driver used by .gitattributes for checked-in derived artifacts (processos/assets/ir.gbnf). Idempotent; no-op outside a git work tree.
 	@if [ "$$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then \
@@ -549,27 +553,27 @@ processos-run: ## Run ProcessOS (PROCESSOS_PORT=8090, NANO_BASE_URL=http://local
 
 .PHONY: fmt
 fmt: ## Format every hand-written crate with the pinned nightly rustfmt (see FMT_TOOLCHAIN)
-	@for d in $(FMT_CRATES); do \
-		d="$$(printf '%s' "$$d" | tr '~' ' ')"; \
+	@./scripts/with-fmt-stubs.sh sh -c 'for d in $(FMT_CRATES); do \
+		d="$$(printf %s "$$d" | tr "~" " ")"; \
 		echo "fmt $$d"; \
 out=$$(cd "$$d" && rustup run $(FMT_TOOLCHAIN) cargo fmt 2>&1); rc=$$?; \
-		[ -z "$$out" ] || printf '%s\n' "$$out"; \
-		if printf '%s' "$$out" | grep -q "only available in nightly"; then \
+		[ -z "$$out" ] || printf "%s\n" "$$out"; \
+		if printf %s "$$out" | grep -q "only available in nightly"; then \
 			echo "error: rustfmt ran as STABLE, not $(FMT_TOOLCHAIN) (cargo-fmt shim mis-resolved); see AGENTS.md Formatting" >&2; exit 1; fi; \
 		[ $$rc -eq 0 ] || exit 1; \
-	done
+	done'
 
 .PHONY: fmt-check
 fmt-check: ## Verify formatting with the pinned nightly rustfmt (CI gate; fails on drift)
-	@for d in $(FMT_CRATES); do \
-		d="$$(printf '%s' "$$d" | tr '~' ' ')"; \
+	@./scripts/with-fmt-stubs.sh sh -c 'for d in $(FMT_CRATES); do \
+		d="$$(printf %s "$$d" | tr "~" " ")"; \
 		echo "fmt-check $$d"; \
 out=$$(cd "$$d" && rustup run $(FMT_TOOLCHAIN) cargo fmt -- --check 2>&1); rc=$$?; \
-		[ -z "$$out" ] || printf '%s\n' "$$out"; \
-		if printf '%s' "$$out" | grep -q "only available in nightly"; then \
+		[ -z "$$out" ] || printf "%s\n" "$$out"; \
+		if printf %s "$$out" | grep -q "only available in nightly"; then \
 			echo "error: rustfmt ran as STABLE, not $(FMT_TOOLCHAIN) (cargo-fmt shim mis-resolved); see AGENTS.md Formatting" >&2; exit 1; fi; \
 		[ $$rc -eq 0 ] || exit 1; \
-	done
+	done'
 
 .PHONY: console-fmt
 console-fmt: ## Format the web console TypeScript/CSS with Prettier (console/)
