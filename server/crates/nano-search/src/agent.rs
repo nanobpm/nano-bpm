@@ -53,42 +53,40 @@ pub fn search_agent_instances<E>(
     ))
 }
 
-/// The read-model pre-filter for an agent's history search, or `None` when the
-/// request can match nothing (an explicit empty `commitStatus` inclusion set).
-/// The read model applies the COMMITTED-only default when `commitStatus` is
-/// absent (see [`readstore::AgentHistoryFilter`]); every other filter property
-/// is applied in memory with full operator semantics.
-pub fn agent_history_store_filter(
-    agent_instance_key: Key,
+/// The commit statuses an agent's history search selects: the request's
+/// `commitStatus` filter, or **COMMITTED only** when it is absent, so
+/// PENDING/DISCARDED turns surface only when a caller asks for them. An
+/// explicit filter that admits no status yields an empty set (match nothing).
+/// This is the single home of the COMMITTED-only default (#2169).
+pub fn agent_history_commit_statuses(
     body: Option<&models::AgentInstanceHistorySearchQuery>,
-) -> Option<readstore::AgentHistoryFilter> {
-    let commit_status = body
-        .and_then(|q| q.filter.as_ref())
+) -> Vec<agent_model::AgentHistoryCommitStatus> {
+    body.and_then(|q| q.filter.as_ref())
         .and_then(|filter| filter.commit_status.as_ref())
-        .map(agent_commit_status_filter_values);
-    if matches!(&commit_status, Some(v) if v.is_empty()) {
-        // The read model collapses `Some(vec![])` to the COMMITTED-only
-        // default, so "match nothing" is honoured here by skipping the query.
-        return None;
-    }
-    Some(readstore::AgentHistoryFilter {
-        agent_instance_key: Some(agent_instance_key),
-        commit_status,
-        ..Default::default()
-    })
+        .map_or_else(
+            || vec![agent_model::AgentHistoryCommitStatus::Committed],
+            agent_commit_status_filter_values,
+        )
 }
 
 /// `POST /v2/agent-instances/{agentInstanceKey}/history/search`: an agent's
-/// conversation history, defaulting to COMMITTED-only turns. `fetch` runs the
-/// read-model query for [`agent_history_store_filter`].
+/// conversation history, defaulting to COMMITTED-only turns. `fetch` selects
+/// the agent's turns whose commit status is in the given set
+/// ([`agent_history_commit_statuses`]); every other filter property, the sort
+/// and the paging are applied here.
 pub fn search_agent_instance_history<E>(
     agent_instance_key: Key,
     body: Option<&models::AgentInstanceHistorySearchQuery>,
-    fetch: impl FnOnce(&readstore::AgentHistoryFilter) -> Result<Vec<readstore::AgentHistoryRow>, E>,
+    fetch: impl FnOnce(
+        Key,
+        &[agent_model::AgentHistoryCommitStatus],
+    ) -> Result<Vec<readstore::AgentHistoryRow>, E>,
 ) -> Result<models::AgentInstanceHistorySearchQueryResult, SearchError<E>> {
-    let rows = match agent_history_store_filter(agent_instance_key, body) {
-        Some(store_filter) => fetch(&store_filter).map_err(SearchError::Store)?,
-        None => Vec::new(),
+    let statuses = agent_history_commit_statuses(body);
+    let rows = if statuses.is_empty() {
+        Vec::new()
+    } else {
+        fetch(agent_instance_key, &statuses).map_err(SearchError::Store)?
     };
     let filter = body.and_then(|q| q.filter.as_ref());
     let mut matched: Vec<&readstore::AgentHistoryRow> = rows
