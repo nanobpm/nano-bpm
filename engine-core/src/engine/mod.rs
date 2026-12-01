@@ -2174,28 +2174,53 @@ impl Engine {
         else {
             return;
         };
-        if holder.lock_partition == self.partition_id {
+        self.release_message_start_lock(
+            log,
+            holder.lock_partition,
+            holder.process_id,
+            holder.correlation_key,
+            holder.message_key,
+            instance_key,
+        );
+    }
+
+    /// The single release path for a message-start lock (#2137): inline when
+    /// the lock lives on this partition (the next deferred start runs on the
+    /// next quiescent pass), else by a routed
+    /// [`Event::MessageStartLockReleaseDispatched`]. Used both when a holder
+    /// ends and when a lock-bearing start mints no instance (a dispatch
+    /// suppressed by definition suspension), so no path can strand a lock.
+    fn release_message_start_lock(
+        &mut self,
+        log: &mut Vec<Event>,
+        lock_partition: u64,
+        process_id: String,
+        correlation_key: String,
+        message_key: Key,
+        instance_key: Key,
+    ) {
+        if lock_partition == self.partition_id {
             self.emit(
                 log,
                 Event::MessageStartLockReleased {
                     partition: self.partition_id,
-                    process_id: holder.process_id.clone(),
-                    correlation_key: holder.correlation_key.clone(),
-                    message_key: holder.message_key,
+                    process_id: process_id.clone(),
+                    correlation_key: correlation_key.clone(),
+                    message_key,
                     instance_key,
                 },
             );
             self.pending_lock_releases
-                .push((holder.process_id, holder.correlation_key));
+                .push((process_id, correlation_key));
         } else {
             let delivery_key = self.mint_key();
             self.emit(
                 log,
                 Event::MessageStartLockReleaseDispatched {
-                    lock_partition: holder.lock_partition,
-                    process_id: holder.process_id,
-                    correlation_key: holder.correlation_key,
-                    message_key: holder.message_key,
+                    lock_partition,
+                    process_id,
+                    correlation_key,
+                    message_key,
                     instance_key,
                     delivery_key,
                 },
@@ -2253,10 +2278,18 @@ impl Engine {
         }
         // Scan lazily to the first live entry: no copy of the backlog, so
         // draining N live starts costs O(1) per release, not O(N).
+        // A start whose pinned definition was suspended after it was
+        // deferred is dropped like an expired one (r4749974818): a publish to
+        // a suspended definition starts no instance either.
         let now = self.now;
-        let next = deferred
-            .iter()
-            .position(|d| message_start_lock::deferred_is_live(d.deadline, now));
+        let suspended = &self.state.suspended_process_definitions;
+        let next = deferred.iter().position(|d| {
+            message_start_lock::deferred_is_startable(
+                d.deadline,
+                now,
+                suspended.contains(&d.process_definition_key),
+            )
+        });
         let drop_until = next.unwrap_or(deferred.len());
         let removed: Vec<Key> = deferred
             .iter()
@@ -7495,7 +7528,23 @@ impl Engine {
                 // Routed from the deploy partition's StartInstanceDispatched: mint
                 // the start-triggered instance here, in this partition's namespace,
                 // so start-triggered load spreads across the cluster.
-                if definition_suspension::creation_allowed(target_suspended) {
+                if !definition_suspension::creation_allowed(target_suspended) {
+                    // The suppressed start mints no holder, so release the
+                    // message-start lock it carries (r4749974872); otherwise
+                    // the key stays locked forever.
+                    if let Some(m) = message_start.as_ref() {
+                        if let Some(lock_partition) = m.lock_partition {
+                            self.release_message_start_lock(
+                                &mut log,
+                                lock_partition,
+                                process_id.clone(),
+                                m.correlation_key.clone(),
+                                m.message_key,
+                                0,
+                            );
+                        }
+                    }
+                } else {
                     self.start_message_or_plain_instance(
                         &mut log,
                         &mut queue,

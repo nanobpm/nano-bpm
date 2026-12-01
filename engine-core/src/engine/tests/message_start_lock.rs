@@ -406,3 +406,154 @@ fn expired_deferred_start_counts_as_due_work_for_tick_gating() {
     assert!(!engine.state().has_expired_deferred_start(2_999));
     assert!(engine.state().has_expired_deferred_start(3_000));
 }
+
+fn def_key(engine: &Engine) -> Key {
+    engine.state().processes.get("p").unwrap().key
+}
+
+fn suspend(engine: &mut Engine, suspended: bool, now: u64) {
+    let key = def_key(engine);
+    engine
+        .apply_command_at(
+            Command::SetProcessDefinitionSuspension {
+                process_definition_key: key,
+                suspended,
+            },
+            now,
+        )
+        .unwrap();
+}
+
+/// r4749974818: a start deferred before its definition was suspended must
+/// not start an instance of the suspended definition on release; it is
+/// dropped (as a publish to a suspended definition starts none) and the lock
+/// stays free for later publishes once the definition is resumed.
+#[test]
+fn deferred_start_of_a_suspended_definition_does_not_start_on_release() {
+    let mut engine = deployed();
+    engine
+        .apply_command_at(publish("k", 1, 600_000), 1_000)
+        .unwrap();
+    engine
+        .apply_command_at(publish("k", 2, 600_000), 2_000)
+        .unwrap();
+    suspend(&mut engine, true, 2_500);
+    let completed = complete_one(&mut engine, 3_000);
+    assert!(started(&completed).is_empty(), "{completed:?}");
+    assert!(engine.state().message_start_deferred.is_empty());
+    assert!(engine.state().message_start_locks.is_empty());
+    suspend(&mut engine, false, 3_500);
+    let later = engine
+        .apply_command_at(publish("k", 3, 600_000), 4_000)
+        .unwrap();
+    assert_eq!(started(&later).len(), 1, "the lock is free: {later:?}");
+}
+
+/// r4749974872: a lock-bearing dispatch suppressed because the destination
+/// suspended the definition must release the lock (inline when the lock is
+/// local, routed otherwise), so later same-key publishes are not stuck.
+#[test]
+fn suppressed_dispatch_releases_its_message_start_lock() {
+    let def = || {
+        ProcessBuilder::new("p")
+            .message_start_event("ms", "go")
+            .service_task("work", "w")
+            .end_event("end")
+            .connect("ms", "work")
+            .connect("work", "end")
+            .build()
+            .unwrap()
+    };
+    let mut lock_p = Engine::with_partition(0);
+    lock_p.set_num_partitions(2);
+    lock_p.apply_command(Command::DeployProcess(def())).unwrap();
+    let mut inst_p = Engine::with_partition(1);
+    inst_p.set_num_partitions(2);
+    inst_p.apply_command(Command::DeployProcess(def())).unwrap();
+
+    let mut dispatched = None;
+    for i in 0..2 {
+        let events = lock_p
+            .apply_command_at(publish(&format!("k{i}"), 1, 0), 1_000)
+            .unwrap();
+        if let Some(e) = events
+            .iter()
+            .find(|e| matches!(e, Event::StartInstanceDispatched { .. }))
+        {
+            dispatched = Some((format!("k{i}"), e.clone()));
+            break;
+        }
+    }
+    let (
+        key,
+        Event::StartInstanceDispatched {
+            process_id,
+            start_element_id,
+            variables,
+            message_start,
+            delivery_key,
+            ..
+        },
+    ) = dispatched.unwrap()
+    else {
+        unreachable!()
+    };
+    suspend(&mut inst_p, true, 1_500);
+    let delivered = inst_p
+        .apply_command_at(
+            Command::DispatchStartInstance {
+                process_id,
+                start_element_id,
+                variables,
+                tags: Vec::new(),
+                business_id: None,
+                message_start,
+                delivery_key,
+            },
+            2_000,
+        )
+        .unwrap();
+    assert!(started(&delivered).is_empty());
+    let release = delivered
+        .iter()
+        .find_map(|e| match e {
+            Event::MessageStartLockReleaseDispatched {
+                lock_partition,
+                process_id,
+                correlation_key,
+                message_key,
+                instance_key,
+                ..
+            } => {
+                assert_eq!(*lock_partition, 0);
+                Some(Command::ReleaseMessageStartLock {
+                    process_id: process_id.clone(),
+                    correlation_key: correlation_key.clone(),
+                    message_key: *message_key,
+                    instance_key: *instance_key,
+                })
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the suppressed start routes the lock release: {delivered:?}"));
+    let released = lock_p.apply_command_at(release, 3_000).unwrap();
+    assert!(released
+        .iter()
+        .any(|e| matches!(e, Event::MessageStartLockReleased { .. })));
+    assert!(!lock_p
+        .state()
+        .message_start_locks
+        .get("p")
+        .is_some_and(|m| m.contains_key(&key)));
+    suspend(&mut inst_p, false, 3_500);
+    // A later same-key publish takes the free lock rather than deferring.
+    let later = lock_p
+        .apply_command_at(publish(&key, 2, 600_000), 4_000)
+        .unwrap();
+    assert!(!later
+        .iter()
+        .any(|e| matches!(e, Event::MessageStartDeferred { .. })));
+    assert!(later
+        .iter()
+        .any(|e| matches!(e, Event::MessageStartLockAcquired { .. })));
+}

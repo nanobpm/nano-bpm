@@ -50,6 +50,13 @@ pub(crate) fn deferred_is_live(deadline: u64, now: u64) -> bool {
     deadline > now
 }
 
+/// Whether a deferred start may run on a lock release: still live and its
+/// pinned definition not suspended. Every entry the scan passes over (not
+/// startable) is dropped.
+pub(crate) fn deferred_is_startable(deadline: u64, now: u64, suspended: bool) -> bool {
+    !suspended && deferred_is_live(deadline, now)
+}
+
 /// On a lock release: the index of the first deferred start (in publish
 /// order) whose message is still live at `now` (`deadline > now`), or `None`
 /// when every deferred start has expired. Every entry before the returned
@@ -86,6 +93,18 @@ mod tests {
                     };
                     assert_eq!(publish_decision(empty, held, ttl), expected);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn deferred_is_startable_is_exhaustively_correct() {
+        for suspended in [false, true] {
+            for (deadline, now) in [(0u64, 0u64), (5, 0), (0, 5), (u64::MAX, 0)] {
+                assert_eq!(
+                    deferred_is_startable(deadline, now, suspended),
+                    !suspended && deadline > now
+                );
             }
         }
     }
