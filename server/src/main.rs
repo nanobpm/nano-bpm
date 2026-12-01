@@ -12638,6 +12638,16 @@ impl ServerImpl {
             // cannot commit the same partition twice and start duplicate
             // instances for one request (#1307).
             const PUBLISH_FANOUT_ATTEMPTS: usize = 8;
+            // A non-replica gateway rotates through each target's replica set
+            // (below), so the budget must allow at least one full pass over the
+            // largest set: a fixed 8 would never reach a leader beyond the
+            // eighth candidate (#2228 review).
+            let replica_counts: Vec<usize> = target_partitions
+                .iter()
+                .map(|p| topology.replicas_of(*p).len())
+                .collect();
+            let fanout_attempts =
+                publish_fanout_attempt_budget(PUBLISH_FANOUT_ATTEMPTS, &replica_counts);
             let mut attempt = 0;
             loop {
                 attempt += 1;
@@ -12647,15 +12657,28 @@ impl ServerImpl {
                 // to write.
                 let mut sends: std::collections::BTreeMap<u32, Vec<u64>> =
                     std::collections::BTreeMap::new();
+                let owed = target_partitions
+                    .iter()
+                    .filter(|p| !completed.contains(p))
+                    .count();
                 for &p in &target_partitions {
                     if completed.contains(&p) {
                         continue;
                     }
                     // A non-replica gateway rotates through the replica set
                     // across attempts, so a dead static owner is not
-                    // re-addressed forever (#2220).
-                    let node = self
-                        .route_forward_candidate(p, u32::try_from(attempt - 1).unwrap_or(u32::MAX));
+                    // re-addressed forever (#2220). Only when ONE partition is
+                    // owed: rotation could otherwise group both partitions on a
+                    // replica leading just one, whose 200/key would falsely
+                    // complete both (#2228 review).
+                    let node = if publish_fanout_may_rotate(owed) {
+                        self.route_forward_candidate(
+                            p,
+                            u32::try_from(attempt - 1).unwrap_or(u32::MAX),
+                        )
+                    } else {
+                        self.partition_write_node(p)
+                    };
                     if node == topology.node_id {
                         // This node is the best-known writer but did not apply
                         // the partition locally (a leadership gap): no peer can
@@ -12799,7 +12822,7 @@ impl ServerImpl {
                         delivered,
                         ambiguous,
                         attempt,
-                        PUBLISH_FANOUT_ATTEMPTS,
+                        fanout_attempts,
                     )
                 {
                     break;
@@ -38447,6 +38470,22 @@ mod clustered_startup_tests {
 
     /// #2220: the pre-flight candidate set is the replica set minus this node,
     /// falling back to the static owner only when nothing else remains.
+    #[test]
+    fn publish_fanout_budget_covers_a_full_replica_pass() {
+        assert_eq!(super::publish_fanout_attempt_budget(8, &[]), 8);
+        assert_eq!(super::publish_fanout_attempt_budget(8, &[3, 2]), 8);
+        // RF 9 with the leader the ninth candidate: it must be reached.
+        assert_eq!(super::publish_fanout_attempt_budget(8, &[9, 2]), 9);
+    }
+
+    /// #2228 review: rotation only while a single partition is owed.
+    #[test]
+    fn publish_fanout_rotates_only_a_single_owed_partition() {
+        assert!(super::publish_fanout_may_rotate(1));
+        assert!(!super::publish_fanout_may_rotate(2));
+        assert!(!super::publish_fanout_may_rotate(0));
+    }
+
     #[test]
     fn preflight_candidates_are_the_other_replicas() {
         assert_eq!(ServerImpl::replica_candidates(&[0, 1], 2, 0), vec![0, 1]);
@@ -68622,6 +68661,28 @@ mod no_direct_engine_apply_guard {
         assert!(!ALLOWED.contains(&"ServerImpl::create_forwarded"));
         assert!(!ALLOWED.contains(&"ServerImpl::create_for_stream"));
     }
+}
+
+/// Whether the cluster publish fan-out may rotate a non-replica gateway's
+/// target through the replica set (#2228 review): only while exactly one
+/// partition is owed, so a single send never carries two partitions to a
+/// replica that may lead only one of them (its 200/key would complete both).
+fn publish_fanout_may_rotate(owed: usize) -> bool {
+    owed == 1
+}
+
+/// The cluster publish fan-out's attempt budget (#2228 review): at least
+/// `base`, and at least one full rotation over the largest replica set.
+fn publish_fanout_attempt_budget(base: usize, replica_counts: &[usize]) -> usize {
+    let mut budget = base;
+    let mut i = 0;
+    while i < replica_counts.len() {
+        if replica_counts[i] > budget {
+            budget = replica_counts[i];
+        }
+        i += 1;
+    }
+    budget
 }
 
 /// Whether `correlate_message_cluster` may re-send its publish fan-out (#1307).
