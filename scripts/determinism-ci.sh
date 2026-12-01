@@ -295,9 +295,22 @@ mixed_binary_split() {
       exit 1
     fi
   done
-  if ! cmp -s "$out/mixed-boundary.jsonl" "$out/head-boundary.jsonl"; then
+  # A pre-v5 binary never records `last_root_completed` (#2165), so the
+  # upgraded replica legitimately lacks it on instances the previous release
+  # last touched. The evidence is only READ for a drained instance (and a
+  # drained one lacking it routes the production loader to the replay
+  # migrator), so it is erased only where it is inert: instances that still
+  # hold an active element. Events, and the evidence on drained instances,
+  # stay compared strictly.
+  local inert='if .state.state.instances then
+      .state.state.instances |= map_values(
+        if (.active // {}) != {} then del(.last_root_completed) else . end)
+    else . end'
+  jq -c "$inert" "$out/mixed-boundary.jsonl" >"$out/mixed-boundary.norm.jsonl"
+  jq -c "$inert" "$out/head-boundary.jsonl" >"$out/head-boundary.norm.jsonl"
+  if ! cmp -s "$out/mixed-boundary.norm.jsonl" "$out/head-boundary.norm.jsonl"; then
     echo "::error::mixed-binary: the upgraded replica diverged from HEAD across the stranded-repair boundary (#2178)"
-    diff "$out/mixed-boundary.jsonl" "$out/head-boundary.jsonl" | head -20 || true
+    diff "$out/mixed-boundary.norm.jsonl" "$out/head-boundary.norm.jsonl" | head -20 || true
     exit 1
   fi
   echo "mixed-binary: upgraded replica agrees with HEAD across the boundary"
