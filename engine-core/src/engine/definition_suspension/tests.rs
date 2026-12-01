@@ -22,3 +22,19 @@ fn creation_allowed_iff_not_suspended() {
     assert!(creation_allowed(false));
     assert!(!creation_allowed(true));
 }
+
+#[test]
+fn revision_ordering_is_strict_with_a_legacy_boundary() {
+    assert_eq!(next_revision(0), 1);
+    assert_eq!(next_revision(u64::MAX), u64::MAX);
+    for stored in 0..4u64 {
+        for incoming in 0..4u64 {
+            let expected = incoming > stored || (incoming == 0 && stored == 0);
+            assert_eq!(revision_applies(stored, incoming), expected);
+        }
+    }
+    // Once a revisioned transition applied, a legacy (0) record never does.
+    assert!(!revision_applies(1, 0));
+    // A duplicate never re-applies.
+    assert!(!revision_applies(5, 5));
+}

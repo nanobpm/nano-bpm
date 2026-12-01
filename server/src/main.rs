@@ -5020,6 +5020,9 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
         events.push(Event::ProcessDefinitionSuspensionChanged {
             process_definition_key: key,
             suspended: state.suspended_process_definitions.contains(&key),
+            // The seed carries the version's revision, so applying it never
+            // overrides a newer transition the target already holds (#2177).
+            revision: state.definition_suspension_revision(key),
         });
     }
     events

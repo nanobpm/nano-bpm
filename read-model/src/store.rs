@@ -98,7 +98,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 7467504177106224011;
+const SCHEMA_FINGERPRINT: i64 = -6083006342212761268;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -176,7 +176,13 @@ CREATE TABLE process_definitions (
     -- (#1347-style replay identity): a transition applies iff its position is
     -- STRICTLY greater, so an overlapping-prefix replay of an older suspend
     -- never reverses a newer resume (or vice versa). `0` = none yet.
-    suspension_position INTEGER NOT NULL DEFAULT 0
+    suspension_position INTEGER NOT NULL DEFAULT 0,
+    -- The event's per-version monotonic suspension revision (#2177): a
+    -- revisioned transition applies iff STRICTLY newer, so a reordered or
+    -- re-seeded older transition never undoes a newer one. Pre-revision
+    -- records (revision 0) fall back to the position guard, only while no
+    -- revisioned transition has been projected (the upgrade boundary).
+    suspension_revision INTEGER NOT NULL DEFAULT 0
 );
 -- UNIQUE enforces one row per (process_id, version) so a redeploy of the same
 -- version can never create ambiguous \"latest version per id\" rows, and the
@@ -5080,10 +5086,11 @@ fn project_engine_state(
             ],
         )?;
         tx.cexecute(
-            "UPDATE process_definitions SET suspended = ?2 WHERE key = ?1",
+            "UPDATE process_definitions SET suspended = ?2, suspension_revision = ?3 WHERE key = ?1",
             params![
                 deployed.key as i64,
-                state.suspended_process_definitions.contains(&deployed.key) as i64
+                state.suspended_process_definitions.contains(&deployed.key) as i64,
+                state.definition_suspension_revision(deployed.key) as i64
             ],
         )?;
         for (element_id, element_type, element_name) in definition_element_rows(def) {
@@ -6084,14 +6091,20 @@ fn project_event(
         Event::ProcessDefinitionSuspensionChanged {
             process_definition_key,
             suspended,
+            revision,
         } => {
             tx.cexecute(
-                "UPDATE process_definitions SET suspended = ?2, suspension_position = ?3 \
-                 WHERE key = ?1 AND ?3 > suspension_position",
+                "UPDATE process_definitions \
+                 SET suspended = ?2, suspension_position = MAX(suspension_position, ?3), \
+                     suspension_revision = MAX(suspension_revision, ?4) \
+                 WHERE key = ?1 AND ( \
+                     (?4 > 0 AND ?4 > suspension_revision) \
+                     OR (?4 = 0 AND suspension_revision = 0 AND ?3 > suspension_position))",
                 params![
                     *process_definition_key as i64,
                     *suspended as i64,
-                    position as i64
+                    position as i64,
+                    *revision as i64
                 ],
             )?;
         }
@@ -9931,6 +9944,7 @@ mod definition_xml_tests {
             .export(&[&Event::ProcessDefinitionSuspensionChanged {
                 process_definition_key: 42,
                 suspended: true,
+                revision: 1,
             }])
             .unwrap();
         assert!(suspended(&store));
@@ -9939,6 +9953,7 @@ mod definition_xml_tests {
             .export(&[&Event::ProcessDefinitionSuspensionChanged {
                 process_definition_key: 42,
                 suspended: false,
+                revision: 2,
             }])
             .unwrap();
         assert!(!suspended(&store));
@@ -9953,9 +9968,11 @@ mod definition_xml_tests {
         for first in [true, false] {
             let store = ReadStore::open(None).unwrap();
             store.export(&[&deployed_event(42, "")]).unwrap();
+            // Pre-revision (legacy) records: the position guard decides.
             let change = |s| Event::ProcessDefinitionSuspensionChanged {
                 process_definition_key: 42,
                 suspended: s,
+                revision: 0,
             };
             let p1 = apply_at(&store, &change(first), 1);
             apply_at(&store, &change(!first), 2);
@@ -9964,6 +9981,39 @@ mod definition_xml_tests {
                 store.process_definition_by_key(42).unwrap().suspended,
                 !first,
                 "replayed older transition reversed the newer state"
+            );
+        }
+    }
+
+    /// Revisioned transitions delivered in ANY order (each at a fresh, later
+    /// position — a reordered peer delivery or a re-seed) converge on the
+    /// newest revision's state, and a legacy record never undoes one (#2177).
+    #[test]
+    fn revisioned_transitions_converge_regardless_of_delivery_order() {
+        let change = |s, revision| Event::ProcessDefinitionSuspensionChanged {
+            process_definition_key: 42,
+            suspended: s,
+            revision,
+        };
+        let transitions = [change(true, 1), change(false, 2), change(true, 3)];
+        let orders: [[usize; 3]; 6] = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for order in orders {
+            let store = ReadStore::open(None).unwrap();
+            store.export(&[&deployed_event(42, "")]).unwrap();
+            for i in order {
+                store.export(&[&transitions[i]]).unwrap();
+            }
+            store.export(&[&change(false, 0)]).unwrap();
+            assert!(
+                store.process_definition_by_key(42).unwrap().suspended,
+                "{order:?}"
             );
         }
     }

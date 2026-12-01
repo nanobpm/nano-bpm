@@ -1303,6 +1303,14 @@ pub enum Event {
     ProcessDefinitionSuspensionChanged {
         process_definition_key: Key,
         suspended: bool,
+        /// Per-version monotonic suspension revision (#2177): the owner
+        /// stamps each transition one past the version's current revision,
+        /// and an applier only applies a strictly newer one, so delivery
+        /// reordering and snapshot-seed replay cannot undo a newer state.
+        /// `serde(default)`: records journaled before revisions existed
+        /// decode as `0` (the single upgrade boundary).
+        #[cfg_attr(feature = "serde", serde(default))]
+        revision: u64,
     },
 
     /// A business id was assigned to a root process instance as part of a job

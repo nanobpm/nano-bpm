@@ -73,6 +73,7 @@ fn suspend_by_key_blocks_creation_repeat_is_noop_and_resume_unblocks() {
         vec![Event::ProcessDefinitionSuspensionChanged {
             process_definition_key: v2,
             suspended: true,
+            revision: 1,
         }]
     );
     // Creation pinned to v2 is rejected ...
@@ -107,6 +108,7 @@ fn suspend_by_key_blocks_creation_repeat_is_noop_and_resume_unblocks() {
         vec![Event::ProcessDefinitionSuspensionChanged {
             process_definition_key: v2,
             suspended: false,
+            revision: 2,
         }]
     );
     assert!(create_by_key(&mut engine, v2).is_ok());
@@ -328,4 +330,165 @@ fn delayed_dispatch_to_a_suspended_definition_starts_no_instance() {
     set(&mut engine, key, false);
     assert!(engine.apply_command(dispatch()).unwrap().is_empty());
     assert_eq!(instances_of(&engine, key), 0);
+}
+
+fn change(key: Key, suspended: bool, revision: u64) -> Event {
+    Event::ProcessDefinitionSuspensionChanged {
+        process_definition_key: key,
+        suspended,
+        revision,
+    }
+}
+
+/// Every delivery order of a suspend → resume → suspend sequence (and every
+/// duplication of it) converges every replica on the owner's final state: an
+/// older revision delivered late never undoes a newer one (#2177).
+#[test]
+fn out_of_order_suspend_and_resume_converge_on_every_replica() {
+    let mut deploys: Vec<Event> = Vec::new();
+    let mut fresh = Engine::new();
+    let def = |job_type: &str| {
+        ProcessBuilder::new("orders")
+            .start_event("start")
+            .service_task("work", job_type)
+            .end_event("end")
+            .connect("start", "work")
+            .connect("work", "end")
+            .build()
+            .unwrap()
+    };
+    deploys.extend(
+        fresh
+            .apply_command(Command::DeployProcess(def("a")))
+            .unwrap(),
+    );
+    deploys.extend(
+        fresh
+            .apply_command(Command::DeployProcess(def("b")))
+            .unwrap(),
+    );
+    let v1 = fresh.state().process_version("orders", 1).unwrap().key;
+    let mut transitions = Vec::new();
+    transitions.extend(set(&mut fresh, v1, true));
+    transitions.extend(set(&mut fresh, v1, false));
+    transitions.extend(set(&mut fresh, v1, true));
+    assert_eq!(
+        transitions,
+        vec![
+            change(v1, true, 1),
+            change(v1, false, 2),
+            change(v1, true, 3)
+        ]
+    );
+    let expected_set = fresh.state().suspended_process_definitions.clone();
+    let expected_rev = fresh
+        .state()
+        .process_definition_suspension_revisions
+        .clone();
+    assert!(expected_set.contains(&v1));
+
+    let orders: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    for order in orders {
+        let mut replica = Engine::new();
+        replica.install_deployment(&deploys);
+        for i in order {
+            replica.install_deployment(std::slice::from_ref(&transitions[i]));
+        }
+        // A duplicate of every transition, delivered again, changes nothing.
+        replica.install_deployment(&transitions);
+        assert_eq!(
+            replica.state().suspended_process_definitions,
+            expected_set,
+            "{order:?}"
+        );
+        assert_eq!(
+            replica.state().process_definition_suspension_revisions,
+            expected_rev,
+            "{order:?}"
+        );
+        assert!(matches!(
+            create_by_key(&mut replica, v1),
+            Err(EngineError::ProcessDefinitionSuspended { .. })
+        ));
+    }
+}
+
+/// A snapshot-seed copy of an OLDER state, re-applied over a replica that has
+/// already seen a newer transition (or replayed after it), never undoes it;
+/// and seed + replay of the newer journal reaches the owner's state (#2177).
+#[test]
+fn snapshot_seed_and_replay_never_undo_a_newer_suspension() {
+    let mut owner = Engine::new();
+    let (v1, _v2) = deploy_two_versions(&mut owner);
+    let mut journal: Vec<Event> = Vec::new();
+    let resumed = {
+        set(&mut owner, v1, true);
+        set(&mut owner, v1, false)
+    };
+    assert_eq!(resumed, vec![change(v1, false, 2)]);
+    let suspend_again = set(&mut owner, v1, true);
+    assert_eq!(suspend_again, vec![change(v1, true, 3)]);
+    journal.extend(suspend_again.clone());
+
+    // Snapshot of the owner taken at revision 2 (resumed), round-tripped.
+    let mut at_rev2 = Engine::new();
+    let (r1, _) = deploy_two_versions(&mut at_rev2);
+    assert_eq!(r1, v1);
+    set(&mut at_rev2, v1, true);
+    set(&mut at_rev2, v1, false);
+    let stale_seed = change(
+        v1,
+        at_rev2.state().suspended_process_definitions.contains(&v1),
+        at_rev2.state().definition_suspension_revision(v1),
+    );
+    assert_eq!(stale_seed, change(v1, false, 2));
+
+    // Replica A already holds revision 3; the stale seed must not undo it.
+    let mut a = Engine::new();
+    deploy_two_versions(&mut a);
+    a.install_deployment(&[change(v1, true, 3)]);
+    a.install_deployment(std::slice::from_ref(&stale_seed));
+    // Replica B restores the stale snapshot first, then replays the newer
+    // journal suffix (and the overlapping older records again).
+    let mut b = Engine::from_snapshot(at_rev2.snapshot());
+    b.install_deployment(&[change(v1, true, 1), change(v1, false, 2)]);
+    b.install_deployment(&journal);
+    b.install_deployment(&[stale_seed]);
+
+    for (name, replica) in [("seeded", &a), ("snapshot+replay", &b)] {
+        assert_eq!(
+            replica.state().suspended_process_definitions,
+            owner.state().suspended_process_definitions,
+            "{name}"
+        );
+        assert_eq!(
+            replica.state().process_definition_suspension_revisions,
+            owner.state().process_definition_suspension_revisions,
+            "{name}"
+        );
+    }
+}
+
+/// The upgrade boundary: a pre-revision (`revision: 0`) record applies in
+/// journal order on a replica that has never seen a revisioned transition, and
+/// never applies once one has (#2177).
+#[test]
+fn legacy_unrevisioned_records_apply_only_before_the_upgrade_boundary() {
+    let mut engine = Engine::new();
+    let (v1, _) = deploy_two_versions(&mut engine);
+    engine.install_deployment(&[change(v1, true, 0)]);
+    assert!(engine.state().suspended_process_definitions.contains(&v1));
+    engine.install_deployment(&[change(v1, false, 0)]);
+    assert!(!engine.state().suspended_process_definitions.contains(&v1));
+    // The owner's next transition continues from revision 0 -> 1.
+    assert_eq!(set(&mut engine, v1, true), vec![change(v1, true, 1)]);
+    engine.install_deployment(&[change(v1, false, 0)]);
+    assert!(engine.state().suspended_process_definitions.contains(&v1));
 }

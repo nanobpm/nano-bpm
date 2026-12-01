@@ -2793,6 +2793,12 @@ pub struct State {
     /// `serde(default)` so older snapshots deserialize with none suspended.
     #[cfg_attr(feature = "serde", serde(default))]
     pub suspended_process_definitions: BTreeSet<Key>,
+    /// The revision of the last applied `ProcessDefinitionSuspensionChanged`
+    /// per definition key (#2177): only a strictly newer revision applies, so
+    /// reordered or re-seeded transitions converge on every replica. Absent =
+    /// `0` (never transitioned, or only pre-revision legacy records).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub process_definition_suspension_revisions: BTreeMap<Key, u64>,
     pub instances: BTreeMap<Key, ProcessInstance>,
     pub jobs: BTreeMap<Key, Job>,
     /// The **settlement ledger** (#1181): for each *leased* job, every recorded
@@ -4122,6 +4128,14 @@ impl State {
             return Some(deployed);
         }
         self.processes.values().find(|d| d.key == key)
+    }
+
+    /// The current suspension revision of a definition version (`0` = none).
+    pub fn definition_suspension_revision(&self, key: Key) -> u64 {
+        self.process_definition_suspension_revisions
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The highest deployed version of `process_id` that is NOT suspended

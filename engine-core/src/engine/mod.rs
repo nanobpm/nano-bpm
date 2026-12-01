@@ -6422,6 +6422,10 @@ impl Engine {
                         Event::ProcessDefinitionSuspensionChanged {
                             process_definition_key,
                             suspended,
+                            revision: definition_suspension::next_revision(
+                                self.state
+                                    .definition_suspension_revision(process_definition_key),
+                            ),
                         },
                     );
                 }

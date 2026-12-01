@@ -34,6 +34,25 @@ pub fn creation_allowed(definition_suspended: bool) -> bool {
     !definition_suspended
 }
 
+/// The revision a new suspend/resume transition carries: one past the
+/// version's current revision (saturating, so the kernel is total). Revisions
+/// are per definition version and strictly increase with every transition
+/// the owner emits, so every replica orders transitions identically no matter
+/// the order in which they are delivered or re-seeded.
+pub fn next_revision(current: u64) -> u64 {
+    current.saturating_add(1)
+}
+
+/// Whether a `ProcessDefinitionSuspensionChanged` carrying `incoming` applies
+/// over the `stored` revision: only a strictly newer revision does, so a
+/// reordered, duplicated or re-seeded older transition can never undo a newer
+/// one. Revision `0` is the single upgrade boundary: records journaled before
+/// revisions existed decode as `0` and keep their original (journal-order)
+/// semantics only while no revisioned transition has been applied.
+pub fn revision_applies(stored: u64, incoming: u64) -> bool {
+    incoming > stored || (incoming == 0 && stored == 0)
+}
+
 #[cfg(test)]
 mod tests;
 

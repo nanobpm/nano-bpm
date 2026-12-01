@@ -20,3 +20,18 @@ fn definition_suspension_step_total_and_exact() {
     kani::cover!(step == SuspensionStep::Change);
     kani::cover!(step == SuspensionStep::Unchanged);
 }
+
+/// Revision ordering: a transition applies only when strictly newer (or both
+/// sides are pre-revision legacy), and `next_revision` always produces a
+/// revision that applies over the current one unless saturated.
+#[kani::proof]
+fn definition_suspension_revision_monotonic() {
+    let stored: u64 = kani::any();
+    let incoming: u64 = kani::any();
+    let applies = revision_applies(stored, incoming);
+    assert!(applies == (incoming > stored || (incoming == 0 && stored == 0)));
+    let next = next_revision(stored);
+    assert!(stored == u64::MAX || revision_applies(stored, next));
+    kani::cover!(applies);
+    kani::cover!(!applies);
+}
