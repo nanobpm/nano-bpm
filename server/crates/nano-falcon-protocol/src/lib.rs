@@ -694,7 +694,7 @@ pub enum ClientFrame {
         /// absent (a legacy frame, or no TTL) is `None` — never buffer — and an
         /// unset value is not serialized, so the legacy wire shape is
         /// unchanged. Only sent to a peer advertising
-        /// [`cluster_join::FEATURE_MESSAGE_BUFFERING`].
+        /// [`cluster_join::FEATURE_PEER_PUBLISH_BUFFERING`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
         time_to_live: Option<u64>,
         /// The publication's Zeebe `messageId` (#1943): a duplicate of a

@@ -12043,7 +12043,11 @@ impl ServerImpl {
                     .collect()
             })
             .unwrap_or_default();
-        // Dedup ordering (#1943): a `message_id` is checked on the hash
+        // Pre-flight (#1943): any buffered publication (positive TTL or a
+        // `message_id`) is applied on the hash partition FIRST, so an
+        // unreachable or unsupported hash writer is reported before this
+        // node's partition 0 applies (never a 200 for an unbuffered message).
+        // Dedup ordering: a `message_id` is checked on the hash
         // partition, and Zeebe rejects a duplicate before ANY partition
         // applies. When a peer writes the hash partition, apply there FIRST
         // so a 409 is surfaced before this node's partition 0 (message-start
@@ -12051,7 +12055,7 @@ impl ServerImpl {
         let mut completed: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut pre_key: Option<u64> = None;
         let mut pre_instance: Option<u64> = None;
-        if buffering.message_id.is_some() && self.peers.has_peers() {
+        if buffering.requires_peer_support() && self.peers.has_peers() {
             let topology = self.engine.topology();
             let hash_partition = nanobpmn_engine_core::subscription_partition(
                 &correlation_key,
@@ -12063,7 +12067,9 @@ impl ServerImpl {
                     tracing::warn!("message dedup pre-flight: node {node} unreachable: {e}");
                     CorrelateError::SubscriptionOpenPending
                 })?;
-                if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_BUFFERING) {
+                if !link
+                    .supports(nano_falcon_protocol::cluster_join::FEATURE_PEER_PUBLISH_BUFFERING)
+                {
                     tracing::warn!(
                         "message dedup pre-flight: node {node} does not support message \
                          buffering; not sending a buffered publication to it"
@@ -12217,7 +12223,7 @@ impl ServerImpl {
                         Ok(link)
                             if buffering.requires_peer_support()
                                 && !link.supports(
-                                    nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_BUFFERING,
+                                    nano_falcon_protocol::cluster_join::FEATURE_PEER_PUBLISH_BUFFERING,
                                 ) =>
                         {
                             // Nothing was sent: the partitions stay owed (a
@@ -37918,6 +37924,97 @@ mod clustered_startup_tests {
             instances().await,
             after_first,
             "a rejected duplicate must not start an instance on partition 0"
+        );
+    }
+
+    /// #1943 review: a positive-TTL publication WITHOUT a `messageId` must
+    /// also pre-flight its remote hash partition. Otherwise partition 0 applies
+    /// locally first (starting an instance) and the client gets a 200 even
+    /// though the hash writer cannot buffer and the message was never buffered.
+    #[tokio::test]
+    async fn ttl_only_publication_with_unsupported_hash_writer_has_no_local_side_effect() {
+        let proc = ProcessBuilder::new("order-flow")
+            .message_start_event("start", "order-placed")
+            .service_task("work", "ttl-work")
+            .end_event("end")
+            .connect("start", "work")
+            .connect("work", "end")
+            .build()
+            .expect("valid message-start process");
+        let mut names = std::collections::HashMap::new();
+        names.insert("order-flow".to_string(), "order.bpmn".to_string());
+        let partitions = (2..64u64)
+            .find(|n| nanobpmn_engine_core::subscription_partition("", *n) % 2 == 1)
+            .expect("a partition count placing the empty key on node 1");
+        // Node 1 owns the hash partition and advertises no buffering
+        // capability (a rolling-upgrade peer), so it cannot buffer.
+        let node1_topology = cluster::Topology {
+            node_id: 1,
+            peers: vec!["unused".into(), "unused".into()],
+            num_partitions: partitions,
+            replication_factor: 1,
+        };
+        let node1 = build_server_in_memory(
+            node1_topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect(),
+            node1_topology,
+        );
+        node1
+            .advertise_cluster_features
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let node1_url = serve_node(&node1).await;
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://unused".into(), node1_url],
+            num_partitions: partitions,
+            replication_factor: 1,
+        };
+        let node0 = build_server_in_memory(
+            topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect(),
+            topology,
+        );
+        node0
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy message-start process on the partition-0 owner");
+        let res = node0
+            .publish_message_cluster(
+                "order-placed".into(),
+                String::new(),
+                None,
+                None,
+                None,
+                MessageBuffering {
+                    time_to_live: Some(60_000),
+                    message_id: None,
+                },
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "an unbufferable TTL publication must not succeed, got {res:?}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let mut n = 0;
+        for h in node0.engine.all() {
+            n += h.with(|j| j.engine().state().instances.len()).await;
+        }
+        assert_eq!(
+            n, 0,
+            "partition 0 must not apply before the hash pre-flight"
         );
     }
 
