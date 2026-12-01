@@ -181,7 +181,7 @@ mod kani_proofs {
         ];
         let slice = &entries[..len];
         let r = next_startable_deferred(slice.iter().copied(), now);
-        kani::cover!(r == Some(1));
+        kani::cover!(r == Some(1) && slice[0].0 <= now && !slice[0].1);
         kani::cover!(r == Some(1) && slice[0].0 > now && slice[0].1);
         let ok = |j: usize| !slice[j].1 && slice[j].0 > now;
         match r {
