@@ -8,7 +8,7 @@ import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync,
 import { tmpdir } from "node:os";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
-import { LEDGER_PATH, straddledBoundary } from "./upgrade-boundary.mjs";
+import { LEDGER_PATH, effectiveHeadVersion, straddledBoundary } from "./upgrade-boundary.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const ledger = { boundaries: [{ version: "0.12.0" }, { version: "0.16.0" }] };
@@ -197,4 +197,24 @@ test("a helper that exits 0 without a verdict (CLI skipped) fails closed", () =>
     assert.equal(r.stdout, "");
     assert.match(r.stderr, /upgrade-boundary check failed \(exit 0\)/);
   } finally { f.cleanup(); }
+});
+
+test("HEAD counts boundaries recorded ahead of the release bump (#2224)", () => {
+  // Cargo still says 0.15.0, but the 0.16.0 boundary is already merged.
+  assert.equal(effectiveHeadVersion(ledger, "0.15.0"), "0.16.0");
+  assert.equal(straddledBoundary(ledger, "0.13.0", effectiveHeadVersion(ledger, "0.15.0")), "0.16.0");
+  assert.equal(effectiveHeadVersion(ledger, "0.16.0"), "0.16.0");
+  assert.equal(effectiveHeadVersion(ledger, "0.17.2"), "0.17.2");
+  assert.throws(() => effectiveHeadVersion(ledger, "garbage"));
+  const cli = resolve(root, "scripts/upgrade-boundary.mjs");
+  const r = spawnSync("node", [cli, "head-version", "0.0.1"], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(r.stdout.trim().length > 0);
+  assert.equal(spawnSync("node", [cli, "head-version", "bad"]).status, 3);
+  assert.equal(spawnSync("node", [cli, "head-version"]).status, 2);
+});
+
+test("harness derives HEAD's version through the ledger, not Cargo.toml alone", () => {
+  const sh = readFileSync(resolve(root, "scripts/upgrade-harness.sh"), "utf8");
+  assert.match(sh, /upgrade-boundary\.mjs" head-version/);
 });
