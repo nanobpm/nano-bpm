@@ -1223,6 +1223,11 @@ fn build_event_witnesses() -> Vec<Event> {
             child_instance_key: 62,
             variables: vars.clone(),
         },
+        // The #2118 marker that a retained release began its bridge.
+        Event::CallReleaseStarted {
+            instance_key: 60,
+            call_element_instance_key: 61,
+        },
         // The #901 bottom-to-top scope-subscription completion frame.
         Event::CompensationScopeSubscriptionCompleted {
             instance_key: 1,

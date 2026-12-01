@@ -212,6 +212,21 @@ pub fn apply(state: &mut State, event: &Event) {
                 },
             );
         }
+        // The retained release began its bridge (#2118): consume the record.
+        Event::CallReleaseStarted {
+            instance_key,
+            call_element_instance_key,
+        } => {
+            if state
+                .pending_call_releases
+                .get(call_element_instance_key)
+                .is_some_and(|r| r.parent_instance_key == *instance_key)
+            {
+                state
+                    .pending_call_releases
+                    .remove(call_element_instance_key);
+            }
+        }
     }
 }
 

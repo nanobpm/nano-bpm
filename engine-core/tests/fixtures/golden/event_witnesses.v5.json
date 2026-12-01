@@ -48,6 +48,12 @@
     }
   },
   {
+    "CallReleaseStarted": {
+      "call_element_instance_key": 61,
+      "instance_key": 60
+    }
+  },
+  {
     "CompensationScopeSubscriptionCompleted": {
       "instance_key": 1,
       "scope_subscription_key": 3,

@@ -20454,6 +20454,20 @@ impl Engine {
         let mut seed = child_variables.clone();
         seed.extend(output_updates.clone());
         let mut events = Vec::new();
+        // #2118: mark the retained release as in progress before the seed, so
+        // a journal cut past this point fails closed (see
+        // `Event::CallReleaseStarted`).
+        if self
+            .state
+            .pending_call_releases
+            .get(&child_eik)
+            .is_some_and(|r| r.parent_instance_key == instance_key)
+        {
+            events.push(Event::CallReleaseStarted {
+                instance_key,
+                call_element_instance_key: child_eik,
+            });
+        }
         if !seed.is_empty() {
             events.push(Event::ScopedVariablesUpdated {
                 instance_key,

@@ -1897,6 +1897,21 @@ pub enum Event {
         /// The child's variables at completion.
         variables: BTreeMap<String, Value>,
     },
+    /// The release of a retained call-activity output began writing into the
+    /// parent (#2118): the ad-hoc call-activity tool bridge is about to seed
+    /// the call activity's own scope. From here the release is in progress,
+    /// not lost, so this record consumes the retained
+    /// [`Event::CallReleaseOutputsRetained`] and a journal cut after it fails
+    /// closed instead of re-running the bridge over the seeded scope. A
+    /// release-specific marker, so an ordinary local variable write to the
+    /// call scope never drops the retained output. Additive variant (old
+    /// journals never contain it).
+    CallReleaseStarted {
+        /// The calling (parent) process instance.
+        instance_key: Key,
+        /// The parent's call-activity element instance being released.
+        call_element_instance_key: Key,
+    },
     RaftEntryApplied {
         index: u64,
         raft_state: String,
@@ -2641,6 +2656,7 @@ impl Event {
             Event::ProcessInstanceCreated { instance_key, .. }
             | Event::CalledProcessSeeded { instance_key, .. }
             | Event::CallReleaseOutputsRetained { instance_key, .. }
+            | Event::CallReleaseStarted { instance_key, .. }
             | Event::VariablesUpdated { instance_key, .. }
             | Event::ScopedVariablesUpdated { instance_key, .. }
             | Event::VariableScopeCreated { instance_key, .. }
@@ -3054,6 +3070,10 @@ impl Event {
                 child_instance_key,
                 ..
             } => m = m.max(*call_element_instance_key).max(*child_instance_key),
+            Event::CallReleaseStarted {
+                call_element_instance_key,
+                ..
+            } => m = m.max(*call_element_instance_key),
             Event::ProcessDeployed {
                 deployment_key,
                 process_definition_key,
