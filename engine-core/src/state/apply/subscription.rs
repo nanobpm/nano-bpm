@@ -502,9 +502,27 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
     }
 }
 
+/// An instance a message started has consumed that message: a catch in it
+/// must wait for ANOTHER message (Zeebe `existMessageCorrelation`). The
+/// inline publish path starts instances before the message is buffered (it
+/// seeds the ledger itself), but a deferred start (#2137) runs after the
+/// message was buffered, so the record must land on the buffered message
+/// before any of the new instance's subscriptions can scan it.
+fn record_start_consumption(state: &mut State, message_key: Key, instance_key: Key) {
+    if let Some(message) = state.buffered_messages.get_mut(&message_key) {
+        message.correlated_instances.insert(instance_key);
+    }
+}
+
 /// Message-start lock bookkeeping (#2137).
 pub(super) fn apply_message_start_lock(state: &mut State, event: &Event) {
     match event {
+        Event::MessageStartEventCorrelated {
+            message_key,
+            instance_key,
+            lock_partition: None,
+            ..
+        } => record_start_consumption(state, *message_key, *instance_key),
         Event::MessageStartEventCorrelated {
             message_key,
             process_id,
@@ -513,6 +531,7 @@ pub(super) fn apply_message_start_lock(state: &mut State, event: &Event) {
             lock_partition: Some(lock_partition),
             ..
         } => {
+            record_start_consumption(state, *message_key, *instance_key);
             state.message_start_lock_holders.insert(
                 *instance_key,
                 MessageStartLockHolder {

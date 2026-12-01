@@ -304,3 +304,90 @@ fn remote_instance_routes_the_release_to_the_lock_partition() {
     let again = lock_p.apply_command_at(release, 5_000).unwrap();
     assert!(again.is_empty(), "{again:?}");
 }
+
+/// r4748945067: an instance a DEFERRED message start created has consumed
+/// its starting (still buffered) message — its own catch on the same name and
+/// key must wait for another message, as for an inline start.
+#[test]
+fn deferred_start_instance_does_not_reconsume_its_starting_message() {
+    let mut engine = Engine::new();
+    let def = ProcessBuilder::new("p")
+        .message_start_event("ms", "go")
+        .service_task("work", "w")
+        .message_intermediate_catch_event("await", "go", "key")
+        .end_event("end")
+        .connect("ms", "work")
+        .connect("work", "await")
+        .connect("await", "end")
+        .build()
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let keyed = |n: i64, ttl: u64| Command::CorrelateMessage {
+        message_name: "go".into(),
+        correlation_key: "k".into(),
+        variables: vars(&[("n", Value::Int(n)), ("key", Value::Str("k".into()))]),
+        business_id: None,
+        message_key: None,
+        time_to_live: Some(ttl),
+        message_id: None,
+    };
+    // TTL 0: the first message is not buffered, so only the deferred one is.
+    let first = started(&engine.apply_command_at(keyed(1, 0), 1_000).unwrap());
+    engine.apply_command_at(keyed(2, 600_000), 2_000).unwrap();
+    let cancelled = engine
+        .apply_command_at(
+            Command::CancelInstance {
+                instance_key: first[0],
+                terminate_suspended: false,
+            },
+            3_000,
+        )
+        .unwrap();
+    let next = started(&cancelled);
+    assert_eq!(next.len(), 1, "{cancelled:?}");
+    let buffered = engine.state().buffered_messages.values().next().unwrap();
+    assert!(buffered.correlated_instances.contains(&next[0]));
+    // The deferred instance reaches its catch: it must not take message 2.
+    let advanced = complete_one(&mut engine, 4_000);
+    assert!(
+        !advanced
+            .iter()
+            .any(|e| matches!(e, Event::BufferedMessageCorrelated { .. })),
+        "the starting message must not also resume the catch: {advanced:?}"
+    );
+    assert_eq!(
+        engine.instance(next[0]).unwrap().state,
+        ProcessInstanceState::Active
+    );
+}
+
+/// r4748945110: the TTL checker expires a deferred start while the lock's
+/// holder is still running, so repeated TTL publishes cannot accumulate.
+#[test]
+fn ttl_maintenance_expires_deferred_starts_while_the_holder_runs() {
+    let mut engine = deployed();
+    engine.apply_command_at(publish("k", 1, 0), 1_000).unwrap();
+    engine
+        .apply_command_at(publish("k", 2, 1_000), 2_000)
+        .unwrap();
+    engine
+        .apply_command_at(publish("k", 3, 600_000), 2_500)
+        .unwrap();
+    let swept = engine
+        .apply_command_at(Command::TriggerTimers { now: 3_000 }, 3_000)
+        .unwrap();
+    assert_eq!(
+        swept
+            .iter()
+            .filter(|e| matches!(e, Event::MessageStartDeferredRemoved { .. }))
+            .count(),
+        1,
+        "{swept:?}"
+    );
+    let queue = &engine.state().message_start_deferred["p"]["k"];
+    assert_eq!(queue.len(), 1, "only the live n=3 start remains");
+    assert!(
+        !engine.state().message_start_locks.is_empty(),
+        "holder runs"
+    );
+}

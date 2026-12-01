@@ -4256,6 +4256,35 @@ impl Engine {
                         },
                     );
                 }
+                // Expire deferred message starts (#2137) past their TTL even
+                // while the lock's holder is still running: otherwise every
+                // TTL publish against a long-lived holder would stay queued
+                // (heap and snapshot growth) until the lock is released.
+                let mut expired_starts: Vec<(String, String, Key)> = Vec::new();
+                for (process_id, by_key) in &self.state.message_start_deferred {
+                    for (correlation_key, deferred) in by_key {
+                        for d in deferred {
+                            if d.deadline <= now {
+                                expired_starts.push((
+                                    process_id.clone(),
+                                    correlation_key.clone(),
+                                    d.message_key,
+                                ));
+                            }
+                        }
+                    }
+                }
+                for (process_id, correlation_key, message_key) in expired_starts {
+                    self.emit(
+                        &mut log,
+                        Event::MessageStartDeferredRemoved {
+                            partition: self.partition_id,
+                            process_id,
+                            correlation_key,
+                            message_key,
+                        },
+                    );
+                }
                 self.pending_timer_fires.extend(
                     due.into_iter()
                         .map(PendingTimerFire::Timer)
