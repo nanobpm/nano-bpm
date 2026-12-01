@@ -4280,7 +4280,12 @@ impl ServerImpl {
         // receive deployed definitions via cross-node replication (stage 1
         // broadcast). Single-node always owns partition 0, so this is unchanged.
         let owns_deploy_partition = topology.is_local(0);
-        if owns_deploy_partition && journals[0].is_fresh() {
+        // Under Raft a deployment is a command in partition 0's log (#2224):
+        // an out-of-log demo deploy would reach no replica of partition 0 (and
+        // shift partition 0's key counter ahead of its replicas'), so a
+        // replicated cluster starts without it.
+        let replicated = raft_enabled() || topology.replication_factor > 1;
+        if owns_deploy_partition && journals[0].is_fresh() && !replicated {
             // Pre-deploy a demo process so `createProcessInstance` (by id "demo")
             // has something to start. A real build would deploy from BPMN XML.
             let demo = ProcessBuilder::new("demo")
@@ -6484,6 +6489,11 @@ const DEPLOYMENTS_ENDPOINT_PATH: &str = "/v2/deployments";
 
 /// Error title of a deploy shed because the owner queue is full (#1932).
 const DEPLOY_OWNERS_SATURATED: &str = "Deployment owners saturated";
+/// Title of a deployment the engine rejected (400).
+const DEPLOY_INVALID: &str = "Invalid deployment";
+/// Title of a deployment partition 0's Raft leader could not take (503,
+/// retryable — #2224).
+const DEPLOY_PARTITION_UNAVAILABLE: &str = "Deployment partition unavailable";
 
 /// Default cap on queued + running deploy owners (#1932).
 const DEFAULT_DEPLOY_OWNER_CAP: usize = 64;
@@ -6491,10 +6501,21 @@ const DEFAULT_DEPLOY_OWNER_CAP: usize = 64;
 /// HTTP status for a local deploy error title: owner saturation is a
 /// retryable 503, every other local deploy failure is a client 400.
 fn deploy_error_status(title: &str) -> u16 {
-    if title == DEPLOY_OWNERS_SATURATED {
+    if title == DEPLOY_OWNERS_SATURATED || title == DEPLOY_PARTITION_UNAVAILABLE {
         503
     } else {
         400
+    }
+}
+
+/// A deploy rejected by the engine is invalid (400); a deploy that could not
+/// reach partition 0's Raft leader (or failed to replicate) is retryable (503,
+/// #2224).
+fn deploy_error_title(status: u16) -> &'static str {
+    if status >= 500 {
+        DEPLOY_PARTITION_UNAVAILABLE
+    } else {
+        DEPLOY_INVALID
     }
 }
 
@@ -19617,7 +19638,7 @@ impl ServerImpl {
         selection: DefinitionSelection,
         suspend: bool,
     ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
-        if !self.engine.topology().is_local(0) {
+        if self.deploy_target_node() != self.engine.topology().node_id {
             return self.forward_definition_suspension(selection, suspend).await;
         }
         self.apply_definition_suspension_local(selection, suspend)
@@ -19634,8 +19655,8 @@ impl ServerImpl {
         selection: DefinitionSelection,
         suspend: bool,
     ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
-        if !self.engine.topology().is_local(0) {
-            let owner = self.engine.topology().owner_of(0);
+        let owner = self.deploy_target_node();
+        if owner != self.engine.topology().node_id {
             return Err((
                 503,
                 format!("this node does not own the deploy partition; the owner is node {owner}"),
@@ -19658,6 +19679,58 @@ impl ServerImpl {
             // leave partition 0 changed but the other partitions unreplicated.
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
             let sel = requested;
+            if owner.deploys_through_raft() {
+                // Under Raft (#2224) a suspension is a command in partition 0's
+                // log, like the deployment itself: every replica of partition 0
+                // folds it, none takes it through the in-memory fan-in.
+                let Some(handle) = owner.engine_handle_for(0) else {
+                    return Err(raft_group_missing(0));
+                };
+                let targets = handle
+                    .with(move |journal: &mut Journal| {
+                        select_definition_versions(journal.engine().state(), &sel)
+                    })
+                    .await;
+                let mut events: Vec<Event> = Vec::new();
+                let mut outcomes = Vec::with_capacity(targets.len());
+                let mut failure: Option<(u16, String)> = None;
+                for (key, version) in targets {
+                    match owner
+                        .propose_partition_command(
+                            0,
+                            Command::SetProcessDefinitionSuspension {
+                                process_definition_key: key,
+                                suspended: suspend,
+                            },
+                            false,
+                        )
+                        .await
+                    {
+                        Ok((evs, _commit)) => {
+                            outcomes.push(DefinitionSuspensionOutcome {
+                                process_definition_key: key,
+                                version,
+                                changed: !evs.is_empty(),
+                            });
+                            events.extend(evs.iter().cloned());
+                        }
+                        Err(e) => {
+                            failure = Some(e);
+                            break;
+                        }
+                    }
+                }
+                if !events.is_empty() {
+                    let events = Arc::new(events);
+                    owner.replicate_deployment(&events).await;
+                    owner.install_into_raft_replicas(&events).await;
+                    owner.broadcast_deployment(&events, None).await;
+                }
+                if let Some(err) = failure {
+                    return Err(err);
+                }
+                return Ok(outcomes);
+            }
             let applied = owner
                 .engine
                 .deploy_partition()
@@ -19741,7 +19814,7 @@ impl ServerImpl {
         selection: DefinitionSelection,
         suspend: bool,
     ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
-        let owner = self.engine.topology().owner_of(0);
+        let owner = self.deploy_target_node();
         let link = self.peers.link(owner).await.map_err(|e| {
             (
                 503,
@@ -20335,7 +20408,8 @@ impl ServerImpl {
         // process. Otherwise forward the whole deploy to the owner over the
         // Falcon protocol and return its answer. Single-node always owns
         // partition 0, so this is the unchanged local path.
-        if self.engine.topology().is_local(0) {
+        let target = self.deploy_target_node();
+        if target == self.engine.topology().node_id {
             let parsed = match parse_deploy_resources(&resources) {
                 Ok(parsed) => parsed,
                 Err((_, detail)) => {
@@ -20365,7 +20439,7 @@ impl ServerImpl {
             }
         } else {
             Ok(forward_deploy_response(
-                self.forward_deploy(resources, tenant_id).await,
+                self.forward_deploy(target, resources, tenant_id).await,
             ))
         }
     }
@@ -20578,7 +20652,7 @@ impl ServerImpl {
                 ResolvedForms,
                 ResolvedResources,
             ),
-            String,
+            (&'static str, String),
         > =
             {
                 // The actor round-trip, commit wait, and deployment fan-out run in
@@ -20598,104 +20672,98 @@ impl ServerImpl {
                     ));
                 };
                 let owner = self.clone();
+                // Read back, from the post-apply deployment-partition state, the
+                // resolved (key, version) of every REQUESTED resource. Shared by
+                // the local apply and the Raft path (#2224), so both report the
+                // same resolution.
                 #[allow(clippy::type_complexity)]
-                let deploy =
-                    move |engine: &mut Journal| -> Result<
-                        (
-                            Arc<Vec<Event>>,
-                            Commit,
-                            Resolved,
-                            ResolvedDrgs,
-                            ResolvedDecisions,
-                            ResolvedForms,
-                            ResolvedResources,
-                        ),
-                        String,
-                    > {
-                        // One mixed deployment = ONE command = ONE deployment key
-                        // shared by every co-deployed resource, so
-                        // `bindingType: deployment` forms / linked resources resolve
-                        // (#1193). Never split it into per-kind commands.
-                        let (events, commit) = engine
-                            .apply_command(Command::DeployBundle(
-                                nanobpmn_engine_core::DeploymentBundle {
-                                    processes,
-                                    decisions,
-                                    forms,
-                                    resources: generic_resources,
-                                },
-                            ))
-                            .map_err(|e| e.to_string())?;
-                        let all_events = (*events).clone();
-                        let events = Arc::new(all_events);
-                        let resolved: Resolved = requested_ids
-                            .iter()
-                            .filter_map(|id| {
-                                engine
-                                    .state()
-                                    .processes
-                                    .get(id)
-                                    .map(|d| (id.clone(), d.key, d.version))
-                            })
-                            .collect();
-                        let resolved_drgs: ResolvedDrgs = requested_drg_ids
-                            .iter()
-                            .filter_map(|id| {
-                                engine
-                                    .state()
-                                    .decision_requirements
-                                    .get(id)
-                                    .map(|d| (id.clone(), d.drg.name.clone(), d.key, d.version))
-                            })
-                            .collect();
-                        let resolved_decisions: ResolvedDecisions = requested_drg_ids
-                            .iter()
-                            .filter_map(|id| engine.state().decision_requirements.get(id))
-                            .flat_map(|drg| {
-                                drg.drg
-                                    .decisions
-                                    .iter()
-                                    .filter_map(|d| {
-                                        engine.state().decisions.get(&d.id).map(|dep| {
-                                            (
-                                                dep.decision_id.clone(),
-                                                dep.decision_name.clone(),
-                                                dep.key,
-                                                dep.version,
-                                                drg.drg.id.clone(),
-                                                drg.key,
-                                            )
-                                        })
+                let resolve = move |engine: &Journal| -> (
+                    Resolved,
+                    ResolvedDrgs,
+                    ResolvedDecisions,
+                    ResolvedForms,
+                    ResolvedResources,
+                ) {
+                    let resolved: Resolved = requested_ids
+                        .iter()
+                        .filter_map(|id| {
+                            engine
+                                .state()
+                                .processes
+                                .get(id)
+                                .map(|d| (id.clone(), d.key, d.version))
+                        })
+                        .collect();
+                    let resolved_drgs: ResolvedDrgs = requested_drg_ids
+                        .iter()
+                        .filter_map(|id| {
+                            engine
+                                .state()
+                                .decision_requirements
+                                .get(id)
+                                .map(|d| (id.clone(), d.drg.name.clone(), d.key, d.version))
+                        })
+                        .collect();
+                    let resolved_decisions: ResolvedDecisions = requested_drg_ids
+                        .iter()
+                        .filter_map(|id| engine.state().decision_requirements.get(id))
+                        .flat_map(|drg| {
+                            drg.drg
+                                .decisions
+                                .iter()
+                                .filter_map(|d| {
+                                    engine.state().decisions.get(&d.id).map(|dep| {
+                                        (
+                                            dep.decision_id.clone(),
+                                            dep.decision_name.clone(),
+                                            dep.key,
+                                            dep.version,
+                                            drg.drg.id.clone(),
+                                            drg.key,
+                                        )
                                     })
-                                    .collect::<Vec<_>>()
-                            })
-                            .collect();
-                        let resolved_forms: ResolvedForms = requested_form_ids
-                            .iter()
-                            .filter_map(|id| {
-                                engine.state().forms.get(id).map(|f| {
-                                    (id.clone(), f.key, f.version, f.resource_name.clone())
                                 })
-                            })
-                            .collect();
-                        let resolved_resources: ResolvedResources = requested_resource_ids
-                            .iter()
-                            .filter_map(|id| {
-                                engine.state().resources.get(id).map(|r| {
-                                    (id.clone(), r.key, r.version, r.resource_name.clone())
-                                })
-                            })
-                            .collect();
-                        Ok((
-                            events,
-                            commit,
-                            resolved,
-                            resolved_drgs,
-                            resolved_decisions,
-                            resolved_forms,
-                            resolved_resources,
-                        ))
-                    };
+                                .collect::<Vec<_>>()
+                        })
+                        .collect();
+                    let resolved_forms: ResolvedForms = requested_form_ids
+                        .iter()
+                        .filter_map(|id| {
+                            engine
+                                .state()
+                                .forms
+                                .get(id)
+                                .map(|f| (id.clone(), f.key, f.version, f.resource_name.clone()))
+                        })
+                        .collect();
+                    let resolved_resources: ResolvedResources = requested_resource_ids
+                        .iter()
+                        .filter_map(|id| {
+                            engine
+                                .state()
+                                .resources
+                                .get(id)
+                                .map(|r| (id.clone(), r.key, r.version, r.resource_name.clone()))
+                        })
+                        .collect();
+                    (
+                        resolved,
+                        resolved_drgs,
+                        resolved_decisions,
+                        resolved_forms,
+                        resolved_resources,
+                    )
+                };
+                // One mixed deployment = ONE command = ONE deployment key shared
+                // by every co-deployed resource, so `bindingType: deployment`
+                // forms / linked resources resolve (#1193). Never split it into
+                // per-kind commands.
+                let command = Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle {
+                    processes,
+                    decisions,
+                    forms,
+                    resources: generic_resources,
+                });
                 let task = tokio::spawn(async move {
                     // Released when this owner finishes (#1932).
                     let _owner_permit = owner_permit;
@@ -20703,22 +20771,42 @@ impl ServerImpl {
                     // behind any in-flight (possibly cancelled) deploy, so its
                     // success implies every earlier apply is fully replicated.
                     let _serial = owner.deploy_pipeline.clone().lock_owned().await;
-                    let (
-                        events,
-                        commit,
-                        resolved,
-                        resolved_drgs,
-                        resolved_decisions,
-                        resolved_forms,
-                        resolved_resources,
-                    ) = owner.engine.deploy_partition().with(deploy).await?;
-                    // Durability first, then replicate the new definition(s) to the
-                    // other local partitions so any of them can instantiate the
-                    // process (the deployment itself is journaled only on partition
-                    // 0; replication is in-memory and re-derived on restart), and
-                    // under Raft (RF>1) into any follower replica engine actors. An
-                    // idempotent redeploy emits no events, so these are no-ops.
-                    commit.wait().await;
+                    let (events, resolution) = if owner.deploys_through_raft() {
+                        // Under Raft (#2224, #2229) the deployment is a command in
+                        // partition 0's log: every replica of partition 0 folds
+                        // the SAME events (message-start subscriptions and
+                        // timer-start arming included), so a leader change can
+                        // never leave a replica without them.
+                        let (events, _commit) = owner
+                            .propose_partition_command(0, command, false)
+                            .await
+                            .map_err(|(status, detail)| (deploy_error_title(status), detail))?;
+                        let Some(handle) = owner.engine_handle_for(0) else {
+                            return Err((DEPLOY_PARTITION_UNAVAILABLE, raft_group_missing(0).1));
+                        };
+                        (events, handle.with(move |journal| resolve(journal)).await)
+                    } else {
+                        let (events, commit, resolution) = owner
+                            .engine
+                            .deploy_partition()
+                            .with(move |engine: &mut Journal| {
+                                let (events, commit) =
+                                    engine.apply_command(command).map_err(|e| e.to_string())?;
+                                Ok::<_, String>((events, commit, resolve(engine)))
+                            })
+                            .await
+                            .map_err(|detail| (DEPLOY_INVALID, detail))?;
+                        // Durability first.
+                        commit.wait().await;
+                        (events, resolution)
+                    };
+                    // Replicate the new definition(s) to the other local
+                    // partitions so any of them can instantiate the process (the
+                    // deployment itself is journaled only on partition 0;
+                    // replication is in-memory and re-derived on restart), and
+                    // under Raft (RF>1) into any follower replica engine actors of
+                    // the OTHER partitions. An idempotent redeploy emits no
+                    // events, so these are no-ops.
                     owner.replicate_deployment(&events).await;
                     owner.install_into_raft_replicas(&events).await;
                     // Peer broadcast belongs to the same detached, serialized
@@ -20728,6 +20816,13 @@ impl ServerImpl {
                     // deployment request carries no `operationReference` yet
                     // (camunda#67491 re-sync) — `None`.
                     owner.broadcast_deployment(&events, None).await;
+                    let (
+                        resolved,
+                        resolved_drgs,
+                        resolved_decisions,
+                        resolved_forms,
+                        resolved_resources,
+                    ) = resolution;
                     Ok((
                         events,
                         Commit::ready(),
@@ -20740,7 +20835,10 @@ impl ServerImpl {
                 });
                 match task.await {
                     Ok(r) => r,
-                    Err(e) => Err(format!("deployment owner task failed: {e}")),
+                    Err(e) => Err((
+                        DEPLOY_INVALID,
+                        format!("deployment owner task failed: {e}"),
+                    )),
                 }
             };
         let (
@@ -20751,10 +20849,7 @@ impl ServerImpl {
             resolved_decisions,
             resolved_forms,
             resolved_resources,
-        ) = match deploy_result {
-            Ok(t) => t,
-            Err(e) => return Err(("Invalid deployment", e)),
-        };
+        ) = deploy_result?;
 
         // Every deploy emits a DeploymentCreated first (issue #47, Option B):
         // the engine mints the shared deployment key unconditionally so the
@@ -20930,13 +21025,27 @@ impl ServerImpl {
         // caller merely awaits its handle.
         let owner = self.clone();
         let task = tokio::spawn(async move {
-            let handles = owner.engine.all();
+            // Partition 0 folds deployments from its Raft log once this node
+            // hosts its member (#2224): never install the fan-in into it.
+            let skip_p0 = owner.deploys_through_raft();
+            let handles: Vec<DeepthiHandle> = owner
+                .engine
+                .topology()
+                .local_partitions()
+                .into_iter()
+                .filter(|p| !(skip_p0 && *p == 0))
+                .filter_map(|p| owner.engine.local_for_partition(p).cloned())
+                .collect();
+            let Some(first) = handles.first() else {
+                owner.install_into_raft_replicas(&Arc::new(events)).await;
+                return;
+            };
             let events = Arc::new(events);
             let durable = {
                 let events = Arc::clone(&events);
                 // Owner's durable commit under its shared guard.
-                let _lifecycle = handles[0].lifecycle_shared().await;
-                handles[0]
+                let _lifecycle = first.lifecycle_shared().await;
+                first
                     .with(move |journal| {
                         journal.install_deployment_durable_ref(&events, operation_reference)
                     })
@@ -20966,10 +21075,10 @@ impl ServerImpl {
     /// partition 0 receives an HTTP deploy. `Err` is `(status, detail)`.
     async fn forward_deploy(
         &self,
+        owner: u32,
         resources: Vec<(String, String)>,
         tenant_id: String,
     ) -> Result<models::DeploymentResult, (u16, String)> {
-        let owner = self.engine.topology().owner_of(0);
         let link = self.peers.link(owner).await.map_err(|e| {
             (
                 e.http_status(),
@@ -20993,6 +21102,29 @@ impl ServerImpl {
             .ok_or((502u16, "owner returned no deployment body".to_string()))?;
         serde_json::from_value(body)
             .map_err(|e| (502u16, format!("malformed deployment response: {e}")))
+    }
+
+    /// Whether a deployment is a command in partition 0's Raft log (#2224,
+    /// #2229): true once this node hosts a Raft member of partition 0. Every
+    /// replica of partition 0 then folds the deployment from the log, so none
+    /// of them may also take it through the in-memory fan-in (an engine that
+    /// already holds a definition treats the logged deploy as an idempotent
+    /// redeploy and emits nothing — the replicas would diverge).
+    fn deploys_through_raft(&self) -> bool {
+        self.raft.get(0).is_some()
+    }
+
+    /// The node a deployment must run on: partition 0's current Raft leader
+    /// when deployments go through its log (#2224), else partition 0's owner.
+    fn deploy_target_node(&self) -> u32 {
+        let topology = self.engine.topology();
+        if let Some(part) = self.raft.get(0)
+            && let Some(leader) = part.raft.metrics().borrow().current_leader
+            && let Ok(leader) = u32::try_from(leader)
+        {
+            return leader;
+        }
+        topology.owner_of(0)
     }
 
     /// Broadcasts an already-minted deployment's `ProcessDeployed` events to every
@@ -23772,7 +23904,18 @@ impl ServerImpl {
         if self.engine.is_single() {
             return;
         }
-        for handle in self.engine.all().iter().skip(1) {
+        // Every local partition but the deployment partition (0), which applied
+        // the deployment itself. A node that does not own partition 0 (e.g. its
+        // Raft leader after a failover, #2224) installs into ALL of its owned
+        // partitions.
+        let topology = self.engine.topology().clone();
+        for p in topology.local_partitions() {
+            if p == 0 {
+                continue;
+            }
+            let Some(handle) = self.engine.local_for_partition(p) else {
+                continue;
+            };
             let events = Arc::clone(events);
             // Engine lifecycle lock SHARED (#1473): a concurrent rebuild's
             // durable read → journal swap holds it exclusive, so this install
@@ -24013,7 +24156,12 @@ impl ServerImpl {
         if let Some(config) = &self.spill_config {
             config.apply(&mut journal);
         }
-        if !seed.is_empty() {
+        // A replica of partition 0 is NOT seeded: it folds every deployment
+        // from partition 0's Raft log / snapshot (#2224, #2229). Seeding it
+        // would turn the logged deploy into an idempotent no-op on this replica
+        // (no message-start subscription, no timer-start arming) and diverge it
+        // from its leader.
+        if p != 0 && !seed.is_empty() {
             journal.install_deployment(&seed);
         }
         let handle = DeepthiHandle::spawn(journal, p, None);
@@ -24448,17 +24596,17 @@ impl ServerImpl {
     /// every replica. A no-op (and zero overhead) when this node hosts no replica
     /// actors, i.e. single-node, RF=1, or Raft disabled.
     async fn install_into_raft_replicas(&self, events: &Arc<Vec<Event>>) {
+        // A replica of partition 0 never takes the fan-in: it folds every
+        // deployment from partition 0's Raft log (#2224, #2229), and an engine
+        // that already held the definition would apply the logged deploy as an
+        // idempotent no-op and diverge from its leader.
         let handles: Vec<DeepthiHandle> = {
             let map = self.raft_replicas.lock().unwrap_or_else(|e| e.into_inner());
-            if map.is_empty() {
-                return;
-            }
-            map.values().cloned().collect()
+            map.iter()
+                .filter(|(p, _)| **p != 0)
+                .map(|(_, h)| h.clone())
+                .collect()
         };
-        // The deployment was applied by partition 0's owner (`deploy_partition`):
-        // a replica of partition 0 takes every deployment event, message-start
-        // subscriptions included, so it mirrors that owner (#2224).
-        let deploying_partition = 0;
         for handle in handles {
             let events = Arc::clone(events);
             // Engine lifecycle lock SHARED (#1473): a concurrent rebuild's
@@ -24467,9 +24615,7 @@ impl ServerImpl {
             // between, where the swap would silently drop it.
             let _lifecycle = handle.lifecycle_shared().await;
             handle
-                .with(move |journal| {
-                    journal.install_deployment_replica(&events, deploying_partition)
-                })
+                .with(move |journal| journal.install_deployment(&events))
                 .await;
         }
     }
@@ -50067,22 +50213,6 @@ mod clustered_startup_tests {
         }
         let mut procs = vec![proc, auto];
         procs.extend(extra);
-        let (_r, events) = node0
-            .deploy_resources_locally(
-                procs,
-                &names,
-                Vec::new(),
-                &std::collections::HashMap::new(),
-                "<default>",
-            )
-            .await
-            .expect("deploy on the owner");
-        node1
-            .install_replicated_deployment(events.to_vec(), None)
-            .await;
-        node2
-            .install_replicated_deployment(events.to_vec(), None)
-            .await;
 
         let served = [
             (node0.clone(), listeners.remove(0)),
@@ -50131,6 +50261,20 @@ mod clustered_startup_tests {
             ok,
             "every partition must have its owning node as leader before creates"
         );
+        // Deploy through partition 0's Raft log, as production does once the
+        // groups are formed (#2224): every replica of partition 0 folds the
+        // deployment from the log; the other partitions get it through the
+        // peer broadcast.
+        node0
+            .deploy_resources_locally(
+                procs,
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy through partition 0's leader");
         // A leader-local policy needs the partition's REPLICATED lenient flag
         // before any leader-local lock is granted (#1661). In production the
         // first clock tick proposes it; run that tick here so the cluster starts

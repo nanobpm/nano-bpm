@@ -186,7 +186,8 @@ async fn assert_replicas_identical(nodes: [&ServerImpl; 3]) {
                 h.with(|j| {
                     let s = j.state();
                     format!(
-                        "{:?}|{:?}|{:?}|{:?}",
+                        "{:?}|{:?}|{:?}|{:?}|{:?}",
+                        s.message_start_subscriptions,
                         s.instances
                             .values()
                             .map(|i| (i.key, i.process_id.clone(), format!("{:?}", i.state)))
@@ -396,6 +397,39 @@ async fn rf3_delivery_record_holds_across_leadership_transfer() {
     transfer_leadership(nodes, 1, 0).await;
     await_agreed_leaders(&nodes).await;
     assert_every_retry_already_exists(nodes, &key).await;
+    await_delivered_once(&nodes).await;
+    assert_replicas_identical(nodes).await;
+
+    shutdown(nodes, handles).await;
+}
+
+/// #2229: deployments are commands in partition 0's Raft log, so every
+/// replica of partition 0 holds the deployment's message-start subscription.
+/// After partition 0's leadership moves off the node the deploy ran on, a
+/// message-start delivery starts EXACTLY one instance — on every replica,
+/// not only on the original deployer — and the replicas stay identical.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_message_start_after_partition_zero_leader_change_starts_once() {
+    let (n0, n1, n2, handles, key) = boot(None).await;
+    let nodes = [&n0, &n1, &n2];
+
+    for n in nodes {
+        let subscribed = n
+            .engine_handle_for(0)
+            .expect("replica of partition 0")
+            .with(|j| j.state().message_start_subscriptions.contains_key(MSG))
+            .await;
+        assert!(
+            subscribed,
+            "node {} folds the message-start subscription from the log",
+            node_id(n)
+        );
+    }
+
+    transfer_leadership(nodes, 0, 2).await;
+    await_agreed_leaders(&nodes).await;
+    let published = publish_until_settled(&n1, &key).await;
+    assert!(published.is_ok(), "the publication is delivered: {published:?}");
     await_delivered_once(&nodes).await;
     assert_replicas_identical(nodes).await;
 
