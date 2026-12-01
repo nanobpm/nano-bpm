@@ -17,9 +17,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nanobpmn_engine_core::{
-    Command, IncidentState, InstanceSnapshot, JobState, Key, MessageSubscriptionState, TimerState,
-    UserTaskState,
+    Command, IncidentState, InstanceSnapshot, JobState, Key, MessageSubscriptionKind,
+    MessageSubscriptionState, TimerKind, TimerState, UserTaskState,
 };
+
+/// Whether a subscription of `kind` is an event sub-process start: a scope
+/// trigger armed for the enclosing scope's life, not a token-holding wait.
+fn is_scope_trigger(kind: &MessageSubscriptionKind) -> bool {
+    matches!(kind, MessageSubscriptionKind::EventSubProcess { .. })
+}
 
 /// The routing facets of one cold instance, retained so its reverse-index
 /// entries can be removed wholesale when it is rehydrated.
@@ -51,6 +57,12 @@ struct ColdFacets {
     /// `true` when the instance holds known pending work the stranded repair
     /// rejects: a failed (incident-parked) job or an active incident (#2145).
     pending_work: bool,
+    /// `true` when the instance owns any open wait: a live job, an open
+    /// message, signal or conditional subscription, an armed timer or an open
+    /// user task (#2178). The single wait predicate the stranded-suspect scan
+    /// reads, derived at insert from every wait kind an [`InstanceSnapshot`]
+    /// carries, so a waiting instance is never paged in and re-spilled.
+    waits: bool,
 }
 
 /// A resident index from routing keys to the cold instance that owns them.
@@ -89,15 +101,30 @@ impl ColdIndex {
                 facets.activatable_job_types.push(job.job_type.clone());
             }
         }
+        // #2178 review: an event sub-process start (message / signal /
+        // conditional / timer) is a scope *trigger*, armed for the scope's
+        // whole life, not a token-holding wait. It keeps its routing entry
+        // (so a trigger still pages the instance in) but never counts as a
+        // wait — the stranded-repair kernel ignores it too, so a root resting
+        // on its plain end event with an armed trigger stays a suspect.
+        let mut blocking_wait = false;
         for sub in &snapshot.message_subscriptions {
             if sub.state == MessageSubscriptionState::Open {
+                blocking_wait |= !is_scope_trigger(&sub.kind);
                 let id = (sub.message_name.clone(), sub.correlation_key.clone());
                 self.by_message.entry(id.clone()).or_default().insert(key);
                 facets.messages.push(id);
+            } else if sub.state == MessageSubscriptionState::Opening {
+                // #2178 review: a cross-partition catch parks its token here
+                // while the canonical subscription lives on the message
+                // partition. It is a wait (not a stranded suspect), but no
+                // local message routes to it, so it gets no routing entry.
+                blocking_wait |= !is_scope_trigger(&sub.kind);
             }
         }
         for sub in &snapshot.signal_subscriptions {
             if sub.state == MessageSubscriptionState::Open {
+                blocking_wait |= !is_scope_trigger(&sub.kind);
                 self.by_signal
                     .entry(sub.signal_name.clone())
                     .or_default()
@@ -107,6 +134,7 @@ impl ColdIndex {
         }
         for timer in &snapshot.timers {
             if timer.state == TimerState::Created {
+                blocking_wait |= !matches!(timer.kind, TimerKind::EventSubProcess { .. });
                 self.by_timer.entry(timer.due_at).or_default().insert(key);
                 facets.timers.push(timer.due_at);
             }
@@ -124,6 +152,15 @@ impl ColdIndex {
                 facets.pending_work = true;
             }
         }
+        // #2178: conditional subscriptions have no routing entry in the
+        // index, but an open one is still a wait.
+        facets.waits = blocking_wait
+            || !facets.activatable_job_types.is_empty()
+            || !facets.user_tasks.is_empty()
+            || snapshot
+                .conditional_subscriptions
+                .iter()
+                .any(|s| s.state == MessageSubscriptionState::Open && !is_scope_trigger(&s.kind));
         for &scope in snapshot.instance.active.keys() {
             self.by_scope.insert(scope, key);
             facets.scopes.push(scope);
@@ -199,9 +236,9 @@ impl ColdIndex {
     /// at most `scan_limit` cold instances strictly after `after`, ascending,
     /// and returns the instances among them (roots and call-activity children
     /// alike) with no cold children and no wait state of
-    /// their own (no live job, open subscription, armed timer or open user
-    /// task) and no known pending work (failed job, active incident), plus the
-    /// cursor to resume from — the last key *examined*, or `None` once the
+    /// their own (no live job, open message/signal/conditional subscription,
+    /// armed timer or open user task: the `waits` facet, #2178) and no known
+    /// pending work (failed job, active incident), plus the cursor to resume from — the last key *examined*, or `None` once the
     /// index is exhausted. The budget bounds entries examined, not matches, so
     /// a backlog of non-suspects (parents of cold children, pending work) still
     /// makes bounded progress per sweep instead of being walked in full (#2145
@@ -229,13 +266,7 @@ impl ColdIndex {
             // event is repairable exactly like a child. An instance with cold
             // children is waiting on them, not stranded — the child is the
             // suspect and its rehydration brings the ancestors in.
-            if !self.by_parent.contains_key(key)
-                && !f.pending_work
-                && f.activatable_job_types.is_empty()
-                && f.messages.is_empty()
-                && f.timers.is_empty()
-                && f.user_tasks.is_empty()
-            {
+            if !self.by_parent.contains_key(key) && !f.pending_work && !f.waits {
                 suspects.push(*key);
             }
         }
@@ -503,8 +534,7 @@ mod tests {
     use std::sync::Arc;
 
     use nanobpmn_engine_core::{
-        Job, MessageSubscription, MessageSubscriptionKind, ProcessInstance, ProcessInstanceState,
-        Timer, TimerKind,
+        Job, MessageSubscription, ProcessInstance, ProcessInstanceState, Timer,
     };
 
     use super::*;
@@ -647,6 +677,211 @@ mod tests {
         // Exhausting the index ends the pass.
         assert_eq!(idx.stranded_child_suspects(Some(35), 2), (vec![40], None));
         assert_eq!(idx.stranded_child_suspects(Some(40), 2), (vec![], None));
+    }
+
+    /// #2178 (from the #2155 review): an instance blocked on ANY open
+    /// subscription is waiting, not stranded. The suspect scan once ignored
+    /// signal and conditional subscriptions, so the stranded sweep paged such
+    /// an instance in, found nothing to repair, memory pressure spilled it
+    /// again, and the next sweep paged it back in: an endless spill/restore
+    /// cycle. Each wait kind a cold snapshot can own must exclude it, and only
+    /// an OPEN subscription counts as a wait.
+    #[test]
+    fn instances_blocked_on_any_subscription_are_not_stranded_suspects() {
+        use nanobpmn_engine_core::{ConditionalSubscription, SignalSubscription};
+        let idle = |key: Key| {
+            let mut snap = snapshot_with_job(key, key + 1, "w");
+            snap.jobs[0].state = JobState::Completed;
+            snap
+        };
+        let signal = |key: Key, state| SignalSubscription {
+            key: key + 2,
+            instance_key: key,
+            element_instance_key: 0,
+            element_id: "s".into(),
+            signal_name: "go".into(),
+            state,
+            kind: MessageSubscriptionKind::IntermediateCatch,
+        };
+        let conditional = |key: Key, state| ConditionalSubscription {
+            key: key + 3,
+            instance_key: key,
+            element_instance_key: 0,
+            element_id: "c".into(),
+            condition: "=x > 1".into(),
+            referenced_vars: vec!["x".into()],
+            state,
+            kind: MessageSubscriptionKind::IntermediateCatch,
+        };
+        let mut idx = ColdIndex::default();
+        let mut on_signal = idle(10);
+        on_signal
+            .signal_subscriptions
+            .push(signal(10, MessageSubscriptionState::Open));
+        idx.insert(&on_signal);
+        let mut on_condition = idle(20);
+        on_condition
+            .conditional_subscriptions
+            .push(conditional(20, MessageSubscriptionState::Open));
+        idx.insert(&on_condition);
+        // Settled subscriptions are history, not waits: still suspects.
+        let mut settled = idle(30);
+        settled
+            .signal_subscriptions
+            .push(signal(30, MessageSubscriptionState::Correlated));
+        settled
+            .conditional_subscriptions
+            .push(conditional(30, MessageSubscriptionState::Correlated));
+        idx.insert(&settled);
+        assert_eq!(idx.stranded_child_suspects(None, 10), (vec![30], None));
+
+        // Restoring and re-spilling the waiting instances never makes them
+        // suspects: no sweep pages them in again.
+        for _ in 0..3 {
+            idx.remove(10);
+            idx.remove(20);
+            idx.insert(&on_signal);
+            idx.insert(&on_condition);
+            assert_eq!(idx.stranded_child_suspects(None, 10), (vec![30], None));
+        }
+    }
+
+    /// #2178 review: an armed event sub-process start (message, signal,
+    /// conditional or timer) is a scope trigger, not a wait. A legacy-cold
+    /// root resting on its plain end event with one armed is still a stranded
+    /// suspect — the repair kernel ignores triggers — yet the trigger keeps its
+    /// routing entry so it can still page the instance in.
+    #[test]
+    fn armed_event_subprocess_triggers_are_not_waits() {
+        use nanobpmn_engine_core::{ConditionalSubscription, SignalSubscription};
+        let esp = || MessageSubscriptionKind::EventSubProcess {
+            esp_element_id: "esp".into(),
+            interrupting: false,
+        };
+        let idle = |key: Key| {
+            let mut snap = snapshot_with_job(key, key + 1, "w");
+            snap.jobs[0].state = JobState::Completed;
+            snap
+        };
+        let mut idx = ColdIndex::default();
+        let mut on_message = idle(10);
+        on_message.message_subscriptions.push(MessageSubscription {
+            key: 12,
+            instance_key: 10,
+            element_instance_key: 0,
+            element_id: "m".into(),
+            message_name: "msg".into(),
+            correlation_key: "ck".into(),
+            state: MessageSubscriptionState::Open,
+            kind: esp(),
+            correlated_message_keys: Default::default(),
+            awaiting_ack: None,
+            rescan_from: None,
+            resume_pending: false,
+            resume_generation: 0,
+            deferred: false,
+            last_answered_delivery: 0,
+        });
+        idx.insert(&on_message);
+        let mut on_signal = idle(20);
+        on_signal.signal_subscriptions.push(SignalSubscription {
+            key: 22,
+            instance_key: 20,
+            element_instance_key: 0,
+            element_id: "s".into(),
+            signal_name: "go".into(),
+            state: MessageSubscriptionState::Open,
+            kind: esp(),
+        });
+        idx.insert(&on_signal);
+        let mut on_condition = idle(30);
+        on_condition
+            .conditional_subscriptions
+            .push(ConditionalSubscription {
+                key: 32,
+                instance_key: 30,
+                element_instance_key: 0,
+                element_id: "c".into(),
+                condition: "=x > 1".into(),
+                referenced_vars: vec!["x".into()],
+                state: MessageSubscriptionState::Open,
+                kind: esp(),
+            });
+        idx.insert(&on_condition);
+        let mut on_timer = idle(40);
+        on_timer.timers.push(Timer {
+            key: 42,
+            instance_key: 40,
+            element_instance_key: 0,
+            element_id: "t".into(),
+            due_at: 7,
+            state: TimerState::Created,
+            kind: TimerKind::EventSubProcess {
+                esp_element_id: "esp".into(),
+                interrupting: true,
+            },
+            repetitions: None,
+        });
+        idx.insert(&on_timer);
+        assert_eq!(
+            idx.stranded_child_suspects(None, 10),
+            (vec![10, 20, 30, 40], None)
+        );
+        assert_eq!(idx.by_signal.get("go").map(|s| s.len()), Some(1));
+        assert_eq!(idx.by_timer.get(&7).map(|s| s.len()), Some(1));
+        assert_eq!(idx.by_message.len(), 1);
+    }
+
+    /// #2178 review: a cross-partition message catch parks its token in an
+    /// instance-partition `Opening` subscription. That is a wait, so the
+    /// instance is not a stranded suspect, but no local message routes to it.
+    #[test]
+    fn cross_partition_opening_message_catch_is_a_wait_without_routing() {
+        let sub = |key: Key, kind| MessageSubscription {
+            key: key + 2,
+            instance_key: key,
+            element_instance_key: 0,
+            element_id: "m".into(),
+            message_name: "msg".into(),
+            correlation_key: "ck".into(),
+            state: MessageSubscriptionState::Opening,
+            kind,
+            correlated_message_keys: Default::default(),
+            awaiting_ack: None,
+            rescan_from: None,
+            resume_pending: false,
+            resume_generation: 0,
+            deferred: false,
+            last_answered_delivery: 0,
+        };
+        let idle = |key: Key| {
+            let mut snap = snapshot_with_job(key, key + 1, "w");
+            snap.jobs[0].state = JobState::Completed;
+            snap
+        };
+        let mut idx = ColdIndex::default();
+        let mut catch = idle(10);
+        catch
+            .message_subscriptions
+            .push(sub(10, MessageSubscriptionKind::IntermediateCatch));
+        idx.insert(&catch);
+        // An Opening event sub-process trigger is still not a wait.
+        let mut trigger = idle(20);
+        trigger.message_subscriptions.push(sub(
+            20,
+            MessageSubscriptionKind::EventSubProcess {
+                esp_element_id: "esp".into(),
+                interrupting: false,
+            },
+        ));
+        idx.insert(&trigger);
+        assert_eq!(idx.stranded_child_suspects(None, 10), (vec![20], None));
+        assert!(idx.by_message.is_empty());
+        for _ in 0..3 {
+            idx.remove(10);
+            idx.insert(&catch);
+            assert_eq!(idx.stranded_child_suspects(None, 10), (vec![20], None));
+        }
     }
 
     #[test]
