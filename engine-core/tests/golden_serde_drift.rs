@@ -1937,7 +1937,7 @@ fn canonical_json_is_insensitive_to_map_insertion_order() {
 
 /// Defect class (#2145 review): an event serialized in a shape the journal's
 /// RECORD decoder does not accept. A unit variant serializes as a bare JSON
-/// string (`"StrandedRepairBoundaryMarked"`), not an object, and
+/// string, not an object, and
 /// `decode_record_json` once rejected every non-object line as `Malformed`
 /// (which journal recovery treats as a torn tail). Every event the golden
 /// corpus, the witnesses and the determinism corpus produce, which covers every
@@ -1955,12 +1955,6 @@ fn every_pinned_event_round_trips_through_the_journal_record_codec() {
             events.extend(emitted);
         }
     }
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, Event::StrandedRepairBoundaryMarked)),
-        "the corpus must exercise the unit-variant wire shape"
-    );
     for event in &events {
         for reference in [None, Some(7)] {
             let line =

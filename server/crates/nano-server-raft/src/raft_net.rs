@@ -489,8 +489,7 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
-        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_STRANDED_COMPLETION_RECOVERY,
-        FEATURE_STRANDED_COMPLETION_RECOVERY_V2, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -535,14 +534,6 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
             {
                 required.push(FEATURE_MESSAGE_CORRELATION_ACK_V2);
             }
-            // #2145: parent-addressed releases are leader-decided v2 output a
-            // v1 peer would decode but ignore, skipping the release.
-            if let Command::RecoverStrandedCompletions { call_releases, .. } = &item.command
-                && !call_releases.is_empty()
-                && !required.contains(&FEATURE_STRANDED_COMPLETION_RECOVERY_V2)
-            {
-                required.push(FEATURE_STRANDED_COMPLETION_RECOVERY_V2);
-            }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
                 Command::CreateClusterVariable { .. }
@@ -572,10 +563,9 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                 Command::DeleteProcessInstanceHistory { .. } => {
                     FEATURE_PROCESS_INSTANCE_HISTORY_DELETION
                 }
-                Command::RecoverStrandedCompletions { .. } => FEATURE_STRANDED_COMPLETION_RECOVERY,
-                // #2145: the stranded-repair upgrade boundary is a variant
-                // older binaries cannot decode.
-                Command::MarkStrandedRepairBoundary => FEATURE_STRANDED_COMPLETION_RECOVERY_V2,
+                // The stranded-completion repair (#2087, #2145, #2118) ships
+                // inside the v0.16.0 upgrade boundary (quiesced all-nodes
+                // upgrade): no capability gate, so it requires nothing.
                 _ => continue,
             };
             if !required.contains(&feature) {
@@ -787,32 +777,17 @@ mod codec_tests {
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_PROCESS_INSTANCE_HISTORY_DELETION]
         );
-        // #2087: the stranded-completion replay never ships to a peer that
-        // cannot decode it.
-        assert_eq!(
-            required_features_for(&req(vec![entry(Command::RecoverStrandedCompletions {
-                instance_keys: vec![1],
-                call_releases: vec![(2, 3)],
-            })])),
-            vec![
-                nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY_V2,
-                nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY,
-            ]
-        );
-        // #2145: the upgrade boundary entry never ships to a pre-boundary peer.
-        assert_eq!(
-            required_features_for(&req(vec![entry(Command::MarkStrandedRepairBoundary)])),
-            vec![nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY_V2]
-        );
-        // #2145: the legacy shape (no parent-addressed releases) stays v1, so
-        // a retained pre-#2145 entry still ships to a v1 peer.
-        assert_eq!(
-            required_features_for(&req(vec![entry(Command::RecoverStrandedCompletions {
-                instance_keys: vec![1],
-                call_releases: Vec::new(),
-            })])),
-            vec![nano_falcon_protocol::cluster_join::FEATURE_STRANDED_COMPLETION_RECOVERY]
-        );
+        // The stranded-completion repair is an upgrade-boundary change, not a
+        // capability-gated one: no shape of it requires a peer feature.
+        for call_releases in [Vec::new(), vec![(2, 3)]] {
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::RecoverStrandedCompletions {
+                    instance_keys: vec![1],
+                    call_releases,
+                })])),
+                Vec::<&str>::new()
+            );
+        }
         // #1863: a SUSPENDED-terminating cancel never ships to a peer that
         // would reject it; the legacy cancel requires nothing.
         assert_eq!(

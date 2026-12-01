@@ -134,9 +134,16 @@ mappings) now journals the additive `Event::CallReleaseOutputsRetained` just
 before its `ProcessInstanceCompleted`. The record holds the child's variables
 until the parent's call activity consumes them, so the stranded-completion net
 can release a parent with the child's real output, independent of the
-completed child's shell. A previous-release binary cannot decode it. This is
-part of the single v0.16.0 boundary: no rolling upgrade across it, and no
-capability latch.
+completed child's shell. The ad-hoc tool bridge journals the additive
+`Event::CallReleaseStarted` when it seeds a call scope from that record. A
+previous-release binary decodes neither. The stranded-completion repair
+itself (`Command::RecoverStrandedCompletions`, #2087 / #2145) is new in this
+release too. All of this is part of the single v0.16.0 boundary: a quiesced,
+all-nodes-same-version upgrade with no rolling upgrade across it, and no
+capability gate or latch (there is no `stranded-completion-recovery-*`
+cluster feature). The determinism gate pins the new events as a ratified
+upgrade-boundary divergence (`call-release-output-retained` in
+`engine-core/examples/determinism/divergence-allowlist.json`).
 
 ### 2. Tag every bumped train from the merge commit
 

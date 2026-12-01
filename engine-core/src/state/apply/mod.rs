@@ -192,10 +192,6 @@ pub fn apply(state: &mut State, event: &Event) {
         Event::LenientCompletionSet { lenient } => {
             state.lenient_completion |= *lenient;
         }
-        // The stranded-repair upgrade boundary (#2145): one-way.
-        Event::StrandedRepairBoundaryMarked => {
-            state.stranded_repair_boundary = true;
-        }
         // A retained call-activity release (#2118).
         Event::CallReleaseOutputsRetained {
             instance_key,

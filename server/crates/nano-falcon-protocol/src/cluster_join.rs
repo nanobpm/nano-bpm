@@ -140,23 +140,6 @@ pub const FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD: &str =
 /// peer does not advertise this, rather than silently skipping its instances.
 pub const FEATURE_DEFINITION_INSTANCE_LISTING: &str = "definition-instance-listing-v1";
 
-/// Stranded-completion recovery (#2087): this binary decodes and applies
-/// `Command::RecoverStrandedCompletions`. An older binary cannot decode it, so
-/// a leader proposes the safety-net replay only while every peer advertises
-/// this, and an entry carrying it never ships to a peer that does not.
-pub const FEATURE_STRANDED_COMPLETION_RECOVERY: &str = "stranded-completion-recovery-v1";
-
-/// Leader-decided stranded-completion repair (#2145): this binary applies the
-/// parent-addressed `call_releases` of `Command::RecoverStrandedCompletions`.
-/// A v1-only binary decodes the command but ignores that field, so it would
-/// skip releases the leader decided and diverge. A leader proposes the repair
-/// only while every peer advertises this, and neither an entry carrying
-/// `call_releases` nor the `MarkStrandedRepairBoundary` upgrade boundary
-/// ever ships to a peer that does not. Which semantics a replica APPLIES is
-/// decided by that boundary entry's position in the log, never by this
-/// advertisement.
-pub const FEATURE_STRANDED_COMPLETION_RECOVERY_V2: &str = "stranded-completion-recovery-v2";
-
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -172,8 +155,6 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_MESSAGE_CORRELATION_ACK_V2,
     FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
     FEATURE_EVENT_GATEWAY_RUNTIME,
-    FEATURE_STRANDED_COMPLETION_RECOVERY,
-    FEATURE_STRANDED_COMPLETION_RECOVERY_V2,
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
     FEATURE_DEFINITION_INSTANCE_LISTING,
 ];

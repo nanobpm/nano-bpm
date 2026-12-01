@@ -114,7 +114,10 @@
       "scenario": "multi-instance-body-output-mapping",
       "expected": {
         "only_in_prev": [
-          { "variant": "VariablesUpdated", "variable": "status" }
+          {
+            "variant": "VariablesUpdated",
+            "variable": "status"
+          }
         ],
         "unbalanced": {
           "reason": "Zeebe parity (#1999): an MI activity's zeebe:output mappings run per inner instance only; the previous release re-applied them at body completion, writing the mapping target (`status`) an extra time. Head stops emitting that write outright, so prev's VariablesUpdated has no head counterpart."
@@ -239,6 +242,24 @@
       "issue": "#2137",
       "upgrade": "upgrade-boundary",
       "rationale": "upgrade-boundary: project policy, no capability gate (operator decision on https://github.com/nanobpm/nano-bpm/pull/2194). Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a mixed-version cluster would journal different events for the same publish — the new build takes a message-start lock and defers or drops a repeat same-key publish while the holder is active, where the old build starts another instance — so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
+    },
+    {
+      "scenario": "call-release-output-retained",
+      "expected": {
+        "remint_keys": true,
+        "only_in_head": [
+          {
+            "variant": "CallReleaseOutputsRetained"
+          }
+        ],
+        "unbalanced": {
+          "reason": "#2118: a child whose call activity propagates its variables (or has output mappings) now journals its output as CallReleaseOutputsRetained just before it completes, so the stranded-completion repair can release the parent with the child's real output even after the completed child is evicted. The previous release journals no such record, so head's event has no prev counterpart. The scenario runs after key-shifting scenarios, so its keys are re-minted."
+        }
+      },
+      "introduced_in": "v0.16.0",
+      "issue": "#2118",
+      "upgrade": "upgrade-boundary",
+      "rationale": "upgrade-boundary: Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a previous-release member cannot decode CallReleaseOutputsRetained (nor the companion CallReleaseStarted, or the stranded-completion repair command), so a mixed-version cluster would journal different events for the same command. There is no capability gate or latch: the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
     }
   ]
 }

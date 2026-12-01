@@ -1115,14 +1115,6 @@ impl Engine {
         self.state.message_correlation_ack_v2_latched
     }
 
-    /// Whether this partition's retained log/snapshot is past the
-    /// stranded-repair upgrade boundary (#2145): its state then depends on
-    /// `stranded-completion-recovery-v2` semantics. One-way, and survives
-    /// compaction because it lives in the snapshotted state.
-    pub fn stranded_repair_boundary_required(&self) -> bool {
-        self.state.stranded_repair_boundary
-    }
-
     /// The worker a terminal job event attributes (#963): the replicated
     /// command's stamp when present (authoritative on every replica, including
     /// a "resolved absent" `worker: None`), else the live job's attribution for
@@ -7935,12 +7927,6 @@ impl Engine {
                 // strand a leader-local activation it never saw.
                 if lenient {
                     self.emit(&mut log, Event::LenientCompletionSet { lenient });
-                }
-            }
-            Command::MarkStrandedRepairBoundary => {
-                // One-way and idempotent (#2145): the boundary is crossed once.
-                if !self.state.stranded_repair_boundary {
-                    self.emit(&mut log, Event::StrandedRepairBoundaryMarked);
                 }
             }
         }

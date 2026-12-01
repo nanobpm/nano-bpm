@@ -5109,9 +5109,6 @@ fn a_cut_after_the_adhoc_tool_seed_does_not_replay_the_retained_release() {
     );
     let mut replica = Engine::new();
     replica.apply_replayed_events(journal[..=cut].to_vec());
-    replica
-        .apply_command(Command::MarkStrandedRepairBoundary)
-        .unwrap();
     assert_eq!(
         replica.stranded_completion_command(),
         None,

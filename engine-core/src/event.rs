@@ -1870,13 +1870,6 @@ pub enum Event {
     /// the same log index, a snapshot carries it and a journal replay restores
     /// it. Additive variant (old journals never contain it).
     LenientCompletionSet { lenient: bool },
-    /// The stranded-repair upgrade boundary was crossed (#2145) by a
-    /// replicated [`crate::Command::MarkStrandedRepairBoundary`]. From this
-    /// record on, `RecoverStrandedCompletions` applies the leader-decided
-    /// semantics; before it, the previous release's. Engine state: a snapshot
-    /// carries it and a journal replay restores it at the same position.
-    /// Additive variant (old journals never contain it).
-    StrandedRepairBoundaryMarked,
     /// A completing call-activity child's output was retained for its
     /// parent's release (#2118). Written just before the child's
     /// `ProcessInstanceCompleted` (which drops the child's variables, ADR
@@ -2785,7 +2778,6 @@ impl Event {
             | Event::ProcessStartTimerFired { .. }
             | Event::RaftEntryApplied { .. }
             | Event::LenientCompletionSet { .. }
-            | Event::StrandedRepairBoundaryMarked
             | Event::RoutedDeliveryRecorded { .. }
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }
@@ -3792,7 +3784,7 @@ pub fn decode_record_json(line: &str) -> Result<Record, EventDecodeError> {
             // keep only the last) so each `event` occurrence is classified.
             return match top_level_members(line) {
                 // Not an object. A unit variant's bare form is a complete JSON
-                // string (`"StrandedRepairBoundaryMarked"`), so the bare-event
+                // string (e.g. `"SomeUnitVariant"`), so the bare-event
                 // decoder classifies exactly that shape: a known unit variant
                 // decodes, an unknown one is the typed fail-closed
                 // `UnknownVariant`. Anything else (a torn tail, including a torn

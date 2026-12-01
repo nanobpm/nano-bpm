@@ -91,17 +91,11 @@ impl Engine {
             // where the child still holds its variables) is unaffected.
             // #2118: unless the child's output was retained durably
             // (`CallReleaseOutputsRetained`) — then the release replays it.
-            //
-            // Only past the upgrade boundary entry: before it, the previous
-            // release's semantics apply, so a retained pre-boundary log
-            // replays to exactly the state that release produced.
-            let boundary = self.state.stranded_repair_boundary;
             facts.parent_call_owns_work = self.element_owns_pending_work(parent, call_eik)
                 || self.state.instances.get(&parent).is_some_and(|p| {
                     p.active.get(&call_eik).is_some_and(|id| {
                         self.has_execution_listeners(parent, id)
-                            || (boundary
-                                && self.call_consumes_child_output(parent, id)
+                            || (self.call_consumes_child_output(parent, id)
                                 && !self.state.pending_call_releases.contains_key(&call_eik))
                     })
                 });
@@ -131,9 +125,7 @@ impl Engine {
     /// `(parent, call activity)` pair comes from the child's resident shell
     /// or, once that shell is evicted, from its durably retained release
     /// record; the decision reads only parent-side facts; and the released
-    /// output is the retained record's (past the upgrade boundary) or none
-    /// (before it, exactly as the previous release, whose completed shell
-    /// had already dropped its variables).
+    /// output is the retained record's, or none when no record was retained.
     ///
     /// `by_child` is a lazily built `child instance key -> call activity`
     /// view of the retained releases, shared across one entry's keys, so an
@@ -177,16 +169,13 @@ impl Engine {
             .active
             .get(&call_eik)?
             .clone();
-        let child_variables = if self.state.stranded_repair_boundary {
-            self.state
-                .pending_call_releases
-                .get(&call_eik)
-                .filter(|r| r.parent_instance_key == parent && r.child_instance_key == child_key)
-                .map(|r| r.variables.clone())
-                .unwrap_or_default()
-        } else {
-            Default::default()
-        };
+        let child_variables = self
+            .state
+            .pending_call_releases
+            .get(&call_eik)
+            .filter(|r| r.parent_instance_key == parent && r.child_instance_key == child_key)
+            .map(|r| r.variables.clone())
+            .unwrap_or_default();
         Some(Step::CompleteCallActivity {
             instance_key: parent,
             element_instance_key: call_eik,
@@ -345,11 +334,6 @@ impl Engine {
     /// or `None` when nothing is stranded. A lost release is named by its
     /// PARENT's call activity, so a follower whose cache no longer holds the
     /// completed child still applies the same release.
-    ///
-    /// Until the upgrade boundary is in the log, the decision is the boundary
-    /// itself ([`crate::Command::MarkStrandedRepairBoundary`]): the repair is
-    /// proposed only after every replica has switched semantics at that one
-    /// log index.
     pub fn stranded_completion_command(&self) -> Option<crate::Command> {
         let mut instance_keys = Vec::new();
         let mut call_releases = Vec::new();
@@ -378,9 +362,6 @@ impl Engine {
         call_releases.dedup();
         if instance_keys.is_empty() && call_releases.is_empty() {
             return None;
-        }
-        if !self.state.stranded_repair_boundary {
-            return Some(crate::Command::MarkStrandedRepairBoundary);
         }
         Some(crate::Command::RecoverStrandedCompletions {
             instance_keys,
@@ -448,11 +429,6 @@ impl Engine {
                 }
                 queue.push_back(step);
             }
-        }
-        // Before the upgrade boundary the previous release ignored
-        // `call_releases` (it never wrote them); apply exactly as it did.
-        if !self.state.stranded_repair_boundary {
-            return;
         }
         let mut releases = call_releases.to_vec();
         releases.sort_unstable();

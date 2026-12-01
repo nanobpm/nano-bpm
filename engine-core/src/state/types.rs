@@ -3366,15 +3366,6 @@ pub struct State {
     /// `serde(default)`: older snapshots load strict (`false`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub lenient_completion: bool,
-    /// Whether the stranded-repair upgrade boundary has been crossed (#2145).
-    /// Replicated engine state derived only from
-    /// [`crate::Event::StrandedRepairBoundaryMarked`], so every replica — and
-    /// every replay of a retained log — switches
-    /// `RecoverStrandedCompletions` to the leader-decided semantics at the
-    /// same log index, never on its binary version or cache contents.
-    /// `serde(default)`: older snapshots load `false` (pre-boundary).
-    #[cfg_attr(feature = "serde", serde(default))]
-    pub stranded_repair_boundary: bool,
     /// Retained child outputs of call-activity releases not yet consumed
     /// (#2118), keyed by the parent's call-activity element-instance key.
     /// A **replicated** record derived only from
