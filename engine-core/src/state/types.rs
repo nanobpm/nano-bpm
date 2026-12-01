@@ -2753,6 +2753,96 @@ pub struct DeferredMessageStart {
     pub deadline: u64,
 }
 
+/// One `(process_id, correlation_key)` queue of deferred message starts
+/// (#2137), in publish order. Removal by message key is `O(log n)` (#2204):
+/// TTL expiry removes entries from the middle of the queue when TTLs are
+/// mixed, and a positional scan there made expiry — and its replay —
+/// quadratic. Serialized as the plain sequence of entries (the snapshot shape
+/// of the former `VecDeque`), and compared by that sequence: the internal
+/// slot numbers are a replica-local detail.
+#[derive(Clone, Debug, Default)]
+pub struct DeferredStartQueue {
+    entries: BTreeMap<u64, DeferredMessageStart>,
+    slot_by_key: BTreeMap<Key, u64>,
+    next_slot: u64,
+}
+
+impl DeferredStartQueue {
+    /// Appends `start` at the back (publish order).
+    pub fn push_back(&mut self, start: DeferredMessageStart) {
+        if let Some(old) = self.slot_by_key.remove(&start.message_key) {
+            self.entries.remove(&old);
+        }
+        let slot = self.next_slot;
+        self.next_slot = slot.saturating_add(1);
+        self.slot_by_key.insert(start.message_key, slot);
+        self.entries.insert(slot, start);
+    }
+
+    /// Removes the entry for `message_key`, wherever it sits.
+    pub fn remove(&mut self, message_key: Key) -> Option<DeferredMessageStart> {
+        let slot = self.slot_by_key.remove(&message_key)?;
+        self.entries.remove(&slot)
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The entries in publish order.
+    pub fn iter(&self) -> impl Iterator<Item = &DeferredMessageStart> {
+        self.entries.values()
+    }
+
+    /// The `index`-th entry in publish order.
+    pub fn get(&self, index: usize) -> Option<&DeferredMessageStart> {
+        self.entries.values().nth(index)
+    }
+
+    /// The publish-order position key of `message_key` (orders entries
+    /// within this queue).
+    pub fn slot_of(&self, message_key: Key) -> Option<u64> {
+        self.slot_by_key.get(&message_key).copied()
+    }
+}
+
+impl PartialEq for DeferredStartQueue {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries.len() == other.entries.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for DeferredStartQueue {}
+
+impl FromIterator<DeferredMessageStart> for DeferredStartQueue {
+    fn from_iter<I: IntoIterator<Item = DeferredMessageStart>>(iter: I) -> Self {
+        let mut queue = Self::default();
+        for start in iter {
+            queue.push_back(start);
+        }
+        queue
+    }
+}
+
+#[cfg(feature = "serde")]
+impl serde::Serialize for DeferredStartQueue {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.iter())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de> serde::Deserialize<'de> for DeferredStartQueue {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let entries = Vec::<DeferredMessageStart>::deserialize(deserializer)?;
+        Ok(entries.into_iter().collect())
+    }
+}
+
 /// The message-start lock a live instance holds (#2137).
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -2926,8 +3016,20 @@ pub struct State {
         feature = "serde",
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
-    pub message_start_deferred:
-        BTreeMap<String, BTreeMap<String, std::collections::VecDeque<DeferredMessageStart>>>,
+    pub message_start_deferred: BTreeMap<String, BTreeMap<String, DeferredStartQueue>>,
+    /// Expiry index of [`State::message_start_deferred`] (#2204):
+    /// `(deadline, message key)` → `(process_id, correlation_key)`, so the TTL
+    /// sweep costs `O(expired × log n)` instead of a scan of every queue.
+    /// Maintained only by the `MessageStartDeferred` /
+    /// `MessageStartDeferredRemoved` appliers. In-memory only: rebuilt by
+    /// [`State::rebuild_message_expiry_indexes`] on snapshot restore.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub deferred_starts_by_deadline: BTreeMap<(u64, Key), (String, String)>,
+    /// Deadline of each deferred start, by message key (#2204): locates its
+    /// [`State::deferred_starts_by_deadline`] entry on removal (the removal
+    /// event carries no deadline). Same maintenance as that index.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub deferred_start_deadlines: BTreeMap<Key, u64>,
     /// Instances on this partition holding a message-start lock (#2137),
     /// keyed by instance key: released when the instance ends. Derived from
     /// [`crate::Event::MessageStartEventCorrelated`] (with a lock partition)
@@ -2956,6 +3058,14 @@ pub struct State {
     /// on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub buffered_by_correlation: BTreeMap<(String, String), BTreeSet<(u64, Key)>>,
+    /// Expiry index of buffered messages (#2204): ordered
+    /// `(deadline, message key)` pairs, so the TTL sweep costs
+    /// `O(expired × log n)` instead of a scan of the whole buffer. Maintained
+    /// only by [`State::insert_buffered_message`] /
+    /// [`State::remove_buffered_message`]. In-memory only: rebuilt by
+    /// [`State::rebuild_buffered_message_id_index`] on snapshot restore.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub buffered_by_deadline: BTreeSet<(u64, Key)>,
     /// Next [`BufferedMessage::seq`] to assign (#1874): bumped by every
     /// applied `MessageBuffered`, never reused (an expired or removed message
     /// leaves its slot behind), so enqueue order is total and replayable.
@@ -3863,10 +3973,118 @@ impl State {
     /// expires on. Hosts that gate `TriggerTimers` on due work must include
     /// this, or expired payloads accumulate behind a long-running holder.
     pub fn has_expired_deferred_start(&self, now: u64) -> bool {
+        self.deferred_starts_by_deadline
+            .first_key_value()
+            .is_some_and(|(&(deadline, _), _)| deadline <= now)
+    }
+
+    /// Buffered messages past their deadline at `now` (`!is_live_at(now)`),
+    /// ascending by message key, read from [`State::buffered_by_deadline`]:
+    /// `O(expired × log n)`.
+    pub fn expired_buffered_messages(&self, now: u64) -> Vec<Key> {
+        let mut expired: Vec<Key> = self
+            .buffered_by_deadline
+            .range(..=(now, Key::MAX))
+            .map(|&(_, key)| key)
+            .collect();
+        expired.sort_unstable();
+        expired
+    }
+
+    /// Deferred message starts past their TTL at `now` (`deadline <= now`),
+    /// in `(process_id, correlation_key, publish order)` order, read from
+    /// [`State::deferred_starts_by_deadline`]: `O(expired × log n)`.
+    pub fn expired_deferred_starts(&self, now: u64) -> Vec<(String, String, Key)> {
+        let mut expired: Vec<(&String, &String, u64, Key)> = Vec::new();
+        for (&(_, key), (process_id, correlation_key)) in
+            self.deferred_starts_by_deadline.range(..=(now, Key::MAX))
+        {
+            let slot = self
+                .message_start_deferred
+                .get(process_id)
+                .and_then(|m| m.get(correlation_key))
+                .and_then(|q| q.slot_of(key))
+                .unwrap_or(u64::MAX);
+            expired.push((process_id, correlation_key, slot, key));
+        }
+        expired.sort_unstable();
+        expired
+            .into_iter()
+            .map(|(p, c, _, k)| (p.clone(), c.clone(), k))
+            .collect()
+    }
+
+    /// Records a deferred start (#2137) in its queue and in the expiry
+    /// index (#2204).
+    pub fn push_deferred_start(
+        &mut self,
+        process_id: &str,
+        correlation_key: &str,
+        start: DeferredMessageStart,
+    ) {
+        self.remove_deferred_start(process_id, correlation_key, start.message_key);
+        if let Some(old) = self
+            .deferred_start_deadlines
+            .insert(start.message_key, start.deadline)
+        {
+            self.deferred_starts_by_deadline
+                .remove(&(old, start.message_key));
+        }
+        self.deferred_starts_by_deadline.insert(
+            (start.deadline, start.message_key),
+            (process_id.to_string(), correlation_key.to_string()),
+        );
         self.message_start_deferred
-            .values()
-            .flat_map(|by_key| by_key.values())
-            .any(|queue| queue.iter().any(|d| d.deadline <= now))
+            .entry(process_id.to_string())
+            .or_default()
+            .entry(correlation_key.to_string())
+            .or_default()
+            .push_back(start);
+    }
+
+    /// Removes a deferred start from its queue and the expiry index:
+    /// `O(log n)` wherever it sits in the queue (#2204).
+    pub fn remove_deferred_start(
+        &mut self,
+        process_id: &str,
+        correlation_key: &str,
+        message_key: Key,
+    ) -> Option<DeferredMessageStart> {
+        let by_key = self.message_start_deferred.get_mut(process_id)?;
+        let queue = by_key.get_mut(correlation_key)?;
+        let removed = queue.remove(message_key);
+        if queue.is_empty() {
+            by_key.remove(correlation_key);
+        }
+        if by_key.is_empty() {
+            self.message_start_deferred.remove(process_id);
+        }
+        if removed.is_some() {
+            if let Some(deadline) = self.deferred_start_deadlines.remove(&message_key) {
+                self.deferred_starts_by_deadline
+                    .remove(&(deadline, message_key));
+            }
+        }
+        removed
+    }
+
+    /// Re-derives the serde-skipped deferred-start expiry indexes (#2204)
+    /// from [`State::message_start_deferred`] in one pass.
+    pub fn rebuild_message_expiry_indexes(&mut self) {
+        self.deferred_starts_by_deadline.clear();
+        self.deferred_start_deadlines.clear();
+        for (process_id, by_key) in &self.message_start_deferred {
+            for (correlation_key, queue) in by_key {
+                for d in queue.iter() {
+                    self.deferred_start_deadlines
+                        .insert(d.message_key, d.deadline);
+                    self.deferred_starts_by_deadline.insert(
+                        (d.deadline, d.message_key),
+                        (process_id.clone(), correlation_key.clone()),
+                    );
+                }
+            }
+        }
     }
 
     /// A fresh, empty state.
@@ -4010,6 +4228,8 @@ impl State {
             ))
             .or_default()
             .insert((message.seq, message.key));
+        self.buffered_by_deadline
+            .insert((message.deadline, message.key));
         self.buffered_messages.insert(message.key, message);
     }
 
@@ -4023,6 +4243,8 @@ impl State {
     /// Drops `message`'s index entry only if it still points at `message`
     /// (a newer message may have reused the id after this one expired).
     fn unindex_buffered_message(&mut self, message: &BufferedMessage) {
+        self.buffered_by_deadline
+            .remove(&(message.deadline, message.key));
         let ck = (
             message.message_name.clone(),
             message.correlation_key.clone(),
@@ -4072,6 +4294,11 @@ impl State {
     pub fn rebuild_buffered_message_id_index(&mut self) {
         self.buffered_message_ids.clear();
         self.buffered_by_correlation.clear();
+        self.buffered_by_deadline = self
+            .buffered_messages
+            .values()
+            .map(|m| (m.deadline, m.key))
+            .collect();
         for m in self.buffered_messages.values() {
             self.buffered_by_correlation
                 .entry((m.message_name.clone(), m.correlation_key.clone()))
@@ -4139,6 +4366,36 @@ impl State {
         assert_eq!(
             self.buffered_by_correlation, by_correlation,
             "buffered (name, correlation key) index drifted from the buffer"
+        );
+        let by_deadline: BTreeSet<(u64, Key)> = self
+            .buffered_messages
+            .values()
+            .map(|m| (m.deadline, m.key))
+            .collect();
+        assert_eq!(
+            self.buffered_by_deadline, by_deadline,
+            "buffered expiry index (#2204) drifted from the buffer"
+        );
+        let mut starts_by_deadline = BTreeMap::new();
+        let mut start_deadlines = BTreeMap::new();
+        for (process_id, by_key) in &self.message_start_deferred {
+            for (correlation_key, queue) in by_key {
+                for d in queue.iter() {
+                    start_deadlines.insert(d.message_key, d.deadline);
+                    starts_by_deadline.insert(
+                        (d.deadline, d.message_key),
+                        (process_id.clone(), correlation_key.clone()),
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            self.deferred_starts_by_deadline, starts_by_deadline,
+            "deferred-start expiry index (#2204) drifted from the queues"
+        );
+        assert_eq!(
+            self.deferred_start_deadlines, start_deadlines,
+            "deferred-start deadline map (#2204) drifted from the queues"
         );
         for (triple, group) in &by_triple {
             if group.len() == 1 {

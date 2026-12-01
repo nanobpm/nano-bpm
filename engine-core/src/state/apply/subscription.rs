@@ -566,13 +566,10 @@ pub(super) fn apply_message_start_lock(state: &mut State, event: &Event) {
             deadline,
             ..
         } => {
-            state
-                .message_start_deferred
-                .entry(process_id.clone())
-                .or_default()
-                .entry(correlation_key.clone())
-                .or_default()
-                .push_back(DeferredMessageStart {
+            state.push_deferred_start(
+                process_id,
+                correlation_key,
+                DeferredMessageStart {
                     message_key: *message_key,
                     message_name: message_name.clone(),
                     start_element_id: start_element_id.clone(),
@@ -580,7 +577,8 @@ pub(super) fn apply_message_start_lock(state: &mut State, event: &Event) {
                     variables: variables.clone(),
                     business_id: business_id.clone(),
                     deadline: *deadline,
-                });
+                },
+            );
         }
         Event::MessageStartDeferredRemoved {
             process_id,
@@ -588,27 +586,9 @@ pub(super) fn apply_message_start_lock(state: &mut State, event: &Event) {
             message_key,
             ..
         } => {
-            if let Some(by_key) = state.message_start_deferred.get_mut(process_id) {
-                if let Some(queue) = by_key.get_mut(correlation_key) {
-                    // Fast path: removals arrive in publish order (lock
-                    // release drops the expired prefix, then the started
-                    // head), so the head usually matches — O(1) instead of
-                    // rescanning the backlog per event.
-                    if queue.front().is_some_and(|d| d.message_key == *message_key) {
-                        queue.pop_front();
-                    } else if let Some(pos) =
-                        queue.iter().position(|d| d.message_key == *message_key)
-                    {
-                        queue.remove(pos);
-                    }
-                    if queue.is_empty() {
-                        by_key.remove(correlation_key);
-                    }
-                }
-                if by_key.is_empty() {
-                    state.message_start_deferred.remove(process_id);
-                }
-            }
+            // O(log n) wherever the entry sits (#2204): mixed-TTL expiry
+            // removes from the middle of the queue.
+            state.remove_deferred_start(process_id, correlation_key, *message_key);
         }
         Event::MessageStartLockReleased {
             process_id,
