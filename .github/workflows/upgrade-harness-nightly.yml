@@ -68,6 +68,9 @@ jobs:
           [ -n "$tag" ] || tag=$(scripts/upgrade-harness.sh old-ref)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Cache the old release binary
+        # Empty tag: no release lacking the feature can roll to HEAD across the
+        # upgrade-boundaries.json ledger (#2132); the run step then skips.
+        if: steps.old.outputs.tag != ''
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/upgrade/bin
