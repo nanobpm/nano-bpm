@@ -26,7 +26,10 @@ use nanobpmn_engine_core::{
     bpmn::parse_bpmn, form_id_of, Command, DeploymentBundle, EngineError, Event, FormResource,
     GenericResource, JobActivationOptions, ProblemKind, UserTaskChangeset, Value,
 };
-use nanobpmn_request_diagnostics::{json_syntax_detail, public_detail, sanitize_detail};
+use nanobpmn_request_diagnostics::{
+    decode_title, is_untagged_mismatch, json_syntax_detail, one_of_required_detail, public_detail,
+    sanitize_detail, BAD_REQUEST_TITLE,
+};
 use nanobpmn_search::{models, types};
 use serde::Serialize;
 
@@ -327,6 +330,10 @@ pub(crate) struct Problem {
     status: u16,
     title: String,
     detail: String,
+    /// The body failed to decode because it matched no variant of a `oneOf`
+    /// (untagged enum). Only these get the missing-selector rewrite, as on
+    /// the native middleware (#2102).
+    untagged_mismatch: bool,
 }
 
 impl Problem {
@@ -336,6 +343,7 @@ impl Problem {
             status: kind.status(),
             title: kind.title().to_string(),
             detail: detail.into(),
+            untagged_mismatch: false,
         }
     }
 
@@ -345,6 +353,19 @@ impl Problem {
             status: 500,
             title: "INTERNAL".to_string(),
             detail: detail.into(),
+            untagged_mismatch: false,
+        }
+    }
+
+    /// A request body that could not be decoded, titled from the raw
+    /// diagnostic as the native error-parity layer titles it (`Bad Request`,
+    /// or `INVALID_ARGUMENT` for a missing field, #2102).
+    fn decode(raw: &str, detail: impl Into<String>) -> Self {
+        Problem {
+            status: 400,
+            title: decode_title(raw).to_string(),
+            detail: detail.into(),
+            untagged_mismatch: is_untagged_mismatch(raw),
         }
     }
 
@@ -362,6 +383,7 @@ impl From<EngineError> for Problem {
             status: p.status,
             title: p.title.to_string(),
             detail: p.detail,
+            untagged_mismatch: false,
         }
     }
 }
@@ -484,6 +506,7 @@ fn resolve(method: &str, path: &str) -> Result<(&'static Route, Vec<String>), Pr
             status: 405,
             title: "METHOD_NOT_ALLOWED".to_string(),
             detail: format!("{method} is not supported on {path}"),
+            untagged_mismatch: false,
         });
     }
     Err(Problem::of(
@@ -520,6 +543,7 @@ fn media_type(
         status: 415,
         title: "Unsupported Media Type".to_string(),
         detail: UNSUPPORTED_MEDIA_TYPE_DETAIL.to_string(),
+        untagged_mismatch: false,
     })
 }
 
@@ -559,12 +583,12 @@ where
     // syntax error, never an absent body that lets the command through.
     let syntax = serde_json::from_str::<serde_json::Value>(raw).err();
     if let Some(detail) = json_syntax_detail(raw, syntax.map(|e| e.to_string()).as_deref()) {
-        return Err(Problem::invalid(detail));
+        return Err(Problem::decode(&detail, detail.clone()));
     }
     // The decoder's diagnostic becomes the public detail through the ONE
     // formatter the gateway's error-parity layer uses (#2173).
     let parsed = nanobpmn_search::strict::decode_strict::<T>(raw.as_bytes())
-        .map_err(|e| Problem::invalid(public_detail(&e)))?;
+        .map_err(|e| Problem::decode(&e, public_detail(&e)))?;
     // The in-browser engine has no audit-record execution path, so a caller's
     // `operationReference` would be silently lost. Reject it on every route,
     // before any mutation, rather than accept-and-drop.
@@ -598,7 +622,8 @@ fn required_body<T>(raw: &str) -> Result<T, Problem>
 where
     T: serde::de::DeserializeOwned + Serialize + nanobpmn_search::validator::Validate,
 {
-    body(raw)?.ok_or_else(|| Problem::invalid("request body is required"))
+    body(raw)?
+        .ok_or_else(|| Problem::decode("request body is required", "request body is required"))
 }
 
 /// A path key (`{jobKey}`, `{userTaskKey}`, …): a positive decimal key.
@@ -663,12 +688,39 @@ fn lookup<T: Serialize>(l: nanobpmn_search::get::Lookup<T>) -> Handled {
             status: 404,
             title: title.to_string(),
             detail,
+            untagged_mismatch: false,
         }),
         Lookup::Invalid { title, detail } => Err(Problem {
             status: 400,
             title: title.to_string(),
             detail,
+            untagged_mismatch: false,
         }),
+    }
+}
+
+/// A `oneOf` body that failed to decode while carrying none of its
+/// variant-selecting fields gets Camunda's "at least one of" detail, through
+/// the table and wording the native error-parity layer uses (#2102).
+fn one_of_required(p: Problem, method: &str, path: &str, raw: &str) -> Problem {
+    if p.status != 400 || !p.untagged_mismatch {
+        return p;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return p;
+    };
+    match one_of_required_detail(method, path, |f| {
+        value
+            .as_object()
+            .is_some_and(|o| o.get(f).is_some_and(|v| !v.is_null()))
+    }) {
+        Some(detail) => Problem {
+            status: 400,
+            title: BAD_REQUEST_TITLE.to_string(),
+            detail,
+            untagged_mismatch: false,
+        },
+        None => p,
     }
 }
 
@@ -677,7 +729,11 @@ fn search<T>(raw: &str) -> Result<Option<T>, Problem>
 where
     T: serde::de::DeserializeOwned + Serialize + nanobpmn_search::validator::Validate,
 {
-    nanobpmn_search::parse_search_query::<T>(raw).map_err(Problem::invalid)
+    use nanobpmn_search::SearchQueryError;
+    nanobpmn_search::parse_search_query::<T>(raw).map_err(|e| match e {
+        SearchQueryError::Decode(d) => Problem::decode(&d, public_detail(&d)),
+        SearchQueryError::Invalid(_) => Problem::invalid(e.to_string()),
+    })
 }
 
 /// A shared-layer source failure (the in-memory read model failed to answer).
@@ -699,6 +755,19 @@ impl TestEngine {
         let t = split_target(target);
         let instance = format!("/v2{}", t.path);
         let outcome = t.query.and_then(|query| {
+            // First of all, as the native gateway's error-parity guard: a
+            // non-numeric `LongKey` path parameter is Camunda's conversion 400,
+            // before routing, media-type or body checks (#2102).
+            if let Some((name, value)) =
+                nanobpmn_request_diagnostics::invalid_long_key_param(method, &instance)
+            {
+                return Err(Problem {
+                    status: 400,
+                    title: BAD_REQUEST_TITLE.to_string(),
+                    detail: format!("Failed to convert '{name}' with value: '{value}'"),
+                    untagged_mismatch: false,
+                });
+            }
             let headers = parse_headers(headers_json)?;
             let (route, params) = resolve(method, t.path)?;
             // Before ANY dispatch: a mutation with an unsupported media type
@@ -706,6 +775,7 @@ impl TestEngine {
             media_type(route.body, &headers, body)?;
             self.dispatch(route.op, &params, &query, &headers, body)
                 .map(|b| (route.status, b))
+                .map_err(|p| one_of_required(p, method, t.path, body))
         });
         let mut headers = BTreeMap::new();
         match outcome {
@@ -1281,7 +1351,12 @@ struct Part {
 fn multipart(headers: &BTreeMap<String, String>, raw: &str) -> Result<Upload, Problem> {
     let boundary = header(headers, "content-type")
         .and_then(|ct| multer::parse_boundary(ct).ok())
-        .ok_or_else(|| Problem::invalid(sanitize_detail(INVALID_BOUNDARY_REJECTION)))?;
+        .ok_or_else(|| {
+            Problem::decode(
+                INVALID_BOUNDARY_REJECTION,
+                sanitize_detail(INVALID_BOUNDARY_REJECTION),
+            )
+        })?;
     let body = bytes::Bytes::from(raw.to_owned());
     let stream =
         futures_util::stream::once(std::future::ready(Ok::<_, std::convert::Infallible>(body)));

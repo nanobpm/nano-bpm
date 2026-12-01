@@ -83,13 +83,14 @@ async fn create_process_instance_with_empty_body_matches_camunda() {
     .await;
     assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
     let p = problem(&a);
-    assert_eq!(p["title"], "INVALID_ARGUMENT");
+    // Camunda 8.10.6, observed by the live differential (#2102).
+    assert_eq!(p["title"], "Bad Request");
     assert_eq!(p["status"], 400);
     assert_eq!(p["type"], "about:blank");
     assert_eq!(p["instance"], "/v2/process-instances");
     assert_eq!(
         p["detail"],
-        "At least one of [processDefinitionId, processDefinitionKey] is required."
+        "At least one of [processDefinitionId, processDefinitionKey] is required"
     );
 }
 
@@ -98,12 +99,127 @@ async fn unknown_route_and_wrong_method_are_problem_details() {
     let app = app();
     let a = send(&app, Method::GET, "/v2/no-such-thing", None, Body::empty()).await;
     assert_eq!(a.status, StatusCode::NOT_FOUND);
-    assert_eq!(problem(&a)["title"], "NOT_FOUND");
+    assert_eq!(problem(&a)["title"], "Not Found");
 
     let a = send(&app, Method::DELETE, "/v2/topology", None, Body::empty()).await;
     assert_eq!(a.status, StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(problem(&a)["title"], "Method Not Allowed");
     assert!(a.allow.is_some(), "405 keeps its Allow header");
+}
+
+/// Camunda converts every `LongKey` path parameter before the handler (and
+/// before body decoding) runs: a non-numeric key is a 400 conversion error,
+/// never a domain 404 or a 415 (#2102, observed on Camunda 8.10.6).
+#[tokio::test]
+async fn non_numeric_long_key_path_parameter_is_a_conversion_error() {
+    let app = app();
+    for (method, path, name) in [
+        (
+            Method::GET,
+            "/v2/process-instances/not-a-key",
+            "processInstanceKey",
+        ),
+        (Method::POST, "/v2/jobs/not-a-key/completion", "jobKey"),
+        (
+            Method::POST,
+            "/v2/element-instances/not-a-key/incidents/search",
+            "elementInstanceKey",
+        ),
+        (
+            Method::PUT,
+            "/v2/authorizations/not-a-key",
+            "authorizationKey",
+        ),
+    ] {
+        let a = send(&app, method, path, None, Body::empty()).await;
+        assert_eq!(a.status, StatusCode::BAD_REQUEST, "{path}: {}", a.body);
+        let p = problem(&a);
+        assert_eq!(p["title"], "Bad Request", "{path}");
+        assert_eq!(
+            p["detail"],
+            format!("Failed to convert '{name}' with value: 'not-a-key'"),
+            "{path}"
+        );
+    }
+    // A literal segment wins over a key template, and a valid key passes.
+    let a = send(
+        &app,
+        Method::POST,
+        "/v2/process-instances/search",
+        Some("application/json"),
+        Body::from("{}"),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    let a = send(
+        &app,
+        Method::GET,
+        "/v2/process-instances/123",
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND, "{}", a.body);
+    assert_eq!(problem(&a)["title"], "NOT_FOUND");
+}
+
+/// Key-conversion routing mirrors the router (#2239 review): an encoded
+/// numeric key is valid, an empty key segment is a routing 404, and a literal
+/// segment wins over a key template even for a method only the template has.
+#[tokio::test]
+async fn long_key_guard_follows_router_matching() {
+    let app = app();
+    let a = send(
+        &app,
+        Method::GET,
+        "/v2/process-instances/%31%32%33",
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND, "{}", a.body);
+    assert_eq!(problem(&a)["title"], "NOT_FOUND");
+    let a = send(
+        &app,
+        Method::GET,
+        "/v2/process-instances/%41",
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert_eq!(
+        problem(&a)["detail"],
+        "Failed to convert 'processInstanceKey' with value: 'A'"
+    );
+    // axum serves GET routes for HEAD: the key is converted the same way.
+    let a = send(
+        &app,
+        Method::HEAD,
+        "/v2/process-instances/not-a-key",
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    for path in ["/v2/process-instances/", "/v2/jobs//completion"] {
+        let method = if path.ends_with('/') {
+            Method::GET
+        } else {
+            Method::POST
+        };
+        let a = send(&app, method, path, None, Body::empty()).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND, "{path}: {}", a.body);
+    }
+    let a = send(
+        &app,
+        Method::GET,
+        "/v2/process-instances/search",
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::METHOD_NOT_ALLOWED, "{}", a.body);
 }
 
 #[tokio::test]
@@ -253,6 +369,40 @@ async fn oversized_problem_detail_is_forwarded_unchanged() {
     }
 }
 
+/// The malformed-request shapes sent to every spec operation: `(case, uri,
+/// content type, body)`. The single source of the corpus, shared by the
+/// in-process guard and the live Camunda differential (#2102).
+fn error_corpus(path: &str) -> Vec<(&'static str, String, Option<&'static str>, &'static str)> {
+    let bad_key_path = path.replace("2251799813685249", "not-a-key");
+    vec![
+        (
+            "malformed json",
+            path.to_string(),
+            Some("application/json"),
+            "{",
+        ),
+        (
+            "wrong type",
+            path.to_string(),
+            Some("application/json"),
+            "[1]",
+        ),
+        (
+            "empty object",
+            path.to_string(),
+            Some("application/json"),
+            "{}",
+        ),
+        (
+            "wrong content type",
+            path.to_string(),
+            Some("text/plain"),
+            "{}",
+        ),
+        ("bad path parameter", bad_key_path, None, ""),
+    ]
+}
+
 #[tokio::test]
 async fn every_operation_answers_malformed_requests_with_clean_problem_details() {
     let ops = spec_operations(false);
@@ -261,20 +411,7 @@ async fn every_operation_answers_malformed_requests_with_clean_problem_details()
     let mut failures = Vec::new();
     let mut seen_errors = 0usize;
     for (method, path, op_id) in &ops {
-        let bad_key_path = path.replace("2251799813685249", "not-a-key");
-        let cases: Vec<(&str, String, Option<&str>, &str)> = vec![
-            (
-                "malformed json",
-                path.clone(),
-                Some("application/json"),
-                "{",
-            ),
-            ("wrong type", path.clone(), Some("application/json"), "[1]"),
-            ("empty object", path.clone(), Some("application/json"), "{}"),
-            ("wrong content type", path.clone(), Some("text/plain"), "{}"),
-            ("bad path parameter", bad_key_path, None, ""),
-        ];
-        for (case, uri, ct, body) in cases {
+        for (case, uri, ct, body) in error_corpus(path) {
             let a = send(&app, method.clone(), &uri, ct, Body::from(body)).await;
             if !(a.status.is_client_error() || a.status.is_server_error()) {
                 continue;
@@ -296,7 +433,7 @@ async fn every_operation_answers_malformed_requests_with_clean_problem_details()
             }
             if a.status == StatusCode::BAD_REQUEST && a.content_type == PROBLEM_JSON {
                 let p: serde_json::Value = serde_json::from_str(&a.body).unwrap_or_default();
-                if p["title"] != "INVALID_ARGUMENT" {
+                if p["title"] != "INVALID_ARGUMENT" && p["title"] != "Bad Request" {
                     failures.push(format!("{op_id} {case}: 400 title {}", p["title"]));
                 }
             }
@@ -371,7 +508,7 @@ async fn streamed_create_instance_body_gets_camunda_detail() {
     assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
     assert_eq!(
         problem(&a)["detail"],
-        "At least one of [processDefinitionId, processDefinitionKey] is required."
+        "At least one of [processDefinitionId, processDefinitionKey] is required"
     );
 }
 
@@ -453,7 +590,7 @@ async fn unknown_route_stays_a_problem_detail_after_later_merges() {
         .merge(Router::new().route("/console/y", post(|| async { "y" })));
     let a = send(&app, Method::GET, "/v2/no-such-thing", None, Body::empty()).await;
     assert_eq!(a.status, StatusCode::NOT_FOUND);
-    assert_eq!(problem(&a)["title"], "NOT_FOUND");
+    assert_eq!(problem(&a)["title"], "Not Found");
     // The merged routes still answer.
     let a = send(&app, Method::POST, "/mcp/x", None, Body::empty()).await;
     assert_eq!(a.status, StatusCode::OK);
@@ -650,4 +787,117 @@ async fn agent_write_decode_errors_match_the_wasm_surface() {
     let wasm = decode_request::<AgentInstanceCreationRequest>(&missing_job_key.to_string())
         .expect_err("missing jobKey");
     assert_eq!(wasm.detail, "No jobKey provided.");
+}
+
+/// Known status/title mismatches against Camunda 8.10.6 (`<operationId>
+/// <case>`), a shrink-only ratchet: the live differential fails on a mismatch
+/// missing from it and on an entry that no longer mismatches.
+const LIVE_MISMATCH_BASELINE: &str = include_str!("error_parity_live_baseline.txt");
+
+/// Normalises a `detail` for the differential: lowercases and collapses
+/// whitespace, so only wording differences remain.
+fn normalised_detail(problem: &serde_json::Value) -> String {
+    problem["detail"]
+        .as_str()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Live differential (#2102): sends [`error_corpus`] for every spec operation
+/// to both nano-bpm (in process) and a real Camunda 8 at
+/// `CAMUNDA_PARITY_URL` (e.g. `http://localhost:8080`), and fails on any
+/// `status` or `title` mismatch outside the baseline. `detail` wording differences are written to
+/// `CAMUNDA_PARITY_REPORT` (if set) for the parity table in `error_parity.rs`.
+///
+/// The corpus sends `{}` to every write operation, so point it only at a
+/// **disposable** Camunda with an unprotected API, e.g.
+/// `docker run -d -p 8080:8080 -e CAMUNDA_SECURITY_AUTHENTICATION_UNPROTECTEDAPI=true
+/// -e CAMUNDA_SECURITY_AUTHORIZATIONS_ENABLED=false -e CAMUNDA_DATA_SECONDARYSTORAGE_TYPE=rdbms
+/// -e 'CAMUNDA_DATA_SECONDARYSTORAGE_RDBMS_URL=jdbc:h2:mem:cpt;DB_CLOSE_DELAY=-1;MODE=PostgreSQL'
+/// -e CAMUNDA_DATA_SECONDARYSTORAGE_RDBMS_USERNAME=sa -e CAMUNDA_DATA_SECONDARYSTORAGE_RDBMS_PASSWORD=
+/// camunda/camunda:8.10.6`. Known mismatches are the shrink-only
+/// [`LIVE_MISMATCH_BASELINE`] (remaining fixes: #2237).
+#[tokio::test]
+#[ignore = "needs a disposable live Camunda 8: set CAMUNDA_PARITY_URL"]
+async fn live_camunda_error_corpus_differential() {
+    let base = std::env::var("CAMUNDA_PARITY_URL").expect("CAMUNDA_PARITY_URL");
+    let client = reqwest::Client::new();
+    let app = app();
+    let mut mismatches = Vec::new();
+    let mut mismatch_keys: Vec<String> = Vec::new();
+    let mut report = Vec::new();
+    let mut compared = 0usize;
+    for (method, path, op_id) in &spec_operations(false) {
+        for (case, uri, ct, body) in error_corpus(path) {
+            let nano = send(&app, method.clone(), &uri, ct, Body::from(body)).await;
+            let mut req = client
+                .request(method.clone(), format!("{base}{uri}"))
+                .body(body);
+            if let Some(ct) = ct {
+                req = req.header("content-type", ct);
+            }
+            let res = req.send().await.expect("camunda responds");
+            let c_status = res.status().as_u16();
+            let c_body = res.text().await.unwrap_or_default();
+            if !(nano.status.is_client_error() || nano.status.is_server_error()) && c_status < 400 {
+                continue;
+            }
+            let n: serde_json::Value = serde_json::from_str(&nano.body).unwrap_or_default();
+            let c: serde_json::Value = serde_json::from_str(&c_body).unwrap_or_default();
+            // Not an error-parity question: an operation nano-bpm does not
+            // implement (501), or a nano-bpm extension Camunda has no route
+            // for (Spring's `No endpoint` 404).
+            let c_detail = c["detail"].as_str().unwrap_or_default();
+            if nano.status == StatusCode::NOT_IMPLEMENTED || c_detail.starts_with("No endpoint ") {
+                continue;
+            }
+            compared += 1;
+            if nano.status.as_u16() != c_status || n["title"] != c["title"] {
+                mismatch_keys.push(format!("{op_id} {case}"));
+                mismatches.push(format!(
+                    "{op_id} {case} ({method} {uri}): nano {} {} | camunda {c_status} {} {}",
+                    nano.status, n["title"], c["title"], c["detail"]
+                ));
+            } else if normalised_detail(&n) != normalised_detail(&c) {
+                report.push(format!(
+                    "{op_id}\t{case}\t{c_status}\t{}\t{}",
+                    n["detail"], c["detail"]
+                ));
+            }
+        }
+    }
+    if let Ok(out) = std::env::var("CAMUNDA_PARITY_REPORT") {
+        std::fs::write(&out, report.join("\n")).expect("write report");
+    }
+    assert!(compared > 0, "differential compared no error responses");
+    let baseline: Vec<&str> = LIVE_MISMATCH_BASELINE
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect();
+    let new: Vec<&String> = mismatches
+        .iter()
+        .zip(&mismatch_keys)
+        .filter(|(_, key)| !baseline.contains(&key.as_str()))
+        .map(|(line, _)| line)
+        .collect();
+    let fixed: Vec<&&str> = baseline
+        .iter()
+        .filter(|key| !mismatch_keys.iter().any(|k| k == *key))
+        .collect();
+    assert!(
+        new.is_empty() && fixed.is_empty(),
+        "{} new status/title mismatch(es) against Camunda:\n{}\n\
+         {} baseline entr(ies) now match (remove them from \
+         error_parity_live_baseline.txt):\n{fixed:?}",
+        new.len(),
+        new.iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        fixed.len(),
+    );
 }

@@ -511,12 +511,15 @@ where
     }
 }
 
-/// A strict-decode rejection as the spec's 400 `ProblemDetail`.
+/// A strict-decode rejection as the spec's 400 `ProblemDetail`, titled as
+/// unreadable input (`Bad Request`); the gateway's error-parity layer retitles
+/// a missing-field rejection `INVALID_ARGUMENT` through the shared
+/// `decode_title` classifier, as Camunda does (#2102).
 fn strict_rejection(detail: String) -> Response {
     use axum::response::IntoResponse;
 
     let problem = models::ProblemDetail::new(
-        "INVALID_ARGUMENT".to_string(),
+        "Bad Request".to_string(),
         400,
         detail,
         String::new(),

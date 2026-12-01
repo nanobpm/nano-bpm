@@ -212,6 +212,26 @@
       "status": 400,
       "instancesAfter": 0,
       "compare": []
+    },
+    {
+      "name": "search-instances-unknown-property",
+      "method": "POST",
+      "path": "/v2/process-instances/search",
+      "contentType": "application/json",
+      "body": "{\"bogus\":1}",
+      "status": 400,
+      "instancesAfter": 0,
+      "compare": []
+    },
+    {
+      "name": "evaluate-decision-no-selector",
+      "method": "POST",
+      "path": "/v2/decision-definitions/evaluation",
+      "contentType": "application/json",
+      "body": "{}",
+      "status": 400,
+      "instancesAfter": 0,
+      "compare": []
     }
   ]
 }

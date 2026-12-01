@@ -37,6 +37,151 @@ pub fn json_syntax_detail(raw: &str, parse_error: Option<&str>) -> Option<String
     parse_error.map(|e| public_detail(&format!("{JSON_SYNTAX_REJECTION_PREFIX}{e}")))
 }
 
+mod long_key_routes;
+
+/// One operation: `(method, normalized path, [(segment index, LongKey name)])`.
+pub type LongKeyRoute = (&'static str, &'static str, &'static [(usize, &'static str)]);
+
+/// Every operation as `(method, normalized path, LongKey path params)`, from
+/// the spec-derived checked-in table (#2102).
+pub fn long_key_routes() -> impl Iterator<Item = LongKeyRoute> {
+    long_key_routes::LONG_KEY_ROUTES.iter().copied()
+}
+
+/// The first `LongKey` path parameter of the operation `method path` resolves
+/// to whose value is not a Java `long`, as `(name, value)`. Camunda converts
+/// these before the handler (and any body / media-type check) runs and
+/// answers `400 Bad Request` (#2102). The ONE implementation: the native
+/// gateway's error-parity layer and the engine-wasm REST driver both call it,
+/// first, so a malformed key gives the same 400 on both surfaces.
+///
+/// Routing mirrors the router: the path template with the most literal
+/// segments wins, then the method must match (`HEAD` is served by `GET`).
+pub fn invalid_long_key_param(method: &str, path: &str) -> Option<(String, String)> {
+    let method = if method.eq_ignore_ascii_case("HEAD") {
+        "GET"
+    } else {
+        method
+    };
+    let matches = |template: &str| template_matches(template, path);
+    let specificity = |template: &str| template.split('/').filter(|t| *t != "{}").count();
+    let best = long_key_routes()
+        .filter(|(_, p, _)| matches(p))
+        .map(|(_, p, _)| specificity(p))
+        .max()?;
+    let (_, _, keys) =
+        long_key_routes().find(|(m, p, _)| matches(p) && specificity(p) == best && *m == method)?;
+    keys.iter().find_map(|(index, name)| {
+        let value = percent_decode(path.split('/').nth(*index)?);
+        value
+            .parse::<i64>()
+            .is_err()
+            .then(|| ((*name).to_string(), value))
+    })
+}
+
+/// Percent-decode one path segment as the router does for path parameters.
+/// Invalid escapes are kept verbatim; non-UTF-8 output is decoded lossily
+/// (it can never parse as a key either way).
+fn percent_decode(segment: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = (bytes[i] == b'%')
+            .then(|| Some(hex(*bytes.get(i + 1)?)? * 16 + hex(*bytes.get(i + 2)?)?))
+            .flatten();
+        match decoded {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// `oneOf` request bodies whose "no variant matched" rejection Camunda answers
+/// with an "at least one of" validation message: `(method, path, fields)`,
+/// paths relative to `/v2`. A `{}` path segment matches any non-empty value.
+/// Observed on Camunda 8.10 (#2102). The single table for the gateway and the
+/// WASM surface.
+pub const ONE_OF_REQUIRED: &[(&str, &str, &[&str])] = &[
+    (
+        "POST",
+        "/process-instances",
+        &["processDefinitionId", "processDefinitionKey"],
+    ),
+    (
+        "POST",
+        "/decision-definitions/evaluation",
+        &["decisionDefinitionId", "decisionDefinitionKey"],
+    ),
+    (
+        "POST",
+        "/authorizations",
+        &["resourceId", "resourcePropertyName"],
+    ),
+    (
+        "PUT",
+        "/authorizations/{}",
+        &["resourceId", "resourcePropertyName"],
+    ),
+];
+
+/// The variant-selecting fields of the [`ONE_OF_REQUIRED`] operation
+/// `method path` (with or without the `/v2` prefix), if it is one.
+pub fn one_of_required_fields(method: &str, path: &str) -> Option<&'static [&'static str]> {
+    let path = path.strip_prefix("/v2").unwrap_or(path);
+    ONE_OF_REQUIRED
+        .iter()
+        .find(|(m, t, _)| *m == method && template_matches(t, path))
+        .map(|(_, _, fields)| *fields)
+}
+
+fn template_matches(template: &str, path: &str) -> bool {
+    let mut t = template.split('/');
+    let mut p = path.split('/');
+    loop {
+        match (t.next(), p.next()) {
+            (None, None) => return true,
+            (Some("{}"), Some(ps)) if !ps.is_empty() => {}
+            (Some(ts), Some(ps)) if ts != "{}" && ts == ps => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Camunda's detail for a [`ONE_OF_REQUIRED`] operation whose body carries
+/// none of its variant-selecting fields (`present(field)` says whether the
+/// body has a non-null `field`); `None` for any other operation or body.
+pub fn one_of_required_detail(
+    method: &str,
+    path: &str,
+    present: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let fields = one_of_required_fields(method, path)?;
+    if fields.iter().any(|f| present(f)) {
+        return None;
+    }
+    Some(format!(
+        "At least one of [{}] is required",
+        fields.join(", ")
+    ))
+}
+
 /// Axum extractor rejection prefixes, stripped before classifying a diagnostic.
 pub const EXTRACTOR_PREFIXES: [&str; 6] = [
     "Failed to deserialize the JSON body into the target type: ",
@@ -46,6 +191,40 @@ pub const EXTRACTOR_PREFIXES: [&str; 6] = [
     "Failed to buffer the request body: ",
     "Invalid URL: ",
 ];
+
+/// Camunda's `title` for a request body that could not be read (Spring's
+/// `HttpMessageNotReadableException`: syntax error, wrong type, unknown
+/// property, absent body), observed on Camunda 8.10 (#2102).
+pub const BAD_REQUEST_TITLE: &str = "Bad Request";
+
+/// Camunda's `title` for a body that was read but failed validation (a
+/// missing required property: `No x provided.`).
+pub const INVALID_ARGUMENT_TITLE: &str = "INVALID_ARGUMENT";
+
+/// The Camunda `title` for a raw request-decoding diagnostic: a missing
+/// required property is a validation failure ([`INVALID_ARGUMENT_TITLE`]);
+/// every other decode failure is unreadable input ([`BAD_REQUEST_TITLE`]).
+/// The single classifier for the gateway and the WASM surface (#2102).
+pub fn decode_title(raw: &str) -> &'static str {
+    let mut text = raw.trim();
+    for prefix in EXTRACTOR_PREFIXES {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest;
+        }
+    }
+    let diag = diagnostic(text);
+    if diag.starts_with("missing field `") || is_missing_field_detail(diag) {
+        INVALID_ARGUMENT_TITLE
+    } else {
+        BAD_REQUEST_TITLE
+    }
+}
+
+/// Whether `text` is already the public missing-field wording
+/// (`No x provided.`, possibly several sentences).
+fn is_missing_field_detail(text: &str) -> bool {
+    text.starts_with("No ") && text.ends_with(" provided.") && !text.contains('`')
+}
 
 /// Strips axum extractor prefixes and Rust type names from a rejection text.
 pub fn sanitize_detail(raw: &str) -> String {
@@ -172,6 +351,35 @@ pub const LEAK_MARKERS: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
+    use super::invalid_long_key_param;
+
+    #[test]
+    fn long_key_guard_routes_like_the_router() {
+        let bad = |m: &str, p: &str| invalid_long_key_param(m, p).map(|(n, _)| n);
+        assert_eq!(
+            bad("POST", "/v2/jobs/not-a-key/completion").as_deref(),
+            Some("jobKey")
+        );
+        assert_eq!(
+            bad("HEAD", "/v2/process-instances/x").as_deref(),
+            Some("processInstanceKey")
+        );
+        // A literal segment beats a key template; a valid key passes.
+        assert_eq!(bad("POST", "/v2/process-instances/search"), None);
+        assert_eq!(bad("GET", "/v2/process-instances/123"), None);
+        // An unrouted method or path is left to the router.
+        assert_eq!(bad("PATCH", "/v2/process-instances/x"), None);
+        assert_eq!(bad("GET", "/v2/no-such/x"), None);
+        // Percent-decoded before reporting; out-of-range is not a long.
+        assert_eq!(
+            invalid_long_key_param("GET", "/v2/process-instances/a%20b"),
+            Some(("processInstanceKey".to_string(), "a b".to_string()))
+        );
+        assert!(
+            invalid_long_key_param("GET", "/v2/process-instances/9223372036854775808").is_some()
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -186,6 +394,26 @@ mod tests {
     fn clean_text_passes_through() {
         let raw = "unknown property `bogus` (not in the spec)";
         assert_eq!(public_detail(raw), raw);
+    }
+
+    #[test]
+    fn decode_title_separates_validation_from_unreadable_input() {
+        for raw in [
+            "missing field `jobKey`",
+            "Failed to deserialize the JSON body into the target type: history[0]: missing field `role`",
+            "No jobKey provided.",
+        ] {
+            assert_eq!(decode_title(raw), INVALID_ARGUMENT_TITLE, "{raw}");
+        }
+        for raw in [
+            "Failed to parse the request body as JSON: EOF while parsing an object at line 1 column 1",
+            "invalid type: boolean `true`, expected a string",
+            "unknown property `bogus` (not in the spec)",
+            "request body is required",
+            "invalid value: string \"missing field `x`\", expected y",
+        ] {
+            assert_eq!(decode_title(raw), BAD_REQUEST_TITLE, "{raw}");
+        }
     }
 
     #[test]
