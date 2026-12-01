@@ -3866,3 +3866,109 @@ fn buffered_ttl_survives_replay() {
         "{err:?}"
     );
 }
+
+/// #1943 review: a `messageId` retry that changes the business id is a
+/// conflicting publication (409, no key), both live and after replay; a
+/// resumed delivery could otherwise start its instance with the new id.
+#[test]
+fn changed_business_id_retry_is_rejected_without_a_key() {
+    let with_business_id = |id: Option<&str>| {
+        let mut c = publish("payment-received", "o-1", Some(10_000), Some("m-1"));
+        if let Command::CorrelateMessage { business_id, .. } = &mut c {
+            *business_id = id.map(str::to_string);
+        }
+        c
+    };
+    let mut fresh = Engine::new();
+    let mut all = fresh
+        .apply_command(Command::DeployProcess(process_with_message_catch()))
+        .unwrap();
+    all.extend(
+        fresh
+            .apply_command_at(with_business_id(Some("biz-a")), 1_000)
+            .unwrap(),
+    );
+    let mut replayed = Engine::replay(all);
+    for engine in [&mut fresh, &mut replayed] {
+        for changed in [Some("biz-b"), None] {
+            let err = engine
+                .apply_command_at(with_business_id(changed), 2_000)
+                .unwrap_err();
+            assert!(
+                matches!(&err, EngineError::MessageRetryMismatch { field, .. } if field == "businessId"),
+                "{err:?}"
+            );
+            assert_eq!(crate::message_already_exists_key(&err.to_string()), None);
+        }
+        let same = engine
+            .apply_command_at(with_business_id(Some("biz-a")), 2_000)
+            .unwrap_err();
+        assert!(
+            matches!(same, EngineError::MessageAlreadyExists { .. }),
+            "{same:?}"
+        );
+    }
+}
+
+/// #1943 review: a duplicate carries the ORIGINAL publication's remaining
+/// window (rendered too), on the hash partition and on partition 0's delivery
+/// record, so a host resuming the delivery never restarts the TTL.
+#[test]
+fn already_exists_carries_the_original_remaining_ttl() {
+    let mut engine = deployed();
+    engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(1_000), Some("m-1")),
+            1_000,
+        )
+        .unwrap();
+    let err = engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(1_000), Some("m-1")),
+            1_900,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::MessageAlreadyExists {
+                remaining_ttl: 100,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let text = err.to_string();
+    assert_eq!(
+        crate::message_already_exists_remaining_ttl(&text),
+        Some(100)
+    );
+    assert!(crate::message_already_exists_key(&text).is_some(), "{text}");
+
+    let (mut start, order) = start_partition_engine();
+    start
+        .apply_command_at(keyed_publish(&order, 1_000, Some("x"), 77), 1_000)
+        .unwrap();
+    let err = start
+        .apply_command_at(keyed_publish(&order, 1_000, Some("x"), 77), 1_900)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::MessageAlreadyExists {
+                message_key: 77,
+                remaining_ttl: 100,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        crate::message_already_exists_remaining_ttl(&err.to_string()),
+        Some(100)
+    );
+    // A text from an older build (no remaining window) parses the key only.
+    let legacy = "a message with id 'x' named 'n' and correlation key 'c' is already published (message key 5)";
+    assert_eq!(crate::message_already_exists_key(legacy), Some(5));
+    assert_eq!(crate::message_already_exists_remaining_ttl(legacy), None);
+}

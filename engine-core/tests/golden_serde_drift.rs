@@ -1316,6 +1316,7 @@ fn build_event_witnesses() -> Vec<Event> {
             correlated_instances: vec![22],
             // A pre-#1943-review record: the TTL field is absent.
             time_to_live: 0,
+            business_id: None,
         },
         // #1943 review (additive field, no version bump): the requested TTL,
         // compared on a `message_id` retry.
@@ -1329,6 +1330,9 @@ fn build_event_witnesses() -> Vec<Event> {
             variables: vars.clone(),
             correlated_instances: vec![],
             time_to_live: 10_000,
+            // #1943 review (additive field, no version bump): the business
+            // id, compared on a `message_id` retry.
+            business_id: Some("biz-1".to_string()),
         },
         Event::BufferedMessageCorrelated {
             message_key: 20,

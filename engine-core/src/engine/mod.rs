@@ -5569,8 +5569,10 @@ impl Engine {
                             if let Some(field) = buffered_retry_mismatch(
                                 &existing.variables,
                                 existing.time_to_live,
+                                existing.business_id.as_deref(),
                                 &variables,
                                 time_to_live,
+                                business_id.as_deref(),
                             ) {
                                 return Err(EngineError::MessageRetryMismatch {
                                     message_name,
@@ -5584,6 +5586,10 @@ impl Engine {
                                 correlation_key,
                                 message_id: id.to_string(),
                                 message_key: existing.key,
+                                // The original publication's remaining window:
+                                // a resumed delivery must never outlive it
+                                // (#1943 review).
+                                remaining_ttl: existing.deadline.saturating_sub(now),
                             });
                         }
                     }
@@ -5597,12 +5603,13 @@ impl Engine {
                 let records_delivery = delivery_keyed && time_to_live > 0;
                 if delivery_keyed {
                     if let (Some(key), Some(id)) = (message_key, message_id.as_deref()) {
-                        if self.state.message_delivery_recorded(key, now) {
+                        if let Some(deadline) = self.state.message_delivery_deadline(key, now) {
                             return Err(EngineError::MessageAlreadyExists {
                                 message_name,
                                 correlation_key,
                                 message_id: id.to_string(),
                                 message_key: key,
+                                remaining_ttl: deadline.saturating_sub(now),
                             });
                         }
                     }
@@ -5897,6 +5904,7 @@ impl Engine {
                             variables: variables.clone(),
                             correlated_instances: correlated_instances.iter().copied().collect(),
                             time_to_live,
+                            business_id: business_id.clone(),
                         },
                     );
                     // Subscriptions opened later in THIS command (by the tokens
@@ -21681,6 +21689,21 @@ pub fn message_already_exists_key(message: &str) -> Option<Key> {
     rest.strip_suffix(')')?.parse().ok()
 }
 
+/// Marker that precedes the existing publication's remaining time-to-live in
+/// the [`EngineError::MessageAlreadyExists`] message (#1943 review).
+const MESSAGE_REMAINING_TTL_MARKER: &str = ", remaining time to live ";
+
+/// The existing publication's remaining time-to-live (ms) carried by a
+/// rendered [`EngineError::MessageAlreadyExists`] message, or `None` when
+/// `message` is not one (or was rendered by a build that did not carry it).
+/// The one parser for this format.
+pub fn message_already_exists_remaining_ttl(message: &str) -> Option<u64> {
+    message_already_exists_key(message)?;
+    let (head, _) = message.rsplit_once(MESSAGE_KEY_MARKER)?;
+    let (_, rest) = head.rsplit_once(MESSAGE_REMAINING_TTL_MARKER)?;
+    rest.strip_suffix("ms")?.parse().ok()
+}
+
 /// Marker that heads a rendered [`EngineError::MessageRetryMismatch`]
 /// message, so a host receiving it only as text (a replicated apply, a peer
 /// reply) can tell it from a duplicate: see [`message_retry_mismatch_field`].
@@ -21702,17 +21725,29 @@ pub fn message_retry_mismatch_field(message: &str) -> Option<&str> {
 /// Which field of a `message_id` retry differs from the still-buffered original
 /// (#1943), or `None` when it repeats it. A stored TTL of `0` is a legacy record
 /// whose TTL is unknown, so only the payload is compared.
+///
+/// The business id is compared only on a record that knows its TTL: both
+/// fields were introduced together, so a legacy record (TTL `0`) cannot tell an
+/// absent business id from an unrecorded one.
 fn buffered_retry_mismatch(
     original_variables: &BTreeMap<String, Value>,
     original_ttl: u64,
+    original_business_id: Option<&str>,
     retry_variables: &BTreeMap<String, Value>,
     retry_ttl: u64,
+    retry_business_id: Option<&str>,
 ) -> Option<&'static str> {
     if original_variables != retry_variables {
         return Some("variables");
     }
-    if original_ttl != 0 && original_ttl != retry_ttl {
+    if original_ttl == 0 {
+        return None;
+    }
+    if original_ttl != retry_ttl {
         return Some("timeToLive");
+    }
+    if original_business_id != retry_business_id {
+        return Some("businessId");
     }
     None
 }
@@ -21804,10 +21839,14 @@ pub enum EngineError {
         correlation_key: String,
         message_id: String,
         message_key: Key,
+        /// Milliseconds the existing publication has left at rejection time
+        /// (#1943 review): a host resuming its delivery uses this, never the
+        /// retry's own TTL, so the resumed delivery cannot outlive the original.
+        remaining_ttl: u64,
     },
     /// `CorrelateMessage` retried a `message_id` that is still buffered for the
     /// same message name and correlation key, but with a different `field`
-    /// (`variables` or `timeToLive`) than the original (#1943, 409). Unlike
+    /// (`variables`, `timeToLive` or `businessId`) than the original (#1943, 409). Unlike
     /// [`Self::MessageAlreadyExists`] it carries no key: the host must not
     /// resume the original's delivery with the changed publication.
     MessageRetryMismatch {
@@ -22410,9 +22449,10 @@ impl std::fmt::Display for EngineError {
                 correlation_key,
                 message_id,
                 message_key,
+                remaining_ttl,
             } => write!(
                 f,
-                "a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published{MESSAGE_KEY_MARKER}{message_key})"
+                "a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published{MESSAGE_REMAINING_TTL_MARKER}{remaining_ttl}ms{MESSAGE_KEY_MARKER}{message_key})"
             ),
             EngineError::MessageRetryMismatch {
                 message_name,

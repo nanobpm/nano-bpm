@@ -1537,6 +1537,14 @@ pub enum Event {
         /// the field existed (TTL unknown; not compared).
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
         time_to_live: u64,
+        /// The publication's business id (#1943 review): a retry of the same
+        /// `message_id` must repeat it. `None` on a record written before the
+        /// field existed.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        business_id: Option<String>,
     },
     /// A buffered message passed its deadline and was removed from the buffer
     /// (#1874, Zeebe `MessageIntent.EXPIRED`). Emitted by `TriggerTimers`.

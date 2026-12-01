@@ -2814,6 +2814,11 @@ pub struct BufferedMessage {
     /// record), never compared.
     #[cfg_attr(feature = "serde", serde(default))]
     pub time_to_live: u64,
+    /// The original publication's business id (#1943 review), so a retry
+    /// with a different one is rejected. Compared only on a record that also
+    /// knows its TTL (a legacy record knows neither).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub business_id: Option<String>,
 }
 
 impl BufferedMessage {
@@ -4084,10 +4089,16 @@ impl State {
 
     /// Whether partition 0 already delivered the publication `message_key`
     /// and its record is still live at `now` (#1943).
-    pub fn message_delivery_recorded(&self, message_key: Key, now: u64) -> bool {
+    /// The deadline of a partition-0 delivery record still live at `now`.
+    pub fn message_delivery_deadline(&self, message_key: Key, now: u64) -> Option<u64> {
         self.delivered_messages
             .get(&message_key)
-            .is_some_and(|deadline| *deadline > now)
+            .copied()
+            .filter(|deadline| *deadline > now)
+    }
+
+    pub fn message_delivery_recorded(&self, message_key: Key, now: u64) -> bool {
+        self.message_delivery_deadline(message_key, now).is_some()
     }
 
     /// The buffered message with this `messageId` for `name` + `correlation_key`

@@ -157,6 +157,7 @@
   },
   {
     "MessageBuffered": {
+      "business_id": "biz-1",
       "correlation_key": "c",
       "deadline": 70000,
       "message_id": "id-2",
