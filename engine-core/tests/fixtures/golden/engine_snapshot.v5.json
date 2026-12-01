@@ -1885,6 +1885,19 @@
       ]
     },
     "lenient_completion": false,
+    "message_start_lock_holders": {
+      "154": {
+        "correlation_key": "o-1",
+        "lock_partition": 0,
+        "message_key": 153,
+        "process_id": "kicked"
+      }
+    },
+    "message_start_locks": {
+      "kicked": {
+        "o-1": 153
+      }
+    },
     "message_start_subscriptions": {
       "kick": {
         "message_name": "kick",

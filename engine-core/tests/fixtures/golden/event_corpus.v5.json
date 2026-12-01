@@ -5783,6 +5783,14 @@
     }
   },
   {
+    "MessageStartLockAcquired": {
+      "correlation_key": "o-1",
+      "message_key": 153,
+      "partition": 0,
+      "process_id": "kicked"
+    }
+  },
+  {
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000034,
@@ -5805,6 +5813,7 @@
       "correlation_key": "o-1",
       "element_id": "ms",
       "instance_key": 154,
+      "lock_partition": 0,
       "message_key": 153,
       "message_name": "kick",
       "process_definition_key": 152,
