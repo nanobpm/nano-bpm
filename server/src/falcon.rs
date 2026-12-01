@@ -1554,6 +1554,7 @@ async fn handle_client_frame(
             let crate::LocalPublish {
                 message_key,
                 instance,
+                deadline: message_deadline,
                 failed: local_failed,
                 ..
             } = match server
@@ -1602,6 +1603,9 @@ async fn handle_client_frame(
                     // caller falls back rather than reading a bogus key.
                     "messageKey": message_key.map(|k| k.to_string()),
                     "correlatedInstanceKey": instance.map(|k| k.to_string()),
+                    // The buffered publication's absolute deadline (#1943
+                    // review), so the originator's partition-0 delivery keeps it.
+                    (crate::PEER_MESSAGE_DEADLINE_FIELD): message_deadline.map(|d| d.to_string()),
                 })),
             });
         }

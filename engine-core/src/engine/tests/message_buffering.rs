@@ -4143,3 +4143,45 @@ fn already_exists_unknown_deadline_round_trips_as_none() {
     );
     assert_eq!(crate::message_already_exists_key(&text), Some(42));
 }
+
+/// #1943 review: a delayed delivery that DEFERS behind a held message-start
+/// lock queues the deferred start with the publication's ORIGINAL deadline,
+/// never a fresh `now + ttl` — an expired publication never starts later.
+#[test]
+fn deferred_start_from_a_delayed_delivery_keeps_the_original_deadline() {
+    let (mut hash, mut start, order, _) = split_publication_engines();
+    // A waiting task keeps the first instance active, so its start lock is held.
+    let def = ProcessBuilder::new("on-payment")
+        .message_start_event("ms", "payment-received")
+        .service_task("work", "w")
+        .end_event("end")
+        .connect("ms", "work")
+        .connect("work", "end")
+        .build()
+        .unwrap();
+    start.apply_command(Command::DeployProcess(def)).unwrap();
+    let first = hash
+        .apply_command_at(
+            publish("payment-received", &order, Some(500), Some("a")),
+            1_000,
+        )
+        .unwrap();
+    let first = delivery_of(&first, &order, 500);
+    let events = start.apply_command_at(first, 1_000).unwrap();
+    assert_eq!(started_instances(&events), 1, "{events:?}");
+    let second = hash
+        .apply_command_at(
+            publish("payment-received", &order, Some(500), Some("b")),
+            1_000,
+        )
+        .unwrap();
+    let second = delivery_of(&second, &order, 500);
+    let events = start.apply_command_at(second, 1_400).unwrap();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::MessageStartDeferred { deadline: 1_500, .. }
+        )),
+        "{events:?}"
+    );
+}

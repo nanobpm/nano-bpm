@@ -5855,7 +5855,7 @@ impl Engine {
                                     process_definition_key,
                                     variables: variables.clone(),
                                     business_id: business_id.clone(),
-                                    deadline: now.saturating_add(time_to_live),
+                                    deadline: delivery_deadline(deadline, now, time_to_live),
                                 },
                             );
                             continue;

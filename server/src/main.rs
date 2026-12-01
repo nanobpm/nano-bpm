@@ -3022,6 +3022,16 @@ impl MessageBuffering {
         remaining_ttl.or(self.time_to_live)
     }
 
+    /// These options carrying the publication's absolute `deadline` a
+    /// successful hash-partition apply reported (#1943 review); the TTL is
+    /// kept, partition 0 caps its window at the earlier of the two.
+    fn with_deadline(&self, deadline: Option<u64>) -> Self {
+        Self {
+            deadline: deadline.or(self.deadline),
+            ..self.clone()
+        }
+    }
+
     /// These options for resuming the partition-0 delivery of an existing
     /// publication whose remaining window `remaining_ttl` reported (see
     /// [`Self::resume_ttl`]).
@@ -12029,10 +12039,7 @@ impl ServerImpl {
                         .apply_routed_command(target, command, operation_reference)
                         .await;
                     if let RoutedApply::Applied(events) = &applied
-                        && let Some(deadline) = events.iter().find_map(|e| match e {
-                            Event::MessageBuffered { deadline, .. } => Some(*deadline),
-                            _ => None,
-                        })
+                        && let Some(deadline) = buffered_deadline_of(events)
                     {
                         *buffered_deadline.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some(deadline);
@@ -12157,6 +12164,7 @@ impl ServerImpl {
         Ok(LocalPublish {
             message_key,
             instance,
+            deadline: buffered_deadline_of(events),
             applied: outcome.applied,
             failed: outcome.failed,
             resumed_key: outcome.resumed_key,
@@ -12279,6 +12287,11 @@ impl ServerImpl {
         // retry: partition 0 is then sent THAT TTL, never the retry's, so the
         // resumed delivery cannot outlive the original (#1943 review).
         let mut resume_remaining: Option<(u64, Option<u64>)> = None;
+        // The absolute deadline a SUCCESSFUL pre-flight's hash partition fixed
+        // when it buffered the publication (#1943 review): partition 0 is sent
+        // it, so a delayed first-attempt delivery never starts an instance
+        // after the publication expired.
+        let mut pre_deadline: Option<u64> = None;
         let resume_or_reject =
             |existing: u64, remaining: u64, deadline: Option<u64>| -> Result<u64, CorrelateError> {
                 match buffering.already_exists_with_key(
@@ -12393,6 +12406,7 @@ impl ServerImpl {
                     };
                     pre_key = field("messageKey");
                     pre_instance = field("correlatedInstanceKey");
+                    pre_deadline = field(PEER_MESSAGE_DEADLINE_FIELD);
                     if res.status != 200 || (pre_key.is_none() && pre_instance.is_none()) {
                         // Not provably applied (a non-leader no-op or a failure):
                         // fail closed with a retryable error rather than applying
@@ -12445,6 +12459,7 @@ impl ServerImpl {
                         }
                         pre_key = local.message_key;
                         pre_instance = local.instance;
+                        pre_deadline = local.deadline;
                     }
                 }
             }
@@ -12454,7 +12469,7 @@ impl ServerImpl {
         // send it the original's remaining window (#1943 review).
         let buffering = match resume_remaining {
             Some((remaining, deadline)) => buffering.resumed(Some(remaining), deadline),
-            None => buffering,
+            None => buffering.with_deadline(pre_deadline),
         };
         // The local apply is scoped to the partitions not yet completed, so a
         // leadership move after the pre-flight cannot re-apply the hash
@@ -38638,6 +38653,36 @@ mod clustered_startup_tests {
     /// publication's absolute deadline, read from the hash partition's
     /// rendered ALREADY_EXISTS, onto the delivery command — so partition 0
     /// rejects it at the point of instance start once that deadline passed.
+    /// #1943 review: a SUCCESSFUL pre-flight's buffered deadline (local
+    /// `MessageBuffered`, or a peer's reply field) reaches partition 0's
+    /// first-attempt delivery, keeping the TTL.
+    #[test]
+    fn successful_preflight_deadline_reaches_the_partition_zero_delivery() {
+        let events = vec![Event::MessageBuffered {
+            message_key: 7,
+            partition: 1,
+            message_name: "m".into(),
+            correlation_key: "k".into(),
+            deadline: 1_500,
+            message_id: Some("m-1".into()),
+            variables: Default::default(),
+            correlated_instances: Vec::new(),
+            time_to_live: 500,
+            business_id: None,
+        }];
+        assert_eq!(buffered_deadline_of(&events), Some(1_500));
+        assert_eq!(buffered_deadline_of(&[]), None);
+        let buffering = MessageBuffering {
+            time_to_live: Some(500),
+            message_id: Some("m-1".into()),
+            deadline: None,
+        };
+        let delivery = buffering.with_deadline(Some(1_500));
+        assert_eq!(delivery.deadline, Some(1_500));
+        assert_eq!(delivery.time_to_live, Some(500));
+        assert_eq!(buffering.with_deadline(None), buffering);
+    }
+
     #[test]
     fn resumed_delivery_carries_the_original_absolute_deadline() {
         let buffering = MessageBuffering {
@@ -68531,9 +68576,26 @@ struct PublishApply {
 pub(crate) struct LocalPublish {
     pub(crate) message_key: Option<u64>,
     pub(crate) instance: Option<u64>,
+    /// The absolute deadline the hash partition fixed when it buffered the
+    /// publication here (#1943 review), if it did.
+    pub(crate) deadline: Option<u64>,
     pub(crate) applied: Vec<u64>,
     pub(crate) failed: bool,
     pub(crate) resumed_key: Option<u64>,
+}
+
+/// The peer `PublishMessage` reply field carrying [`LocalPublish::deadline`]
+/// (#1943 review), the one spelling the peer handler writes and the
+/// originating gateway's pre-flight reads.
+pub(crate) const PEER_MESSAGE_DEADLINE_FIELD: &str = "messageDeadline";
+
+/// The absolute deadline of the publication a partition BUFFERED in
+/// `events` (its `MessageBuffered`), the one reader of it (#1943 review).
+fn buffered_deadline_of(events: &[Event]) -> Option<u64> {
+    events.iter().find_map(|e| match e {
+        Event::MessageBuffered { deadline, .. } => Some(*deadline),
+        _ => None,
+    })
 }
 
 /// The single keyed per-partition apply loop shared by the message publish
