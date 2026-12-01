@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 26;
+const SCHEMA_VERSION: i64 = 27;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -98,7 +98,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 1221306323828483349;
+const SCHEMA_FINGERPRINT: i64 = 7527967617966208583;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -206,6 +206,8 @@ CREATE TABLE process_instances (
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
+-- Backs the processDefinitionKey search pushdown (#1890).
+CREATE INDEX idx_process_instances_definition ON process_instances(process_definition_key);
 -- Partial index over suspended instances only (#2186): the `isSuspended`
 -- user-task search and `suspended_process_instance_keys` read it instead of
 -- scanning every instance.
@@ -3496,13 +3498,7 @@ impl ReadStore {
     pub fn jobs(&self) -> Vec<JobRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
-            .prepare(
-                "SELECT key, instance_key, element_instance_key, element_id, job_type, state, \
-                 retries, worker, deadline_ms, process_definition_id, process_definition_key, \
-                 job_kind, listener_event_type, created_at_ms, read_set, CAST(lease_token AS TEXT), \
-                 business_id, error_message, error_code, has_failed_with_retries_left, \
-                 last_update_ms, end_ms, last_event_identity_ms, last_event_position FROM jobs",
-            )
+            .prepare(&format!("SELECT {JOB_COLS} FROM jobs"))
             .or_corrupt("prepare jobs");
         let rows = stmt.query_map([], map_job).or_corrupt("query jobs");
         rows.filter_map(Result::ok).collect()
@@ -3533,11 +3529,7 @@ impl ReadStore {
     pub fn incidents(&self) -> Vec<IncidentRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
-            .prepare(
-                "SELECT key, instance_key, element_instance_key, element_id, kind, state, \
-                 reason, job_key, created_at_ms, process_definition_id, process_definition_key \
-                 FROM incidents",
-            )
+            .prepare(&format!("SELECT {INCIDENT_COLS} FROM incidents"))
             .or_corrupt("prepare incidents");
         let rows = stmt
             .query_map([], map_incident)
@@ -3548,9 +3540,7 @@ impl ReadStore {
     pub fn incident(&self, key: Key) -> Option<IncidentRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
-            "SELECT key, instance_key, element_instance_key, element_id, kind, state, \
-             reason, job_key, created_at_ms, process_definition_id, process_definition_key \
-             FROM incidents WHERE key = ?1",
+            &format!("SELECT {INCIDENT_COLS} FROM incidents WHERE key = ?1"),
             params![key as i64],
             map_incident,
         )
@@ -4048,6 +4038,58 @@ impl ReadStore {
             .or_corrupt("query variables_matching");
         rows.filter_map(Result::ok).collect()
     }
+
+    /// Runs the canonical pushdown SELECT for `table` (#1890) and maps every
+    /// row with `map`. Empty when the pushdown admits no row.
+    fn rows_matching<T>(
+        &self,
+        table: PushdownTable,
+        pushdown: &RowPushdown,
+        map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
+    ) -> Vec<T> {
+        if pushdown.is_empty_result() {
+            return Vec::new();
+        }
+        let (sql, args) = pushdown.select_sql(table);
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(&sql).or_corrupt("prepare rows_matching");
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), map)
+            .or_corrupt("query rows_matching");
+        rows.filter_map(Result::ok).collect()
+    }
+
+    /// The process-instance rows admitted by the indexed predicates of
+    /// `pushdown` (#1890): `keys` → primary key, `definition_keys` →
+    /// `idx_process_instances_definition`. A superset-safe candidate set — the
+    /// caller still applies the full filter. Unconstrained = every row.
+    pub fn process_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ProcessInstanceRow> {
+        self.rows_matching(PushdownTable::ProcessInstances, pushdown, map_instance)
+    }
+
+    /// The element-instance rows admitted by `pushdown` (#1890): `keys` →
+    /// `element_instance_key` (primary key), `instance_keys` →
+    /// `idx_element_instances_instance`. Superset-safe; see
+    /// [`Self::process_instances_matching`].
+    pub fn element_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ElementInstanceRow> {
+        self.rows_matching(
+            PushdownTable::ElementInstances,
+            pushdown,
+            map_element_instance,
+        )
+    }
+
+    /// The job rows admitted by `pushdown` (#1890): `keys` → primary key,
+    /// `instance_keys` → `idx_jobs_instance`. Superset-safe.
+    pub fn jobs_matching(&self, pushdown: &RowPushdown) -> Vec<JobRow> {
+        self.rows_matching(PushdownTable::Jobs, pushdown, map_job)
+    }
+
+    /// The incident rows admitted by `pushdown` (#1890): `keys` → primary key,
+    /// `instance_keys` → `idx_incidents_instance`. Superset-safe.
+    pub fn incidents_matching(&self, pushdown: &RowPushdown) -> Vec<IncidentRow> {
+        self.rows_matching(PushdownTable::Incidents, pushdown, map_incident)
+    }
 }
 
 /// Above this many `$in` values a pushdown predicate is skipped (left to the
@@ -4086,27 +4128,151 @@ impl VariablePushdown {
         );
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         let mut clauses: Vec<String> = Vec::new();
-        let mut push_keys = |col: &str, keys: &Option<Vec<Key>>| {
-            if let Some(keys) = keys.as_ref().filter(|k| k.len() <= PUSHDOWN_MAX_IN) {
-                clauses.push(format!("{col} IN ({})", vec!["?"; keys.len()].join(",")));
-                args.extend(
-                    keys.iter()
-                        .map(|k| rusqlite::types::Value::Integer(*k as i64)),
-                );
-            }
-        };
-        push_keys("key", &self.keys);
-        push_keys("instance_key", &self.instance_keys);
-        push_keys("scope_key", &self.scope_keys);
-        if let Some(names) = self.names.as_ref().filter(|n| n.len() <= PUSHDOWN_MAX_IN) {
-            clauses.push(format!("name IN ({})", vec!["?"; names.len()].join(",")));
-            args.extend(names.iter().cloned().map(rusqlite::types::Value::Text));
+        push_key_predicate(&mut clauses, &mut args, "key", &self.keys);
+        push_key_predicate(&mut clauses, &mut args, "instance_key", &self.instance_keys);
+        push_key_predicate(&mut clauses, &mut args, "scope_key", &self.scope_keys);
+        push_text_predicate(&mut clauses, &mut args, "name", &self.names);
+        finish_pushdown_sql(&mut sql, &clauses, "key");
+        (sql, args)
+    }
+}
+
+/// Appends `col IN (?, …)` for an integer-key candidate set — the single
+/// canonical predicate builder every pushdown shares (#1886, #1890). A set
+/// larger than [`PUSHDOWN_MAX_IN`] is skipped (widening, never narrowing).
+fn push_key_predicate(
+    clauses: &mut Vec<String>,
+    args: &mut Vec<rusqlite::types::Value>,
+    col: &str,
+    keys: &Option<Vec<Key>>,
+) {
+    if let Some(keys) = keys.as_ref().filter(|k| k.len() <= PUSHDOWN_MAX_IN) {
+        clauses.push(format!("{col} IN ({})", vec!["?"; keys.len()].join(",")));
+        args.extend(
+            keys.iter()
+                .map(|k| rusqlite::types::Value::Integer(*k as i64)),
+        );
+    }
+}
+
+/// [`push_key_predicate`] for a TEXT column.
+fn push_text_predicate(
+    clauses: &mut Vec<String>,
+    args: &mut Vec<rusqlite::types::Value>,
+    col: &str,
+    values: &Option<Vec<String>>,
+) {
+    if let Some(values) = values.as_ref().filter(|v| v.len() <= PUSHDOWN_MAX_IN) {
+        clauses.push(format!("{col} IN ({})", vec!["?"; values.len()].join(",")));
+        args.extend(values.iter().cloned().map(rusqlite::types::Value::Text));
+    }
+}
+
+/// Appends the `WHERE … AND …` (when constrained) and the `ORDER BY`.
+fn finish_pushdown_sql(sql: &mut String, clauses: &[String], order_by: &str) {
+    if !clauses.is_empty() {
+        sql.push_str(" WHERE ");
+        sql.push_str(&clauses.join(" AND "));
+    }
+    sql.push_str(" ORDER BY ");
+    sql.push_str(order_by);
+}
+
+/// The tables [`RowPushdown`] can narrow (#1890), each naming the indexed
+/// columns its fields map onto. The single source of the column mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PushdownTable {
+    ProcessInstances,
+    ElementInstances,
+    Jobs,
+    Incidents,
+}
+
+impl PushdownTable {
+    /// `(table, column list, row-key column, owning-instance column,
+    /// indexed process-definition-key column)`. `None` = that predicate is not
+    /// pushed for this table (left to the in-memory matcher).
+    fn columns(
+        self,
+    ) -> (
+        &'static str,
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        Option<&'static str>,
+    ) {
+        match self {
+            // `processInstanceKey` IS the row key: the collector sets `keys`.
+            PushdownTable::ProcessInstances => (
+                "process_instances",
+                PROCESS_INSTANCE_COLS,
+                "key",
+                None,
+                Some("process_definition_key"),
+            ),
+            PushdownTable::ElementInstances => (
+                "element_instances",
+                ELEMENT_INSTANCE_COLS,
+                "element_instance_key",
+                Some("instance_key"),
+                None,
+            ),
+            PushdownTable::Jobs => ("jobs", JOB_COLS, "key", Some("instance_key"), None),
+            PushdownTable::Incidents => (
+                "incidents",
+                INCIDENT_COLS,
+                "key",
+                Some("instance_key"),
+                None,
+            ),
         }
-        if !clauses.is_empty() {
-            sql.push_str(" WHERE ");
-            sql.push_str(&clauses.join(" AND "));
+    }
+}
+
+/// Indexed equality / `$in` predicates pushed down into a process-instance,
+/// element-instance, job or incident search (#1890), generalising
+/// [`VariablePushdown`]. Each field is `None` when unconstrained, or the set of
+/// values the column must take (`Some(vec![])` matches nothing). It only ever
+/// narrows the scan to a superset of the true result; callers still apply the
+/// full spec-derived matcher.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RowPushdown {
+    /// The row's own key (`processInstanceKey`, `elementInstanceKey`,
+    /// `jobKey`, `incidentKey`).
+    pub keys: Option<Vec<Key>>,
+    /// The owning process instance (`processInstanceKey`). Ignored for
+    /// [`PushdownTable::ProcessInstances`], whose row key it is.
+    pub instance_keys: Option<Vec<Key>>,
+    /// `processDefinitionKey` (decimal strings, as stored). Only pushed where
+    /// the table indexes it.
+    pub definition_keys: Option<Vec<String>>,
+}
+
+impl RowPushdown {
+    /// Whether some constrained field admits no value, so no row can match.
+    /// Only fields actually pushed for SOME table count; an empty set on a
+    /// field is a contradiction on every table (the matcher would reject every
+    /// row too), so skipping the query is always correct.
+    pub fn is_empty_result(&self) -> bool {
+        self.keys.as_ref().is_some_and(Vec::is_empty)
+            || self.instance_keys.as_ref().is_some_and(Vec::is_empty)
+            || self.definition_keys.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    /// The single canonical SELECT (and bound arguments) for `table`.
+    fn select_sql(&self, table: PushdownTable) -> (String, Vec<rusqlite::types::Value>) {
+        let (name, cols, key_col, instance_col, definition_col) = table.columns();
+        let mut sql = format!("SELECT {cols} FROM {name}");
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
+        push_key_predicate(&mut clauses, &mut args, key_col, &self.keys);
+        if let Some(col) = instance_col {
+            push_key_predicate(&mut clauses, &mut args, col, &self.instance_keys);
         }
-        sql.push_str(" ORDER BY key");
+        if let Some(col) = definition_col {
+            push_text_predicate(&mut clauses, &mut args, col, &self.definition_keys);
+        }
+        finish_pushdown_sql(&mut sql, &clauses, key_col);
         (sql, args)
     }
 }
@@ -4114,14 +4280,33 @@ impl VariablePushdown {
 /// Full-row scan of `process_instances`, in the column order `map_instance`
 /// reads. The single source of the column list: every instance query (live
 /// store and archive, scan and point lookup) derives from it so none can drift.
-macro_rules! process_instances_select {
+macro_rules! process_instance_cols {
     () => {
-        "SELECT key, process_id, process_definition_id, process_definition_key, \
+        "key, process_id, process_definition_id, process_definition_key, \
          version, state, start_date_ms, has_incident, tags, business_id, \
-         parent_process_instance_key, parent_element_instance_key, suspended_date_ms \
-         FROM process_instances"
+         parent_process_instance_key, parent_element_instance_key, suspended_date_ms"
     };
 }
+macro_rules! process_instances_select {
+    () => {
+        concat!(
+            "SELECT ",
+            process_instance_cols!(),
+            " FROM process_instances"
+        )
+    };
+}
+/// Column list for `process_instances` selects (see [`process_instances_select`]).
+const PROCESS_INSTANCE_COLS: &str = process_instance_cols!();
+/// Column list for `jobs` selects, in the order `map_job` reads.
+const JOB_COLS: &str = "key, instance_key, element_instance_key, element_id, job_type, state, \
+     retries, worker, deadline_ms, process_definition_id, process_definition_key, \
+     job_kind, listener_event_type, created_at_ms, read_set, CAST(lease_token AS TEXT), \
+     business_id, error_message, error_code, has_failed_with_retries_left, \
+     last_update_ms, end_ms, last_event_identity_ms, last_event_position";
+/// Column list for `incidents` selects, in the order `map_incident` reads.
+const INCIDENT_COLS: &str = "key, instance_key, element_instance_key, element_id, kind, state, \
+     reason, job_key, created_at_ms, process_definition_id, process_definition_key";
 /// One process-definition row with its per-id `is_latest` (correlated
 /// `MAX(version)` over `idx_process_definitions_id_version`).
 macro_rules! process_definition_select {
@@ -18928,6 +19113,217 @@ mod adhoc_migration_export_tests {
             !catalog.value.contains("\"toolA\""),
             "no stale source id: {}",
             catalog.value
+        );
+    }
+}
+
+#[cfg(test)]
+mod row_pushdown_tests {
+    //! #1890: selective process-instance / element-instance / job / incident
+    //! searches resolve through indexes (a deterministic query-plan guard, as
+    //! `variable_pushdown_tests` does for variables), and every pushdown returns
+    //! exactly the rows its predicates admit.
+
+    use super::{PushdownTable, ReadStore, RowPushdown};
+
+    const INSTANCES: u64 = 1_000;
+    /// Element instances / jobs / incidents per process instance.
+    const PER_INSTANCE: u64 = 3;
+    /// Instances are spread over this many process definitions.
+    const DEFINITIONS: u64 = 10;
+
+    const TABLES: [PushdownTable; 4] = [
+        PushdownTable::ProcessInstances,
+        PushdownTable::ElementInstances,
+        PushdownTable::Jobs,
+        PushdownTable::Incidents,
+    ];
+
+    /// Instance `i` (1-based) has definition `100 + i % DEFINITIONS`; its
+    /// children have keys `i * 10 + n` for `n` in `0..PER_INSTANCE`.
+    fn fixture() -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut pi = tx
+                    .prepare(
+                        "INSERT INTO process_instances (key, process_id, process_definition_id, \
+                         process_definition_key, version, state, start_date_ms, has_incident, tags) \
+                         VALUES (?1, 'p', 'p', ?2, 1, 0, 0, 0, '')",
+                    )
+                    .unwrap();
+                let mut ei = tx
+                    .prepare(
+                        "INSERT INTO element_instances (element_instance_key, instance_key, \
+                         process_definition_id, process_definition_key, element_id, element_type, \
+                         state, start_date_ms) VALUES (?1, ?2, 'p', ?3, 'e', 'SERVICE_TASK', 0, 0)",
+                    )
+                    .unwrap();
+                let mut job = tx
+                    .prepare(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, process_definition_key) \
+                         VALUES (?1, ?2, ?1, 'e', 't', 0, 3, 'p', ?3)",
+                    )
+                    .unwrap();
+                let mut inc = tx
+                    .prepare(
+                        "INSERT INTO incidents (key, instance_key, element_instance_key, element_id, \
+                         kind, state, reason, created_at_ms, process_definition_id, \
+                         process_definition_key) VALUES (?1, ?2, ?1, 'e', 0, 0, 'r', 0, 'p', ?3)",
+                    )
+                    .unwrap();
+                for i in 1..=INSTANCES {
+                    let def = (100 + i % DEFINITIONS).to_string();
+                    pi.execute(rusqlite::params![i as i64, def]).unwrap();
+                    for n in 0..PER_INSTANCE {
+                        let child = (i * 10 + n) as i64;
+                        let p = rusqlite::params![child, i as i64, def];
+                        ei.execute(p).unwrap();
+                        job.execute(p).unwrap();
+                        inc.execute(p).unwrap();
+                    }
+                }
+            }
+            tx.commit().unwrap();
+        }
+        store
+    }
+
+    fn plan(store: &ReadStore, table: PushdownTable, p: &RowPushdown) -> String {
+        let (sql, args) = p.select_sql(table);
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    }
+
+    fn table_name(t: PushdownTable) -> &'static str {
+        t.columns().0
+    }
+
+    #[test]
+    fn selective_searches_resolve_through_an_index() {
+        let store = fixture();
+        for table in TABLES {
+            let name = table_name(table);
+            // Unconstrained is the full scan the pushdown replaces.
+            assert!(plan(&store, table, &RowPushdown::default()).contains(&format!("SCAN {name}")));
+            let mut shapes = vec![RowPushdown {
+                keys: Some(vec![12, 13]),
+                ..Default::default()
+            }];
+            if table == PushdownTable::ProcessInstances {
+                shapes.push(RowPushdown {
+                    definition_keys: Some(vec!["103".to_string()]),
+                    ..Default::default()
+                });
+            } else {
+                shapes.push(RowPushdown {
+                    instance_keys: Some(vec![7, 8]),
+                    ..Default::default()
+                });
+            }
+            for p in shapes {
+                let plan = plan(&store, table, &p);
+                assert!(
+                    plan.contains(&format!("SEARCH {name}"))
+                        && !plan.contains(&format!("SCAN {name}")),
+                    "{table:?} {p:?} must not full-scan {name}; plan: {plan}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pushdown_returns_exactly_the_admitted_rows() {
+        let store = fixture();
+        // Process instances: by key, by definition, and both (AND).
+        let keys = |rows: Vec<super::ProcessInstanceRow>| -> Vec<u64> {
+            rows.iter().map(|r| r.key).collect()
+        };
+        assert_eq!(
+            keys(store.process_instances_matching(&RowPushdown {
+                keys: Some(vec![5, 6, 999_999]),
+                ..Default::default()
+            })),
+            vec![5, 6]
+        );
+        let by_def = keys(store.process_instances_matching(&RowPushdown {
+            definition_keys: Some(vec!["103".to_string()]),
+            ..Default::default()
+        }));
+        assert_eq!(by_def.len() as u64, INSTANCES / DEFINITIONS);
+        assert!(by_def.iter().all(|k| k % DEFINITIONS == 3));
+        assert_eq!(
+            keys(store.process_instances_matching(&RowPushdown {
+                keys: Some(vec![3, 4]),
+                definition_keys: Some(vec!["103".to_string()]),
+                ..Default::default()
+            })),
+            vec![3]
+        );
+        // Children: by owning instance and by own key.
+        let eis: Vec<u64> = store
+            .element_instances_matching(&RowPushdown {
+                instance_keys: Some(vec![7]),
+                ..Default::default()
+            })
+            .iter()
+            .map(|r| r.element_instance_key)
+            .collect();
+        assert_eq!(eis, vec![70, 71, 72]);
+        let jobs: Vec<u64> = store
+            .jobs_matching(&RowPushdown {
+                instance_keys: Some(vec![7, 8]),
+                keys: Some(vec![71, 80, 90]),
+                ..Default::default()
+            })
+            .iter()
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(jobs, vec![71, 80]);
+        let incs: Vec<u64> = store
+            .incidents_matching(&RowPushdown {
+                keys: Some(vec![42]),
+                ..Default::default()
+            })
+            .iter()
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(incs, vec![42]);
+        // Unconstrained is the whole table; an empty set matches nothing.
+        assert_eq!(
+            store.jobs_matching(&RowPushdown::default()).len(),
+            store.jobs().len()
+        );
+        assert_eq!(
+            store
+                .element_instances_matching(&RowPushdown::default())
+                .len(),
+            store.element_instances().len()
+        );
+        assert_eq!(
+            store.incidents_matching(&RowPushdown::default()).len(),
+            store.incidents().len()
+        );
+        assert_eq!(
+            store
+                .process_instances_matching(&RowPushdown::default())
+                .len(),
+            store.process_instances().len()
+        );
+        assert!(
+            store
+                .incidents_matching(&RowPushdown {
+                    instance_keys: Some(Vec::new()),
+                    ..Default::default()
+                })
+                .is_empty()
         );
     }
 }

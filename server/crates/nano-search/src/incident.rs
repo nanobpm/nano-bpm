@@ -13,7 +13,12 @@ pub fn search_incidents<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::IncidentSearchQuery>,
 ) -> models::IncidentSearchQueryResult {
-    search_incident_rows(&store.incidents(), body, |_| true)
+    // Indexed candidates (#1890); the shared matcher still runs over them.
+    let rows = match body.and_then(|q| q.filter.as_ref()) {
+        Some(f) => store.incidents_matching(&crate::pushdown::incident_pushdown(f)),
+        None => store.incidents(),
+    };
+    search_incident_rows(&rows, body, |_| true)
 }
 
 /// Runs the incident search pipeline over `rows`, pre-restricted by `scope`

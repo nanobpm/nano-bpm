@@ -1130,6 +1130,54 @@ pub fn variable_key_candidates(
     }
 }
 
+/// Equality candidates for a `BasicStringFilterProperty` (e.g. `incidentKey`).
+pub fn basic_string_candidates(
+    filter: &Option<models::BasicStringFilterProperty>,
+) -> Option<Vec<String>> {
+    match filter.as_ref()? {
+        models::BasicStringFilterProperty::String(s) => Some(vec![s.clone()]),
+        models::BasicStringFilterProperty::BasicStringFilter(a) => {
+            ops!(a, |s: &String| s.clone()).equality_candidates()
+        }
+    }
+}
+
+/// Equality candidates for a `ProcessDefinitionKeyFilterProperty`.
+pub fn process_definition_key_candidates(
+    filter: &Option<models::ProcessDefinitionKeyFilterProperty>,
+) -> Option<Vec<String>> {
+    match filter.as_ref()? {
+        models::ProcessDefinitionKeyFilterProperty::ProcessDefinitionKey(k) => {
+            Some(vec![k.0.clone()])
+        }
+        models::ProcessDefinitionKeyFilterProperty::AdvancedProcessDefinitionKeyFilter(a) => {
+            ops!(a, |k: &models::ProcessDefinitionKey| k.0.clone()).equality_candidates()
+        }
+    }
+}
+
+/// Equality candidates for an `ElementInstanceKeyFilterProperty`.
+pub fn element_instance_key_candidates(
+    filter: &Option<models::ElementInstanceKeyFilterProperty>,
+) -> Option<Vec<String>> {
+    match filter.as_ref()? {
+        models::ElementInstanceKeyFilterProperty::ElementInstanceKey(k) => Some(vec![k.0.clone()]),
+        models::ElementInstanceKeyFilterProperty::AdvancedElementInstanceKeyFilter(a) => {
+            ops!(a, |k: &models::ElementInstanceKey| k.0.clone()).equality_candidates()
+        }
+    }
+}
+
+/// Equality candidates for a `JobKeyFilterProperty`.
+pub fn job_key_candidates(filter: &Option<models::JobKeyFilterProperty>) -> Option<Vec<String>> {
+    match filter.as_ref()? {
+        models::JobKeyFilterProperty::JobKey(k) => Some(vec![k.0.clone()]),
+        models::JobKeyFilterProperty::AdvancedJobKeyFilter(a) => {
+            ops!(a, |k: &models::JobKey| k.0.clone()).equality_candidates()
+        }
+    }
+}
+
 /// Converts decimal-string key candidates to numeric keys for an indexed
 /// lookup. The matchers compare a key's canonical decimal string, so a
 /// candidate that is not a valid `u64` can match no row and is dropped (an
