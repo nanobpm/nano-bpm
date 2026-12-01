@@ -50676,6 +50676,9 @@ mod clustered_startup_tests {
             before.iter().all(|l| *l == [false, false]),
             "bootstrap records no capability latch: {before:?}"
         );
+        // Every replica must have applied the bootstrap log before the
+        // baseline, or a lagging follower advances it spuriously.
+        parity_barrier(nodes).await;
         let idx_closed = log_indexes(nodes, &GATED);
         for _ in 0..5 {
             parity_tick(nodes, now_millis()).await;
