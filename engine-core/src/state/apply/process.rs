@@ -73,11 +73,12 @@ pub(super) fn apply_process(state: &mut State, event: &Event) {
             if !crate::engine::definition_suspension::revision_applies(stored, *revision) {
                 return;
             }
-            if *revision > 0 {
-                state
-                    .process_definition_suspension_revisions
-                    .insert(*process_definition_key, *revision);
-            }
+            // Recorded even at the legacy revision 0 (#2186): the entry marks
+            // the version as transitioned, so the deployment seed carries a
+            // legacy suspension (or resumption) instead of dropping it.
+            state
+                .process_definition_suspension_revisions
+                .insert(*process_definition_key, *revision);
             if *suspended {
                 state
                     .suspended_process_definitions

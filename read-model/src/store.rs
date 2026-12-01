@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 25;
+const SCHEMA_VERSION: i64 = 26;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -98,7 +98,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 3004682065198814397;
+const SCHEMA_FINGERPRINT: i64 = 1221306323828483349;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -206,6 +206,11 @@ CREATE TABLE process_instances (
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
+-- Partial index over suspended instances only (#2186): the `isSuspended`
+-- user-task search and `suspended_process_instance_keys` read it instead of
+-- scanning every instance.
+CREATE INDEX idx_process_instances_suspended ON process_instances(suspended_date_ms)
+    WHERE suspended_date_ms IS NOT NULL;
 CREATE TABLE jobs (
     business_id            TEXT,
     key                    INTEGER PRIMARY KEY,
@@ -3898,26 +3903,11 @@ impl ReadStore {
     pub fn process_definition_by_key(&self, key: Key) -> Option<ProcessDefinitionRow> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut stmt = conn
-            .prepare(
-                "SELECT key, process_id, version, name, \
-                 (version = (SELECT MAX(version) FROM process_definitions \
-                             WHERE process_id = pd.process_id)) AS is_latest, \
-                 suspended \
-                 FROM process_definitions pd WHERE key = ?1",
-            )
+            .prepare(PROCESS_DEFINITION_BY_KEY_SQL)
             .or_corrupt("prepare process_definition_by_key");
-        stmt.query_row([key as i64], |r| {
-            Ok(ProcessDefinitionRow {
-                key: r.get::<_, i64>(0)? as Key,
-                process_id: r.get(1)?,
-                version: r.get(2)?,
-                name: r.get(3)?,
-                is_latest: r.get::<_, i64>(4)? != 0,
-                suspended: r.get::<_, i64>(5)? != 0,
-            })
-        })
-        .optional()
-        .or_corrupt("query process_definition_by_key")
+        stmt.query_row([key as i64], map_process_definition)
+            .optional()
+            .or_corrupt("query process_definition_by_key")
     }
 
     pub fn decision_requirements(&self) -> Vec<DecisionRequirementsRow> {
@@ -4247,6 +4237,31 @@ macro_rules! process_instances_select {
          FROM process_instances"
     };
 }
+/// One process-definition row with its per-id `is_latest` (correlated
+/// `MAX(version)` over `idx_process_definitions_id_version`).
+macro_rules! process_definition_select {
+    () => {
+        "SELECT key, process_id, version, name, \
+         (version = (SELECT MAX(version) FROM process_definitions \
+                     WHERE process_id = pd.process_id)) AS is_latest, \
+         suspended \
+         FROM process_definitions pd"
+    };
+}
+/// One version by key.
+const PROCESS_DEFINITION_BY_KEY_SQL: &str =
+    concat!(process_definition_select!(), " WHERE key = ?1");
+fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefinitionRow> {
+    Ok(ProcessDefinitionRow {
+        key: r.get::<_, i64>(0)? as Key,
+        process_id: r.get(1)?,
+        version: r.get(2)?,
+        name: r.get(3)?,
+        is_latest: r.get::<_, i64>(4)? != 0,
+        suspended: r.get::<_, i64>(5)? != 0,
+    })
+}
+
 const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
 /// Point lookup of one process instance by key, shared by the live-store and
 /// archive lookups.
@@ -20587,5 +20602,41 @@ mod event_gateway_subscription_tests {
             assert!(store.event_waits().is_empty());
             assert!(store.correlated_message_subscriptions().is_empty());
         }
+    }
+}
+
+/// #2186: the suspended-instance search (which the user-task `isSuspended`
+/// filter reads) goes through its partial index, never a full scan. Pinned on
+/// the query plan (deterministic, not wall-clock).
+#[cfg(test)]
+mod suspension_index_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use super::{PROCESS_DEFINITION_BY_KEY_SQL, ReadStore, SUSPENDED_PROCESS_INSTANCES_SQL};
+
+    /// The query plan SQLite chooses (binding `?1` when the SQL has one).
+    fn plan(store: &ReadStore, sql: &str) -> String {
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args: Vec<i64> = if sql.contains("?1") {
+            vec![1]
+        } else {
+            Vec::new()
+        };
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    }
+
+    #[test]
+    fn suspended_searches_use_partial_indexes() {
+        let store = ReadStore::open(None).unwrap();
+        let instances = plan(&store, SUSPENDED_PROCESS_INSTANCES_SQL);
+        assert!(
+            instances.contains("idx_process_instances_suspended"),
+            "{instances}"
+        );
+        let by_key = plan(&store, PROCESS_DEFINITION_BY_KEY_SQL);
+        assert!(!by_key.contains("SCAN pd"), "{by_key}");
     }
 }

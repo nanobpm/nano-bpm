@@ -35,3 +35,17 @@ fn definition_suspension_revision_monotonic() {
     kani::cover!(applies);
     kani::cover!(!applies);
 }
+
+/// The seed filter (#2186): a version's suspension state is seeded exactly
+/// when it ever transitioned or is suspended, so a suspended version is never
+/// dropped from a seed and a never-transitioned active one never added.
+#[kani::proof]
+fn definition_suspension_seed_never_drops_state() {
+    let transitioned: bool = kani::any();
+    let suspended: bool = kani::any();
+    let carried = seed_carries_suspension(transitioned, suspended);
+    assert!(!suspended || carried);
+    assert!(carried == (transitioned || suspended));
+    kani::cover!(carried);
+    kani::cover!(!carried);
+}
