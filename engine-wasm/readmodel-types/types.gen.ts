@@ -4,6 +4,8 @@ export type ClientOptions = {
     baseUrl: '{schema}://{host}:{port}/v2' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | '{schema}://{host}:{port}' | (string & {});
 };
 
+export type AuthenticatedCamundaUserResult = AuthenticationAuthenticatedCamundaUserResult;
+
 /**
  * Advanced filter
  *
@@ -1597,11 +1599,29 @@ export type _1AuditLogs1Search = unknown;
 
 export type _1AuditLogs1AuditLogKey = unknown;
 
-export type CamundaUserResult = {
+/**
+ * A `CamundaUserResult` with `isAnonymous` set to `false`, so `username` is always set. `GET /authentication/me` returns `CamundaUserResult`. Clients that only handle a caller with an identity can narrow the result to this schema once they checked `isAnonymous`.
+ */
+export type AuthenticationAuthenticatedCamundaUserResult = CamundaUserResult & {
+    /**
+     * Always `false`, because the caller has an identity.
+     */
+    isAnonymous?: false;
     /**
      * The username of the user.
      */
-    username: Username;
+    username?: Username;
+};
+
+export type CamundaUserResult = {
+    /**
+     * Whether the caller has no identity. Only an unprotected API answers an anonymous caller; a protected API returns `401` instead. When `true`, `username`, `displayName` and `email` are `null` and the lists are empty.
+     */
+    isAnonymous: boolean;
+    /**
+     * The username of the user. `null` when `isAnonymous` is `true`.
+     */
+    username: Username | null;
     /**
      * The display name of the user.
      */
@@ -1611,7 +1631,7 @@ export type CamundaUserResult = {
      */
     email: string | null;
     /**
-     * The web components the user is authorized to use.
+     * The web components the user is authorized to use. When authorizations are disabled for the cluster, this always returns `["*"]`, regardless of the user's actual permissions, since access is not restricted in that case. An anonymous caller of an unprotected API also gets `["*"]`, for the same reason.
      */
     authorizedComponents: Array<string>;
     /**
@@ -1644,7 +1664,7 @@ export type CamundaUserResult = {
 
 export type OwnAuthorizationSearchResult = AuthorizationSearchResult & {
     /**
-     * Indicates whether authorization checks are enabled for the cluster.
+     * Indicates whether authorization checks are enabled for the physical tenant of the request.
      */
     authorizationsEnabled: boolean;
 };
@@ -1797,12 +1817,12 @@ export type OwnerTypeEnum = 'USER' | 'CLIENT' | 'ROLE' | 'GROUP' | 'MAPPING_RULE
 /**
  * Specifies the type of permissions.
  */
-export type PermissionTypeEnum = 'ACCESS' | 'CANCEL_PROCESS_INSTANCE' | 'CLAIM' | 'CLAIM_USER_TASK' | 'COMPLETE' | 'COMPLETE_USER_TASK' | 'CREATE' | 'CREATE_BATCH_OPERATION_CANCEL_PROCESS_INSTANCE' | 'CREATE_BATCH_OPERATION_DELETE_DECISION_DEFINITION' | 'CREATE_BATCH_OPERATION_DELETE_DECISION_INSTANCE' | 'CREATE_BATCH_OPERATION_DELETE_PROCESS_DEFINITION' | 'CREATE_BATCH_OPERATION_DELETE_PROCESS_INSTANCE' | 'CREATE_BATCH_OPERATION_MIGRATE_PROCESS_INSTANCE' | 'CREATE_BATCH_OPERATION_MODIFY_PROCESS_INSTANCE' | 'CREATE_BATCH_OPERATION_RESOLVE_INCIDENT' | 'CREATE_BATCH_OPERATION_SUSPEND_PROCESS_INSTANCE' | 'CREATE_BATCH_OPERATION_UPDATE_JOB' | 'CREATE_DECISION_INSTANCE' | 'CREATE_PROCESS_INSTANCE' | 'CREATE_TASK_LISTENER' | 'DELETE' | 'DELETE_DECISION_INSTANCE' | 'DELETE_DRD' | 'DELETE_FORM' | 'DELETE_PROCESS' | 'DELETE_PROCESS_INSTANCE' | 'DELETE_RESOURCE' | 'DELETE_TASK_LISTENER' | 'EVALUATE' | 'MODIFY_PROCESS_INSTANCE' | 'PAUSE' | 'READ' | 'READ_DECISION_DEFINITION' | 'READ_DECISION_INSTANCE' | 'READ_JOB_METRIC' | 'READ_PROCESS_DEFINITION' | 'READ_PROCESS_INSTANCE' | 'READ_USAGE_METRIC' | 'READ_USER_TASK' | 'READ_TASK_LISTENER' | 'RESTORE' | 'REVEAL' | 'SUSPEND_PROCESS_INSTANCE' | 'UPDATE' | 'UPDATE_PROCESS_INSTANCE' | 'UPDATE_USER_TASK' | 'UPDATE_TASK_LISTENER';
+export type PermissionTypeEnum = 'ACCESS' | 'ANSWER' | 'CANCEL_PROCESS_INSTANCE' | 'CLAIM' | 'CLAIM_USER_TASK' | 'COMPLETE' | 'COMPLETE_USER_TASK' | 'CREATE' | 'CREATE_BATCH_OPERATION_CANCEL_PROCESS_INSTANCE' | 'CREATE_BATCH_OPERATION_DELETE_DECISION_DEFINITION' | 'CREATE_BATCH_OPERATION_DELETE_DECISION_INSTANCE' | 'CREATE_BATCH_OPERATION_DELETE_PROCESS_DEFINITION' | 'CREATE_BATCH_OPERATION_DELETE_PROCESS_INSTANCE' | 'CREATE_BATCH_OPERATION_MIGRATE_PROCESS_INSTANCE' | 'CREATE_BATCH_OPERATION_MODIFY_PROCESS_INSTANCE' | 'CREATE_BATCH_OPERATION_RESOLVE_INCIDENT' | 'CREATE_BATCH_OPERATION_SUSPEND_PROCESS_INSTANCE' | 'CREATE_BATCH_OPERATION_UPDATE_JOB' | 'CREATE_DECISION_INSTANCE' | 'CREATE_PROCESS_INSTANCE' | 'CREATE_TASK_LISTENER' | 'DELETE' | 'DELETE_DECISION_INSTANCE' | 'DELETE_DRD' | 'DELETE_FORM' | 'DELETE_PROCESS' | 'DELETE_PROCESS_INSTANCE' | 'DELETE_RESOURCE' | 'DELETE_TASK_LISTENER' | 'EVALUATE' | 'MODIFY_PROCESS_INSTANCE' | 'PAUSE' | 'READ' | 'READ_DECISION_DEFINITION' | 'READ_DECISION_INSTANCE' | 'READ_JOB_METRIC' | 'READ_PROCESS_DEFINITION' | 'READ_PROCESS_INSTANCE' | 'READ_USAGE_METRIC' | 'READ_USER_TASK' | 'READ_TASK_LISTENER' | 'RESTORE' | 'REVEAL' | 'SUSPEND_PROCESS_DEFINITION' | 'SUSPEND_PROCESS_INSTANCE' | 'UPDATE' | 'UPDATE_PROCESS_INSTANCE' | 'UPDATE_USER_TASK' | 'UPDATE_TASK_LISTENER';
 
 /**
  * The type of resource to add/remove permissions to/from.
  */
-export type ResourceTypeEnum = 'AUDIT_LOG' | 'AUTHORIZATION' | 'BACKUP' | 'BATCH' | 'CLUSTER_VARIABLE' | 'COMPONENT' | 'DECISION_DEFINITION' | 'DECISION_REQUIREMENTS_DEFINITION' | 'DOCUMENT' | 'EXPORTER' | 'EXPRESSION' | 'GLOBAL_LISTENER' | 'GROUP' | 'MAPPING_RULE' | 'MESSAGE' | 'PROCESS_DEFINITION' | 'RESOURCE' | 'ROLE' | 'SECRET' | 'SYSTEM' | 'TENANT' | 'USER' | 'USER_TASK';
+export type ResourceTypeEnum = 'AUDIT_LOG' | 'AUTHORIZATION' | 'BACKUP' | 'BATCH' | 'CLUSTER_VARIABLE' | 'COMPONENT' | 'DECISION_DEFINITION' | 'DECISION_REQUIREMENTS_DEFINITION' | 'DOCUMENT' | 'EXPORTER' | 'EXPRESSION' | 'GLOBAL_LISTENER' | 'GROUP' | 'MAPPING_RULE' | 'MESSAGE' | 'PROBE' | 'PROCESS_DEFINITION' | 'RESOURCE' | 'ROLE' | 'SECRET' | 'SYSTEM' | 'TENANT' | 'USER' | 'USER_TASK';
 
 export type _1Authorizations = unknown;
 
@@ -2671,6 +2691,17 @@ export type _1BatchOperations1BatchOperationKey1Resumption = unknown;
 
 export type _1BatchOperations1BatchOperationKey1Suspension = unknown;
 
+export type ClockAddRequest = {
+    /**
+     * The time to add to the clock, as an ISO 8601 duration in days, hours, minutes, and
+     * seconds (for example `PT1H` for one hour or `P1D` for one day). Use a negative
+     * duration such as `-PT1H` to move the clock backward. The request is rejected if the
+     * new time would be before 1970-01-01T00:00:00Z.
+     *
+     */
+    offset: string;
+};
+
 export type ClockPinRequest = {
     /**
      * The exact time in epoch milliseconds to which the clock should be pinned.
@@ -2678,7 +2709,16 @@ export type ClockPinRequest = {
     timestamp: number;
 };
 
+export type ClockResult = {
+    /**
+     * The current time of the clock, as an ISO 8601 date-time.
+     */
+    timestamp: string;
+};
+
 export type _1Clock = unknown;
+
+export type _1Clock1Add = unknown;
 
 export type _1Clock1Reset = unknown;
 
@@ -3399,9 +3439,7 @@ export type CreateClusterVariableRequest = {
     /**
      * The value of the cluster variable. Can be any JSON object or primitive value. Will be serialized as a JSON string in responses.
      */
-    value: {
-        [key: string]: unknown;
-    };
+    value: unknown;
     /**
      * A generic key-value metadata bag attached to the cluster variable. Values must be strings or numbers. Limited to 100 entries and a configurable maximum serialized size (default: 100 entries at max key length of a cluster variable name (256 chars) plus the maximum value length, 8192 characters).
      */
@@ -3418,9 +3456,7 @@ export type UpdateClusterVariableRequest = {
     /**
      * The new value of the cluster variable. Can be any JSON object or primitive value. Will be serialized as a JSON string in responses.
      */
-    value: {
-        [key: string]: unknown;
-    };
+    value: unknown;
     /**
      * A generic key-value metadata bag attached to the cluster variable. Values must be strings or numbers. Limited to 100 entries and a configurable maximum serialized size (default: 100 entries at max key length of a cluster variable name (256 chars) plus the maximum value length, 8192 characters).
      */
@@ -3801,6 +3837,13 @@ export type _1Restore = unknown;
 export type _1Status = unknown;
 
 export type _1Topology = unknown;
+
+/**
+ * A date-time in RFC 3339 format, or an empty string to clear the persisted value.
+ * A `null` value or omitting the property preserves the persisted value.
+ *
+ */
+export type ClearableDateTime = string | null | string | null | null;
 
 export type ConditionalEvaluationInstruction = {
     /**
@@ -4322,6 +4365,12 @@ export type DecisionInstanceResult = {
      */
     rootProcessInstanceKey: ProcessInstanceKey | null;
     state: DecisionInstanceStateEnum;
+    /**
+     * The storage ordinal this decision instance's data belongs to. This is `null` for
+     * data exported before storage ordinals were introduced in version 8.11.
+     *
+     */
+    storageOrdinal: number | null;
     /**
      * The tenant ID of the decision instance.
      */
@@ -5290,9 +5339,11 @@ export type ElementInstanceFilterFields = {
 
 export type ElementInstanceResult = {
     /**
-     * The process definition ID associated to this element instance.
+     * The process definition ID associated to this element instance. This field is not
+     * present for element instances imported by Operate 8.1 or earlier.
+     *
      */
-    processDefinitionId: ProcessDefinitionId;
+    processDefinitionId: ProcessDefinitionId | null;
     /**
      * Date when element instance started.
      */
@@ -5341,9 +5392,11 @@ export type ElementInstanceResult = {
      */
     rootProcessInstanceKey: ProcessInstanceKey | null;
     /**
-     * The process definition key associated to this element instance.
+     * The process definition key associated to this element instance. This field is not
+     * present for element instances imported by Operate 8.1.7 or earlier.
+     *
      */
-    processDefinitionKey: ProcessDefinitionKey;
+    processDefinitionKey: ProcessDefinitionKey | null;
     /**
      * Incident key associated with this element instance.
      */
@@ -5637,7 +5690,7 @@ export type ExpressionEvaluationRequest = {
     /**
      * Required when the expression references tenant-scoped cluster variables
      */
-    tenantId?: string;
+    tenantId?: TenantId;
     /**
      * Key of the process instance or element instance whose variables should be made visible
      * to the expression. Use a process instance key to evaluate against the process instance
@@ -6767,6 +6820,12 @@ export type IncidentResult = {
      * The job key, if exists, associated with this incident.
      */
     jobKey: JobKey | null;
+    /**
+     * The storage ordinal this incident's data belongs to. This is `null` for
+     * data exported before storage ordinals were introduced in version 8.11.
+     *
+     */
+    storageOrdinal: number | null;
 };
 
 export type IncidentSearchQuery = SearchQueryRequest & {
@@ -7622,13 +7681,13 @@ export type JobResultCorrections = {
      */
     assignee?: string | null;
     /**
-     * The due date of the task.
+     * The due date of the task. Clear by providing an empty String.
      */
-    dueDate?: string | null;
+    dueDate?: ClearableDateTime;
     /**
-     * The follow-up date of the task.
+     * The follow-up date of the task. Clear by providing an empty String.
      */
-    followUpDate?: string | null;
+    followUpDate?: ClearableDateTime;
     /**
      * The list of candidate users of the task.
      */
@@ -7748,13 +7807,17 @@ export type JobSearchResult = {
     kind: JobKindEnum;
     listenerEventType: JobListenerEventTypeEnum;
     /**
-     * The process definition ID associated with the job.
+     * The process definition ID associated with the job. This field is not present for
+     * jobs imported by Operate 8.7 and earlier.
+     *
      */
-    processDefinitionId: ProcessDefinitionId;
+    processDefinitionId: ProcessDefinitionId | null;
     /**
-     * The process definition key associated with the job.
+     * The process definition key associated with the job. This field is not present for
+     * jobs imported by Operate 8.7 and earlier.
+     *
      */
-    processDefinitionKey: ProcessDefinitionKey;
+    processDefinitionKey: ProcessDefinitionKey | null;
     /**
      * The process instance key associated with the job.
      */
@@ -7773,6 +7836,12 @@ export type JobSearchResult = {
      *
      */
     businessId: BusinessId | null;
+    /**
+     * The storage ordinal this job's data belongs to. This is `null` for
+     * data exported before storage ordinals were introduced in version 8.11.
+     *
+     */
+    storageOrdinal: number | null;
     /**
      * The amount of retries left to this job.
      */
@@ -8858,8 +8927,11 @@ export type CorrelatedMessageSubscriptionResult = {
     processDefinitionId: ProcessDefinitionId;
     /**
      * The process definition key associated with this correlated message subscription.
+     * This field is not present for correlations to message subscriptions of a running
+     * process instance (catch, boundary and receive task events) written by version 8.8.
+     *
      */
-    processDefinitionKey: ProcessDefinitionKey;
+    processDefinitionKey: ProcessDefinitionKey | null;
     /**
      * The process instance key associated with this correlated message subscription.
      */
@@ -9354,14 +9426,15 @@ export type ProcessDefinitionFilter = {
     /**
      * Filter by the process definition's state.
      * When not set, process definitions in any state are returned.
-     * Set to `ACTIVE` to exclude draining and deleted definitions (recommended for most use cases).
+     * Set to `ACTIVE` to exclude draining, deleted, and suspended definitions (recommended for most use cases).
      * Set to `DRAINING` to return only definitions that are being deleted but still have
      * active process instances draining.
      * Set to `DELETED` to return only definitions that have been deleted but are still
      * retained in secondary storage.
+     * Set to `SUSPENDED` to return only definitions that are suspended: no new process instances can be created from them.
      *
      */
-    state?: 'ACTIVE' | 'DRAINING' | 'DELETED';
+    state?: 'ACTIVE' | 'DRAINING' | 'DELETED' | 'SUSPENDED';
 };
 
 export type ProcessDefinitionInstanceStatisticsQuery = {
@@ -9570,9 +9643,96 @@ export type ProcessDefinitionResult = {
      * The state of this process definition.
      * `DRAINING` indicates the definition is being deleted but still has active process
      * instances draining before it is removed.
+     * `SUSPENDED` indicates no new process instances can be created from this definition; it returns to `ACTIVE` when resumed.
      *
      */
-    state: 'ACTIVE' | 'DRAINING' | 'DELETED';
+    state: 'ACTIVE' | 'DRAINING' | 'DELETED' | 'SUSPENDED';
+};
+
+/**
+ * Instruction to resume process definitions, selected either by key or by ID.
+ *
+ */
+export type ProcessDefinitionResumptionInstruction = ProcessDefinitionResumptionInstructionByKey | ProcessDefinitionResumptionInstructionById;
+
+/**
+ * Process definition resumption by ID
+ */
+export type ProcessDefinitionResumptionInstructionById = {
+    /**
+     * The BPMN process ID of the process definition.
+     */
+    processDefinitionId: ProcessDefinitionId;
+    /**
+     * The version of the process definition. Must be 1 or greater; `-1` is not accepted.
+     * If omitted, all versions are affected.
+     *
+     */
+    processDefinitionVersion?: number;
+    /**
+     * The tenant of the process definition. Required when multi-tenancy is enabled;
+     * if multi-tenancy is disabled, it can be omitted and the default tenant is used.
+     *
+     */
+    tenantId?: TenantId;
+    /**
+     * Whether to also resume the process instances of the affected
+     * process definition versions. The instances are changed by a batch operation.
+     *
+     */
+    includeProcessInstances?: boolean;
+};
+
+/**
+ * Process definition resumption by key
+ */
+export type ProcessDefinitionResumptionInstructionByKey = {
+    /**
+     * The key of the process definition version to resume.
+     */
+    processDefinitionKey: ProcessDefinitionKey;
+    /**
+     * Whether to also resume the process instances of the affected
+     * process definition versions. The instances are changed by a batch operation.
+     *
+     */
+    includeProcessInstances?: boolean;
+};
+
+export type ProcessDefinitionResumptionResult = {
+    /**
+     * The affected process definition versions.
+     */
+    processDefinitions: Array<ProcessDefinitionResumptionVersionResult>;
+    /**
+     * The key of the batch operation that resumes the suspended process instances.
+     * Null when `includeProcessInstances` is not set.
+     *
+     */
+    batchOperationKey: BatchOperationKey | null;
+};
+
+export type ProcessDefinitionResumptionVersionResult = {
+    /**
+     * The key of the process definition version.
+     */
+    processDefinitionKey: ProcessDefinitionKey;
+    /**
+     * The version of the process definition.
+     */
+    processDefinitionVersion: number;
+    /**
+     * `RESUMED` if the version was suspended and is now active again. The resumption applies
+     * to all partitions shortly after the response.
+     * `ALREADY_RESUMED` if the version was already active, so its state is unchanged.
+     * With `includeProcessInstances`, its suspended process instances are still resumed by
+     * the batch operation.
+     * `DRAINING` if it is being deleted and is left unchanged. This only occurs when the
+     * request selects by ID without a version; selecting a single draining version is rejected
+     * with 409.
+     *
+     */
+    outcome: 'RESUMED' | 'ALREADY_RESUMED' | 'DRAINING';
 };
 
 export type ProcessDefinitionSearchQuery = SearchQueryRequest & {
@@ -9599,6 +9759,92 @@ export type ProcessDefinitionSearchQuerySortRequest = {
      */
     field: 'processDefinitionKey' | 'name' | 'resourceName' | 'version' | 'versionTag' | 'processDefinitionId' | 'tenantId';
     order?: SortOrderEnum;
+};
+
+/**
+ * Instruction to suspend process definitions, selected either by key or by ID.
+ *
+ */
+export type ProcessDefinitionSuspensionInstruction = ProcessDefinitionSuspensionInstructionByKey | ProcessDefinitionSuspensionInstructionById;
+
+/**
+ * Process definition suspension by ID
+ */
+export type ProcessDefinitionSuspensionInstructionById = {
+    /**
+     * The BPMN process ID of the process definition.
+     */
+    processDefinitionId: ProcessDefinitionId;
+    /**
+     * The version of the process definition. Must be 1 or greater; `-1` is not accepted.
+     * If omitted, all versions are affected.
+     *
+     */
+    processDefinitionVersion?: number;
+    /**
+     * The tenant of the process definition. Required when multi-tenancy is enabled;
+     * if multi-tenancy is disabled, it can be omitted and the default tenant is used.
+     *
+     */
+    tenantId?: TenantId;
+    /**
+     * Whether to also suspend the process instances of the affected
+     * process definition versions. The instances are changed by a batch operation.
+     *
+     */
+    includeProcessInstances?: boolean;
+};
+
+/**
+ * Process definition suspension by key
+ */
+export type ProcessDefinitionSuspensionInstructionByKey = {
+    /**
+     * The key of the process definition version to suspend.
+     */
+    processDefinitionKey: ProcessDefinitionKey;
+    /**
+     * Whether to also suspend the process instances of the affected
+     * process definition versions. The instances are changed by a batch operation.
+     *
+     */
+    includeProcessInstances?: boolean;
+};
+
+export type ProcessDefinitionSuspensionResult = {
+    /**
+     * The affected process definition versions.
+     */
+    processDefinitions: Array<ProcessDefinitionSuspensionVersionResult>;
+    /**
+     * The key of the batch operation that suspends the running process instances.
+     * Null when `includeProcessInstances` is not set.
+     *
+     */
+    batchOperationKey: BatchOperationKey | null;
+};
+
+export type ProcessDefinitionSuspensionVersionResult = {
+    /**
+     * The key of the process definition version.
+     */
+    processDefinitionKey: ProcessDefinitionKey;
+    /**
+     * The version of the process definition.
+     */
+    processDefinitionVersion: number;
+    /**
+     * `SUSPENDED` if the version was active and is now suspended. The suspension applies to
+     * all partitions shortly after the response.
+     * `ALREADY_SUSPENDED` if the version was already suspended, so its state is unchanged.
+     * With `includeProcessInstances`, its process instances are still suspended by the
+     * batch operation.
+     * `DRAINING` if it is being deleted and is left unchanged. This only occurs when the
+     * request selects by ID without a version; selecting a single draining version is rejected
+     * with 409.
+     *
+     */
+    outcome: 'SUSPENDED' | 'ALREADY_SUSPENDED' | 'DRAINING';
 };
 
 /**
@@ -9667,6 +9913,8 @@ export type ProcessElementStatisticsResult = {
     completed: number;
 };
 
+export type _1ProcessDefinitions1Resumption = unknown;
+
 export type _1ProcessDefinitions1Search = unknown;
 
 export type _1ProcessDefinitions1Statistics1MessageSubscriptions = unknown;
@@ -9674,6 +9922,8 @@ export type _1ProcessDefinitions1Statistics1MessageSubscriptions = unknown;
 export type _1ProcessDefinitions1Statistics1ProcessInstances = unknown;
 
 export type _1ProcessDefinitions1Statistics1ProcessInstancesByVersion = unknown;
+
+export type _1ProcessDefinitions1Suspension = unknown;
 
 export type _1ProcessDefinitions1ProcessDefinitionKey = unknown;
 
@@ -9989,25 +10239,15 @@ export type ProcessInstanceCallHierarchyEntry = {
 
 /**
  * Instructions for creating a process instance. The process definition can be specified
- * either by id or by key.
+ * either by id, by id and version tag, or by key.
  *
  */
-export type ProcessInstanceCreationInstruction = ProcessInstanceCreationInstructionByKey | ProcessInstanceCreationInstructionById;
+export type ProcessInstanceCreationInstruction = ProcessInstanceCreationInstructionByKey | ProcessInstanceCreationInstructionById | ProcessInstanceCreationInstructionByVersionTag;
 
 /**
- * Process creation by id
+ * Fields shared by all process instance creation instructions.
  */
-export type ProcessInstanceCreationInstructionById = {
-    /**
-     * The BPMN process id of the process definition to start an instance of.
-     *
-     */
-    processDefinitionId: ProcessDefinitionId;
-    /**
-     * The version of the process. If omitted, the latest active version is used.
-     *
-     */
-    processDefinitionVersion?: number;
+export type ProcessInstanceCreationInstructionBase = {
     /**
      * JSON object that will instantiate the variables for the root variable scope
      * of the process instance.
@@ -10065,9 +10305,25 @@ export type ProcessInstanceCreationInstructionById = {
 };
 
 /**
+ * Process creation by id
+ */
+export type ProcessInstanceCreationInstructionById = ProcessInstanceCreationInstructionBase & {
+    /**
+     * The BPMN process id of the process definition to start an instance of.
+     *
+     */
+    processDefinitionId: ProcessDefinitionId;
+    /**
+     * The version of the process. If omitted, the latest active version is used.
+     *
+     */
+    processDefinitionVersion?: number;
+};
+
+/**
  * Process creation by key
  */
-export type ProcessInstanceCreationInstructionByKey = {
+export type ProcessInstanceCreationInstructionByKey = ProcessInstanceCreationInstructionBase & {
     /**
      * The unique key identifying the process definition, for example, returned for a process in the
      * deploy resources endpoint.
@@ -10080,60 +10336,23 @@ export type ProcessInstanceCreationInstructionByKey = {
      *
      */
     processDefinitionVersion?: number;
+};
+
+/**
+ * Process creation by version tag
+ */
+export type ProcessInstanceCreationInstructionByVersionTag = ProcessInstanceCreationInstructionBase & {
     /**
-     * Set of variables as JSON object to instantiate in the root variable scope of the process
-     * instance. Can include nested complex objects.
+     * The BPMN process id of the process definition to start an instance of.
      *
      */
-    variables?: {
-        [key: string]: unknown;
-    };
+    processDefinitionId: ProcessDefinitionId;
     /**
-     * List of start instructions. By default, the process instance will start at
-     * the start event. If provided, the process instance will apply start instructions
-     * after it has been created.
+     * The version tag of the process definition to start an instance of.
+     * If several deployed versions carry the same tag, the most recently deployed one is used.
      *
      */
-    startInstructions?: Array<ProcessInstanceCreationStartInstruction>;
-    /**
-     * Runtime instructions (alpha). List of instructions that affect the runtime behavior of
-     * the process instance. Refer to specific instruction types for more details.
-     *
-     * This parameter is an alpha feature and may be subject to change
-     * in future releases.
-     *
-     */
-    runtimeInstructions?: Array<ProcessInstanceCreationRuntimeInstruction>;
-    /**
-     * The tenant id of the process definition.
-     * If multi-tenancy is enabled, provide the tenant id of the process definition to start a
-     * process instance of. If multi-tenancy is disabled, don't provide this parameter.
-     *
-     */
-    tenantId?: TenantId;
-    operationReference?: OperationReference;
-    /**
-     * Wait for the process instance to complete. If the process instance does not complete
-     * within the request timeout limit, a 504 response status will be returned. The process
-     * instance will continue to run in the background regardless of the timeout. Disabled by
-     * default.
-     *
-     */
-    awaitCompletion?: boolean;
-    /**
-     * Timeout (in ms) the request waits for the process to complete. By default or
-     * when set to 0, the generic request timeout configured in the cluster is applied.
-     *
-     */
-    requestTimeout?: number;
-    /**
-     * List of variables by name to be included in the response when awaitCompletion is set to true.
-     * If empty, all visible variables in the root scope will be returned.
-     *
-     */
-    fetchVariables?: Array<string>;
-    tags?: TagSet;
-    businessId?: BusinessId;
+    processDefinitionVersionTag: string;
 };
 
 export type ProcessInstanceCreationRuntimeInstruction = ProcessInstanceCreationTerminateInstruction;
@@ -10408,6 +10627,12 @@ export type ProcessInstanceResult = {
      * The business id associated with this process instance.
      */
     businessId: BusinessId | null;
+    /**
+     * The storage ordinal this process instance's data belongs to. This is `null` for
+     * data exported before storage ordinals were introduced in version 8.11.
+     *
+     */
+    storageOrdinal: number | null;
 };
 
 /**
@@ -10462,13 +10687,17 @@ export type ProcessInstanceSequenceFlowResult = {
      */
     rootProcessInstanceKey: ProcessInstanceKey | null;
     /**
-     * The process definition key.
+     * The process definition key. This field is not present for sequence flows imported
+     * by Operate 8.1 or earlier.
+     *
      */
-    processDefinitionKey: ProcessDefinitionKey;
+    processDefinitionKey: ProcessDefinitionKey | null;
     /**
-     * The process definition id.
+     * The process definition id. This field is not present for sequence flows imported by
+     * Operate 8.1 or earlier.
+     *
      */
-    processDefinitionId: ProcessDefinitionId;
+    processDefinitionId: ProcessDefinitionId | null;
     /**
      * The element id for this sequence flow, as provided in the BPMN process.
      */
@@ -11194,6 +11423,10 @@ export type DeploymentConfigurationResponse = {
      */
     isTenantsApiEnabled: boolean;
     /**
+     * Whether wait-state tracking is enabled.
+     */
+    isWaitStatesEnabled: boolean;
+    /**
      * The maximum HTTP request size in bytes.
      */
     maxRequestSize: number;
@@ -11311,7 +11544,7 @@ export type TenantClientSearchResult = SearchQueryResponse & {
 export type TenantCreateRequest = {
     /**
      * The unique ID for the tenant. Must be 31 characters or less and match
-     * `^[\w.-]{1,31}$` (word characters, `.`, `-`). The literal
+     * `` ^[\w.-]{1,31}$ `` (word characters, `.`, `-`). The literal
      * `<default>` is also accepted as the default-tenant alias.
      *
      */
@@ -11574,11 +11807,11 @@ export type Changeset = {
     /**
      * The due date of the task. Reset by providing an empty String.
      */
-    dueDate?: string | null;
+    dueDate?: ClearableDateTime;
     /**
      * The follow-up date of the task. Reset by providing an empty String.
      */
-    followUpDate?: string | null;
+    followUpDate?: ClearableDateTime;
     /**
      * The list of candidate users of the task. Reset by providing an empty list.
      */
@@ -11598,7 +11831,7 @@ export type UserTaskAssignmentRequest = {
     /**
      * The assignee for the user task. The assignee must not be empty or `null`.
      */
-    assignee?: string;
+    assignee: string;
     /**
      * By default, the task is reassigned if it was already assigned. Set this to `false` to return an error in such cases. The task must then first be unassigned to be assigned again. Use this when you have users picking from group task queues to prevent race conditions.
      *
@@ -11728,6 +11961,11 @@ export type UserTaskFilterFields = {
      */
     state?: UserTaskStateFilterProperty;
     /**
+     * Whether the user task is suspended because its owning process instance is suspended.
+     *
+     */
+    isSuspended?: boolean;
+    /**
      * The assignee of the user task.
      */
     assignee?: StringFilterProperty;
@@ -11808,6 +12046,120 @@ export type UserTaskFilterFields = {
     tags?: TagSet;
 };
 
+export type UserTaskLookupRequest = {
+    /**
+     * The names of the variables to return. If absent or empty, all variables visible to the user task are returned. A name without a matching variable is left out of the response.
+     *
+     */
+    fetchVariables?: Array<string>;
+};
+
+export type UserTaskLookupResult = {
+    /**
+     * The key of the user task.
+     */
+    userTaskKey: UserTaskKey;
+    state: UserTaskLookupStateEnum;
+    /**
+     * The element ID of the user task.
+     */
+    elementId: ElementId;
+    /**
+     * The key of the element instance.
+     */
+    elementInstanceKey: ElementInstanceKey;
+    /**
+     * The key of the process instance.
+     */
+    processInstanceKey: ProcessInstanceKey;
+    /**
+     * The key of the root process instance. The root process instance is the top-level
+     * ancestor in the process instance hierarchy. This field is only present for data
+     * belonging to process instance hierarchies created in version 8.9 or later.
+     *
+     */
+    rootProcessInstanceKey: ProcessInstanceKey | null;
+    /**
+     * The ID of the process definition.
+     */
+    processDefinitionId: ProcessDefinitionId;
+    /**
+     * The key of the process definition.
+     */
+    processDefinitionKey: ProcessDefinitionKey;
+    /**
+     * The version of the process definition.
+     */
+    processDefinitionVersion: number;
+    tenantId: TenantId;
+    /**
+     * The assignee of the user task. While the task is in the `CREATING` state, the assignee from the process model is not set yet.
+     *
+     */
+    assignee: string | null;
+    /**
+     * The candidate groups for this user task.
+     */
+    candidateGroups: Array<string>;
+    /**
+     * The candidate users for this user task.
+     */
+    candidateUsers: Array<string>;
+    /**
+     * The due date of the user task.
+     */
+    dueDate: string | null;
+    /**
+     * The follow-up date of the user task.
+     */
+    followUpDate: string | null;
+    /**
+     * The key of the form.
+     */
+    formKey: FormKey | null;
+    /**
+     * The external form reference.
+     */
+    externalFormReference: string | null;
+    /**
+     * Custom headers for the user task.
+     */
+    customHeaders: {
+        [key: string]: string;
+    };
+    /**
+     * The priority of the user task. The higher the value the higher the priority.
+     */
+    priority: number;
+    tags: TagSet;
+    /**
+     * The business ID of the owning process instance, inherited when the user task was
+     * created. This is `null` for user tasks whose owning process instance has no business ID.
+     *
+     */
+    businessId: BusinessId | null;
+    /**
+     * The creation date of the user task.
+     */
+    creationDate: string;
+    /**
+     * The variables visible to the user task, as a JSON object of name and value. If a name exists in several scopes, the value of the innermost scope is returned. Values are never truncated.
+     *
+     */
+    variables: {
+        [key: string]: unknown;
+    };
+};
+
+/**
+ * The lifecycle state of an active user task. A state ending in `-ING` means a change to the
+ * task is in progress, for example waiting for task listeners; the task fields still hold
+ * the values from before the change. A claim in progress is reported as `ASSIGNING`, as in
+ * the user task search.
+ *
+ */
+export type UserTaskLookupStateEnum = 'CREATING' | 'CREATED' | 'ASSIGNING' | 'UPDATING' | 'COMPLETING' | 'CANCELING';
+
 export type UserTaskResult = {
     /**
      * The name for this user task.
@@ -11869,6 +12221,11 @@ export type UserTaskResult = {
      * The priority of a user task. The higher the value the higher the priority.
      */
     priority: number;
+    /**
+     * Whether the user task is suspended because its owning process instance is suspended.
+     *
+     */
+    isSuspended: boolean;
     /**
      * The key of the user task.
      */
@@ -12012,6 +12369,8 @@ export type _1UserTasks1UserTaskKey1Completion = unknown;
 export type _1UserTasks1UserTaskKey1EffectiveVariables1Search = unknown;
 
 export type _1UserTasks1UserTaskKey1Form = unknown;
+
+export type _1UserTasks1UserTaskKey1Lookup = unknown;
 
 export type _1UserTasks1UserTaskKey1Variables1Search = unknown;
 
@@ -14094,6 +14453,44 @@ export type SuspendBatchOperationResponses = {
 
 export type SuspendBatchOperationResponse = SuspendBatchOperationResponses[keyof SuspendBatchOperationResponses];
 
+export type GetClockData = {
+    body?: never;
+    path?: never;
+    query?: never;
+    url: '/clock';
+};
+
+export type GetClockErrors = {
+    /**
+     * The request lacks valid authentication credentials.
+     */
+    401: ProblemDetail;
+    /**
+     * Forbidden. The request is not allowed.
+     */
+    403: ProblemDetail;
+    /**
+     * An internal error occurred while processing the request.
+     */
+    500: ProblemDetail;
+    /**
+     * The service is currently unavailable. This may happen only on some requests where the system creates backpressure to prevent the server's compute resources from being exhausted, avoiding more severe failures. In this case, the title of the error object contains `RESOURCE_EXHAUSTED`. Clients are recommended to eventually retry those requests after a backoff period. You can learn more about the backpressure mechanism here: https://docs.camunda.io/docs/components/zeebe/technical-concepts/internal-processing/#handling-backpressure .
+     *
+     */
+    503: ProblemDetail;
+};
+
+export type GetClockError = GetClockErrors[keyof GetClockErrors];
+
+export type GetClockResponses = {
+    /**
+     * The current time of the clock.
+     */
+    200: ClockResult;
+};
+
+export type GetClockResponse = GetClockResponses[keyof GetClockResponses];
+
 export type PinClockData = {
     body: ClockPinRequest;
     path?: never;
@@ -14127,6 +14524,48 @@ export type PinClockResponses = {
 };
 
 export type PinClockResponse = PinClockResponses[keyof PinClockResponses];
+
+export type AddClockData = {
+    body: ClockAddRequest;
+    path?: never;
+    query?: never;
+    url: '/clock/add';
+};
+
+export type AddClockErrors = {
+    /**
+     * The provided data is not valid.
+     */
+    400: ProblemDetail;
+    /**
+     * The request lacks valid authentication credentials.
+     */
+    401: ProblemDetail;
+    /**
+     * Forbidden. The request is not allowed.
+     */
+    403: ProblemDetail;
+    /**
+     * An internal error occurred while processing the request.
+     */
+    500: ProblemDetail;
+    /**
+     * The service is currently unavailable. This may happen only on some requests where the system creates backpressure to prevent the server's compute resources from being exhausted, avoiding more severe failures. In this case, the title of the error object contains `RESOURCE_EXHAUSTED`. Clients are recommended to eventually retry those requests after a backoff period. You can learn more about the backpressure mechanism here: https://docs.camunda.io/docs/components/zeebe/technical-concepts/internal-processing/#handling-backpressure .
+     *
+     */
+    503: ProblemDetail;
+};
+
+export type AddClockError = AddClockErrors[keyof AddClockErrors];
+
+export type AddClockResponses = {
+    /**
+     * The time was added to the clock.
+     */
+    200: ClockResult;
+};
+
+export type AddClockResponse = AddClockResponses[keyof AddClockResponses];
 
 export type ResetClockData = {
     body?: never;
@@ -15345,7 +15784,7 @@ export type GetDocumentResponses = {
 export type GetDocumentResponse = GetDocumentResponses[keyof GetDocumentResponses];
 
 export type CreateDocumentLinkData = {
-    body?: DocumentLinkRequest;
+    body: DocumentLinkRequest;
     path: {
         /**
          * The ID of the document to link.
@@ -17862,6 +18301,59 @@ export type PublishMessageResponses = {
 
 export type PublishMessageResponse = PublishMessageResponses[keyof PublishMessageResponses];
 
+export type ResumeProcessDefinitionsData = {
+    body: ProcessDefinitionResumptionInstruction;
+    path?: never;
+    query?: never;
+    url: '/process-definitions/resumption';
+};
+
+export type ResumeProcessDefinitionsErrors = {
+    /**
+     * The provided data is not valid.
+     */
+    400: ProblemDetail;
+    /**
+     * The request lacks valid authentication credentials.
+     */
+    401: ProblemDetail;
+    /**
+     * Forbidden. The request is not allowed.
+     */
+    403: ProblemDetail;
+    /**
+     * No process definition matches the request.
+     */
+    404: ProblemDetail;
+    /**
+     * The request conflicts with the current state of the process definition, likely because
+     * the process definition is in a state that cannot be resumed.
+     * More details are provided in the response body.
+     *
+     */
+    409: ProblemDetail;
+    /**
+     * An internal error occurred while processing the request.
+     */
+    500: ProblemDetail;
+    /**
+     * The service is currently unavailable. This may happen only on some requests where the system creates backpressure to prevent the server's compute resources from being exhausted, avoiding more severe failures. In this case, the title of the error object contains `RESOURCE_EXHAUSTED`. Clients are recommended to eventually retry those requests after a backoff period. You can learn more about the backpressure mechanism here: https://docs.camunda.io/docs/components/zeebe/technical-concepts/internal-processing/#handling-backpressure .
+     *
+     */
+    503: ProblemDetail;
+};
+
+export type ResumeProcessDefinitionsError = ResumeProcessDefinitionsErrors[keyof ResumeProcessDefinitionsErrors];
+
+export type ResumeProcessDefinitionsResponses = {
+    /**
+     * The resumption request was accepted.
+     */
+    200: ProcessDefinitionResumptionResult;
+};
+
+export type ResumeProcessDefinitionsResponse = ResumeProcessDefinitionsResponses[keyof ResumeProcessDefinitionsResponses];
+
 export type SearchProcessDefinitionsData = {
     body?: ProcessDefinitionSearchQuery;
     path?: never;
@@ -17972,6 +18464,59 @@ export type GetProcessDefinitionInstanceStatisticsResponses = {
 };
 
 export type GetProcessDefinitionInstanceStatisticsResponse = GetProcessDefinitionInstanceStatisticsResponses[keyof GetProcessDefinitionInstanceStatisticsResponses];
+
+export type SuspendProcessDefinitionsData = {
+    body: ProcessDefinitionSuspensionInstruction;
+    path?: never;
+    query?: never;
+    url: '/process-definitions/suspension';
+};
+
+export type SuspendProcessDefinitionsErrors = {
+    /**
+     * The provided data is not valid.
+     */
+    400: ProblemDetail;
+    /**
+     * The request lacks valid authentication credentials.
+     */
+    401: ProblemDetail;
+    /**
+     * Forbidden. The request is not allowed.
+     */
+    403: ProblemDetail;
+    /**
+     * No process definition matches the request.
+     */
+    404: ProblemDetail;
+    /**
+     * The request conflicts with the current state of the process definition, likely because
+     * the process definition is in a state that cannot be suspended.
+     * More details are provided in the response body.
+     *
+     */
+    409: ProblemDetail;
+    /**
+     * An internal error occurred while processing the request.
+     */
+    500: ProblemDetail;
+    /**
+     * The service is currently unavailable. This may happen only on some requests where the system creates backpressure to prevent the server's compute resources from being exhausted, avoiding more severe failures. In this case, the title of the error object contains `RESOURCE_EXHAUSTED`. Clients are recommended to eventually retry those requests after a backoff period. You can learn more about the backpressure mechanism here: https://docs.camunda.io/docs/components/zeebe/technical-concepts/internal-processing/#handling-backpressure .
+     *
+     */
+    503: ProblemDetail;
+};
+
+export type SuspendProcessDefinitionsError = SuspendProcessDefinitionsErrors[keyof SuspendProcessDefinitionsErrors];
+
+export type SuspendProcessDefinitionsResponses = {
+    /**
+     * The suspension request was accepted.
+     */
+    200: ProcessDefinitionSuspensionResult;
+};
+
+export type SuspendProcessDefinitionsResponse = SuspendProcessDefinitionsResponses[keyof SuspendProcessDefinitionsResponses];
 
 export type GetProcessDefinitionData = {
     body?: never;
@@ -18304,7 +18849,7 @@ export type CancelProcessInstancesBatchOperationData = {
 
 export type CancelProcessInstancesBatchOperationErrors = {
     /**
-     * The process instance batch operation failed. More details are provided in the response body.
+     * The process instance batch operation failed, for example because the filter requests a top-level `state` other than ACTIVE or SUSPENDED through `$eq` or `$in`. States inside `$or` branches are not validated. More details are provided in the response body.
      *
      */
     400: ProblemDetail;
@@ -18372,7 +18917,7 @@ export type DeleteProcessInstancesBatchOperationResponses = {
 export type DeleteProcessInstancesBatchOperationResponse = DeleteProcessInstancesBatchOperationResponses[keyof DeleteProcessInstancesBatchOperationResponses];
 
 export type ResolveIncidentsBatchOperationData = {
-    body?: ProcessInstanceIncidentResolutionBatchOperationRequest;
+    body: ProcessInstanceIncidentResolutionBatchOperationRequest;
     path?: never;
     query?: never;
     url: '/process-instances/incident-resolution';
@@ -18380,7 +18925,7 @@ export type ResolveIncidentsBatchOperationData = {
 
 export type ResolveIncidentsBatchOperationErrors = {
     /**
-     * The process instance batch operation failed. More details are provided in the response body.
+     * The process instance batch operation failed, for example because the filter requests a top-level `state` other than ACTIVE through `$eq` or `$in`. States inside `$or` branches are not validated. More details are provided in the response body.
      *
      */
     400: ProblemDetail;
@@ -18418,7 +18963,7 @@ export type MigrateProcessInstancesBatchOperationData = {
 
 export type MigrateProcessInstancesBatchOperationErrors = {
     /**
-     * The process instance batch operation failed. More details are provided in the response body.
+     * The process instance batch operation failed, for example because the filter requests a top-level `state` other than ACTIVE through `$eq` or `$in`. States inside `$or` branches are not validated. More details are provided in the response body.
      *
      */
     400: ProblemDetail;
@@ -18456,7 +19001,7 @@ export type ModifyProcessInstancesBatchOperationData = {
 
 export type ModifyProcessInstancesBatchOperationErrors = {
     /**
-     * The process instance batch operation failed. More details are provided in the response body.
+     * The process instance batch operation failed, for example because the filter requests a top-level `state` other than ACTIVE through `$eq` or `$in`. States inside `$or` branches are not validated. More details are provided in the response body.
      *
      */
     400: ProblemDetail;
@@ -18494,7 +19039,7 @@ export type ResumeProcessInstancesBatchOperationData = {
 
 export type ResumeProcessInstancesBatchOperationErrors = {
     /**
-     * The process instance batch operation failed. More details are provided in the response body.
+     * The process instance batch operation failed, for example because the filter requests a top-level `state` other than SUSPENDED through `$eq` or `$in`. States inside `$or` branches are not validated. More details are provided in the response body.
      *
      */
     400: ProblemDetail;
@@ -18569,7 +19114,7 @@ export type SuspendProcessInstancesBatchOperationData = {
 
 export type SuspendProcessInstancesBatchOperationErrors = {
     /**
-     * The process instance batch operation failed. More details are provided in the response body.
+     * The process instance batch operation failed, for example because the filter requests a top-level `state` other than ACTIVE through `$eq` or `$in`. States inside `$or` branches are not validated. More details are provided in the response body.
      *
      */
     400: ProblemDetail;
@@ -18759,6 +19304,13 @@ export type CancelProcessInstanceErrors = {
      * The process instance is not found.
      */
     404: ProblemDetail;
+    /**
+     * The process instance cannot be canceled, for example because it is already being
+     * terminated or because it is a child process instance.
+     * More details are provided in the response body.
+     *
+     */
+    409: ProblemDetail;
     /**
      * An internal error occurred while processing the request.
      */
@@ -19416,6 +19968,10 @@ export type DeleteResourceErrors = {
      */
     404: ProblemDetail;
     /**
+     * The process definition is still draining, so its history cannot be deleted yet. Retry with `deleteHistory` set to `true` once the definition is fully deleted; the batch operation is then created immediately.
+     */
+    409: ProblemDetail;
+    /**
      * An internal error occurred while processing the request.
      */
     500: ProblemDetail;
@@ -19430,7 +19986,7 @@ export type DeleteResourceError = DeleteResourceErrors[keyof DeleteResourceError
 
 export type DeleteResourceResponses = {
     /**
-     * The resource is deleted.
+     * The resource is deleted. For a process definition that is already draining, the repeated deletion is accepted without effect and the definition stays `DRAINING`.
      */
     200: DeleteResourceResponse;
 };
@@ -21504,6 +22060,11 @@ export type RestoreErrors = {
      */
     403: ProblemDetail;
     /**
+     * A requested backup has no completed backup on at least one partition, or the physical tenant does not exist. More details are provided in the response body.
+     *
+     */
+    404: ProblemDetail;
+    /**
      * The cluster is not in recovery mode, so the restore cannot be accepted.
      */
     409: unknown;
@@ -23173,6 +23734,63 @@ export type GetUserTaskFormResponses = {
 };
 
 export type GetUserTaskFormResponse = GetUserTaskFormResponses[keyof GetUserTaskFormResponses];
+
+export type LookupUserTaskData = {
+    body?: UserTaskLookupRequest;
+    path: {
+        /**
+         * The key of the user task to look up.
+         */
+        userTaskKey: UserTaskKeyWritable;
+    };
+    query?: never;
+    url: '/user-tasks/{userTaskKey}/lookup';
+};
+
+export type LookupUserTaskErrors = {
+    /**
+     * The provided data is not valid.
+     */
+    400: ProblemDetail;
+    /**
+     * The request lacks valid authentication credentials.
+     */
+    401: ProblemDetail;
+    /**
+     * Forbidden. The request is not allowed.
+     */
+    403: ProblemDetail;
+    /**
+     * No active user task with the given key is visible to the caller: the task doesn't exist, was already completed or canceled, or belongs to a tenant the caller isn't assigned to.
+     *
+     */
+    404: ProblemDetail;
+    /**
+     * The user task can't be looked up because its process instance is banned: it hit an unrecoverable error and can only be canceled. More details are provided in the response body.
+     *
+     */
+    409: ProblemDetail;
+    /**
+     * An internal error occurred while processing the request.
+     */
+    500: ProblemDetail;
+    /**
+     * The service is currently unavailable. This may happen only on some requests where the system creates backpressure to prevent the server's compute resources from being exhausted, avoiding more severe failures. In this case, the title of the error object contains `RESOURCE_EXHAUSTED`. Clients are recommended to eventually retry those requests after a backoff period. You can learn more about the backpressure mechanism here: https://docs.camunda.io/docs/components/zeebe/technical-concepts/internal-processing/#handling-backpressure .
+     *
+     */
+    503: ProblemDetail;
+};
+
+export type LookupUserTaskError = LookupUserTaskErrors[keyof LookupUserTaskErrors];
+
+export type LookupUserTaskResponses = {
+    /**
+     * The user task and its variables are returned.
+     */
+    200: UserTaskLookupResult;
+};
+
+export type LookupUserTaskResponse = LookupUserTaskResponses[keyof LookupUserTaskResponses];
 
 export type SearchUserTaskVariablesData = {
     body?: UserTaskVariableSearchQueryRequest;

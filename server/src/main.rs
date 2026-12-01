@@ -5016,7 +5016,16 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // versions themselves. Both states are emitted — not only the suspended
     // ones — so a seeded replica that still holds a stale `suspended` from
     // before a resumption it missed converges too (the apply is idempotent).
+    //
+    // Versions never transitioned (revision 0) are skipped: the receiver's
+    // default is already "active at revision 0", and a revision-0 event can
+    // never override a newer one it holds. Emitting them anyway would put a
+    // variant OLD-binary peers cannot decode into every seed broadcast and
+    // break a mixed-binary rolling upgrade (upgrade-harness).
     for key in seed_versions(&state.process_versions, &state.processes, |d| d.key).into_keys() {
+        if state.definition_suspension_revision(key) == 0 {
+            continue;
+        }
         events.push(Event::ProcessDefinitionSuspensionChanged {
             process_definition_key: key,
             suspended: state.suspended_process_definitions.contains(&key),
@@ -35359,6 +35368,47 @@ mod clustered_startup_tests {
             .position(|e| matches!(e, Event::DecisionDeployed { decision_key, .. } if *decision_key == dk))
             .expect("decision seeded");
         assert!(drg_pos < dec_pos, "DRG must precede its decision");
+    }
+
+    /// Mixed-binary rolling upgrade (#2177): the deployment seed broadcast
+    /// reaches OLD-binary peers that cannot decode
+    /// `ProcessDefinitionSuspensionChanged`, so a seed for definitions that
+    /// were never suspended/resumed (revision 0 — nothing to converge, and a
+    /// revision-0 event can never override a receiver) must not carry one.
+    #[tokio::test]
+    async fn deployment_seed_omits_suspension_events_for_never_transitioned_versions() {
+        let node0 = clustered_node(0);
+        let process = ProcessBuilder::new("plain-proc")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("valid process");
+        let state = node0
+            .engine
+            .deploy_partition()
+            .with(move |journal| {
+                journal
+                    .apply_command(Command::DeployResources(vec![process]))
+                    .expect("deploy process")
+                    .1
+                    .blocking_wait();
+                journal.state().clone()
+            })
+            .await;
+        let events = deployment_replication_events_from_state(&state);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ProcessDeployed { .. })),
+            "process seeded"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. })),
+            "a never-suspended seed must stay decodable by old-binary peers"
+        );
     }
 
     /// #1467 finding F1 (reworked in #1338): every journal SHARES one spill
