@@ -1724,6 +1724,32 @@ fn boot_replicated_activation(journal: &Path) -> ServerProcess {
     )
 }
 
+/// The `demo` process (start → `demo-work` service task → end) the
+/// non-replicated server seeds at boot, as deployable BPMN for Raft harnesses.
+const DEMO_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="demo-defs" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="demo" isExecutable="true">
+    <bpmn:startEvent id="start" />
+    <bpmn:serviceTask id="work">
+      <bpmn:extensionElements>
+        <zeebe:taskDefinition type="demo-work" />
+      </bpmn:extensionElements>
+    </bpmn:serviceTask>
+    <bpmn:endEvent id="end" />
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="work" />
+    <bpmn:sequenceFlow id="f2" sourceRef="work" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="demo-diagram">
+    <bpmndi:BPMNPlane id="demo-plane" bpmnElement="demo">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="work_di" bpmnElement="work"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="350" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="290" y="118" /><di:waypoint x="350" y="118" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#;
+
 /// Creates a demo instance seeded with `{a, b, c}`, retrying the create until the
 /// freshly booted Raft group has elected a leader (writes 503 with
 /// `RESOURCE_EXHAUSTED` until one is reachable). The companion of
@@ -1733,6 +1759,26 @@ fn create_demo_instance_with_vars_replicated(server: &ServerProcess) -> String {
     // in a debug build; poll well past that before giving up.
     let started = Instant::now();
     let deadline = started + budget::LEADER_ELECTION;
+    // Under Raft a deployment is a command in partition 0's log (#2229), so the
+    // server no longer seeds `demo` out-of-log at boot: deploy it through the
+    // log, retrying the boot window (503 until partition 0's group registers
+    // and elects a leader, #2224).
+    loop {
+        let (status, body) = deploy_bpmn(server.port, DEMO_BPMN);
+        if status == 200 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            Budget::LeaderElection.exceeded(
+                "demo deploy never reached a leader",
+                started.elapsed(),
+                &format_args!("{status} {body}")
+            )
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let instance_key = loop {
         let (status, body) = server.request(
             "POST",

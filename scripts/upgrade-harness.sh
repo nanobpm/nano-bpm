@@ -45,7 +45,21 @@ BIN_NAME=nanobpm-gateway-rest-server
 FEATURE="${NANO_UPGRADE_FEATURE:-message-correlation-ack-v1}"
 FEATURES_SRC=server/crates/nano-falcon-protocol/src/cluster_join.rs
 # HEAD's release version (overridable for tests), checked against the ledger.
-NEW_VERSION="${NANO_UPGRADE_NEW_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/server/Cargo.toml" | head -n1)}"
+# Cargo.toml names the last release until the release PR bumps it, but the
+# ledger records a breaking change's boundary under the next release as soon as
+# it merges (#2224). The helper lifts HEAD to that boundary so an old release
+# that cannot roll onto HEAD is skipped (quiesced all-nodes upgrade) instead of
+# diverging mid-run.
+if [ -n "${NANO_UPGRADE_NEW_VERSION:-}" ]; then
+  NEW_VERSION="$NANO_UPGRADE_NEW_VERSION"
+else
+  CARGO_VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/server/Cargo.toml" | head -n1)"
+  if [ -z "$CARGO_VERSION" ]; then
+    echo "::error::could not determine HEAD's release version from server/Cargo.toml" >&2
+    exit 1
+  fi
+  NEW_VERSION="$(node "$ROOT/scripts/upgrade-boundary.mjs" head-version "$CARGO_VERSION")" || NEW_VERSION=""
+fi
 
 if [ -z "$NEW_VERSION" ]; then
   echo "::error::could not determine HEAD's release version from server/Cargo.toml" >&2
