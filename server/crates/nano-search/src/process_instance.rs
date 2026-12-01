@@ -14,7 +14,8 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
     body: Option<&models::ProcessInstanceSearchQuery>,
 ) -> models::ProcessInstanceSearchQueryResult {
     let instances = store.process_instances();
-    let mut matched = matched_process_instances(store, &instances, body.and_then(|q| q.filter.as_ref()));
+    let mut matched =
+        matched_process_instances(store, &instances, body.and_then(|q| q.filter.as_ref()));
 
     let sort = query::sort_keys(
         body.and_then(|q| q.sort.as_ref()),

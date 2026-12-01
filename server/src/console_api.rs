@@ -46,7 +46,11 @@ fn console_instance_state_filter(
         "Terminated" => S::Terminated,
         _ => return None,
     };
-    Some(nanobpm_gateway_rest::models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(state))
+    Some(
+        nanobpm_gateway_rest::models::ProcessInstanceStateFilterProperty::ProcessInstanceStateEnum(
+            state,
+        ),
+    )
 }
 
 // --- conversion helpers ---------------------------------------------------

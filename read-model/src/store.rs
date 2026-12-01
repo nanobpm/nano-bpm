@@ -8852,7 +8852,8 @@ impl ReadStore {
     /// sorting and paging belong to the shared search layer
     /// (`nanobpmn_search::agent`), the one filter implementation (#2169).
     pub fn agent_instances(&self) -> Vec<AgentInstanceRow> {
-        self.try_agent_instances().or_corrupt("query agent_instances")
+        self.try_agent_instances()
+            .or_corrupt("query agent_instances")
     }
 
     /// [`Self::agent_instances`] without hiding malformed persisted projections.
@@ -18160,10 +18161,7 @@ mod agent_projection_tests {
                     .unwrap();
             }
             assert!(store.try_agent_instance(1).is_err());
-            assert!(
-                store.try_agent_instances()
-                    .is_err()
-            );
+            assert!(store.try_agent_instances().is_err());
             assert!(try_history(&store, &filter).is_err());
         }
     }
@@ -18236,7 +18234,10 @@ mod agent_projection_tests {
                 record: fresh,
             }])
             .unwrap();
-        let rows = query_history(&store, &HistoryQuery(1, vec![AgentHistoryCommitStatus::Pending]));
+        let rows = query_history(
+            &store,
+            &HistoryQuery(1, vec![AgentHistoryCommitStatus::Pending]),
+        );
         assert_eq!(rows[0].input_tokens, Some(2));
         assert_eq!(rows[0].output_tokens, Some(0));
         assert_eq!(rows[1].input_tokens, None);
@@ -18480,7 +18481,10 @@ mod agent_projection_tests {
         ]);
 
         // COMMITTED only.
-        let committed = query_history(&store, &HistoryQuery(1, vec![AgentHistoryCommitStatus::Committed]));
+        let committed = query_history(
+            &store,
+            &HistoryQuery(1, vec![AgentHistoryCommitStatus::Committed]),
+        );
         assert_eq!(
             committed
                 .iter()
@@ -18490,7 +18494,10 @@ mod agent_projection_tests {
         );
 
         // Explicit PENDING filter surfaces the still-pending turn.
-        let pending = query_history(&store, &HistoryQuery(1, vec![AgentHistoryCommitStatus::Pending]));
+        let pending = query_history(
+            &store,
+            &HistoryQuery(1, vec![AgentHistoryCommitStatus::Pending]),
+        );
         assert_eq!(
             pending
                 .iter()
@@ -18500,7 +18507,10 @@ mod agent_projection_tests {
         );
 
         // Explicit DISCARDED filter surfaces the discarded turn.
-        let discarded = query_history(&store, &HistoryQuery(1, vec![AgentHistoryCommitStatus::Discarded]));
+        let discarded = query_history(
+            &store,
+            &HistoryQuery(1, vec![AgentHistoryCommitStatus::Discarded]),
+        );
         assert_eq!(
             discarded
                 .iter()
@@ -18575,12 +18585,11 @@ mod agent_projection_tests {
 
         // Redeliver every event: counts stay put and the commit status is preserved.
         store.export(&[&created, &turn, &commit]).unwrap();
-        assert_eq!(
-            store.agent_instances()
-                .len(),
-            1
+        assert_eq!(store.agent_instances().len(), 1);
+        let committed = query_history(
+            &store,
+            &HistoryQuery(1, vec![AgentHistoryCommitStatus::Committed]),
         );
-        let committed = query_history(&store, &HistoryQuery(1, vec![AgentHistoryCommitStatus::Committed]));
         assert_eq!(committed.len(), 1);
         assert_eq!(
             committed[0].commit_status,
@@ -18595,7 +18604,10 @@ mod agent_projection_tests {
                 agent_history_keys: vec![10],
             }])
             .unwrap();
-        let still = query_history(&store, &HistoryQuery(1, vec![AgentHistoryCommitStatus::Discarded]));
+        let still = query_history(
+            &store,
+            &HistoryQuery(1, vec![AgentHistoryCommitStatus::Discarded]),
+        );
         assert!(
             still.is_empty(),
             "a committed turn must not become discarded"

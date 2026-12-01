@@ -2758,7 +2758,13 @@ pub struct ActiveElementDto {
 pub fn instances(
     page: i64,
     page_size: i64,
-    fetch: impl FnOnce(usize, usize) -> (Vec<nano_server_storage::readstore::ProcessInstanceRow>, usize),
+    fetch: impl FnOnce(
+        usize,
+        usize,
+    ) -> (
+        Vec<nano_server_storage::readstore::ProcessInstanceRow>,
+        usize,
+    ),
 ) -> InstancePage {
     let page = page.max(0);
     let page_size = page_size.clamp(1, 500);
