@@ -584,6 +584,15 @@ pub enum Command {
         /// ledger and rejected when it matches a close tombstone.
         #[cfg_attr(feature = "serde", serde(default))]
         delivery_key: Key,
+        /// The subscribing instance's starting message (#2198), carried from
+        /// the routing [`crate::Event::MessageSubscriptionOpening`] so the
+        /// message partition never correlates that message back into the
+        /// instance. `None` when the instance was not message-started.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        start_message_key: Option<Key>,
     },
     /// Deliver a correlation back to the **instance** partition: advance the token
     /// parked on an `Opening` subscription (the counterpart of a
@@ -1280,6 +1289,38 @@ impl UserTaskChangeset {
 }
 
 impl Command {
+    /// The [`Command::OpenMessageSubscription`] a routed
+    /// [`crate::Event::MessageSubscriptionOpening`] becomes on the message
+    /// partition — the single canonical mapping (#2198), so a field added to
+    /// the opening (e.g. `start_message_key`) can never be dropped by one of
+    /// several hand-written copies. `None` for any other event.
+    pub fn open_message_subscription_for(event: &crate::Event) -> Option<Command> {
+        match event {
+            crate::Event::MessageSubscriptionOpening {
+                subscription_key,
+                instance_key,
+                element_instance_key,
+                element_id,
+                message_name,
+                correlation_key,
+                kind,
+                delivery_key,
+                start_message_key,
+            } => Some(Command::OpenMessageSubscription {
+                subscription_key: *subscription_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.to_string(),
+                message_name: message_name.clone(),
+                correlation_key: correlation_key.clone(),
+                kind: kind.clone(),
+                delivery_key: *delivery_key,
+                start_message_key: *start_message_key,
+            }),
+            _ => None,
+        }
+    }
+
     /// The routed-delivery identity (#1497) this command carries, when it is
     /// one of the four routed recipient commands with a non-zero
     /// `delivery_key`. A deduplicated redelivery of such a command applies

@@ -321,6 +321,7 @@ pub const INSTANCE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("business_id", FieldRule::Exact),
     ("parent_process_instance_key", FieldRule::KeyRef),
     ("parent_element_instance_key", FieldRule::KeyRef),
+    ("start_message_key", FieldRule::KeyRef),
     ("active", FieldRule::KeyedMap),
     ("scopes", FieldRule::KeyToKeyMap),
     ("variables", FieldRule::Exact),

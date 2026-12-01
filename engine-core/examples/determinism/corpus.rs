@@ -1467,28 +1467,7 @@ fn routed_protocol_entries() -> Vec<Command> {
         .expect("create on the instance partition");
     let opening = created
         .iter()
-        .find_map(|e| match e {
-            nanobpmn_engine_core::Event::MessageSubscriptionOpening {
-                subscription_key,
-                instance_key,
-                element_instance_key,
-                element_id,
-                message_name,
-                correlation_key,
-                kind,
-                delivery_key,
-            } => Some(Command::OpenMessageSubscription {
-                subscription_key: *subscription_key,
-                instance_key: *instance_key,
-                element_instance_key: *element_instance_key,
-                element_id: element_id.clone(),
-                message_name: message_name.clone(),
-                correlation_key: correlation_key.clone(),
-                kind: kind.clone(),
-                delivery_key: *delivery_key,
-            }),
-            _ => None,
-        })
+        .find_map(Command::open_message_subscription_for)
         .expect("an off-partition catch emits a routable Opening");
 
     // (2): the routed open lands on the message partition.

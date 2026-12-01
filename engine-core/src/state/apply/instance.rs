@@ -135,6 +135,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 business_id: business_id.clone(),
                 parent_process_instance_key: *parent_process_instance_key,
                 parent_element_instance_key: *parent_element_instance_key,
+                start_message_key: None,
                 active: BTreeMap::new(),
                 scopes: BTreeMap::new(),
                 variables: Arc::new(variables.clone()),

@@ -12957,28 +12957,11 @@ impl ServerImpl {
     fn route_event(event: &Event, num_partitions: u64) -> Option<(u64, Command)> {
         match event {
             Event::MessageSubscriptionOpening {
-                subscription_key,
-                instance_key,
-                element_instance_key,
-                element_id,
-                message_name,
-                correlation_key,
-                kind,
-                delivery_key,
+                correlation_key, ..
             } => {
                 let target =
                     nanobpmn_engine_core::subscription_partition(correlation_key, num_partitions);
-                let command = Command::OpenMessageSubscription {
-                    subscription_key: *subscription_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    message_name: message_name.clone(),
-                    correlation_key: correlation_key.clone(),
-                    kind: kind.clone(),
-                    delivery_key: *delivery_key,
-                };
-                Some((target, command))
+                Some((target, Command::open_message_subscription_for(event)?))
             }
             Event::RemoteMessageCorrelation {
                 subscription_key,

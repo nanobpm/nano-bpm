@@ -156,11 +156,22 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::MessageStartSubscriptionCreated { .. }
         | Event::RoutedDeliveryRecorded { .. } => subscription::apply_subscription(state, event),
         // A history-only record (#1300): the instance it names was already
-        // created by the preceding `ProcessInstanceCreated`.
+        // created by the preceding `ProcessInstanceCreated`; record the
+        // starting message so the instance's subscriptions never re-consume
+        // it (#2198).
         // …except that a start which took the message-start lock (#2137)
         // makes its instance the lock's holder, released when it ends.
-        Event::MessageStartEventCorrelated { .. }
-        | Event::MessageStartLockAcquired { .. }
+        Event::MessageStartEventCorrelated {
+            message_key,
+            instance_key,
+            ..
+        } => {
+            if let Some(instance) = state.instances.get_mut(instance_key) {
+                instance.start_message_key = Some(*message_key);
+            }
+            subscription::apply_message_start_lock(state, event)
+        }
+        Event::MessageStartLockAcquired { .. }
         | Event::MessageStartDeferred { .. }
         | Event::MessageStartDeferredRemoved { .. }
         | Event::MessageStartLockReleased { .. }

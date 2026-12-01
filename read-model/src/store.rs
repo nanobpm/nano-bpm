@@ -6633,6 +6633,7 @@ fn project_event(
         // on a message catch) are tracked; message-*start* subscriptions carry
         // no element instance and are not element-instance wait states.
         Event::MessageSubscriptionCreated {
+            start_message_key: _,
             subscription_key,
             instance_key,
             element_instance_key,
@@ -9775,6 +9776,7 @@ mod writability_tests {
         // The snapshot reseed carries the same job, terminal at 600.
         let mut state = State::default();
         let mut inst = ProcessInstance {
+            start_message_key: None,
             key: 7_700,
             process_id: "p".to_string(),
             process_definition_key: 0,
@@ -10410,6 +10412,7 @@ mod definition_xml_tests {
 
         let mut state = State::default();
         let mut inst = ProcessInstance {
+            start_message_key: None,
             key: 7_700,
             process_id: "p".to_string(),
             process_definition_key: 0,
@@ -10682,6 +10685,7 @@ mod definition_xml_tests {
         let mut state = State::default();
         // A still-ACTIVE owning instance (a parallel branch is still running)…
         let mut inst = ProcessInstance {
+            start_message_key: None,
             key: 7_600,
             process_id: "p".to_string(),
             process_definition_key: 0,
@@ -13526,6 +13530,7 @@ mod decision_deletion_tests {
             external_form_reference: None,
         };
         let sub = |subscription_key| Event::MessageSubscriptionCreated {
+            start_message_key: None,
             subscription_key,
             instance_key: 7,
             element_instance_key: 72,
@@ -14177,6 +14182,7 @@ mod element_instance_tests {
         // a MESSAGE wait-state row.
         store
             .export(&[&Event::MessageSubscriptionCreated {
+                start_message_key: None,
                 subscription_key: 3001,
                 instance_key: INST,
                 element_instance_key: TASK_EI,
@@ -14198,6 +14204,7 @@ mod element_instance_tests {
         // state and must not be projected.
         store
             .export(&[&Event::MessageSubscriptionCreated {
+                start_message_key: None,
                 subscription_key: 3002,
                 instance_key: INST,
                 element_instance_key: 0,
@@ -14236,6 +14243,7 @@ mod element_instance_tests {
         // A subscription still open when the process terminates is cleaned up.
         store
             .export(&[&Event::MessageSubscriptionCreated {
+                start_message_key: None,
                 subscription_key: 3003,
                 instance_key: INST,
                 element_instance_key: TASK_EI,
@@ -14256,6 +14264,7 @@ mod element_instance_tests {
         // must also clear the row.
         store
             .export(&[&Event::MessageSubscriptionCreated {
+                start_message_key: None,
                 subscription_key: 3004,
                 instance_key: INST,
                 element_instance_key: TASK_EI,
@@ -14292,6 +14301,7 @@ mod element_instance_tests {
         store.export(&[&deploy(), &created()]).unwrap();
         store
             .export(&[&Event::MessageSubscriptionCreated {
+                start_message_key: None,
                 subscription_key: 3101,
                 instance_key: INST,
                 element_instance_key: TASK_EI,
@@ -14346,6 +14356,7 @@ mod element_instance_tests {
 
     fn paced_sub_created(subscription_key: Key) -> Event {
         Event::MessageSubscriptionCreated {
+            start_message_key: None,
             subscription_key,
             instance_key: INST,
             element_instance_key: TASK_EI,
@@ -14674,6 +14685,7 @@ mod element_instance_tests {
         state.message_subscriptions.insert(
             3501,
             MessageSubscription {
+                start_message_key: None,
                 key: 3501,
                 instance_key: INST,
                 element_instance_key: TASK_EI,
@@ -14722,6 +14734,7 @@ mod element_instance_tests {
         state.message_subscriptions.insert(
             3502,
             MessageSubscription {
+                start_message_key: None,
                 key: 3502,
                 instance_key: INST,
                 element_instance_key: TASK_EI,
@@ -14797,6 +14810,7 @@ mod element_instance_tests {
                     process: target,
                 },
                 &Event::MessageSubscriptionCreated {
+                    start_message_key: None,
                     subscription_key: 4001,
                     instance_key: INST,
                     element_instance_key: TASK_EI,
@@ -14893,6 +14907,7 @@ mod element_instance_tests {
                 &deploy(),
                 &created(),
                 &Event::MessageSubscriptionCreated {
+                    start_message_key: None,
                     subscription_key: 4001,
                     instance_key: INST,
                     element_instance_key: TASK_EI,
@@ -14921,6 +14936,7 @@ mod element_instance_tests {
         use nanobpmn_engine_core::MessageSubscriptionKind;
         let store = ReadStore::open(None).unwrap();
         let sub = Event::MessageSubscriptionCreated {
+            start_message_key: None,
             subscription_key: 4001,
             instance_key: INST,
             element_instance_key: TASK_EI,
@@ -14966,6 +14982,7 @@ mod element_instance_tests {
                 &deploy(),
                 &created(),
                 &Event::MessageSubscriptionCreated {
+                    start_message_key: None,
                     subscription_key: 4001,
                     instance_key: INST,
                     element_instance_key: TASK_EI,
@@ -15040,6 +15057,7 @@ mod element_instance_tests {
         shard_b
             .export(&[
                 &Event::MessageSubscriptionCreated {
+                    start_message_key: None,
                     subscription_key: sub_key,
                     instance_key: INST,
                     element_instance_key: TASK_EI,
@@ -16979,6 +16997,7 @@ mod element_instance_tests {
             interrupting,
         };
         let created_sub = |key, interrupting| Event::MessageSubscriptionCreated {
+            start_message_key: None,
             subscription_key: key,
             instance_key: INST,
             element_instance_key: 0,
@@ -17105,6 +17124,7 @@ mod element_instance_tests {
         state.message_subscriptions.insert(
             1,
             MessageSubscription {
+                start_message_key: None,
                 key: 1,
                 instance_key: INST,
                 element_instance_key: 0,
@@ -17221,6 +17241,7 @@ mod element_instance_tests {
         // again for every matching message.
         store
             .export(&[&Event::MessageSubscriptionCreated {
+                start_message_key: None,
                 subscription_key: 4001,
                 instance_key: INST,
                 element_instance_key: TASK_EI,

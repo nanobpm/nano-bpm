@@ -1144,28 +1144,7 @@ fn cross_partition_cancel_emits_a_routable_closing() {
     let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
     let opening = created
         .iter()
-        .find_map(|e| match e {
-            Event::MessageSubscriptionOpening {
-                subscription_key,
-                instance_key,
-                element_instance_key,
-                element_id,
-                message_name,
-                correlation_key,
-                kind,
-                delivery_key,
-            } => Some(Command::OpenMessageSubscription {
-                subscription_key: *subscription_key,
-                instance_key: *instance_key,
-                element_instance_key: *element_instance_key,
-                element_id: element_id.clone(),
-                message_name: message_name.clone(),
-                correlation_key: correlation_key.clone(),
-                kind: kind.clone(),
-                delivery_key: *delivery_key,
-            }),
-            _ => None,
-        })
+        .find_map(Command::open_message_subscription_for)
         .expect("an Opening was emitted");
     message_engine.apply_command(opening).unwrap();
     assert_eq!(
@@ -1342,6 +1321,7 @@ fn close_before_open_leaves_the_subscription_closed() {
             correlation_key: ckey,
             kind,
             delivery_key: open_delivery,
+            start_message_key: None,
         })
         .unwrap();
     assert!(
@@ -1394,6 +1374,7 @@ fn redriven_open_after_a_lost_ack_is_applied_exactly_once() {
                 correlation_key,
                 kind,
                 delivery_key,
+                ..
             } => Some((
                 *subscription_key,
                 *instance_key,
@@ -1417,6 +1398,7 @@ fn redriven_open_after_a_lost_ack_is_applied_exactly_once() {
         correlation_key: ckey,
         kind,
         delivery_key: delivery,
+        start_message_key: None,
     };
 
     // First delivery applies and records the ledger entry.
@@ -1560,6 +1542,7 @@ fn redriven_non_interrupting_boundary_correlation_fires_exactly_once() {
                 boundary_element_id: "notify".into(),
             },
             delivery_key: delivery_open,
+            start_message_key: None,
         })
         .unwrap();
 
