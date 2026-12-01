@@ -38468,8 +38468,7 @@ mod clustered_startup_tests {
         );
     }
 
-    /// #2220: the pre-flight candidate set is the replica set minus this node,
-    /// falling back to the static owner only when nothing else remains.
+    /// #2228 review: the attempt budget covers a full pass over the largest replica set.
     #[test]
     fn publish_fanout_budget_covers_a_full_replica_pass() {
         assert_eq!(super::publish_fanout_attempt_budget(8, &[]), 8);
@@ -38486,6 +38485,8 @@ mod clustered_startup_tests {
         assert!(!super::publish_fanout_may_rotate(0));
     }
 
+    /// #2220: the pre-flight candidate set is the replica set minus this node,
+    /// falling back to the static owner only when nothing else remains.
     #[test]
     fn preflight_candidates_are_the_other_replicas() {
         assert_eq!(ServerImpl::replica_candidates(&[0, 1], 2, 0), vec![0, 1]);
@@ -68677,8 +68678,9 @@ fn publish_fanout_attempt_budget(base: usize, replica_counts: &[usize]) -> usize
     let mut budget = base;
     let mut i = 0;
     while i < replica_counts.len() {
-        if replica_counts[i] > budget {
-            budget = replica_counts[i];
+        let c = replica_counts.get(i).copied().unwrap_or(0);
+        if c > budget {
+            budget = c;
         }
         i += 1;
     }
