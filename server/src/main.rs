@@ -25174,7 +25174,7 @@ impl ServerImpl {
             .await;
         // One read on the leader: variable/cold spill + what (if anything) is due
         // now. Only the leader runs this gate; followers never propose, so safe.
-        let (timers_due, jobs_due, lenient_now, stranded) = handle
+        let (timers_due, jobs_due, lenient_now, stranded, latches) = handle
             .with(move |journal| {
                 // The tick pre-check gate runs on the single-writer engine actor
                 // every tick per led partition; profiled here to attribute its
@@ -25205,6 +25205,10 @@ impl ServerImpl {
                         .and_then(|j| j.deadline)
                         .is_some_and(|d| d <= now)
                 });
+                let latches = CapabilityLatches {
+                    remote_buffered_delivery: state.remote_buffered_delivery_latched,
+                    message_correlation_ack_v2: state.message_correlation_ack_v2_latched,
+                };
                 // #2087 stranded-completion safety net (rate-limited inside).
                 let stranded = journal.stranded_completions_due(now);
                 cmd_profile::finish(timer, "tick_precheck");
@@ -25213,11 +25217,34 @@ impl ServerImpl {
                     jobs_due,
                     journal.engine().replicated_lenient_completion(),
                     stranded,
+                    latches,
                 )
             })
             .await;
         self.reconcile_lenient_completion_via_raft(&part, lenient_now, now)
             .await;
+        // #1986: the capability envelopes (#1949, #2037) are stamped only on a
+        // proposed entry, so on an otherwise idle partition the enabling
+        // envelope — and the backlog scan it seeds — would wait for the next
+        // client command. Propose an idle `TriggerTimers` (a no-op apart from
+        // the latch and the backlog scan) once the cluster-wide gate opens
+        // while a latch is still unrecorded. The batcher re-decides the
+        // envelope for the entry itself; this only makes an entry exist.
+        let activation_due = !latches.all_recorded()
+            && capability_activation_due(
+                latches,
+                CapabilityLatches {
+                    remote_buffered_delivery: !latches.remote_buffered_delivery
+                        && remote_buffered_delivery_gate(self.engine.topology(), &self.peers).await,
+                    message_correlation_ack_v2: !latches.message_correlation_ack_v2
+                        && cluster_feature_gate(
+                            self.engine.topology(),
+                            &self.peers,
+                            nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
+                        )
+                        .await,
+                },
+            );
 
         let mut produced = false;
         let mut routable: Vec<Event> = Vec::new();
@@ -25235,7 +25262,7 @@ impl ServerImpl {
                 routable.extend(resp.events.iter().filter(|e| e.is_routable()).cloned());
             }
         }
-        if timers_due
+        if (timers_due || activation_due)
             && let Ok(resp) = part
                 .propose_result(Command::TriggerTimers { now }, now)
                 .await
@@ -29251,6 +29278,31 @@ async fn remote_buffered_delivery_gate(
         nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK,
     )
     .await
+}
+
+/// The one-way replicated capability latches (#1949, #2037) a partition
+/// records on the first entry applied under an enabling envelope — or, used
+/// as the second argument of [`capability_activation_due`], whether the
+/// cluster-wide gate for each is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct CapabilityLatches {
+    remote_buffered_delivery: bool,
+    message_correlation_ack_v2: bool,
+}
+
+impl CapabilityLatches {
+    fn all_recorded(self) -> bool {
+        self.remote_buffered_delivery && self.message_correlation_ack_v2
+    }
+}
+
+/// Whether a led partition must propose an entry so a capability that just
+/// became available is activated without waiting for a client command
+/// (#1986): some gate is open whose latch is not yet recorded. Pure, so the
+/// decision is tested apart from the async gate probes.
+fn capability_activation_due(latches: CapabilityLatches, gates: CapabilityLatches) -> bool {
+    (gates.remote_buffered_delivery && !latches.remote_buffered_delivery)
+        || (gates.message_correlation_ack_v2 && !latches.message_correlation_ack_v2)
 }
 
 /// The non-Raft cluster-wide rolling-upgrade gate for the event-gateway
@@ -36225,6 +36277,37 @@ mod clustered_startup_tests {
         let _transport = server.raft_transport_for_start().await;
         assert!(server.peers.requires_feature(F));
         assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+    }
+
+    /// #1986: an idle led partition proposes an activation entry exactly when
+    /// a cluster-wide capability gate is open and its latch is unrecorded.
+    #[test]
+    fn capability_activation_is_due_only_for_an_open_unrecorded_gate() {
+        let l = |r, v| CapabilityLatches {
+            remote_buffered_delivery: r,
+            message_correlation_ack_v2: v,
+        };
+        for latch_r in [false, true] {
+            for latch_v in [false, true] {
+                for gate_r in [false, true] {
+                    for gate_v in [false, true] {
+                        let due = capability_activation_due(l(latch_r, latch_v), l(gate_r, gate_v));
+                        assert_eq!(
+                            due,
+                            (gate_r && !latch_r) || (gate_v && !latch_v),
+                            "latches ({latch_r},{latch_v}) gates ({gate_r},{gate_v})"
+                        );
+                    }
+                }
+            }
+        }
+        // Idle upgraded partition: gates open, nothing latched -> propose.
+        assert!(capability_activation_due(l(false, false), l(true, true)));
+        // Already activated: never a perpetual no-op proposal.
+        assert!(!capability_activation_due(l(true, true), l(true, true)));
+        assert!(l(true, true).all_recorded());
+        // Mixed-version cluster: gates closed -> nothing proposed.
+        assert!(!capability_activation_due(l(false, false), l(false, false)));
     }
 
     /// #1949 cluster-wide capability gate (ADR 0066), non-Raft path: a
