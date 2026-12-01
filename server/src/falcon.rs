@@ -1480,10 +1480,11 @@ async fn handle_client_frame(
             suspended,
         } => {
             // A non-owner gateway forwarded this to the deploy-partition owner
-            // (#2179). Apply it here; a node that no longer owns partition 0
-            // answers 503 itself, so a forward never loops.
+            // (#2179). Apply it locally only: a node that no longer owns
+            // partition 0 answers 503 and never forwards again, so two nodes
+            // that disagree on the owner cannot loop the frame.
             let frame = match server
-                .apply_definition_suspension(selection, suspended)
+                .apply_definition_suspension_local(selection, suspended)
                 .await
             {
                 Ok(outcomes) => match serde_json::to_value(&outcomes) {

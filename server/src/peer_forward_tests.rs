@@ -1451,3 +1451,29 @@ async fn definition_suspension_forward_is_gated_on_the_owner_feature() {
         .expect_err("unreachable owner");
     assert_eq!(err.0, 503, "{}", err.1);
 }
+
+/// #2179: a forwarded suspension frame that lands on a node which does not
+/// own partition 0 is answered 503 naming the owner and is NOT forwarded
+/// again, so nodes that disagree on the owner cannot ping-pong it.
+#[tokio::test]
+async fn forwarded_definition_suspension_at_a_non_owner_is_not_reforwarded() {
+    use nano_falcon_protocol::DefinitionSelection;
+    let (owner_base, owner, key) = serve_definition_owner(true).await;
+    let not_owner = non_owner_gateway(owner_base);
+    let err = not_owner
+        .apply_definition_suspension_local(
+            DefinitionSelection::Key {
+                process_definition_key: key,
+            },
+            true,
+        )
+        .await
+        .expect_err("a non-owner must not apply or forward");
+    assert_eq!(err.0, 503, "{}", err.1);
+    assert!(err.1.contains("node 0"), "{}", err.1);
+    assert_eq!(
+        owner_revision(&owner, key).await,
+        0,
+        "nothing was forwarded"
+    );
+}

@@ -18961,6 +18961,26 @@ impl ServerImpl {
         if !self.engine.topology().is_local(0) {
             return self.forward_definition_suspension(selection, suspend).await;
         }
+        self.apply_definition_suspension_local(selection, suspend).await
+    }
+
+    /// Apply a definition suspend/resume on this node only; never forwards.
+    /// The peer-frame handler calls this, so a forwarded request that lands
+    /// on a node which (no longer) owns partition 0 answers 503 naming the
+    /// owner instead of forwarding again — two nodes that disagree on the
+    /// owner cannot ping-pong the frame (#2179).
+    pub(crate) async fn apply_definition_suspension_local(
+        &self,
+        selection: DefinitionSelection,
+        suspend: bool,
+    ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
+        if !self.engine.topology().is_local(0) {
+            let owner = self.engine.topology().owner_of(0);
+            return Err((
+                503,
+                format!("this node does not own the deploy partition; the owner is node {owner}"),
+            ));
+        }
         // Admission (#1932): the detached owner task below is bounded by the
         // same `deploy_owners` slots as a deployment; shed with 503 when
         // saturated, and hold the permit through replication.
@@ -66556,7 +66576,7 @@ mod no_direct_engine_apply_guard {
         // `deploy_pipeline`, and fanned out exactly like a deployment
         // (`replicate_deployment` / `install_into_raft_replicas` /
         // `broadcast_deployment`).
-        "ServerImpl::apply_definition_suspension",
+        "ServerImpl::apply_definition_suspension_local",
         // The partition-indexed Raft-aware funnel the cross-partition routing
         // pump (`correlate_message_everywhere`, `drive_subscription_routing`)
         // applies through: proposes via the target's Raft leader, applies
