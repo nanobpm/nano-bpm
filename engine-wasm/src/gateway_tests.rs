@@ -1172,7 +1172,15 @@ fn request_decoding_errors_use_the_shared_public_formatter() {
             models::ProcessInstanceCreationInstruction,
         >(raw.as_bytes())
         {
-            assert_eq!(detail, public_detail(&e), "{case}");
+            // A `oneOf` body with no selecting field gets Camunda's
+            // "at least one of" wording on both surfaces (#2102).
+            let expected = nanobpmn_request_diagnostics::one_of_required_detail(
+                "POST",
+                "/v2/process-instances",
+                |f| body.get(f).is_some_and(|v| !v.is_null()),
+            )
+            .unwrap_or_else(|| public_detail(&e));
+            assert_eq!(detail, expected, "{case}");
         }
     }
 }

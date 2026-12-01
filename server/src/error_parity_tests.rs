@@ -163,6 +163,55 @@ async fn non_numeric_long_key_path_parameter_is_a_conversion_error() {
     assert_eq!(problem(&a)["title"], "NOT_FOUND");
 }
 
+/// Key-conversion routing mirrors the router (#2239 review): an encoded
+/// numeric key is valid, an empty key segment is a routing 404, and a literal
+/// segment wins over a key template even for a method only the template has.
+#[tokio::test]
+async fn long_key_guard_follows_router_matching() {
+    let app = app();
+    let a = send(
+        &app,
+        Method::GET,
+        "/v2/process-instances/%31%32%33",
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::NOT_FOUND, "{}", a.body);
+    assert_eq!(problem(&a)["title"], "NOT_FOUND");
+    let a = send(
+        &app,
+        Method::GET,
+        "/v2/process-instances/%41",
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    assert_eq!(
+        problem(&a)["detail"],
+        "Failed to convert 'processInstanceKey' with value: 'A'"
+    );
+    for path in ["/v2/process-instances/", "/v2/jobs//completion"] {
+        let method = if path.ends_with('/') {
+            Method::GET
+        } else {
+            Method::POST
+        };
+        let a = send(&app, method, path, None, Body::empty()).await;
+        assert_eq!(a.status, StatusCode::NOT_FOUND, "{path}: {}", a.body);
+    }
+    let a = send(
+        &app,
+        Method::GET,
+        "/v2/process-instances/search",
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::METHOD_NOT_ALLOWED, "{}", a.body);
+}
+
 #[tokio::test]
 async fn oversized_body_is_a_problem_detail() {
     let small = layer(

@@ -75,45 +75,6 @@ pub(crate) fn layer<S: Clone + Send + Sync + 'static>(router: axum::Router<S>) -
         .layer(axum::middleware::from_fn(guard))
 }
 
-/// `oneOf` request bodies whose "no variant matched" rejection Camunda answers
-/// with an "at least one of" validation message: `(method, path, fields)`.
-/// A `{}` path segment matches any value. Observed on Camunda 8.10 (#2102).
-const ONE_OF_REQUIRED: &[(&str, &str, &[&str])] = &[
-    (
-        "POST",
-        "/v2/process-instances",
-        &["processDefinitionId", "processDefinitionKey"],
-    ),
-    (
-        "POST",
-        "/v2/decision-definitions/evaluation",
-        &["decisionDefinitionId", "decisionDefinitionKey"],
-    ),
-    (
-        "POST",
-        "/v2/authorizations",
-        &["resourceId", "resourcePropertyName"],
-    ),
-    (
-        "PUT",
-        "/v2/authorizations/{}",
-        &["resourceId", "resourcePropertyName"],
-    ),
-];
-
-/// Whether the request `path` matches a [`ONE_OF_REQUIRED`] `template`.
-fn path_matches(template: &str, path: &str) -> bool {
-    let mut t = template.split('/');
-    let mut p = path.split('/');
-    loop {
-        match (t.next(), p.next()) {
-            (None, None) => return true,
-            (Some(ts), Some(ps)) if ts == "{}" || ts == ps => {}
-            _ => return false,
-        }
-    }
-}
-
 /// The `title` for an error this layer builds itself: those are HTTP-layer
 /// (Spring MVC) rejections in Camunda, titled with the reason phrase
 /// (`Bad Request`, `Not Found`, ...), not the gRPC status name a handler's
@@ -186,22 +147,13 @@ fn parity_status(status: StatusCode) -> StatusCode {
 /// Camunda's validation wording for a `oneOf` body that matched no variant,
 /// when the request carried none of the variant-selecting fields.
 pub(crate) fn camunda_detail(method: &Method, path: &str, request_body: &[u8]) -> Option<String> {
-    let (_, _, fields) = ONE_OF_REQUIRED
-        .iter()
-        .find(|(m, p, _)| *m == method.as_str() && path_matches(p, path))?;
     let value: serde_json::Value = serde_json::from_slice(request_body).ok()?;
     // A JSON value that is not an object (`[1]`) carries none of the fields.
-    if let Some(object) = value.as_object()
-        && fields
-            .iter()
-            .any(|f| object.get(*f).is_some_and(|v| !v.is_null()))
-    {
-        return None;
-    }
-    Some(format!(
-        "At least one of [{}] is required",
-        fields.join(", ")
-    ))
+    nanobpmn_request_diagnostics::one_of_required_detail(method.as_str(), path, |f| {
+        value
+            .as_object()
+            .is_some_and(|o| o.get(f).is_some_and(|v| !v.is_null()))
+    })
 }
 
 fn is_problem_json(res: &Response) -> bool {
@@ -282,9 +234,8 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     }
 
     // Only `oneOf` creation bodies need the request to tailor the detail.
-    let inspect = ONE_OF_REQUIRED
-        .iter()
-        .any(|(m, p, _)| *m == method.as_str() && path_matches(p, &path));
+    let inspect =
+        nanobpmn_request_diagnostics::one_of_required_fields(method.as_str(), &path).is_some();
     // Read at most a bounded prefix of the body. A body that ends within the
     // cap (whatever its framing: Content-Length, chunked, streamed) is
     // inspected; a longer one is re-assembled from the prefix plus the rest of

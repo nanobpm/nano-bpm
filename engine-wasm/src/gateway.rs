@@ -27,7 +27,8 @@ use nanobpmn_engine_core::{
     GenericResource, JobActivationOptions, ProblemKind, UserTaskChangeset, Value,
 };
 use nanobpmn_request_diagnostics::{
-    decode_title, json_syntax_detail, public_detail, sanitize_detail,
+    decode_title, json_syntax_detail, one_of_required_detail, public_detail, sanitize_detail,
+    BAD_REQUEST_TITLE,
 };
 use nanobpmn_search::{models, types};
 use serde::Serialize;
@@ -686,12 +687,40 @@ fn lookup<T: Serialize>(l: nanobpmn_search::get::Lookup<T>) -> Handled {
     }
 }
 
+/// A `oneOf` body that failed to decode while carrying none of its
+/// variant-selecting fields gets Camunda's "at least one of" detail, through
+/// the table and wording the native error-parity layer uses (#2102).
+fn one_of_required(p: Problem, method: &str, path: &str, raw: &str) -> Problem {
+    if p.status != 400 {
+        return p;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return p;
+    };
+    match one_of_required_detail(method, path, |f| {
+        value
+            .as_object()
+            .is_some_and(|o| o.get(f).is_some_and(|v| !v.is_null()))
+    }) {
+        Some(detail) => Problem {
+            status: 400,
+            title: BAD_REQUEST_TITLE.to_string(),
+            detail,
+        },
+        None => p,
+    }
+}
+
 /// Parse a `*SearchQuery` body for the shared search pipeline.
 fn search<T>(raw: &str) -> Result<Option<T>, Problem>
 where
     T: serde::de::DeserializeOwned + Serialize + nanobpmn_search::validator::Validate,
 {
-    nanobpmn_search::parse_search_query::<T>(raw).map_err(Problem::invalid)
+    use nanobpmn_search::SearchQueryError;
+    nanobpmn_search::parse_search_query::<T>(raw).map_err(|e| match e {
+        SearchQueryError::Decode(d) => Problem::decode(&d, public_detail(&d)),
+        SearchQueryError::Invalid(_) => Problem::invalid(e.to_string()),
+    })
 }
 
 /// A shared-layer source failure (the in-memory read model failed to answer).
@@ -720,6 +749,7 @@ impl TestEngine {
             media_type(route.body, &headers, body)?;
             self.dispatch(route.op, &params, &query, &headers, body)
                 .map(|b| (route.status, b))
+                .map_err(|p| one_of_required(p, method, t.path, body))
         });
         let mut headers = BTreeMap::new();
         match outcome {

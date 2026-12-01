@@ -37,6 +37,75 @@ pub fn json_syntax_detail(raw: &str, parse_error: Option<&str>) -> Option<String
     parse_error.map(|e| public_detail(&format!("{JSON_SYNTAX_REJECTION_PREFIX}{e}")))
 }
 
+/// `oneOf` request bodies whose "no variant matched" rejection Camunda answers
+/// with an "at least one of" validation message: `(method, path, fields)`,
+/// paths relative to `/v2`. A `{}` path segment matches any non-empty value.
+/// Observed on Camunda 8.10 (#2102). The single table for the gateway and the
+/// WASM surface.
+pub const ONE_OF_REQUIRED: &[(&str, &str, &[&str])] = &[
+    (
+        "POST",
+        "/process-instances",
+        &["processDefinitionId", "processDefinitionKey"],
+    ),
+    (
+        "POST",
+        "/decision-definitions/evaluation",
+        &["decisionDefinitionId", "decisionDefinitionKey"],
+    ),
+    (
+        "POST",
+        "/authorizations",
+        &["resourceId", "resourcePropertyName"],
+    ),
+    (
+        "PUT",
+        "/authorizations/{}",
+        &["resourceId", "resourcePropertyName"],
+    ),
+];
+
+/// The variant-selecting fields of the [`ONE_OF_REQUIRED`] operation
+/// `method path` (with or without the `/v2` prefix), if it is one.
+pub fn one_of_required_fields(method: &str, path: &str) -> Option<&'static [&'static str]> {
+    let path = path.strip_prefix("/v2").unwrap_or(path);
+    ONE_OF_REQUIRED
+        .iter()
+        .find(|(m, t, _)| *m == method && template_matches(t, path))
+        .map(|(_, _, fields)| *fields)
+}
+
+fn template_matches(template: &str, path: &str) -> bool {
+    let mut t = template.split('/');
+    let mut p = path.split('/');
+    loop {
+        match (t.next(), p.next()) {
+            (None, None) => return true,
+            (Some("{}"), Some(ps)) if !ps.is_empty() => {}
+            (Some(ts), Some(ps)) if ts != "{}" && ts == ps => {}
+            _ => return false,
+        }
+    }
+}
+
+/// Camunda's detail for a [`ONE_OF_REQUIRED`] operation whose body carries
+/// none of its variant-selecting fields (`present(field)` says whether the
+/// body has a non-null `field`); `None` for any other operation or body.
+pub fn one_of_required_detail(
+    method: &str,
+    path: &str,
+    present: impl Fn(&str) -> bool,
+) -> Option<String> {
+    let fields = one_of_required_fields(method, path)?;
+    if fields.iter().any(|f| present(f)) {
+        return None;
+    }
+    Some(format!(
+        "At least one of [{}] is required",
+        fields.join(", ")
+    ))
+}
+
 /// Axum extractor rejection prefixes, stripped before classifying a diagnostic.
 pub const EXTRACTOR_PREFIXES: [&str; 6] = [
     "Failed to deserialize the JSON body into the target type: ",

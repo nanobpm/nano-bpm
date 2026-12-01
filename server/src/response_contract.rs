@@ -260,29 +260,76 @@ fn load_contract() -> Contract {
 
 /// The first `LongKey` path parameter of the operation `method path` resolves
 /// to whose value is not a Java `long`, as `(name, value)`. Camunda converts
-/// these before the handler runs and answers `400 Bad Request` (#2102). The
-/// operation is the route template with the most literal segments matching
-/// `path` (so `/process-instances/search` never matches `{processInstanceKey}`).
+/// these before the handler runs and answers `400 Bad Request` (#2102).
+///
+/// Routing mirrors the router: the path template with the most literal
+/// segments matching `path` is chosen across **all** methods first (so
+/// `/process-instances/search` never matches `{processInstanceKey}`, whatever
+/// the method — an unsupported method then reaches the 405 fallback), a
+/// parameter never matches an empty segment (a missing key reaches the 404
+/// fallback), and the value checked is the percent-decoded one the handler
+/// would receive (`%31%32%33` is the valid key `123`).
 pub(crate) fn invalid_long_key_param(method: &str, path: &str) -> Option<(String, String)> {
     let segments: Vec<&str> = path.split('/').collect();
+    let matches = |r: &&KeyRoute| {
+        r.segments.len() == segments.len()
+            && r.segments
+                .iter()
+                .zip(&segments)
+                .all(|(t, s)| match t.as_deref() {
+                    Some(lit) => lit == *s,
+                    None => !s.is_empty(),
+                })
+    };
+    let specificity = |r: &KeyRoute| r.segments.iter().filter(|t| t.is_some()).count();
+    let best = contract()
+        .key_routes
+        .iter()
+        .filter(matches)
+        .map(specificity)
+        .max()?;
     let route = contract()
         .key_routes
         .iter()
-        .filter(|r| r.method == method && r.segments.len() == segments.len())
-        .filter(|r| {
-            r.segments
-                .iter()
-                .zip(&segments)
-                .all(|(t, s)| t.as_deref().is_none_or(|lit| lit == *s))
-        })
-        .max_by_key(|r| r.segments.iter().filter(|t| t.is_some()).count())?;
+        .filter(matches)
+        .find(|r| specificity(r) == best && r.method == method)?;
     route.long_keys.iter().find_map(|(index, name)| {
-        let value = segments.get(*index)?;
-        value
-            .parse::<i64>()
-            .is_err()
-            .then(|| (name.clone(), (*value).to_string()))
+        let value = percent_decode(segments.get(*index)?);
+        value.parse::<i64>().is_err().then(|| (name.clone(), value))
     })
+}
+
+/// Percent-decode one path segment as the router does for path parameters.
+/// Invalid escapes are kept verbatim; non-UTF-8 output is decoded lossily
+/// (it can never parse as a key either way).
+fn percent_decode(segment: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = segment.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let decoded = (bytes[i] == b'%')
+            .then(|| Some(hex(*bytes.get(i + 1)?)? * 16 + hex(*bytes.get(i + 2)?)?))
+            .flatten();
+        match decoded {
+            Some(b) => {
+                out.push(b);
+                i += 3;
+            }
+            None => {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `/v2/foo/{barKey}` -> `/v2/foo/{}` so route lookup is independent of the
