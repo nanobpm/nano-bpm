@@ -42,10 +42,7 @@ pub(crate) fn publish_decision(
 }
 
 /// Whether a deferred start whose message expires at `deadline` is still
-/// live at `now`. The lock-release collector applies this lazily to each
-/// queued deadline in turn, stopping at the first live one, so it never
-/// copies the backlog; [`next_live_deferred`] is the slice form of the same
-/// scan, used by the tests and proofs.
+/// live at `now`.
 pub(crate) fn deferred_is_live(deadline: u64, now: u64) -> bool {
     deadline > now
 }
@@ -58,19 +55,22 @@ pub(crate) fn deferred_is_startable(deadline: u64, now: u64, suspended: bool) ->
 }
 
 /// On a lock release: the index of the first deferred start (in publish
-/// order) whose message is still live at `now` (`deadline > now`), or `None`
-/// when every deferred start has expired. Every entry before the returned
-/// index (all of them on `None`) has expired and is dropped.
-#[cfg(any(test, kani))]
-pub(crate) fn next_live_deferred(deadlines: &[u64], now: u64) -> Option<usize> {
-    let mut i = 0;
-    while i < deadlines.len() {
-        if let Some(&deadline) = deadlines.get(i) {
-            if deferred_is_live(deadline, now) {
-                return Some(i);
-            }
+/// order) that is startable at `now` (see [`deferred_is_startable`]), or
+/// `None` when none is. `entries` yields `(deadline, suspended)` per deferred
+/// start. Every entry before the returned index (all of them on `None`) is
+/// dropped. This is the single selection kernel: the lock-release collector
+/// in `engine/mod.rs` feeds it the queue lazily (no copy of the backlog), and
+/// the tests and the Kani harness feed it a slice.
+pub(crate) fn next_startable_deferred<I>(entries: I, now: u64) -> Option<usize>
+where
+    I: IntoIterator<Item = (u64, bool)>,
+{
+    let mut i: usize = 0;
+    for (deadline, suspended) in entries {
+        if deferred_is_startable(deadline, now, suspended) {
+            return Some(i);
         }
-        i += 1;
+        i = i.saturating_add(1);
     }
     None
 }
@@ -109,23 +109,35 @@ mod tests {
         }
     }
 
-    /// Exhaustive over every deadline vector of length ≤ 4 drawn from
-    /// {0, 5, 10} at now ∈ {0, 5, 10}, against a closed-form oracle.
+    /// Exhaustive over every (deadline, suspended) vector of length ≤ 4 with
+    /// deadlines from {0, 5, 10} at now ∈ {0, 5, 10}, against a closed-form
+    /// oracle — covering both expired and suspended entries.
     #[test]
-    fn next_live_deferred_is_first_live() {
-        let values = [0u64, 5, 10];
+    fn next_startable_deferred_is_first_startable() {
+        let values = [
+            (0u64, false),
+            (5, false),
+            (10, false),
+            (10, true),
+            (0, true),
+        ];
+        let n = values.len();
         for len in 0..=4usize {
-            let combos = 3usize.pow(len as u32);
+            let combos = n.pow(len as u32);
             for c in 0..combos {
                 let mut v = Vec::new();
                 let mut x = c;
                 for _ in 0..len {
-                    v.push(values[x % 3]);
-                    x /= 3;
+                    v.push(values[x % n]);
+                    x /= n;
                 }
-                for now in values {
-                    let oracle = v.iter().position(|&d| d > now);
-                    assert_eq!(next_live_deferred(&v, now), oracle, "{v:?} now={now}");
+                for now in [0u64, 5, 10] {
+                    let oracle = v.iter().position(|&(d, s)| !s && d > now);
+                    assert_eq!(
+                        next_startable_deferred(v.iter().copied(), now),
+                        oracle,
+                        "{v:?} now={now}"
+                    );
                 }
             }
         }
@@ -152,31 +164,40 @@ mod kani_proofs {
         assert!((d == PublishDecision::Drop) == (!empty && held && ttl == 0));
     }
 
-    /// The release scan is total and returns the first live deferred start.
+    /// The release scan is total and returns the first startable (live and
+    /// not suspended) deferred start.
     #[kani::proof]
     #[kani::unwind(4)]
-    fn message_start_next_live_deferred_is_first_live() {
+    fn message_start_next_startable_deferred_is_first_startable() {
         let deadlines: [u64; 3] = kani::any();
+        let suspended: [bool; 3] = kani::any();
         let len: usize = kani::any();
         kani::assume(len <= 3);
         let now: u64 = kani::any();
-        let slice = &deadlines[..len];
-        let r = next_live_deferred(slice, now);
+        let entries = [
+            (deadlines[0], suspended[0]),
+            (deadlines[1], suspended[1]),
+            (deadlines[2], suspended[2]),
+        ];
+        let slice = &entries[..len];
+        let r = next_startable_deferred(slice.iter().copied(), now);
         kani::cover!(r == Some(1));
+        kani::cover!(r == Some(1) && slice[0].0 > now && slice[0].1);
+        let ok = |j: usize| !slice[j].1 && slice[j].0 > now;
         match r {
             Some(i) => {
                 assert!(i < len);
-                assert!(slice[i] > now);
+                assert!(ok(i));
                 let mut j = 0;
                 while j < i {
-                    assert!(slice[j] <= now);
+                    assert!(!ok(j));
                     j += 1;
                 }
             }
             None => {
                 let mut j = 0;
                 while j < len {
-                    assert!(slice[j] <= now);
+                    assert!(!ok(j));
                     j += 1;
                 }
             }

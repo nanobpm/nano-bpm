@@ -2245,7 +2245,7 @@ impl Engine {
     }
 
     /// The collector for one released lock: gathers the deferred queue's
-    /// deadlines lazily, asks [`message_start_lock::deferred_is_live`] which entry
+    /// deadlines lazily, asks [`message_start_lock::next_startable_deferred`] which entry
     /// starts, drops the expired ones before it and starts that one under a
     /// fresh lock.
     fn start_next_deferred_message_start(
@@ -2283,13 +2283,12 @@ impl Engine {
         // a suspended definition starts no instance either.
         let now = self.now;
         let suspended = &self.state.suspended_process_definitions;
-        let next = deferred.iter().position(|d| {
-            message_start_lock::deferred_is_startable(
-                d.deadline,
-                now,
-                suspended.contains(&d.process_definition_key),
-            )
-        });
+        let next = message_start_lock::next_startable_deferred(
+            deferred
+                .iter()
+                .map(|d| (d.deadline, suspended.contains(&d.process_definition_key))),
+            now,
+        );
         let drop_until = next.unwrap_or(deferred.len());
         let removed: Vec<Key> = deferred
             .iter()
