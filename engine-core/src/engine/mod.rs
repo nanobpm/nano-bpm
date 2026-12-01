@@ -39,6 +39,7 @@ pub(crate) mod message_start_lock;
 mod mi_start;
 mod migration;
 mod modify;
+mod publication_decision;
 mod resolve;
 mod start_message_guard;
 mod step_guard;
@@ -5534,81 +5535,91 @@ impl Engine {
                 let buffers_here =
                     self.subscription_partition(&correlation_key) == self.partition_id;
                 let time_to_live = time_to_live.unwrap_or(0);
-                if buffers_here {
-                    if let Some(id) = message_id.as_deref() {
-                        // Zeebe `MessagePublishProcessor`: a messageId still
-                        // buffered for the same name + correlation key is
-                        // ALREADY_EXISTS. An expired-but-unswept message no
-                        // longer counts.
-                        // Indexed lookup, not a buffer scan: O(log n) per publish.
-                        if let Some(existing) = self.state.live_buffered_message_by_id(
-                            &message_name,
-                            &correlation_key,
-                            id,
-                            now,
-                        ) {
-                            // A retry must repeat the original publication
-                            // (#1943): one that changes the payload or the
-                            // TTL is a conflicting publication, rejected
-                            // without resuming any delivery.
-                            if let Some(field) = buffered_retry_mismatch(
-                                &existing.variables,
-                                existing.time_to_live,
-                                existing.business_id.as_deref(),
-                                &variables,
-                                time_to_live,
-                                business_id.as_deref(),
-                            ) {
-                                return Err(EngineError::MessageRetryMismatch {
-                                    message_name,
-                                    correlation_key,
-                                    message_id: id.to_string(),
-                                    field: field.to_string(),
-                                });
-                            }
-                            return Err(EngineError::MessageAlreadyExists {
-                                message_name,
-                                correlation_key,
-                                message_id: id.to_string(),
-                                message_key: existing.key,
-                                // The original publication's remaining window:
-                                // a resumed delivery must never outlive it
-                                // (#1943 review).
-                                remaining_ttl: existing.deadline.saturating_sub(now),
-                                deadline: Some(existing.deadline),
-                            });
-                        }
+                // Collector (#2213): gather the durable facts, then let the
+                // pure kernel `publication_decision` decide. Zeebe
+                // `MessagePublishProcessor`: a messageId still buffered for
+                // the same name + correlation key is ALREADY_EXISTS (an
+                // expired-but-unswept message no longer counts; indexed
+                // lookup, O(log n)). A retry must repeat the original
+                // publication (#1943): one changing the payload or the TTL is
+                // a conflicting publication. Only the partition owning
+                // `hash(correlation_key)` buffers (and so deduplicates); the
+                // partition-0 copy of a buffered publication with a
+                // `message_id` is delivered at most once per publication key,
+                // whatever TTL the retry carries (only CREATING a record needs
+                // a positive TTL), and an expired delivery (the buffering
+                // partition's absolute deadline) never correlates or starts an
+                // instance, however late it arrives (#1943 review).
+                let existing = match (buffers_here, message_id.as_deref()) {
+                    (true, Some(id)) => self
+                        .state
+                        .live_buffered_message_by_id(&message_name, &correlation_key, id, now)
+                        .map(|m| {
+                            (
+                                m.key,
+                                m.deadline,
+                                m.variables == variables,
+                                m.time_to_live,
+                                m.business_id.as_deref() == business_id.as_deref(),
+                            )
+                        }),
+                    _ => None,
+                };
+                let recorded_deadline = match (buffers_here, message_id.is_some(), message_key) {
+                    (false, true, Some(key)) => self.state.message_delivery_deadline(key, now),
+                    _ => None,
+                };
+                let (variables_equal, original_ttl, business_id_equal) = existing
+                    .map(|(_, _, v, t, b)| (v, t, b))
+                    .unwrap_or((true, 0, true));
+                let decision = publication_decision::publication_decision(
+                    publication_decision::PublicationFacts {
+                        buffers_here,
+                        message_id_present: message_id.is_some(),
+                        message_key_present: message_key.is_some(),
+                        retry_ttl_positive: time_to_live > 0,
+                        buffered_existing: existing.is_some(),
+                        variables_equal,
+                        original_ttl_zero: original_ttl == 0,
+                        ttl_equal: original_ttl == time_to_live,
+                        business_id_equal,
+                        delivery_expired: delivery_expired(deadline, now),
+                        delivery_recorded: recorded_deadline.is_some(),
+                    },
+                );
+                use publication_decision::PublicationDecision as D;
+                let id = message_id.clone().unwrap_or_default();
+                let mismatch = |field: &str| EngineError::MessageRetryMismatch {
+                    message_name: message_name.clone(),
+                    correlation_key: correlation_key.clone(),
+                    message_id: id.clone(),
+                    field: field.to_string(),
+                };
+                let records_delivery = match decision {
+                    D::RejectVariablesMismatch => return Err(mismatch("variables")),
+                    D::RejectTimeToLiveMismatch => return Err(mismatch("timeToLive")),
+                    D::RejectBusinessIdMismatch => return Err(mismatch("businessId")),
+                    D::RejectBuffered | D::RejectDelivered => {
+                        let (key, dl) = match (existing, message_key, recorded_deadline) {
+                            (Some((key, dl, ..)), _, _) => (key, dl),
+                            (None, Some(key), Some(dl)) => (key, dl),
+                            _ => return Err(mismatch("messageId")),
+                        };
+                        return Err(EngineError::MessageAlreadyExists {
+                            message_name,
+                            correlation_key,
+                            message_id: id,
+                            message_key: key,
+                            // The original publication's remaining window: a
+                            // resumed delivery must never outlive it.
+                            remaining_ttl: dl.saturating_sub(now),
+                            deadline: Some(dl),
+                        });
                     }
-                }
-                // The partition-0 copy of a buffered publication with a
-                // `message_id` (#1943): delivered at most once per publication
-                // key, so a host retry re-sending it is ALREADY_EXISTS. The
-                // existing record is checked whatever TTL the retry carries
-                // (#1943 review): only CREATING a record needs a positive TTL.
-                // A delivery carrying the buffering partition's absolute
-                // deadline (#1943 review) is checked against it HERE, at the
-                // point of correlation / instance start: an expired
-                // publication never correlates or starts an instance, however
-                // late (delayed, retried) the delivery arrives.
-                if !buffers_here && delivery_expired(deadline, now) {
-                    return Ok((log, queue));
-                }
-                let delivery_keyed = !buffers_here && message_id.is_some() && message_key.is_some();
-                let records_delivery = delivery_keyed && time_to_live > 0;
-                if delivery_keyed {
-                    if let (Some(key), Some(id)) = (message_key, message_id.as_deref()) {
-                        if let Some(deadline) = self.state.message_delivery_deadline(key, now) {
-                            return Err(EngineError::MessageAlreadyExists {
-                                message_name,
-                                correlation_key,
-                                message_id: id.to_string(),
-                                message_key: key,
-                                remaining_ttl: deadline.saturating_sub(now),
-                                deadline: Some(deadline),
-                            });
-                        }
-                    }
-                }
+                    D::SkipExpired => return Ok((log, queue)),
+                    D::Publish => false,
+                    D::PublishRecordingDelivery => true,
+                };
                 // Always record a message key (Zeebe records every published
                 // message); it is returned to the host and, carried on the
                 // MessagePublished event, restores the key generator on replay.
@@ -21752,36 +21763,6 @@ pub fn message_retry_mismatch_field(message: &str) -> Option<&str> {
     let rest = message.strip_prefix(MESSAGE_RETRY_MISMATCH_MARKER)?;
     let (_, field) = rest.rsplit_once(MESSAGE_RETRY_MISMATCH_FIELD)?;
     Some(field)
-}
-
-/// Which field of a `message_id` retry differs from the still-buffered original
-/// (#1943), or `None` when it repeats it. A stored TTL of `0` is a legacy record
-/// whose TTL is unknown, so only the payload is compared.
-///
-/// The business id is compared only on a record that knows its TTL: both
-/// fields were introduced together, so a legacy record (TTL `0`) cannot tell an
-/// absent business id from an unrecorded one.
-fn buffered_retry_mismatch(
-    original_variables: &BTreeMap<String, Value>,
-    original_ttl: u64,
-    original_business_id: Option<&str>,
-    retry_variables: &BTreeMap<String, Value>,
-    retry_ttl: u64,
-    retry_business_id: Option<&str>,
-) -> Option<&'static str> {
-    if original_variables != retry_variables {
-        return Some("variables");
-    }
-    if original_ttl == 0 {
-        return None;
-    }
-    if original_ttl != retry_ttl {
-        return Some("timeToLive");
-    }
-    if original_business_id != retry_business_id {
-        return Some("businessId");
-    }
-    None
 }
 
 /// Errors returned by [`Engine::apply_command`].
