@@ -92,8 +92,11 @@ fn mixed_ttl_buffered_messages_expire_by_deadline_index() {
             assert_indexes_exact(&engine);
             let replayed = Engine::replay(log.clone());
             assert_eq!(replayed.state(), engine.state(), "replay at sweep {sweep}");
-            let restored = Engine::from_snapshot(engine.snapshot());
-            assert_eq!(restored.state(), engine.state(), "restore at sweep {sweep}");
+            #[cfg(feature = "serde")]
+            {
+                let restored = Engine::from_snapshot(engine.snapshot());
+                assert_eq!(restored.state(), engine.state(), "restore at sweep {sweep}");
+            }
         }
     }
     assert_eq!(remaining, 0);
@@ -172,8 +175,11 @@ fn mixed_ttl_deferred_starts_expire_from_the_middle_of_the_queue() {
             assert_indexes_exact(&engine);
             let replayed = Engine::replay(log.clone());
             assert_eq!(replayed.state(), engine.state(), "replay at sweep {sweep}");
-            let restored = Engine::from_snapshot(engine.snapshot());
-            assert_eq!(restored.state(), engine.state(), "restore at sweep {sweep}");
+            #[cfg(feature = "serde")]
+            {
+                let restored = Engine::from_snapshot(engine.snapshot());
+                assert_eq!(restored.state(), engine.state(), "restore at sweep {sweep}");
+            }
             #[cfg(feature = "serde")]
             {
                 // Persisted shape: the queue stays a plain JSON sequence, and a
