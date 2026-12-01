@@ -20,11 +20,18 @@
 #
 # Usage:
 #   scripts/upgrade-harness.sh old-ref FEATURE        # newest v* tag lacking FEATURE
+#                                                     # (empty: none can roll to HEAD)
 #   scripts/upgrade-harness.sh build-old OUTDIR [TAG] # build TAG's server into OUTDIR/bin
 #   scripts/upgrade-harness.sh run OUTDIR [TAG]       # build-old + run the scenarios
 #
 # OUTDIR/bin/<tag>/nanobpm-gateway-rest-server is reused when present, so CI
 # caches OUTDIR/bin keyed by the tag.
+#
+# The old tag must also be rolling-upgradable to HEAD: if it and HEAD's
+# workspace version straddle a boundary in the determinism ledger
+# (engine-core/examples/determinism/upgrade-boundaries.json, the source the
+# falcon cluster-join gate is derived from), the join gate refuses the mix. Then
+# `old-ref` prints nothing and `run` skips the scenarios with a notice (#2132).
 set -euo pipefail
 # Command substitutions ($(cmd_build_old ...)) run with errexit OFF unless this
 # is set: without it a failed build could fall through and cache a stale binary.
@@ -37,6 +44,27 @@ BIN_NAME=nanobpm-gateway-rest-server
 # needs a hand-maintained pin.
 FEATURE="${NANO_UPGRADE_FEATURE:-message-correlation-ack-v1}"
 FEATURES_SRC=server/crates/nano-falcon-protocol/src/cluster_join.rs
+# HEAD's release version (overridable for tests), checked against the ledger.
+NEW_VERSION="${NANO_UPGRADE_NEW_VERSION:-$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/server/Cargo.toml" | head -n1)}"
+
+if [ -z "$NEW_VERSION" ]; then
+  echo "::error::could not determine HEAD's release version from server/Cargo.toml" >&2
+  exit 1
+fi
+
+# Fails closed: returns 0 iff the helper explicitly reports no boundary (its
+# exit 11); on a crossing (exit 10) prints the boundary to stdout and returns
+# 10; anything else (usage, ledger/version errors, a crash, or a helper exit 0
+# from a CLI block that never ran) returns 1 (#2132).
+check_straddle() {
+  local rc=0 out
+  out=$(node "$ROOT/scripts/upgrade-boundary.mjs" straddled "$1" "$NEW_VERSION") || rc=$?
+  case "$rc" in
+    10) echo "$out"; return 10 ;;
+    11) return 0 ;;
+    *) echo "::error::upgrade-boundary check failed (exit $rc) for $1 -> v$NEW_VERSION" >&2; return 1 ;;
+  esac
+}
 
 # shellcheck source=scripts/lib-cargo-target-dir.sh
 . "$ROOT/scripts/lib-cargo-target-dir.sh"
@@ -47,6 +75,15 @@ cmd_old_ref() {
   for tag in $(git -C "$ROOT" tag --list 'v[0-9]*' --sort=-v:refname); do
     git -C "$ROOT" merge-base --is-ancestor "$tag" HEAD 2>/dev/null || continue
     if ! git -C "$ROOT" show "$tag:$FEATURES_SRC" 2>/dev/null | grep -qF "\"$feature\""; then
+      # Older tags lie further below every boundary this one straddles, so the
+      # newest feature-lacking tag is the only candidate.
+      local boundary rc=0
+      boundary=$(check_straddle "$tag") || rc=$?
+      [ "$rc" -eq 0 ] || [ "$rc" -eq 10 ] || return 1
+      if [ "$rc" -eq 10 ]; then
+        echo "::notice::newest tag lacking '$feature' is $tag, but $tag -> v$NEW_VERSION crosses upgrade boundary v$boundary (upgrade-boundaries.json); no rolling-upgradable old release, skipping" >&2
+        return 0
+      fi
       echo "$tag"
       return 0
     fi
@@ -55,9 +92,25 @@ cmd_old_ref() {
   return 1
 }
 
+# An explicitly passed tag (e.g. workflow_dispatch input) gets the same check
+# as a derived one: a straddling tag errors out here, not at the join gate.
+require_rollable() {
+  local boundary rc=0
+  boundary=$(check_straddle "$1") || rc=$?
+  case "$rc" in
+    0) ;;
+    10) echo "::error::$1 -> v$NEW_VERSION crosses upgrade boundary v$boundary (upgrade-boundaries.json); the cluster-join gate would refuse it" >&2; exit 1 ;;
+    *) exit 1 ;;
+  esac
+}
+
 cmd_build_old() {
   local out="$1" tag="${2:-}"
-  [ -n "$tag" ] || tag=$(cmd_old_ref "$FEATURE")
+  if [ -n "$tag" ]; then require_rollable "$tag"; else tag=$(cmd_old_ref "$FEATURE"); fi
+  if [ -z "$tag" ]; then
+    echo "::error::no rolling-upgradable old release for '$FEATURE'" >&2
+    return 1
+  fi
   mkdir -p "$out"
   out=$(cd "$out" && pwd -P)
   case "$out" in
@@ -96,7 +149,11 @@ cmd_build_old() {
 
 cmd_run() {
   local out="$1" tag="${2:-}"
-  [ -n "$tag" ] || tag=$(cmd_old_ref "$FEATURE")
+  if [ -n "$tag" ]; then require_rollable "$tag"; else tag=$(cmd_old_ref "$FEATURE"); fi
+  if [ -z "$tag" ]; then
+    echo "::notice::upgrade scenarios skipped: no release lacking '$FEATURE' can roll to v$NEW_VERSION" >&2
+    return 0
+  fi
   echo "old release for '$FEATURE': $tag" >&2
   local old; old=$(cmd_build_old "$out" "$tag")
   (cd "$ROOT/server" && NANO_UPGRADE_OLD_BIN="$old" NANO_UPGRADE_OLD_TAG="$tag" \
@@ -108,5 +165,5 @@ case "${1:-}" in
   old-ref) shift; cmd_old_ref "${1:-$FEATURE}" ;;
   build-old) shift; cmd_build_old "$@" ;;
   run) shift; cmd_run "$@" ;;
-  *) sed -n '2,27p' "$0"; exit 2 ;;
+  *) sed -n '2,35p' "$0"; exit 2 ;;
 esac

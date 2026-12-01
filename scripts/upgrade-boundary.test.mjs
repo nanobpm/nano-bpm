@@ -1,0 +1,200 @@
+// Tests for scripts/upgrade-boundary.mjs and the upgrade harness's old-ref
+// selection (#2132). Run: node --test scripts/upgrade-boundary.test.mjs
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
+import { LEDGER_PATH, straddledBoundary } from "./upgrade-boundary.mjs";
+
+const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const ledger = { boundaries: [{ version: "0.12.0" }, { version: "0.16.0" }] };
+
+test("straddle rule matches cluster_join (low < B <= high)", () => {
+  assert.equal(straddledBoundary(ledger, "0.13.0", "0.15.0"), null);
+  assert.equal(straddledBoundary(ledger, "0.13.0", "0.16.0"), "0.16.0");
+  assert.equal(straddledBoundary(ledger, "0.16.0", "0.16.1"), null);
+  assert.equal(straddledBoundary(ledger, "v0.11.9", "v0.17.0"), "0.12.0");
+  assert.equal(straddledBoundary(ledger, "0.17.0", "0.13.0"), "0.16.0");
+  assert.equal(straddledBoundary(ledger, "0.12.0", "0.12.0"), null);
+});
+
+test("reads the real ledger (no duplicated boundary list)", () => {
+  const real = JSON.parse(readFileSync(LEDGER_PATH, "utf8"));
+  const versions = real.boundaries.map((b) => b.version);
+  assert.ok(versions.length > 0);
+  // Lower endpoint: the preceding recorded boundary (or 0.0.0), so any valid
+  // patch/minor/major ledger addition keeps this green.
+  const sorted = [...versions].sort((x, y) => {
+    const [a, b] = [x, y].map((v) => v.split(".").map(Number));
+    return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+  });
+  const last = sorted[sorted.length - 1];
+  const prev = sorted.length > 1 ? sorted[sorted.length - 2] : "0.0.0";
+  assert.equal(straddledBoundary(real, prev, last), last);
+});
+
+test("malformed ledgers fail closed (throw, never 'no boundary')", () => {
+  for (const bad of [{}, { boundaries: null }, { boundaries: {} }, null, { boundaries: [null] }, { boundaries: [{}] }]) {
+    assert.throws(() => straddledBoundary(bad, "0.1.0", "0.2.0"));
+  }
+});
+
+test("CLI exit codes", () => {
+  const cli = resolve(root, "scripts/upgrade-boundary.mjs");
+  const hit = spawnSync("node", [cli, "straddled", "0.0.27", "0.0.28"], { encoding: "utf8" });
+  assert.equal(hit.status, 10);
+  assert.equal(hit.stdout.trim(), "0.0.28");
+  const none = spawnSync("node", [cli, "straddled", "0.0.28", "0.0.28"], { encoding: "utf8" });
+  assert.equal(none.status, 11);
+  assert.equal(none.stdout, "");
+  // Importing the module (CLI block skipped) exits 0, which is not a verdict.
+  const imp = spawnSync("node", ["-e", `import(${JSON.stringify(cli)})`], { encoding: "utf8" });
+  assert.equal(imp.status, 0, imp.stderr);
+  assert.equal(spawnSync("node", [cli, "bogus"]).status, 2);
+});
+
+test("harness derives boundaries from the ledger helper, not a local list", () => {
+  const sh = readFileSync(resolve(root, "scripts/upgrade-harness.sh"), "utf8");
+  assert.match(sh, /upgrade-boundary\.mjs" straddled/);
+  assert.doesNotMatch(sh, /0\.16\.0|0\.12\.0/);
+});
+
+test("CLI fails closed with a distinct code on errors", () => {
+  const cli = resolve(root, "scripts/upgrade-boundary.mjs");
+  assert.equal(spawnSync("node", [cli, "straddled", "0.1.0", "0.2.0", "/nonexistent/ledger.json"]).status, 3);
+  assert.equal(spawnSync("node", [cli, "straddled", "not-a-version", "0.2.0"]).status, 3);
+  assert.equal(spawnSync("node", [cli, "straddled", "0.1.0", ""]).status, 2);
+  const dir = mkdtempSync(resolve(tmpdir(), "ub-"));
+  const empty = resolve(dir, "ledger.json");
+  writeFileSync(empty, "{}");
+  assert.equal(spawnSync("node", [cli, "straddled", "0.1.0", "0.2.0", empty]).status, 3);
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test("harness fails closed on helper errors and empty NEW_VERSION", () => {
+  const sh = resolve(root, "scripts/upgrade-harness.sh");
+  const bad = spawnSync("bash", [sh, "build-old", "/tmp/unused", "v0.0.1"], {
+    env: { ...process.env, NANO_UPGRADE_NEW_VERSION: "garbage" }, encoding: "utf8",
+  });
+  assert.notEqual(bad.status, 0);
+  assert.match(bad.stderr, /upgrade-boundary check failed/);
+  const src = readFileSync(sh, "utf8");
+  assert.match(src, /could not determine HEAD's release version/);
+});
+
+test("harness rejects an explicit straddling tag", () => {
+  const sh = resolve(root, "scripts/upgrade-harness.sh");
+  const r = spawnSync("bash", [sh, "build-old", "/tmp/unused", "v0.0.27"], {
+    env: { ...process.env, NANO_UPGRADE_NEW_VERSION: "0.0.28" }, encoding: "utf8",
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /crosses upgrade boundary v0\.0\.28/);
+});
+
+// Behavioral fixture (#2132): a throwaway git repo with copies of the harness
+// scripts, a ledger with one boundary at 0.2.0, tag v0.1.0 lacking the feature
+// and tag v0.2.0 carrying it. Exercises cmd_old_ref's boundary filtering for
+// real instead of grepping its source.
+function harnessFixture() {
+  const dir = mkdtempSync(resolve(tmpdir(), "ub-repo-"));
+  const git = (...a) => execFileSync("git", ["-C", dir, ...a], { encoding: "utf8" });
+  git("init", "-q");
+  git("config", "user.email", "t@example.com");
+  git("config", "user.name", "t");
+  git("config", "commit.gpgsign", "false");
+  git("config", "tag.gpgsign", "false");
+  mkdirSync(resolve(dir, "scripts"));
+  for (const f of ["upgrade-harness.sh", "upgrade-boundary.mjs", "allowlist-version.mjs", "lib-cargo-target-dir.sh"]) {
+    copyFileSync(resolve(root, "scripts", f), resolve(dir, "scripts", f));
+  }
+  const ledgerFile = resolve(dir, "engine-core/examples/determinism/upgrade-boundaries.json");
+  mkdirSync(dirname(ledgerFile), { recursive: true });
+  writeFileSync(ledgerFile, JSON.stringify({ boundaries: [{ version: "0.2.0" }] }));
+  const feat = resolve(dir, "server/crates/nano-falcon-protocol/src/cluster_join.rs");
+  mkdirSync(dirname(feat), { recursive: true });
+  writeFileSync(feat, "const F: &[&str] = &[];\n");
+  git("add", "-A");
+  git("commit", "-qm", "old");
+  git("tag", "v0.1.0");
+  writeFileSync(feat, 'const F: &[&str] = &["feat-x"];\n');
+  git("commit", "-qam", "new");
+  git("tag", "v0.2.0");
+  const sh = resolve(dir, "scripts/upgrade-harness.sh");
+  const run = (args, newVersion) => spawnSync("bash", [sh, ...args], {
+    env: { ...process.env, NANO_UPGRADE_NEW_VERSION: newVersion, NANO_UPGRADE_FEATURE: "feat-x" },
+    encoding: "utf8",
+  });
+  return { dir, run, cleanup: () => rmSync(dir, { recursive: true, force: true }) };
+}
+
+test("old-ref returns a compatible feature-lacking tag", () => {
+  const f = harnessFixture();
+  try {
+    // v0.1.0 -> 0.1.5 crosses no boundary.
+    const r = f.run(["old-ref"], "0.1.5");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout.trim(), "v0.1.0");
+  } finally { f.cleanup(); }
+});
+
+test("old-ref yields nothing for a straddling candidate; run skips, build-old fails", () => {
+  const f = harnessFixture();
+  try {
+    // v0.1.0 -> 0.2.1 crosses the 0.2.0 boundary.
+    const r = f.run(["old-ref"], "0.2.1");
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, /crosses upgrade boundary v0\.2\.0/);
+
+    // `run` must skip before building or running anything: no server/ dir
+    // exists in the fixture, so reaching cargo would fail.
+    const run = f.run(["run", resolve(f.dir, "out")], "0.2.1");
+    assert.equal(run.status, 0, run.stderr);
+    assert.match(run.stderr, /upgrade scenarios skipped/);
+    assert.doesNotMatch(run.stderr, /old release for/);
+    assert.ok(!existsSync(resolve(f.dir, "out")));
+
+    const build = f.run(["build-old", resolve(f.dir, "out")], "0.2.1");
+    assert.notEqual(build.status, 0);
+    assert.match(build.stderr, /no rolling-upgradable old release/);
+  } finally { f.cleanup(); }
+});
+
+test("a crashing boundary helper fails closed (never reads as 'no boundary')", () => {
+  const f = harnessFixture();
+  try {
+    // Remove the helper's import so node dies with its own uncaught-error exit.
+    rmSync(resolve(f.dir, "scripts/allowlist-version.mjs"));
+    const r = f.run(["old-ref"], "0.1.5");
+    assert.notEqual(r.status, 0);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, /upgrade-boundary check failed/);
+  } finally { f.cleanup(); }
+});
+
+test("CLI runs when invoked through a symlink (no silent exit-0 no-op)", () => {
+  const dir = mkdtempSync(resolve(tmpdir(), "ub-link-"));
+  try {
+    const link = resolve(dir, "ub.mjs");
+    symlinkSync(resolve(root, "scripts/upgrade-boundary.mjs"), link);
+    const r = spawnSync("node", [link, "straddled", "0.0.27", "0.0.28"], { encoding: "utf8" });
+    assert.equal(r.status, 10, r.stderr);
+    assert.equal(r.stdout.trim(), "0.0.28");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a helper that exits 0 without a verdict (CLI skipped) fails closed", () => {
+  const f = harnessFixture();
+  try {
+    // Simulate isMain() false: the module loads but never runs its CLI block.
+    writeFileSync(resolve(f.dir, "scripts/upgrade-boundary.mjs"), "// CLI skipped\n");
+    const r = f.run(["old-ref"], "0.1.5");
+    assert.notEqual(r.status, 0);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, /upgrade-boundary check failed \(exit 0\)/);
+  } finally { f.cleanup(); }
+});
