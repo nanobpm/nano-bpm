@@ -131,7 +131,8 @@ if [ "${NANOBPMN_SPACED_PROBE:-0}" = 1 ]; then
 	cp "${ROOT}/rustfmt.toml" "${probe}/"
 	cp "${ROOT}/Makefile" "${probe}/"
 	mkdir -p "${probe}/scripts"
-	cp "${ROOT}/scripts/fmt-stub-codegen.sh" "${probe}/scripts/"
+	# Every script the fmt/fmt-check recipes invoke must exist in the probe.
+	cp "${ROOT}/scripts/fmt-stub-codegen.sh" "${ROOT}/scripts/with-fmt-stubs.sh" "${probe}/scripts/"
 	for d in engine-core server processos engine-wasm read-model; do
 		mkdir -p "${probe}/${d}"
 		cp "${ROOT}/${d}/Cargo.toml" "${probe}/${d}/"
