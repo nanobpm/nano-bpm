@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 24;
+const SCHEMA_VERSION: i64 = 25;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -98,7 +98,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -6083006342212761268;
+const SCHEMA_FINGERPRINT: i64 = 3004682065198814397;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -285,6 +285,16 @@ CREATE TABLE incidents (
     process_definition_key TEXT NOT NULL
 );
 CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+-- A ProcessDefinitionSuspensionChanged projected BEFORE its definition's
+-- ProcessDeployed (a live transition overtaking a peer's startup seed, #2177).
+-- Retained under the same position/revision guard and merged into
+-- process_definitions when the deployment lands, so it is never lost.
+CREATE TABLE pending_definition_suspensions (
+    key                 INTEGER PRIMARY KEY,
+    suspended           INTEGER NOT NULL,
+    suspension_position INTEGER NOT NULL,
+    suspension_revision INTEGER NOT NULL
+);
 CREATE TABLE user_tasks (
     business_id            TEXT,
     key                    INTEGER PRIMARY KEY,
@@ -3546,6 +3556,24 @@ impl ReadStore {
             .or_corrupt("query process_instance")
     }
 
+    /// Keys of every live instance whose derived state is `Suspended`, in one
+    /// query (the `isSuspended` user-task filter's bulk index, instead of one
+    /// point lookup per owning instance). Rows decode through `map_instance`,
+    /// so terminal-state precedence is the same single derivation.
+    pub fn suspended_process_instance_keys(&self) -> Vec<Key> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(SUSPENDED_PROCESS_INSTANCES_SQL)
+            .or_corrupt("prepare suspended process_instances");
+        let rows = stmt
+            .query_map([], map_instance)
+            .or_corrupt("query suspended process_instances");
+        rows.filter_map(Result::ok)
+            .filter(|r| r.state == ProcessInstanceState::Suspended)
+            .map(|r| r.key)
+            .collect()
+    }
+
     /// Look up a process instance, distinguishing absence from a failed read.
     ///
     /// Static SQL and an ensured schema make a *prepare*/decode failure a
@@ -4223,6 +4251,12 @@ const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
 /// Point lookup of one process instance by key, shared by the live-store and
 /// archive lookups.
 const PROCESS_INSTANCE_BY_KEY_SQL: &str = concat!(process_instances_select!(), " WHERE key = ?1");
+/// Candidate suspended instances (the timestamp is necessary, `map_instance`
+/// decides with terminal-state precedence).
+const SUSPENDED_PROCESS_INSTANCES_SQL: &str = concat!(
+    process_instances_select!(),
+    " WHERE suspended_date_ms IS NOT NULL"
+);
 
 fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
     let tags_str: String = r.get(8)?;
@@ -6080,6 +6114,90 @@ fn project_message_correlation(
     Ok(())
 }
 
+/// The single guarded projection of a definition-suspension transition: a
+/// revisioned transition applies iff strictly newer than the recorded
+/// revision; a pre-revision one (revision 0) iff no revisioned transition is
+/// recorded and its position is strictly greater. With no definition row yet
+/// the transition is retained (same guard) in `pending_definition_suspensions`
+/// and merged when `ProcessDeployed` lands.
+fn project_definition_suspension(
+    tx: &rusqlite::Transaction,
+    process_definition_key: Key,
+    suspended: bool,
+    position: u64,
+    revision: u64,
+) -> rusqlite::Result<()> {
+    let args = params![
+        process_definition_key as i64,
+        suspended as i64,
+        position as i64,
+        revision as i64
+    ];
+    let exists = tx
+        .cquery_row(
+            "SELECT 1 FROM process_definitions WHERE key = ?1",
+            params![process_definition_key as i64],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if exists {
+        tx.cexecute(
+            "UPDATE process_definitions \
+             SET suspended = ?2, suspension_position = MAX(suspension_position, ?3), \
+                 suspension_revision = MAX(suspension_revision, ?4) \
+             WHERE key = ?1 AND ( \
+                 (?4 > 0 AND ?4 > suspension_revision) \
+                 OR (?4 = 0 AND suspension_revision = 0 AND ?3 > suspension_position))",
+            args,
+        )?;
+    } else {
+        tx.cexecute(
+            "INSERT INTO pending_definition_suspensions \
+                 (key, suspended, suspension_position, suspension_revision) \
+             VALUES (?1, ?2, ?3, ?4) \
+             ON CONFLICT(key) DO UPDATE SET suspended = excluded.suspended, \
+                 suspension_position = MAX(suspension_position, excluded.suspension_position), \
+                 suspension_revision = MAX(suspension_revision, excluded.suspension_revision) \
+             WHERE (excluded.suspension_revision > 0 \
+                     AND excluded.suspension_revision > suspension_revision) \
+                 OR (excluded.suspension_revision = 0 AND suspension_revision = 0 \
+                     AND excluded.suspension_position > suspension_position)",
+            args,
+        )?;
+    }
+    Ok(())
+}
+
+/// Takes (removes and returns) the transition retained for `key` before its
+/// definition was deployed.
+fn pending_definition_suspension(
+    tx: &rusqlite::Transaction,
+    key: Key,
+) -> rusqlite::Result<Option<(bool, u64, u64)>> {
+    let pending = tx
+        .cquery_row(
+            "SELECT suspended, suspension_position, suspension_revision \
+             FROM pending_definition_suspensions WHERE key = ?1",
+            params![key as i64],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)? != 0,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, i64>(2)? as u64,
+                ))
+            },
+        )
+        .optional()?;
+    if pending.is_some() {
+        tx.cexecute(
+            "DELETE FROM pending_definition_suspensions WHERE key = ?1",
+            params![key as i64],
+        )?;
+    }
+    Ok(pending)
+}
+
 fn project_event(
     tx: &rusqlite::Transaction,
     event: &Event,
@@ -6093,19 +6211,12 @@ fn project_event(
             suspended,
             revision,
         } => {
-            tx.cexecute(
-                "UPDATE process_definitions \
-                 SET suspended = ?2, suspension_position = MAX(suspension_position, ?3), \
-                     suspension_revision = MAX(suspension_revision, ?4) \
-                 WHERE key = ?1 AND ( \
-                     (?4 > 0 AND ?4 > suspension_revision) \
-                     OR (?4 = 0 AND suspension_revision = 0 AND ?3 > suspension_position))",
-                params![
-                    *process_definition_key as i64,
-                    *suspended as i64,
-                    position as i64,
-                    *revision as i64
-                ],
+            project_definition_suspension(
+                tx,
+                *process_definition_key,
+                *suspended,
+                position,
+                *revision,
             )?;
         }
         Event::ProcessDeployed {
@@ -6114,6 +6225,7 @@ fn project_event(
             process,
             ..
         } => {
+            let pending = pending_definition_suspension(tx, *process_definition_key)?;
             // Retain EVERY deployed version, keyed by processDefinitionKey (one
             // row per version), so getProcessDefinitionXML / the console diagram
             // can serve any version's verbatim BPMN — including versions that a
@@ -6151,6 +6263,15 @@ fn project_event(
                         element_type,
                         element_name
                     ],
+                )?;
+            }
+            if let Some((suspended, position, revision)) = pending {
+                project_definition_suspension(
+                    tx,
+                    *process_definition_key,
+                    suspended,
+                    position,
+                    revision,
                 )?;
             }
         }
@@ -10016,6 +10137,48 @@ mod definition_xml_tests {
                 "{order:?}"
             );
         }
+    }
+
+    /// A live transition that reaches the projection BEFORE its definition's
+    /// `ProcessDeployed` (it overtook a peer's startup seed) is retained and
+    /// merged on deployment; a stale older seed transition afterwards never
+    /// undoes it — in both directions, revisioned and legacy (#2177).
+    #[test]
+    fn suspension_before_deployment_survives_deployment_and_stale_seed() {
+        let change = |s, revision| Event::ProcessDefinitionSuspensionChanged {
+            process_definition_key: 42,
+            suspended: s,
+            revision,
+        };
+        for want in [true, false] {
+            let store = ReadStore::open(None).unwrap();
+            // The newer transition arrives first, then an older one, both
+            // before the deployment.
+            store.export(&[&change(want, 2)]).unwrap();
+            store.export(&[&change(!want, 1)]).unwrap();
+            store.export(&[&deployed_event(42, "")]).unwrap();
+            assert_eq!(
+                store.process_definition_by_key(42).unwrap().suspended,
+                want,
+                "pending suspension lost on deployment"
+            );
+            // The stale seed (older revision, or a legacy record) arrives last.
+            store.export(&[&change(!want, 1)]).unwrap();
+            store.export(&[&change(!want, 0)]).unwrap();
+            assert_eq!(
+                store.process_definition_by_key(42).unwrap().suspended,
+                want,
+                "stale seed reversed the newer suspension"
+            );
+            // A re-delivered deployment re-applies nothing stale.
+            store.export(&[&deployed_event(42, "")]).unwrap();
+            assert_eq!(store.process_definition_by_key(42).unwrap().suspended, want);
+        }
+        // Legacy (revision 0) record before deployment: retained too.
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&change(true, 0)]).unwrap();
+        store.export(&[&deployed_event(42, "")]).unwrap();
+        assert!(store.process_definition_by_key(42).unwrap().suspended);
     }
 
     #[test]

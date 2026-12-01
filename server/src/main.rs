@@ -60943,6 +60943,19 @@ mod task_result_mapping_tests {
             by_key,
             I::ProcessInstanceCreationInstructionByKey(_)
         ));
+        // A present tag must be a string and never accompanies a key: a null,
+        // numeric, boolean or object tag must not fall back to by-id / by-key
+        // and start the latest active version.
+        for body in [
+            r#"{"processDefinitionId":"p","processDefinitionVersionTag":null}"#,
+            r#"{"processDefinitionId":"p","processDefinitionVersionTag":7}"#,
+            r#"{"processDefinitionId":"p","processDefinitionVersionTag":true}"#,
+            r#"{"processDefinitionId":"p","processDefinitionVersionTag":{}}"#,
+            r#"{"processDefinitionKey":"1","processDefinitionVersionTag":null}"#,
+            r#"{"processDefinitionKey":"1","processDefinitionVersionTag":"v1"}"#,
+        ] {
+            assert!(serde_json::from_str::<I>(body).is_err(), "{body} must be rejected");
+        }
     }
 
     /// `UserTaskCorrections`, honouring the OpenAPI contract

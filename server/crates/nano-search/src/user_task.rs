@@ -197,17 +197,12 @@ impl UserTaskVariableIndex {
         let local_names = names(|g| &g.local_variables);
         let mut idx = UserTaskVariableIndex::default();
         if groups.iter().any(|g| g.is_suspended.is_some()) {
-            let mut seen = std::collections::HashSet::new();
-            for task in store.user_tasks().iter() {
-                if seen.insert(task.instance_key)
-                    && store
-                        .process_instance(task.instance_key)
-                        .as_ref()
-                        .is_some_and(instance_row_suspended)
-                {
-                    idx.suspended_instances.insert(task.instance_key);
-                }
-            }
+            // One bulk query, not a task-table rescan plus a point lookup per
+            // owning instance.
+            idx.suspended_instances = store
+                .suspended_process_instance_keys()
+                .into_iter()
+                .collect();
         }
         if root_names.is_empty() && local_names.is_empty() {
             return idx;
@@ -507,6 +502,7 @@ mod suspension_tests {
             ])
             .unwrap();
         assert!(instance_row_suspended(&store.process_instance(1).unwrap()));
+        assert_eq!(store.suspended_process_instance_keys(), vec![1]);
         store
             .export(&[&Event::ProcessInstanceTerminated { instance_key: 1 }])
             .unwrap();
@@ -516,5 +512,7 @@ mod suspension_tests {
             "precondition: date retained"
         );
         assert!(!instance_row_suspended(&row));
+        // The bulk index the `isSuspended` filter uses shares the derivation.
+        assert!(store.suspended_process_instance_keys().is_empty());
     }
 }
