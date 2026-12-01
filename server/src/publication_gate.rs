@@ -564,6 +564,102 @@ impl StalledDeliveries {
     }
 }
 
+/// Partitions a re-drive pass's deliveries into concurrent lanes (#1979).
+///
+/// `targets[i]` is delivery `i`'s destination partition and
+/// `subscriptions[i]` its subscription key (`0` = none; such a delivery is
+/// keyed by its destination alone). Returns lanes of indices into the
+/// inputs: one lane per destination partition, in first-seen order, each
+/// lane in input (publish) order. Every delivery of one subscription lands
+/// in the lane of that subscription's FIRST delivery, even when a later one
+/// (e.g. its ack to the message partition) has another destination — so
+/// running the lanes concurrently and each lane serially keeps at most one
+/// delivery per subscription in flight and preserves its order.
+///
+/// A pure, total kernel (plain slices, indexed loops, no maps, no panics):
+/// the same inputs always yield the same lanes, so the lane assignment is
+/// deterministic across passes, restarts and replays.
+pub(crate) fn redrive_lanes(targets: &[u64], subscriptions: &[u64]) -> Vec<Vec<usize>> {
+    let n = if targets.len() < subscriptions.len() {
+        targets.len()
+    } else {
+        subscriptions.len()
+    };
+    let mut lane_targets: Vec<u64> = Vec::new();
+    let mut lanes: Vec<Vec<usize>> = Vec::new();
+    // (subscription key, lane) for every subscription seen so far.
+    let mut owner: Vec<(u64, usize)> = Vec::new();
+    let mut i = 0;
+    while i < n {
+        let (target, subscription) = (targets[i], subscriptions[i]);
+        let mut lane = None;
+        if subscription != 0 {
+            let mut j = 0;
+            while j < owner.len() {
+                if owner[j].0 == subscription {
+                    lane = Some(owner[j].1);
+                    break;
+                }
+                j += 1;
+            }
+        }
+        if lane.is_none() {
+            let mut j = 0;
+            while j < lane_targets.len() {
+                if lane_targets[j] == target {
+                    lane = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+        }
+        let lane = match lane {
+            Some(l) => l,
+            None => {
+                lane_targets.push(target);
+                lanes.push(Vec::new());
+                lanes.len() - 1
+            }
+        };
+        if subscription != 0 && !owner.iter().any(|(s, _)| *s == subscription) {
+            owner.push((subscription, lane));
+        }
+        if let Some(l) = lanes.get_mut(lane) {
+            l.push(i);
+        }
+        i += 1;
+    }
+    lanes
+}
+
+/// Drains `lanes` concurrently — each lane serially, in order — through
+/// `drive`, returning once every lane is drained (#1979). A backlog over
+/// several destination partitions so takes as long as its slowest lane, not
+/// the sum of all of them.
+pub(crate) async fn drain_lanes<T, F, Fut>(lanes: Vec<Vec<T>>, drive: F)
+where
+    T: Send + 'static,
+    F: Fn(T) -> Fut + Clone + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let handles: Vec<_> = lanes
+        .into_iter()
+        .map(|lane| {
+            let drive = drive.clone();
+            tokio::spawn(async move {
+                for item in lane {
+                    drive(item).await;
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        if let Err(e) = handle.await {
+            tracing::warn!("buffered-delivery re-drive lane failed: {e}");
+        }
+    }
+}
+
 impl Drop for PendingOpens {
     fn drop(&mut self) {
         let mut pending = self.gate.lock();
@@ -604,6 +700,114 @@ mod tests {
         assert!(stalled.due(vec![resuming.clone()]).is_empty());
         assert_eq!(stalled.due(vec![resuming.clone()]), vec![resuming]);
         assert!(stalled.due(Vec::new()).is_empty());
+    }
+
+    fn lanes(t: &[u64], s: &[u64]) -> Vec<Vec<usize>> {
+        redrive_lanes(t, s)
+    }
+
+    /// #1979: one lane per destination, publish order kept within a lane.
+    #[test]
+    fn redrive_lanes_split_by_destination_in_order() {
+        assert_eq!(
+            lanes(&[1, 2, 1, 3, 2], &[10, 20, 11, 30, 21]),
+            vec![vec![0, 2], vec![1, 4], vec![3]]
+        );
+        assert!(lanes(&[], &[]).is_empty());
+    }
+
+    /// #1979: every delivery of one subscription stays in one lane (at most
+    /// one in flight), even when its ack targets another partition.
+    #[test]
+    fn redrive_lanes_keep_a_subscription_in_one_lane() {
+        assert_eq!(
+            lanes(&[1, 2, 0, 2], &[7, 8, 7, 0]),
+            vec![vec![0, 2], vec![1, 3]]
+        );
+        // Mismatched lengths are total: the extra tail is ignored.
+        assert_eq!(lanes(&[1, 1, 1], &[5]), vec![vec![0]]);
+    }
+
+    /// #1979: exhaustive over small inputs — every index exactly once, a
+    /// subscription in a single lane, input order within lanes, and the
+    /// same lanes on every evaluation (deterministic replay).
+    #[test]
+    fn redrive_lanes_properties_exhaustive() {
+        let vals = [0u64, 1, 2];
+        for len in 0..=4usize {
+            let total = 9usize.pow(len as u32);
+            for code in 0..total {
+                let mut c = code;
+                let (mut t, mut s) = (Vec::new(), Vec::new());
+                for _ in 0..len {
+                    t.push(vals[c % 3]);
+                    s.push(vals[(c / 3) % 3]);
+                    c /= 9;
+                }
+                let l = lanes(&t, &s);
+                assert_eq!(l, lanes(&t, &s));
+                let mut seen: Vec<usize> = l.iter().flatten().copied().collect();
+                for lane in &l {
+                    assert!(lane.windows(2).all(|w| w[0] < w[1]));
+                }
+                seen.sort_unstable();
+                assert_eq!(seen, (0..len).collect::<Vec<_>>());
+                for sub in [1u64, 2] {
+                    let owning = l
+                        .iter()
+                        .filter(|lane| lane.iter().any(|&i| s[i] == sub))
+                        .count();
+                    assert!(owning <= 1, "{t:?} {s:?}");
+                }
+            }
+        }
+    }
+
+    /// #1979: a backlog over several destination partitions drains in about
+    /// one lane's time, not the sum, with each lane still serial and ordered.
+    #[tokio::test]
+    async fn redrive_backlog_drains_destinations_concurrently() {
+        let per = Duration::from_millis(50);
+        let (partitions, depth) = (4u64, 3u64);
+        let mut t = Vec::new();
+        let mut s = Vec::new();
+        for i in 0..depth {
+            for p in 0..partitions {
+                t.push(p);
+                s.push(100 * p + i + 1);
+            }
+        }
+        let lanes: Vec<Vec<(u64, u64)>> = redrive_lanes(&t, &s)
+            .into_iter()
+            .map(|lane| lane.into_iter().map(|i| (t[i], s[i])).collect())
+            .collect();
+        assert_eq!(lanes.len(), partitions as usize);
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let started = std::time::Instant::now();
+        let (log2, fl) = (log.clone(), in_flight.clone());
+        drain_lanes(lanes, move |(p, sub): (u64, u64)| {
+            let (log, fl) = (log2.clone(), fl.clone());
+            async move {
+                assert!(fl.lock().unwrap().insert(p), "two in flight on one lane");
+                tokio::time::sleep(per).await;
+                fl.lock().unwrap().remove(&p);
+                log.lock().unwrap().push((p, sub));
+            }
+        })
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < per * (depth as u32) * 2,
+            "drain took {elapsed:?}, expected ~{:?}",
+            per * depth as u32
+        );
+        let log = log.lock().unwrap();
+        assert_eq!(log.len(), (partitions * depth) as usize);
+        for p in 0..partitions {
+            let order: Vec<u64> = log.iter().filter(|(q, _)| *q == p).map(|e| e.1).collect();
+            assert_eq!(order, (1..=depth).map(|i| 100 * p + i).collect::<Vec<_>>());
+        }
     }
 
     fn opening(name: &str, key: &str) -> Event {
