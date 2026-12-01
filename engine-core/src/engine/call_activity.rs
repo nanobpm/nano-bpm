@@ -146,12 +146,7 @@ impl Engine {
     /// safety net releases the parent through the same resident lookup.
     pub(super) fn has_live_resident_child(&self, instance_key: Key) -> bool {
         // #2118: a retained, unconsumed release keeps its parent resident.
-        if self
-            .state
-            .pending_call_releases
-            .values()
-            .any(|r| r.parent_instance_key == instance_key)
-        {
+        if self.state.has_pending_call_release_for_parent(instance_key) {
             return true;
         }
         self.has_live_or_awaiting_resident_child(instance_key)

@@ -203,7 +203,7 @@ pub fn apply(state: &mut State, event: &Event) {
             child_instance_key,
             variables,
         } => {
-            state.pending_call_releases.insert(
+            state.insert_pending_call_release(
                 *call_element_instance_key,
                 crate::state::PendingCallRelease {
                     parent_instance_key: *instance_key,
@@ -222,9 +222,7 @@ pub fn apply(state: &mut State, event: &Event) {
                 .get(call_element_instance_key)
                 .is_some_and(|r| r.parent_instance_key == *instance_key)
             {
-                state
-                    .pending_call_releases
-                    .remove(call_element_instance_key);
+                state.remove_pending_call_release(*call_element_instance_key);
             }
         }
     }
