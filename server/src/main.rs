@@ -34395,6 +34395,8 @@ fn ensure_data_dir(dir: &Path) -> Result<(), String> {
 mod clustered_startup_tests {
     use super::*;
 
+    mod signal_broadcast_rf3;
+
     // Generous poll budget for cluster-test *preconditions* that gate on
     // background raft replication shipping a leader-durable create to a
     // learner replica engine. Each loop breaks the instant the state arrives,
