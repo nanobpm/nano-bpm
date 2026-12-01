@@ -5223,6 +5223,8 @@ mod read_channel_tests {
                 "external-agent-routing",
                 r#"{"route":"senior:rebase"}"#,
                 None,
+                None,
+                None,
             )
             .unwrap();
             let jobs = parse(
