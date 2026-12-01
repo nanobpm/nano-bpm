@@ -12345,95 +12345,161 @@ impl ServerImpl {
         }
         if buffering.requires_peer_support() && self.peers.has_peers() {
             let topology = self.engine.topology();
+            // The writers this publication may address for each target. A
+            // gateway hosting a replica of the partition knows its elected
+            // leader; a NON-replica gateway does not, and the static-owner
+            // fallback may be a dead former leader, so it is resolved through
+            // the partition's replica set instead (#2220, as
+            // `route_forward_candidate` does for routed commands).
+            let hash_candidates = self.preflight_writer_candidates(hash_partition);
+            let zero_candidates = if hash_partition != 0 {
+                self.preflight_writer_candidates(0)
+            } else {
+                Vec::new()
+            };
             // Every writer this publication needs (the hash partition and
             // partition 0) must be able to buffer it BEFORE anything applies:
             // an unsupported partition-0 writer would otherwise be skipped
             // after the hash partition buffered, answering 200 while the
-            // message-start subscriptions never see it (#1943 review).
-            let mut writers = vec![self.partition_write_node(hash_partition)];
-            if hash_partition != 0 {
-                writers.push(self.partition_write_node(0));
-            }
-            let mut links = std::collections::BTreeMap::new();
-            for &w in &writers {
-                if w == topology.node_id || links.contains_key(&w) {
-                    continue;
+            // message-start subscriptions never see it (#1943 review). On a
+            // non-replica gateway every REACHABLE replica of partition 0 must
+            // support buffering (any may be its leader), and at least one must
+            // be reachable.
+            if !zero_candidates.is_empty() && zero_candidates[0] != topology.node_id {
+                let resolved = zero_candidates.len() == 1;
+                let mut reachable = 0usize;
+                for &w in &zero_candidates {
+                    let link = match self.peers.link(w).await {
+                        Ok(link) => link,
+                        Err(e) if !resolved => {
+                            tracing::warn!(
+                                "message buffering pre-flight: partition 0 replica {w} \
+                                 unreachable: {e}"
+                            );
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "message buffering pre-flight: node {w} unreachable: {e}"
+                            );
+                            return Err(CorrelateError::SubscriptionOpenPending);
+                        }
+                    };
+                    if !link.supports(
+                        nano_falcon_protocol::cluster_join::FEATURE_PEER_PUBLISH_BUFFERING,
+                    ) {
+                        tracing::warn!(
+                            "message buffering pre-flight: node {w} does not support message \
+                             buffering; not applying a buffered publication anywhere"
+                        );
+                        return Err(CorrelateError::SubscriptionOpenPending);
+                    }
+                    reachable += 1;
                 }
-                let link = self.peers.link(w).await.map_err(|e| {
-                    tracing::warn!("message buffering pre-flight: node {w} unreachable: {e}");
-                    CorrelateError::SubscriptionOpenPending
-                })?;
-                if !link
-                    .supports(nano_falcon_protocol::cluster_join::FEATURE_PEER_PUBLISH_BUFFERING)
-                {
+                if reachable == 0 {
                     tracing::warn!(
-                        "message buffering pre-flight: node {w} does not support message \
-                         buffering; not applying a buffered publication anywhere"
+                        "message buffering pre-flight: no replica of partition 0 reachable"
                     );
                     return Err(CorrelateError::SubscriptionOpenPending);
                 }
-                links.insert(w, link);
             }
-            let node = writers[0];
-            if let Some(link) = links.get(&node) {
-                let res = link
-                    .publish_message(
-                        name.clone(),
-                        correlation_key.clone(),
-                        variables.clone(),
-                        business_id.clone(),
-                        Some(vec![hash_partition]),
-                        operation_reference,
-                        None,
-                        buffering.time_to_live,
-                        buffering.message_id.clone(),
-                        buffering.deadline,
-                    )
-                    .await
-                    .map_err(|e| {
-                        tracing::warn!("message dedup pre-flight to node {node} failed: {e}");
-                        CorrelateError::SubscriptionOpenPending
-                    })?;
-                let body = res.body.as_ref();
-                if res.status == 409
-                    && let Some(error) = buffering.already_exists(
-                        &name,
-                        &correlation_key,
-                        body.and_then(|b| b.as_str()).unwrap_or_default(),
-                    )
-                {
-                    let EngineError::MessageAlreadyExists {
-                        message_key,
-                        remaining_ttl,
-                        deadline,
-                        ..
-                    } = error
-                    else {
-                        // A changed-payload/TTL retry: 409, never resumed.
-                        return Err(CorrelateError::Engine(error));
+            if hash_candidates.first() != Some(&topology.node_id) {
+                // Try each candidate hash writer in turn. Only a CONFIRMED
+                // non-delivery (a failed dial, or a 200 carrying neither key nor
+                // instance — a non-leader no-op) moves on to the next replica; an
+                // ambiguous outcome (send failure, unexpected status) fails
+                // closed, since the target may have committed.
+                let mut applied = false;
+                for &node in &hash_candidates {
+                    let link = match self.peers.link(node).await {
+                        Ok(link) => link,
+                        Err(e) => {
+                            tracing::warn!(
+                                "message buffering pre-flight: node {node} unreachable: {e}"
+                            );
+                            continue;
+                        }
                     };
-                    pre_key = Some(resume_or_reject(message_key, remaining_ttl, deadline)?);
-                    resume_remaining = Some((remaining_ttl, deadline));
-                    completed.insert(hash_partition);
-                } else {
+                    if !link.supports(
+                        nano_falcon_protocol::cluster_join::FEATURE_PEER_PUBLISH_BUFFERING,
+                    ) {
+                        tracing::warn!(
+                            "message buffering pre-flight: node {node} does not support message \
+                             buffering; not applying a buffered publication anywhere"
+                        );
+                        return Err(CorrelateError::SubscriptionOpenPending);
+                    }
+                    let res = link
+                        .publish_message(
+                            name.clone(),
+                            correlation_key.clone(),
+                            variables.clone(),
+                            business_id.clone(),
+                            Some(vec![hash_partition]),
+                            operation_reference,
+                            None,
+                            buffering.time_to_live,
+                            buffering.message_id.clone(),
+                            buffering.deadline,
+                        )
+                        .await
+                        .map_err(|e| {
+                            tracing::warn!("message dedup pre-flight to node {node} failed: {e}");
+                            CorrelateError::SubscriptionOpenPending
+                        })?;
+                    let body = res.body.as_ref();
+                    if res.status == 409
+                        && let Some(error) = buffering.already_exists(
+                            &name,
+                            &correlation_key,
+                            body.and_then(|b| b.as_str()).unwrap_or_default(),
+                        )
+                    {
+                        let EngineError::MessageAlreadyExists {
+                            message_key,
+                            remaining_ttl,
+                            deadline,
+                            ..
+                        } = error
+                        else {
+                            // A changed-payload/TTL retry: 409, never resumed.
+                            return Err(CorrelateError::Engine(error));
+                        };
+                        pre_key = Some(resume_or_reject(message_key, remaining_ttl, deadline)?);
+                        resume_remaining = Some((remaining_ttl, deadline));
+                        applied = true;
+                        break;
+                    }
                     let field = |k: &str| {
                         body.and_then(|b| b.get(k))
                             .and_then(|v| v.as_str())
                             .and_then(|s| s.parse::<u64>().ok())
                     };
-                    pre_key = field("messageKey");
-                    pre_instance = field("correlatedInstanceKey");
-                    pre_deadline = field(PEER_MESSAGE_DEADLINE_FIELD);
-                    if res.status != 200 || (pre_key.is_none() && pre_instance.is_none()) {
-                        // Not provably applied (a non-leader no-op or a failure):
-                        // fail closed with a retryable error rather than applying
-                        // partition 0 ahead of an unchecked dedup.
-                        tracing::warn!(
-                            "message dedup pre-flight to node {node}: status {}, not applied",
-                            res.status
-                        );
+                    let key = field("messageKey");
+                    let inst = field("correlatedInstanceKey");
+                    if res.status == 200 && (key.is_some() || inst.is_some()) {
+                        pre_key = key;
+                        pre_instance = inst;
+                        pre_deadline = field(PEER_MESSAGE_DEADLINE_FIELD);
+                        applied = true;
+                        break;
+                    }
+                    tracing::warn!(
+                        "message dedup pre-flight to node {node}: status {}, not applied",
+                        res.status
+                    );
+                    if res.status != 200 {
+                        // Not provably a no-op: fail closed with a retryable
+                        // error rather than applying partition 0 ahead of an
+                        // unchecked dedup.
                         return Err(CorrelateError::SubscriptionOpenPending);
                     }
+                    // A 200 with neither key nor instance: this node leads no
+                    // hash partition (a stale owner) — try the next replica.
+                    self.peers.drop_link(node).await;
+                }
+                if !applied {
+                    return Err(CorrelateError::SubscriptionOpenPending);
                 }
             } else {
                 // This node is the best-known hash writer — possibly only as
@@ -12585,7 +12651,11 @@ impl ServerImpl {
                     if completed.contains(&p) {
                         continue;
                     }
-                    let node = self.partition_write_node(p);
+                    // A non-replica gateway rotates through the replica set
+                    // across attempts, so a dead static owner is not
+                    // re-addressed forever (#2220).
+                    let node = self
+                        .route_forward_candidate(p, u32::try_from(attempt - 1).unwrap_or(u32::MAX));
                     if node == topology.node_id {
                         // This node is the best-known writer but did not apply
                         // the partition locally (a leadership gap): no peer can
@@ -13774,6 +13844,34 @@ impl ServerImpl {
         let topology = self.engine.topology();
         Self::rotate_replica(&topology.replicas_of(p), topology.node_id, attempt)
             .unwrap_or_else(|| topology.owner_of(p))
+    }
+
+    /// Every writer the buffered-publication pre-flight may address for
+    /// partition `p`, in order (#2220): the known writer when this node hosts a
+    /// replica of `p` (or Raft is off), else each OTHER member of `p`'s replica
+    /// set, since a non-replica gateway has no leadership view and the static
+    /// owner may be a dead former leader.
+    fn preflight_writer_candidates(&self, p: u64) -> Vec<u32> {
+        if !self.raft_replicated() || self.raft.get(p).is_some() {
+            return vec![self.partition_write_node(p)];
+        }
+        let topology = self.engine.topology();
+        Self::replica_candidates(
+            &topology.replicas_of(p),
+            topology.node_id,
+            topology.owner_of(p),
+        )
+    }
+
+    /// Pure kernel behind [`Self::preflight_writer_candidates`]: the replica
+    /// set minus `self_id`, or the static owner when nothing else remains.
+    fn replica_candidates(replicas: &[u32], self_id: u32, owner: u32) -> Vec<u32> {
+        let others: Vec<u32> = replicas.iter().copied().filter(|n| *n != self_id).collect();
+        if others.is_empty() {
+            vec![owner]
+        } else {
+            others
+        }
     }
 
     /// Pure rotation behind [`Self::route_forward_candidate`]: the
@@ -38267,6 +38365,93 @@ mod clustered_startup_tests {
             buffered, 0,
             "nothing may apply before every writer is ready"
         );
+    }
+
+    /// #2220: a gateway hosting NO replica of the target partitions has no
+    /// leadership view, so the buffered-publication pre-flight must not pin
+    /// the static owner (a dead former leader after failover): it resolves the
+    /// writer through the replica set and reaches the replacement leader.
+    #[tokio::test]
+    async fn buffered_preflight_on_non_replica_gateway_fails_over_to_another_replica() {
+        // 3 nodes, RF 2: partitions owned by node 0 replicate to [0, 1], so
+        // node 2 (the gateway) hosts no replica of partition 0 or the hash
+        // partition.
+        let (partitions, key) = (4..64u64)
+            .find_map(|n| {
+                (0..64).map(|i| format!("k-{i}")).find_map(|k| {
+                    let h = nanobpmn_engine_core::subscription_partition(&k, n);
+                    (h != 0 && h.is_multiple_of(3)).then_some((n, k))
+                })
+            })
+            .expect("a hash partition owned by node 0");
+        // Node 1 has taken over as leader of node 0's partitions.
+        let leader_topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["unused".into(), "unused".into(), "unused".into()],
+            num_partitions: partitions,
+            replication_factor: 1,
+        };
+        let leader = build_server_in_memory(
+            leader_topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect(),
+            leader_topology,
+        );
+        let leader_url = serve_node(&leader).await;
+        // The static owner (node 0) is dead: nothing listens on its address.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let dead_url = format!("http://{}", dead.local_addr().expect("addr"));
+        drop(dead);
+        let topology = cluster::Topology {
+            node_id: 2,
+            peers: vec![dead_url, leader_url, "http://unused".into()],
+            num_partitions: partitions,
+            replication_factor: 2,
+        };
+        let mut gateway = build_server_in_memory(
+            topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect(),
+            topology,
+        );
+        gateway.raft_configured = true;
+        let res = gateway
+            .publish_message_cluster(
+                "order-placed".into(),
+                key,
+                None,
+                None,
+                None,
+                MessageBuffering {
+                    time_to_live: Some(60_000),
+                    message_id: Some("m-1".into()),
+                    deadline: None,
+                },
+            )
+            .await;
+        let (message_key, _) = res.expect("the pre-flight must reach the replacement leader");
+        assert!(message_key.is_some(), "the leader mints the message key");
+        let mut buffered = 0;
+        for h in leader.engine.all() {
+            buffered += h.with(|j| j.engine().state().buffered_messages.len()).await;
+        }
+        assert!(
+            buffered >= 1,
+            "the replacement leader buffered the publication"
+        );
+    }
+
+    /// #2220: the pre-flight candidate set is the replica set minus this node,
+    /// falling back to the static owner only when nothing else remains.
+    #[test]
+    fn preflight_candidates_are_the_other_replicas() {
+        assert_eq!(ServerImpl::replica_candidates(&[0, 1], 2, 0), vec![0, 1]);
+        assert_eq!(ServerImpl::replica_candidates(&[1, 2], 2, 1), vec![1]);
+        assert_eq!(ServerImpl::replica_candidates(&[2], 2, 2), vec![2]);
     }
 
     /// #1943 review: when the partition-0 writer is remote and NOT ready (it
