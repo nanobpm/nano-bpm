@@ -1,0 +1,330 @@
+{
+  "$comment": "Language-agnostic REST request/response conformance suite (#997). See README.md for the format. Every SDK testkit runs it against its engine's handle(method, path, headersJson, body) driver; engine-wasm runs it in CI (engine-wasm/src/sdk_conformance_tests.rs).",
+  "formatVersion": 1,
+  "specCommit": "f3c7581607502a793696804ec0574f1ff8646f00",
+  "resources": {
+    "order.bpmn": "order.bpmn"
+  },
+  "scenarios": [
+    {
+      "name": "happy-path",
+      "description": "deploy -> create -> activate -> complete job -> search/assign/complete user task -> read",
+      "steps": [
+        {
+          "name": "deploy",
+          "request": {
+            "method": "POST",
+            "path": "/v2/deployments",
+            "headers": { "content-type": "multipart/form-data; boundary=nano-conformance" },
+            "body": "--nano-conformance\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"order.bpmn\"\r\nContent-Type: application/xml\r\n\r\n{{resource:order.bpmn}}\r\n--nano-conformance--\r\n"
+          },
+          "expect": {
+            "status": 200,
+            "headers": { "content-type": "application/json" },
+            "body": {
+              "deploymentKey": { "$type": "string" },
+              "deployments": [
+                {
+                  "processDefinition": {
+                    "processDefinitionId": "order",
+                    "processDefinitionVersion": 1,
+                    "resourceName": "order.bpmn",
+                    "processDefinitionKey": { "$type": "string" }
+                  }
+                }
+              ]
+            }
+          },
+          "capture": { "processDefinitionKey": "/deployments/0/processDefinition/processDefinitionKey" }
+        },
+        {
+          "name": "create-instance",
+          "request": {
+            "method": "POST",
+            "path": "/v2/process-instances",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"processDefinitionId\":\"order\",\"variables\":{\"amount\":42}}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "processDefinitionId": "order",
+              "processDefinitionKey": "${processDefinitionKey}",
+              "processDefinitionVersion": 1,
+              "processInstanceKey": { "$type": "string" },
+              "variables": {}
+            }
+          },
+          "capture": { "processInstanceKey": "/processInstanceKey" }
+        },
+        {
+          "name": "activate-jobs",
+          "request": {
+            "method": "POST",
+            "path": "/v2/jobs/activation",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"type\":\"charge\",\"maxJobsToActivate\":5,\"timeout\":60000,\"worker\":\"conformance\"}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "jobs": [
+                {
+                  "type": "charge",
+                  "worker": "conformance",
+                  "elementId": "charge",
+                  "processDefinitionId": "order",
+                  "processInstanceKey": "${processInstanceKey}",
+                  "jobKey": { "$type": "string" },
+                  "variables": { "amount": 42 }
+                }
+              ]
+            }
+          },
+          "capture": { "jobKey": "/jobs/0/jobKey" }
+        },
+        {
+          "name": "complete-job",
+          "request": {
+            "method": "POST",
+            "path": "/v2/jobs/${jobKey}/completion",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"variables\":{\"charged\":true}}"
+          },
+          "expect": { "status": 204, "body": null }
+        },
+        {
+          "name": "search-user-tasks",
+          "request": {
+            "method": "POST",
+            "path": "/v2/user-tasks/search",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"filter\":{\"processInstanceKey\":\"${processInstanceKey}\"}}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [
+                {
+                  "elementId": "review",
+                  "state": "CREATED",
+                  "processInstanceKey": "${processInstanceKey}",
+                  "userTaskKey": { "$type": "string" }
+                }
+              ],
+              "page": { "totalItems": 1 }
+            }
+          },
+          "capture": { "userTaskKey": "/items/0/userTaskKey" }
+        },
+        {
+          "name": "assign-user-task",
+          "request": {
+            "method": "POST",
+            "path": "/v2/user-tasks/${userTaskKey}/assignment",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"assignee\":\"ada\"}"
+          },
+          "expect": { "status": 204, "body": null }
+        },
+        {
+          "name": "complete-user-task",
+          "request": {
+            "method": "POST",
+            "path": "/v2/user-tasks/${userTaskKey}/completion",
+            "headers": { "content-type": "application/json" },
+            "body": "{}"
+          },
+          "expect": { "status": 204, "body": null }
+        },
+        {
+          "name": "read-completed-instance",
+          "request": {
+            "method": "POST",
+            "path": "/v2/process-instances/search",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"filter\":{\"processInstanceKey\":\"${processInstanceKey}\"}}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [
+                {
+                  "processInstanceKey": "${processInstanceKey}",
+                  "processDefinitionId": "order",
+                  "state": "COMPLETED",
+                  "hasIncident": false
+                }
+              ],
+              "page": { "totalItems": 1 }
+            }
+          }
+        },
+        {
+          "name": "read-variables",
+          "request": {
+            "method": "POST",
+            "path": "/v2/variables/search?truncateValues=false",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"filter\":{\"name\":\"charged\"}}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [
+                { "name": "charged", "value": "true", "processInstanceKey": "${processInstanceKey}" }
+              ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "incident",
+      "description": "a job failed with no retries left raises a searchable incident",
+      "steps": [
+        { "include": "deploy" },
+        { "include": "create-instance" },
+        { "include": "activate-jobs" },
+        {
+          "name": "fail-job-no-retries",
+          "request": {
+            "method": "POST",
+            "path": "/v2/jobs/${jobKey}/failure",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"retries\":0,\"errorMessage\":\"card declined\"}"
+          },
+          "expect": { "status": 204, "body": null }
+        },
+        {
+          "name": "search-incidents",
+          "request": {
+            "method": "POST",
+            "path": "/v2/incidents/search",
+            "headers": { "content-type": "application/json" },
+            "body": "{}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [
+                {
+                  "processInstanceKey": "${processInstanceKey}",
+                  "elementId": "charge",
+                  "errorType": "JOB_NO_RETRIES",
+                  "errorMessage": "card declined",
+                  "state": "ACTIVE",
+                  "jobKey": "${jobKey}"
+                }
+              ],
+              "page": { "totalItems": 1 }
+            }
+          }
+        },
+        {
+          "name": "instance-has-incident",
+          "request": {
+            "method": "POST",
+            "path": "/v2/process-instances/search",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"filter\":{\"hasIncident\":true}}"
+          },
+          "expect": {
+            "status": 200,
+            "body": {
+              "items": [ { "processInstanceKey": "${processInstanceKey}", "state": "ACTIVE", "hasIncident": true } ]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "clock",
+      "description": "the pinned virtual clock stamps engine timestamps",
+      "steps": [
+        {
+          "name": "pin-clock",
+          "request": {
+            "method": "PUT",
+            "path": "/v2/clock",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"timestamp\":1767225600000}"
+          },
+          "expect": { "status": 204, "body": null }
+        },
+        { "include": "deploy" },
+        { "include": "create-instance" },
+        {
+          "name": "instance-start-date-is-pinned",
+          "request": {
+            "method": "POST",
+            "path": "/v2/process-instances/search",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"filter\":{\"processInstanceKey\":\"${processInstanceKey}\"}}"
+          },
+          "expect": {
+            "status": 200,
+            "body": { "items": [ { "processInstanceKey": "${processInstanceKey}", "startDate": "2026-01-01T00:00:00Z" } ] }
+          }
+        },
+        {
+          "name": "pin-clock-rejects-negative",
+          "request": {
+            "method": "PUT",
+            "path": "/v2/clock",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"timestamp\":-1}"
+          },
+          "expect": {
+            "status": 400,
+            "headers": { "content-type": "application/problem+json" },
+            "body": { "status": 400, "title": { "$type": "string" }, "detail": { "$type": "string" } }
+          }
+        }
+      ]
+    },
+    {
+      "name": "rejections",
+      "description": "rejections are RFC 9457 ProblemDetails",
+      "steps": [
+        {
+          "name": "unknown-route",
+          "request": { "method": "GET", "path": "/v2/no-such-route", "headers": {}, "body": "" },
+          "expect": {
+            "status": 404,
+            "headers": { "content-type": "application/problem+json" },
+            "body": { "status": 404, "title": { "$type": "string" } }
+          }
+        },
+        {
+          "name": "unknown-process-definition",
+          "request": {
+            "method": "POST",
+            "path": "/v2/process-instances",
+            "headers": { "content-type": "application/json" },
+            "body": "{\"processDefinitionId\":\"missing\"}"
+          },
+          "expect": {
+            "status": 400,
+            "headers": { "content-type": "application/problem+json" },
+            "body": { "status": 400, "title": "INVALID_ARGUMENT", "detail": "No deployed process with id 'missing'." }
+          }
+        },
+        {
+          "name": "complete-unknown-job",
+          "request": {
+            "method": "POST",
+            "path": "/v2/jobs/2251799813685249/completion",
+            "headers": { "content-type": "application/json" },
+            "body": "{}"
+          },
+          "expect": {
+            "status": 404,
+            "headers": { "content-type": "application/problem+json" },
+            "body": { "status": 404, "title": "NOT_FOUND" }
+          }
+        }
+      ]
+    }
+  ]
+}
