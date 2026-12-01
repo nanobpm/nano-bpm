@@ -1,5 +1,13 @@
 {
-  "observational_variants": [],
+  "observational_variants": [
+    {
+      "variant": "CalledProcessSeeded",
+      "introduced_in": "v0.16.0",
+      "issue": "#2114",
+      "upgrade": "upgrade-boundary",
+      "rationale": "upgrade-boundary: Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a mixed-version cluster would journal different events for the same call-activity spawn — the new build journals CalledProcessSeeded (the child key and seed variables, Zeebe record order) inline at spawn, where the old build emitted none — so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it. The event is a state no-op marker, so it is filtered as observational."
+    }
+  ],
   "divergences": [
     {
       "scenario": "unarmable-boundary-timer",
