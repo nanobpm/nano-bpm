@@ -13561,10 +13561,47 @@ impl ServerImpl {
     /// otherwise leave the subscription awaiting an ack forever. The re-send
     /// reuses the original delivery key, so it is idempotent end to end.
     async fn redrive_stalled_buffered_deliveries(&self) {
-        let in_flight = self.in_flight_buffered_deliveries().await;
-        for event in self.stalled_deliveries.due(in_flight) {
-            self.drive_subscription_routing(vec![event], None).await;
+        let due = self
+            .stalled_deliveries
+            .due(self.in_flight_buffered_deliveries().await);
+        // #1979: concurrent per destination partition, serial (publish order,
+        // at most one in flight) per subscription — see
+        // [`publication_gate::redrive_lanes`].
+        let num_partitions = self.engine.topology().num_partitions;
+        let mut targets = Vec::with_capacity(due.len());
+        let mut subscriptions = Vec::with_capacity(due.len());
+        for event in &due {
+            targets.push(Self::route_event(event, num_partitions).map_or(0, |(t, _)| t));
+            subscriptions.push(match event {
+                Event::RemoteMessageCorrelation {
+                    subscription_key, ..
+                }
+                | Event::MessageSubscriptionResuming {
+                    subscription_key, ..
+                }
+                | Event::MessageCorrelationAcknowledging {
+                    subscription_key, ..
+                } => *subscription_key,
+                _ => 0,
+            });
         }
+        let mut slots: Vec<Option<Event>> = due.into_iter().map(Some).collect();
+        let lanes: Vec<Vec<Event>> = publication_gate::redrive_lanes(&targets, &subscriptions)
+            .into_iter()
+            .map(|lane| {
+                lane.into_iter()
+                    .filter_map(|i| slots.get_mut(i).and_then(Option::take))
+                    .collect()
+            })
+            .collect();
+        let server = self.clone();
+        publication_gate::drain_lanes(lanes, move |event: Event| {
+            let server = server.clone();
+            async move {
+                server.drive_subscription_routing(vec![event], None).await;
+            }
+        })
+        .await;
     }
 
     /// Spawns the Zeebe-style background re-drive of failed subscription opens
