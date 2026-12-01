@@ -1550,7 +1550,12 @@ async fn handle_client_frame(
                 }
             };
             let vars = to_engine_vars(variables);
-            let (message_key, instance, local_failed) = match server
+            let crate::LocalPublish {
+                message_key,
+                instance,
+                failed: local_failed,
+                ..
+            } = match server
                 .correlate_message_local_tracked(
                     name,
                     correlation_key,

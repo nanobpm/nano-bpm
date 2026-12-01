@@ -347,6 +347,165 @@ fn only_the_message_partition_buffers() {
     assert!(start_engine.state().buffered_messages.is_empty());
 }
 
+/// The partition-0 engine of a two-partition topology and a correlation key
+/// hashing to partition 1 (so partition 0 receives only the message-start copy).
+fn start_partition_engine() -> (Engine, String) {
+    const N: u64 = 2;
+    let order = ('a'..='z')
+        .map(|c| c.to_string())
+        .find(|k| state::subscription_partition(k, N) == 1)
+        .expect("some key hashes to partition 1");
+    let mut engine = Engine::with_partition(0);
+    engine.set_num_partitions(N);
+    (engine, order)
+}
+
+fn keyed_publish(key: &str, ttl: u64, id: Option<&str>, message_key: Key) -> Command {
+    let mut command = publish("payment-received", key, Some(ttl), id);
+    if let Command::CorrelateMessage { message_key: k, .. } = &mut command {
+        *k = Some(message_key);
+    }
+    command
+}
+
+/// #1943: partition 0 delivers a buffered publication with a `messageId` at
+/// most once per publication key, so a retry re-sending it (through any
+/// gateway, after a restart) is ALREADY_EXISTS carrying the same key, never a
+/// second message-start delivery. The record is replicated state: it survives
+/// replay.
+#[test]
+fn start_partition_delivers_a_buffered_publication_once_per_key() {
+    let (mut engine, order) = start_partition_engine();
+    let mut journal = Vec::new();
+    let first = engine
+        .apply_command_at(keyed_publish(&order, 10_000, Some("x"), 77), 1_000)
+        .unwrap();
+    assert!(first.iter().any(|e| matches!(
+        e,
+        Event::MessageDeliveryRecorded {
+            message_key: 77,
+            partition: 0,
+            deadline: 11_000,
+            recorded_at: 1_000,
+        }
+    )));
+    journal.extend(first);
+    let err = engine
+        .apply_command_at(keyed_publish(&order, 10_000, Some("x"), 77), 2_000)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::MessageAlreadyExists {
+                message_key: 77,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    // The rendered rejection carries the key for a host that sees only text.
+    assert_eq!(
+        crate::message_already_exists_key(&err.to_string()),
+        Some(77)
+    );
+    // A different publication (another key: e.g. a republish after the
+    // original expired) is delivered.
+    journal.extend(
+        engine
+            .apply_command_at(keyed_publish(&order, 10_000, Some("x"), 78), 2_000)
+            .unwrap(),
+    );
+    // Replay reconstructs the record, so a restarted node still dedups.
+    let mut replayed = Engine::replay_partition(0, journal);
+    replayed.set_num_partitions(2);
+    assert_eq!(replayed.state(), engine.state());
+    assert!(replayed
+        .apply_command_at(keyed_publish(&order, 10_000, Some("x"), 77), 3_000)
+        .is_err());
+}
+
+/// #1943: the partition-0 record lives only as long as the publication's TTL,
+/// and the fold prunes passed records, so the set stays bounded.
+#[test]
+fn start_partition_delivery_record_expires_with_the_ttl() {
+    let (mut engine, order) = start_partition_engine();
+    engine
+        .apply_command_at(keyed_publish(&order, 1_000, Some("x"), 77), 1_000)
+        .unwrap();
+    // Past the deadline the same key is deliverable again (the hash
+    // partition's buffer expired too, so it is a new publication).
+    engine
+        .apply_command_at(keyed_publish(&order, 1_000, Some("x"), 77), 2_000)
+        .unwrap();
+    engine
+        .apply_command_at(keyed_publish(&order, 1_000, Some("y"), 79), 5_000)
+        .unwrap();
+    assert_eq!(
+        engine
+            .state()
+            .delivered_messages
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![79],
+        "records past their deadline are pruned"
+    );
+}
+
+/// #1943: only a buffered (TTL > 0) publication with a `messageId` and a
+/// pre-minted key is recorded; every other partition-0 copy is unchanged.
+#[test]
+fn start_partition_records_only_keyed_buffered_publications_with_an_id() {
+    let (mut engine, order) = start_partition_engine();
+    for command in [
+        keyed_publish(&order, 0, Some("x"), 77),
+        keyed_publish(&order, 10_000, None, 78),
+        publish("payment-received", &order, Some(10_000), Some("x")),
+    ] {
+        for _ in 0..2 {
+            let events = engine.apply_command_at(command.clone(), 1_000).unwrap();
+            assert!(!events
+                .iter()
+                .any(|e| matches!(e, Event::MessageDeliveryRecorded { .. })));
+        }
+    }
+    assert!(engine.state().delivered_messages.is_empty());
+}
+
+/// #1943: the hash partition's ALREADY_EXISTS carries the buffered
+/// publication's key, so a host can complete a partial delivery under it.
+#[test]
+fn duplicate_message_id_rejection_carries_the_existing_key() {
+    let mut engine = deployed();
+    let events = engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(1_000), Some("m-1")),
+            1_000,
+        )
+        .unwrap();
+    let key = events
+        .iter()
+        .find_map(|e| match e {
+            Event::MessageBuffered { message_key, .. } => Some(*message_key),
+            _ => None,
+        })
+        .unwrap();
+    let err = engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(1_000), Some("m-1")),
+            1_500,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::MessageAlreadyExists { message_key, .. } if message_key == key)
+    );
+    assert_eq!(
+        crate::message_already_exists_key(&err.to_string()),
+        Some(key)
+    );
+    assert_eq!(crate::message_already_exists_key("anything else"), None);
+}
+
 /// Replay parity: replaying the journal of a buffering run reconstructs the
 /// same state (buffer included) and key high-water.
 #[test]

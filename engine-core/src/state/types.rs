@@ -2930,6 +2930,15 @@ pub struct State {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub buffered_messages: BTreeMap<Key, BufferedMessage>,
+    /// Partition-0 deliveries of buffered publications with a `message_id`
+    /// (#1943), keyed by message key → deadline. Derived only from
+    /// [`crate::Event::MessageDeliveryRecorded`]. `serde(default)`: snapshots
+    /// written before it load empty.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub delivered_messages: BTreeMap<Key, u64>,
     /// Message-start locks held on this partition (#2137, Zeebe
     /// `MessageCorrelationKeyCheck`): `process_id` → `correlation_key` → the
     /// message key whose start holds it. Derived only from
@@ -4066,6 +4075,14 @@ impl State {
                 self.buffered_message_ids.remove(&k);
             }
         }
+    }
+
+    /// Whether partition 0 already delivered the publication `message_key`
+    /// and its record is still live at `now` (#1943).
+    pub fn message_delivery_recorded(&self, message_key: Key, now: u64) -> bool {
+        self.delivered_messages
+            .get(&message_key)
+            .is_some_and(|deadline| *deadline > now)
     }
 
     /// The buffered message with this `messageId` for `name` + `correlation_key`

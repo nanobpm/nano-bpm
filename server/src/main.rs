@@ -2985,15 +2985,34 @@ impl MessageBuffering {
     }
 
     /// The engine rejection a duplicate `message_id` surfaces as, rebuilt from
-    /// a 409 reply (a routed apply or a peer frame carries only the status).
-    fn already_exists(&self, name: &str, correlation_key: &str) -> Option<EngineError> {
-        self.message_id
-            .as_ref()
-            .map(|id| EngineError::MessageAlreadyExists {
-                message_name: name.to_string(),
-                correlation_key: correlation_key.to_string(),
-                message_id: id.clone(),
-            })
+    /// a 409 reply's text (a routed apply or a peer frame carries only the
+    /// status and the rendered message). `None` unless this publication has a
+    /// `message_id` and `detail` carries the existing publication's key
+    /// ([`nanobpmn_engine_core::message_already_exists_key`]).
+    fn already_exists_with_key(
+        &self,
+        name: &str,
+        correlation_key: &str,
+        message_key: u64,
+    ) -> Option<EngineError> {
+        let id = self.message_id.as_ref()?;
+        Some(EngineError::MessageAlreadyExists {
+            message_name: name.to_string(),
+            correlation_key: correlation_key.to_string(),
+            message_id: id.clone(),
+            message_key,
+        })
+    }
+
+    /// [`Self::already_exists_with_key`] from a 409 reply's rendered text.
+    fn already_exists(
+        &self,
+        name: &str,
+        correlation_key: &str,
+        detail: &str,
+    ) -> Option<EngineError> {
+        let message_key = nanobpmn_engine_core::message_already_exists_key(detail)?;
+        self.already_exists_with_key(name, correlation_key, message_key)
     }
 }
 
@@ -3958,11 +3977,6 @@ pub struct ServerImpl {
     /// Ack-paced buffered deliveries seen in flight on the previous re-drive
     /// pass (#1949, see [`ServerImpl::redrive_stalled_buffered_deliveries`]).
     stalled_deliveries: publication_gate::StalledDeliveries,
-    /// Buffered publications (#1943) whose hash partition committed but whose
-    /// remote partition-0 writer was not ready: the client got a retryable
-    /// error, so a retry with the same `messageId` must deliver the owed
-    /// partitions instead of being blocked by the hash partition's 409.
-    owed_publications: OwedPublications,
     /// Test-only fault injection (#1866): panics the routing pump task.
     #[cfg(test)]
     fail_routing_pump_for_test: Arc<std::sync::atomic::AtomicBool>,
@@ -4648,7 +4662,6 @@ impl ServerImpl {
             publication_gate_deadline_override: Arc::new(std::sync::Mutex::new(None)),
             failed_opens: publication_gate::FailedOpens::default(),
             stalled_deliveries: publication_gate::StalledDeliveries::default(),
-            owed_publications: OwedPublications::default(),
             #[cfg(test)]
             fail_routing_pump_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -11792,11 +11805,12 @@ impl ServerImpl {
             &MessageBuffering::default(),
         )
         .await
-        .map(|(events, _)| events)
+        .map(|outcome| outcome.events)
     }
 
-    /// [`Self::correlate_message_everywhere`], additionally reporting whether a
-    /// local target's apply FAILED. A failed write is ambiguous: the write path
+    /// [`Self::correlate_message_everywhere`], additionally reporting which
+    /// local targets provably applied and whether a local target's apply
+    /// FAILED. A failed write is ambiguous: the write path
     /// (e.g. a failed legacy journal writer) may already have exported records
     /// under a key it minted but never returned. So once a target fails with no
     /// key known, no further target is applied (it would mint a second,
@@ -11813,7 +11827,7 @@ impl ServerImpl {
         operation_reference: Option<i64>,
         message_key: Option<u64>,
         buffering: &MessageBuffering,
-    ) -> Result<(Vec<Event>, bool), EngineError> {
+    ) -> Result<PublishApply, EngineError> {
         // Reject an out-of-range business id before touching any partition, with
         // the engine's own rule: one partition must not apply the publish while
         // another rejects it. It is `CorrelateMessage`'s only failure mode, so
@@ -11833,54 +11847,126 @@ impl ServerImpl {
             targets.retain(|p| only.contains(p));
         }
 
-        // A duplicate `message_id` (#1943) is rejected by the hash partition —
-        // the first target, so no other target is applied after it (the keyless
-        // failure ends the loop) — with a 409 the caller must surface as
+        // A duplicate `message_id` (#1943) is rejected — by the hash partition
+        // (the first target, so the keyless failure ends the loop) or by
+        // partition 0's per-key delivery record — with a 409 carrying the
+        // existing publication's key, which the caller must surface as
         // ALREADY_EXISTS rather than as an ambiguous failed write.
-        let duplicate = std::sync::atomic::AtomicBool::new(false);
-        let (all_events, failed) = apply_publish_targets(targets, message_key, |target, key| {
-            let command = Command::CorrelateMessage {
-                message_name: name.clone(),
-                correlation_key: correlation_key.clone(),
-                variables: variables.clone(),
-                business_id: business_id.clone(),
-                // One publication, one key (#1434): the first applied target
-                // mints it (unless the cluster fan-out already did), every
-                // later target reuses it.
-                message_key: key,
-                time_to_live: buffering.time_to_live,
-                message_id: buffering.message_id.clone(),
-            };
-            let duplicate = &duplicate;
-            async move {
-                let applied = self
-                    .apply_routed_command(target, command, operation_reference)
-                    .await;
-                if matches!(applied, RoutedApply::Failed(409, _)) {
-                    duplicate.store(true, std::sync::atomic::Ordering::Relaxed);
-                }
-                applied
-            }
-        })
-        .await;
-        if duplicate.load(std::sync::atomic::Ordering::Relaxed)
-            && all_events.is_empty()
-            && let Some(error) = buffering.already_exists(&name, &correlation_key)
+        let resume_start_partition = hash_partition != 0 && targets.contains(&0);
+        let mut outcome = self
+            .apply_publication(
+                targets,
+                message_key,
+                &name,
+                &correlation_key,
+                &variables,
+                business_id.as_ref(),
+                operation_reference,
+                buffering,
+            )
+            .await;
+        if outcome.events.is_empty()
+            && let Some(existing) = outcome.duplicate_of
         {
-            return Err(error);
+            // The hash partition already holds this publication: a retry of
+            // a publish whose partition-0 delivery did not complete (#1943).
+            // Partition 0 records every delivery it makes in replicated state
+            // (`MessageDeliveryRecorded`), so re-sending it under the SAME
+            // key either completes the delivery or is itself rejected as a
+            // duplicate — on any gateway, after any restart.
+            if resume_start_partition && outcome.applied.is_empty() {
+                outcome = self
+                    .apply_publication(
+                        vec![0],
+                        Some(existing),
+                        &name,
+                        &correlation_key,
+                        &variables,
+                        business_id.as_ref(),
+                        operation_reference,
+                        buffering,
+                    )
+                    .await;
+                outcome.resumed_key = Some(existing);
+                if outcome.events.is_empty()
+                    && outcome.duplicate_of.is_some()
+                    && let Some(error) =
+                        buffering.already_exists_with_key(&name, &correlation_key, existing)
+                {
+                    return Err(error);
+                }
+            } else if let Some(error) =
+                buffering.already_exists_with_key(&name, &correlation_key, existing)
+            {
+                return Err(error);
+            }
         }
+        let all_events = &outcome.events;
         // Drive the token advance for any subscription whose instance lives on
         // another partition (the publish settled it here via
         // `RemoteMessageCorrelation`), plus any start-instance dispatch a
         // message-start fan-out produced. A no-op single-partition.
-        if Self::has_routable_subscription_events(&all_events) {
-            self.drive_subscription_routing(
-                Self::routable_events(&all_events),
-                operation_reference,
-            )
-            .await;
+        if Self::has_routable_subscription_events(all_events) {
+            self.drive_subscription_routing(Self::routable_events(all_events), operation_reference)
+                .await;
         }
-        Ok((all_events, failed))
+        Ok(outcome)
+    }
+
+    /// Applies one publication to the local `targets` in order (the shared
+    /// keyed loop, [`apply_publish_targets`]), noting the existing key a
+    /// duplicate-`messageId` 409 names (#1943).
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_publication(
+        &self,
+        targets: Vec<u64>,
+        message_key: Option<u64>,
+        name: &str,
+        correlation_key: &str,
+        variables: &std::collections::BTreeMap<String, Value>,
+        business_id: Option<&String>,
+        operation_reference: Option<i64>,
+        buffering: &MessageBuffering,
+    ) -> PublishApply {
+        let duplicate_of = std::sync::Mutex::new(None);
+        let (events, applied, failed) =
+            apply_publish_targets(targets, message_key, |target, key| {
+                let command = Command::CorrelateMessage {
+                    message_name: name.to_string(),
+                    correlation_key: correlation_key.to_string(),
+                    variables: variables.clone(),
+                    business_id: business_id.cloned(),
+                    // One publication, one key (#1434): the first applied
+                    // target mints it (unless the cluster fan-out already
+                    // did), every later target reuses it.
+                    message_key: key,
+                    time_to_live: buffering.time_to_live,
+                    message_id: buffering.message_id.clone(),
+                };
+                let duplicate_of = &duplicate_of;
+                async move {
+                    let applied = self
+                        .apply_routed_command(target, command, operation_reference)
+                        .await;
+                    if let RoutedApply::Failed(409, detail) = &applied
+                        && buffering.message_id.is_some()
+                        && let Some(existing) =
+                            nanobpmn_engine_core::message_already_exists_key(detail)
+                    {
+                        *duplicate_of.lock().unwrap_or_else(|e| e.into_inner()) = Some(existing);
+                    }
+                    applied
+                }
+            })
+            .await;
+        let duplicate_of = duplicate_of.into_inner().unwrap_or_else(|e| e.into_inner());
+        PublishApply {
+            events,
+            applied,
+            failed,
+            duplicate_of,
+            resumed_key: None,
+        }
     }
 
     /// Correlates a message across this node's owned partitions and returns the
@@ -11918,11 +12004,12 @@ impl ServerImpl {
             &MessageBuffering::default(),
         )
         .await
-        .map(|(key, instance, _)| (key, instance))
+        .map(|outcome| (outcome.message_key, outcome.instance))
     }
 
-    /// [`Self::correlate_message_local`], additionally reporting whether a
-    /// local apply failed (see [`Self::correlate_message_everywhere_tracked`]).
+    /// [`Self::correlate_message_local`], additionally reporting which local
+    /// targets applied and whether a local apply failed (see
+    /// [`Self::correlate_message_everywhere_tracked`]).
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn correlate_message_local_tracked(
         &self,
@@ -11934,8 +12021,8 @@ impl ServerImpl {
         operation_reference: Option<i64>,
         message_key: Option<u64>,
         buffering: &MessageBuffering,
-    ) -> Result<(Option<u64>, Option<u64>, bool), EngineError> {
-        let (events, local_failed) = self
+    ) -> Result<LocalPublish, EngineError> {
+        let outcome = self
             .correlate_message_everywhere_tracked(
                 name,
                 correlation_key,
@@ -11947,7 +12034,14 @@ impl ServerImpl {
                 buffering,
             )
             .await?;
-        let message_key = message_key_of(&events);
+        let events = &outcome.events;
+        // A resumed delivery (#1943) that partition 0 applied reuses the
+        // existing key, so it is the publication's key.
+        let message_key = message_key_of(events).or(if outcome.applied.is_empty() {
+            None
+        } else {
+            outcome.resumed_key
+        });
         let instance = events.iter().find_map(|e| match e {
             Event::MessageCorrelated { instance_key, .. } => Some(*instance_key),
             // A cross-partition correlation: the instance advanced on its own
@@ -11957,7 +12051,13 @@ impl ServerImpl {
             Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
             _ => None,
         });
-        Ok((message_key, instance, local_failed))
+        Ok(LocalPublish {
+            message_key,
+            instance,
+            applied: outcome.applied,
+            failed: outcome.failed,
+            resumed_key: outcome.resumed_key,
+        })
     }
 
     /// Correlates a message across the **whole cluster**: this node's own
@@ -12061,17 +12161,25 @@ impl ServerImpl {
         let mut completed: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut pre_key: Option<u64> = None;
         let mut pre_instance: Option<u64> = None;
-        let mut owed_claim: Option<OwedClaim> = None;
-        let owed_key: Option<OwedPublicationKey> = buffering
-            .message_id
-            .as_ref()
-            .map(|id| (name.clone(), correlation_key.clone(), id.clone()));
+        let hash_partition = nanobpmn_engine_core::subscription_partition(
+            &correlation_key,
+            self.engine.topology().num_partitions,
+        );
+        // A duplicate `messageId` on the hash partition names the existing
+        // publication's key (#1943). When partition 0 is a separate target,
+        // that is a RETRY of a publication whose partition-0 delivery may not
+        // have completed: re-send partition 0 under the existing key.
+        // Partition 0 records every delivery in replicated state
+        // (`MessageDeliveryRecorded`), so it either completes the delivery or
+        // rejects it as a duplicate — through any gateway, after any restart.
+        let resume_or_reject = |existing: u64| -> Result<u64, CorrelateError> {
+            match buffering.already_exists_with_key(&name, &correlation_key, existing) {
+                Some(error) if hash_partition == 0 => Err(CorrelateError::Engine(error)),
+                _ => Ok(existing),
+            }
+        };
         if buffering.requires_peer_support() && self.peers.has_peers() {
             let topology = self.engine.topology();
-            let hash_partition = nanobpmn_engine_core::subscription_partition(
-                &correlation_key,
-                topology.num_partitions,
-            );
             // Every writer this publication needs (the hash partition and
             // partition 0) must be able to buffer it BEFORE anything applies:
             // an unsupported partition-0 writer would otherwise be skipped
@@ -12123,17 +12231,7 @@ impl ServerImpl {
                 links.insert(w, link);
             }
             let node = writers[0];
-            owed_claim = owed_key
-                .as_ref()
-                .and_then(|k| self.owed_publications.take(k));
-            if let Some(claimed_key) = owed_claim.as_ref().and_then(OwedClaim::message_key) {
-                // A retry of a publication whose hash partition already
-                // committed (an earlier attempt answered a retryable error
-                // because a remote partition was not ready): do not re-apply
-                // the hash partition (its dedup would 409 and block the retry);
-                // deliver only what is still owed, under the same key.
-                pre_key = Some(claimed_key);
-            } else if let Some(link) = links.get(&node) {
+            if let Some(link) = links.get(&node) {
                 let res = link
                     .publish_message(
                         name.clone(),
@@ -12151,28 +12249,35 @@ impl ServerImpl {
                         tracing::warn!("message dedup pre-flight to node {node} failed: {e}");
                         CorrelateError::SubscriptionOpenPending
                     })?;
-                if res.status == 409
-                    && let Some(error) = buffering.already_exists(&name, &correlation_key)
-                {
-                    return Err(CorrelateError::Engine(error));
-                }
                 let body = res.body.as_ref();
-                let field = |k: &str| {
-                    body.and_then(|b| b.get(k))
-                        .and_then(|v| v.as_str())
-                        .and_then(|s| s.parse::<u64>().ok())
-                };
-                pre_key = field("messageKey");
-                pre_instance = field("correlatedInstanceKey");
-                if res.status != 200 || (pre_key.is_none() && pre_instance.is_none()) {
-                    // Not provably applied (a non-leader no-op or a failure):
-                    // fail closed with a retryable error rather than applying
-                    // partition 0 ahead of an unchecked dedup.
-                    tracing::warn!(
-                        "message dedup pre-flight to node {node}: status {}, not applied",
-                        res.status
-                    );
-                    return Err(CorrelateError::SubscriptionOpenPending);
+                if res.status == 409
+                    && let Some(error) = buffering.already_exists(
+                        &name,
+                        &correlation_key,
+                        body.and_then(|b| b.as_str()).unwrap_or_default(),
+                    )
+                    && let EngineError::MessageAlreadyExists { message_key, .. } = error
+                {
+                    pre_key = Some(resume_or_reject(message_key)?);
+                    completed.insert(hash_partition);
+                } else {
+                    let field = |k: &str| {
+                        body.and_then(|b| b.get(k))
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<u64>().ok())
+                    };
+                    pre_key = field("messageKey");
+                    pre_instance = field("correlatedInstanceKey");
+                    if res.status != 200 || (pre_key.is_none() && pre_instance.is_none()) {
+                        // Not provably applied (a non-leader no-op or a failure):
+                        // fail closed with a retryable error rather than applying
+                        // partition 0 ahead of an unchecked dedup.
+                        tracing::warn!(
+                            "message dedup pre-flight to node {node}: status {}, not applied",
+                            res.status
+                        );
+                        return Err(CorrelateError::SubscriptionOpenPending);
+                    }
                 }
             } else {
                 // This node is the best-known hash writer — possibly only as
@@ -12181,7 +12286,7 @@ impl ServerImpl {
                 // minted key or a correlated instance); a skipped (`NotHere`)
                 // or failed apply fails closed before partition 0 applies
                 // (#1943 review).
-                let (k, i, failed) = self
+                match self
                     .correlate_message_local_tracked(
                         name.clone(),
                         correlation_key.clone(),
@@ -12192,16 +12297,25 @@ impl ServerImpl {
                         None,
                         &buffering,
                     )
-                    .await?;
-                if failed || (k.is_none() && i.is_none()) {
-                    tracing::warn!(
-                        "message buffering pre-flight: local hash partition {hash_partition} \
-                         not applied"
-                    );
-                    return Err(CorrelateError::SubscriptionOpenPending);
+                    .await
+                {
+                    Err(EngineError::MessageAlreadyExists { message_key, .. }) => {
+                        pre_key = Some(resume_or_reject(message_key)?);
+                    }
+                    Err(e) => return Err(e.into()),
+                    Ok(local) => {
+                        if local.failed || (local.message_key.is_none() && local.instance.is_none())
+                        {
+                            tracing::warn!(
+                                "message buffering pre-flight: local hash partition \
+                                 {hash_partition} not applied"
+                            );
+                            return Err(CorrelateError::SubscriptionOpenPending);
+                        }
+                        pre_key = local.message_key;
+                        pre_instance = local.instance;
+                    }
                 }
-                pre_key = k;
-                pre_instance = i;
             }
             completed.insert(hash_partition);
         }
@@ -12222,18 +12336,32 @@ impl ServerImpl {
             if local_scope.as_ref().is_some_and(|s| s.is_empty()) {
                 (None, None, false)
             } else {
-                self.correlate_message_local_tracked(
-                    name.clone(),
-                    correlation_key.clone(),
-                    engine_vars,
-                    business_id.clone(),
-                    local_scope,
-                    operation_reference,
-                    // Partition 0 records the key the hash partition minted.
-                    pre_key,
-                    &buffering,
+                let local = self
+                    .correlate_message_local_tracked(
+                        name.clone(),
+                        correlation_key.clone(),
+                        engine_vars,
+                        business_id.clone(),
+                        local_scope,
+                        operation_reference,
+                        // Partition 0 records the key the hash partition minted.
+                        pre_key,
+                        &buffering,
+                    )
+                    .await?;
+                // Only a local target that PROVABLY applied is delivered: a
+                // failed apply is indeterminate even though this node stays
+                // its writer (#1943 review).
+                completed.extend(local.applied.iter().copied());
+                if local.resumed_key.is_some() {
+                    // The hash partition already held this publication.
+                    completed.insert(hash_partition);
+                }
+                (
+                    local.message_key.or(local.resumed_key),
+                    local.instance,
+                    local.failed,
                 )
-                .await?
             };
         let mut message_key = pre_key.or(local_key);
         let mut instance = pre_instance.or(local_instance);
@@ -12245,10 +12373,6 @@ impl ServerImpl {
             // (catch/boundary subs) and partition 0 (message-start subs). So fan
             // the publish out to just the NODES owning those two partitions
             // (deduplicated, excluding self) instead of every peer.
-            let hash_partition = nanobpmn_engine_core::subscription_partition(
-                &correlation_key,
-                topology.num_partitions,
-            );
             let target_partitions: Vec<u64> = if hash_partition == 0 {
                 vec![0]
             } else {
@@ -12279,10 +12403,6 @@ impl ServerImpl {
             // cannot commit the same partition twice and start duplicate
             // instances for one request (#1307).
             const PUBLISH_FANOUT_ATTEMPTS: usize = 8;
-            // Partitions whose send's outcome is unknown (may have committed):
-            // never recorded as owed, so a retry never resends them (#1943).
-            let mut ambiguous_partitions: std::collections::HashSet<u64> =
-                std::collections::HashSet::new();
             let mut attempt = 0;
             loop {
                 attempt += 1;
@@ -12362,8 +12482,14 @@ impl ServerImpl {
                             // there, so report ALREADY_EXISTS, not a failure.
                             Ok(res)
                                 if res.status == 409
-                                    && let Some(error) =
-                                        buffering.already_exists(&name, &correlation_key) =>
+                                    && let Some(error) = buffering.already_exists(
+                                        &name,
+                                        &correlation_key,
+                                        res.body
+                                            .as_ref()
+                                            .and_then(|b| b.as_str())
+                                            .unwrap_or_default(),
+                                    ) =>
                             {
                                 return Err(CorrelateError::Engine(error));
                             }
@@ -12405,7 +12531,6 @@ impl ServerImpl {
                             }
                             Ok(res) => {
                                 ambiguous = true;
-                                ambiguous_partitions.extend(partitions.iter().copied());
                                 tracing::warn!(
                                     "message fan-out to node {node}: status {}",
                                     res.status
@@ -12413,7 +12538,6 @@ impl ServerImpl {
                             }
                             Err(e) => {
                                 ambiguous = true;
-                                ambiguous_partitions.extend(partitions.iter().copied());
                                 tracing::warn!("message fan-out to node {node} failed: {e}")
                             }
                         },
@@ -12451,42 +12575,21 @@ impl ServerImpl {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            // A buffered publication must never report success while a target
-            // partition never received it (#1943 review): answer a retryable
-            // error instead, and remember what is owed so a retry with the same
-            // `messageId` delivers it rather than 409-ing on the hash partition.
-            if buffering.requires_peer_support() {
-                let resolved: Vec<bool> = target_partitions
-                    .iter()
-                    .map(|p| {
-                        completed.contains(p) || self.partition_write_node(*p) == topology.node_id
-                    })
-                    .collect();
-                let ambiguous_flags: Vec<bool> = target_partitions
-                    .iter()
-                    .map(|p| ambiguous_partitions.contains(p))
-                    .collect();
-                let (owed, any_ambiguous) =
-                    split_owed_partitions(&target_partitions, &resolved, &ambiguous_flags);
-                if let Some(claim) = owed_claim.take() {
-                    claim.settle();
-                }
-                if let Some(key) = owed_key.clone() {
-                    self.owed_publications.set(
-                        key,
-                        match (owed.is_empty(), message_key) {
-                            (false, Some(k)) => Some((k, owed.clone())),
-                            _ => None,
-                        },
-                    );
-                }
-                if !owed.is_empty() || any_ambiguous {
-                    tracing::warn!(
-                        "buffered publication: partitions {owed:?} not delivered \
-                         (ambiguous outcome: {any_ambiguous}); answering a retryable error"
-                    );
-                    return Err(CorrelateError::SubscriptionOpenPending);
-                }
+        }
+        // A buffered publication must never report success while a target
+        // partition did not PROVABLY receive it (#1943 review): a known
+        // non-delivery, an ambiguous send and a failed local apply all answer
+        // a retryable error. A retry with the same `messageId` is safe: the
+        // hash partition's 409 names the existing key and partition 0's
+        // replicated delivery record dedups it (see `resume_or_reject`).
+        if buffering.requires_peer_support() {
+            let undelivered = buffered_publication_undelivered(hash_partition, &completed);
+            if !undelivered.is_empty() {
+                tracing::warn!(
+                    "buffered publication: partitions {undelivered:?} not provably delivered; \
+                     answering a retryable error"
+                );
+                return Err(CorrelateError::SubscriptionOpenPending);
             }
         }
         Ok((message_key, instance))
@@ -29405,107 +29508,22 @@ fn completion_command(
     job_command_with_lease(command, lease_token).with_business_id(business_id)
 }
 
-/// Identity of a buffered publication with a `messageId`: name, correlation
-/// key, message id (#1943).
-type OwedPublicationKey = (String, String, String);
-
-/// An owed publication: its minted message key and the partitions still owed.
-type OwedPublication = (u64, Vec<u64>);
-
-/// Buffered publications that committed on their hash partition but still owe
-/// remote partitions (#1943). Keyed by [`OwedPublicationKey`]; the value is the
-/// minted message key and the partitions still owed.
-#[derive(Clone, Default)]
-pub(crate) struct OwedPublications(
-    Arc<std::sync::Mutex<std::collections::HashMap<OwedPublicationKey, OwedPublication>>>,
-);
-
-impl OwedPublications {
-    /// Atomically claims the owed entry for `key`: it is REMOVED from the map,
-    /// so a concurrent retry of the same publication cannot also deliver it.
-    /// Dropping the claim without [`OwedClaim::settle`] (an early error return)
-    /// puts the entry back, so the owed partitions are never forgotten.
-    fn take(&self, key: &OwedPublicationKey) -> Option<OwedClaim> {
-        let value = self
-            .0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key)?;
-        Some(OwedClaim {
-            map: self.clone(),
-            entry: Some((key.clone(), value)),
-        })
+/// The target partitions of a buffered publication (#1943) — its correlation
+/// key's hash partition and partition 0 — that did not PROVABLY apply it
+/// (`completed` holds only partitions a local apply or a peer's keyed 200
+/// confirmed). A partition this node merely writes but whose apply failed or
+/// was skipped is NOT delivered: writer identity is never evidence of an
+/// apply (#1943 review).
+fn buffered_publication_undelivered(
+    hash_partition: u64,
+    completed: &std::collections::HashSet<u64>,
+) -> Vec<u64> {
+    let mut targets = vec![hash_partition];
+    if hash_partition != 0 {
+        targets.push(0);
     }
-
-    fn set(&self, key: OwedPublicationKey, value: Option<(u64, Vec<u64>)>) {
-        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        match value {
-            Some(v) => {
-                map.insert(key, v);
-            }
-            None => {
-                map.remove(&key);
-            }
-        }
-    }
-}
-
-/// A claimed [`OwedPublications`] entry (#1943). Reinserted on drop unless
-/// settled, so an early error between claiming and settling cannot lose it.
-pub(crate) struct OwedClaim {
-    map: OwedPublications,
-    entry: Option<(OwedPublicationKey, OwedPublication)>,
-}
-
-impl OwedClaim {
-    fn message_key(&self) -> Option<u64> {
-        self.entry.as_ref().map(|(_, (k, _))| *k)
-    }
-
-    /// The caller now owns the entry's fate (it records the new owed set).
-    fn settle(mut self) {
-        self.entry = None;
-    }
-}
-
-impl Drop for OwedClaim {
-    fn drop(&mut self) {
-        if let Some((key, value)) = self.entry.take() {
-            self.map
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(key)
-                .or_insert(value);
-        }
-    }
-}
-
-/// Splits a buffered publication's unresolved target partitions (#1943):
-/// returns the partitions KNOWN not to have applied (safe to resend on a
-/// retry: a null-key 200, a failed dial, an unsupported link) and whether any
-/// partition is AMBIGUOUS (a non-200 or transport error after the frame left:
-/// it may have committed, and only the hash partition dedups by messageId, so
-/// it must never be resent). `resolved[i]` / `ambiguous[i]` describe
-/// `targets[i]`; a missing flag counts as unresolved and ambiguous (fail closed).
-fn split_owed_partitions(
-    targets: &[u64],
-    resolved: &[bool],
-    ambiguous: &[bool],
-) -> (Vec<u64>, bool) {
-    let mut owed = Vec::new();
-    let mut any_ambiguous = false;
-    for (i, &target) in targets.iter().enumerate() {
-        if resolved.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        if ambiguous.get(i).copied().unwrap_or(true) {
-            any_ambiguous = true;
-        } else {
-            owed.push(target);
-        }
-    }
-    (owed, any_ambiguous)
+    targets.retain(|p| !completed.contains(p));
+    targets
 }
 
 /// The status a peer's `PublishMessage` handler rejects an engine error with:
@@ -38386,43 +38404,18 @@ mod clustered_startup_tests {
         assert_eq!(buffered, 0, "the hash partition must not buffer it");
     }
 
-    /// An ambiguous partition (may have committed) is never recorded as owed,
-    /// so a retry never resends it; known non-deliveries are (#1943).
+    /// A buffered publication is delivered only where an apply PROVABLY
+    /// landed (#1943 review): a partition this node writes but failed to
+    /// apply stays undelivered.
     #[test]
-    fn split_owed_partitions_never_owes_an_ambiguous_partition() {
-        assert_eq!(
-            split_owed_partitions(&[5, 0], &[true, false], &[false, true]),
-            (vec![], true)
-        );
-        assert_eq!(
-            split_owed_partitions(&[5, 0], &[true, false], &[false, false]),
-            (vec![0], false)
-        );
-        assert_eq!(
-            split_owed_partitions(&[5, 0], &[true, true], &[false, true]),
-            (vec![], false)
-        );
-        // A missing flag fails closed: unresolved and ambiguous.
-        assert_eq!(split_owed_partitions(&[5, 0], &[true], &[]), (vec![], true));
-    }
-
-    /// Claiming an owed entry removes it (a concurrent retry cannot also
-    /// deliver it); an unsettled claim is put back on drop (#1943).
-    #[test]
-    fn owed_publication_claim_is_exclusive_and_restored_unless_settled() {
-        let owed = OwedPublications::default();
-        let key: OwedPublicationKey = ("n".into(), "c".into(), "m".into());
-        owed.set(key.clone(), Some((7, vec![0])));
-        let claim = owed.take(&key).expect("first claim");
-        assert_eq!(claim.message_key(), Some(7));
-        assert!(
-            owed.take(&key).is_none(),
-            "a concurrent retry must not claim it too"
-        );
-        drop(claim);
-        let claim = owed.take(&key).expect("an unsettled claim is restored");
-        claim.settle();
-        assert!(owed.take(&key).is_none(), "a settled claim is not restored");
+    fn buffered_publication_is_delivered_only_where_an_apply_landed() {
+        use std::collections::HashSet;
+        let done = |ps: &[u64]| ps.iter().copied().collect::<HashSet<u64>>();
+        assert_eq!(buffered_publication_undelivered(5, &done(&[5])), vec![0]);
+        assert_eq!(buffered_publication_undelivered(5, &done(&[])), vec![5, 0]);
+        assert!(buffered_publication_undelivered(5, &done(&[5, 0])).is_empty());
+        assert!(buffered_publication_undelivered(0, &done(&[0])).is_empty());
+        assert_eq!(buffered_publication_undelivered(0, &done(&[3])), vec![0]);
     }
 
     /// #1943 review: when the partition-0 writer is remote and NOT ready (it
@@ -38492,6 +38485,145 @@ mod clustered_startup_tests {
             buffered += h.with(|j| j.engine().state().buffered_messages.len()).await;
         }
         assert_eq!(buffered, 1, "the retry must not buffer the message twice");
+    }
+
+    /// #1943 review: a retry through ANOTHER gateway (one holding no
+    /// in-memory state from the first attempt — equally, a restarted node)
+    /// completes the owed partition-0 delivery under the publication's
+    /// original key, starts the message-start instance exactly once, and a
+    /// further retry is ALREADY_EXISTS. The pending delivery is reconstructed
+    /// from replicated engine state: the hash partition's 409 names the key,
+    /// partition 0's `MessageDeliveryRecorded` dedups it.
+    #[tokio::test]
+    async fn buffered_publication_retry_through_another_gateway_completes_delivery_once() {
+        let partitions = (3..64u64)
+            .find(|n| nanobpmn_engine_core::subscription_partition("", *n) % 2 == 1)
+            .expect("a partition count placing the empty key on node 1");
+        let buffering = || MessageBuffering {
+            time_to_live: Some(60_000),
+            message_id: Some("m-1".into()),
+        };
+        let in_memory = |topology: cluster::Topology| {
+            build_server_in_memory(
+                topology
+                    .local_partitions()
+                    .iter()
+                    .map(|p| Journal::in_memory_partition(*p))
+                    .collect(),
+                topology,
+            )
+        };
+        // A partition-0 writer that is not ready (it leads no partition 0).
+        let unready = in_memory(cluster::Topology {
+            node_id: 2,
+            peers: vec!["unused".into(), "unused".into(), "unused".into()],
+            num_partitions: partitions,
+            replication_factor: 1,
+        });
+        let unready_url = serve_node(&unready).await;
+        // Node 1 writes the hash partition; its view of partition 0's writer
+        // is the unready node.
+        let node1 = in_memory(cluster::Topology {
+            node_id: 1,
+            peers: vec![unready_url, "http://unused".into()],
+            num_partitions: partitions,
+            replication_factor: 1,
+        });
+        let node1_url = serve_node(&node1).await;
+        let first = node1
+            .publish_message_cluster(
+                "order-placed".into(),
+                String::new(),
+                None,
+                None,
+                None,
+                buffering(),
+            )
+            .await;
+        assert!(
+            matches!(first, Err(CorrelateError::SubscriptionOpenPending)),
+            "{first:?}"
+        );
+        let mut buffered_key = None;
+        for h in node1.engine.all() {
+            if let Some(k) = h
+                .with(|j| j.engine().state().buffered_messages.keys().next().copied())
+                .await
+            {
+                buffered_key = Some(k);
+            }
+        }
+        let buffered_key = buffered_key.expect("the hash partition buffered it");
+
+        // Node 0 writes partition 0 (where the message-start subscription
+        // lives) and is a different gateway with no memory of attempt one.
+        let proc = ProcessBuilder::new("order-flow")
+            .message_start_event("start", "order-placed")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .expect("valid message-start process");
+        let mut names = std::collections::HashMap::new();
+        names.insert("order-flow".to_string(), "order.bpmn".to_string());
+        let node0 = in_memory(cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://unused".into(), node1_url],
+            num_partitions: partitions,
+            replication_factor: 1,
+        });
+        node0
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy on the partition-0 writer");
+        let retried = node0
+            .publish_message_cluster(
+                "order-placed".into(),
+                String::new(),
+                None,
+                None,
+                None,
+                buffering(),
+            )
+            .await
+            .expect("the retry completes the owed partition-0 delivery");
+        assert_eq!(retried.0, Some(buffered_key), "the original key is reused");
+        assert!(retried.1.is_some(), "the message-start instance started");
+        let again = node0
+            .publish_message_cluster(
+                "order-placed".into(),
+                String::new(),
+                None,
+                None,
+                None,
+                buffering(),
+            )
+            .await;
+        assert!(
+            matches!(
+                again,
+                Err(CorrelateError::Engine(EngineError::MessageAlreadyExists { message_key, .. }))
+                    if message_key == buffered_key
+            ),
+            "a completed publication is ALREADY_EXISTS, got {again:?}"
+        );
+        let mut instances = 0u64;
+        let mut buffered = 0;
+        for h in node0.engine.all().iter().chain(node1.engine.all()) {
+            // The monotonic creation counter, not the live `instances` map: the
+            // started instance completes at once and may already be evicted.
+            instances += h
+                .with(|j| j.engine().state().created_by_process.values().sum::<u64>())
+                .await;
+            buffered += h.with(|j| j.engine().state().buffered_messages.len()).await;
+        }
+        assert_eq!(instances, 1, "partition 0 delivered exactly once");
+        assert_eq!(buffered, 1, "the hash partition buffered it once");
     }
 
     #[tokio::test]
@@ -68099,20 +68231,46 @@ fn publish_fanout_should_retry(
 /// publication's key (#1434). Once a target FAILS without a known key, it may
 /// have exported records under a key it never returned, so no later target is
 /// applied unkeyed (that would mint a second identity). Returns the produced
-/// events and whether any target failed. Skipping a target this node does not
+/// events, the targets that provably applied, and whether any target
+/// failed. Skipping a target this node does not
 /// lead (`NotHere`) is not a failure: the cluster fan-out reaches its leader.
 async fn apply_publish_targets<F, Fut>(
     targets: Vec<u64>,
     message_key: Option<u64>,
     apply: F,
-) -> (Vec<Event>, bool)
+) -> (Vec<Event>, Vec<u64>, bool)
 where
     F: FnMut(u64, Option<u64>) -> Fut,
     Fut: std::future::Future<Output = RoutedApply>,
 {
-    let (events, _, failed) =
+    let (events, applied, failed) =
         apply_keyed_targets(targets, message_key, message_key_of, apply).await;
-    (events, !failed.is_empty())
+    (events, applied, !failed.is_empty())
+}
+
+/// One local publication apply (#1943): its events, the local targets that
+/// provably applied, whether any FAILED (indeterminate), the existing key a
+/// duplicate-`messageId` rejection named, and — when the delivery was a
+/// resume of an existing publication — that publication's key.
+struct PublishApply {
+    events: Vec<Event>,
+    applied: Vec<u64>,
+    failed: bool,
+    duplicate_of: Option<u64>,
+    resumed_key: Option<u64>,
+}
+
+/// [`ServerImpl::correlate_message_local_tracked`]'s outcome: the
+/// publication's key and first correlated instance, the local target
+/// partitions that provably applied it (a FAILED one is never listed — it is
+/// indeterminate, #1943), whether any local apply failed, and — for a resumed
+/// delivery of an already-buffered publication — that publication's key.
+pub(crate) struct LocalPublish {
+    pub(crate) message_key: Option<u64>,
+    pub(crate) instance: Option<u64>,
+    pub(crate) applied: Vec<u64>,
+    pub(crate) failed: bool,
+    pub(crate) resumed_key: Option<u64>,
 }
 
 /// The single keyed per-partition apply loop shared by the message publish
@@ -68357,17 +68515,22 @@ mod publish_fanout_retry_tests {
         // FAILS; no later target may be applied (it would be unkeyed).
         use super::{RoutedApply, apply_publish_targets};
         let mut applied = Vec::new();
-        let (events, failed) = apply_publish_targets(vec![3, 0], None, |target, key| {
-            applied.push((target, key));
-            std::future::ready(if target == 3 {
-                RoutedApply::Failed(503, "not durable".into())
-            } else {
-                RoutedApply::Applied(Vec::new())
+        let (events, applied_targets, failed) =
+            apply_publish_targets(vec![3, 0], None, |target, key| {
+                applied.push((target, key));
+                std::future::ready(if target == 3 {
+                    RoutedApply::Failed(503, "not durable".into())
+                } else {
+                    RoutedApply::Applied(Vec::new())
+                })
             })
-        })
-        .await;
+            .await;
         assert!(failed);
         assert!(events.is_empty());
+        assert!(
+            applied_targets.is_empty(),
+            "a failed target never counts as applied"
+        );
         assert_eq!(applied, vec![(3, None)], "no unkeyed apply after a failure");
         assert!(
             !retry(1, false, failed, 1, 8),
@@ -68379,17 +68542,23 @@ mod publish_fanout_retry_tests {
     async fn a_keyed_publish_continues_past_a_failed_target() {
         use super::{RoutedApply, apply_publish_targets};
         let mut applied = Vec::new();
-        let (_, failed) = apply_publish_targets(vec![3, 0], Some(9), |target, key| {
-            applied.push((target, key));
-            std::future::ready(if target == 3 {
-                RoutedApply::Failed(503, "x".into())
-            } else {
-                RoutedApply::Applied(Vec::new())
+        let (_, applied_targets, failed) =
+            apply_publish_targets(vec![3, 0], Some(9), |target, key| {
+                applied.push((target, key));
+                std::future::ready(if target == 3 {
+                    RoutedApply::Failed(503, "x".into())
+                } else {
+                    RoutedApply::Applied(Vec::new())
+                })
             })
-        })
-        .await;
+            .await;
         assert!(failed);
         assert_eq!(applied, vec![(3, Some(9)), (0, Some(9))]);
+        assert_eq!(
+            applied_targets,
+            vec![0],
+            "only the target that applied counts"
+        );
     }
 
     #[test]

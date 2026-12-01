@@ -170,6 +170,14 @@
     }
   },
   {
+    "MessageDeliveryRecorded": {
+      "deadline": 60000,
+      "message_key": 20,
+      "partition": 0,
+      "recorded_at": 1000
+    }
+  },
+  {
     "RemoteMessageCorrelation": {
       "ack_partition": 1,
       "delivery_key": 26,

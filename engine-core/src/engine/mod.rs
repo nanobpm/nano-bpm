@@ -5556,15 +5556,36 @@ impl Engine {
                         // ALREADY_EXISTS. An expired-but-unswept message no
                         // longer counts.
                         // Indexed lookup, not a buffer scan: O(log n) per publish.
-                        if self
-                            .state
-                            .live_buffered_message_by_id(&message_name, &correlation_key, id, now)
-                            .is_some()
-                        {
+                        if let Some(existing) = self.state.live_buffered_message_by_id(
+                            &message_name,
+                            &correlation_key,
+                            id,
+                            now,
+                        ) {
                             return Err(EngineError::MessageAlreadyExists {
                                 message_name,
                                 correlation_key,
                                 message_id: id.to_string(),
+                                message_key: existing.key,
+                            });
+                        }
+                    }
+                }
+                // The partition-0 copy of a buffered publication with a
+                // `message_id` (#1943): delivered at most once per publication
+                // key, so a host retry re-sending it is ALREADY_EXISTS.
+                let records_delivery = !buffers_here
+                    && time_to_live > 0
+                    && message_id.is_some()
+                    && message_key.is_some();
+                if records_delivery {
+                    if let (Some(key), Some(id)) = (message_key, message_id.as_deref()) {
+                        if self.state.message_delivery_recorded(key, now) {
+                            return Err(EngineError::MessageAlreadyExists {
+                                message_name,
+                                correlation_key,
+                                message_id: id.to_string(),
+                                message_key: key,
                             });
                         }
                     }
@@ -5588,6 +5609,17 @@ impl Engine {
                         correlation_key: correlation_key.clone(),
                     },
                 );
+                if records_delivery {
+                    self.emit(
+                        &mut log,
+                        Event::MessageDeliveryRecorded {
+                            message_key,
+                            partition: self.partition_id,
+                            deadline: now.saturating_add(time_to_live),
+                            recorded_at: now,
+                        },
+                    );
+                }
 
                 // Correlate to every matching open subscription, deterministic by
                 // subscription key. Without a time-to-live (see `MessageBuffered`
@@ -21617,6 +21649,20 @@ enum ResolvedStart {
     },
 }
 
+/// Marker that precedes the existing publication's key in the
+/// [`EngineError::MessageAlreadyExists`] message. A host that receives the
+/// rejection only as text (a replicated apply, a peer reply) reads the key back
+/// with [`message_already_exists_key`], the one parser for this format.
+const MESSAGE_KEY_MARKER: &str = " (message key ";
+
+/// The existing publication's key carried by a rendered
+/// [`EngineError::MessageAlreadyExists`] message (#1943), or `None` when
+/// `message` is not one.
+pub fn message_already_exists_key(message: &str) -> Option<Key> {
+    let (_, rest) = message.rsplit_once(MESSAGE_KEY_MARKER)?;
+    rest.strip_suffix(')')?.parse().ok()
+}
+
 /// Errors returned by [`Engine::apply_command`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineError {
@@ -21696,10 +21742,14 @@ pub enum EngineError {
     BusinessIdAlreadyAssigned { instance_key: Key },
     /// `CorrelateMessage` carried a `message_id` that is still buffered for the
     /// same message name and correlation key (#1874, Zeebe ALREADY_EXISTS, 409).
+    /// `message_key` is the key the existing publication carries, so a host
+    /// retrying a partially delivered publication can complete its delivery
+    /// under the same identity (#1943).
     MessageAlreadyExists {
         message_name: String,
         correlation_key: String,
         message_id: String,
+        message_key: Key,
     },
     /// `ResolveIncident` referenced an incident key that does not exist.
     IncidentNotFound { incident_key: Key },
@@ -22294,9 +22344,10 @@ impl std::fmt::Display for EngineError {
                 message_name,
                 correlation_key,
                 message_id,
+                message_key,
             } => write!(
                 f,
-                "a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published"
+                "a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published{MESSAGE_KEY_MARKER}{message_key})"
             ),
             EngineError::ClusterVariableAlreadyExists { tenant_id, name } => match tenant_id {
                 None => write!(f, "a global cluster variable named '{name}' already exists"),

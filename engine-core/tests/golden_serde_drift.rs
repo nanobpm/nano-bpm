@@ -1325,6 +1325,14 @@ fn build_event_witnesses() -> Vec<Event> {
             message_key: 20,
             partition: 1,
         },
+        // #1943: partition 0's at-most-once delivery record of a buffered
+        // publication with a messageId (additive variant, no version bump).
+        Event::MessageDeliveryRecorded {
+            message_key: 20,
+            partition: 0,
+            deadline: 60_000,
+            recorded_at: 1_000,
+        },
         // The #1874 ack-paced buffered drain (additive variants + an
         // additive `ack_partition` on `RemoteMessageCorrelation`).
         Event::RemoteMessageCorrelation {

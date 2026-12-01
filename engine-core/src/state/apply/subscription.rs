@@ -48,6 +48,15 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
         Event::MessageExpired { message_key, .. } => {
             state.remove_buffered_message(*message_key);
         }
+        Event::MessageDeliveryRecorded {
+            message_key,
+            deadline,
+            recorded_at,
+            ..
+        } => {
+            state.delivered_messages.retain(|_, d| *d > *recorded_at);
+            state.delivered_messages.insert(*message_key, *deadline);
+        }
 
         Event::MessageSubscriptionCreated {
             subscription_key,
