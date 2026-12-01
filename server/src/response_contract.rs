@@ -134,14 +134,9 @@ struct Operation {
     responses: HashMap<u16, Value>,
 }
 
-/// A route template's path segments plus its `LongKey` path parameters
-/// (`(segment index, name)`), derived from the spec (#2102).
-struct KeyRoute {
-    method: String,
-    /// `None` for a `{param}` segment, `Some(literal)` otherwise.
-    segments: Vec<Option<String>>,
-    long_keys: Vec<(usize, String)>,
-}
+/// `(method, path, [(segment index, LongKey name)])` as the bundle has it.
+#[cfg(test)]
+type OwnedKeyRoute = (String, String, Vec<(usize, String)>);
 
 /// The parsed, indexed response contract.
 struct Contract {
@@ -156,8 +151,10 @@ struct Contract {
     /// tests); the hot path uses `by_route`.
     #[allow(dead_code)]
     by_id: HashMap<String, usize>,
-    /// Every operation's route template with its `LongKey` path parameters.
-    key_routes: Vec<KeyRoute>,
+    /// `(method, path, LongKey params)` per operation, in the bundle: only
+    /// read by the drift guard against the shared `LONG_KEY_ROUTES` table.
+    #[cfg(test)]
+    key_routes: Vec<OwnedKeyRoute>,
 }
 
 fn contract() -> &'static Contract {
@@ -185,7 +182,8 @@ fn load_contract() -> Contract {
     let mut ops: Vec<Operation> = Vec::new();
     let mut by_route: HashMap<String, usize> = HashMap::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
-    let mut key_routes: Vec<KeyRoute> = Vec::new();
+    #[cfg(test)]
+    let mut key_routes = Vec::new();
 
     if let Some(list) = root.get("operations").and_then(Value::as_array) {
         for entry in list {
@@ -216,26 +214,23 @@ fn load_contract() -> Contract {
                 }
             }
 
-            let long_keys: Vec<(usize, String)> = entry
-                .get("longKeyPathParams")
-                .and_then(Value::as_array)
-                .map(|list| {
-                    list.iter()
-                        .filter_map(|p| {
-                            let index = usize::try_from(p.get(0)?.as_u64()?).ok()?;
-                            Some((index, p.get(1)?.as_str()?.to_string()))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            key_routes.push(KeyRoute {
-                method: method.to_string(),
-                segments: path
-                    .split('/')
-                    .map(|s| (!s.starts_with('{')).then(|| s.to_string()))
-                    .collect(),
-                long_keys,
-            });
+            #[cfg(test)]
+            key_routes.push((
+                method.to_string(),
+                path.to_string(),
+                entry
+                    .get("longKeyPathParams")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|p| {
+                                let index = usize::try_from(p.get(0)?.as_u64()?).ok()?;
+                                Some((index, p.get(1)?.as_str()?.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ));
 
             let route_key = format!("{method} {}", normalize_path(path));
             let idx = ops.len();
@@ -254,89 +249,9 @@ fn load_contract() -> Contract {
         ops,
         by_route,
         by_id,
+        #[cfg(test)]
         key_routes,
     }
-}
-
-/// The first `LongKey` path parameter of the operation `method path` resolves
-/// to whose value is not a Java `long`, as `(name, value)`. Camunda converts
-/// these before the handler runs and answers `400 Bad Request` (#2102).
-///
-/// Routing mirrors the router: the path template with the most literal
-/// segments matching `path` is chosen across **all** methods first (so
-/// `/process-instances/search` never matches `{processInstanceKey}`, whatever
-/// the method — an unsupported method then reaches the 405 fallback), a
-/// parameter never matches an empty segment (a missing key reaches the 404
-/// fallback), and the value checked is the percent-decoded one the handler
-/// would receive (`%31%32%33` is the valid key `123`). axum serves every GET
-/// route for `HEAD` too and the spec has no HEAD operations, so `HEAD` is
-/// matched as `GET`.
-pub(crate) fn invalid_long_key_param(method: &str, path: &str) -> Option<(String, String)> {
-    let method = if method.eq_ignore_ascii_case("HEAD") {
-        "GET"
-    } else {
-        method
-    };
-    let segments: Vec<&str> = path.split('/').collect();
-    let matches = |r: &&KeyRoute| {
-        r.segments.len() == segments.len()
-            && r.segments
-                .iter()
-                .zip(&segments)
-                .all(|(t, s)| match t.as_deref() {
-                    Some(lit) => lit == *s,
-                    None => !s.is_empty(),
-                })
-    };
-    let specificity = |r: &KeyRoute| r.segments.iter().filter(|t| t.is_some()).count();
-    let best = contract()
-        .key_routes
-        .iter()
-        .filter(matches)
-        .map(specificity)
-        .max()?;
-    let route = contract()
-        .key_routes
-        .iter()
-        .filter(matches)
-        .find(|r| specificity(r) == best && r.method == method)?;
-    route.long_keys.iter().find_map(|(index, name)| {
-        let value = percent_decode(segments.get(*index)?);
-        value.parse::<i64>().is_err().then(|| (name.clone(), value))
-    })
-}
-
-/// Percent-decode one path segment as the router does for path parameters.
-/// Invalid escapes are kept verbatim; non-UTF-8 output is decoded lossily
-/// (it can never parse as a key either way).
-fn percent_decode(segment: &str) -> String {
-    fn hex(b: u8) -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    }
-    let bytes = segment.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let decoded = (bytes[i] == b'%')
-            .then(|| Some(hex(*bytes.get(i + 1)?)? * 16 + hex(*bytes.get(i + 2)?)?))
-            .flatten();
-        match decoded {
-            Some(b) => {
-                out.push(b);
-                i += 3;
-            }
-            None => {
-                out.push(bytes[i]);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// `/v2/foo/{barKey}` -> `/v2/foo/{}` so route lookup is independent of the
@@ -1011,6 +926,29 @@ mod tests {
         // Short values pass through untouched (no ellipsis).
         let short = compact(&Value::String("héllo".to_string()));
         assert_eq!(short, "\"héllo\"");
+    }
+
+    /// The checked-in shared `LONG_KEY_ROUTES` table (both surfaces' LongKey
+    /// guard) is exactly what the spec-derived contract bundle says (#2102).
+    #[test]
+    fn long_key_routes_match_contract() {
+        let mut bundle = contract().key_routes.clone();
+        bundle.sort();
+        let shared: Vec<_> = nanobpmn_request_diagnostics::long_key_routes()
+            .map(|(m, p, k)| {
+                (
+                    m.to_string(),
+                    p.to_string(),
+                    k.iter()
+                        .map(|(i, n)| (*i, n.to_string()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shared, bundle,
+            "long_key_routes.rs drifted from the spec: run `make generate`"
+        );
     }
 
     #[test]

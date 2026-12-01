@@ -222,7 +222,7 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     // Camunda converts `LongKey` path parameters before the handler (and the
     // body decoding) runs: a non-numeric key is a 400, never a domain 404.
     if let Some((name, value)) =
-        crate::response_contract::invalid_long_key_param(method.as_str(), &path)
+        nanobpmn_request_diagnostics::invalid_long_key_param(method.as_str(), &path)
     {
         return titled_problem_response(
             StatusCode::BAD_REQUEST,
