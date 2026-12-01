@@ -261,7 +261,11 @@ cmd_prev_release() {
 # HEAD-vs-stitched: the stitched suffix already is HEAD). Then the
 # upgraded replica crosses the stranded-repair upgrade boundary (#2145), which
 # the previous release cannot decode and so never saw, and must emit exactly
-# what a HEAD-only replica emits for the same entries.
+# what a HEAD-only replica emits for the same entries — events AND a state
+# checkpoint after every entry, so a snapshot handoff that lost an instance,
+# a child or its output diverges here even when the tail's repair is a no-op.
+# A non-no-op repair across a snapshot handoff at every upgrade position is
+# pinned in engine-core/tests/stranded_repair_rollout.rs (SCENARIOS).
 mixed_binary_split() {
   local out="$1" prev_bin="$2" tag="$3"; shift 3
   local allow="$ENGINE/examples/determinism/divergence-allowlist.json"
@@ -284,7 +288,7 @@ mixed_binary_split() {
   local side
   for side in mixed head; do
     "$BIN/determinism_replay" "$out/boundary.jsonl" --out "$out/$side-boundary.jsonl" \
-      --resume "$out/$side-snap.json"
+      --state-every 1 --resume "$out/$side-snap.json"
     if grep -qE '"(err|undecodable)"' "$out/$side-boundary.jsonl"; then
       echo "::error::mixed-binary: the $side replica rejected the upgrade boundary (#2178)"
       cat "$out/$side-boundary.jsonl"
