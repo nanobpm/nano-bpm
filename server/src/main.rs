@@ -12147,11 +12147,12 @@ impl ServerImpl {
         let events = &outcome.events;
         // A resumed delivery (#1943) that partition 0 applied reuses the
         // existing key, so it is the publication's key.
-        let message_key = message_key_of(events).or(if outcome.applied.is_empty() {
-            None
-        } else {
-            outcome.resumed_key
-        });
+        let message_key = applied_publication_key(
+            message_key_of(events),
+            !outcome.applied.is_empty(),
+            outcome.resumed_key,
+            message_key,
+        );
         let instance = events.iter().find_map(|e| match e {
             Event::MessageCorrelated { instance_key, .. } => Some(*instance_key),
             // A cross-partition correlation: the instance advanced on its own
@@ -38681,6 +38682,18 @@ mod clustered_startup_tests {
         assert_eq!(delivery.deadline, Some(1_500));
         assert_eq!(delivery.time_to_live, Some(500));
         assert_eq!(buffering.with_deadline(None), buffering);
+    }
+
+    /// #1943 review: a keyed partition-0 delivery that applied as an
+    /// event-free expiry no-op keeps the supplied key, so the peer reply
+    /// is never a keyless "not delivered".
+    #[test]
+    fn applied_expired_keyed_delivery_keeps_the_supplied_key() {
+        assert_eq!(applied_publication_key(None, true, None, Some(7)), Some(7));
+        assert_eq!(applied_publication_key(None, true, Some(5), Some(7)), Some(5));
+        assert_eq!(applied_publication_key(Some(3), true, Some(5), Some(7)), Some(3));
+        assert_eq!(applied_publication_key(None, false, Some(5), Some(7)), None);
+        assert_eq!(applied_publication_key(None, true, None, None), None);
     }
 
     #[test]
@@ -68591,6 +68604,21 @@ pub(crate) const PEER_MESSAGE_DEADLINE_FIELD: &str = "messageDeadline";
 
 /// The absolute deadline of the publication a partition BUFFERED in
 /// `events` (its `MessageBuffered`), the one reader of it (#1943 review).
+/// The publication key a local apply reports (#1943 review): the key its
+/// events minted; else, when a target applied without minting (a resumed
+/// delivery, or a keyed delivery that arrived past its deadline and applied
+/// as an event-free expiry no-op), the resumed or the caller-supplied key.
+/// Dropping the supplied key there made a peer reply 200 with a null key,
+/// which the gateway read as non-delivery and surfaced as 503.
+fn applied_publication_key(
+    minted: Option<u64>,
+    applied: bool,
+    resumed: Option<u64>,
+    supplied: Option<u64>,
+) -> Option<u64> {
+    minted.or(if applied { resumed.or(supplied) } else { None })
+}
+
 fn buffered_deadline_of(events: &[Event]) -> Option<u64> {
     events.iter().find_map(|e| match e {
         Event::MessageBuffered { deadline, .. } => Some(*deadline),
