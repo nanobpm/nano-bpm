@@ -12314,7 +12314,7 @@ impl ServerImpl {
         // every target before anything applies — regardless of peer count, so
         // a single-node multi-partition Raft bootstrap is covered too (#1943
         // review).
-        if buffered_preflight_checks_local_readiness(buffering.requires_peer_support()) {
+        if buffering.requires_peer_support() {
             let topology = self.engine.topology();
             let mut targets = vec![hash_partition];
             if hash_partition != 0 {
@@ -30550,14 +30550,6 @@ pub(crate) use nanobpmn_read_model::value_to_json;
 /// bootstrap — and `apply_routed_command` would answer `NotHere`, so it is
 /// never a confirmed writer. A leaderless group (`Some(None)`) or one led
 /// elsewhere is never a confirmed local writer either.
-/// Whether a publication must pass the local-writer readiness pre-flight
-/// (#1943 review). Every buffered publication does, independent of whether the
-/// node has peers: a single-node multi-partition Raft deployment can have a
-/// leaderless hash partition while partition 0 is already ready.
-fn buffered_preflight_checks_local_readiness(requires_buffering: bool) -> bool {
-    requires_buffering
-}
-
 fn local_write_confirmed_decision(
     hosted_leader: Option<Option<u64>>,
     raft_replicated: bool,
@@ -38617,12 +38609,6 @@ mod clustered_startup_tests {
 
     /// #1943 review: a leaderless Raft group this node statically owns must
     /// not count as a confirmed local writer (the static-owner fallback).
-    #[test]
-    fn buffered_preflight_local_readiness_is_independent_of_peers() {
-        assert!(buffered_preflight_checks_local_readiness(true));
-        assert!(!buffered_preflight_checks_local_readiness(false));
-    }
-
     #[test]
     fn leaderless_partition_is_not_a_confirmed_local_writer() {
         assert!(!local_write_confirmed_decision(Some(None), true, 1, 1));
