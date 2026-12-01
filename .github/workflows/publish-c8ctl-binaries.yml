@@ -284,7 +284,7 @@ jobs:
 
       - name: Install cargo-zigbuild
         if: matrix.zig
-        uses: taiki-e/install-action@v2
+        uses: ./.github/actions/cargo-tool
         with:
           # Pinned to 0.23.2 — the version compatible with the pinned zig 0.13.0
           # across ALL our targets. The compatible window is a single release:
@@ -302,7 +302,8 @@ jobs:
           # regression. Verified locally (zig 0.13.0, cdylib crate) that x86_64,
           # aarch64 and armv7 all cross-compile cleanly. Bump this and `setup-zig`
           # above together so the pair stays compatible.
-          tool: cargo-zigbuild@0.23.2
+          tool: cargo-zigbuild
+          version: 0.23.2
 
       - name: Build gateway (release, zig cross-compile, glibc floor)
         if: matrix.zig
