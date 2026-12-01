@@ -564,6 +564,7 @@ fn seed_carries_a_legacy_unrevisioned_suspension() {
 /// (round-tripped) taken at every cut followed by the tail, and a stale
 /// replica at every cut receiving the owner's deployment seed. Nothing is
 /// lost (a suspension survives every path) and nothing diverges.
+#[cfg(feature = "serde")]
 #[test]
 fn suspension_state_is_replica_identical_across_every_delivery_path() {
     let mut base = Engine::new();
@@ -624,12 +625,15 @@ fn suspension_state_is_replica_identical_across_every_delivery_path() {
             restored.install_deployment(&journal);
             check("snapshot+overlap", &restored);
 
+            // Capture the prefix's seed BEFORE it learns the owner's state,
+            // so it is genuinely stale.
+            let stale = seed(&prefix);
             prefix.install_deployment(&seed(&owner));
             check("stale+seed", &prefix);
-            // A stale seed (the prefix's own) never undoes the owner's state.
+            // A stale seed never undoes the owner's newer state.
             let mut seeded = fresh();
             seeded.install_deployment(&seed(&owner));
-            seeded.install_deployment(&seed(&prefix));
+            seeded.install_deployment(&stale);
             check("seed+stale seed", &seeded);
         }
     }
