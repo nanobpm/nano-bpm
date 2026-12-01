@@ -3958,6 +3958,11 @@ pub struct ServerImpl {
     /// Ack-paced buffered deliveries seen in flight on the previous re-drive
     /// pass (#1949, see [`ServerImpl::redrive_stalled_buffered_deliveries`]).
     stalled_deliveries: publication_gate::StalledDeliveries,
+    /// Buffered publications (#1943) whose hash partition committed but whose
+    /// remote partition-0 writer was not ready: the client got a retryable
+    /// error, so a retry with the same `messageId` must deliver the owed
+    /// partitions instead of being blocked by the hash partition's 409.
+    owed_publications: OwedPublications,
     /// Test-only fault injection (#1866): panics the routing pump task.
     #[cfg(test)]
     fail_routing_pump_for_test: Arc<std::sync::atomic::AtomicBool>,
@@ -4643,6 +4648,7 @@ impl ServerImpl {
             publication_gate_deadline_override: Arc::new(std::sync::Mutex::new(None)),
             failed_opens: publication_gate::FailedOpens::default(),
             stalled_deliveries: publication_gate::StalledDeliveries::default(),
+            owed_publications: OwedPublications::default(),
             #[cfg(test)]
             fail_routing_pump_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
@@ -12055,6 +12061,10 @@ impl ServerImpl {
         let mut completed: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut pre_key: Option<u64> = None;
         let mut pre_instance: Option<u64> = None;
+        let owed_key: Option<OwedPublicationKey> = buffering
+            .message_id
+            .as_ref()
+            .map(|id| (name.clone(), correlation_key.clone(), id.clone()));
         if buffering.requires_peer_support() && self.peers.has_peers() {
             let topology = self.engine.topology();
             let hash_partition = nanobpmn_engine_core::subscription_partition(
@@ -12112,7 +12122,17 @@ impl ServerImpl {
                 links.insert(w, link);
             }
             let node = writers[0];
-            if let Some(link) = links.get(&node) {
+            if let Some((owed_key, _)) = owed_key
+                .as_ref()
+                .and_then(|k| self.owed_publications.get(k))
+            {
+                // A retry of a publication whose hash partition already
+                // committed (an earlier attempt answered a retryable error
+                // because a remote partition was not ready): do not re-apply
+                // the hash partition (its dedup would 409 and block the retry);
+                // deliver only what is still owed, under the same key.
+                pre_key = Some(owed_key);
+            } else if let Some(link) = links.get(&node) {
                 let res = link
                     .publish_message(
                         name.clone(),
@@ -12423,6 +12443,35 @@ impl ServerImpl {
                     self.peers.drop_link(node).await;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            // A buffered publication must never report success while a target
+            // partition never received it (#1943 review): answer a retryable
+            // error instead, and remember what is owed so a retry with the same
+            // `messageId` delivers it rather than 409-ing on the hash partition.
+            if buffering.requires_peer_support() {
+                let owed: Vec<u64> = target_partitions
+                    .iter()
+                    .copied()
+                    .filter(|p| {
+                        !completed.contains(p) && self.partition_write_node(*p) != topology.node_id
+                    })
+                    .collect();
+                if let Some(key) = owed_key.clone() {
+                    self.owed_publications.set(
+                        key,
+                        match (owed.is_empty(), message_key) {
+                            (false, Some(k)) => Some((k, owed.clone())),
+                            _ => None,
+                        },
+                    );
+                }
+                if !owed.is_empty() {
+                    tracing::warn!(
+                        "buffered publication: partitions {owed:?} not delivered; \
+                         answering a retryable error"
+                    );
+                    return Err(CorrelateError::SubscriptionOpenPending);
+                }
             }
         }
         Ok((message_key, instance))
@@ -29344,6 +29393,43 @@ fn completion_command(
 /// The status a peer's `PublishMessage` handler rejects an engine error with:
 /// the business-id contract, plus a duplicate `messageId` as 409 (#1943) so
 /// the originator can surface ALREADY_EXISTS. Anything else is invalid data.
+/// Identity of a buffered publication with a `messageId`: name, correlation
+/// key, message id (#1943).
+type OwedPublicationKey = (String, String, String);
+
+/// An owed publication: its minted message key and the partitions still owed.
+type OwedPublication = (u64, Vec<u64>);
+
+/// Buffered publications that committed on their hash partition but still owe
+/// remote partitions (#1943). Keyed by [`OwedPublicationKey`]; the value is the
+/// minted message key and the partitions still owed.
+#[derive(Clone, Default)]
+pub(crate) struct OwedPublications(
+    Arc<std::sync::Mutex<std::collections::HashMap<OwedPublicationKey, OwedPublication>>>,
+);
+
+impl OwedPublications {
+    fn get(&self, key: &OwedPublicationKey) -> Option<(u64, Vec<u64>)> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    fn set(&self, key: OwedPublicationKey, value: Option<(u64, Vec<u64>)>) {
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match value {
+            Some(v) => {
+                map.insert(key, v);
+            }
+            None => {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
 pub(crate) fn publish_rejection_status(e: &EngineError) -> u16 {
     match e {
         EngineError::MessageAlreadyExists { .. } => 409,
@@ -38217,6 +38303,75 @@ mod clustered_startup_tests {
             buffered += h.with(|j| j.engine().state().buffered_messages.len()).await;
         }
         assert_eq!(buffered, 0, "the hash partition must not buffer it");
+    }
+
+    /// #1943 review: when the partition-0 writer is remote and NOT ready (it
+    /// leads no partition 0, so it no-ops with a null key), a buffered
+    /// publication must not report success after the hash partition buffered
+    /// it. It answers a retryable error, and a retry with the same messageId is
+    /// not blocked by the hash partition's dedup (no 409, no second buffer).
+    #[tokio::test]
+    async fn buffered_publication_with_unready_remote_partition_zero_is_retryable() {
+        let partitions = (3..64u64)
+            .find(|n| nanobpmn_engine_core::subscription_partition("", *n) % 2 == 1)
+            .expect("a partition count placing the empty key on node 1");
+        // The server node 1 believes writes partition 0 supports buffering but
+        // does not lead partition 0 (its own view is a 3-node cluster in which
+        // it is node 2): a stale/not-ready writer that no-ops with a null key.
+        let node0_topology = cluster::Topology {
+            node_id: 2,
+            peers: vec!["unused".into(), "unused".into(), "unused".into()],
+            num_partitions: partitions,
+            replication_factor: 1,
+        };
+        let node0 = build_server_in_memory(
+            node0_topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect(),
+            node0_topology,
+        );
+        let node0_url = serve_node(&node0).await;
+        let topology = cluster::Topology {
+            node_id: 1,
+            peers: vec![node0_url, "http://unused".into()],
+            num_partitions: partitions,
+            replication_factor: 1,
+        };
+        let node1 = build_server_in_memory(
+            topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect(),
+            topology,
+        );
+        for attempt in 0..2 {
+            let res = node1
+                .publish_message_cluster(
+                    "order-placed".into(),
+                    String::new(),
+                    None,
+                    None,
+                    None,
+                    MessageBuffering {
+                        time_to_live: Some(60_000),
+                        message_id: Some("m-1".into()),
+                    },
+                )
+                .await;
+            assert!(
+                matches!(res, Err(CorrelateError::SubscriptionOpenPending)),
+                "attempt {attempt}: an undelivered partition 0 must be a retryable \
+                 error (never success, never ALREADY_EXISTS), got {res:?}"
+            );
+        }
+        let mut buffered = 0;
+        for h in node1.engine.all() {
+            buffered += h.with(|j| j.engine().state().buffered_messages.len()).await;
+        }
+        assert_eq!(buffered, 1, "the retry must not buffer the message twice");
     }
 
     #[tokio::test]
