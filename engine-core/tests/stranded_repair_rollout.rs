@@ -352,11 +352,9 @@ fn a_completed_child_of_a_cold_parent_survives_every_cold_aware_eviction() {
     assert_eq!(engine.evict_completed_with(&cold), 0);
     assert_eq!(engine.evict_instances_with(&[h.child], &cold), 0);
     assert!(engine.retire_instances_with(&[h.child], &cold).is_empty());
-    assert!(
-        engine
-            .retire_below_with(Key::MAX, usize::MAX, &cold)
-            .is_empty()
-    );
+    assert!(engine
+        .retire_below_with(Key::MAX, usize::MAX, &cold)
+        .is_empty());
     // The parent comes back; the lost release is still repairable.
     engine.rehydrate_instance(parent);
     assert_eq!(engine.stranded_completion_candidates(), vec![h.child]);
