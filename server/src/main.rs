@@ -2646,15 +2646,6 @@ mod cluster_variable_tests {
         assert!(s.cluster_variable_get(None, "region").await.is_none());
     }
 
-    /// PR #1670 review: after a failover this node can LEAD a partition it does
-    /// not statically own, and the post-apply read-back must reach that
-    /// partition's Raft replica actor via `engine_handle_for` — not
-    /// `local_for_partition`, which returns `None` for a promoted partition and
-    /// would report the committed write as an error. The non-Raft apply funnel
-    /// cannot target a non-owned partition in a test (its `by_key` falls back to
-    /// an owned actor), so this pins the accessor contract the fix relies on:
-    /// `engine_handle_for` serves a led-but-not-owned partition from its replica
-    /// actor where `local_for_partition` does not.
     #[test]
     fn deploys_through_raft_fails_closed_before_partition_0_is_registered() {
         // #2224: the boot window (Raft configured, group not yet registered)
@@ -2665,6 +2656,15 @@ mod cluster_variable_tests {
         assert!(!super::deploys_through_raft_decision(false, false, true));
     }
 
+    /// PR #1670 review: after a failover this node can LEAD a partition it does
+    /// not statically own, and the post-apply read-back must reach that
+    /// partition's Raft replica actor via `engine_handle_for` — not
+    /// `local_for_partition`, which returns `None` for a promoted partition and
+    /// would report the committed write as an error. The non-Raft apply funnel
+    /// cannot target a non-owned partition in a test (its `by_key` falls back to
+    /// an owned actor), so this pins the accessor contract the fix relies on:
+    /// `engine_handle_for` serves a led-but-not-owned partition from its replica
+    /// actor where `local_for_partition` does not.
     #[tokio::test]
     async fn engine_handle_for_reaches_a_promoted_partitions_replica_actor() {
         // This node owns partition 0 and merely REPLICATES partition 1.
@@ -3616,10 +3616,6 @@ mod duration_and_metric_tests {
     }
 }
 
-/// The error for a write to partition `p` when this node hosts no Raft group
-/// for it. During `raft_bootstrap` (the registry fills asynchronously after the
-/// HTTP listener is up) or a group's stop, this is transient: a retryable 503,
-/// never an internal 500 (#1888). The single source for every such site.
 /// Pure decision behind `ServerImpl::deploys_through_raft` (#2224): partition
 /// 0's member is registered, OR the node runs Raft and is in partition 0's
 /// replica set (the group is merely not registered yet — fail closed).
@@ -3631,6 +3627,10 @@ pub(crate) fn deploys_through_raft_decision(
     p0_registered || (raft_replicated && p0_replica)
 }
 
+/// The error for a write to partition `p` when this node hosts no Raft group
+/// for it. During `raft_bootstrap` (the registry fills asynchronously after the
+/// HTTP listener is up) or a group's stop, this is transient: a retryable 503,
+/// never an internal 500 (#1888). The single source for every such site.
 pub(crate) fn raft_group_missing(p: u64) -> (u16, String) {
     (503, format!("partition {p} has no Raft group; retry"))
 }
