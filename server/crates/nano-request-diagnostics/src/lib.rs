@@ -47,6 +47,40 @@ pub const EXTRACTOR_PREFIXES: [&str; 6] = [
     "Invalid URL: ",
 ];
 
+/// Camunda's `title` for a request body that could not be read (Spring's
+/// `HttpMessageNotReadableException`: syntax error, wrong type, unknown
+/// property, absent body), observed on Camunda 8.10 (#2102).
+pub const BAD_REQUEST_TITLE: &str = "Bad Request";
+
+/// Camunda's `title` for a body that was read but failed validation (a
+/// missing required property: `No x provided.`).
+pub const INVALID_ARGUMENT_TITLE: &str = "INVALID_ARGUMENT";
+
+/// The Camunda `title` for a raw request-decoding diagnostic: a missing
+/// required property is a validation failure ([`INVALID_ARGUMENT_TITLE`]);
+/// every other decode failure is unreadable input ([`BAD_REQUEST_TITLE`]).
+/// The single classifier for the gateway and the WASM surface (#2102).
+pub fn decode_title(raw: &str) -> &'static str {
+    let mut text = raw.trim();
+    for prefix in EXTRACTOR_PREFIXES {
+        if let Some(rest) = text.strip_prefix(prefix) {
+            text = rest;
+        }
+    }
+    let diag = diagnostic(text);
+    if diag.starts_with("missing field `") || is_missing_field_detail(diag) {
+        INVALID_ARGUMENT_TITLE
+    } else {
+        BAD_REQUEST_TITLE
+    }
+}
+
+/// Whether `text` is already the public missing-field wording
+/// (`No x provided.`, possibly several sentences).
+fn is_missing_field_detail(text: &str) -> bool {
+    text.starts_with("No ") && text.ends_with(" provided.") && !text.contains('`')
+}
+
 /// Strips axum extractor prefixes and Rust type names from a rejection text.
 pub fn sanitize_detail(raw: &str) -> String {
     let mut text = raw.trim().to_string();
@@ -186,6 +220,26 @@ mod tests {
     fn clean_text_passes_through() {
         let raw = "unknown property `bogus` (not in the spec)";
         assert_eq!(public_detail(raw), raw);
+    }
+
+    #[test]
+    fn decode_title_separates_validation_from_unreadable_input() {
+        for raw in [
+            "missing field `jobKey`",
+            "Failed to deserialize the JSON body into the target type: history[0]: missing field `role`",
+            "No jobKey provided.",
+        ] {
+            assert_eq!(decode_title(raw), INVALID_ARGUMENT_TITLE, "{raw}");
+        }
+        for raw in [
+            "Failed to parse the request body as JSON: EOF while parsing an object at line 1 column 1",
+            "invalid type: boolean `true`, expected a string",
+            "unknown property `bogus` (not in the spec)",
+            "request body is required",
+            "invalid value: string \"missing field `x`\", expected y",
+        ] {
+            assert_eq!(decode_title(raw), BAD_REQUEST_TITLE, "{raw}");
+        }
     }
 
     #[test]

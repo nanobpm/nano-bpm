@@ -134,6 +134,15 @@ struct Operation {
     responses: HashMap<u16, Value>,
 }
 
+/// A route template's path segments plus its `LongKey` path parameters
+/// (`(segment index, name)`), derived from the spec (#2102).
+struct KeyRoute {
+    method: String,
+    /// `None` for a `{param}` segment, `Some(literal)` otherwise.
+    segments: Vec<Option<String>>,
+    long_keys: Vec<(usize, String)>,
+}
+
 /// The parsed, indexed response contract.
 struct Contract {
     /// Shared `$defs` pool referenced as `#/defs/<Name>`.
@@ -147,6 +156,8 @@ struct Contract {
     /// tests); the hot path uses `by_route`.
     #[allow(dead_code)]
     by_id: HashMap<String, usize>,
+    /// Every operation's route template with its `LongKey` path parameters.
+    key_routes: Vec<KeyRoute>,
 }
 
 fn contract() -> &'static Contract {
@@ -174,6 +185,7 @@ fn load_contract() -> Contract {
     let mut ops: Vec<Operation> = Vec::new();
     let mut by_route: HashMap<String, usize> = HashMap::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
+    let mut key_routes: Vec<KeyRoute> = Vec::new();
 
     if let Some(list) = root.get("operations").and_then(Value::as_array) {
         for entry in list {
@@ -204,6 +216,27 @@ fn load_contract() -> Contract {
                 }
             }
 
+            let long_keys: Vec<(usize, String)> = entry
+                .get("longKeyPathParams")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|p| {
+                            let index = usize::try_from(p.get(0)?.as_u64()?).ok()?;
+                            Some((index, p.get(1)?.as_str()?.to_string()))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            key_routes.push(KeyRoute {
+                method: method.to_string(),
+                segments: path
+                    .split('/')
+                    .map(|s| (!s.starts_with('{')).then(|| s.to_string()))
+                    .collect(),
+                long_keys,
+            });
+
             let route_key = format!("{method} {}", normalize_path(path));
             let idx = ops.len();
             by_id.insert(operation_id.clone(), idx);
@@ -221,7 +254,35 @@ fn load_contract() -> Contract {
         ops,
         by_route,
         by_id,
+        key_routes,
     }
+}
+
+/// The first `LongKey` path parameter of the operation `method path` resolves
+/// to whose value is not a Java `long`, as `(name, value)`. Camunda converts
+/// these before the handler runs and answers `400 Bad Request` (#2102). The
+/// operation is the route template with the most literal segments matching
+/// `path` (so `/process-instances/search` never matches `{processInstanceKey}`).
+pub(crate) fn invalid_long_key_param(method: &str, path: &str) -> Option<(String, String)> {
+    let segments: Vec<&str> = path.split('/').collect();
+    let route = contract()
+        .key_routes
+        .iter()
+        .filter(|r| r.method == method && r.segments.len() == segments.len())
+        .filter(|r| {
+            r.segments
+                .iter()
+                .zip(&segments)
+                .all(|(t, s)| t.as_deref().is_none_or(|lit| lit == *s))
+        })
+        .max_by_key(|r| r.segments.iter().filter(|t| t.is_some()).count())?;
+    route.long_keys.iter().find_map(|(index, name)| {
+        let value = segments.get(*index)?;
+        value
+            .parse::<i64>()
+            .is_err()
+            .then(|| (name.clone(), (*value).to_string()))
+    })
 }
 
 /// `/v2/foo/{barKey}` -> `/v2/foo/{}` so route lookup is independent of the

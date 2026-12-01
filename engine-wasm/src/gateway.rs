@@ -26,7 +26,9 @@ use nanobpmn_engine_core::{
     bpmn::parse_bpmn, form_id_of, Command, DeploymentBundle, EngineError, Event, FormResource,
     GenericResource, JobActivationOptions, ProblemKind, UserTaskChangeset, Value,
 };
-use nanobpmn_request_diagnostics::{json_syntax_detail, public_detail, sanitize_detail};
+use nanobpmn_request_diagnostics::{
+    decode_title, json_syntax_detail, public_detail, sanitize_detail,
+};
 use nanobpmn_search::{models, types};
 use serde::Serialize;
 
@@ -348,6 +350,17 @@ impl Problem {
         }
     }
 
+    /// A request body that could not be decoded, titled from the raw
+    /// diagnostic as the native error-parity layer titles it (`Bad Request`,
+    /// or `INVALID_ARGUMENT` for a missing field, #2102).
+    fn decode(raw: &str, detail: impl Into<String>) -> Self {
+        Problem {
+            status: 400,
+            title: decode_title(raw).to_string(),
+            detail: detail.into(),
+        }
+    }
+
     /// Malformed request data (400 `INVALID_ARGUMENT`).
     fn invalid(detail: impl Into<String>) -> Self {
         Self::of(ProblemKind::InvalidArgument, detail)
@@ -559,12 +572,12 @@ where
     // syntax error, never an absent body that lets the command through.
     let syntax = serde_json::from_str::<serde_json::Value>(raw).err();
     if let Some(detail) = json_syntax_detail(raw, syntax.map(|e| e.to_string()).as_deref()) {
-        return Err(Problem::invalid(detail));
+        return Err(Problem::decode(&detail, detail.clone()));
     }
     // The decoder's diagnostic becomes the public detail through the ONE
     // formatter the gateway's error-parity layer uses (#2173).
     let parsed = nanobpmn_search::strict::decode_strict::<T>(raw.as_bytes())
-        .map_err(|e| Problem::invalid(public_detail(&e)))?;
+        .map_err(|e| Problem::decode(&e, public_detail(&e)))?;
     // The in-browser engine has no audit-record execution path, so a caller's
     // `operationReference` would be silently lost. Reject it on every route,
     // before any mutation, rather than accept-and-drop.
@@ -598,7 +611,8 @@ fn required_body<T>(raw: &str) -> Result<T, Problem>
 where
     T: serde::de::DeserializeOwned + Serialize + nanobpmn_search::validator::Validate,
 {
-    body(raw)?.ok_or_else(|| Problem::invalid("request body is required"))
+    body(raw)?
+        .ok_or_else(|| Problem::decode("request body is required", "request body is required"))
 }
 
 /// A path key (`{jobKey}`, `{userTaskKey}`, …): a positive decimal key.
@@ -1281,7 +1295,12 @@ struct Part {
 fn multipart(headers: &BTreeMap<String, String>, raw: &str) -> Result<Upload, Problem> {
     let boundary = header(headers, "content-type")
         .and_then(|ct| multer::parse_boundary(ct).ok())
-        .ok_or_else(|| Problem::invalid(sanitize_detail(INVALID_BOUNDARY_REJECTION)))?;
+        .ok_or_else(|| {
+            Problem::decode(
+                INVALID_BOUNDARY_REJECTION,
+                sanitize_detail(INVALID_BOUNDARY_REJECTION),
+            )
+        })?;
     let body = bytes::Bytes::from(raw.to_owned());
     let stream =
         futures_util::stream::once(std::future::ready(Ok::<_, std::convert::Infallible>(body)));

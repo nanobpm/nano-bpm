@@ -222,6 +222,46 @@ def _normalize_path(path: str) -> str:
     return re.sub(r"\{[^}]*\}", "{}", path)
 
 
+def _is_long_key(resolver: "SpecResolver", schema: Any, base: Path, depth: int = 0) -> bool:
+    """Whether `schema` is (or `allOf`-extends) the spec's `LongKey`: a Java
+    `long` key that Camunda converts before the handler runs (#2102)."""
+    if not isinstance(schema, dict) or depth > 16:
+        return False
+    ref = schema.get("$ref")
+    if isinstance(ref, str):
+        if ref.endswith("/LongKey"):
+            return True
+        target, target_file = resolver.resolve(ref, base)
+        return _is_long_key(resolver, target, target_file, depth + 1)
+    return any(
+        _is_long_key(resolver, part, base, depth + 1) for part in schema.get("allOf") or []
+    )
+
+
+def _long_key_path_params(
+    resolver: "SpecResolver", raw_path: str, path_item: dict, op: dict, src: Path
+) -> list[list[Any]]:
+    """`[[segment index in the /v2 path, name], ...]` for every `LongKey` path
+    parameter, so the gateway can answer a non-numeric key with Camunda's
+    conversion error instead of a domain 404 (#2102)."""
+    params = list(path_item.get("parameters") or []) + list(op.get("parameters") or [])
+    long_keys: set[str] = set()
+    for param in params:
+        base = src
+        if isinstance(param, dict) and isinstance(param.get("$ref"), str):
+            param, base = resolver.resolve(param["$ref"], src)
+        if not isinstance(param, dict) or param.get("in") != "path":
+            continue
+        if _is_long_key(resolver, param.get("schema"), base):
+            long_keys.add(param["name"])
+    out: list[list[Any]] = []
+    for index, segment in enumerate(("/v2" + raw_path).split("/")):
+        name = segment[1:-1] if segment.startswith("{") and segment.endswith("}") else None
+        if name in long_keys:
+            out.append([index, name])
+    return out
+
+
 def build(spec_dir: Path, entrypoint: str, overrides: set[str]) -> dict[str, Any]:
     resolver = SpecResolver(spec_dir)
     builder = ContractBuilder(resolver)
@@ -267,6 +307,9 @@ def build(spec_dir: Path, entrypoint: str, overrides: set[str]) -> dict[str, Any
                         "method": method.upper(),
                         "path": _normalize_path("/v2" + raw_path),
                         "implemented": _snake(operation_id) in overrides,
+                        "longKeyPathParams": _long_key_path_params(
+                            resolver, raw_path, path_item, op, src
+                        ),
                         "responses": schemas,
                     }
                 )
