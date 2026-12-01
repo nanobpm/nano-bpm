@@ -4,7 +4,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { LEDGER_PATH, straddledBoundary } from "./upgrade-boundary.mjs";
@@ -25,9 +26,21 @@ test("reads the real ledger (no duplicated boundary list)", () => {
   const real = JSON.parse(readFileSync(LEDGER_PATH, "utf8"));
   const versions = real.boundaries.map((b) => b.version);
   assert.ok(versions.length > 0);
-  const last = versions[versions.length - 1];
-  const [maj, min] = last.split(".").map(Number);
-  assert.equal(straddledBoundary(real, `${maj}.${min - 1}.0`, last), last);
+  // Lower endpoint: the preceding recorded boundary (or 0.0.0), so any valid
+  // patch/minor/major ledger addition keeps this green.
+  const sorted = [...versions].sort((x, y) => {
+    const [a, b] = [x, y].map((v) => v.split(".").map(Number));
+    return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+  });
+  const last = sorted[sorted.length - 1];
+  const prev = sorted.length > 1 ? sorted[sorted.length - 2] : "0.0.0";
+  assert.equal(straddledBoundary(real, prev, last), last);
+});
+
+test("malformed ledgers fail closed (throw, never 'no boundary')", () => {
+  for (const bad of [{}, { boundaries: null }, { boundaries: {} }, null, { boundaries: [null] }, { boundaries: [{}] }]) {
+    assert.throws(() => straddledBoundary(bad, "0.1.0", "0.2.0"));
+  }
 });
 
 test("CLI exit codes", () => {
@@ -49,6 +62,11 @@ test("CLI fails closed with a distinct code on errors", () => {
   assert.equal(spawnSync("node", [cli, "straddled", "0.1.0", "0.2.0", "/nonexistent/ledger.json"]).status, 3);
   assert.equal(spawnSync("node", [cli, "straddled", "not-a-version", "0.2.0"]).status, 3);
   assert.equal(spawnSync("node", [cli, "straddled", "0.1.0", ""]).status, 2);
+  const dir = mkdtempSync(resolve(tmpdir(), "ub-"));
+  const empty = resolve(dir, "ledger.json");
+  writeFileSync(empty, "{}");
+  assert.equal(spawnSync("node", [cli, "straddled", "0.1.0", "0.2.0", empty]).status, 3);
+  rmSync(dir, { recursive: true, force: true });
 });
 
 test("harness fails closed on helper errors and empty NEW_VERSION", () => {

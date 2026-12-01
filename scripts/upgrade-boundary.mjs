@@ -26,8 +26,16 @@ export const LEDGER_PATH = resolve(root, "engine-core/examples/determinism/upgra
 
 /** Boundary versions recorded in a parsed ledger, ascending. */
 export function boundaryVersions(ledger) {
+  // Fail closed: a ledger without a `boundaries` array (e.g. `{}`) is
+  // malformed, never "no boundaries" — mirrors the Rust reader's required field.
+  if (!ledger || typeof ledger !== "object" || !Array.isArray(ledger.boundaries)) {
+    throw new Error("malformed ledger: `boundaries` must be an array");
+  }
   const out = [];
-  for (const b of ledger.boundaries ?? []) {
+  for (const b of ledger.boundaries) {
+    if (!b || typeof b !== "object" || typeof b.version !== "string") {
+      throw new Error(`malformed boundary entry in ledger: ${JSON.stringify(b)}`);
+    }
     const v = parseRelease(b.version);
     if (!v) throw new Error(`malformed boundary version in ledger: ${b.version}`);
     out.push(v);
