@@ -105,6 +105,8 @@ impl Engine {
         snapshot.state.rebuild_children_index();
         // So is the buffered messageId index (#1874).
         snapshot.state.rebuild_buffered_message_id_index();
+        // And the deferred-start expiry index (#2204).
+        snapshot.state.rebuild_message_expiry_indexes();
         Self {
             state: snapshot.state,
             partition_id: snapshot.partition_id,
