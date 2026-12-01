@@ -93,6 +93,15 @@ mod gateway_tests;
 #[allow(
     clippy::unwrap_used,
     clippy::expect_used,
+    clippy::panic,
+    reason = "test-only module (feature-gated, so the clippy.toml test exemptions do not apply)"
+)]
+mod sdk_conformance_tests;
+
+#[cfg(all(test, feature = "read-model", not(target_arch = "wasm32")))]
+#[allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
     reason = "test-only module (feature-gated, so the clippy.toml test exemptions do not apply)"
 )]
 mod search_parity_tests;
