@@ -179,6 +179,7 @@ impl Engine {
             | Command::ConfirmMessageSubscriptionResume { .. }
             | Command::SettleMessageCorrelationReceipt { .. }
             | Command::SuspendInstance { .. }
+            | Command::SetProcessDefinitionSuspension { .. }
             | Command::DispatchStartInstance { .. }
             | Command::CreateAgentInstance { .. }
             | Command::UpdateAgentInstance { .. }

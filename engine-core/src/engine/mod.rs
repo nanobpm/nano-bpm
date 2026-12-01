@@ -27,6 +27,7 @@ mod boundary;
 mod call_activity;
 pub(crate) mod completion_step;
 mod debug;
+pub(crate) mod definition_suspension;
 mod event_gateway_trigger;
 mod event_subprocess;
 mod expression;
@@ -3332,13 +3333,30 @@ impl Engine {
                             }
                         })?
                     }
-                    (None, None) => self.state.processes.get(&process_id).ok_or_else(|| {
-                        EngineError::ProcessNotFound {
+                    // Unpinned: the highest version that is not suspended
+                    // (#2177). When every version is suspended, fall through to
+                    // the latest so the check below reports the suspension.
+                    (None, None) => self
+                        .state
+                        .latest_active_process(&process_id)
+                        .or_else(|| self.state.processes.get(&process_id))
+                        .ok_or_else(|| EngineError::ProcessNotFound {
                             process_id: process_id.clone(),
-                        }
-                    })?,
+                        })?,
                 };
                 let resolved_key = process.key;
+                // A suspended definition version admits no new instance
+                // (Camunda 8.11 definition suspension, #2177).
+                if !definition_suspension::creation_allowed(
+                    self.state
+                        .suspended_process_definitions
+                        .contains(&resolved_key),
+                ) {
+                    return Err(EngineError::ProcessDefinitionSuspended {
+                        process_id: process.definition.id.clone(),
+                        process_definition_key: resolved_key,
+                    });
+                }
                 // A by-key request may carry an empty `process_id`; use the
                 // resolved definition's id so the event and indices are coherent.
                 let process_id = process.definition.id.clone();
@@ -5425,6 +5443,15 @@ impl Engine {
                         .message_start_subscriptions
                         .values()
                         .filter(|s| s.message_name == message_name)
+                        // A suspended definition starts no instance (#2177);
+                        // the message still buffers below.
+                        .filter(|s| {
+                            definition_suspension::creation_allowed(
+                                self.state
+                                    .suspended_process_definitions
+                                    .contains(&s.process_definition_key),
+                            )
+                        })
                         .map(|s| {
                             (
                                 s.process_id.clone(),
@@ -5592,6 +5619,14 @@ impl Engine {
                                 process_id: key.to_string(),
                             }
                         })?;
+                        if !definition_suspension::creation_allowed(
+                            self.state.suspended_process_definitions.contains(&p.key),
+                        ) {
+                            return Err(EngineError::ProcessDefinitionSuspended {
+                                process_id: p.definition.id.clone(),
+                                process_definition_key: p.key,
+                            });
+                        }
                         vec![(p.key, p.definition.clone())]
                     }
                     None => self
@@ -5599,6 +5634,12 @@ impl Engine {
                         .processes
                         .values()
                         .filter(|p| has_conditional_start(&p.definition))
+                        // A suspended definition starts no instance (#2177).
+                        .filter(|p| {
+                            definition_suspension::creation_allowed(
+                                self.state.suspended_process_definitions.contains(&p.key),
+                            )
+                        })
                         .map(|p| (p.key, p.definition.clone()))
                         .collect(),
                 };
@@ -6353,6 +6394,40 @@ impl Engine {
                             self.emit(&mut log, event);
                         }
                     }
+                }
+            }
+
+            Command::SetProcessDefinitionSuspension {
+                process_definition_key,
+                suspended,
+            } => {
+                // Gather: the version must be deployed on this partition.
+                // `process_by_key` also covers pre-retention snapshots, whose
+                // `process_versions` is empty while `processes` is not.
+                if self.state.process_by_key(process_definition_key).is_none() {
+                    return Err(EngineError::ProcessNotFound {
+                        process_id: process_definition_key.to_string(),
+                    });
+                }
+                let currently = self
+                    .state
+                    .suspended_process_definitions
+                    .contains(&process_definition_key);
+                // Decide: the pure kernel.
+                if definition_suspension::suspension_step(currently, suspended)
+                    == definition_suspension::SuspensionStep::Change
+                {
+                    self.emit(
+                        &mut log,
+                        Event::ProcessDefinitionSuspensionChanged {
+                            process_definition_key,
+                            suspended,
+                            revision: definition_suspension::next_revision(
+                                self.state
+                                    .definition_suspension_revision(process_definition_key),
+                            ),
+                        },
+                    );
                 }
             }
 
@@ -7157,19 +7232,41 @@ impl Engine {
                     return Ok((log, queue));
                 }
                 check_business_id(business_id.as_deref())?;
+                // Recheck suspension at the RECEIVING creation boundary (#2177):
+                // the sender checked when it dispatched, but a suspension
+                // applied here before delivery must still win. The resolution
+                // mirrors `start_instance`: the pinned message-start key, else
+                // the latest deployed version. A suspended target mints no
+                // instance, yet the delivery is still recorded below so a
+                // re-delivery stays deduplicated.
+                let pinned = message_start
+                    .as_ref()
+                    .map_or(0, |m| m.process_definition_key);
+                let target_key = self
+                    .state
+                    .process_versions
+                    .get(&pinned)
+                    .or_else(|| self.state.processes.get(&process_id))
+                    .map_or(pinned, |d| d.key);
+                let target_suspended = self
+                    .state
+                    .suspended_process_definitions
+                    .contains(&target_key);
                 // Routed from the deploy partition's StartInstanceDispatched: mint
                 // the start-triggered instance here, in this partition's namespace,
                 // so start-triggered load spreads across the cluster.
-                self.start_message_or_plain_instance(
-                    &mut log,
-                    &mut queue,
-                    process_id,
-                    start_element_id,
-                    variables,
-                    tags,
-                    business_id,
-                    message_start,
-                );
+                if definition_suspension::creation_allowed(target_suspended) {
+                    self.start_message_or_plain_instance(
+                        &mut log,
+                        &mut queue,
+                        process_id,
+                        start_element_id,
+                        variables,
+                        tags,
+                        business_id,
+                        message_start,
+                    );
+                }
                 if delivery_key != 0 {
                     self.emit(
                         &mut log,
@@ -7647,6 +7744,10 @@ impl Engine {
         } else {
             None
         };
+        let definition_suspended = self
+            .state
+            .suspended_process_definitions
+            .contains(&timer.process_definition_key);
         self.emit(
             log,
             Event::ProcessStartTimerFired {
@@ -7654,6 +7755,11 @@ impl Engine {
                 next_due_at,
             },
         );
+        // A suspended definition starts no instance (#2177): the timer still
+        // fires and re-arms on schedule, so a resume picks up the next tick.
+        if !definition_suspension::creation_allowed(definition_suspended) {
+            return;
+        }
         self.start_or_dispatch_instance(
             log,
             queue,
@@ -21107,6 +21213,13 @@ enum ResolvedStart {
 pub enum EngineError {
     /// `CreateInstance` referenced a process id that was never deployed.
     ProcessNotFound { process_id: String },
+    /// `CreateInstance` resolved to a process-definition version that is
+    /// suspended (Camunda 8.11 definition suspension, #2177): no new instance
+    /// can be created from it until it is resumed.
+    ProcessDefinitionSuspended {
+        process_id: String,
+        process_definition_key: Key,
+    },
     /// `EvaluateDecision` referenced a decision (by id or key) that was never
     /// deployed. `reference` describes it (`id 'x'` / `key 123`).
     DecisionNotFound { reference: String },
@@ -21757,6 +21870,14 @@ impl std::fmt::Display for EngineError {
             EngineError::ProcessNotFound { process_id } => {
                 write!(f, "no deployed process with id {process_id}")
             }
+            EngineError::ProcessDefinitionSuspended {
+                process_id,
+                process_definition_key,
+            } => write!(
+                f,
+                "Expected to create an instance of process '{process_id}' (definition key \
+                 {process_definition_key}) but the process definition is suspended"
+            ),
             EngineError::DecisionNotFound { reference } => {
                 write!(f, "no deployed decision with {reference}")
             }
@@ -22191,6 +22312,7 @@ impl EngineError {
             // prefix reaches the same verdict, so the rejection itself is
             // replicated truth.
             EngineError::ProcessNotFound { .. }
+            | EngineError::ProcessDefinitionSuspended { .. }
             | EngineError::DecisionNotFound { .. }
             | EngineError::ClusterVariableAlreadyExists { .. }
             | EngineError::MessageAlreadyExists { .. }

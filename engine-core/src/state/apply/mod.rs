@@ -30,9 +30,9 @@ use crate::state::types::State;
 /// state; the processor never mutates [`State`] directly.
 pub fn apply(state: &mut State, event: &Event) {
     match event {
-        Event::DeploymentCreated { .. } | Event::ProcessDeployed { .. } => {
-            process::apply_process(state, event)
-        }
+        Event::DeploymentCreated { .. }
+        | Event::ProcessDeployed { .. }
+        | Event::ProcessDefinitionSuspensionChanged { .. } => process::apply_process(state, event),
         Event::DecisionRequirementsDeployed { .. }
         | Event::DecisionDeployed { .. }
         | Event::FormDeployed { .. }

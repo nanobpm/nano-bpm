@@ -61,6 +61,33 @@ pub(super) fn apply_process(state: &mut State, event: &Event) {
                 });
             }
         }
+        Event::ProcessDefinitionSuspensionChanged {
+            process_definition_key,
+            suspended,
+            revision,
+        } => {
+            // Only a strictly newer revision applies (#2177), so a reordered,
+            // duplicated or re-seeded older transition never undoes a newer
+            // one and every replica converges on the same state.
+            let stored = state.definition_suspension_revision(*process_definition_key);
+            if !crate::engine::definition_suspension::revision_applies(stored, *revision) {
+                return;
+            }
+            if *revision > 0 {
+                state
+                    .process_definition_suspension_revisions
+                    .insert(*process_definition_key, *revision);
+            }
+            if *suspended {
+                state
+                    .suspended_process_definitions
+                    .insert(*process_definition_key);
+            } else {
+                state
+                    .suspended_process_definitions
+                    .remove(process_definition_key);
+            }
+        }
         _ => unreachable!(),
     }
 }

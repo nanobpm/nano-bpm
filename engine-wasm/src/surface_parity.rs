@@ -231,6 +231,10 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
             reason: "process-instance suspend is a server/REST seam (POST /process-instances/{key}/suspension); \
                  the in-browser test engine exposes no suspend driver",
         },
+        Command::SetProcessDefinitionSuspension { .. } => Surface::NotSurfaced {
+            reason: "process-definition suspend/resume is a server/REST seam (POST /process-definitions/suspension|resumption, #2177); \
+                 the in-browser test engine exposes no definition suspension driver",
+        },
         Command::ResumeInstance { .. } => Surface::NotSurfaced {
             reason: "process-instance resume is a server/REST seam (POST /process-instances/{key}/resumption); \
                  the in-browser test engine exposes no resume driver",

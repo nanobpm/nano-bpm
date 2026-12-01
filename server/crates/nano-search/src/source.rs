@@ -15,6 +15,8 @@ use nanobpmn_read_model::{
 pub trait ReadSource {
     fn process_instances(&self) -> Vec<ProcessInstanceRow>;
     fn process_instance(&self, key: Key) -> Option<ProcessInstanceRow>;
+    /// Keys of every instance whose derived state is `Suspended` (bulk).
+    fn suspended_process_instance_keys(&self) -> Vec<Key>;
     fn element_instances(&self) -> Vec<ElementInstanceRow>;
     fn jobs(&self) -> Vec<JobRow>;
     fn incidents(&self) -> Vec<IncidentRow>;
@@ -39,6 +41,10 @@ macro_rules! impl_read_source {
             fn process_instance(&self, key: u64) -> Option<$crate::readstore::ProcessInstanceRow> {
                 let $s = self;
                 $inner.process_instance(key)
+            }
+            fn suspended_process_instance_keys(&self) -> Vec<u64> {
+                let $s = self;
+                $inner.suspended_process_instance_keys()
             }
             fn element_instances(&self) -> Vec<$crate::readstore::ElementInstanceRow> {
                 let $s = self;
