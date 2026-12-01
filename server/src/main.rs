@@ -12306,23 +12306,16 @@ impl ServerImpl {
                     _ => Ok(existing),
                 }
             };
-        if buffering.requires_peer_support() && self.peers.has_peers() {
+        // A writer resolved to THIS node may be only the static-owner
+        // fallback of a leaderless Raft group: its local apply would then skip
+        // (`NotHere`) after the other partition applied, answering while one
+        // partition never saw the message (and a retry could start another
+        // instance under a new key). Require a confirmed local writer for
+        // every target before anything applies — regardless of peer count, so
+        // a single-node multi-partition Raft bootstrap is covered too (#1943
+        // review).
+        if buffered_preflight_checks_local_readiness(buffering.requires_peer_support()) {
             let topology = self.engine.topology();
-            // Every writer this publication needs (the hash partition and
-            // partition 0) must be able to buffer it BEFORE anything applies:
-            // an unsupported partition-0 writer would otherwise be skipped
-            // after the hash partition buffered, answering 200 while the
-            // message-start subscriptions never see it (#1943 review).
-            let mut writers = vec![self.partition_write_node(hash_partition)];
-            if hash_partition != 0 {
-                writers.push(self.partition_write_node(0));
-            }
-            // A writer resolved to THIS node may be only the static-owner
-            // fallback of a leaderless Raft group: its local apply would then
-            // skip (`NotHere`) after the other partition buffered, answering
-            // 200 while one partition never saw the message (and a retry with
-            // the same messageId would 409). Require a confirmed local writer
-            // for every target before anything applies (#1943 review).
             let mut targets = vec![hash_partition];
             if hash_partition != 0 {
                 targets.push(0);
@@ -12337,6 +12330,18 @@ impl ServerImpl {
                     );
                     return Err(CorrelateError::SubscriptionOpenPending);
                 }
+            }
+        }
+        if buffering.requires_peer_support() && self.peers.has_peers() {
+            let topology = self.engine.topology();
+            // Every writer this publication needs (the hash partition and
+            // partition 0) must be able to buffer it BEFORE anything applies:
+            // an unsupported partition-0 writer would otherwise be skipped
+            // after the hash partition buffered, answering 200 while the
+            // message-start subscriptions never see it (#1943 review).
+            let mut writers = vec![self.partition_write_node(hash_partition)];
+            if hash_partition != 0 {
+                writers.push(self.partition_write_node(0));
             }
             let mut links = std::collections::BTreeMap::new();
             for &w in &writers {
@@ -30545,6 +30550,14 @@ pub(crate) use nanobpmn_read_model::value_to_json;
 /// bootstrap — and `apply_routed_command` would answer `NotHere`, so it is
 /// never a confirmed writer. A leaderless group (`Some(None)`) or one led
 /// elsewhere is never a confirmed local writer either.
+/// Whether a publication must pass the local-writer readiness pre-flight
+/// (#1943 review). Every buffered publication does, independent of whether the
+/// node has peers: a single-node multi-partition Raft deployment can have a
+/// leaderless hash partition while partition 0 is already ready.
+fn buffered_preflight_checks_local_readiness(requires_buffering: bool) -> bool {
+    requires_buffering
+}
+
 fn local_write_confirmed_decision(
     hosted_leader: Option<Option<u64>>,
     raft_replicated: bool,
@@ -38605,6 +38618,12 @@ mod clustered_startup_tests {
     /// #1943 review: a leaderless Raft group this node statically owns must
     /// not count as a confirmed local writer (the static-owner fallback).
     #[test]
+    fn buffered_preflight_local_readiness_is_independent_of_peers() {
+        assert!(buffered_preflight_checks_local_readiness(true));
+        assert!(!buffered_preflight_checks_local_readiness(false));
+    }
+
+    #[test]
     fn leaderless_partition_is_not_a_confirmed_local_writer() {
         assert!(!local_write_confirmed_decision(Some(None), true, 1, 1));
         assert!(!local_write_confirmed_decision(Some(Some(0)), true, 1, 1));
@@ -38697,6 +38716,56 @@ mod clustered_startup_tests {
         assert!(buffered_publication_undelivered(5, &done(&[5, 0])).is_empty());
         assert!(buffered_publication_undelivered(0, &done(&[0])).is_empty());
         assert_eq!(buffered_publication_undelivered(0, &done(&[3])), vec![0]);
+    }
+
+    /// #1943 review: on a SINGLE-node Raft deployment (no peers) a buffered
+    /// publication must still run the local-writer readiness pre-flight. With a
+    /// leaderless group during bootstrap, partition 0 could otherwise start an
+    /// instance while the hash partition skips, and a retry after bootstrap
+    /// would start another instance under a new key.
+    #[tokio::test]
+    async fn buffered_publication_on_single_node_raft_checks_local_readiness() {
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["unused".into()],
+            num_partitions: 4,
+            replication_factor: 1,
+        };
+        let mut server = build_server_in_memory(
+            topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect(),
+            topology,
+        );
+        server.raft_configured = true;
+        let res = server
+            .publish_message_cluster(
+                "order-placed".into(),
+                "k-1".into(),
+                None,
+                None,
+                None,
+                MessageBuffering {
+                    time_to_live: Some(60_000),
+                    message_id: Some("m-1".into()),
+                    deadline: None,
+                },
+            )
+            .await;
+        assert!(
+            matches!(res, Err(CorrelateError::SubscriptionOpenPending)),
+            "an unconfirmed local writer must fail the pre-flight, got {res:?}"
+        );
+        let mut buffered = 0;
+        for h in server.engine.all() {
+            buffered += h.with(|j| j.engine().state().buffered_messages.len()).await;
+        }
+        assert_eq!(
+            buffered, 0,
+            "nothing may apply before every writer is ready"
+        );
     }
 
     /// #1943 review: when the partition-0 writer is remote and NOT ready (it
