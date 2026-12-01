@@ -4331,13 +4331,9 @@ impl Engine {
                 // Expire buffered messages past their deadline (#1874, Zeebe
                 // `MessageTimeToLiveChecker` → `MessageIntent.EXPIRE`),
                 // deterministic by message key.
-                let mut expired: Vec<Key> = self
-                    .state
-                    .buffered_messages
-                    .values()
-                    .filter(|m| !m.is_live_at(now))
-                    .map(|m| m.key)
-                    .collect();
+                // Read from the deadline index (#2204): O(expired × log n),
+                // not a scan of the whole buffer per sweep.
+                let mut expired: Vec<Key> = self.state.expired_buffered_messages(now);
                 // A message reserved by an in-flight remote delivery (#1949)
                 // outlives its deadline until the ack settles it: the instance
                 // may already have consumed it, and the re-drive of a lost
@@ -4365,20 +4361,8 @@ impl Engine {
                 // while the lock's holder is still running: otherwise every
                 // TTL publish against a long-lived holder would stay queued
                 // (heap and snapshot growth) until the lock is released.
-                let mut expired_starts: Vec<(String, String, Key)> = Vec::new();
-                for (process_id, by_key) in &self.state.message_start_deferred {
-                    for (correlation_key, deferred) in by_key {
-                        for d in deferred {
-                            if d.deadline <= now {
-                                expired_starts.push((
-                                    process_id.clone(),
-                                    correlation_key.clone(),
-                                    d.message_key,
-                                ));
-                            }
-                        }
-                    }
-                }
+                // Read from the deadline index (#2204).
+                let expired_starts = self.state.expired_deferred_starts(now);
                 for (process_id, correlation_key, message_key) in expired_starts {
                     self.emit(
                         &mut log,

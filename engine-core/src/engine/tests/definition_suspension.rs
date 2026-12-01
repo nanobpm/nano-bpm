@@ -638,3 +638,45 @@ fn suspension_state_is_replica_identical_across_every_delivery_path() {
         }
     }
 }
+
+/// #2182: the reverse direction of
+/// [`snapshot_seed_and_replay_never_undo_a_newer_suspension`] — a delayed
+/// `suspended: true` seed captured before a newer resumption never
+/// re-suspends the definition, whichever order the records arrive in.
+#[test]
+fn delayed_suspended_seed_never_undoes_a_newer_resumption() {
+    let mut owner = Engine::new();
+    let (v1, _v2) = deploy_two_versions(&mut owner);
+    assert_eq!(set(&mut owner, v1, true), vec![change(v1, true, 1)]);
+    // Seed captured while suspended (revision 1), delivered late.
+    let stale_seed = seed(&owner);
+    assert_eq!(stale_seed, vec![change(v1, true, 1)]);
+    let resumed = set(&mut owner, v1, false);
+    assert_eq!(resumed, vec![change(v1, false, 2)]);
+
+    for (name, order) in [
+        (
+            "resume then stale seed",
+            [resumed.clone(), stale_seed.clone()],
+        ),
+        (
+            "stale seed then resume",
+            [stale_seed.clone(), resumed.clone()],
+        ),
+    ] {
+        let mut replica = Engine::new();
+        deploy_two_versions(&mut replica);
+        for batch in &order {
+            replica.install_deployment(batch);
+        }
+        assert_eq!(
+            suspension_state(&replica),
+            suspension_state(&owner),
+            "{name}"
+        );
+        assert!(
+            !replica.state().suspended_process_definitions.contains(&v1),
+            "{name}: stale seed re-suspended a resumed definition"
+        );
+    }
+}

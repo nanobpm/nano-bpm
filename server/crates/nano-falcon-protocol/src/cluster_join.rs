@@ -141,6 +141,13 @@ pub const FEATURE_PROCESS_INSTANCE_HISTORY_DELETION: &str = "process-instance-hi
 pub const FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD: &str =
     "process-definition-suspension-forward-v1";
 
+/// Cluster-wide definition-instance listing (#2205): this binary answers the
+/// intra-cluster `ListDefinitionInstances` frame, so a gateway collects the
+/// instances a definition suspend/resume with `includeProcessInstances`
+/// changes from every node. A gateway fails such a request with 503 while any
+/// peer does not advertise this, rather than silently skipping its instances.
+pub const FEATURE_DEFINITION_INSTANCE_LISTING: &str = "definition-instance-listing-v1";
+
 /// Stranded-completion recovery (#2087): this binary decodes and applies
 /// `Command::RecoverStrandedCompletions`. An older binary cannot decode it, so
 /// a leader proposes the safety-net replay only while every peer advertises
@@ -177,6 +184,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_STRANDED_COMPLETION_RECOVERY,
     FEATURE_STRANDED_COMPLETION_RECOVERY_V2,
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
+    FEATURE_DEFINITION_INSTANCE_LISTING,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
