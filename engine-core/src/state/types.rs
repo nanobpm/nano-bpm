@@ -4162,11 +4162,13 @@ impl State {
                     self.suspended_process_definitions.contains(key),
                 )
             })
-            .map(|key| crate::event::Event::ProcessDefinitionSuspensionChanged {
-                process_definition_key: key,
-                suspended: self.suspended_process_definitions.contains(&key),
-                revision: self.definition_suspension_revision(key),
-            })
+            .map(
+                |key| crate::event::Event::ProcessDefinitionSuspensionChanged {
+                    process_definition_key: key,
+                    suspended: self.suspended_process_definitions.contains(&key),
+                    revision: self.definition_suspension_revision(key),
+                },
+            )
             .collect()
     }
 

@@ -529,7 +529,10 @@ fn seed(engine: &Engine) -> Vec<Event> {
 fn suspension_state(engine: &Engine) -> (std::collections::BTreeSet<Key>, BTreeMap<Key, u64>) {
     (
         engine.state().suspended_process_definitions.clone(),
-        engine.state().process_definition_suspension_revisions.clone(),
+        engine
+            .state()
+            .process_definition_suspension_revisions
+            .clone(),
     )
 }
 
@@ -566,9 +569,7 @@ fn suspension_state_is_replica_identical_across_every_delivery_path() {
     let mut base = Engine::new();
     let (v1, v2) = deploy_two_versions(&mut base);
     let versions = [v1, v2];
-    let ops: Vec<(usize, bool)> = (0..2)
-        .flat_map(|v| [(v, true), (v, false)])
-        .collect();
+    let ops: Vec<(usize, bool)> = (0..2).flat_map(|v| [(v, true), (v, false)]).collect();
     let mut sequences: Vec<Vec<(usize, bool)>> = vec![Vec::new()];
     let mut frontier = sequences.clone();
     for _ in 0..4 {

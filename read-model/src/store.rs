@@ -4292,7 +4292,8 @@ macro_rules! process_definition_select {
     };
 }
 /// One version by key.
-const PROCESS_DEFINITION_BY_KEY_SQL: &str = concat!(process_definition_select!(), " WHERE key = ?1");
+const PROCESS_DEFINITION_BY_KEY_SQL: &str =
+    concat!(process_definition_select!(), " WHERE key = ?1");
 /// The suspended versions, through `idx_process_definitions_suspended`.
 const SUSPENDED_PROCESS_DEFINITIONS_SQL: &str =
     concat!(process_definition_select!(), " WHERE suspended = 1");
@@ -20668,7 +20669,11 @@ mod suspension_index_tests {
     fn plan(store: &ReadStore, sql: &str) -> String {
         let conn = store.conn.lock().unwrap();
         let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
-        let args: Vec<i64> = if sql.contains("?1") { vec![1] } else { Vec::new() };
+        let args: Vec<i64> = if sql.contains("?1") {
+            vec![1]
+        } else {
+            Vec::new()
+        };
         let rows = stmt
             .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
             .unwrap();
@@ -20793,8 +20798,10 @@ mod suspension_index_tests {
         store.export(&[&change(1, true), &change(3, true)]).unwrap();
         let mut rows = store.suspended_process_definitions();
         rows.sort_by_key(|r| r.key);
-        let got: Vec<(Key, bool, bool)> =
-            rows.iter().map(|r| (r.key, r.is_latest, r.suspended)).collect();
+        let got: Vec<(Key, bool, bool)> = rows
+            .iter()
+            .map(|r| (r.key, r.is_latest, r.suspended))
+            .collect();
         assert_eq!(got, vec![(1, false, true), (3, true, true)]);
         let all: Vec<Key> = store
             .process_definitions()
