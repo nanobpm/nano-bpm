@@ -64,5 +64,5 @@ Each scenario runs, in order, on a **fresh engine**. A step:
 - **`{ "$type": "string" | "number" | "boolean" | "object" | "array" | "null" }`**
   — the value has that JSON type (used for engine-assigned keys).
 - **array** — the same length, element-wise match.
-- **string** — equal after `${var}` substitution.
+- **string** — equal after substitution (`${var}` and `{{resource:<name>}}`; see Substitution).
 - **number / boolean / null** — equal.
