@@ -1291,3 +1291,163 @@ async fn forwarded_instance_mutations_persist_operation_reference_on_the_peer() 
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Serves a standalone owner node holding one deployed `suspendable` process
+/// and returns its base URL, its server and the definition key (#2179).
+async fn serve_definition_owner(advertise: bool) -> (String, crate::ServerImpl, u64) {
+    use nanobpmn_engine_core::ProcessBuilder;
+    let standalone = crate::cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://self".into()],
+        num_partitions: 2,
+        replication_factor: 1,
+    };
+    let (base, owner) = serve_cluster_node(standalone, 0).await;
+    owner
+        .advertise_cluster_features
+        .store(advertise, std::sync::atomic::Ordering::Relaxed);
+    let process = ProcessBuilder::new("suspendable")
+        .start_event("s")
+        .end_event("e")
+        .connect("s", "e")
+        .build()
+        .expect("valid process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("suspendable".to_string(), "suspendable.bpmn".to_string());
+    owner
+        .deploy_resources_locally(
+            vec![process],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy on the owner");
+    let key = owner
+        .engine
+        .deploy_partition()
+        .with(|j| {
+            crate::select_definition_versions(
+                j.engine().state(),
+                &nano_falcon_protocol::DefinitionSelection::Id {
+                    process_definition_id: "suspendable".into(),
+                    version: None,
+                    tenant_id: None,
+                },
+            )
+        })
+        .await[0]
+        .0;
+    (base, owner, key)
+}
+
+/// A gateway (node 1) that does not own partition 0, wired to `owner_base`.
+fn non_owner_gateway(owner_base: String) -> crate::ServerImpl {
+    crate::build_server_in_memory(
+        vec![crate::Journal::in_memory_partition(1)],
+        crate::cluster::Topology {
+            node_id: 1,
+            ..cluster_topology(vec![owner_base, "http://self-unused".into()])
+        },
+    )
+}
+
+async fn owner_revision(owner: &crate::ServerImpl, key: u64) -> u64 {
+    owner
+        .engine
+        .deploy_partition()
+        .with(move |j| j.engine().state().definition_suspension_revision(key))
+        .await
+}
+
+/// #2179: a definition suspend/resume received by a node that does not own
+/// the deploy partition is forwarded over the peer link and applied on the
+/// owner, and the owner's outcomes come back (not a 503 naming the owner).
+#[tokio::test]
+async fn non_owner_forwards_definition_suspension_to_the_owner() {
+    use nano_falcon_protocol::{DefinitionSelection, DefinitionSuspensionOutcome};
+    let (owner_base, owner, key) = serve_definition_owner(true).await;
+    let gateway = non_owner_gateway(owner_base);
+    let by_key = DefinitionSelection::Key {
+        process_definition_key: key,
+    };
+    let outcomes = gateway
+        .apply_definition_suspension(by_key.clone(), true)
+        .await
+        .expect("forwarded suspension succeeds");
+    assert_eq!(
+        outcomes,
+        vec![DefinitionSuspensionOutcome {
+            process_definition_key: key,
+            version: 1,
+            changed: true,
+        }]
+    );
+    assert_eq!(owner_revision(&owner, key).await, 1, "applied on the owner");
+    // Idempotent: a second suspension reports no change.
+    let again = gateway
+        .apply_definition_suspension(by_key.clone(), true)
+        .await
+        .expect("forwarded repeat succeeds");
+    assert!(!again[0].changed);
+    // Resume by id round-trips too.
+    let resumed = gateway
+        .apply_definition_suspension(
+            DefinitionSelection::Id {
+                process_definition_id: "suspendable".into(),
+                version: Some(1),
+                tenant_id: None,
+            },
+            false,
+        )
+        .await
+        .expect("forwarded resumption succeeds");
+    assert!(resumed[0].changed);
+    assert_eq!(owner_revision(&owner, key).await, 2);
+    // The owner's rejection status rides back unchanged.
+    let err = gateway
+        .apply_definition_suspension(
+            DefinitionSelection::Key {
+                process_definition_key: key + 1_000,
+            },
+            true,
+        )
+        .await
+        .expect_err("unknown key");
+    assert_eq!(err.0, 404, "{}", err.1);
+}
+
+/// ADR 0066 gate (#2179): an owner that does not advertise the forward
+/// feature (an older binary) cannot decode the frame, so the gateway answers
+/// 503 naming the owner and sends nothing; an unreachable owner is also 503.
+#[tokio::test]
+async fn definition_suspension_forward_is_gated_on_the_owner_feature() {
+    use nano_falcon_protocol::DefinitionSelection;
+    let (owner_base, owner, key) = serve_definition_owner(false).await;
+    let gateway = non_owner_gateway(owner_base);
+    let err = gateway
+        .apply_definition_suspension(
+            DefinitionSelection::Key {
+                process_definition_key: key,
+            },
+            true,
+        )
+        .await
+        .expect_err("legacy owner must not receive the frame");
+    assert_eq!(err.0, 503);
+    assert!(err.1.contains("node 0"), "{}", err.1);
+    assert_eq!(owner_revision(&owner, key).await, 0, "owner untouched");
+
+    let gone = non_owner_gateway(unreachable_peer().await);
+    let err = gone
+        .apply_definition_suspension(
+            DefinitionSelection::Key {
+                process_definition_key: key,
+            },
+            true,
+        )
+        .await
+        .expect_err("unreachable owner");
+    assert_eq!(err.0, 503, "{}", err.1);
+}

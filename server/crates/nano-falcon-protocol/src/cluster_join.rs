@@ -125,6 +125,14 @@ pub const FEATURE_MESSAGE_CORRELATION_ACK_V2: &str = "message-correlation-ack-v2
 /// entry carrying it never ships to a peer that does not.
 pub const FEATURE_PROCESS_INSTANCE_HISTORY_DELETION: &str = "process-instance-history-deletion-v1";
 
+/// Process-definition suspension forwarding (#2179): this binary decodes the
+/// intra-cluster `SetProcessDefinitionSuspension` frame, so a gateway that does
+/// not own the deploy partition forwards a definition suspend/resume to the
+/// owner only while the owner advertises this (ADR 0066); otherwise it answers
+/// 503 naming the owner.
+pub const FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD: &str =
+    "process-definition-suspension-forward-v1";
+
 /// Stranded-completion recovery (#2087): this binary decodes and applies
 /// `Command::RecoverStrandedCompletions`. An older binary cannot decode it, so
 /// a leader proposes the safety-net replay only while every peer advertises
@@ -159,6 +167,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_EVENT_GATEWAY_RUNTIME,
     FEATURE_STRANDED_COMPLETION_RECOVERY,
     FEATURE_STRANDED_COMPLETION_RECOVERY_V2,
+    FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

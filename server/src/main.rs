@@ -18951,21 +18951,15 @@ impl ServerImpl {
     /// with deployments through `deploy_pipeline`.
     ///
     /// Errors are `(status, detail)`: 400 for a malformed key, 404 when nothing
-    /// matches, 503 when this node does not own the deploy partition.
-    async fn apply_definition_suspension(
+    /// matches, 503 when shed, or when this node does not own the deploy
+    /// partition and the owner cannot take the forward (#2179).
+    pub(crate) async fn apply_definition_suspension(
         &self,
         selection: DefinitionSelection,
         suspend: bool,
     ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
         if !self.engine.topology().is_local(0) {
-            return Err((
-                503,
-                format!(
-                    "process-definition suspension must be sent to the deploy-partition owner \
-                     (node {})",
-                    self.engine.topology().owner_of(0)
-                ),
-            ));
+            return self.forward_definition_suspension(selection, suspend).await;
         }
         // Admission (#1932): the detached owner task below is bounded by the
         // same `deploy_owners` slots as a deployment; shed with 503 when
@@ -19039,7 +19033,9 @@ impl ServerImpl {
         };
         if outcomes.is_empty() {
             let what = match &selection {
-                DefinitionSelection::Key(k) => format!("key '{k}'"),
+                DefinitionSelection::Key {
+                    process_definition_key: k,
+                } => format!("key '{k}'"),
                 DefinitionSelection::Id {
                     process_definition_id,
                     version: Some(v),
@@ -19053,6 +19049,58 @@ impl ServerImpl {
             return Err((404, format!("No process definition found with {what}")));
         }
         Ok(outcomes)
+    }
+
+    /// Forwards a definition suspend/resume to the deploy-partition owner over
+    /// the peer link (#2179), the way `forward_deploy` forwards a deploy.
+    /// Rolling-upgrade gate (ADR 0066): an owner that does not advertise
+    /// `FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD` cannot decode the
+    /// frame, so the request is answered 503 naming the owner instead.
+    async fn forward_definition_suspension(
+        &self,
+        selection: DefinitionSelection,
+        suspend: bool,
+    ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
+        let owner = self.engine.topology().owner_of(0);
+        let link = self.peers.link(owner).await.map_err(|e| {
+            (
+                503,
+                format!("deploy-partition owner (node {owner}) unreachable: {e}"),
+            )
+        })?;
+        if !link.supports(
+            nano_falcon_protocol::cluster_join::FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
+        ) {
+            return Err((
+                503,
+                format!(
+                    "process-definition suspension must be sent to the deploy-partition owner \
+                     (node {owner}): it does not accept forwarded requests yet (rolling upgrade \
+                     in progress)"
+                ),
+            ));
+        }
+        let res = link
+            .set_process_definition_suspension(selection, suspend)
+            .await
+            .map_err(|e| {
+                // Suspend/resume is idempotent per version, so an unknown
+                // outcome is safe for the client to retry: 503.
+                (503, format!("definition suspension forward failed: {e}"))
+            })?;
+        if res.status != 200 {
+            let detail = res
+                .body
+                .as_ref()
+                .and_then(|b| b.as_str().map(str::to_string))
+                .unwrap_or_else(|| "definition suspension rejected by owner".to_string());
+            return Err((res.status, detail));
+        }
+        let body = res
+            .body
+            .ok_or((502u16, "owner returned no suspension body".to_string()))?;
+        serde_json::from_value(body)
+            .map_err(|e| (502u16, format!("malformed suspension response: {e}")))
     }
 
     /// The process instances `includeProcessInstances` changes (#2177): every
@@ -19100,7 +19148,12 @@ impl ServerImpl {
                         ),
                     )));
                 };
-                (DefinitionSelection::Key(key), b.include_process_instances)
+                (
+                    DefinitionSelection::Key {
+                        process_definition_key: key,
+                    },
+                    b.include_process_instances,
+                )
             }
             I::ProcessDefinitionSuspensionInstructionById(b) => (
                 DefinitionSelection::Id {
@@ -19196,7 +19249,12 @@ impl ServerImpl {
                         ),
                     )));
                 };
-                (DefinitionSelection::Key(key), b.include_process_instances)
+                (
+                    DefinitionSelection::Key {
+                        process_definition_key: key,
+                    },
+                    b.include_process_instances,
+                )
             }
             I::ProcessDefinitionResumptionInstructionById(b) => (
                 DefinitionSelection::Id {
@@ -27959,26 +28017,7 @@ fn process_definition_state(deployed: &readstore::ProcessDefinitionRow) -> &'sta
     }
 }
 
-/// Which process-definition versions a suspend/resume request (#2177)
-/// selects: one version by key, or by BPMN id (every version, or one).
-#[derive(Clone, Debug)]
-enum DefinitionSelection {
-    Key(u64),
-    Id {
-        process_definition_id: String,
-        version: Option<u32>,
-        tenant_id: Option<String>,
-    },
-}
-
-/// One selected version and whether the request changed its suspension
-/// state (`false` = it was already in the requested state).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DefinitionSuspensionOutcome {
-    process_definition_key: u64,
-    version: i32,
-    changed: bool,
-}
+use nano_falcon_protocol::{DefinitionSelection, DefinitionSuspensionOutcome};
 
 /// Resolves a [`DefinitionSelection`] against the deploy partition's
 /// definition registry, key-ordered. Empty when nothing matches.
@@ -27988,7 +28027,9 @@ fn select_definition_versions(
 ) -> Vec<(u64, i32)> {
     let versions = seed_versions(&state.process_versions, &state.processes, |d| d.key);
     match selection {
-        DefinitionSelection::Key(key) => versions
+        DefinitionSelection::Key {
+            process_definition_key: key,
+        } => versions
             .get(key)
             .map(|d| vec![(d.key, d.version)])
             .unwrap_or_default(),
@@ -55411,7 +55452,12 @@ mod subscription_placement_tests {
             .try_acquire_owned()
             .expect("one permit");
         let err = server
-            .apply_definition_suspension(DefinitionSelection::Key(1), true)
+            .apply_definition_suspension(
+                DefinitionSelection::Key {
+                    process_definition_key: 1,
+                },
+                true,
+            )
             .await
             .expect_err("saturated owners must shed");
         assert_eq!(err.0, 503);
@@ -55419,7 +55465,12 @@ mod subscription_placement_tests {
         drop(held);
         // Unsaturated: admitted (404 for an unknown key), permit returned.
         let err = server
-            .apply_definition_suspension(DefinitionSelection::Key(1), true)
+            .apply_definition_suspension(
+                DefinitionSelection::Key {
+                    process_definition_key: 1,
+                },
+                true,
+            )
             .await
             .expect_err("unknown key");
         assert_eq!(err.0, 404);
