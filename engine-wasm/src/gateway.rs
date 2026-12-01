@@ -491,10 +491,11 @@ fn resolve(method: &str, path: &str) -> Result<(&'static Route, Vec<String>), Pr
     ))
 }
 
-/// The detail of the native gateway's 415 — axum's `Json` rejection text,
-/// verbatim, so both transports explain it identically (#2020).
+/// The detail of the native gateway's 415 as production serves it: axum's
+/// `Json` rejection normalized by the server's `error_parity` layer, so both
+/// transports explain it identically (#2020, #2158).
 pub(crate) const UNSUPPORTED_MEDIA_TYPE_DETAIL: &str =
-    "Expected request with `Content-Type: application/json`";
+    "Content-Type is not supported; expected 'application/json'.";
 
 /// The native gateway's `Content-Type` rule for a route's body (#2020),
 /// applied before dispatch so a rejected request executes nothing. A JSON body
@@ -516,7 +517,7 @@ fn media_type(
     }
     Err(Problem {
         status: 415,
-        title: "UNSUPPORTED_MEDIA_TYPE".to_string(),
+        title: "Unsupported Media Type".to_string(),
         detail: UNSUPPORTED_MEDIA_TYPE_DETAIL.to_string(),
     })
 }
@@ -539,10 +540,6 @@ fn header<'a>(headers: &'a BTreeMap<String, String>, name: &str) -> Option<&'a s
         .map(|(_, v)| v.as_str())
 }
 
-/// axum's `JsonSyntaxError` rejection prefix: the native gateway's text for a
-/// body that does not parse as JSON (#2034).
-const JSON_SYNTAX_REJECTION_PREFIX: &str = "Failed to parse the request body as JSON: ";
-
 /// axum's `InvalidBoundary` multipart rejection text: the native gateway's
 /// answer to a deployment without a usable multipart boundary (#2034).
 const INVALID_BOUNDARY_REJECTION: &str = "Invalid `boundary` for `multipart/form-data` request";
@@ -554,15 +551,14 @@ fn body<T>(raw: &str) -> Result<Option<T>, Problem>
 where
     T: serde::de::DeserializeOwned + Serialize + nanobpmn_search::validator::Validate,
 {
-    // A body that is not JSON at all is rejected with axum's own `Json`
-    // extractor text, exactly as the native gateway answers it (#2034). Only
+    // A body that is not JSON at all is rejected with the serde syntax
+    // diagnostic, as the served native gateway answers it: axum's `Json`
+    // extractor prefix is stripped by `error_parity` (#2034, #2158). Only
     // a zero-byte body is absent, as in native `OptionalJson`: whitespace is a
     // syntax error, never an absent body that lets the command through.
     if !raw.is_empty() {
         if let Err(e) = serde_json::from_str::<serde_json::Value>(raw) {
-            return Err(Problem::invalid(format!(
-                "{JSON_SYNTAX_REJECTION_PREFIX}{e}"
-            )));
+            return Err(Problem::invalid(e.to_string()));
         }
     }
     let parsed = nanobpmn_search::strict::decode_strict::<T>(raw.as_bytes())

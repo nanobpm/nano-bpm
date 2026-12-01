@@ -1029,11 +1029,13 @@ fn whitespace_only_optional_body_is_rejected_before_mutation() {
     for ws in [" ", "\n", " \t\r\n "] {
         let res = eng.handle_request("POST", &path, &headers, ws);
         assert_eq!(res.status, 400, "{ws:?}: {}", res.body);
+        // The served native detail (#2158): serde's syntax diagnostic with
+        // axum's extractor prefix stripped by `error_parity`.
         assert!(
             json_body(&res)["detail"]
                 .as_str()
                 .unwrap_or_default()
-                .starts_with("Failed to parse the request body as JSON: "),
+                .starts_with("EOF while parsing a value at line "),
             "{ws:?}: {}",
             res.body
         );
