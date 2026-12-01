@@ -40,6 +40,7 @@ mod mi_start;
 mod migration;
 mod modify;
 mod resolve;
+mod start_message_guard;
 mod step_guard;
 pub(crate) mod stranded_completion;
 mod stranded_repair;
@@ -5603,7 +5604,10 @@ impl Engine {
                             // started (#2198): with partition 0 starting the
                             // instance, its catch can open here BEFORE this
                             // (message) partition sees the same publication.
-                            && s.start_message_key != Some(message_key)
+                            && !start_message_guard::is_starting_message(
+                                s.start_message_key,
+                                message_key,
+                            )
                     })
                     .map(|s| s.key)
                     .collect();
@@ -8777,7 +8781,7 @@ impl Engine {
             if self.state.buffered_messages.get(&entry.1).is_some_and(|m| {
                 m.is_live_at(now)
                     && !m.correlated_instances.contains(&instance_key)
-                    && start_message_key != Some(m.key)
+                    && !start_message_guard::is_starting_message(start_message_key, m.key)
             }) {
                 found = Some(entry.1);
                 break;
