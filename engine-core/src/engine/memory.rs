@@ -296,14 +296,10 @@ impl Engine {
     /// never needs a completed instance again, because no command can target
     /// one (its jobs are settled, its timers fired, its subscriptions closed).
     pub fn evict_instance(&mut self, key: Key) -> bool {
-        let terminal = matches!(
-            self.state.instances.get(&key).map(|i| i.state),
-            Some(ProcessInstanceState::Completed | ProcessInstanceState::Terminated)
-        );
-        if !terminal {
+        if !self.is_terminal_instance(key, &|_| false) {
             return false;
         }
-        self.remove_instance_set(&BTreeSet::from([key]));
+        self.remove_instance_set(&BTreeSet::from([key]), &|_| false);
         true
     }
 
@@ -318,12 +314,42 @@ impl Engine {
     /// instances evicted. Does **not** shrink the maps — capacity is reused by
     /// the next instances, which is exactly what is wanted under sustained load.
     pub fn evict_instances(&mut self, keys: &[Key]) -> usize {
+        self.evict_instances_with(keys, &|_| false)
+    }
+
+    /// Evicts a terminal `key` WITHOUT the #2145 release pin — exactly what a
+    /// previous-release binary's [`Engine::evict_instance`] did. Exists only so
+    /// test fixtures can reproduce the hot cache an older binary left behind
+    /// (a completed child evicted while its parent was still parked);
+    /// production code must use `evict_instance`.
+    #[doc(hidden)]
+    pub fn evict_instance_unpinned(&mut self, key: Key) -> bool {
+        let terminal = matches!(
+            self.state.instances.get(&key).map(|i| i.state),
+            Some(ProcessInstanceState::Completed | ProcessInstanceState::Terminated)
+        );
+        if !terminal {
+            return false;
+        }
+        self.remove_instance_set(&BTreeSet::from([key]), &|_| false);
+        true
+    }
+
+    /// [`Engine::evict_instances`] for a host with a cold tier: `parent_is_cold`
+    /// answers whether an instance key is cold-spilled (not resident), so a
+    /// completed child whose parent is cold is retained (#2145, see
+    /// [`Engine::is_terminal_instance`]).
+    pub fn evict_instances_with(
+        &mut self,
+        keys: &[Key],
+        parent_is_cold: &dyn Fn(Key) -> bool,
+    ) -> usize {
         let terminal: BTreeSet<Key> = keys
             .iter()
             .copied()
-            .filter(|&k| self.is_terminal_instance(k))
+            .filter(|&k| self.is_terminal_instance(k, parent_is_cold))
             .collect();
-        self.remove_instance_set(&terminal).len()
+        self.remove_instance_set(&terminal, parent_is_cold).len()
     }
 
     /// Follower-side reaping driven by the partition leader's out-of-band
@@ -343,22 +369,52 @@ impl Engine {
     /// what a later log entry does. An instance still live here is reaped by
     /// the apply-time terminal eviction once its terminating entry applies.
     pub fn retire_instances(&mut self, keys: &[Key]) -> Vec<Key> {
+        self.retire_instances_with(keys, &|_| false)
+    }
+
+    /// [`Engine::retire_instances`] honouring the host's cold tier (see
+    /// [`Engine::evict_instances_with`]).
+    pub fn retire_instances_with(
+        &mut self,
+        keys: &[Key],
+        parent_is_cold: &dyn Fn(Key) -> bool,
+    ) -> Vec<Key> {
         let terminal: BTreeSet<Key> = keys
             .iter()
             .copied()
-            .filter(|&k| self.is_terminal_instance(k))
+            .filter(|&k| self.is_terminal_instance(k, parent_is_cold))
             .collect();
-        self.remove_instance_set(&terminal).into_iter().collect()
+        self.remove_instance_set(&terminal, parent_is_cold)
+            .into_iter()
+            .collect()
     }
 
     /// Whether `key` is a resident instance that is terminal (completed or
     /// terminated) in this engine's own applied state — the only instances an
     /// out-of-band reap may remove (#1908).
-    fn is_terminal_instance(&self, key: Key) -> bool {
+    ///
+    /// A completed call-activity child whose parent is still parked on its
+    /// call activity is NOT reapable (#2145): it is the only record of the
+    /// lost release the stranded-completion safety net replays, so evicting it
+    /// would make the repair depend on when this replica's cache was evicted.
+    /// The same holds when the parent is not resident but COLD (a legacy,
+    /// pre-#2087-pin spill): the engine cannot see the cold parent's tokens,
+    /// so `parent_is_cold` (the host's cold-tier lookup) conservatively keeps
+    /// the child until the parent is rehydrated and the resident rule decides.
+    fn is_terminal_instance(&self, key: Key, parent_is_cold: &dyn Fn(Key) -> bool) -> bool {
+        let Some(instance) = self.state.instances.get(&key) else {
+            return false;
+        };
+        let cold_parent = instance.state == ProcessInstanceState::Completed
+            && instance.parent_element_instance_key.is_some()
+            && instance
+                .parent_process_instance_key
+                .is_some_and(|p| !self.state.instances.contains_key(&p) && parent_is_cold(p));
         matches!(
-            self.state.instances.get(&key).map(|i| i.state),
-            Some(ProcessInstanceState::Completed | ProcessInstanceState::Terminated)
-        )
+            instance.state,
+            ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+        ) && !self.child_awaits_release(key)
+            && !cold_parent
     }
 
     /// The retirement low-water mark this partition's **owner** broadcasts to its
@@ -404,10 +460,21 @@ impl Engine {
     /// children is kept until they are gone, so each call removes at most
     /// `max_remove` instances even across a large ended subtree.
     pub fn retire_below(&mut self, low_water: Key, max_remove: usize) -> Vec<Key> {
+        self.retire_below_with(low_water, max_remove, &|_| false)
+    }
+
+    /// [`Engine::retire_below`] honouring the host's cold tier (see
+    /// [`Engine::evict_instances_with`]).
+    pub fn retire_below_with(
+        &mut self,
+        low_water: Key,
+        max_remove: usize,
+        parent_is_cold: &dyn Fn(Key) -> bool,
+    ) -> Vec<Key> {
         let scan_budget = max_remove
             .saturating_mul(RETIRE_BELOW_SCAN_FACTOR)
             .max(RETIRE_BELOW_MIN_SCAN);
-        self.retire_below_bounded(low_water, max_remove, scan_budget)
+        self.retire_below_scan(low_water, max_remove, scan_budget, parent_is_cold)
     }
 
     /// [`Engine::retire_below`] with an explicit bound on the number of
@@ -416,11 +483,22 @@ impl Engine {
     /// single-writer actor. The scan resumes from a cursor and wraps to the
     /// start once it reaches `low_water`, so a terminal instance behind a long
     /// live prefix is still reached within a bounded number of calls.
+    #[cfg(test)]
     pub(crate) fn retire_below_bounded(
         &mut self,
         low_water: Key,
         max_remove: usize,
         scan_budget: usize,
+    ) -> Vec<Key> {
+        self.retire_below_scan(low_water, max_remove, scan_budget, &|_| false)
+    }
+
+    fn retire_below_scan(
+        &mut self,
+        low_water: Key,
+        max_remove: usize,
+        scan_budget: usize,
+        parent_is_cold: &dyn Fn(Key) -> bool,
     ) -> Vec<Key> {
         if self.state.instances.is_empty() || max_remove == 0 || scan_budget == 0 {
             return Vec::new();
@@ -442,12 +520,16 @@ impl Engine {
             // descendant closure in `remove_instance_set` never expands a
             // single pick past `max_remove` (a wide ended subtree drains across
             // ticks instead of monopolizing the actor in one call).
-            if self.is_terminal_instance(k) && !self.state.children_by_parent.contains_key(&k) {
+            if self.is_terminal_instance(k, parent_is_cold)
+                && !self.state.children_by_parent.contains_key(&k)
+            {
                 victims.insert(k);
             }
         }
         self.retire_cursor = next_cursor;
-        self.remove_instance_set(&victims).into_iter().collect()
+        self.remove_instance_set(&victims, parent_is_cold)
+            .into_iter()
+            .collect()
     }
 
     /// Shared removal pass for [`Engine::evict_instances`],
@@ -464,14 +546,18 @@ impl Engine {
     /// (an ended grandchild, retained user tasks) would become unreachable from
     /// the root and survive a later deletion of that root. Returns the keys
     /// actually removed (a superset of the terminal `victims`).
-    fn remove_instance_set(&mut self, victims: &BTreeSet<Key>) -> BTreeSet<Key> {
+    fn remove_instance_set(
+        &mut self,
+        victims: &BTreeSet<Key>,
+        parent_is_cold: &dyn Fn(Key) -> bool,
+    ) -> BTreeSet<Key> {
         let mut closed: BTreeSet<Key> = BTreeSet::new();
         for &victim in victims {
             if closed.contains(&victim) {
                 continue;
             }
             for k in self.state.resident_instance_tree(victim) {
-                if k == victim || self.is_terminal_instance(k) {
+                if k == victim || self.is_terminal_instance(k, parent_is_cold) {
                     closed.insert(k);
                 }
             }
@@ -495,21 +581,22 @@ impl Engine {
     /// when the read model is already caught up, so recovered hot state holds
     /// only in-flight instances rather than the whole history.
     pub fn evict_completed(&mut self) -> usize {
-        let done: Vec<Key> = self
+        self.evict_completed_with(&|_| false)
+    }
+
+    /// [`Engine::evict_completed`] honouring the host's cold tier (see
+    /// [`Engine::evict_instances_with`]): a completed child whose parent is a
+    /// cold (legacy-spilled) instance is retained, because the post-adoption
+    /// sweep runs BEFORE the recovery scan can rehydrate that parent (#2145).
+    pub fn evict_completed_with(&mut self, parent_is_cold: &dyn Fn(Key) -> bool) -> usize {
+        let done: BTreeSet<Key> = self
             .state
             .instances
-            .iter()
-            .filter(|(_, i)| {
-                matches!(
-                    i.state,
-                    ProcessInstanceState::Completed | ProcessInstanceState::Terminated
-                )
-            })
-            .map(|(k, _)| *k)
+            .keys()
+            .copied()
+            .filter(|k| self.is_terminal_instance(*k, parent_is_cold))
             .collect();
-        for key in &done {
-            self.evict_instance(*key);
-        }
+        let done = self.remove_instance_set(&done, parent_is_cold);
         if !done.is_empty() {
             self.shrink();
         }
@@ -839,6 +926,9 @@ impl Engine {
             || instance.active.is_empty()
             || instance.variables_spilled
             || pinned.contains(key)
+            // #2145: a stranded instance stays resident, so the safety net's
+            // resident scan finds it whatever this replica's spill history.
+            || self.is_stranded(*key)
         {
             return false;
         }
@@ -927,7 +1017,28 @@ impl Engine {
         if self.has_live_resident_child(key) {
             return None;
         }
+        // #2145: same rule as `is_cold_spillable` — a stranded instance stays
+        // resident so the safety net sees it on every replica.
+        if self.is_stranded(key) {
+            return None;
+        }
+        self.lift_instance(key)
+    }
 
+    /// Lifts `key` out of hot state WITHOUT the residency pins of
+    /// [`Engine::snapshot_instance`]. Exists only so host test fixtures can
+    /// construct the legacy (pre-#2087/#2145-pin) cold residency an older
+    /// binary left on disk; production code must use `snapshot_instance`.
+    #[doc(hidden)]
+    pub fn snapshot_instance_unpinned(&mut self, key: Key) -> Option<state::InstanceSnapshot> {
+        let instance = self.state.instances.get(&key)?;
+        if instance.state != ProcessInstanceState::Active || instance.variables_spilled {
+            return None;
+        }
+        self.lift_instance(key)
+    }
+
+    fn lift_instance(&mut self, key: Key) -> Option<state::InstanceSnapshot> {
         let mut jobs = Vec::new();
         if let Some(job_keys) = self.state.jobs_by_instance.remove(&key) {
             for job_key in job_keys {

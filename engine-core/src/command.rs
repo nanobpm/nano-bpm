@@ -990,18 +990,46 @@ pub enum Command {
     /// a no-op — lenience can never be cleared, so no replica can strand a
     /// leader-local activation its peers never saw.
     SetLenientCompletion { lenient: bool },
-    /// Replay a lost completion step for each named instance (#2087): the
-    /// stranded-completion safety net. The host scans
-    /// [`crate::Engine::stranded_completion_candidates`] at startup and
-    /// periodically, and proposes the result. On apply the engine re-decides
-    /// every key against current state (stale or unknown keys are no-ops) and
-    /// either completes an instance whose every token rests on a plain none
-    /// end event with nothing pending, or releases the parent call activity
-    /// of a completed child that never released it. Carries explicit keys so
-    /// the host can page each named instance (and its parent) in before apply,
-    /// making the outcome independent of replica-local residency. Additive
-    /// brand-new variant — old journals never carry it.
-    RecoverStrandedCompletions { instance_keys: Vec<Key> },
+    /// Replay lost completion steps (#2087): the stranded-completion safety
+    /// net. The partition leader builds it with
+    /// [`crate::Engine::stranded_completion_command`] at startup and
+    /// periodically, and proposes it through the log.
+    ///
+    /// The leader DECIDES; every replica applies that decision (#2145).
+    /// Apply never consults evidence a replica may hold or lack depending on
+    /// its own cache history (a completed child evicted or cold-spilled on
+    /// one replica but resident on another), so the outcome is a pure
+    /// function of the replicated log:
+    ///
+    /// - `instance_keys`: active instances whose every token rests on a plain
+    ///   none end event with nothing pending — the tokens are completed.
+    ///   Active instances are never evicted and cold ones are paged in before
+    ///   apply, so the re-check reads replicated state only.
+    /// - `call_releases`: `(parent instance, call-activity element instance)`
+    ///   pairs whose completed child never released them. The apply re-checks
+    ///   only the parent side (still parked on that call activity, no live
+    ///   child, no pending work, consumes no child output) and releases it;
+    ///   it never needs the completed child itself.
+    ///
+    /// Stale or unknown entries are no-ops. Additive brand-new variant — old
+    /// journals never carry it.
+    RecoverStrandedCompletions {
+        instance_keys: Vec<Key>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        call_releases: Vec<(Key, Key)>,
+    },
+    /// The stranded-repair upgrade boundary (#2145): the ONE log entry that
+    /// switches [`Command::RecoverStrandedCompletions`] from the previous
+    /// release's apply semantics to the leader-decided ones (parent-addressed
+    /// `call_releases`, output-consuming calls fail closed). Emits
+    /// [`crate::Event::StrandedRepairBoundaryMarked`] once; idempotent.
+    ///
+    /// Every replica switches at the same log index whatever binary it runs
+    /// or whatever it holds in cache, so replaying a retained pre-boundary log
+    /// reproduces exactly the state the previous release produced. Proposed by
+    /// a leader (via [`crate::Engine::stranded_completion_command`]) only once
+    /// every member runs a binary that understands it. Additive variant.
+    MarkStrandedRepairBoundary,
 }
 
 /// Which off-heap tier lost an orphan's payload (#1447).
@@ -1431,9 +1459,17 @@ impl Command {
             | Command::QuarantineOffheapOrphan { instance_key, .. }
             | Command::QuarantineColdOrphan { instance_key } => h.key(*instance_key),
             Command::SetLenientCompletion { lenient } => h.str(if *lenient { "1" } else { "0" }),
-            Command::RecoverStrandedCompletions { instance_keys } => {
+            Command::MarkStrandedRepairBoundary => {}
+            Command::RecoverStrandedCompletions {
+                instance_keys,
+                call_releases,
+            } => {
                 for key in instance_keys {
                     h.key(*key);
+                }
+                for (parent, call_eik) in call_releases {
+                    h.key(*parent);
+                    h.key(*call_eik);
                 }
             }
             Command::MigrateInstance {
@@ -1545,6 +1581,7 @@ impl Command {
             Command::QuarantineColdOrphan { .. } => "quarantine_cold_orphan",
             Command::SetLenientCompletion { .. } => "set_lenient_completion",
             Command::RecoverStrandedCompletions { .. } => "recover_stranded_completions",
+            Command::MarkStrandedRepairBoundary => "mark_stranded_repair_boundary",
         }
     }
 

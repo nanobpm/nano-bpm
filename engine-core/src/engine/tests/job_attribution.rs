@@ -1259,6 +1259,7 @@ fn cascade_deadlines_cover_recover_stranded_completions() {
         .key;
     let command = Command::RecoverStrandedCompletions {
         instance_keys: vec![leaf_key],
+        call_releases: Vec::new(),
     };
     let deadlines = e.resolve_cascade_terminal_deadlines_with(&command, &cold);
     assert_eq!(deadlines.get(&top_job), Some(&7_100));

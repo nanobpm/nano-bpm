@@ -1722,6 +1722,13 @@ pub enum Event {
     /// the same log index, a snapshot carries it and a journal replay restores
     /// it. Additive variant (old journals never contain it).
     LenientCompletionSet { lenient: bool },
+    /// The stranded-repair upgrade boundary was crossed (#2145) by a
+    /// replicated [`crate::Command::MarkStrandedRepairBoundary`]. From this
+    /// record on, `RecoverStrandedCompletions` applies the leader-decided
+    /// semantics; before it, the previous release's. Engine state: a snapshot
+    /// carries it and a journal replay restores it at the same position.
+    /// Additive variant (old journals never contain it).
+    StrandedRepairBoundaryMarked,
     RaftEntryApplied {
         index: u64,
         raft_state: String,
@@ -2590,6 +2597,7 @@ impl Event {
             | Event::ProcessStartTimerFired { .. }
             | Event::RaftEntryApplied { .. }
             | Event::LenientCompletionSet { .. }
+            | Event::StrandedRepairBoundaryMarked
             | Event::RoutedDeliveryRecorded { .. }
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }
@@ -3538,6 +3546,17 @@ pub fn decode_record_json(line: &str) -> Result<Record, EventDecodeError> {
             // Walk EVERY top-level member (duplicates included — a DOM would
             // keep only the last) so each `event` occurrence is classified.
             return match top_level_members(line) {
+                // Not an object. A unit variant's bare form is a complete JSON
+                // string (`"StrandedRepairBoundaryMarked"`), so the bare-event
+                // decoder classifies exactly that shape: a known unit variant
+                // decodes, an unknown one is the typed fail-closed
+                // `UnknownVariant`. Anything else (a torn tail, including a torn
+                // envelope) stays `Malformed`.
+                None if serde_json::from_str::<&serde_json::value::RawValue>(line)
+                    .is_ok_and(|raw| raw.get().trim_start().starts_with('"')) =>
+                {
+                    decode_event_json(line).map(Record::bare)
+                }
                 None => Err(malformed()),
                 Some(members) => {
                     // Scan ALL `event` occurrences before failing: a malformed

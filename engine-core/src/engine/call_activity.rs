@@ -118,6 +118,10 @@ impl Engine {
     /// parent is parked on its call activity waiting for the child's
     /// completion to release it, and that release looks the parent up in
     /// RESIDENT state — so it must never be cold-spilled while the child runs.
+    ///
+    /// A completed child still awaiting its release (#2145, see
+    /// [`Self::child_awaits_release`]) counts too: the stranded-completion
+    /// safety net releases the parent through the same resident lookup.
     pub(super) fn has_live_resident_child(&self, instance_key: Key) -> bool {
         self.state
             .children_by_parent
@@ -129,6 +133,40 @@ impl Engine {
                     .instances
                     .get(child)
                     .is_some_and(Self::is_live_child)
+                    || self.child_awaits_release(*child)
+            })
+    }
+
+    /// Whether `child_key` is a COMPLETED call-activity child whose resident
+    /// parent is still active on the call activity that spawned it — the
+    /// lost-release shape (#2087). A healthy completion releases the parent in
+    /// the same command, but between commands this also holds when the
+    /// release itself raised an incident (e.g. a failed output mapping) that
+    /// parks the parent on the call activity, and for stranded shapes the net
+    /// declines to repair (output-consuming calls, execution listeners). The
+    /// pin is deliberately conservative: such a child is the only record a
+    /// release can be replayed from, so eviction keeps it (and its parent)
+    /// resident until the incident is resolved or the instance is handled by
+    /// hand (#2145).
+    pub(super) fn child_awaits_release(&self, child_key: Key) -> bool {
+        let Some(child) = self.state.instances.get(&child_key) else {
+            return false;
+        };
+        let (Some(parent), Some(call_eik)) = (
+            child.parent_process_instance_key,
+            child.parent_element_instance_key,
+        ) else {
+            return false;
+        };
+        // Active OR Suspended: suspending a parked parent keeps its call
+        // token in `active`, and the release is still owed once it resumes —
+        // evicting the child meanwhile would lose the only record of it.
+        child.state == ProcessInstanceState::Completed
+            && self.state.instances.get(&parent).is_some_and(|p| {
+                matches!(
+                    p.state,
+                    ProcessInstanceState::Active | ProcessInstanceState::Suspended
+                ) && p.active.contains_key(&call_eik)
             })
     }
 

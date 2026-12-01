@@ -705,6 +705,52 @@ The mixed-binary upgrade harness (`scripts/upgrade-harness.sh run <dir>`, nightl
 workflow `upgrade-harness-nightly.yml`) checks this contract with a real 3-node
 cluster that mixes the previous release and the current build.
 
+#### Stranded-completion repair during an upgrade
+
+The automatic repair of call-activity children stuck at their end event
+(`stranded-completion-recovery-v2`, #2087 and #2145) is safe to roll:
+
+- **Mixed versions.** The leader proposes the repair only once every member
+  advertises `stranded-completion-recovery-v2`; followers apply the leader's
+  decision rather than re-deriving it. A member that advertises only
+  `stranded-completion-recovery-v1` (the #2087 release) does not count, so a
+  cluster that mixes v1 and v2 binaries proposes no repair: the stuck
+  instances stay stuck on every replica until every member runs v2.
+- **One upgrade boundary, in the log.** The first thing an all-v2 leader
+  proposes is a single upgrade boundary entry (`MarkStrandedRepairBoundary`).
+  Every repair entry before it applies with the v1 meaning, and every entry
+  after it with the v2 meaning, on every replica, whichever binary applies
+  it and whenever that replica upgraded. A retained pre-boundary log,
+  replayed by a v2 binary, therefore rebuilds exactly the state the v1
+  release produced, and a follower that upgrades mid-log applies the same
+  events as the leader. The boundary is engine state: snapshots carry it and
+  journal replay restores it.
+- **Output vocabulary.** Apart from the one boundary record, the repair writes
+  only event types the previous release already reads (element and instance
+  completion, variable updates, job creation). It leaves the same state,
+  variables included, that a completion that was never lost would have left.
+  Exporters and read models need no change; they ignore the boundary record.
+- **Output is never silently replaced.** When the child is still resting on
+  its end event, its variables are retained (also when an older binary evicted
+  the instance to cold storage before the upgrade), and the repair releases
+  the parent with the child's output, exactly as the lost completion would
+  have. When a child had already completed but never released its parent, the
+  child's variables are gone. If the call activity propagates child variables
+  or has output mappings, the repair then leaves the parent waiting on the
+  call activity rather than continuing it with stale values. Resolve such an
+  instance by hand.
+- **Replicas never diverge.** The partition leader decides the repair and
+  writes that decision into the replicated log, naming a lost release by the
+  parent's call activity. Every replica applies the logged decision; none
+  re-derives it from its own cache, so a replica whose older binary evicted or
+  spilled the evidence ends in exactly the same state as the leader.
+- **Cache eviction.** A stranded instance, and a completed child still waiting
+  to release its parent, are never evicted or spilled to cold storage, so
+  every replica finds and repairs the same instances. This includes a
+  completed child whose parent is parked on an incident at the call activity
+  (for example a failed output mapping) or is left for manual repair: both
+  stay resident until the incident is resolved or the instance is handled.
+
 ## Tune durability and performance
 
 Single-node defaults are tuned for correctness and need no thought: one partition,

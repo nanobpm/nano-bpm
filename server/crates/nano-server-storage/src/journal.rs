@@ -510,6 +510,9 @@ pub struct Journal {
     /// partition (engine millis); `None` until the first scan, so the first
     /// tick after startup always scans.
     stranded_sweep_at: Option<u64>,
+    /// Resume point of the budgeted cold stranded-child page-in (#2145): the
+    /// last cold entry examined by the previous sweep, `None` to start over.
+    stranded_cold_cursor: Option<Key>,
     /// Instances whose off-heap payload aborted the latest snapshot fold, and
     /// log-dedupe state for them (#1385). Surfaced on `/health` so an operator
     /// can name what blocks compaction instead of grepping a per-tick ERROR.
@@ -763,6 +766,11 @@ fn instance_is_live(state: &State, key: Key) -> bool {
         )
     })
 }
+
+/// Most cold index entries one stranded sweep examines (#2145), so a large
+/// cold backlog drains over successive sweeps instead of blocking the
+/// single-writer tick and defeating memory-pressure spilling.
+pub const STRANDED_COLD_PAGE_BUDGET: usize = 64;
 
 const SPILL_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
@@ -1392,6 +1400,7 @@ impl Journal {
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
             stranded_sweep_at: None,
+            stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1432,6 +1441,7 @@ impl Journal {
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
             stranded_sweep_at: None,
+            stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1581,7 +1591,7 @@ impl Journal {
         // terminal ring would otherwise have its retained supersede recreated
         // as a pending report the sender's checkpoint does not hold. Still
         // BEFORE the backlog rebuild, which must see only in-flight work.
-        self.engine.evict_completed();
+        self.evict_completed_retaining_cold_parents();
         // #1608: a report whose supersede is DURABLE survives the adoption —
         // the snapshot the leader sent covers only settled state, so a
         // supersede whose retry never committed must be re-parked from the
@@ -1683,7 +1693,7 @@ impl Journal {
         // eviction for them — without this sweep the rebuilt engine pins its
         // whole completed history resident indefinitely (the boot path runs the
         // same post-catch-up `evict_completed` for the same reason).
-        self.engine.evict_completed();
+        self.evict_completed_retaining_cold_parents();
         // Orphan reports describe the superseded engine (#1574 review).
         self.discard_orphan_reports();
         // #1608: a report whose supersede is DURABLE survives the rebuild —
@@ -1759,6 +1769,7 @@ impl Journal {
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
             stranded_sweep_at: None,
+            stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1808,6 +1819,7 @@ impl Journal {
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
             stranded_sweep_at: None,
+            stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1865,6 +1877,7 @@ impl Journal {
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
             stranded_sweep_at: None,
+            stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -1916,6 +1929,7 @@ impl Journal {
             quarantined: Mutex::default(),
             offheap_read_failures: AtomicU64::new(0),
             stranded_sweep_at: None,
+            stranded_cold_cursor: None,
             snapshot_blockers: SnapshotBlockers::default(),
             replicated_apply: false,
             orphans: OrphanReporting::default(),
@@ -2988,9 +3002,13 @@ impl Journal {
             // #2087 review: recovery completes each named instance and runs
             // the completion cascade into its ancestors (output mappings,
             // parent continuation), so every one of them needs real variables.
-            Command::RecoverStrandedCompletions { instance_keys } => {
+            Command::RecoverStrandedCompletions {
+                instance_keys,
+                call_releases,
+            } => {
                 let mut keys = Vec::new();
-                for key in instance_keys {
+                let parents = call_releases.iter().map(|(parent, _)| parent);
+                for key in instance_keys.iter().chain(parents) {
                     let mut hops = BTreeSet::new();
                     let mut cur = Some(*key);
                     while let Some(k) = cur {
@@ -3176,7 +3194,21 @@ impl Journal {
         // #2087: the stranded-completion replay may release a named child's
         // parent — page a cold parent of a RESIDENT named child in too (a
         // cold named child brings its ancestors along in `rehydrate_cold`).
-        if let Command::RecoverStrandedCompletions { instance_keys } = command {
+        if let Command::RecoverStrandedCompletions {
+            instance_keys,
+            call_releases,
+        } = command
+        {
+            // #2145: a leader-decided release names the parent itself; page
+            // it, its ancestors and its whole call tree (live children
+            // included) in, so the parent-side re-check reads the same state
+            // on every replica whatever its residency.
+            let released: Vec<Key> = call_releases.iter().map(|(parent, _)| *parent).collect();
+            for parent in &released {
+                if let Some(key) = self.rehydrate_ancestor_chain(Some(*parent)) {
+                    unavailable.get_or_insert(key);
+                }
+            }
             // The WHOLE ancestor chain, through any residency mix (#2104).
             let parents: Vec<Key> = instance_keys
                 .iter()
@@ -3188,7 +3220,8 @@ impl Journal {
                     unavailable.get_or_insert(key);
                 }
             }
-            if let Some(key) = self.rehydrate_trees_of(instance_keys) {
+            let trees: Vec<Key> = instance_keys.iter().copied().chain(released).collect();
+            if let Some(key) = self.rehydrate_trees_of(&trees) {
                 unavailable.get_or_insert(key);
             }
         }
@@ -3455,6 +3488,26 @@ impl Journal {
         spilled
     }
 
+    /// Test hook (#2145): spills `key` the way a pre-pin binary did — ignoring
+    /// the #2087 spill pin — so a test can reproduce a legacy cold layout.
+    #[cfg(test)]
+    pub(crate) fn legacy_spill_unpinned(&mut self, key: Key) -> bool {
+        let Some(store) = self.cold.as_ref().map(|c| Arc::clone(&c.store)) else {
+            return false;
+        };
+        let Some(snapshot) = self.engine.snapshot_instance_unpinned(key) else {
+            return false;
+        };
+        if store.put_cold(key, &snapshot).is_err() {
+            self.engine.rehydrate_instance(snapshot);
+            return false;
+        }
+        if let Some(cold) = self.cold.as_mut() {
+            cold.index.insert(&snapshot);
+        }
+        true
+    }
+
     /// Test hook: rehydrates every cold instance back into hot state through the
     /// production rehydration path, returning `(restored, failed)` where `failed`
     /// counts instances that were absent or unreadable. Lets a replica-parity
@@ -3516,7 +3569,9 @@ impl Journal {
             // than aborting the eviction pass.
             let _ = store.forget(keys);
         }
-        self.engine.evict_instances(keys)
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        self.engine
+            .evict_instances_with(keys, &|k| cold.is_some_and(|i| i.contains(k)))
     }
 
     /// Follower-side reaping for the partition leader's out-of-band retirement
@@ -3531,7 +3586,10 @@ impl Journal {
     /// dormant, i.e. live, by construction, so the cold tier is never touched:
     /// it is rehydrated and evicted through the log like any live instance.
     pub fn retire_instances(&mut self, keys: &[Key]) -> usize {
-        let reaped = self.engine.retire_instances(keys);
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        let reaped = self
+            .engine
+            .retire_instances_with(keys, &|k| cold.is_some_and(|i| i.contains(k)));
         self.forget_reaped(reaped)
     }
 
@@ -3567,7 +3625,17 @@ impl Journal {
     /// Evicts every completed instance from hot state (used after a boot replay,
     /// once the read model is caught up). Mirrors [`Engine::evict_completed`].
     pub fn evict_completed(&mut self) -> usize {
-        self.engine.evict_completed()
+        self.evict_completed_retaining_cold_parents()
+    }
+
+    /// The single cold-aware completed sweep (#2145): a completed child whose
+    /// parent sits in the cold tier is kept, because the sweep can run before
+    /// the recovery scan rehydrates that parent and the child is then the only
+    /// record of its lost release.
+    fn evict_completed_retaining_cold_parents(&mut self) -> usize {
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        self.engine
+            .evict_completed_with(&|k| cold.is_some_and(|i| i.contains(k)))
     }
 
     /// The owner-side low-water mark broadcast to this partition's follower
@@ -3587,7 +3655,10 @@ impl Journal {
     /// instances, and reaping them here would make this replica answer later
     /// activations and completions differently from the leader (#1908).
     pub fn retire_below(&mut self, low_water: Key, max_remove: usize) -> usize {
-        let reaped = self.engine.retire_below(low_water, max_remove);
+        let cold = self.cold.as_ref().map(|c| &c.index);
+        let reaped = self.engine.retire_below_with(low_water, max_remove, &|k| {
+            cold.is_some_and(|i| i.contains(k))
+        });
         self.forget_reaped(reaped)
     }
 
@@ -4717,24 +4788,26 @@ impl Journal {
     /// cold-spilled (the command that would rehydrate and fire them is never
     /// proposed), so the check must cover the cold routing index too.
     /// The stranded-completion safety net (#2087): at startup and then at
-    /// most every [`STRANDED_SWEEP_INTERVAL_MS`], returns the resident
-    /// instances whose completion cascade was lost — a child token resting on
-    /// a plain end event with nothing pending, or a completed child whose
-    /// parent's call activity was never released — for the caller to replay
-    /// as [`Command::RecoverStrandedCompletions`] (applied locally on a
-    /// single-replica journal, proposed through the log by a Raft leader).
-    /// Empty when not due or nothing is stranded.
+    /// most every [`STRANDED_SWEEP_INTERVAL_MS`], returns the leader's
+    /// [`Command::RecoverStrandedCompletions`] decision for every lost
+    /// completion step — a child token resting on a plain end event with
+    /// nothing pending, or a parent call activity a completed child never
+    /// released (named by the parent, #2145) — applied locally on a
+    /// single-replica journal, proposed through the log by a Raft leader.
+    /// `None` when not due or nothing is stranded. The scan (and its cold
+    /// cursor) only decides WHAT the leader proposes; followers apply the
+    /// logged decision and never run it.
     ///
     /// Before scanning it pages in the cold parent of every live or completed
     /// resident call-activity child (a pure residency op, safe on any replica): a
     /// parent spilled before the #2087 spill pin existed would otherwise be
     /// invisible to the child's completion and wedge.
-    pub fn stranded_completions_due(&mut self, now: u64) -> Vec<Key> {
+    pub fn stranded_completions_due(&mut self, now: u64) -> Option<Command> {
         if self
             .stranded_sweep_at
             .is_some_and(|at| now.saturating_sub(at) < STRANDED_SWEEP_INTERVAL_MS)
         {
-            return Vec::new();
+            return None;
         }
         self.stranded_sweep_at = Some(now);
         if self.cold.is_some() {
@@ -4761,15 +4834,37 @@ impl Journal {
             for parent in parents {
                 let _ = self.rehydrate_ancestor_chain(Some(parent));
             }
+            // #2145: a stranded instance (child or root) a pre-pin binary spilled
+            // is cold itself, so the resident scan above never sees it. Page in
+            // every cold instance that could hold the evidence (its ancestors come first,
+            // via `rehydrate_cold`); an unreadable row is retried next cycle.
+            // Budgeted and resumable so a large cold backlog never stalls the
+            // single-writer tick: each sweep pages in at most
+            // `STRANDED_COLD_PAGE_BUDGET` cold entries, continuing after the
+            // last one examined.
+            let (suspects, cursor) = self
+                .cold
+                .as_ref()
+                .map(|cold| {
+                    cold.index.stranded_child_suspects(
+                        self.stranded_cold_cursor,
+                        STRANDED_COLD_PAGE_BUDGET,
+                    )
+                })
+                .unwrap_or_default();
+            self.stranded_cold_cursor = cursor;
+            for child in suspects {
+                let _ = self.rehydrate_cold(child);
+            }
         }
-        let keys = self.engine.stranded_completion_candidates();
-        if !keys.is_empty() {
+        let command = self.engine.stranded_completion_command();
+        if let Some(command) = &command {
             tracing::warn!(
-                instances = ?keys,
+                ?command,
                 "stranded-completion safety net: replaying lost completion steps (#2087)"
             );
         }
-        keys
+        command
     }
 
     /// Single-replica form of the stranded-completion safety net (#2087):
@@ -4779,11 +4874,22 @@ impl Journal {
         if self.strict_cold_reads() {
             return None;
         }
-        let instance_keys = self.stranded_completions_due(now);
-        if instance_keys.is_empty() {
-            return None;
+        let mut command = self.stranded_completions_due(now)?;
+        if matches!(command, Command::MarkStrandedRepairBoundary) {
+            // #2145: cross the upgrade boundary, then repair in the same call.
+            match self.apply_command_at(command, now) {
+                // Durability rides with the repair's commit that follows,
+                // exactly as the caller treats the repair's own commit.
+                Ok((_, commit)) => commit.detach(),
+                Err(err) => {
+                    tracing::error!(error = %err, "stranded-completion safety net: boundary rejected");
+                    return None;
+                }
+            }
+            self.stranded_sweep_at = None;
+            command = self.stranded_completions_due(now)?;
         }
-        match self.apply_command_at(Command::RecoverStrandedCompletions { instance_keys }, now) {
+        match self.apply_command_at(command, now) {
             Ok(applied) => Some(applied),
             Err(err) => {
                 tracing::error!(error = %err, "stranded-completion safety net: replay rejected");
@@ -6840,7 +6946,7 @@ mod tests {
         }
         let parent = ProcessBuilder::new("feature")
             .start_event("start")
-            .call_activity("implement", "ic")
+            .call_activity_with_propagation("implement", "ic", true, false)
             .service_task("after", "after-job")
             .end_event("end")
             .connect("start", "implement")
@@ -6904,7 +7010,7 @@ mod tests {
             .unwrap();
         let parent = ProcessBuilder::new("feature")
             .start_event("start")
-            .call_activity("implement", "ic")
+            .call_activity_with_propagation("implement", "ic", true, false)
             .service_task("after", "after-job")
             .end_event("end")
             .connect("start", "implement")
@@ -6960,11 +7066,11 @@ mod tests {
             1
         );
         // Rate-limited until the interval elapses, and nothing is left.
-        assert!(journal.stranded_completions_due(2_000).is_empty());
+        assert!(journal.stranded_completions_due(2_000).is_none());
         assert!(
             journal
                 .stranded_completions_due(1_000 + STRANDED_SWEEP_INTERVAL_MS)
-                .is_empty()
+                .is_none()
         );
     }
 
@@ -6981,7 +7087,7 @@ mod tests {
             .unwrap();
         let mid = ProcessBuilder::new("md")
             .start_event("s")
-            .call_activity("call_lf", "lf")
+            .call_activity_with_propagation("call_lf", "lf", true, false)
             .end_event("md_end")
             .connect("s", "call_lf")
             .connect("call_lf", "md_end")
@@ -6989,7 +7095,7 @@ mod tests {
             .unwrap();
         let top = ProcessBuilder::new("tp")
             .start_event("s")
-            .call_activity("call_md", "md")
+            .call_activity_with_propagation("call_md", "md", true, false)
             .service_task("after", "after-job")
             .end_event("tp_end")
             .connect("s", "call_md")
@@ -7007,7 +7113,7 @@ mod tests {
     fn force_mixed_residency(journal: &mut Journal, chain: &[Key], cold: &[bool]) {
         let snapshots: Vec<_> = chain
             .iter()
-            .map(|k| journal.engine.snapshot_instance(*k))
+            .map(|k| journal.engine.snapshot_instance_unpinned(*k))
             .collect();
         for (snapshot, is_cold) in snapshots.into_iter().zip(cold) {
             let Some(snapshot) = snapshot else { continue };
@@ -7923,29 +8029,57 @@ mod tests {
             .unwrap();
         log.extend(tail.into_iter().take(cut + 1));
 
-        let mut reference: Option<Vec<Event>> = None;
-        for mask in 0u8..4 {
+        // #2145: the upgrade boundary entry is already in the log, so every
+        // replica applies the leader-decided semantics. The LEADER decides
+        // once, from its own all-resident state; every replica below applies
+        // that one logged entry.
+        log.push(Event::StrandedRepairBoundaryMarked);
+        let command = Journal::in_memory_from_events(0, log.clone())
+            .engine
+            .stranded_completion_command()
+            .expect("the leader sees the lost release");
+        let mut reference: Option<(Vec<Event>, Vec<u8>)> = None;
+        // Bit 0/1: `mid`/`top` cold-spilled by a pre-pin binary. Bit 2: the
+        // completed `leaf` evicted by a pre-pin binary (the release evidence
+        // is gone on that replica), so its own scan would find nothing.
+        for mask in 0u8..8 {
             let cold = [false, mask & 1 != 0, mask & 2 != 0];
+            let leaf_evicted = mask & 4 != 0;
             let mut journal = Journal::in_memory_from_events(0, log.clone());
+            if leaf_evicted {
+                assert!(journal.engine.evict_instance_unpinned(leaf));
+                assert!(journal.engine.stranded_completion_command().is_none());
+            }
             let store =
                 Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
             journal.set_cold_spill(store, 1, 0);
             force_mixed_residency(&mut journal, &[leaf, mid, top], &cold);
-            let events = journal
-                .apply_synced(Command::RecoverStrandedCompletions {
-                    instance_keys: vec![leaf],
-                })
-                .unwrap()
-                .to_vec();
+            // #2145 review: the post-adoption completed sweep runs before the
+            // recovery scan rehydrates a cold parent; it must keep the leaf.
+            journal.evict_completed();
+            assert_eq!(
+                journal.instance(leaf).is_some(),
+                !leaf_evicted,
+                "mix {cold:?}: leaf evicted"
+            );
+            let events = journal.apply_synced(command.clone()).unwrap().to_vec();
             assert!(!events.is_empty(), "mix {cold:?}: the release is replayed");
             assert_eq!(
                 journal.activate_jobs("after-job", "w", 1, 60_000, 0).len(),
                 1,
                 "mix {cold:?}: the release must reach the top"
             );
+            // Byte-identical durable state once every layout is settled the
+            // same way (cold paged back, completed history evicted).
+            assert_eq!(journal.rehydrate_all_cold().1, 0, "mix {cold:?}");
+            journal.evict_completed();
+            let state = serde_json::to_vec(&journal.engine.snapshot()).unwrap();
             match &reference {
-                None => reference = Some(events),
-                Some(r) => assert_eq!(&events, r, "mix {cold:?} diverges from all-resident"),
+                None => reference = Some((events, state)),
+                Some((r_events, r_state)) => {
+                    assert_eq!(&events, r_events, "mix {mask:#b} events diverge");
+                    assert!(&state == r_state, "mix {mask:#b} state diverges");
+                }
             }
         }
     }
@@ -7976,7 +8110,7 @@ mod tests {
         let parent = ProcessBuilder::new("feature")
             .start_event("start")
             .parallel_gateway("fork")
-            .call_activity("implement", "ic")
+            .call_activity_with_propagation("implement", "ic", true, false)
             .call_activity("other", "sib")
             .terminate_end_event("tend")
             .end_event("oend")
@@ -8034,6 +8168,163 @@ mod tests {
                 .is_empty(),
             "the cold sibling must be terminated with its ended parent"
         );
+    }
+
+    /// #2145 (mixed-version rollout): stranded-completion evidence is
+    /// retained (the child rests on its end event), a pre-pin binary evicts
+    /// the tree to cold (`legacy_spill_unpinned`), and the cluster is then
+    /// upgraded before the repair runs. The production sweep alone — no test
+    /// paging — must find the cold child, release the parent with the child's
+    /// output, and produce identical events and state on every replica.
+    #[test]
+    fn stranded_repair_after_legacy_cold_eviction_preserves_output_on_every_replica() {
+        use std::collections::BTreeMap;
+
+        use nanobpmn_engine_core::Value;
+        let child = ProcessBuilder::new("ic")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("ic_end")
+            .connect("s", "work")
+            .connect("work", "ic_end")
+            .build()
+            .unwrap();
+        let parent = ProcessBuilder::new("feature")
+            .start_event("start")
+            .call_activity_with_propagation("implement", "ic", true, true)
+            .service_task("after", "after-job")
+            .end_event("end")
+            .connect("start", "implement")
+            .connect("implement", "after")
+            .connect("after", "end")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        for def in [child, parent] {
+            log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        }
+        log.extend(
+            engine
+                .apply_command(Command::create_instance_with(
+                    "feature",
+                    BTreeMap::from([("result".to_string(), Value::Str("legacy".into()))]),
+                ))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine
+            .state()
+            .jobs
+            .values()
+            .find(|j| j.job_type == "work")
+            .unwrap()
+            .key;
+        let ic = engine.state().jobs[&job].instance_key;
+        let pk = engine.state().instances[&ic]
+            .parent_process_instance_key
+            .unwrap();
+        let tail = engine
+            .apply_command(Command::complete_job_with(
+                job,
+                BTreeMap::from([("result".to_string(), Value::Int(42))]),
+            ))
+            .unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| {
+                matches!(e, Event::ElementActivated { instance_key, element_id, .. }
+                if *instance_key == ic && element_id == "ic_end")
+            })
+            .unwrap();
+        log.extend(tail.into_iter().take(cut + 1));
+
+        let spills: [&[Key]; 4] = [&[], &[ic], &[pk], &[ic, pk]];
+        let mut reference: Option<(Vec<Event>, String)> = None;
+        for spilled in spills {
+            let mut journal = Journal::in_memory_from_events(0, log.clone());
+            let store =
+                Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+            journal.set_cold_spill(store, 1, 0);
+            for &k in spilled {
+                assert!(journal.legacy_spill_unpinned(k), "legacy spill {k}");
+                assert!(journal.instance(k).is_none(), "{k} still resident");
+            }
+            let (events, commit) = journal
+                .recover_stranded_completions(1_000)
+                .unwrap_or_else(|| panic!("{spilled:?}: the sweep missed the cold evidence"));
+            commit.blocking_wait();
+            let jobs = journal.activate_jobs("after-job", "w", 1, 60_000, 0);
+            assert_eq!(jobs.len(), 1, "{spilled:?}: parent not released");
+            assert_eq!(jobs[0].instance_key, pk);
+            let result = journal
+                .instance(pk)
+                .and_then(|i| i.variables.get("result").cloned());
+            assert_eq!(result, Some(Value::Int(42)), "{spilled:?}: output dropped");
+            let state = format!("{:?}", journal.instance(pk).map(|i| &i.variables));
+            let run = (events.as_ref().clone(), state);
+            match &reference {
+                None => reference = Some(run),
+                Some(r) => assert_eq!(&run, r, "{spilled:?}: replica diverged"),
+            }
+        }
+    }
+
+    /// #2145 review: a legacy cold-spilled *root* resting on a plain end
+    /// event holds the same stranded evidence `stranded_completion::decide`
+    /// repairs while resident, but has no parent, descendants or pending work
+    /// to page it in. The sweep alone must find it and complete it.
+    #[test]
+    fn stranded_repair_completes_a_legacy_cold_spilled_root() {
+        let root = ProcessBuilder::new("root")
+            .start_event("s")
+            .service_task("work", "work")
+            .end_event("root_end")
+            .connect("s", "work")
+            .connect("work", "root_end")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        log.extend(engine.apply_command(Command::DeployProcess(root)).unwrap());
+        log.extend(
+            engine
+                .apply_command(Command::create_instance("root"))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::activate_jobs("work", "w", 1, 60_000, 0))
+                .unwrap(),
+        );
+        let job = engine.state().jobs.values().next().unwrap().key;
+        let rk = engine.state().jobs[&job].instance_key;
+        let tail = engine.apply_command(Command::complete_job(job)).unwrap();
+        let cut = tail
+            .iter()
+            .position(|e| {
+                matches!(e, Event::ElementActivated { instance_key, element_id, .. }
+                if *instance_key == rk && element_id == "root_end")
+            })
+            .unwrap();
+        log.extend(tail.into_iter().take(cut + 1));
+
+        let mut journal = Journal::in_memory_from_events(0, log);
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_cold_spill(store, 1, 0);
+        assert!(journal.legacy_spill_unpinned(rk), "legacy spill root");
+        assert!(journal.instance(rk).is_none(), "root still resident");
+        let (events, commit) = journal
+            .recover_stranded_completions(1_000)
+            .expect("the sweep missed the cold-spilled root");
+        commit.blocking_wait();
+        assert!(events.iter().any(
+            |e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == rk)
+        ));
     }
 
     #[test]

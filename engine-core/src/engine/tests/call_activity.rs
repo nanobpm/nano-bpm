@@ -2395,9 +2395,11 @@ mod stranded_completion_net {
             .connect("work", "ic_end")
             .build()
             .unwrap();
+        // Consumes no child output, so a lost release is repairable even
+        // after the completed child dropped its variables (#2145).
         let parent = ProcessBuilder::new("feature")
             .start_event("start")
-            .call_activity("implement", "ic")
+            .call_activity_with_propagation("implement", "ic", true, false)
             .service_task("after", "after-job")
             .end_event("end")
             .connect("start", "implement")
@@ -2476,11 +2478,17 @@ mod stranded_completion_net {
         );
         let candidates = engine.stranded_completion_candidates();
         assert_eq!(candidates, vec![child_key]);
-        engine
-            .apply_command(Command::RecoverStrandedCompletions {
-                instance_keys: candidates,
-            })
+        // #2145: the first decision is the upgrade boundary, then the repair.
+        assert_eq!(
+            engine.stranded_completion_command(),
+            Some(Command::MarkStrandedRepairBoundary)
+        );
+        let marked = engine
+            .apply_command(Command::MarkStrandedRepairBoundary)
             .unwrap();
+        assert_eq!(marked, vec![Event::StrandedRepairBoundaryMarked]);
+        let command = engine.stranded_completion_command().unwrap();
+        engine.apply_command(command.clone()).unwrap();
         assert!(engine.is_completed(child_key));
         assert!(engine
             .pending_jobs()
@@ -2488,11 +2496,8 @@ mod stranded_completion_net {
             .any(|j| j.job_type == "after-job" && j.instance_key == parent_key));
         // Idempotent: nothing is stranded any more, and a replay is a no-op.
         assert!(engine.stranded_completion_candidates().is_empty());
-        let events = engine
-            .apply_command(Command::RecoverStrandedCompletions {
-                instance_keys: vec![child_key],
-            })
-            .unwrap();
+        assert!(engine.stranded_completion_command().is_none());
+        let events = engine.apply_command(command).unwrap();
         assert!(events.is_empty(), "{events:?}");
     }
 
@@ -2542,9 +2547,17 @@ mod stranded_completion_net {
             .key;
         assert!(engine.is_completed(child_key), "precondition");
         assert!(engine.stranded_completion_candidates().is_empty());
+        // Even a (forged) leader release is re-checked on the parent side
+        // and refused: the call activity owns an open incident.
+        let child = &engine.state.instances[&child_key];
+        let release = (
+            child.parent_process_instance_key.unwrap(),
+            child.parent_element_instance_key.unwrap(),
+        );
         let events = engine
             .apply_command(Command::RecoverStrandedCompletions {
                 instance_keys: vec![child_key],
+                call_releases: vec![release],
             })
             .unwrap();
         assert!(events.is_empty(), "{events:?}");
@@ -2866,6 +2879,7 @@ mod stranded_completion_net {
                 stranded_cuts += 1;
                 let cmd = Command::RecoverStrandedCompletions {
                     instance_keys: candidates,
+                    call_releases: Vec::new(),
                 };
                 let a = leader.apply_command(cmd.clone()).unwrap();
                 let b = follower.apply_command(cmd).unwrap();
@@ -2964,6 +2978,7 @@ mod stranded_completion_net {
         let keys: Vec<Key> = engine.state.instances.keys().copied().collect();
         let events = engine
             .apply_command(Command::RecoverStrandedCompletions {
+                call_releases: keys.iter().map(|k| (*k, *k)).collect(),
                 instance_keys: keys,
             })
             .unwrap();

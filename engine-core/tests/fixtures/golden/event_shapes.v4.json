@@ -572,6 +572,7 @@
   "SignalSubscriptionCreated.subscription_key",
   "StartEvent",
   "Str",
+  "StrandedRepairBoundaryMarked",
   "SubProcess",
   "SubProcess.start_event",
   "Task",

@@ -131,6 +131,17 @@ pub const FEATURE_PROCESS_INSTANCE_HISTORY_DELETION: &str = "process-instance-hi
 /// this, and an entry carrying it never ships to a peer that does not.
 pub const FEATURE_STRANDED_COMPLETION_RECOVERY: &str = "stranded-completion-recovery-v1";
 
+/// Leader-decided stranded-completion repair (#2145): this binary applies the
+/// parent-addressed `call_releases` of `Command::RecoverStrandedCompletions`.
+/// A v1-only binary decodes the command but ignores that field, so it would
+/// skip releases the leader decided and diverge. A leader proposes the repair
+/// only while every peer advertises this, and neither an entry carrying
+/// `call_releases` nor the `MarkStrandedRepairBoundary` upgrade boundary
+/// ever ships to a peer that does not. Which semantics a replica APPLIES is
+/// decided by that boundary entry's position in the log, never by this
+/// advertisement.
+pub const FEATURE_STRANDED_COMPLETION_RECOVERY_V2: &str = "stranded-completion-recovery-v2";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -147,6 +158,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
     FEATURE_EVENT_GATEWAY_RUNTIME,
     FEATURE_STRANDED_COMPLETION_RECOVERY,
+    FEATURE_STRANDED_COMPLETION_RECOVERY_V2,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

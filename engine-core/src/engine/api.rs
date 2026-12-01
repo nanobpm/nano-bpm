@@ -185,7 +185,8 @@ impl Engine {
             | Command::CompleteAgentInstance { .. }
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
-            | Command::SetLenientCompletion { .. } => false,
+            | Command::SetLenientCompletion { .. }
+            | Command::MarkStrandedRepairBoundary => false,
         }
     }
 
@@ -245,8 +246,12 @@ impl Engine {
             }
             // #2087 review: recovery runs each named instance (and, through
             // the release, its parent) onward, so they are cascade roots.
-            Command::RecoverStrandedCompletions { instance_keys } => {
+            Command::RecoverStrandedCompletions {
+                instance_keys,
+                call_releases,
+            } => {
                 roots.extend(instance_keys.iter().copied());
+                roots.extend(call_releases.iter().map(|(parent, _)| *parent));
             }
             Command::ActivateAdHocActivities {
                 ad_hoc_instance_key,
