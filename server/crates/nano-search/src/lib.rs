@@ -19,6 +19,7 @@
 
 pub mod agent;
 pub mod convert;
+pub mod decision;
 pub mod get;
 pub mod incident;
 pub mod job;

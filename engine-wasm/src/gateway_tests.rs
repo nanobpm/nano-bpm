@@ -1042,3 +1042,89 @@ fn whitespace_only_optional_body_is_rejected_before_mutation() {
     let res = eng.handle_request("POST", &path, &headers, "");
     assert_eq!(res.status, 204, "{}", res.body);
 }
+
+/// A two-rule UNIQUE table: `"en"` → `"hello"`, `"xx"` matches both rules and
+/// so fails the hit policy.
+const PICK_DMN: &str = r##"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="pick-drg" name="drg">
+  <decision id="pick" name="Pick">
+    <decisionTable hitPolicy="UNIQUE">
+      <input id="i" label="Lang"><inputExpression id="e" typeRef="string"><text>lang</text></inputExpression></input>
+      <output id="o" name="result" typeRef="string" />
+      <rule id="r0"><inputEntry id="a0"><text>"en"</text></inputEntry><outputEntry id="b0"><text>"hello"</text></outputEntry></rule>
+      <rule id="r1"><inputEntry id="a"><text>"xx"</text></inputEntry><outputEntry id="b"><text>"a"</text></outputEntry></rule>
+      <rule id="r2"><inputEntry id="c"><text>"xx"</text></inputEntry><outputEntry id="d"><text>"b"</text></outputEntry></rule>
+    </decisionTable>
+  </decision>
+</definitions>"##;
+
+/// #2163: `POST /decision-definitions/evaluation` serves the spec
+/// `EvaluateDecisionResult` (by id and by key), with `output` JSON-encoded.
+#[test]
+fn evaluate_decision_returns_the_rest_result() {
+    let mut eng = TestEngine::new();
+    let res = deploy_raw(&mut eng, "pick.dmn", PICK_DMN);
+    assert_eq!(res.status, 200, "{}", res.body);
+    let res = call(
+        &mut eng,
+        "POST",
+        "/v2/decision-definitions/evaluation",
+        &json!({ "decisionDefinitionId": "pick", "variables": { "lang": "en" } }),
+    );
+    assert_eq!(res.status, 200, "{}", res.body);
+    let r: models::EvaluateDecisionResult = decode(&res);
+    assert_eq!(r.decision_definition_id, "pick");
+    assert_eq!(r.decision_definition_name, "Pick");
+    assert_eq!(r.decision_definition_version, 1);
+    assert_eq!(r.decision_requirements_id, "pick-drg");
+    assert_eq!(r.output, "\"hello\"");
+    assert_eq!(r.tenant_id, "<default>");
+    assert_eq!(r.decision_instance_key.0, r.decision_evaluation_key.0);
+    assert_eq!(r.evaluated_decisions.len(), 1);
+    assert_eq!(r.evaluated_decisions[0].matched_rules[0].rule_id, "r0");
+    let body = json_body(&res);
+    assert!(body["failureMessage"].is_null(), "{body}");
+
+    let by_key = call(
+        &mut eng,
+        "POST",
+        "/v2/decision-definitions/evaluation",
+        &json!({ "decisionDefinitionKey": r.decision_definition_key.0, "variables": { "lang": "en" } }),
+    );
+    assert_eq!(by_key.status, 200, "{}", by_key.body);
+    let k: models::EvaluateDecisionResult = decode(&by_key);
+    assert_ne!(k.decision_evaluation_key.0, r.decision_evaluation_key.0);
+
+    // The positional facade returns the same REST body.
+    let out: J =
+        serde_json::from_str(&eng.evaluate_decision("pick", r#"{"lang":"en"}"#).unwrap()).unwrap();
+    assert_eq!(out["decisionDefinitionId"], "pick");
+    assert_eq!(out["output"], "\"hello\"");
+}
+
+/// A failed evaluation is a 200 carrying the failure (Zeebe parity), recorded
+/// as a FAILED decision instance; an unknown decision is a 404 ProblemDetail.
+#[test]
+fn evaluate_decision_failure_and_unknown_decision() {
+    let mut eng = TestEngine::new();
+    assert_eq!(deploy_raw(&mut eng, "pick.dmn", PICK_DMN).status, 200);
+    let res = call(
+        &mut eng,
+        "POST",
+        "/v2/decision-definitions/evaluation",
+        &json!({ "decisionDefinitionId": "pick", "variables": { "lang": "xx" } }),
+    );
+    assert_eq!(res.status, 200, "{}", res.body);
+    let body = json_body(&res);
+    assert_eq!(body["failedDecisionDefinitionId"], "pick", "{body}");
+    assert!(body["failureMessage"].as_str().is_some(), "{body}");
+    let snap: J = serde_json::from_str(&eng.snapshot().unwrap()).unwrap();
+    assert_eq!(snap["decisionInstances"][0]["state"], "FAILED");
+
+    let res = call(
+        &mut eng,
+        "POST",
+        "/v2/decision-definitions/evaluation",
+        &json!({ "decisionDefinitionId": "nope" }),
+    );
+    assert_eq!(res.status, 404, "{}", res.body);
+}
