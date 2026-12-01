@@ -49,8 +49,11 @@ test("CLI exit codes", () => {
   assert.equal(hit.status, 10);
   assert.equal(hit.stdout.trim(), "0.0.28");
   const none = spawnSync("node", [cli, "straddled", "0.0.28", "0.0.28"], { encoding: "utf8" });
-  assert.equal(none.status, 0);
+  assert.equal(none.status, 11);
   assert.equal(none.stdout, "");
+  // Importing the module (CLI block skipped) exits 0, which is not a verdict.
+  const imp = spawnSync("node", ["-e", `import(${JSON.stringify(cli)})`], { encoding: "utf8" });
+  assert.equal(imp.status, 0, imp.stderr);
   assert.equal(spawnSync("node", [cli, "bogus"]).status, 2);
 });
 
@@ -182,4 +185,16 @@ test("CLI runs when invoked through a symlink (no silent exit-0 no-op)", () => {
     assert.equal(r.status, 10, r.stderr);
     assert.equal(r.stdout.trim(), "0.0.28");
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a helper that exits 0 without a verdict (CLI skipped) fails closed", () => {
+  const f = harnessFixture();
+  try {
+    // Simulate isMain() false: the module loads but never runs its CLI block.
+    writeFileSync(resolve(f.dir, "scripts/upgrade-boundary.mjs"), "// CLI skipped\n");
+    const r = f.run(["old-ref"], "0.1.5");
+    assert.notEqual(r.status, 0);
+    assert.equal(r.stdout, "");
+    assert.match(r.stderr, /upgrade-boundary check failed \(exit 0\)/);
+  } finally { f.cleanup(); }
 });

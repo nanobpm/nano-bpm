@@ -52,15 +52,16 @@ if [ -z "$NEW_VERSION" ]; then
   exit 1
 fi
 
-# Fails closed: returns 0 iff OLD -> NEW crosses no ledger boundary; on a
-# crossing prints the boundary to stdout and returns 10; any helper error
-# (usage, missing/malformed ledger, bad version) returns 1 (#2132).
+# Fails closed: returns 0 iff the helper explicitly reports no boundary (its
+# exit 11); on a crossing (exit 10) prints the boundary to stdout and returns
+# 10; anything else (usage, ledger/version errors, a crash, or a helper exit 0
+# from a CLI block that never ran) returns 1 (#2132).
 check_straddle() {
   local rc=0 out
   out=$(node "$ROOT/scripts/upgrade-boundary.mjs" straddled "$1" "$NEW_VERSION") || rc=$?
   case "$rc" in
     10) echo "$out"; return 10 ;;
-    0) return 0 ;;
+    11) return 0 ;;
     *) echo "::error::upgrade-boundary check failed (exit $rc) for $1 -> v$NEW_VERSION" >&2; return 1 ;;
   esac
 }
