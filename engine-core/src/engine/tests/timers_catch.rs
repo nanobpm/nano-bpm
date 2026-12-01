@@ -374,6 +374,7 @@ fn cross_partition_catch_opens_remote_then_correlates_back() {
                 correlation_key,
                 kind,
                 delivery_key,
+                ..
             } => Some((
                 *subscription_key,
                 *instance_key,
@@ -413,6 +414,7 @@ fn cross_partition_catch_opens_remote_then_correlates_back() {
             correlation_key: ckey,
             kind,
             delivery_key: open_delivery,
+            start_message_key: None,
         })
         .unwrap();
     assert_eq!(
@@ -431,6 +433,7 @@ fn cross_partition_catch_opens_remote_then_correlates_back() {
             correlation_key: order.clone(),
             kind: state::MessageSubscriptionKind::IntermediateCatch,
             delivery_key: 0,
+            start_message_key: None,
         })
         .unwrap();
     assert_eq!(message_engine.message_subscriptions().len(), 1);

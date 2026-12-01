@@ -40,6 +40,7 @@ mod mi_start;
 mod migration;
 mod modify;
 mod resolve;
+mod start_message_guard;
 mod step_guard;
 pub(crate) mod stranded_completion;
 mod stranded_repair;
@@ -2109,6 +2110,58 @@ impl Engine {
                     delivery_key,
                 },
             );
+        }
+    }
+
+    /// The single place a message subscription is opened (#2198): the
+    /// canonical [`Event::MessageSubscriptionCreated`] when the correlation key
+    /// hashes to this partition (always so single-partition), else an
+    /// [`Event::MessageSubscriptionOpening`] the host routes to the message
+    /// partition, carrying a source-minted `delivery_key` (#1497). Both carry
+    /// the instance's starting message ([`state::ProcessInstance::start_message_key`]),
+    /// so no catch, boundary or event sub-process can re-consume the
+    /// publication that created its instance — whichever partition buffered it.
+    #[allow(clippy::too_many_arguments)]
+    fn message_subscription_open_event(
+        &mut self,
+        subscription_key: Key,
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: impl Into<ElementId>,
+        message_name: String,
+        correlation_key: String,
+        kind: state::MessageSubscriptionKind,
+    ) -> Event {
+        let element_id = element_id.into();
+        let start_message_key = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.start_message_key);
+        if self.subscription_partition(&correlation_key) == self.partition_id {
+            Event::MessageSubscriptionCreated {
+                subscription_key,
+                instance_key,
+                element_instance_key,
+                element_id,
+                message_name,
+                correlation_key,
+                kind,
+                start_message_key,
+            }
+        } else {
+            let delivery_key = self.mint_key();
+            Event::MessageSubscriptionOpening {
+                subscription_key,
+                instance_key,
+                element_instance_key,
+                element_id,
+                message_name,
+                correlation_key,
+                kind,
+                delivery_key,
+                start_message_key,
+            }
         }
     }
 
@@ -5547,6 +5600,14 @@ impl Engine {
                         s.state == state::MessageSubscriptionState::Open
                             && s.message_name == message_name
                             && s.correlation_key == correlation_key
+                            // A message never correlates into the instance it
+                            // started (#2198): with partition 0 starting the
+                            // instance, its catch can open here BEFORE this
+                            // (message) partition sees the same publication.
+                            && !start_message_guard::is_starting_message(
+                                s.start_message_key,
+                                message_key,
+                            )
                     })
                     .map(|s| s.key)
                     .collect();
@@ -5964,6 +6025,7 @@ impl Engine {
                 correlation_key,
                 kind,
                 delivery_key,
+                start_message_key,
             } => {
                 // At-least-once ⇒ exactly-once (#1497): a re-delivered open whose
                 // `delivery_key` this partition already recorded is acknowledged
@@ -5996,6 +6058,7 @@ impl Engine {
                             message_name,
                             correlation_key,
                             kind,
+                            start_message_key,
                         },
                     );
                 }
@@ -8697,6 +8760,9 @@ impl Engine {
         use std::ops::Bound;
         let subscription = self.state.message_subscriptions.get(&subscription_key)?;
         let instance_key = subscription.instance_key;
+        // The instance's starting message (#2198): buffered on this partition
+        // before the instance existed, so absent from its ledger.
+        let start_message_key = subscription.start_message_key;
         let index_key = (
             subscription.message_name.clone(),
             subscription.correlation_key.clone(),
@@ -8713,7 +8779,9 @@ impl Engine {
             #[cfg(test)]
             self.buffer_scan_count.set(self.buffer_scan_count.get() + 1);
             if self.state.buffered_messages.get(&entry.1).is_some_and(|m| {
-                m.is_live_at(now) && !m.correlated_instances.contains(&instance_key)
+                m.is_live_at(now)
+                    && !m.correlated_instances.contains(&instance_key)
+                    && !start_message_guard::is_starting_message(start_message_key, m.key)
             }) {
                 found = Some(entry.1);
                 break;
@@ -21452,6 +21520,7 @@ mod decompose_scaling {
                 business_id: None,
                 parent_process_instance_key: None,
                 parent_element_instance_key: None,
+                start_message_key: None,
                 active: BTreeMap::new(),
                 scopes: BTreeMap::new(),
                 variables: Arc::new(BTreeMap::new()),

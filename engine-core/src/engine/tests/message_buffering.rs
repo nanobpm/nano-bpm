@@ -228,28 +228,7 @@ fn routed_open_with_remote_delivery_disabled_stays_local_only() {
     let (_, created) = create(&mut instance_engine, &order, 2_000);
     let open = created
         .iter()
-        .find_map(|e| match e {
-            Event::MessageSubscriptionOpening {
-                subscription_key,
-                instance_key,
-                element_instance_key,
-                element_id,
-                message_name,
-                correlation_key,
-                kind,
-                delivery_key,
-            } => Some(Command::OpenMessageSubscription {
-                subscription_key: *subscription_key,
-                instance_key: *instance_key,
-                element_instance_key: *element_instance_key,
-                element_id: element_id.clone(),
-                message_name: message_name.clone(),
-                correlation_key: correlation_key.clone(),
-                kind: kind.clone(),
-                delivery_key: *delivery_key,
-            }),
-            _ => None,
-        })
+        .find_map(Command::open_message_subscription_for)
         .expect("a cross-partition Opening");
     let opened = message_engine.apply_command_at(open, 3_000).unwrap();
     assert!(
@@ -303,28 +282,7 @@ fn routed_open_correlates_a_buffered_message_remotely() {
     let (instance_key, created) = create(&mut instance_engine, &order, 2_000);
     let open = created
         .iter()
-        .find_map(|e| match e {
-            Event::MessageSubscriptionOpening {
-                subscription_key,
-                instance_key,
-                element_instance_key,
-                element_id,
-                message_name,
-                correlation_key,
-                kind,
-                delivery_key,
-            } => Some(Command::OpenMessageSubscription {
-                subscription_key: *subscription_key,
-                instance_key: *instance_key,
-                element_instance_key: *element_instance_key,
-                element_id: element_id.clone(),
-                message_name: message_name.clone(),
-                correlation_key: correlation_key.clone(),
-                kind: kind.clone(),
-                delivery_key: *delivery_key,
-            }),
-            _ => None,
-        })
+        .find_map(Command::open_message_subscription_for)
         .expect("a cross-partition Opening");
     assert!(!message_engine.message_correlation_ack_ever_used());
     let opened = message_engine.apply_command_at(open, 3_000).unwrap();
@@ -769,29 +727,10 @@ fn non_interrupting_subscription_drains_the_whole_backlog_locally() {
 /// `route_event`, test twin): `(true, cmd)` targets the message partition,
 /// `(false, cmd)` the instance partition.
 fn routed(event: &Event) -> Option<(bool, Command)> {
+    if let Some(open) = Command::open_message_subscription_for(event) {
+        return Some((true, open));
+    }
     Some(match event.clone() {
-        Event::MessageSubscriptionOpening {
-            subscription_key,
-            instance_key,
-            element_instance_key,
-            element_id,
-            message_name,
-            correlation_key,
-            kind,
-            delivery_key,
-        } => (
-            true,
-            Command::OpenMessageSubscription {
-                subscription_key,
-                instance_key,
-                element_instance_key,
-                element_id: element_id.to_string(),
-                message_name,
-                correlation_key,
-                kind,
-                delivery_key,
-            },
-        ),
         Event::MessageSubscriptionClosing {
             subscription_key,
             instance_key,
@@ -3518,4 +3457,138 @@ fn dropped_child_activation_keeps_live_and_replayed_allocators_equal() {
         .apply_command_at(Command::create_instance("orch"), 3_000)
         .unwrap();
     assert_eq!(next_live, next_replayed);
+}
+
+/// The start-then-catch process of
+/// [`message_start_instance_does_not_reconsume_its_starting_message`].
+fn start_then_catch() -> ProcessDefinition {
+    ProcessBuilder::new("start-then-catch")
+        .message_start_event("ms", "payment-received")
+        .message_intermediate_catch_event("await", "payment-received", "orderId")
+        .end_event("end")
+        .connect("ms", "await")
+        .connect("await", "end")
+        .build()
+        .unwrap()
+}
+
+/// Asserts no event in `trace` correlates `message_key` (live or buffered,
+/// local or remote) into any instance.
+fn assert_never_correlated(trace: &[Event], message_key: Key) {
+    let hit = trace.iter().find(|e| match e {
+        Event::BufferedMessageCorrelated { message_key: k, .. }
+        | Event::RemoteMessageCorrelation { message_key: k, .. }
+        | Event::MessageCorrelated { message_key: k, .. } => *k == message_key,
+        _ => false,
+    });
+    assert!(
+        hit.is_none(),
+        "the starting message was re-consumed by the instance it started: {hit:?}"
+    );
+}
+
+fn started_instance(trace: &[Event]) -> Key {
+    trace
+        .iter()
+        .find_map(|e| match e {
+            Event::MessageStartEventCorrelated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .expect("the publish starts an instance")
+}
+
+/// #2198: the multi-partition twin of
+/// [`message_start_instance_does_not_reconsume_its_starting_message`]. The
+/// correlation key hashes to partition 1, which buffers the publication
+/// BEFORE partition 0 starts the instance, so partition 1's ledger never
+/// records that start; the instance's catch must still not consume it.
+#[test]
+fn message_start_instance_does_not_reconsume_buffered_starting_message_cross_partition() {
+    let (mut rig, order) = Rig::new(start_then_catch());
+    let payload = vars(&[("orderId", Value::Str(order.clone()))]);
+    // The message partition's copy of the publication runs first: buffered,
+    // no instance to record yet.
+    rig.run(
+        true,
+        publish_with("payment-received", &order, payload.clone(), None),
+        1_000,
+    );
+    let message_key = rig
+        .trace
+        .iter()
+        .find_map(|e| match e {
+            Event::MessageBuffered { message_key, .. } => Some(*message_key),
+            _ => None,
+        })
+        .expect("buffered on the message partition");
+    // Partition 0's copy (same pre-minted key) starts the instance, whose
+    // catch opens on the message partition.
+    rig.run(
+        false,
+        publish_with("payment-received", &order, payload, Some(message_key)),
+        1_001,
+    );
+    let inst = started_instance(&rig.trace);
+    assert_never_correlated(&rig.trace, message_key);
+    assert_eq!(
+        rig.instance.instance(inst).unwrap().state,
+        ProcessInstanceState::Active
+    );
+    let subscription = rig
+        .message
+        .state()
+        .message_subscriptions
+        .values()
+        .find(|s| s.instance_key == inst)
+        .expect("the catch opened on the message partition");
+    assert_eq!(subscription.state, state::MessageSubscriptionState::Open);
+    assert_eq!(subscription.start_message_key, Some(message_key));
+    // Replay reconstructs the exclusion on both partitions.
+    let replayed = Engine::replay_partition(1, rig.message_journal.clone());
+    assert_eq!(replayed.state(), rig.message.state());
+    let replayed = Engine::replay_partition(0, rig.instance_journal.clone());
+    assert_eq!(replayed.state(), rig.instance.state());
+
+    // A DIFFERENT publication still resumes the catch.
+    rig.run(
+        true,
+        publish_with("payment-received", &order, BTreeMap::new(), None),
+        2_000,
+    );
+    assert_eq!(
+        rig.instance.instance(inst).unwrap().state,
+        ProcessInstanceState::Completed
+    );
+}
+
+/// #2198, the opposite arrival order: partition 0 starts the instance and its
+/// catch opens on the message partition BEFORE that partition processes the
+/// same publication, which must then neither correlate the open
+/// subscription nor later hand it the buffered copy.
+#[test]
+fn message_start_instance_does_not_reconsume_starting_message_published_after_open() {
+    let (mut rig, order) = Rig::new(start_then_catch());
+    let payload = vars(&[("orderId", Value::Str(order.clone()))]);
+    let message_key = (1u64 << state::LOCAL_BITS) | 99; // pre-minted by partition 1
+    rig.run(
+        false,
+        publish_with(
+            "payment-received",
+            &order,
+            payload.clone(),
+            Some(message_key),
+        ),
+        1_000,
+    );
+    let inst = started_instance(&rig.trace);
+    rig.run(
+        true,
+        publish_with("payment-received", &order, payload, Some(message_key)),
+        1_001,
+    );
+    assert_never_correlated(&rig.trace, message_key);
+    assert_eq!(
+        rig.instance.instance(inst).unwrap().state,
+        ProcessInstanceState::Active
+    );
 }

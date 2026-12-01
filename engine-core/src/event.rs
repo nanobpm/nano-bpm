@@ -1556,6 +1556,16 @@ pub enum Event {
         message_name: String,
         correlation_key: String,
         kind: MessageSubscriptionKind,
+        /// The `message_key` that started the subscribing instance from a
+        /// message start event (#2198, see
+        /// [`crate::state::ProcessInstance::start_message_key`]): the
+        /// subscription never correlates it. `None` otherwise and on records
+        /// written before #2198 (additive: `serde(default)`, omitted when `None`).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        start_message_key: Option<Key>,
     },
     /// The **instance** partition parked a token on a message catch element whose
     /// canonical subscription lives on another partition (`hash(correlation_key)`,
@@ -1585,6 +1595,16 @@ pub enum Event {
         kind: MessageSubscriptionKind,
         #[cfg_attr(feature = "serde", serde(default))]
         delivery_key: Key,
+        /// The `message_key` that started the subscribing instance from a
+        /// message start event (#2198, see
+        /// [`crate::state::ProcessInstance::start_message_key`]): the
+        /// subscription never correlates it. `None` otherwise and on records
+        /// written before #2198 (additive: `serde(default)`, omitted when `None`).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        start_message_key: Option<Key>,
     },
     /// A published message correlated to an open subscription. For an
     /// intermediate catch event its token is released along the event's outgoing

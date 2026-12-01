@@ -18,6 +18,19 @@
     }
   },
   {
+    "MessageSubscriptionOpening": {
+      "correlation_key": "o-1",
+      "delivery_key": 50,
+      "element_id": "await",
+      "element_instance_key": 52,
+      "instance_key": 51,
+      "kind": "IntermediateCatch",
+      "message_name": "kick",
+      "start_message_key": 53,
+      "subscription_key": 50
+    }
+  },
+  {
     "LenientCompletionSet": {
       "lenient": true
     }

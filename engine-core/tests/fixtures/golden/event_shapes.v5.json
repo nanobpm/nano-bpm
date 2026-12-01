@@ -415,6 +415,7 @@
   "MessageSubscriptionCreated.instance_key",
   "MessageSubscriptionCreated.kind",
   "MessageSubscriptionCreated.message_name",
+  "MessageSubscriptionCreated.start_message_key",
   "MessageSubscriptionCreated.subscription_key",
   "MultiInstanceActivated",
   "MultiInstanceActivated.body_key",

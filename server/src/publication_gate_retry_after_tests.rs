@@ -18,6 +18,7 @@ fn pending_server(name: &str, key: &str) -> (ServerImpl, crate::publication_gate
     let guard = server
         .publication_gate
         .register(&[Event::MessageSubscriptionOpening {
+            start_message_key: None,
             subscription_key: 1,
             instance_key: 2,
             element_instance_key: 3,

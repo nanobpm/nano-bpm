@@ -170,33 +170,15 @@ impl Engine {
                         self.resolve_correlation_value(vars, correlation_key)?;
                     let subscription_key = self.mint_key();
                     let element_id = esp.start_id.clone();
-                    events.push(
-                        if self.subscription_partition(&correlation_value) == self.partition_id {
-                            Event::MessageSubscriptionCreated {
-                                subscription_key,
-                                instance_key,
-                                element_instance_key: scope_eik,
-                                element_id,
-                                message_name,
-                                correlation_key: correlation_value,
-                                kind,
-                            }
-                        } else {
-                            // Stable routed-delivery identity (#1497), minted on
-                            // this (source) partition like every other Opening.
-                            let delivery_key = self.mint_key();
-                            Event::MessageSubscriptionOpening {
-                                subscription_key,
-                                instance_key,
-                                element_instance_key: scope_eik,
-                                element_id,
-                                message_name,
-                                correlation_key: correlation_value,
-                                kind,
-                                delivery_key,
-                            }
-                        },
-                    );
+                    events.push(self.message_subscription_open_event(
+                        subscription_key,
+                        instance_key,
+                        scope_eik,
+                        element_id,
+                        message_name,
+                        correlation_value,
+                        kind,
+                    ));
                 }
                 EventSubProcessTrigger::Signal { signal_name } => {
                     let signal_name = self.resolve_event_name(vars, signal_name)?;

@@ -541,6 +541,7 @@ mod tests {
 
     fn instance(key: Key) -> ProcessInstance {
         ProcessInstance {
+            start_message_key: None,
             key,
             process_id: "p".into(),
             process_definition_key: 0,
@@ -766,6 +767,7 @@ mod tests {
         let mut idx = ColdIndex::default();
         let mut on_message = idle(10);
         on_message.message_subscriptions.push(MessageSubscription {
+            start_message_key: None,
             key: 12,
             instance_key: 10,
             element_instance_key: 0,
@@ -838,6 +840,7 @@ mod tests {
     #[test]
     fn cross_partition_opening_message_catch_is_a_wait_without_routing() {
         let sub = |key: Key, kind| MessageSubscription {
+            start_message_key: None,
             key: key + 2,
             instance_key: key,
             element_instance_key: 0,
@@ -969,6 +972,7 @@ mod tests {
         let mut idx = ColdIndex::default();
         let mut snap = snapshot_with_job(300, 301, "work");
         snap.message_subscriptions.push(MessageSubscription {
+            start_message_key: None,
             key: 310,
             instance_key: 300,
             element_instance_key: 0,

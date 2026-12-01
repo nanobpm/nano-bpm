@@ -1702,31 +1702,15 @@ impl Engine {
                 // the open). Single-partition always opens locally. The cross-partition
                 // record carries a source-minted `delivery_key` (#1497) so the message
                 // partition dedups a re-driven open after a lost ack.
-                Ok(Some(
-                    if self.subscription_partition(&correlation_value) == self.partition_id {
-                        Event::MessageSubscriptionCreated {
-                            subscription_key,
-                            instance_key,
-                            element_instance_key,
-                            element_id: host_element_id.to_string(),
-                            message_name,
-                            correlation_key: correlation_value,
-                            kind,
-                        }
-                    } else {
-                        let delivery_key = self.mint_key();
-                        Event::MessageSubscriptionOpening {
-                            subscription_key,
-                            instance_key,
-                            element_instance_key,
-                            element_id: host_element_id.to_string(),
-                            message_name,
-                            correlation_key: correlation_value,
-                            kind,
-                            delivery_key,
-                        }
-                    },
-                ))
+                Ok(Some(self.message_subscription_open_event(
+                    subscription_key,
+                    instance_key,
+                    element_instance_key,
+                    host_element_id.to_string(),
+                    message_name,
+                    correlation_value,
+                    kind,
+                )))
             }
             ElementKind::SignalBoundaryEvent {
                 signal_name,
@@ -1820,29 +1804,15 @@ impl Engine {
                 // `OpenMessageSubscription` to the message partition. The
                 // cross-partition record carries a source-minted `delivery_key`
                 // (#1497) so the message partition dedups a re-driven open.
-                if self.subscription_partition(&correlation_value) == self.partition_id {
-                    vec![Event::MessageSubscriptionCreated {
-                        subscription_key,
-                        instance_key,
-                        element_instance_key,
-                        element_id,
-                        message_name,
-                        correlation_key: correlation_value,
-                        kind,
-                    }]
-                } else {
-                    let delivery_key = self.mint_key();
-                    vec![Event::MessageSubscriptionOpening {
-                        subscription_key,
-                        instance_key,
-                        element_instance_key,
-                        element_id,
-                        message_name,
-                        correlation_key: correlation_value,
-                        kind,
-                        delivery_key,
-                    }]
-                }
+                vec![self.message_subscription_open_event(
+                    subscription_key,
+                    instance_key,
+                    element_instance_key,
+                    element_id,
+                    message_name,
+                    correlation_value,
+                    kind,
+                )]
             }
             ElementKind::SignalIntermediateCatchEvent { signal_name } => {
                 let signal_name = self.resolve_event_name(vars, signal_name)?;

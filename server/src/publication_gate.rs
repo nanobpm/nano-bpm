@@ -608,6 +608,7 @@ mod tests {
 
     fn opening(name: &str, key: &str) -> Event {
         Event::MessageSubscriptionOpening {
+            start_message_key: None,
             subscription_key: 1,
             instance_key: 2,
             element_instance_key: 3,

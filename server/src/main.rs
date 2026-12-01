@@ -4762,6 +4762,7 @@ fn pending_subscription_opens_from_journals(
                 correlation_key: sub.correlation_key.clone(),
                 kind: sub.kind.clone(),
                 delivery_key: sub.key,
+                start_message_key: sub.start_message_key,
             });
         }
     }
@@ -12957,28 +12958,11 @@ impl ServerImpl {
     fn route_event(event: &Event, num_partitions: u64) -> Option<(u64, Command)> {
         match event {
             Event::MessageSubscriptionOpening {
-                subscription_key,
-                instance_key,
-                element_instance_key,
-                element_id,
-                message_name,
-                correlation_key,
-                kind,
-                delivery_key,
+                correlation_key, ..
             } => {
                 let target =
                     nanobpmn_engine_core::subscription_partition(correlation_key, num_partitions);
-                let command = Command::OpenMessageSubscription {
-                    subscription_key: *subscription_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    message_name: message_name.clone(),
-                    correlation_key: correlation_key.clone(),
-                    kind: kind.clone(),
-                    delivery_key: *delivery_key,
-                };
-                Some((target, command))
+                Some((target, Command::open_message_subscription_for(event)?))
             }
             Event::RemoteMessageCorrelation {
                 subscription_key,
@@ -58294,6 +58278,7 @@ mod subscription_placement_tests {
         let probe = server
             .publication_gate
             .register(&[Event::MessageSubscriptionOpening {
+                start_message_key: None,
                 subscription_key: 1,
                 instance_key: 2,
                 element_instance_key: 3,
@@ -58670,6 +58655,7 @@ mod subscription_placement_tests {
             .fail_routing_pump_for_test
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let open = Event::MessageSubscriptionOpening {
+            start_message_key: None,
             subscription_key: 11,
             instance_key: 12,
             element_instance_key: 13,
@@ -58716,6 +58702,7 @@ mod subscription_placement_tests {
             .clone();
         let healthy = nanobpmn_engine_core::subscription_partition(&healthy_key, 4);
         let open = |sk: u64, key: &str| Event::MessageSubscriptionOpening {
+            start_message_key: None,
             subscription_key: sk,
             instance_key: sk + 1,
             element_instance_key: sk + 2,
@@ -59555,6 +59542,7 @@ mod subscription_placement_tests {
         assert!(!ServerImpl::routed_command_is_idempotent(&publish));
         let num_partitions = 4;
         let opening = Event::MessageSubscriptionOpening {
+            start_message_key: None,
             subscription_key: 1,
             instance_key: 2,
             element_instance_key: 3,
@@ -59581,6 +59569,7 @@ mod subscription_placement_tests {
                 kind,
                 ..
             } => Event::MessageSubscriptionOpening {
+                start_message_key: None,
                 subscription_key,
                 instance_key,
                 element_instance_key,
@@ -59607,6 +59596,7 @@ mod subscription_placement_tests {
     #[test]
     fn observed_proposal_result_excludes_routable_follow_ups() {
         let opening = Event::MessageSubscriptionOpening {
+            start_message_key: None,
             subscription_key: 1,
             instance_key: 2,
             element_instance_key: 3,

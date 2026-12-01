@@ -928,6 +928,20 @@ pub struct ProcessInstance {
     pub parent_process_instance_key: Option<Key>,
     #[cfg_attr(feature = "serde", serde(default))]
     pub parent_element_instance_key: Option<Key>,
+    /// The `message_key` of the publication that STARTED this instance from a
+    /// message start event (#2198), set by
+    /// [`crate::Event::MessageStartEventCorrelated`]. Every message
+    /// subscription the instance opens carries it, so the message partition
+    /// never correlates the starting message back into the instance (Zeebe
+    /// `existMessageCorrelation`) — even when that partition buffered the
+    /// message before the instance existed. `None` for any other start and
+    /// for snapshots written before #2198 (`serde(default)`, omitted when
+    /// `None` so existing snapshots serialize byte-identically).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub start_message_key: Option<Key>,
     /// Currently-active element instances, keyed by element-instance key. An
     /// element instance is "active" from `ACTIVATED` until `COMPLETED`; a service
     /// task therefore stays here while its job is pending, as does a token parked
@@ -2136,6 +2150,15 @@ pub struct MessageSubscription {
         serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")
     )]
     pub correlated_message_keys: std::collections::BTreeSet<Key>,
+    /// The subscribing instance's starting message (#2198, see
+    /// [`ProcessInstance::start_message_key`]): never correlated to this
+    /// subscription, live or buffered. `None` when the instance was not
+    /// message-started (`serde(default)`, omitted when `None`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub start_message_key: Option<Key>,
     /// The buffered delivery this (message-partition, canonical) subscription
     /// sent to a REMOTE instance and is awaiting the instance partition's
     /// acknowledgement for (#1949, Zeebe `CORRELATING`): the in-flight
