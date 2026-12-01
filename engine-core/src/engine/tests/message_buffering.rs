@@ -14,6 +14,7 @@ fn publish(name: &str, key: &str, ttl: Option<u64>, id: Option<&str>) -> Command
         message_key: None,
         time_to_live: ttl,
         message_id: id.map(str::to_string),
+        deadline: None,
     }
 }
 
@@ -347,6 +348,165 @@ fn only_the_message_partition_buffers() {
     assert!(start_engine.state().buffered_messages.is_empty());
 }
 
+/// The partition-0 engine of a two-partition topology and a correlation key
+/// hashing to partition 1 (so partition 0 receives only the message-start copy).
+fn start_partition_engine() -> (Engine, String) {
+    const N: u64 = 2;
+    let order = ('a'..='z')
+        .map(|c| c.to_string())
+        .find(|k| state::subscription_partition(k, N) == 1)
+        .expect("some key hashes to partition 1");
+    let mut engine = Engine::with_partition(0);
+    engine.set_num_partitions(N);
+    (engine, order)
+}
+
+fn keyed_publish(key: &str, ttl: u64, id: Option<&str>, message_key: Key) -> Command {
+    let mut command = publish("payment-received", key, Some(ttl), id);
+    if let Command::CorrelateMessage { message_key: k, .. } = &mut command {
+        *k = Some(message_key);
+    }
+    command
+}
+
+/// #1943: partition 0 delivers a buffered publication with a `messageId` at
+/// most once per publication key, so a retry re-sending it (through any
+/// gateway, after a restart) is ALREADY_EXISTS carrying the same key, never a
+/// second message-start delivery. The record is replicated state: it survives
+/// replay.
+#[test]
+fn start_partition_delivers_a_buffered_publication_once_per_key() {
+    let (mut engine, order) = start_partition_engine();
+    let mut journal = Vec::new();
+    let first = engine
+        .apply_command_at(keyed_publish(&order, 10_000, Some("x"), 77), 1_000)
+        .unwrap();
+    assert!(first.iter().any(|e| matches!(
+        e,
+        Event::MessageDeliveryRecorded {
+            message_key: 77,
+            partition: 0,
+            deadline: 11_000,
+            recorded_at: 1_000,
+        }
+    )));
+    journal.extend(first);
+    let err = engine
+        .apply_command_at(keyed_publish(&order, 10_000, Some("x"), 77), 2_000)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::MessageAlreadyExists {
+                message_key: 77,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    // The rendered rejection carries the key for a host that sees only text.
+    assert_eq!(
+        crate::message_already_exists_key(&err.to_string()),
+        Some(77)
+    );
+    // A different publication (another key: e.g. a republish after the
+    // original expired) is delivered.
+    journal.extend(
+        engine
+            .apply_command_at(keyed_publish(&order, 10_000, Some("x"), 78), 2_000)
+            .unwrap(),
+    );
+    // Replay reconstructs the record, so a restarted node still dedups.
+    let mut replayed = Engine::replay_partition(0, journal);
+    replayed.set_num_partitions(2);
+    assert_eq!(replayed.state(), engine.state());
+    assert!(replayed
+        .apply_command_at(keyed_publish(&order, 10_000, Some("x"), 77), 3_000)
+        .is_err());
+}
+
+/// #1943: the partition-0 record lives only as long as the publication's TTL,
+/// and the fold prunes passed records, so the set stays bounded.
+#[test]
+fn start_partition_delivery_record_expires_with_the_ttl() {
+    let (mut engine, order) = start_partition_engine();
+    engine
+        .apply_command_at(keyed_publish(&order, 1_000, Some("x"), 77), 1_000)
+        .unwrap();
+    // Past the deadline the same key is deliverable again (the hash
+    // partition's buffer expired too, so it is a new publication).
+    engine
+        .apply_command_at(keyed_publish(&order, 1_000, Some("x"), 77), 2_000)
+        .unwrap();
+    engine
+        .apply_command_at(keyed_publish(&order, 1_000, Some("y"), 79), 5_000)
+        .unwrap();
+    assert_eq!(
+        engine
+            .state()
+            .delivered_messages
+            .keys()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![79],
+        "records past their deadline are pruned"
+    );
+}
+
+/// #1943: only a buffered (TTL > 0) publication with a `messageId` and a
+/// pre-minted key is recorded; every other partition-0 copy is unchanged.
+#[test]
+fn start_partition_records_only_keyed_buffered_publications_with_an_id() {
+    let (mut engine, order) = start_partition_engine();
+    for command in [
+        keyed_publish(&order, 0, Some("x"), 77),
+        keyed_publish(&order, 10_000, None, 78),
+        publish("payment-received", &order, Some(10_000), Some("x")),
+    ] {
+        for _ in 0..2 {
+            let events = engine.apply_command_at(command.clone(), 1_000).unwrap();
+            assert!(!events
+                .iter()
+                .any(|e| matches!(e, Event::MessageDeliveryRecorded { .. })));
+        }
+    }
+    assert!(engine.state().delivered_messages.is_empty());
+}
+
+/// #1943: the hash partition's ALREADY_EXISTS carries the buffered
+/// publication's key, so a host can complete a partial delivery under it.
+#[test]
+fn duplicate_message_id_rejection_carries_the_existing_key() {
+    let mut engine = deployed();
+    let events = engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(1_000), Some("m-1")),
+            1_000,
+        )
+        .unwrap();
+    let key = events
+        .iter()
+        .find_map(|e| match e {
+            Event::MessageBuffered { message_key, .. } => Some(*message_key),
+            _ => None,
+        })
+        .unwrap();
+    let err = engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(1_000), Some("m-1")),
+            1_500,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::MessageAlreadyExists { message_key, .. } if message_key == key)
+    );
+    assert_eq!(
+        crate::message_already_exists_key(&err.to_string()),
+        Some(key)
+    );
+    assert_eq!(crate::message_already_exists_key("anything else"), None);
+}
+
 /// Replay parity: replaying the journal of a buffering run reconstructs the
 /// same state (buffer included) and key high-water.
 #[test]
@@ -409,6 +569,7 @@ fn publish_with(
         message_key,
         time_to_live: Some(10_000),
         message_id: None,
+        deadline: None,
     }
 }
 
@@ -1250,7 +1411,9 @@ fn message_id_dedup_uses_an_index_that_survives_replay_and_restore() {
                 publish("payment-received", "o-1", Some(1_000), Some(id)),
                 now
             ),
-            Err(EngineError::MessageAlreadyExists { .. })
+            // These retries use a different TTL from the originals, so they
+            // are the mismatch flavour of the duplicate rejection (#1943).
+            Err(EngineError::MessageAlreadyExists { .. } | EngineError::MessageRetryMismatch { .. })
         )
     };
 
@@ -3590,5 +3753,438 @@ fn message_start_instance_does_not_reconsume_starting_message_published_after_op
     assert_eq!(
         rig.instance.instance(inst).unwrap().state,
         ProcessInstanceState::Active
+    );
+}
+
+/// #1943 review: a retry with TTL omitted or zero still hits partition 0's
+/// existing delivery record for the key — the TTL gates only CREATING a record,
+/// never the check — so it cannot deliver (start an instance) a second time.
+#[test]
+fn start_partition_checks_the_delivery_record_whatever_the_retry_ttl() {
+    let (mut engine, order) = start_partition_engine();
+    engine
+        .apply_command_at(keyed_publish(&order, 10_000, Some("x"), 77), 1_000)
+        .unwrap();
+    for retry in [keyed_publish(&order, 0, Some("x"), 77), {
+        let mut c = keyed_publish(&order, 0, Some("x"), 77);
+        if let Command::CorrelateMessage { time_to_live, .. } = &mut c {
+            *time_to_live = None;
+        }
+        c
+    }] {
+        let err = engine.apply_command_at(retry, 2_000).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EngineError::MessageAlreadyExists {
+                    message_key: 77,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+}
+
+/// #1943 review: a `messageId` retry that changes the payload or the TTL is a
+/// conflicting publication (409) carrying NO key, so a host can never resume
+/// the original's delivery with the changed publication. An identical retry is
+/// still the keyed ALREADY_EXISTS.
+#[test]
+fn mismatched_message_id_retry_is_rejected_without_a_key() {
+    let mut engine = deployed();
+    engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(10_000), Some("m-1")),
+            1_000,
+        )
+        .unwrap();
+    let mut changed_payload = publish("payment-received", "o-1", Some(10_000), Some("m-1"));
+    if let Command::CorrelateMessage { variables, .. } = &mut changed_payload {
+        *variables = vars(&[("paid", Value::Bool(false))]);
+    }
+    for (retry, field) in [
+        (changed_payload, "variables"),
+        (
+            publish("payment-received", "o-1", Some(5_000), Some("m-1")),
+            "timeToLive",
+        ),
+        (
+            publish("payment-received", "o-1", None, Some("m-1")),
+            "timeToLive",
+        ),
+    ] {
+        let err = engine.apply_command_at(retry, 2_000).unwrap_err();
+        assert!(
+            matches!(&err, EngineError::MessageRetryMismatch { field: f, .. } if f == field),
+            "{err:?}"
+        );
+        let text = err.to_string();
+        assert_eq!(
+            crate::message_retry_mismatch_field(&text),
+            Some(field),
+            "{text}"
+        );
+        assert_eq!(crate::message_already_exists_key(&text), None, "{text}");
+    }
+    let same = engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(10_000), Some("m-1")),
+            2_000,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(same, EngineError::MessageAlreadyExists { .. }),
+        "{same:?}"
+    );
+    assert_eq!(crate::message_retry_mismatch_field(&same.to_string()), None);
+}
+
+/// #1943 review: the stored TTL survives replay, so a restarted node still
+/// rejects a changed-TTL retry.
+#[test]
+fn buffered_ttl_survives_replay() {
+    let mut fresh = Engine::new();
+    let mut all = fresh
+        .apply_command(Command::DeployProcess(process_with_message_catch()))
+        .unwrap();
+    all.extend(
+        fresh
+            .apply_command_at(
+                publish("payment-received", "o-1", Some(10_000), Some("m-1")),
+                1_000,
+            )
+            .unwrap(),
+    );
+    let mut replayed = Engine::replay(all);
+    let err = replayed
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(5_000), Some("m-1")),
+            2_000,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::MessageRetryMismatch { .. }),
+        "{err:?}"
+    );
+}
+
+/// #1943 review: a `messageId` retry that changes the business id is a
+/// conflicting publication (409, no key), both live and after replay; a
+/// resumed delivery could otherwise start its instance with the new id.
+#[test]
+fn changed_business_id_retry_is_rejected_without_a_key() {
+    let with_business_id = |id: Option<&str>| {
+        let mut c = publish("payment-received", "o-1", Some(10_000), Some("m-1"));
+        if let Command::CorrelateMessage { business_id, .. } = &mut c {
+            *business_id = id.map(str::to_string);
+        }
+        c
+    };
+    let mut fresh = Engine::new();
+    let mut all = fresh
+        .apply_command(Command::DeployProcess(process_with_message_catch()))
+        .unwrap();
+    all.extend(
+        fresh
+            .apply_command_at(with_business_id(Some("biz-a")), 1_000)
+            .unwrap(),
+    );
+    let mut replayed = Engine::replay(all);
+    for engine in [&mut fresh, &mut replayed] {
+        for changed in [Some("biz-b"), None] {
+            let err = engine
+                .apply_command_at(with_business_id(changed), 2_000)
+                .unwrap_err();
+            assert!(
+                matches!(&err, EngineError::MessageRetryMismatch { field, .. } if field == "businessId"),
+                "{err:?}"
+            );
+            assert_eq!(crate::message_already_exists_key(&err.to_string()), None);
+        }
+        let same = engine
+            .apply_command_at(with_business_id(Some("biz-a")), 2_000)
+            .unwrap_err();
+        assert!(
+            matches!(same, EngineError::MessageAlreadyExists { .. }),
+            "{same:?}"
+        );
+    }
+}
+
+/// #1943 review: a duplicate carries the ORIGINAL publication's remaining
+/// window (rendered too), on the hash partition and on partition 0's delivery
+/// record, so a host resuming the delivery never restarts the TTL.
+#[test]
+fn already_exists_carries_the_original_remaining_ttl() {
+    let mut engine = deployed();
+    engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(1_000), Some("m-1")),
+            1_000,
+        )
+        .unwrap();
+    let err = engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(1_000), Some("m-1")),
+            1_900,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::MessageAlreadyExists {
+                remaining_ttl: 100,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    let text = err.to_string();
+    assert_eq!(
+        crate::message_already_exists_remaining_ttl(&text),
+        Some(100)
+    );
+    assert!(crate::message_already_exists_key(&text).is_some(), "{text}");
+
+    let (mut start, order) = start_partition_engine();
+    start
+        .apply_command_at(keyed_publish(&order, 1_000, Some("x"), 77), 1_000)
+        .unwrap();
+    let err = start
+        .apply_command_at(keyed_publish(&order, 1_000, Some("x"), 77), 1_900)
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            EngineError::MessageAlreadyExists {
+                message_key: 77,
+                remaining_ttl: 100,
+                ..
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(
+        crate::message_already_exists_remaining_ttl(&err.to_string()),
+        Some(100)
+    );
+    // A text from an older build (no remaining window) parses the key only.
+    let legacy = "a message with id 'x' named 'n' and correlation key 'c' is already published (message key 5)";
+    assert_eq!(crate::message_already_exists_key(legacy), Some(5));
+    assert_eq!(crate::message_already_exists_remaining_ttl(legacy), None);
+}
+
+/// A two-partition pair for the delayed-delivery tests (#1943 review): the
+/// correlation-key hash partition (1) and partition 0, which holds a
+/// message-start subscription for `payment-received`.
+fn split_publication_engines() -> (Engine, Engine, String, Vec<Event>) {
+    let (mut start, order) = start_partition_engine();
+    let def = ProcessBuilder::new("on-payment")
+        .message_start_event("ms", "payment-received")
+        .end_event("end")
+        .connect("ms", "end")
+        .build()
+        .unwrap();
+    let journal = start.apply_command(Command::DeployProcess(def)).unwrap();
+    let mut hash = Engine::with_partition(1);
+    hash.set_num_partitions(2);
+    (hash, start, order, journal)
+}
+
+/// The partition-0 delivery of the publication the hash partition buffered
+/// in `events`, carrying that partition's key and absolute deadline (the
+/// host's delivery command).
+fn delivery_of(events: &[Event], order: &str, ttl: u64) -> Command {
+    let (key, deadline) = events
+        .iter()
+        .find_map(|e| match e {
+            Event::MessageBuffered {
+                message_key,
+                deadline,
+                ..
+            } => Some((*message_key, *deadline)),
+            _ => None,
+        })
+        .expect("the hash partition buffered the publication");
+    let mut command = keyed_publish(order, ttl, Some("x"), key);
+    if let Command::CorrelateMessage { deadline: d, .. } = &mut command {
+        *d = Some(deadline);
+    }
+    command
+}
+
+fn started_instances(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::MessageStartEventCorrelated { .. }))
+        .count()
+}
+
+/// #1943 review: a short-TTL publication whose partition-0 delivery is
+/// delayed past the publication's deadline starts NO instance (and records
+/// nothing): partition 0 checks the buffering partition's absolute deadline
+/// at the point of instance start, not a window restarted at delivery time.
+/// The deadline travels in the replicated command, so replay is identical.
+#[test]
+fn delayed_start_partition_delivery_past_the_deadline_starts_no_instance() {
+    let (mut hash, mut start, order, mut journal) = split_publication_engines();
+    let buffered = hash
+        .apply_command_at(
+            publish("payment-received", &order, Some(500), Some("x")),
+            1_000,
+        )
+        .unwrap();
+    let delivery = delivery_of(&buffered, &order, 500);
+    let late = start.apply_command_at(delivery.clone(), 2_000).unwrap();
+    assert_eq!(started_instances(&late), 0, "{late:?}");
+    assert!(
+        late.is_empty(),
+        "an expired delivery has no effect: {late:?}"
+    );
+    // Exactly at the deadline is already expired.
+    assert!(start
+        .apply_command_at(delivery.clone(), 1_500)
+        .unwrap()
+        .is_empty());
+    assert!(start.state().delivered_messages.is_empty());
+    journal.extend(late);
+    let mut replayed = Engine::replay_partition(0, journal);
+    replayed.set_num_partitions(2);
+    assert_eq!(replayed.state(), start.state());
+    assert!(replayed
+        .apply_command_at(delivery, 2_000)
+        .unwrap()
+        .is_empty());
+}
+
+/// #1943 review: a delivery inside the window starts the instance, and its
+/// delivery record keeps the ORIGINAL deadline — a late delivery's own
+/// `now + ttl` never extends it.
+#[test]
+fn start_partition_delivery_within_the_deadline_records_the_original_deadline() {
+    let (mut hash, mut start, order, _) = split_publication_engines();
+    let buffered = hash
+        .apply_command_at(
+            publish("payment-received", &order, Some(500), Some("x")),
+            1_000,
+        )
+        .unwrap();
+    let delivery = delivery_of(&buffered, &order, 500);
+    let events = start.apply_command_at(delivery, 1_400).unwrap();
+    assert_eq!(started_instances(&events), 1, "{events:?}");
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::MessageDeliveryRecorded {
+            deadline: 1_500,
+            recorded_at: 1_400,
+            ..
+        }
+    )));
+}
+
+/// #1943 review: a resumed delivery learns the original's absolute deadline
+/// from the hash partition's ALREADY_EXISTS (structured and rendered).
+#[test]
+fn duplicate_message_id_rejection_carries_the_absolute_deadline() {
+    let mut engine = deployed();
+    engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(1_000), Some("m-1")),
+            1_000,
+        )
+        .unwrap();
+    let err = engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(1_000), Some("m-1")),
+            1_500,
+        )
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        EngineError::MessageAlreadyExists {
+            deadline: Some(2_000),
+            remaining_ttl: 500,
+            ..
+        }
+    ));
+    let text = err.to_string();
+    assert_eq!(crate::message_already_exists_deadline(&text), Some(2_000));
+    assert_eq!(
+        crate::message_already_exists_remaining_ttl(&text),
+        Some(500)
+    );
+    assert!(crate::message_already_exists_key(&text).is_some());
+    assert_eq!(
+        crate::message_already_exists_deadline("anything else"),
+        None
+    );
+}
+
+/// An ALREADY_EXISTS whose deadline is unknown (a peer on an older build did
+/// not report it) must round-trip as `None`, never as "expires at 0" — which a
+/// re-parsing host would read as an already-expired publication and silently
+/// drop the resumed delivery (#1943 adversarial review).
+#[test]
+fn already_exists_unknown_deadline_round_trips_as_none() {
+    let err = EngineError::MessageAlreadyExists {
+        message_name: "payment-received".into(),
+        correlation_key: "o-1".into(),
+        message_id: "m-1".into(),
+        message_key: 42,
+        remaining_ttl: 500,
+        deadline: None,
+    };
+    let text = err.to_string();
+    assert_eq!(crate::message_already_exists_deadline(&text), None);
+    assert_eq!(
+        crate::message_already_exists_remaining_ttl(&text),
+        Some(500)
+    );
+    assert_eq!(crate::message_already_exists_key(&text), Some(42));
+}
+
+/// #1943 review: a delayed delivery that DEFERS behind a held message-start
+/// lock queues the deferred start with the publication's ORIGINAL deadline,
+/// never a fresh `now + ttl` — an expired publication never starts later.
+#[test]
+fn deferred_start_from_a_delayed_delivery_keeps_the_original_deadline() {
+    let (mut hash, mut start, order, _) = split_publication_engines();
+    // A waiting task keeps the first instance active, so its start lock is held.
+    let def = ProcessBuilder::new("on-payment")
+        .message_start_event("ms", "payment-received")
+        .service_task("work", "w")
+        .end_event("end")
+        .connect("ms", "work")
+        .connect("work", "end")
+        .build()
+        .unwrap();
+    start.apply_command(Command::DeployProcess(def)).unwrap();
+    let first = hash
+        .apply_command_at(
+            publish("payment-received", &order, Some(500), Some("a")),
+            1_000,
+        )
+        .unwrap();
+    let first = delivery_of(&first, &order, 500);
+    let events = start.apply_command_at(first, 1_000).unwrap();
+    assert_eq!(started_instances(&events), 1, "{events:?}");
+    let second = hash
+        .apply_command_at(
+            publish("payment-received", &order, Some(500), Some("b")),
+            1_000,
+        )
+        .unwrap();
+    let second = delivery_of(&second, &order, 500);
+    let events = start.apply_command_at(second, 1_400).unwrap();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            Event::MessageStartDeferred {
+                deadline: 1_500,
+                ..
+            }
+        )),
+        "{events:?}"
     );
 }

@@ -8218,6 +8218,7 @@ fn message_start_correlation_is_recorded() {
             message_key: None,
             time_to_live: None,
             message_id: None,
+            deadline: None,
         })
         .unwrap();
     let message_key = events

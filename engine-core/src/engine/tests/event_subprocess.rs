@@ -523,6 +523,7 @@ fn fire(engine: &mut Engine, inst: Key, t: T, due: u64) -> Vec<Event> {
                 message_key: None,
                 time_to_live: None,
                 message_id: None,
+                deadline: None,
             })
             .unwrap(),
         T::Timer => engine.trigger_timers(due),
@@ -1397,6 +1398,7 @@ fn esp_output_satisfying_a_sibling_condition_fires_before_the_host_drains() {
             message_key: None,
             time_to_live: None,
             message_id: None,
+            deadline: None,
         })
         .unwrap();
     // Complete the HOST's own job first: the host then has no flow-flow child
@@ -1491,6 +1493,7 @@ fn modify_created_flow_scope_arms_its_event_subprocesses() {
             message_key: None,
             time_to_live: None,
             message_id: None,
+            deadline: None,
         })
         .unwrap();
     assert_eq!(
@@ -1573,6 +1576,7 @@ fn modify_created_flow_scope_arms_its_event_subprocesses_against_host_locals() {
         message_key: None,
         time_to_live: None,
         message_id: None,
+        deadline: None,
     });
     assert_eq!(
         job_count(&mut engine, "esp"),
@@ -1588,6 +1592,7 @@ fn modify_created_flow_scope_arms_its_event_subprocesses_against_host_locals() {
             message_key: None,
             time_to_live: None,
             message_id: None,
+            deadline: None,
         })
         .unwrap();
     assert_eq!(
@@ -1902,6 +1907,7 @@ fn container_start_listener_defers_the_start_without_losing_its_payload() {
                     message_key: None,
                     time_to_live: None,
                     message_id: None,
+                    deadline: None,
                 })
                 .unwrap(),
         );
@@ -1944,6 +1950,7 @@ fn start_event_activation_expressions_see_the_local_payload() {
             message_key: None,
             time_to_live: None,
             message_id: None,
+            deadline: None,
         })
         .unwrap();
     assert!(
@@ -1980,6 +1987,7 @@ fn held_esp_payloads_are_dropped_when_the_container_finishes_or_the_instance_end
                     message_key: None,
                     time_to_live: None,
                     message_id: None,
+                    deadline: None,
                 })
                 .unwrap();
         }

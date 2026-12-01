@@ -412,6 +412,7 @@ impl TestEngine {
             message_key: None,
             time_to_live,
             message_id,
+            deadline: None,
         })
         .map_err(|e| engine_err("correlate error", &e))?;
         to_json(&self.snapshot_value(None))
