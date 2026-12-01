@@ -765,7 +765,7 @@ mod tests {
 
     /// #1979: a backlog over several destination partitions drains in about
     /// one lane's time, not the sum, with each lane still serial and ordered.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn redrive_backlog_drains_destinations_concurrently() {
         let per = Duration::from_millis(50);
         let (partitions, depth) = (4u64, 3u64);
@@ -784,7 +784,7 @@ mod tests {
         assert_eq!(lanes.len(), partitions as usize);
         let log = Arc::new(Mutex::new(Vec::new()));
         let in_flight = Arc::new(Mutex::new(HashSet::new()));
-        let started = std::time::Instant::now();
+        let started = tokio::time::Instant::now();
         let (log2, fl) = (log.clone(), in_flight.clone());
         drain_lanes(lanes, move |(p, sub): (u64, u64)| {
             let (log, fl) = (log2.clone(), fl.clone());
@@ -797,11 +797,9 @@ mod tests {
         })
         .await;
         let elapsed = started.elapsed();
-        assert!(
-            elapsed < per * (depth as u32) * 2,
-            "drain took {elapsed:?}, expected ~{:?}",
-            per * depth as u32
-        );
+        // Virtual (paused) time: concurrent lanes take exactly one lane's
+        // time; a serial drain would take `partitions` times as long.
+        assert_eq!(elapsed, per * depth as u32, "drain took {elapsed:?}");
         let log = log.lock().unwrap();
         assert_eq!(log.len(), (partitions * depth) as usize);
         for p in 0..partitions {
