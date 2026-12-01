@@ -3411,6 +3411,13 @@ pub struct State {
     /// snapshot restore, so every replica derives the same index.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub pending_call_releases_by_parent: BTreeMap<Key, std::collections::BTreeSet<Key>>,
+    /// Reverse index of completed child instance key → the call element
+    /// instance key of the [`State::pending_call_releases`] record holding its
+    /// output (#2118). A terminated child invalidates its record in
+    /// `O(log R)` without needing the child's (possibly evicted) shell.
+    /// Derived like [`State::pending_call_releases_by_parent`]; in-memory only.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub pending_call_releases_by_child: BTreeMap<Key, Key>,
 }
 
 /// One retained call-activity release (#2118): see
@@ -4324,6 +4331,8 @@ impl State {
             .entry(release.parent_instance_key)
             .or_default()
             .insert(call_eik);
+        self.pending_call_releases_by_child
+            .insert(release.child_instance_key, call_eik);
         self.pending_call_releases.insert(call_eik, release);
     }
 
@@ -4331,6 +4340,14 @@ impl State {
     /// [`State::pending_call_releases_by_parent`] in step.
     pub fn remove_pending_call_release(&mut self, call_eik: Key) -> Option<PendingCallRelease> {
         let release = self.pending_call_releases.remove(&call_eik)?;
+        if self
+            .pending_call_releases_by_child
+            .get(&release.child_instance_key)
+            == Some(&call_eik)
+        {
+            self.pending_call_releases_by_child
+                .remove(&release.child_instance_key);
+        }
         if let Some(eiks) = self
             .pending_call_releases_by_parent
             .get_mut(&release.parent_instance_key)
@@ -4352,10 +4369,29 @@ impl State {
         if let Some(eiks) = self.pending_call_releases_by_parent.remove(&parent) {
             for eik in eiks {
                 visited += 1;
-                self.pending_call_releases.remove(&eik);
+                if let Some(release) = self.pending_call_releases.remove(&eik) {
+                    if self
+                        .pending_call_releases_by_child
+                        .get(&release.child_instance_key)
+                        == Some(&eik)
+                    {
+                        self.pending_call_releases_by_child
+                            .remove(&release.child_instance_key);
+                    }
+                }
             }
         }
         visited
+    }
+
+    /// Drops the retained call release holding `child`'s output (#2118): a
+    /// cancelled child must never release its parent's call activity.
+    pub fn remove_pending_call_release_of_child(
+        &mut self,
+        child: Key,
+    ) -> Option<PendingCallRelease> {
+        let call_eik = *self.pending_call_releases_by_child.get(&child)?;
+        self.remove_pending_call_release(call_eik)
     }
 
     /// Whether `parent` has any retained, unconsumed call release (#2118).
@@ -4368,7 +4404,10 @@ impl State {
     /// snapshot carries it empty.
     pub fn rebuild_pending_call_release_index(&mut self) {
         self.pending_call_releases_by_parent.clear();
+        self.pending_call_releases_by_child.clear();
         for (eik, release) in &self.pending_call_releases {
+            self.pending_call_releases_by_child
+                .insert(release.child_instance_key, *eik);
             self.pending_call_releases_by_parent
                 .entry(release.parent_instance_key)
                 .or_default()

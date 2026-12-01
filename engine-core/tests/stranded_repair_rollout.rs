@@ -74,6 +74,8 @@ enum Cut {
     ChildOnEndEvent,
     /// The child completed but never released its parent's call activity.
     ChildCompletedParentParked,
+    /// The child's output was retained but the child had not yet completed.
+    ChildOutputRetained,
     /// Nothing lost: the healthy reference run.
     None,
 }
@@ -152,6 +154,12 @@ fn history(cut: Cut, propagate_child_output: bool) -> History {
         .unwrap();
     let keep = match cut {
         Cut::None => tail.len(),
+        Cut::ChildOutputRetained => {
+            1 + tail
+                .iter()
+                .position(|e| matches!(e, Event::CallReleaseOutputsRetained { .. }))
+                .unwrap()
+        }
         Cut::ChildOnEndEvent => {
             1 + tail
                 .iter()
@@ -969,5 +977,81 @@ fn legacy_repair_events_are_identical_across_child_and_parent_residency() {
             ChildFate::Cancelled => assert!(!released, "a cancelled child releases nothing"),
             _ => assert!(released, "{fate:?}: lost release repaired"),
         }
+    }
+}
+
+/// #2118 review: a journal cut right after `CallReleaseOutputsRetained`
+/// leaves the child active. Cancelling that child must invalidate its
+/// retained output, so the net never releases the parent with a cancelled
+/// child's output, whether or not the child shell is still resident.
+#[test]
+fn a_cancelled_child_never_releases_its_parent_with_retained_output() {
+    let h = history(Cut::ChildOutputRetained, true);
+    for evict in [false, true] {
+        let mut engine = replica(&h);
+        assert!(state_json(&engine)["state"]
+            .get("pending_call_releases")
+            .is_some());
+        engine
+            .apply_command(Command::cancel_instance(h.child))
+            .unwrap();
+        if evict {
+            force_eviction(&mut engine);
+        }
+        assert!(
+            state_json(&engine)["state"]
+                .get("pending_call_releases")
+                .is_none(),
+            "evict={evict}: a cancelled child's retained output survived"
+        );
+        if let Some(command) = engine.stranded_completion_command() {
+            engine.apply_command(command).unwrap();
+        }
+        assert!(!parent_released(&engine, h.parent), "evict={evict}");
+        let result = engine
+            .instance(h.parent)
+            .and_then(|p| p.variables.get("result").cloned());
+        assert_ne!(result, Some(Value::Int(42)), "evict={evict}");
+    }
+}
+
+/// #2118 review: a lost release from a call that consumes no child output,
+/// then a migration of the parked parent to a call that does. The retained
+/// record must carry the complete output, so the repair projects the
+/// child's real value instead of continuing with the parent's stale one.
+#[test]
+fn a_migration_to_an_output_consuming_call_repairs_with_the_child_output() {
+    let h = history(Cut::ChildCompletedParentParked, false);
+    for evict in [false, true] {
+        let mut engine = replica(&h);
+        let target = engine
+            .apply_command(Command::DeployProcess(parent_model(true)))
+            .unwrap()
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        engine
+            .apply_command(Command::migrate_instance(
+                h.parent,
+                target,
+                vec![("implement".into(), "implement".into())],
+            ))
+            .unwrap();
+        if evict {
+            force_eviction(&mut engine);
+        }
+        let command = repair_command(&mut engine);
+        engine.apply_command(command).unwrap();
+        assert!(parent_released(&engine, h.parent), "evict={evict}");
+        let result = engine
+            .instance(h.parent)
+            .and_then(|p| p.variables.get("result").cloned());
+        assert_eq!(result, Some(Value::Int(42)), "evict={evict}");
     }
 }
