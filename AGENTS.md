@@ -114,9 +114,12 @@ fmt` resolves the `cargo-fmt` shim to *stable*, which silently skips
 `$(rustup which --toolchain nightly-2026-06-26 cargo-fmt) -- --check`.
 
 `cargo fmt` runs `cargo metadata` over the `server` workspace, so the gitignored
-codegen inputs must exist on disk first. In a fresh (unbuilt) clone, generate
-the throwaway parse-only stubs before formatting — `make fmt` / `make fmt-check`
-do **not** do this for you:
+codegen inputs must exist on disk first. `make fmt` / `make fmt-check` handle
+this themselves (#2222): they run through `scripts/with-fmt-stubs.sh`, which
+drops throwaway parse-only stubs (`scripts/fmt-stub-codegen.sh`) for any missing
+codegen file, never clobbers a real one, and removes exactly the stubs it
+created afterwards — so a fresh clone formats and is left clean. To format
+with bare `cargo fmt` in `server/`, create/remove the stubs by hand:
 
 ```bash
 ./scripts/fmt-stub-codegen.sh           # create stubs (never clobbers real files)
@@ -457,6 +460,13 @@ fresh mtimes, so Make would skip regenerating them on a branch whose spec differ
 
 `scripts/new-worktree.sh` (above) does all of this for you. Agent workers that
 clone fresh do not, and hit these traps:
+
+- **Fresh-clone quick reference.** `make fmt` / `make fmt-check` need no setup
+  (they stub codegen themselves). Anything that *compiles* `server/` (tests,
+  `cargo check`, clippy) or `engine-wasm` tests needs `make generate` first
+  (requires Java and uv; `make bootstrap` runs it plus the `console/dist`
+  stub). `read-model` tests need `--all-features`
+  (`cd read-model && cargo test --all-features`).
 
 - **There is no workspace root.** `engine-core`, `read-model`, `processos` and
   `engine-wasm` are each their own workspace (own `Cargo.lock`), and `server/` is
