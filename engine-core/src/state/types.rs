@@ -2809,6 +2809,11 @@ pub struct BufferedMessage {
     /// does not sort in arrival order. Derived on apply, so replay restores it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub seq: u64,
+    /// The requested time-to-live (ms) of the original publication (#1943),
+    /// so a retry with a different TTL is rejected. `0` = unknown (a legacy
+    /// record), never compared.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub time_to_live: u64,
 }
 
 impl BufferedMessage {

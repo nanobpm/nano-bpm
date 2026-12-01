@@ -3004,15 +3004,39 @@ impl MessageBuffering {
         })
     }
 
-    /// [`Self::already_exists_with_key`] from a 409 reply's rendered text.
+    /// The duplicate-`message_id` rejection a 409 reply's rendered text
+    /// carries: [`Self::already_exists_with_key`], or the keyless
+    /// [`EngineError::MessageRetryMismatch`] when the retry changed the
+    /// payload or TTL (#1943) — which must never resume a delivery.
     fn already_exists(
         &self,
         name: &str,
         correlation_key: &str,
         detail: &str,
     ) -> Option<EngineError> {
+        if let Some(error) = self.retry_mismatch(name, correlation_key, detail) {
+            return Some(error);
+        }
         let message_key = nanobpmn_engine_core::message_already_exists_key(detail)?;
         self.already_exists_with_key(name, correlation_key, message_key)
+    }
+
+    /// The [`EngineError::MessageRetryMismatch`] a 409 reply's rendered text
+    /// carries (#1943), or `None`.
+    fn retry_mismatch(
+        &self,
+        name: &str,
+        correlation_key: &str,
+        detail: &str,
+    ) -> Option<EngineError> {
+        let id = self.message_id.as_ref()?;
+        let field = nanobpmn_engine_core::message_retry_mismatch_field(detail)?;
+        Some(EngineError::MessageRetryMismatch {
+            message_name: name.to_string(),
+            correlation_key: correlation_key.to_string(),
+            message_id: id.clone(),
+            field: field.to_string(),
+        })
     }
 }
 
@@ -11866,6 +11890,11 @@ impl ServerImpl {
             )
             .await;
         if outcome.events.is_empty()
+            && let Some(error) = outcome.retry_mismatch.take()
+        {
+            return Err(error);
+        }
+        if outcome.events.is_empty()
             && let Some(existing) = outcome.duplicate_of
         {
             // The hash partition already holds this publication: a retry of
@@ -11929,6 +11958,7 @@ impl ServerImpl {
         buffering: &MessageBuffering,
     ) -> PublishApply {
         let duplicate_of = std::sync::Mutex::new(None);
+        let retry_mismatch = std::sync::Mutex::new(None);
         let (events, applied, failed) =
             apply_publish_targets(targets, message_key, |target, key| {
                 let command = Command::CorrelateMessage {
@@ -11944,6 +11974,7 @@ impl ServerImpl {
                     message_id: buffering.message_id.clone(),
                 };
                 let duplicate_of = &duplicate_of;
+                let retry_mismatch = &retry_mismatch;
                 async move {
                     let applied = self
                         .apply_routed_command(target, command, operation_reference)
@@ -11955,16 +11986,25 @@ impl ServerImpl {
                     {
                         *duplicate_of.lock().unwrap_or_else(|e| e.into_inner()) = Some(existing);
                     }
+                    if let RoutedApply::Failed(409, detail) = &applied
+                        && let Some(error) = buffering.retry_mismatch(name, correlation_key, detail)
+                    {
+                        *retry_mismatch.lock().unwrap_or_else(|e| e.into_inner()) = Some(error);
+                    }
                     applied
                 }
             })
             .await;
         let duplicate_of = duplicate_of.into_inner().unwrap_or_else(|e| e.into_inner());
+        let retry_mismatch = retry_mismatch
+            .into_inner()
+            .unwrap_or_else(|e| e.into_inner());
         PublishApply {
             events,
             applied,
             failed,
             duplicate_of,
+            retry_mismatch,
             resumed_key: None,
         }
     }
@@ -12256,8 +12296,11 @@ impl ServerImpl {
                         &correlation_key,
                         body.and_then(|b| b.as_str()).unwrap_or_default(),
                     )
-                    && let EngineError::MessageAlreadyExists { message_key, .. } = error
                 {
+                    let EngineError::MessageAlreadyExists { message_key, .. } = error else {
+                        // A changed-payload/TTL retry: 409, never resumed.
+                        return Err(CorrelateError::Engine(error));
+                    };
                     pre_key = Some(resume_or_reject(message_key)?);
                     completed.insert(hash_partition);
                 } else {
@@ -15877,7 +15920,10 @@ impl ServerImpl {
             Ok(correlated) => correlated,
             // A `messageId` still buffered for this name + correlation key
             // (Zeebe ALREADY_EXISTS).
-            Err(CorrelateError::Engine(e @ EngineError::MessageAlreadyExists { .. })) => {
+            Err(CorrelateError::Engine(
+                e @ (EngineError::MessageAlreadyExists { .. }
+                | EngineError::MessageRetryMismatch { .. }),
+            )) => {
                 return Ok(Resp::Status409_AMessageWithTheSameMessageIdIsStillBuffered(
                     rejection(ProblemKind::AlreadyExists, e.to_string()),
                 ));
@@ -29531,7 +29577,7 @@ fn buffered_publication_undelivered(
 /// the originator can surface ALREADY_EXISTS. Anything else is invalid data.
 pub(crate) fn publish_rejection_status(e: &EngineError) -> u16 {
     match e {
-        EngineError::MessageAlreadyExists { .. } => 409,
+        EngineError::MessageAlreadyExists { .. } | EngineError::MessageRetryMismatch { .. } => 409,
         _ => business_id_rejection_status(e).unwrap_or(400),
     }
 }
@@ -68257,6 +68303,9 @@ struct PublishApply {
     applied: Vec<u64>,
     failed: bool,
     duplicate_of: Option<u64>,
+    /// A `message_id` retry that changed the payload or TTL (#1943): a 409
+    /// that must never resume the original's delivery.
+    retry_mismatch: Option<EngineError>,
     resumed_key: Option<u64>,
 }
 

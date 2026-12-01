@@ -222,7 +222,13 @@ fn run_scenario(path: &Path) -> (Key, Vec<Event>) {
                         "expectRejected needs a messageId or timeToLive publication"
                     );
                     assert!(
-                        matches!(res, Err(EngineError::MessageAlreadyExists { .. })),
+                        // A retry with a changed payload/TTL is the keyless
+                        // flavour (#1943); both are Zeebe's 409 ALREADY_EXISTS.
+                        matches!(
+                            res,
+                            Err(EngineError::MessageAlreadyExists { .. }
+                                | EngineError::MessageRetryMismatch { .. })
+                        ),
                         "the publish was expected to be rejected as a duplicate messageId, got {res:?}"
                     );
                 } else {

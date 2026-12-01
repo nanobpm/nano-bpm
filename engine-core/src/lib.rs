@@ -123,8 +123,8 @@ pub use engine::SNAPSHOT_FORMAT_VERSION;
 mod lease;
 pub use engine::{adhoc_inner_instance_id, ADHOC_INNER_INSTANCE_ID_POSTFIX};
 pub use engine::{
-    check_business_id, message_already_exists_key, ActivatedJob, Engine, EngineError,
-    BUSINESS_ID_MAX_CHARS,
+    check_business_id, message_already_exists_key, message_retry_mismatch_field, ActivatedJob,
+    Engine, EngineError, BUSINESS_ID_MAX_CHARS,
 };
 pub use engine::{limit_error_message, MAX_ERROR_MESSAGE_LEN, MAX_JOB_TYPE_LENGTH};
 pub use engine::{BreakCondition, DebugSession};

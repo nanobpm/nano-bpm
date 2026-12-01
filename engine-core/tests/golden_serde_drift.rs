@@ -1314,6 +1314,21 @@ fn build_event_witnesses() -> Vec<Event> {
             message_id: Some("id-1".to_string()),
             variables: vars.clone(),
             correlated_instances: vec![22],
+            // A pre-#1943-review record: the TTL field is absent.
+            time_to_live: 0,
+        },
+        // #1943 review (additive field, no version bump): the requested TTL,
+        // compared on a `message_id` retry.
+        Event::MessageBuffered {
+            message_key: 23,
+            partition: 1,
+            message_name: "m".to_string(),
+            correlation_key: "c".to_string(),
+            deadline: 70_000,
+            message_id: Some("id-2".to_string()),
+            variables: vars.clone(),
+            correlated_instances: vec![],
+            time_to_live: 10_000,
         },
         Event::BufferedMessageCorrelated {
             message_key: 20,

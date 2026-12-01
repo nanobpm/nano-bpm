@@ -1409,7 +1409,9 @@ fn message_id_dedup_uses_an_index_that_survives_replay_and_restore() {
                 publish("payment-received", "o-1", Some(1_000), Some(id)),
                 now
             ),
-            Err(EngineError::MessageAlreadyExists { .. })
+            // These retries use a different TTL from the originals, so they
+            // are the mismatch flavour of the duplicate rejection (#1943).
+            Err(EngineError::MessageAlreadyExists { .. } | EngineError::MessageRetryMismatch { .. })
         )
     };
 
@@ -3749,5 +3751,118 @@ fn message_start_instance_does_not_reconsume_starting_message_published_after_op
     assert_eq!(
         rig.instance.instance(inst).unwrap().state,
         ProcessInstanceState::Active
+    );
+}
+
+/// #1943 review: a retry with TTL omitted or zero still hits partition 0's
+/// existing delivery record for the key — the TTL gates only CREATING a record,
+/// never the check — so it cannot deliver (start an instance) a second time.
+#[test]
+fn start_partition_checks_the_delivery_record_whatever_the_retry_ttl() {
+    let (mut engine, order) = start_partition_engine();
+    engine
+        .apply_command_at(keyed_publish(&order, 10_000, Some("x"), 77), 1_000)
+        .unwrap();
+    for retry in [keyed_publish(&order, 0, Some("x"), 77), {
+        let mut c = keyed_publish(&order, 0, Some("x"), 77);
+        if let Command::CorrelateMessage { time_to_live, .. } = &mut c {
+            *time_to_live = None;
+        }
+        c
+    }] {
+        let err = engine.apply_command_at(retry, 2_000).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                EngineError::MessageAlreadyExists {
+                    message_key: 77,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+    }
+}
+
+/// #1943 review: a `messageId` retry that changes the payload or the TTL is a
+/// conflicting publication (409) carrying NO key, so a host can never resume
+/// the original's delivery with the changed publication. An identical retry is
+/// still the keyed ALREADY_EXISTS.
+#[test]
+fn mismatched_message_id_retry_is_rejected_without_a_key() {
+    let mut engine = deployed();
+    engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(10_000), Some("m-1")),
+            1_000,
+        )
+        .unwrap();
+    let mut changed_payload = publish("payment-received", "o-1", Some(10_000), Some("m-1"));
+    if let Command::CorrelateMessage { variables, .. } = &mut changed_payload {
+        *variables = vars(&[("paid", Value::Bool(false))]);
+    }
+    for (retry, field) in [
+        (changed_payload, "variables"),
+        (
+            publish("payment-received", "o-1", Some(5_000), Some("m-1")),
+            "timeToLive",
+        ),
+        (
+            publish("payment-received", "o-1", None, Some("m-1")),
+            "timeToLive",
+        ),
+    ] {
+        let err = engine.apply_command_at(retry, 2_000).unwrap_err();
+        assert!(
+            matches!(&err, EngineError::MessageRetryMismatch { field: f, .. } if f == field),
+            "{err:?}"
+        );
+        let text = err.to_string();
+        assert_eq!(
+            crate::message_retry_mismatch_field(&text),
+            Some(field),
+            "{text}"
+        );
+        assert_eq!(crate::message_already_exists_key(&text), None, "{text}");
+    }
+    let same = engine
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(10_000), Some("m-1")),
+            2_000,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(same, EngineError::MessageAlreadyExists { .. }),
+        "{same:?}"
+    );
+    assert_eq!(crate::message_retry_mismatch_field(&same.to_string()), None);
+}
+
+/// #1943 review: the stored TTL survives replay, so a restarted node still
+/// rejects a changed-TTL retry.
+#[test]
+fn buffered_ttl_survives_replay() {
+    let mut fresh = Engine::new();
+    let mut all = fresh
+        .apply_command(Command::DeployProcess(process_with_message_catch()))
+        .unwrap();
+    all.extend(
+        fresh
+            .apply_command_at(
+                publish("payment-received", "o-1", Some(10_000), Some("m-1")),
+                1_000,
+            )
+            .unwrap(),
+    );
+    let mut replayed = Engine::replay(all);
+    let err = replayed
+        .apply_command_at(
+            publish("payment-received", "o-1", Some(5_000), Some("m-1")),
+            2_000,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::MessageRetryMismatch { .. }),
+        "{err:?}"
     );
 }

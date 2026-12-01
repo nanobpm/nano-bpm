@@ -21,6 +21,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             message_id,
             variables,
             correlated_instances,
+            time_to_live,
             ..
         } => {
             let seq = state.next_buffered_seq;
@@ -34,6 +35,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                 variables: variables.clone(),
                 correlated_instances: correlated_instances.iter().copied().collect(),
                 seq,
+                time_to_live: *time_to_live,
             });
         }
         Event::BufferedMessageCorrelated {

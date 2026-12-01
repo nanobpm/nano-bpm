@@ -20,6 +20,13 @@ fn is_zero_key(k: &Key) -> bool {
     *k == 0
 }
 
+/// `skip_serializing_if` predicate for an additive `u64` field whose zero is
+/// the legacy/absent sentinel.
+#[cfg(feature = "serde")]
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 /// One activation instruction of a [`crate::command::Command::ModifyInstance`]: place a new
 /// token at `element_id`, first merging `variables` into the instance's root
 /// scope. Mirrors Zeebe's `ProcessInstanceModificationActivateInstruction`:
@@ -1525,6 +1532,11 @@ pub enum Event {
             serde(default, skip_serializing_if = "Vec::is_empty")
         )]
         correlated_instances: Vec<Key>,
+        /// The publication's time-to-live (ms) as requested (#1943): a retry of
+        /// the same `message_id` must repeat it. `0` on a record written before
+        /// the field existed (TTL unknown; not compared).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        time_to_live: u64,
     },
     /// A buffered message passed its deadline and was removed from the buffer
     /// (#1874, Zeebe `MessageIntent.EXPIRED`). Emitted by `TriggerTimers`.

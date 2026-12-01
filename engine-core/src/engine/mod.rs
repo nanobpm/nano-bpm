@@ -5562,6 +5562,23 @@ impl Engine {
                             id,
                             now,
                         ) {
+                            // A retry must repeat the original publication
+                            // (#1943): one that changes the payload or the
+                            // TTL is a conflicting publication, rejected
+                            // without resuming any delivery.
+                            if let Some(field) = buffered_retry_mismatch(
+                                &existing.variables,
+                                existing.time_to_live,
+                                &variables,
+                                time_to_live,
+                            ) {
+                                return Err(EngineError::MessageRetryMismatch {
+                                    message_name,
+                                    correlation_key,
+                                    message_id: id.to_string(),
+                                    field: field.to_string(),
+                                });
+                            }
                             return Err(EngineError::MessageAlreadyExists {
                                 message_name,
                                 correlation_key,
@@ -5573,12 +5590,12 @@ impl Engine {
                 }
                 // The partition-0 copy of a buffered publication with a
                 // `message_id` (#1943): delivered at most once per publication
-                // key, so a host retry re-sending it is ALREADY_EXISTS.
-                let records_delivery = !buffers_here
-                    && time_to_live > 0
-                    && message_id.is_some()
-                    && message_key.is_some();
-                if records_delivery {
+                // key, so a host retry re-sending it is ALREADY_EXISTS. The
+                // existing record is checked whatever TTL the retry carries
+                // (#1943 review): only CREATING a record needs a positive TTL.
+                let delivery_keyed = !buffers_here && message_id.is_some() && message_key.is_some();
+                let records_delivery = delivery_keyed && time_to_live > 0;
+                if delivery_keyed {
                     if let (Some(key), Some(id)) = (message_key, message_id.as_deref()) {
                         if self.state.message_delivery_recorded(key, now) {
                             return Err(EngineError::MessageAlreadyExists {
@@ -5879,6 +5896,7 @@ impl Engine {
                             message_id: message_id.clone(),
                             variables: variables.clone(),
                             correlated_instances: correlated_instances.iter().copied().collect(),
+                            time_to_live,
                         },
                     );
                     // Subscriptions opened later in THIS command (by the tokens
@@ -21663,6 +21681,42 @@ pub fn message_already_exists_key(message: &str) -> Option<Key> {
     rest.strip_suffix(')')?.parse().ok()
 }
 
+/// Marker that heads a rendered [`EngineError::MessageRetryMismatch`]
+/// message, so a host receiving it only as text (a replicated apply, a peer
+/// reply) can tell it from a duplicate: see [`message_retry_mismatch_field`].
+const MESSAGE_RETRY_MISMATCH_MARKER: &str = "message retry mismatch: ";
+
+/// Separates the differing field from the rest of a rendered
+/// [`EngineError::MessageRetryMismatch`] message.
+const MESSAGE_RETRY_MISMATCH_FIELD: &str = " with a different ";
+
+/// The differing field (`variables` / `timeToLive`) of a rendered
+/// [`EngineError::MessageRetryMismatch`] message (#1943), or `None` when
+/// `message` is not one. The one parser for that format.
+pub fn message_retry_mismatch_field(message: &str) -> Option<&str> {
+    let rest = message.strip_prefix(MESSAGE_RETRY_MISMATCH_MARKER)?;
+    let (_, field) = rest.rsplit_once(MESSAGE_RETRY_MISMATCH_FIELD)?;
+    Some(field)
+}
+
+/// Which field of a `message_id` retry differs from the still-buffered original
+/// (#1943), or `None` when it repeats it. A stored TTL of `0` is a legacy record
+/// whose TTL is unknown, so only the payload is compared.
+fn buffered_retry_mismatch(
+    original_variables: &BTreeMap<String, Value>,
+    original_ttl: u64,
+    retry_variables: &BTreeMap<String, Value>,
+    retry_ttl: u64,
+) -> Option<&'static str> {
+    if original_variables != retry_variables {
+        return Some("variables");
+    }
+    if original_ttl != 0 && original_ttl != retry_ttl {
+        return Some("timeToLive");
+    }
+    None
+}
+
 /// Errors returned by [`Engine::apply_command`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum EngineError {
@@ -21750,6 +21804,17 @@ pub enum EngineError {
         correlation_key: String,
         message_id: String,
         message_key: Key,
+    },
+    /// `CorrelateMessage` retried a `message_id` that is still buffered for the
+    /// same message name and correlation key, but with a different `field`
+    /// (`variables` or `timeToLive`) than the original (#1943, 409). Unlike
+    /// [`Self::MessageAlreadyExists`] it carries no key: the host must not
+    /// resume the original's delivery with the changed publication.
+    MessageRetryMismatch {
+        message_name: String,
+        correlation_key: String,
+        message_id: String,
+        field: String,
     },
     /// `ResolveIncident` referenced an incident key that does not exist.
     IncidentNotFound { incident_key: Key },
@@ -22349,6 +22414,15 @@ impl std::fmt::Display for EngineError {
                 f,
                 "a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published{MESSAGE_KEY_MARKER}{message_key})"
             ),
+            EngineError::MessageRetryMismatch {
+                message_name,
+                correlation_key,
+                message_id,
+                field,
+            } => write!(
+                f,
+                "{MESSAGE_RETRY_MISMATCH_MARKER}a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published{MESSAGE_RETRY_MISMATCH_FIELD}{field}"
+            ),
             EngineError::ClusterVariableAlreadyExists { tenant_id, name } => match tenant_id {
                 None => write!(f, "a global cluster variable named '{name}' already exists"),
                 Some(t) => write!(
@@ -22776,6 +22850,7 @@ impl EngineError {
             | EngineError::DecisionNotFound { .. }
             | EngineError::ClusterVariableAlreadyExists { .. }
             | EngineError::MessageAlreadyExists { .. }
+            | EngineError::MessageRetryMismatch { .. }
             | EngineError::ClusterVariableNotFound { .. }
             | EngineError::NoStartEvent { .. }
             | EngineError::StartEventExpressionInvalid { .. }
