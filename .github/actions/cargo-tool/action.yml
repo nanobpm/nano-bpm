@@ -1,0 +1,47 @@
+name: cached cargo tool binary (pinned version, no live-upstream dependency)
+description: >-
+  The ONE place CI installs prebuilt cargo tool binaries (#2184). A GitHub
+  Releases 403 while taiki-e/install-action fetched cargo-nextest failed the
+  required engine-core job with no code cause. The binary is restored from the
+  Actions cache keyed on the pinned version, so a warm run never touches the
+  upstream; on a miss taiki-e/install-action (which retries) fetches it, with
+  one bounded backoff retry on top. Guarded by scripts/no-uncached-fetch.test.mjs:
+  no workflow may use taiki-e/install-action directly or download with an
+  unretried curl/wget.
+inputs:
+  tool:
+    description: Crate / tool name as taiki-e/install-action knows it (e.g. cargo-nextest).
+    required: true
+  version:
+    description: Exact pinned version (e.g. 0.9.152). Part of the cache key.
+    required: true
+  bin:
+    description: Installed binary name in ~/.cargo/bin (defaults to the tool name).
+    default: ''
+runs:
+  using: composite
+  steps:
+    - id: cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.cargo/bin/${{ inputs.bin || inputs.tool }}
+        key: cargo-tool-${{ runner.os }}-${{ runner.arch }}-${{ inputs.tool }}-${{ inputs.version }}
+    - id: first
+      if: steps.cache.outputs.cache-hit != 'true'
+      continue-on-error: true
+      uses: taiki-e/install-action@v2
+      with:
+        tool: ${{ inputs.tool }}@${{ inputs.version }}
+    - name: Back off before retrying the upstream fetch
+      if: steps.cache.outputs.cache-hit != 'true' && steps.first.outcome == 'failure'
+      shell: bash
+      run: sleep 30
+    - if: steps.cache.outputs.cache-hit != 'true' && steps.first.outcome == 'failure'
+      uses: taiki-e/install-action@v2
+      with:
+        tool: ${{ inputs.tool }}@${{ inputs.version }}
+    - name: Verify ${{ inputs.tool }}
+      shell: bash
+      run: |
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+        test -x "$HOME/.cargo/bin/${{ inputs.bin || inputs.tool }}"

@@ -319,7 +319,10 @@ jobs:
         uses: ./.github/actions/build-tools
         with:
           mold: 'true'
-      - uses: taiki-e/install-action@nextest
+      - uses: ./.github/actions/cargo-tool
+        with:
+          tool: cargo-nextest
+          version: 0.9.152
       - name: Clippy (scripts/clippy-matrix.json, job engine-core)
         # `--features serde` is REQUIRED, not optional: the snapshot/event serde
         # derives (`cfg_attr(feature = "serde", ...)`) — and therefore the
@@ -509,6 +512,12 @@ jobs:
         # An apt mirror outage must not fail required jobs: native build tools
         # come only through .github/actions/build-tools (release downloads).
         run: node --test scripts/no-bare-apt.test.mjs
+      - name: No uncached / unretried tool fetch in CI (#2184)
+        # A GitHub Releases 403 or Maven Central transfer error must not fail a
+        # required job: cargo tools come only through .github/actions/cargo-tool
+        # (cached on the pinned version), curl/wget always retry all errors, and
+        # Maven jobs cache ~/.m2 with resolver retries.
+        run: node --test scripts/no-uncached-fetch.test.mjs
       - name: No PR creation with GITHUB_TOKEN (#1907)
         # GITHUB_TOKEN may not create PRs here; a release step that tries
         # pushes its branch and then fails, losing the PR. Every `gh pr create`
@@ -1266,7 +1275,10 @@ jobs:
         uses: ./.github/actions/build-tools
         with:
           mold: 'true'
-      - uses: taiki-e/install-action@cargo-llvm-cov
+      - uses: ./.github/actions/cargo-tool
+        with:
+          tool: cargo-llvm-cov
+          version: 0.9.2
       - name: Report + ratchet unit tests
         run: node --test formal/parity/coverage/*.test.mjs
       - name: Measure engine-core coverage while the corpus replays
@@ -1325,14 +1337,18 @@ jobs:
           # clang, so the xwin entries fail "failed to find tool llvm-lib"
           # without it (#1372).
           apt: llvm
-      - uses: taiki-e/install-action@nextest
+      - uses: ./.github/actions/cargo-tool
+        with:
+          tool: cargo-nextest
+          version: 0.9.152
       - name: Install cargo-xwin (Windows clippy cross-check, #1372)
         # The `xwin` clippy-matrix entries lint the cfg(windows) / not(unix) code
         # from this Linux runner; cargo-xwin supplies the MSVC CRT/SDK headers
         # the C build scripts (ring, …) need. Check only, nothing links.
-        uses: taiki-e/install-action@v2
+        uses: ./.github/actions/cargo-tool
         with:
           tool: cargo-xwin
+          version: 0.24.2
       # Restore cargo-xwin's ~1.5 GB CRT/SDK download from the Actions cache so
       # a Microsoft aka.ms outage cannot fail this required gate on a cold cache
       # (the same defect class as the uncached libduckdb #1461 / openapi-generator
@@ -1397,14 +1413,18 @@ jobs:
           # clang, so the xwin entries fail "failed to find tool llvm-lib"
           # without it (#1372).
           apt: llvm
-      - uses: taiki-e/install-action@nextest
+      - uses: ./.github/actions/cargo-tool
+        with:
+          tool: cargo-nextest
+          version: 0.9.152
       - name: Install cargo-xwin (Windows clippy cross-check, #1372)
         # The `xwin` clippy-matrix entries lint the cfg(windows) / not(unix) code
         # from this Linux runner; cargo-xwin supplies the MSVC CRT/SDK headers
         # the C build scripts (ring, …) need. Check only, nothing links.
-        uses: taiki-e/install-action@v2
+        uses: ./.github/actions/cargo-tool
         with:
           tool: cargo-xwin
+          version: 0.24.2
       # Restore cargo-xwin's ~1.5 GB CRT/SDK download from the Actions cache so
       # a Microsoft aka.ms outage cannot fail this required gate on a cold cache
       # (the same defect class as the uncached libduckdb #1461 / openapi-generator
