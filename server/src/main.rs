@@ -61168,7 +61168,10 @@ mod task_result_mapping_tests {
             r#"{"processDefinitionKey":"1","processDefinitionVersionTag":null}"#,
             r#"{"processDefinitionKey":"1","processDefinitionVersionTag":"v1"}"#,
         ] {
-            assert!(serde_json::from_str::<I>(body).is_err(), "{body} must be rejected");
+            assert!(
+                serde_json::from_str::<I>(body).is_err(),
+                "{body} must be rejected"
+            );
         }
     }
 
