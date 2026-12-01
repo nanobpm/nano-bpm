@@ -3546,6 +3546,17 @@ pub fn decode_record_json(line: &str) -> Result<Record, EventDecodeError> {
             // Walk EVERY top-level member (duplicates included — a DOM would
             // keep only the last) so each `event` occurrence is classified.
             return match top_level_members(line) {
+                // Not an object. A unit variant's bare form is a complete JSON
+                // string (`"StrandedRepairBoundaryMarked"`), so the bare-event
+                // decoder classifies exactly that shape: a known unit variant
+                // decodes, an unknown one is the typed fail-closed
+                // `UnknownVariant`. Anything else (a torn tail, including a torn
+                // envelope) stays `Malformed`.
+                None if serde_json::from_str::<&serde_json::value::RawValue>(line)
+                    .is_ok_and(|raw| raw.get().trim_start().starts_with('"')) =>
+                {
+                    decode_event_json(line).map(Record::bare)
+                }
                 None => Err(malformed()),
                 Some(members) => {
                     // Scan ALL `event` occurrences before failing: a malformed

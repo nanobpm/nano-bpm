@@ -1801,3 +1801,41 @@ fn canonical_json_is_insensitive_to_map_insertion_order() {
         "canonical_json must emit object keys in sorted order:\n{forward_json}"
     );
 }
+
+/// Defect class (#2145 review): an event serialized in a shape the journal's
+/// RECORD decoder does not accept. A unit variant serializes as a bare JSON
+/// string (`"StrandedRepairBoundaryMarked"`), not an object, and
+/// `decode_record_json` once rejected every non-object line as `Malformed`
+/// (which journal recovery treats as a torn tail). Every event the golden
+/// corpus, the witnesses and the determinism corpus produce, which covers every
+/// variant the event-shape golden pins, must round-trip through the record
+/// codec both bare and enveloped, so no variant shape can be persisted
+/// un-replayably.
+#[test]
+fn every_pinned_event_round_trips_through_the_journal_record_codec() {
+    let (_, mut events) = build_golden_corpus();
+    events.extend(build_event_witnesses());
+    let mut engine = Engine::new();
+    engine.set_event_gateway_runtime(false);
+    for (now, command) in determinism_corpus::build(0) {
+        if let Ok(emitted) = engine.apply_command_at(command, now) {
+            events.extend(emitted);
+        }
+    }
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::StrandedRepairBoundaryMarked)),
+        "the corpus must exercise the unit-variant wire shape"
+    );
+    for event in &events {
+        for reference in [None, Some(7)] {
+            let line =
+                nanobpmn_engine_core::encode_record_json(event, reference).expect("encode record");
+            let record = nanobpmn_engine_core::decode_record_json(&line)
+                .unwrap_or_else(|e| panic!("{line}: {e:?}"));
+            assert_eq!(&record.event, event, "{line}");
+            assert_eq!(record.operation_reference, reference, "{line}");
+        }
+    }
+}
