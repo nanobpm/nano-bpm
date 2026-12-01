@@ -68602,8 +68602,6 @@ pub(crate) struct LocalPublish {
 /// originating gateway's pre-flight reads.
 pub(crate) const PEER_MESSAGE_DEADLINE_FIELD: &str = "messageDeadline";
 
-/// The absolute deadline of the publication a partition BUFFERED in
-/// `events` (its `MessageBuffered`), the one reader of it (#1943 review).
 /// The publication key a local apply reports (#1943 review): the key its
 /// events minted; else, when a target applied without minting (a resumed
 /// delivery, or a keyed delivery that arrived past its deadline and applied
@@ -68619,6 +68617,8 @@ fn applied_publication_key(
     minted.or(if applied { resumed.or(supplied) } else { None })
 }
 
+/// The absolute deadline of the publication a partition BUFFERED in
+/// `events` (its `MessageBuffered`), the one reader of it (#1943 review).
 fn buffered_deadline_of(events: &[Event]) -> Option<u64> {
     events.iter().find_map(|e| match e {
         Event::MessageBuffered { deadline, .. } => Some(*deadline),
