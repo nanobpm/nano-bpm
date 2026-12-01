@@ -38809,8 +38809,14 @@ mod clustered_startup_tests {
     #[test]
     fn applied_expired_keyed_delivery_keeps_the_supplied_key() {
         assert_eq!(applied_publication_key(None, true, None, Some(7)), Some(7));
-        assert_eq!(applied_publication_key(None, true, Some(5), Some(7)), Some(5));
-        assert_eq!(applied_publication_key(Some(3), true, Some(5), Some(7)), Some(3));
+        assert_eq!(
+            applied_publication_key(None, true, Some(5), Some(7)),
+            Some(5)
+        );
+        assert_eq!(
+            applied_publication_key(Some(3), true, Some(5), Some(7)),
+            Some(3)
+        );
         assert_eq!(applied_publication_key(None, false, Some(5), Some(7)), None);
         assert_eq!(applied_publication_key(None, true, None, None), None);
     }
