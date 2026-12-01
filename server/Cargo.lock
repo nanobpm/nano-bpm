@@ -1631,6 +1631,7 @@ dependencies = [
  "nano-version-stamp",
  "nanobpm-console-api",
  "nanobpm-gateway-rest",
+ "nanobpmn-agent-command",
  "nanobpmn-engine-core",
  "nanobpmn-engine-wasm",
  "nanobpmn-read-model",
@@ -1653,6 +1654,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nanobpmn-agent-command"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "nanobpm-gateway-rest",
+ "nanobpmn-engine-core",
+ "serde",
+ "serde_json",
+ "validator",
+]
+
+[[package]]
 name = "nanobpmn-engine-core"
 version = "0.1.0"
 dependencies = [
@@ -1670,6 +1683,7 @@ dependencies = [
  "js-sys",
  "mime",
  "multer",
+ "nanobpmn-agent-command",
  "nanobpmn-engine-core",
  "nanobpmn-read-model",
  "nanobpmn-search",

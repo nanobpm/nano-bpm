@@ -79,6 +79,17 @@ pub(crate) use nano_server_storage::snapshot_health;
 pub(crate) use nano_server_storage::varspill;
 pub(crate) use nano_server_storage::varstore;
 use nanobpm_gateway_rest::{apis, models, types};
+pub(crate) use nanobpmn_agent_command::CONFLICTING_LEASE_TOKENS_DETAIL;
+use nanobpmn_agent_command::{
+    ConflictingLeaseTokens, created_agent_instance_key, created_history_from_events,
+    resolve_lease_token,
+};
+#[cfg(test)]
+use nanobpmn_agent_command::{
+    agent_content_from, agent_history_turn_from, parse_agent_job_attribution,
+    validate_agent_history,
+};
+#[cfg(test)]
 use nanobpmn_engine_core as agent_model;
 use nanobpmn_engine_core::ProblemKind;
 use nanobpmn_engine_core::bpmn::parse_bpmn;
@@ -17506,20 +17517,6 @@ impl ServerImpl {
     ) -> Result<apis::agent_instance::CreateAgentInstanceResponse, ()> {
         use apis::agent_instance::CreateAgentInstanceResponse as Resp;
 
-        let element_instance_key: Key = match body.element_instance_key.0.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "Invalid element instance key",
-                    400,
-                    format!(
-                        "Element instance key '{}' is not a valid key.",
-                        body.element_instance_key.0
-                    ),
-                )));
-            }
-        };
-
         let job_lease_token = match reconcile_lease_token_counted(
             body.job_lease_token.clone(),
             body.job_lease.clone(),
@@ -17534,31 +17531,17 @@ impl ServerImpl {
                 )));
             }
         };
-        let (job_key, job_lease) = match parse_agent_job_attribution(
-            Some(body.job_key.0.as_str()),
-            job_lease_token.as_deref(),
-        ) {
-            Ok(attribution) => attribution,
-            Err((title, detail)) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    title, 400, detail,
-                )));
-            }
-        };
-        if element_instance_key == 0 || body.history.is_empty() {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                "Invalid agent creation",
-                400,
-                "A positive elementInstanceKey and nonempty history are required.".into(),
-            )));
-        }
-        if let Err(detail) = validate_agent_history(&body.history) {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                "Invalid agent history",
-                400,
-                detail,
-            )));
-        }
+        // The request -> command conversion shared with engine-wasm (#1941).
+        let create =
+            match nanobpmn_agent_command::create_agent_instance(body, job_lease_token.as_deref()) {
+                Ok(create) => create,
+                Err(r) => {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
+                        r.title, 400, r.detail,
+                    )));
+                }
+            };
+        let element_instance_key = create.element_instance_key;
         if let Some(node) = self.route_by_leader(element_instance_key) {
             // Forward the resolved lease token under BOTH the canonical
             // `jobLeaseToken` and the deprecated legacy `jobLease` spelling. The
@@ -17580,23 +17563,8 @@ impl ServerImpl {
                 Err((status, detail)) => agent_create_http_error(status, detail),
             });
         }
-        let history: Vec<_> = body
-            .history
-            .iter()
-            .map(|item| agent_history_turn_from(item, job_key, &job_lease))
-            .collect();
-        let submitted_ids = history
-            .iter()
-            .map(|turn| turn.history_item_id.clone().unwrap_or_default())
-            .collect();
-        let command = Command::CreateAgentInstance {
-            element_instance_key,
-            job_key,
-            job_lease,
-            definition: Default::default(),
-            limits: None,
-            history,
-        };
+        let submitted_ids = create.submitted_ids();
+        let command = create.into_command();
 
         let outcome = self
             .apply_partition_command(element_instance_key, command)
@@ -17604,12 +17572,7 @@ impl ServerImpl {
         match outcome {
             Ok((events, commit)) => {
                 commit.wait().await;
-                let agent_instance_key = events.iter().find_map(|e| match e {
-                    Event::AgentInstanceCreated { agent_instance, .. } => {
-                        Some(agent_instance.agent_instance_key)
-                    }
-                    _ => None,
-                });
+                let agent_instance_key = created_agent_instance_key(&events);
                 let created_history =
                     created_history_from_events(&events, submitted_ids).ok_or(())?;
                 match agent_instance_key {
@@ -17694,33 +17657,6 @@ impl ServerImpl {
     ) -> Result<apis::agent_instance::UpdateAgentInstanceResponse, ()> {
         use apis::agent_instance::UpdateAgentInstanceResponse as Resp;
 
-        let agent_instance_key: Key = match path_params.agent_instance_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "Invalid agent instance key",
-                    400,
-                    format!(
-                        "Agent instance key '{}' is not a valid key.",
-                        path_params.agent_instance_key
-                    ),
-                )));
-            }
-        };
-        let element_instance_key: Key = match body.element_instance_key.0.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "Invalid element instance key",
-                    400,
-                    format!(
-                        "Element instance key '{}' is not a valid key.",
-                        body.element_instance_key.0
-                    ),
-                )));
-            }
-        };
-
         let job_lease_token = match reconcile_lease_token_counted(
             body.job_lease_token.clone(),
             body.job_lease.clone(),
@@ -17735,24 +17671,20 @@ impl ServerImpl {
                 )));
             }
         };
-        let (job_key, job_lease) = match parse_agent_job_attribution(
-            Some(body.job_key.0.as_str()),
+        // The request -> command conversion shared with engine-wasm (#1941).
+        let update = match nanobpmn_agent_command::update_agent_instance(
+            &path_params.agent_instance_key,
+            body,
             job_lease_token.as_deref(),
         ) {
-            Ok(attribution) => attribution,
-            Err((title, detail)) => {
+            Ok(update) => update,
+            Err(r) => {
                 return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    title, 400, detail,
+                    r.title, 400, r.detail,
                 )));
             }
         };
-        if element_instance_key == 0 || agent_instance_key == 0 {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                "Invalid agent key",
-                400,
-                "Agent and element instance keys must be positive.".into(),
-            )));
-        }
+        let agent_instance_key = update.agent_instance_key;
         if let Some(node) = self.route_by_leader(agent_instance_key) {
             // Forward the resolved lease token under BOTH spellings — canonical
             // `jobLeaseToken` and the deprecated legacy `jobLease` — so a
@@ -17772,27 +17704,7 @@ impl ServerImpl {
                 Err((status, detail)) => agent_update_http_error(status, detail),
             });
         }
-        let status = body.status.map(agent_update_status);
-        if let Some(items) = present(&body.history)
-            && let Err(detail) = validate_agent_history(items)
-        {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                "Invalid agent history",
-                400,
-                detail,
-            )));
-        }
-        let history: Vec<agent_model::AgentHistoryTurn> = match &body.history {
-            Some(types::Nullable::Present(items)) => items
-                .iter()
-                .map(|i| agent_history_turn_from(i, job_key, &job_lease))
-                .collect(),
-            _ => Vec::new(),
-        };
-        let submitted_ids: Vec<String> = history
-            .iter()
-            .map(|t| t.history_item_id.clone().unwrap_or_default())
-            .collect();
+        let submitted_ids = update.submitted_ids();
 
         let Some(handle) = self.engine_handle_for(partition_of(agent_instance_key)) else {
             return Ok(agent_update_http_error(
@@ -17805,18 +17717,7 @@ impl ServerImpl {
                 let (element_id, process_instance_key) = engine
                     .agent_instance_ownership(agent_instance_key)
                     .ok_or(EngineError::AgentInstanceNotFound { agent_instance_key })?;
-                let command = Command::UpdateAgentInstance {
-                    agent_instance_key,
-                    element_instance_key,
-                    element_id,
-                    process_instance_key,
-                    job_key,
-                    job_lease,
-                    status,
-                    metrics: Default::default(),
-                    tools: None,
-                    history,
-                };
+                let command = update.into_command(element_id, process_instance_key);
                 Ok(command)
             })
             .await;
@@ -28358,364 +28259,6 @@ fn element_instance_result(
 // Agent-instance (`/v2/agent-instances`, Camunda 8.10) mappers.
 // ---------------------------------------------------------------------------
 
-/// Flattens an `Option<Nullable<T>>` (field absent vs. explicit null) to an
-/// `Option<&T>` — a value is only "there" when the field was present AND not null.
-fn present<T>(field: &Option<types::Nullable<T>>) -> Option<&T> {
-    match field {
-        Some(types::Nullable::Present(v)) => Some(v),
-        _ => None,
-    }
-}
-
-/// Maps a REST update-status enum to the engine agent-instance status. `UPDATE`
-/// can only drive the instance to one of the *active* states (`COMPLETED` is
-/// reached solely via `COMPLETE`), so the enum has no completed arm.
-fn agent_update_status(
-    status: models::AgentInstanceUpdateStatusEnum,
-) -> agent_model::AgentInstanceStatus {
-    use agent_model::AgentInstanceStatus as S;
-    use models::AgentInstanceUpdateStatusEnum as U;
-    match status {
-        U::Idle => S::Idle,
-        U::Thinking => S::Thinking,
-        U::ToolCalling => S::ToolCalling,
-        U::ToolDiscovery => S::ToolDiscovery,
-    }
-}
-
-/// Maps a REST role enum to the engine agent-history role.
-fn agent_history_role_from(
-    role: &models::AgentInstanceHistoryRoleEnum,
-) -> agent_model::AgentHistoryRole {
-    use agent_model::AgentHistoryRole as R;
-    match role {
-        models::AgentInstanceHistoryRoleEnum::User => R::User,
-        models::AgentInstanceHistoryRoleEnum::Assistant => R::Assistant,
-        models::AgentInstanceHistoryRoleEnum::ToolResult => R::ToolResult,
-        models::AgentInstanceHistoryRoleEnum::Configuration => R::Configuration,
-    }
-}
-
-/// Maps a REST message-content block to the engine content shape. The structured
-/// `object` payload is serialised back to the opaque JSON string the engine core
-/// stores (it stays free of a `serde_json::Value` dependency).
-#[allow(
-    clippy::expect_used,
-    reason = "infallible by construction: the document reference is a serde-derived DTO that always serializes to a String"
-)]
-fn agent_content_from(c: &models::AgentInstanceMessageContent) -> agent_model::AgentHistoryContent {
-    use agent_model::AgentHistoryContentType as CT;
-    let (content_type, text, document_reference, object) = match c {
-        models::AgentInstanceMessageContent::AgentInstanceTextContent(c) => {
-            (CT::Text, Some(c.text.clone()), None, None)
-        }
-        models::AgentInstanceMessageContent::AgentInstanceDocumentContent(c) => (
-            CT::Document,
-            None,
-            Some(
-                serde_json::to_string(&c.document_reference).expect("document DTO is serializable"),
-            ),
-            None,
-        ),
-        models::AgentInstanceMessageContent::AgentInstanceObjectContent(c) => {
-            (CT::Object, None, None, Some(c.object.0.to_string()))
-        }
-    };
-    agent_model::AgentHistoryContent {
-        content_type,
-        text,
-        document_reference,
-        object,
-    }
-}
-
-/// Maps a REST `AgentTool` to the engine tool descriptor.
-fn agent_tool_from(t: &models::AgentTool) -> agent_model::AgentTool {
-    agent_model::AgentTool {
-        name: t.name.clone(),
-        description: match &t.description {
-            types::Nullable::Present(d) => Some(d.clone()),
-            types::Nullable::Null => None,
-        },
-        element_id: match &t.element_id {
-            types::Nullable::Present(e) => Some(e.clone()),
-            types::Nullable::Null => None,
-        },
-    }
-}
-
-/// Maps a REST tool call to the engine tool call. The structured arguments map is
-/// serialised back to the opaque JSON string the engine stores.
-fn agent_tool_call_from(c: &models::AgentInstanceToolCall) -> agent_model::AgentHistoryToolCall {
-    let arguments = match &c.arguments {
-        types::Nullable::Present(m) => {
-            let obj: serde_json::Map<String, serde_json::Value> =
-                m.iter().map(|(k, v)| (k.clone(), v.0.clone())).collect();
-            Some(serde_json::Value::Object(obj).to_string())
-        }
-        types::Nullable::Null => None,
-    };
-    agent_model::AgentHistoryToolCall {
-        tool_call_id: c.tool_call_id.clone(),
-        tool_name: c.tool_name.clone(),
-        element_id: match &c.element_id {
-            types::Nullable::Present(e) => Some(e.clone()),
-            types::Nullable::Null => None,
-        },
-        arguments,
-    }
-}
-
-/// Maps a REST per-turn metrics block to the engine metrics. An absent or
-/// explicit-null counter is `None`. No `..Default::default()`: a counter the
-/// engine gains must be mapped here, not silently zeroed.
-fn agent_history_metrics_from(
-    m: &models::AgentInstanceHistoryItemMetricsRequest,
-) -> agent_model::AgentHistoryMetrics {
-    let val = |n: &Option<types::Nullable<i64>>| match n {
-        Some(types::Nullable::Present(v)) => Some(*v),
-        Some(types::Nullable::Null) | None => None,
-    };
-    agent_model::AgentHistoryMetrics {
-        input_tokens: val(&m.input_tokens),
-        output_tokens: val(&m.output_tokens),
-        reasoning_token_count: val(&m.reasoning_token_count),
-        cache_creation_token_count: val(&m.cache_creation_token_count),
-        cache_read_token_count: val(&m.cache_read_token_count),
-        duration_ms: val(&m.duration_ms),
-    }
-}
-
-/// Correlates each emitted `AgentHistoryCreated` event (in request/emission
-/// order) to a submitted history item, yielding exactly one result per submitted
-/// item in submission order.
-///
-/// Matching prefers a non-empty `historyItemId` equality; failing that it falls
-/// back to *request order* by consuming the next remaining event (position 0 of
-/// the shrinking `created` list). Consuming position 0 — rather than the
-/// submitted index — is what keeps the pairing correct: matched events are
-/// removed, so `created` shrinks while a submitted index would grow, and an
-/// index-based fallback would mis-pair (or spuriously fail) as soon as any id
-/// fails to match (e.g. two blank ids, or an event emitted without an id).
-///
-/// Returns `None` when a submitted item has no correlatable event (the processor
-/// emitted fewer events than submitted turns); the caller maps that to a 500
-/// rather than fabricating a meaningless key.
-fn correlate_created_history(
-    submitted_ids: Vec<String>,
-    mut created: Vec<(String, String, bool)>,
-) -> Option<Vec<models::AgentInstanceCreatedHistoryItem>> {
-    let mut out = Vec::with_capacity(submitted_ids.len());
-    for id in submitted_ids.into_iter() {
-        let pos = created
-            .iter()
-            .position(|(eid, _, _)| !id.is_empty() && *eid == id)
-            .or(if created.is_empty() { None } else { Some(0) })?;
-        let (eid, key, dup) = created.remove(pos);
-        out.push(models::AgentInstanceCreatedHistoryItem::new(
-            if id.is_empty() { eid } else { id },
-            models::AgentHistoryItemKey(key),
-            dup,
-        ));
-    }
-    Some(out)
-}
-
-#[cfg(test)]
-mod correlate_created_history_tests {
-    use super::*;
-
-    fn ev(id: &str, key: &str, dup: bool) -> (String, String, bool) {
-        (id.to_string(), key.to_string(), dup)
-    }
-
-    #[test]
-    fn matches_each_submitted_id_to_its_event() {
-        let out = correlate_created_history(
-            vec!["a".into(), "b".into()],
-            vec![ev("a", "10", false), ev("b", "11", true)],
-        )
-        .expect("all ids correlate");
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].history_item_id, "a");
-        assert_eq!(out[0].history_item_key.0, "10");
-        assert!(!out[0].is_duplicate);
-        assert_eq!(out[1].history_item_id, "b");
-        assert_eq!(out[1].history_item_key.0, "11");
-        assert!(out[1].is_duplicate);
-    }
-
-    #[test]
-    fn matches_by_id_out_of_emission_order() {
-        // Events arrive in a different order than submitted; id match must win.
-        let out = correlate_created_history(
-            vec!["a".into(), "b".into()],
-            vec![ev("b", "11", false), ev("a", "10", false)],
-        )
-        .expect("all ids correlate");
-        assert_eq!(out[0].history_item_key.0, "10");
-        assert_eq!(out[1].history_item_key.0, "11");
-    }
-
-    #[test]
-    fn two_blank_ids_consume_events_in_request_order() {
-        // Regression: an index-based positional fallback used to 500 on the
-        // second blank-id item because `created` shrinks while the index grows.
-        // Consuming position 0 correctly pairs both blank ids in request order.
-        let out = correlate_created_history(
-            vec![String::new(), String::new()],
-            vec![ev("", "10", false), ev("", "11", true)],
-        )
-        .expect("blank ids correlate positionally");
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].history_item_key.0, "10");
-        assert!(!out[0].is_duplicate);
-        assert_eq!(out[1].history_item_key.0, "11");
-        assert!(out[1].is_duplicate);
-    }
-
-    #[test]
-    fn blank_id_falls_back_after_id_match_consumed() {
-        // Mixed: a matched id removes its event, and the blank item must take the
-        // earliest surviving event (not the submitted index).
-        let out = correlate_created_history(
-            vec!["a".into(), String::new()],
-            vec![ev("a", "10", false), ev("", "11", false)],
-        )
-        .expect("mixed ids correlate");
-        assert_eq!(out[0].history_item_key.0, "10");
-        assert_eq!(out[1].history_item_key.0, "11");
-    }
-
-    #[test]
-    fn fewer_events_than_submitted_fails() {
-        assert!(
-            correlate_created_history(vec!["a".into(), "b".into()], vec![ev("a", "10", false)],)
-                .is_none()
-        );
-    }
-}
-
-/// Builds an engine [`agent_model::AgentHistoryTurn`] from a REST history item.
-/// The request-level `jobKey`/`jobLease` are attributed to every turn in the
-/// batch (the activation during which the batch was produced).
-fn agent_history_turn_from(
-    item: &models::AgentInstanceHistoryItem,
-    job_key: Key,
-    job_lease: &str,
-) -> agent_model::AgentHistoryTurn {
-    let tool_calls = match &item.tool_calls {
-        Some(types::Nullable::Present(v)) => v.iter().map(agent_tool_call_from).collect(),
-        _ => Vec::new(),
-    };
-    let tools = match &item.tools {
-        Some(types::Nullable::Present(v)) => v.iter().map(agent_tool_from).collect(),
-        _ => Vec::new(),
-    };
-    let metrics = match &item.metrics {
-        Some(types::Nullable::Present(m)) => Some(agent_history_metrics_from(m)),
-        _ => None,
-    };
-    let limits = item
-        .limits
-        .as_ref()
-        .map(|l| agent_model::AgentInstanceLimits {
-            max_tokens: l.max_tokens,
-            max_model_calls: l.max_model_calls as i64,
-            max_tool_calls: l.max_tool_calls as i64,
-        });
-    agent_model::AgentHistoryTurn {
-        changed_attributes: [
-            (item.model.is_some(), "model"),
-            (item.provider.is_some(), "provider"),
-            (present(&item.system_prompt).is_some(), "systemPrompt"),
-            (present(&item.tools).is_some(), "tools"),
-            (item.limits.is_some(), "maxTokens"),
-            (item.limits.is_some(), "maxModelCalls"),
-            (item.limits.is_some(), "maxToolCalls"),
-        ]
-        .into_iter()
-        .filter(|(present, _)| *present)
-        .map(|(_, field)| field.to_owned())
-        .collect(),
-        loop_iteration: item.loop_iteration as i32,
-        produced_at: item.produced_at.timestamp_millis().max(0) as u64,
-        role: agent_history_role_from(&item.role),
-        content: item.content.iter().map(agent_content_from).collect(),
-        system_prompt: present(&item.system_prompt)
-            .map(|prompt| prompt.iter().map(agent_content_from).collect()),
-        tool_calls,
-        metrics,
-        history_item_id: Some(item.history_item_id.clone()),
-        tools,
-        model: item.model.clone(),
-        provider: item.provider.clone(),
-        limits,
-        job_key,
-        job_lease: job_lease.to_owned(),
-        ..Default::default()
-    }
-}
-
-fn validate_agent_history(items: &[models::AgentInstanceHistoryItem]) -> Result<(), String> {
-    for item in items {
-        if item.history_item_id.trim().is_empty() {
-            return Err("historyItemId must be nonblank.".into());
-        }
-        if item.loop_iteration == 0 || item.loop_iteration > i32::MAX as u32 {
-            return Err("loopIteration must be a positive int32.".into());
-        }
-    }
-    Ok(())
-}
-
-fn created_history_from_events(
-    events: &[Event],
-    submitted_ids: Vec<String>,
-) -> Option<Vec<models::AgentInstanceCreatedHistoryItem>> {
-    let created = events
-        .iter()
-        .filter_map(|event| match event {
-            Event::AgentHistoryCreated { record, .. } => Some((
-                record.history_item_id.clone().unwrap_or_default(),
-                record.agent_history_key.to_string(),
-                record.is_duplicate,
-            )),
-            Event::AgentHistoryDeduplicated {
-                history_item_id,
-                original_agent_history_key,
-                ..
-            } => Some((
-                history_item_id.clone(),
-                original_agent_history_key.to_string(),
-                true,
-            )),
-            _ => None,
-        })
-        .collect();
-    correlate_created_history(submitted_ids, created)
-}
-
-fn parse_agent_job_attribution(
-    job_key: Option<&str>,
-    job_lease: Option<&str>,
-) -> Result<(Key, String), (&'static str, String)> {
-    match (job_key, job_lease) {
-        (Some(key), Some(lease)) => {
-            let key = key
-                .parse::<Key>()
-                .ok()
-                .filter(|key| *key > 0)
-                .ok_or(("Invalid job key", "jobKey must be a positive key.".into()))?;
-            Ok((key, lease.to_owned()))
-        }
-        _ => Err((
-            "Invalid job attribution",
-            "A positive jobKey and a jobLease string are required.".into(),
-        )),
-    }
-}
-
 fn agent_create_http_error(
     status: u16,
     detail: String,
@@ -29174,10 +28717,6 @@ fn legacy_lease_name_uses() -> u64 {
     LEGACY_LEASE_NAME_USES.load(Ordering::Relaxed)
 }
 
-/// A request supplied both the current `jobLeaseToken` and its deprecated legacy
-/// alias (`leaseToken` / `jobLease`) with conflicting values.
-struct ConflictingLeaseTokens;
-
 /// Record that an accepted request carried a deprecated legacy lease-token field
 /// name (`leaseToken` / `jobLease`), so operators can see when every deployed
 /// worker has moved to `jobLeaseToken` and the transition-window alias is safe
@@ -29204,25 +28743,6 @@ fn reconcile_lease_token(
     legacy: Option<String>,
 ) -> Result<Option<String>, ConflictingLeaseTokens> {
     reconcile_lease_token_counted(canonical, legacy, true)
-}
-
-/// Pure resolution of the canonical `jobLeaseToken` / deprecated legacy
-/// (`jobLease` / `leaseToken`) pair (#1283): returns the effective token and
-/// whether the deprecated legacy spelling was present. Prefers the canonical
-/// name, falls back to the legacy name, and rejects a request that supplies both
-/// names with differing values. Counting is deliberately *not* done here so it
-/// can be suppressed on internal peer forwards (which carry the legacy spelling
-/// for older peers) without duplicating this resolution/validation logic.
-fn resolve_lease_token(
-    canonical: Option<String>,
-    legacy: Option<String>,
-) -> Result<(Option<String>, bool), ConflictingLeaseTokens> {
-    match (canonical, legacy) {
-        (Some(c), Some(l)) if c != l => Err(ConflictingLeaseTokens),
-        (Some(c), legacy) => Ok((Some(c), legacy.is_some())),
-        (None, Some(l)) => Ok((Some(l), true)),
-        (None, None) => Ok((None, false)),
-    }
 }
 
 /// [`reconcile_lease_token`] with an explicit choice of whether to record a
@@ -29261,11 +28781,6 @@ fn wait_state_type_of(details: &models::WaitStateDetails) -> &str {
         D::ConditionWaitStateDetails(d) => &d.wait_state_type,
     }
 }
-
-/// Human-readable 400 detail for a request that supplied both `jobLeaseToken`
-/// and its deprecated legacy alias with conflicting values.
-const CONFLICTING_LEASE_TOKENS_DETAIL: &str = "jobLeaseToken and the deprecated legacy alias (leaseToken/jobLease) were both supplied \
-     with different values. Supply only jobLeaseToken.";
 
 /// Maps an activated job (with its resolved identity) into the generated
 /// `ActivatedJobResult` through the shared mapper (#992), so the gateway and the

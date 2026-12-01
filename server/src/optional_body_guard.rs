@@ -207,6 +207,81 @@ async fn present_optional_body_still_requires_json_content_type() {
     );
 }
 
+/// Strict-decoded REQUIRED agent-write bodies (#1941): an otherwise valid
+/// create/update body carrying a non-null unknown property — top level or
+/// nested in a history item — is a 400 `ProblemDetail` naming it, exactly as
+/// the WASM engine's `nanobpmn_agent_command::decode_request` rejects it. An
+/// explicit `null` for an unknown property is tolerated by both.
+#[tokio::test]
+async fn strict_agent_write_body_unknown_property_is_a_problem_detail() {
+    let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), ()>(server());
+    let turn = serde_json::json!({
+        "historyItemId": "h1",
+        "loopIteration": 1,
+        "producedAt": "2026-01-02T05:04:05.250+02:00",
+        "role": "CONFIGURATION",
+        "content": [{ "contentType": "TEXT", "text": "hi" }],
+    });
+    let base = serde_json::json!({
+        "elementInstanceKey": "7",
+        "jobKey": "9",
+        "jobLeaseToken": "lease",
+        "history": [turn],
+    });
+    let mut top = base.clone();
+    top["bogus"] = serde_json::json!(1);
+    let mut nested = base.clone();
+    nested["history"][0]["bogus"] = serde_json::json!(1);
+    for (method, path) in [
+        (Method::POST, "/v2/agent-instances"),
+        (Method::PATCH, "/v2/agent-instances/2251799813685249"),
+    ] {
+        for body in [&top, &nested] {
+            assert!(
+                nanobpmn_agent_command::decode_request::<
+                    nanobpm_gateway_rest::models::AgentInstanceCreationRequest,
+                >(&body.to_string())
+                .is_err(),
+                "WASM decoder must reject {body}"
+            );
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .header("host", "localhost")
+                        .header("content-type", "application/json")
+                        .uri(path)
+                        .body(Body::from(body.to_string()))
+                        .expect("request"),
+                )
+                .await
+                .expect("router responds");
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path} {body}");
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let problem: nanobpm_gateway_rest::models::ProblemDetail =
+                serde_json::from_slice(&bytes).expect("ProblemDetail body");
+            assert_eq!(problem.title, "INVALID_ARGUMENT", "{path}");
+            assert!(
+                problem.detail.contains("bogus"),
+                "{path}: {}",
+                problem.detail
+            );
+        }
+    }
+    let mut null_unknown = base.clone();
+    null_unknown["bogus"] = serde_json::Value::Null;
+    assert!(
+        nanobpmn_agent_command::decode_request::<
+            nanobpm_gateway_rest::models::AgentInstanceCreationRequest,
+        >(&null_unknown.to_string())
+        .is_ok(),
+        "an explicit null for an unknown property is tolerated"
+    );
+}
+
 /// Strict-decoded bodies (#1883): an unknown property is a 400 carrying the
 /// spec's error contract (`application/problem+json` `ProblemDetail`), not a
 /// plain-text rejection. Covers every migrated route through the real router.
