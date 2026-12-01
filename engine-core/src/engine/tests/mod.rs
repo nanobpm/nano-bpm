@@ -37,6 +37,7 @@ mod lifecycle;
 mod listeners;
 mod message_buffering;
 mod message_cardinality;
+mod message_start_lock;
 mod mi_child_lifecycle;
 mod migration;
 mod migration_compensation;

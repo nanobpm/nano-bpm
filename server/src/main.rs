@@ -5456,6 +5456,7 @@ mod legacy_demux_tests {
             element_id: "s".into(),
             message_name: "m".to_string(),
             correlation_key: "c".to_string(),
+            lock_partition: None,
         };
         let demuxed = demux_legacy_shared_log(vec![record], vec![0, 2], 4).expect("demux");
         assert_eq!(demuxed[&0].len(), 1, "kept on its producing partition");
@@ -13111,6 +13112,25 @@ impl ServerImpl {
                 };
                 Some((*target_partition, command))
             }
+            // A message-start instance ended on this partition while its
+            // one-active-instance-per-key lock lives on the publishing
+            // partition (#2137): route the release back to it.
+            Event::MessageStartLockReleaseDispatched {
+                lock_partition,
+                process_id,
+                correlation_key,
+                message_key,
+                instance_key,
+                ..
+            } => Some((
+                *lock_partition,
+                Command::ReleaseMessageStartLock {
+                    process_id: process_id.clone(),
+                    correlation_key: correlation_key.clone(),
+                    message_key: *message_key,
+                    instance_key: *instance_key,
+                },
+            )),
             _ => None,
         }
     }
@@ -13182,6 +13202,9 @@ impl ServerImpl {
                     | Command::ResumeMessageSubscription { .. }
                     | Command::ConfirmMessageSubscriptionResume { .. }
                     | Command::SettleMessageCorrelationReceipt { .. }
+                    // A lock release (#2137) applies only while that exact
+                    // holder (message AND instance key) holds the lock.
+                    | Command::ReleaseMessageStartLock { .. }
             )
     }
 
@@ -39141,6 +39164,7 @@ mod clustered_startup_tests {
             element_id: "s".into(),
             message_name: "m".to_string(),
             correlation_key: "c".to_string(),
+            lock_partition: None,
         }];
         let read_model = readstore::ReadModel::in_memory_partitions(&[0, 2]);
         let shards = read_model.shards();

@@ -181,6 +181,7 @@ impl Engine {
             | Command::SuspendInstance { .. }
             | Command::SetProcessDefinitionSuspension { .. }
             | Command::DispatchStartInstance { .. }
+            | Command::ReleaseMessageStartLock { .. }
             | Command::CreateAgentInstance { .. }
             | Command::UpdateAgentInstance { .. }
             | Command::CompleteAgentInstance { .. }

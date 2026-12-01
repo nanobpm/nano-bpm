@@ -501,3 +501,135 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
         _ => unreachable!(),
     }
 }
+
+/// An instance a message started has consumed that message: a catch in it
+/// must wait for ANOTHER message (Zeebe `existMessageCorrelation`). The
+/// inline publish path starts instances before the message is buffered (it
+/// seeds the ledger itself), but a deferred start (#2137) runs after the
+/// message was buffered, so the record must land on the buffered message
+/// before any of the new instance's subscriptions can scan it.
+fn record_start_consumption(state: &mut State, message_key: Key, instance_key: Key) {
+    if let Some(message) = state.buffered_messages.get_mut(&message_key) {
+        message.correlated_instances.insert(instance_key);
+    }
+}
+
+/// Message-start lock bookkeeping (#2137).
+pub(super) fn apply_message_start_lock(state: &mut State, event: &Event) {
+    match event {
+        Event::MessageStartEventCorrelated {
+            message_key,
+            instance_key,
+            lock_partition: None,
+            ..
+        } => record_start_consumption(state, *message_key, *instance_key),
+        Event::MessageStartEventCorrelated {
+            message_key,
+            process_id,
+            instance_key,
+            correlation_key,
+            lock_partition: Some(lock_partition),
+            ..
+        } => {
+            record_start_consumption(state, *message_key, *instance_key);
+            state.message_start_lock_holders.insert(
+                *instance_key,
+                MessageStartLockHolder {
+                    lock_partition: *lock_partition,
+                    process_id: process_id.clone(),
+                    correlation_key: correlation_key.clone(),
+                    message_key: *message_key,
+                },
+            );
+        }
+        Event::MessageStartLockAcquired {
+            process_id,
+            correlation_key,
+            message_key,
+            ..
+        } => {
+            state
+                .message_start_locks
+                .entry(process_id.clone())
+                .or_default()
+                .insert(correlation_key.clone(), *message_key);
+        }
+        Event::MessageStartDeferred {
+            process_id,
+            correlation_key,
+            message_key,
+            message_name,
+            start_element_id,
+            process_definition_key,
+            variables,
+            business_id,
+            deadline,
+            ..
+        } => {
+            state
+                .message_start_deferred
+                .entry(process_id.clone())
+                .or_default()
+                .entry(correlation_key.clone())
+                .or_default()
+                .push_back(DeferredMessageStart {
+                    message_key: *message_key,
+                    message_name: message_name.clone(),
+                    start_element_id: start_element_id.clone(),
+                    process_definition_key: *process_definition_key,
+                    variables: variables.clone(),
+                    business_id: business_id.clone(),
+                    deadline: *deadline,
+                });
+        }
+        Event::MessageStartDeferredRemoved {
+            process_id,
+            correlation_key,
+            message_key,
+            ..
+        } => {
+            if let Some(by_key) = state.message_start_deferred.get_mut(process_id) {
+                if let Some(queue) = by_key.get_mut(correlation_key) {
+                    // Fast path: removals arrive in publish order (lock
+                    // release drops the expired prefix, then the started
+                    // head), so the head usually matches — O(1) instead of
+                    // rescanning the backlog per event.
+                    if queue.front().is_some_and(|d| d.message_key == *message_key) {
+                        queue.pop_front();
+                    } else if let Some(pos) =
+                        queue.iter().position(|d| d.message_key == *message_key)
+                    {
+                        queue.remove(pos);
+                    }
+                    if queue.is_empty() {
+                        by_key.remove(correlation_key);
+                    }
+                }
+                if by_key.is_empty() {
+                    state.message_start_deferred.remove(process_id);
+                }
+            }
+        }
+        Event::MessageStartLockReleased {
+            process_id,
+            correlation_key,
+            message_key,
+            instance_key,
+            ..
+        } => {
+            state.message_start_lock_holders.remove(instance_key);
+            if let Some(by_key) = state.message_start_locks.get_mut(process_id) {
+                if by_key.get(correlation_key) == Some(message_key) {
+                    by_key.remove(correlation_key);
+                }
+                if by_key.is_empty() {
+                    state.message_start_locks.remove(process_id);
+                }
+            }
+        }
+        Event::MessageStartLockReleaseDispatched { instance_key, .. } => {
+            state.message_start_lock_holders.remove(instance_key);
+        }
+        _ => {}
+    }
+}
