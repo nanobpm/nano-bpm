@@ -307,6 +307,7 @@ fn message_buffering_journal_replays_through_typed_decoder() {
         message_key: None,
         time_to_live: Some(ttl),
         message_id: Some(format!("id-{key}")),
+        deadline: None,
     };
     let mut engine = Engine::new();
     let mut journal = Vec::new();

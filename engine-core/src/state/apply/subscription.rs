@@ -21,6 +21,8 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             message_id,
             variables,
             correlated_instances,
+            time_to_live,
+            business_id,
             ..
         } => {
             let seq = state.next_buffered_seq;
@@ -34,6 +36,8 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                 variables: variables.clone(),
                 correlated_instances: correlated_instances.iter().copied().collect(),
                 seq,
+                time_to_live: *time_to_live,
+                business_id: business_id.clone(),
             });
         }
         Event::BufferedMessageCorrelated {
@@ -47,6 +51,15 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
         }
         Event::MessageExpired { message_key, .. } => {
             state.remove_buffered_message(*message_key);
+        }
+        Event::MessageDeliveryRecorded {
+            message_key,
+            deadline,
+            recorded_at,
+            ..
+        } => {
+            state.delivered_messages.retain(|_, d| *d > *recorded_at);
+            state.delivered_messages.insert(*message_key, *deadline);
         }
 
         Event::MessageSubscriptionCreated {

@@ -382,6 +382,16 @@ STRICT_BODY_MODELS = (
     "VariableSearchQuery",
 )
 
+# REQUIRED request bodies decoded strictly (`StrictJson`): the agent write
+# operations (#1941), whose WASM surface decodes through the same
+# `strict::decode_strict` (`nanobpmn-agent-command::decode_request`). Without
+# this the gateway's plain `Json` extractor silently drops a property the spec
+# does not define that the WASM engine rejects, so the surfaces diverge.
+STRICT_REQUIRED_BODY_MODELS = (
+    "AgentInstanceCreationRequest",
+    "AgentInstanceUpdateRequest",
+)
+
 STRICT_MODULE = """//! Strict request-body decoding (injected by
 //! `scripts/postprocess-generated.py`, #1883).
 //!
@@ -479,6 +489,28 @@ where
     }
 }
 
+/// Extractor for a REQUIRED JSON body decoded strictly (injected by
+/// `scripts/postprocess-generated.py`, #1941). Delegates to
+/// `StrictOptionalJson`, so buffering, the `Content-Type` check and the strict
+/// decode are one implementation; an absent body is a 400 `ProblemDetail`.
+#[derive(Debug, Clone, Default)]
+pub struct StrictJson<T>(pub T);
+
+impl<T, S> FromRequest<S> for StrictJson<T>
+where
+    T: serde::de::DeserializeOwned + serde::Serialize,
+    S: Send + Sync,
+{
+    type Rejection = Response;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let StrictOptionalJson(body) =
+            <StrictOptionalJson<T> as FromRequest<S>>::from_request(req, state).await?;
+        body.map(StrictJson)
+            .ok_or_else(|| strict_rejection("request body is required".to_string()))
+    }
+}
+
 /// A strict-decode rejection as the spec's 400 `ProblemDetail`.
 fn strict_rejection(detail: String) -> Response {
     use axum::response::IntoResponse;
@@ -512,6 +544,17 @@ def apply_strict_bodies(server: str, models: str) -> tuple[str, int]:
         )
         if n != 1:
             raise SystemExit(f"postprocess: expected one OptionalJson<models::{model}> body, found {n}")
+        count += n
+    for model in STRICT_REQUIRED_BODY_MODELS:
+        if f"pub struct {model} " not in models:
+            continue
+        server, n = re.subn(
+            rf"(?<!Optional)Json\(body\): Json<models::{model}>",
+            f"StrictJson(body): StrictJson<models::{model}>",
+            server,
+        )
+        if n != 1:
+            raise SystemExit(f"postprocess: expected one Json<models::{model}> body, found {n}")
         count += n
     if count:
         server += STRICT_JSON_EXTRACTOR

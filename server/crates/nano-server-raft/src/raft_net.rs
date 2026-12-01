@@ -654,6 +654,7 @@ mod codec_tests {
             message_key: None,
             time_to_live,
             message_id: message_id.map(Into::into),
+            deadline: None,
         };
         for command in [
             publish(Some(1_000), None),

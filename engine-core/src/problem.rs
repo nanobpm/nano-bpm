@@ -117,6 +117,7 @@ impl EngineError {
 
             E::ClusterVariableAlreadyExists { .. }
             | E::MessageAlreadyExists { .. }
+            | E::MessageRetryMismatch { .. }
             | E::AgentInstanceAlreadyExists { .. } => K::AlreadyExists,
 
             E::JobNotActive { .. }

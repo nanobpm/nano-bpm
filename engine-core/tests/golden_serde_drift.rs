@@ -968,6 +968,7 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
                 message_key: None,
                 time_to_live: None,
                 message_id: None,
+                deadline: None,
             },
             T0 + 26,
         )
@@ -1327,6 +1328,25 @@ fn build_event_witnesses() -> Vec<Event> {
             message_id: Some("id-1".to_string()),
             variables: vars.clone(),
             correlated_instances: vec![22],
+            // A pre-#1943-review record: the TTL field is absent.
+            time_to_live: 0,
+            business_id: None,
+        },
+        // #1943 review (additive field, no version bump): the requested TTL,
+        // compared on a `message_id` retry.
+        Event::MessageBuffered {
+            message_key: 23,
+            partition: 1,
+            message_name: "m".to_string(),
+            correlation_key: "c".to_string(),
+            deadline: 70_000,
+            message_id: Some("id-2".to_string()),
+            variables: vars.clone(),
+            correlated_instances: vec![],
+            time_to_live: 10_000,
+            // #1943 review (additive field, no version bump): the business
+            // id, compared on a `message_id` retry.
+            business_id: Some("biz-1".to_string()),
         },
         Event::BufferedMessageCorrelated {
             message_key: 20,
@@ -1337,6 +1357,14 @@ fn build_event_witnesses() -> Vec<Event> {
         Event::MessageExpired {
             message_key: 20,
             partition: 1,
+        },
+        // #1943: partition 0's at-most-once delivery record of a buffered
+        // publication with a messageId (additive variant, no version bump).
+        Event::MessageDeliveryRecorded {
+            message_key: 20,
+            partition: 0,
+            deadline: 60_000,
+            recorded_at: 1_000,
         },
         // The #1874 ack-paced buffered drain (additive variants + an
         // additive `ack_partition` on `RemoteMessageCorrelation`).

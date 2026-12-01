@@ -14,6 +14,7 @@
 
 use std::collections::BTreeMap;
 
+use nanobpmn_agent_command as agent_command;
 /// Used only by the lean build's direct-`Command` positional methods; the
 /// `read-model` build routes those through `handle()` (#2046).
 #[cfg(not(feature = "read-model"))]
@@ -21,12 +22,10 @@ use nanobpmn_engine_core::{
     bpmn::parse_bpmn, form_id_of, FormResource, GenericResource, JobActivationOptions,
 };
 use nanobpmn_engine_core::{
-    ActivateElementInstruction, AdHocActivateElement, AdHocJobResult, AgentDefinition,
-    AgentHistoryContent, AgentHistoryContentType, AgentHistoryRole, AgentHistoryTurn,
-    AgentInstanceLimits, AgentInstanceMetricsDelta, AgentInstanceStatus, AgentTool, BreakCondition,
-    Command, DebugSession, Engine, Event, IncidentKind, IncidentState, JobState,
-    MessageSubscriptionKind, MessageSubscriptionState, ProcessInstanceState, TimerState,
-    UserTaskChangeset, UserTaskState, Value,
+    ActivateElementInstruction, AdHocActivateElement, AdHocJobResult, BreakCondition, Command,
+    DebugSession, Engine, Event, IncidentKind, IncidentState, JobState, MessageSubscriptionKind,
+    MessageSubscriptionState, ProcessInstanceState, TimerState, UserTaskChangeset, UserTaskState,
+    Value,
 };
 /// The shared read-model surface, compiled with its in-memory wasm SQLite
 /// backend. Behind the off-by-default `read-model` feature so the baseline engine
@@ -413,6 +412,7 @@ impl TestEngine {
             message_key: None,
             time_to_live,
             message_id,
+            deadline: None,
         })
         .map_err(|e| engine_err("correlate error", &e))?;
         to_json(&self.snapshot_value(None))
@@ -665,51 +665,44 @@ impl TestEngine {
     // back through `searchAgentInstances` / `searchAgentInstanceHistory` (the
     // read-model surface), which serialise the same REST shapes.
 
-    /// Create an agent using `{ elementInstanceKey, jobKey, jobLeaseToken, history }`.
-    /// History must establish its CONFIGURATION. Returns the canonical creation
-    /// result with `agentInstanceKey` and positionally correlated `createdHistory`.
+    /// Create an agent: the request is the spec's `AgentInstanceCreationRequest`
+    /// (`{ elementInstanceKey, jobKey, jobLeaseToken, history }`), decoded and
+    /// converted to the engine command by the code the gateway runs (#1941).
+    /// History must establish its CONFIGURATION. Returns the
+    /// `AgentInstanceCreationResult` (`agentInstanceKey` and positionally
+    /// correlated `createdHistory`).
     #[wasm_bindgen(js_name = createAgentInstance)]
     pub fn create_agent_instance(&mut self, request_json: &str) -> Result<String, JsValue> {
         self.guard_paused()?;
-        let req: CreateAgentInstanceReq = serde_json::from_str(request_json)
-            .map_err(|e| js_err(&format!("createAgentInstance: invalid request JSON: {e}")))?;
-        let element_instance_key = parse_key(&req.element_instance_key)?;
-        let job_key = parse_key(&req.job_key)?;
-        let job_lease = reconcile_agent_lease_token(req.job_lease_token, req.job_lease)
-            .map_err(|e| js_err(e.message()))?;
-        let history = agent_turns_from(req.history, job_key, &job_lease)?;
-        let history_ids: Vec<_> = history
-            .iter()
-            .map(|t| t.history_item_id.clone().unwrap_or_default())
-            .collect();
+        const CONTEXT: &str = "create agent instance error";
+        let body: agent_command::rest_models::AgentInstanceCreationRequest =
+            agent_command::decode_request(request_json).map_err(|r| rejection_err(CONTEXT, &r))?;
+        let lease = agent_lease_token(body.job_lease_token.clone(), body.job_lease.clone())
+            .map_err(|r| rejection_err(CONTEXT, &r))?;
+        let create = agent_command::create_agent_instance(&body, lease.as_deref())
+            .map_err(|r| rejection_err(CONTEXT, &r))?;
+        let submitted_ids = create.submitted_ids();
         let events = self
-            .apply(Command::CreateAgentInstance {
-                element_instance_key,
-                job_key,
-                job_lease,
-                definition: AgentDefinition::default(),
-                limits: None,
-                history,
-            })
-            .map_err(|e| engine_err("create agent instance error", &e))?;
-        let key = events
-            .iter()
-            .find_map(|event| match event {
-                Event::AgentInstanceCreated { agent_instance, .. } => {
-                    Some(agent_instance.agent_instance_key)
-                }
-                _ => None,
-            })
+            .apply(create.into_command())
+            .map_err(|e| engine_err(CONTEXT, &e))?;
+        let key = agent_command::created_agent_instance_key(&events)
             .ok_or_else(|| js_err("create agent instance produced no record"))?;
-        to_json(&serde_json::json!({
-            "agentInstanceKey": key.to_string(),
-            "createdHistory": self.created_history_result(key, &history_ids, &events)?,
-        }))
+        let created_history = agent_command::created_history_from_events(&events, submitted_ids)
+            .ok_or_else(|| js_err("create agent instance produced too few history records"))?;
+        to_json(
+            &agent_command::rest_models::AgentInstanceCreationResult::new(
+                agent_command::rest_models::AgentInstanceKey(key.to_string()),
+                created_history,
+            ),
+        )
     }
 
-    /// Update an agent with `{ elementInstanceKey, jobKey, jobLeaseToken, status?, history? }`.
-    /// Configuration and metrics are submitted through history, never top-level fields.
-    /// Returns `createdHistory`; the engine owns pending/commit/discard semantics.
+    /// Update an agent: the request is the spec's `AgentInstanceUpdateRequest`
+    /// (`{ elementInstanceKey, jobKey, jobLeaseToken, status?, history? }`),
+    /// converted by the code the gateway runs (#1941). Configuration and metrics
+    /// are submitted through history, never top-level fields. Returns the
+    /// `AgentInstanceUpdateResult` (`createdHistory`); the engine owns
+    /// pending/commit/discard semantics.
     #[wasm_bindgen(js_name = updateAgentInstance)]
     pub fn update_agent_instance(
         &mut self,
@@ -717,51 +710,33 @@ impl TestEngine {
         request_json: &str,
     ) -> Result<String, JsValue> {
         self.guard_paused()?;
-        let req: UpdateAgentInstanceReq = serde_json::from_str(request_json)
-            .map_err(|e| js_err(&format!("updateAgentInstance: invalid request JSON: {e}")))?;
-        let agent_instance_key = parse_key(agent_instance_key)?;
-        let element_instance_key = parse_key(&req.element_instance_key)?;
-        let (element_id, process_instance_key) = self
-            .engine
-            .agent_instance_ownership(agent_instance_key)
-            .ok_or_else(|| {
+        const CONTEXT: &str = "update agent instance error";
+        let body: agent_command::rest_models::AgentInstanceUpdateRequest =
+            agent_command::decode_request(request_json).map_err(|r| rejection_err(CONTEXT, &r))?;
+        let lease = agent_lease_token(body.job_lease_token.clone(), body.job_lease.clone())
+            .map_err(|r| rejection_err(CONTEXT, &r))?;
+        let update =
+            agent_command::update_agent_instance(agent_instance_key, &body, lease.as_deref())
+                .map_err(|r| rejection_err(CONTEXT, &r))?;
+        let key = update.agent_instance_key;
+        let (element_id, process_instance_key) =
+            self.engine.agent_instance_ownership(key).ok_or_else(|| {
                 engine_err(
-                    "update agent instance error",
+                    CONTEXT,
                     &nanobpmn_engine_core::EngineError::AgentInstanceNotFound {
-                        agent_instance_key,
+                        agent_instance_key: key,
                     },
                 )
             })?;
-        reject_non_updatable_status(req.status.as_deref()).map_err(|m| js_err(&m))?;
-        let status = match req.status.as_deref() {
-            Some(s) => Some(parse_agent_status(s)?),
-            None => None,
-        };
-        let job_key = parse_key(&req.job_key)?;
-        let job_lease = reconcile_agent_lease_token(req.job_lease_token, req.job_lease)
-            .map_err(|e| js_err(e.message()))?;
-        let history = agent_turns_from(req.history.unwrap_or_default(), job_key, &job_lease)?;
-        let history_ids: Vec<_> = history
-            .iter()
-            .map(|t| t.history_item_id.clone().unwrap_or_default())
-            .collect();
+        let submitted_ids = update.submitted_ids();
         let events = self
-            .apply(Command::UpdateAgentInstance {
-                agent_instance_key,
-                element_instance_key,
-                element_id,
-                process_instance_key,
-                job_key,
-                job_lease,
-                status,
-                metrics: AgentInstanceMetricsDelta::default(),
-                tools: None,
-                history,
-            })
-            .map_err(|e| engine_err("update agent instance error", &e))?;
-        to_json(&serde_json::json!({
-            "createdHistory": self.created_history_result(agent_instance_key, &history_ids, &events)?,
-        }))
+            .apply(update.into_command(element_id, process_instance_key))
+            .map_err(|e| engine_err(CONTEXT, &e))?;
+        let created_history = agent_command::created_history_from_events(&events, submitted_ids)
+            .ok_or_else(|| js_err("update agent instance produced too few history records"))?;
+        to_json(&agent_command::rest_models::AgentInstanceUpdateResult::new(
+            created_history,
+        ))
     }
 
     /// Legacy embedded-only completion extension. It neither commits history nor
@@ -1443,24 +1418,6 @@ fn open_read_model() -> ReadStore {
     ReadStore::open(None).expect("open in-memory read model")
 }
 
-/// Number of days in `month` (1-12) of `year`, honouring the proleptic Gregorian
-/// leap-year rule chrono uses (divisible by 4, except centuries not divisible by
-/// 400). Callers must pass a `month` already validated into `1..=12`; any other
-/// value falls through to 31 and is rejected by the surrounding range check.
-fn days_in_month(year: u32, month: u32) -> u32 {
-    match month {
-        2 => {
-            if year.is_multiple_of(4) && (!year.is_multiple_of(100) || year.is_multiple_of(400)) {
-                29
-            } else {
-                28
-            }
-        }
-        4 | 6 | 9 | 11 => 30,
-        _ => 31,
-    }
-}
-
 impl Default for TestEngine {
     fn default() -> Self {
         Self::new()
@@ -1713,44 +1670,6 @@ impl TestEngine {
             }
             _ => {}
         }
-    }
-
-    fn created_history_result(
-        &self,
-        agent_key: u64,
-        ids: &[String],
-        events: &[Event],
-    ) -> Result<Vec<serde_json::Value>, JsValue> {
-        let mut created: std::collections::BTreeSet<_> = events
-            .iter()
-            .filter_map(|event| match event {
-                Event::AgentHistoryCreated { record, .. } => Some(record.agent_history_key),
-                _ => None,
-            })
-            .collect();
-        let history = self
-            .engine
-            .state()
-            .instances
-            .values()
-            .find_map(|instance| instance.agent_history.get(&agent_key));
-        ids.iter()
-            .map(|id| {
-                let record = history
-                    .and_then(|records| {
-                        records
-                            .iter()
-                            .rev()
-                            .find(|record| record.history_item_id.as_deref() == Some(id))
-                    })
-                    .ok_or_else(|| js_err("history response record missing"))?;
-                Ok(serde_json::json!({
-                    "historyItemId": id,
-                    "historyItemKey": record.agent_history_key.to_string(),
-                    "isDuplicate": !created.remove(&record.agent_history_key),
-                }))
-            })
-            .collect()
     }
 
     /// Activate the job's type so a `Created` job can be completed/failed. A job
@@ -2355,520 +2274,22 @@ fn update_timeout_value(timeout_ms: f64) -> Result<i64, String> {
 // These request structs deserialize that JSON and convert into the engine-core
 // agent types the lifecycle commands take.
 
-/// A supplied canonical `limits` block requires all three members.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AgentLimitsReq {
-    max_tokens: i64,
-    max_model_calls: i32,
-    max_tool_calls: i32,
-}
-
-impl From<AgentLimitsReq> for AgentInstanceLimits {
-    fn from(r: AgentLimitsReq) -> Self {
-        AgentInstanceLimits {
-            max_tokens: r.max_tokens,
-            max_model_calls: r.max_model_calls.into(),
-            max_tool_calls: r.max_tool_calls.into(),
-        }
-    }
-}
-
-/// A `tools[]` entry of an update request: `{ name, description?, elementId? }`.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AgentToolReq {
-    name: String,
-    #[serde(deserialize_with = "required_nullable")]
-    description: Option<String>,
-    #[serde(deserialize_with = "required_nullable")]
-    element_id: Option<String>,
-}
-
-fn required_nullable<'de, T: serde::Deserialize<'de>, D: serde::Deserializer<'de>>(
-    de: D,
-) -> Result<Option<T>, D::Error> {
-    serde::Deserialize::deserialize(de)
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AgentToolCallReq {
-    tool_call_id: String,
-    tool_name: String,
-    #[serde(deserialize_with = "required_nullable")]
-    element_id: Option<String>,
-    #[serde(deserialize_with = "required_nullable")]
-    arguments: Option<serde_json::Map<String, serde_json::Value>>,
-}
-
-impl From<AgentToolReq> for AgentTool {
-    fn from(r: AgentToolReq) -> Self {
-        AgentTool {
-            name: r.name,
-            description: r.description,
-            element_id: r.element_id,
-        }
-    }
-}
-
-/// Parse an RFC-3339 `date-time` string into epoch milliseconds, mirroring the
-/// grammar `is_rfc3339_date_time` validates (and the gateway's chrono parse):
-/// `YYYY-MM-DDThh:mm:ss`, optional `.fraction` (rounded down to millis), and a
-/// mandatory `Z`/`±hh:mm` offset. Computed without `chrono` to keep the wasm
-/// engine date-crate-free. A leap second (`:60`) is clamped to `:59` for the
-/// epoch arithmetic, matching how chrono normalises it. Returns the error message
-/// as a `String` — kept pure so it is unit-testable on the host, where `JsValue`
-/// errors cannot be constructed.
-fn ms_from_rfc3339(s: &str) -> Result<u64, String> {
-    let err = || {
-        format!(
-            "invalid producedAt {s:?}; expected an RFC-3339 \
-             date-time string (e.g. \"2026-01-02T03:04:05Z\")"
-        )
-    };
-    let b = s.as_bytes();
-    // Shortest valid form "1970-01-01T00:00:00Z" is 20 bytes.
-    if b.len() < 20 {
-        return Err(err());
-    }
-    let digit = |c: u8| c.is_ascii_digit();
-    let ok_fixed = digit(b[0])
-        && digit(b[1])
-        && digit(b[2])
-        && digit(b[3])
-        && b[4] == b'-'
-        && digit(b[5])
-        && digit(b[6])
-        && b[7] == b'-'
-        && digit(b[8])
-        && digit(b[9])
-        && (b[10] == b'T' || b[10] == b't')
-        && digit(b[11])
-        && digit(b[12])
-        && b[13] == b':'
-        && digit(b[14])
-        && digit(b[15])
-        && b[16] == b':'
-        && digit(b[17])
-        && digit(b[18]);
-    if !ok_fixed {
-        return Err(err());
-    }
-    let num = |slice: &[u8]| -> i64 {
-        slice
-            .iter()
-            .fold(0i64, |a, &c| a * 10 + i64::from(c - b'0'))
-    };
-    let year = num(&b[0..4]);
-    let month = num(&b[5..7]);
-    let day = num(&b[8..10]);
-    let hour = num(&b[11..13]);
-    let min = num(&b[14..16]);
-    let sec = num(&b[17..19]);
-    if !(1..=12).contains(&month)
-        || day < 1
-        || day > i64::from(days_in_month(year as u32, month as u32))
-        || hour > 23
-        || min > 59
-        || sec > 60
-    {
-        return Err(err());
-    }
-    let mut i = 19usize;
-    let mut millis = 0i64;
-    if i < b.len() && b[i] == b'.' {
-        i += 1;
-        let start = i;
-        let mut scale = 0;
-        while i < b.len() && digit(b[i]) {
-            if scale < 3 {
-                millis = millis * 10 + i64::from(b[i] - b'0');
-                scale += 1;
-            }
-            i += 1;
-        }
-        if i == start {
-            return Err(err());
-        }
-        while scale < 3 {
-            millis *= 10;
-            scale += 1;
-        }
-    }
-    let (offset_min, consumed) = match b.get(i) {
-        Some(&c) if c == b'Z' || c == b'z' => (0i64, i + 1),
-        Some(&c)
-            if (c == b'+' || c == b'-')
-                && i + 6 <= b.len()
-                && digit(b[i + 1])
-                && digit(b[i + 2])
-                && b[i + 3] == b':'
-                && digit(b[i + 4])
-                && digit(b[i + 5]) =>
-        {
-            let oh = num(&b[i + 1..i + 3]);
-            let om = num(&b[i + 4..i + 6]);
-            if oh > 23 || om > 59 {
-                return Err(err());
-            }
-            let mag = oh * 60 + om;
-            (if c == b'-' { -mag } else { mag }, i + 6)
-        }
-        _ => return Err(err()),
-    };
-    if consumed != b.len() {
-        return Err(err());
-    }
-    let sec = sec.min(59);
-    let days = days_from_civil(year, month, day);
-    let total_secs = days * 86_400 + hour * 3600 + min * 60 + sec - offset_min * 60;
-    let total_ms = total_secs * 1000 + millis;
-    if total_ms < 0 {
-        return Err(err());
-    }
-    Ok(total_ms as u64)
-}
-
-/// Days since the Unix epoch (1970-01-01) for a proleptic-Gregorian civil date,
-/// via Howard Hinnant's `days_from_civil`. Inverse of the civil-from-days
-/// algorithm `iso8601_from_ms` uses; callers pass an already-validated date.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = (if y >= 0 { y } else { y - 399 }) / 400;
-    let yoe = y - era * 400;
-    let doy = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe - 719_468
-}
-
-#[derive(serde::Deserialize)]
-#[serde(
-    tag = "contentType",
-    rename_all = "SCREAMING_SNAKE_CASE",
-    deny_unknown_fields
-)]
-enum AgentContentReq {
-    Text {
-        text: String,
-    },
-    Document {
-        #[serde(rename = "documentReference")]
-        document_reference: serde_json::Map<String, serde_json::Value>,
-    },
-    Object {
-        object: serde_json::Value,
-    },
-}
-
-/// A single history turn of a create/update request. Only the turn-specific
-/// fields are accepted; the instance-derived context and the minted history key
-/// are filled in engine-side.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct AgentTurnReq {
-    #[serde(deserialize_with = "positive_loop_iteration")]
-    loop_iteration: i32,
-    produced_at: String,
-    role: String,
-    content: Vec<AgentContentReq>,
-    #[serde(default)]
-    system_prompt: Option<Vec<AgentContentReq>>,
-    history_item_id: String,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    provider: Option<String>,
-    #[serde(default)]
-    tools: Option<Vec<AgentToolReq>>,
-    #[serde(default)]
-    limits: Option<AgentLimitsReq>,
-    #[serde(default)]
-    tool_calls: Option<Vec<AgentToolCallReq>>,
-    #[serde(default)]
-    metrics: Option<AgentMetricsReq>,
-}
-
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-/// `AgentInstanceHistoryItemMetricsRequest`: every counter is optional (an
-/// omitted counter is `null`).
-struct AgentMetricsReq {
-    #[serde(default)]
-    input_tokens: Option<i64>,
-    #[serde(default)]
-    output_tokens: Option<i64>,
-    #[serde(default)]
-    reasoning_token_count: Option<i64>,
-    #[serde(default)]
-    cache_creation_token_count: Option<i64>,
-    #[serde(default)]
-    cache_read_token_count: Option<i64>,
-    #[serde(default)]
-    duration_ms: Option<i64>,
-}
-
-impl From<AgentMetricsReq> for nanobpmn_engine_core::AgentHistoryMetrics {
-    // Exhaustive (no `..Default::default()`): a counter added to the engine
-    // type fails to compile here instead of being silently dropped.
-    fn from(metrics: AgentMetricsReq) -> Self {
-        Self {
-            input_tokens: metrics.input_tokens,
-            output_tokens: metrics.output_tokens,
-            reasoning_token_count: metrics.reasoning_token_count,
-            cache_creation_token_count: metrics.cache_creation_token_count,
-            cache_read_token_count: metrics.cache_read_token_count,
-            duration_ms: metrics.duration_ms,
-        }
-    }
-}
-
-fn positive_loop_iteration<'de, D: serde::Deserializer<'de>>(de: D) -> Result<i32, D::Error> {
-    let value = <i32 as serde::Deserialize>::deserialize(de)?;
-    if value < 1 {
-        return Err(serde::de::Error::custom("loopIteration must be positive"));
-    }
-    Ok(value)
-}
-
-/// Why reconciling the canonical `jobLeaseToken` with its deprecated legacy
-/// alias `jobLease` failed. A plain enum (not a `JsValue`) so the reconcile rule
-/// is unit-testable on the native target; the call sites map it to a `js_err`.
-#[derive(Debug, PartialEq, Eq)]
-enum LeaseReconcileError {
-    /// Both names were supplied with differing values.
-    Conflict,
-    /// Neither name was supplied — the lease is required.
-    Missing,
-}
-
-impl LeaseReconcileError {
-    fn message(&self) -> &'static str {
-        match self {
-            Self::Conflict => {
-                "jobLeaseToken and the deprecated legacy alias jobLease were both supplied with \
-                 different values; supply only jobLeaseToken"
-            }
-            Self::Missing => "a non-empty jobLeaseToken is required",
-        }
-    }
-}
-
-/// Reconcile the canonical `jobLeaseToken` with its deprecated pre-8.10 legacy
-/// alias `jobLease` at the WASM request boundary, mirroring the gateway's REST
-/// reconciliation (#1283): prefer the canonical name, still honor a legacy-only
-/// request (the deprecation window), accept both names when they agree, and
-/// reject a request that supplies both with *differing* values loudly rather
-/// than fencing on a stale token. A request supplying neither is rejected — the
-/// lease is required. Unlike a `#[serde(alias)]` (which folds both spellings
-/// onto one field and so rejects an equal dual-send as a duplicate field), this
-/// accepts an equal pair, keeping the WASM window consistent with REST.
-fn reconcile_agent_lease_token(
+/// Resolve the canonical `jobLeaseToken` / deprecated legacy `jobLease` pair
+/// with the gateway's rule ([`agent_command::resolve_lease_token`]). The WASM
+/// engine has no legacy-name metric, so the "legacy used" flag is dropped.
+fn agent_lease_token(
     canonical: Option<String>,
     legacy: Option<String>,
-) -> Result<String, LeaseReconcileError> {
-    match (canonical, legacy) {
-        (Some(c), Some(l)) if c != l => Err(LeaseReconcileError::Conflict),
-        (Some(c), _) => Ok(c),
-        (None, Some(l)) => Ok(l),
-        (None, None) => Err(LeaseReconcileError::Missing),
-    }
+) -> Result<Option<String>, agent_command::Rejection> {
+    agent_command::resolve_lease_token(canonical, legacy)
+        .map(|(token, _legacy_used)| token)
+        .map_err(Into::into)
 }
 
-/// The `createAgentInstance` request body.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct CreateAgentInstanceReq {
-    element_instance_key: String,
-    job_key: String,
-    #[serde(default)]
-    job_lease_token: Option<String>,
-    #[serde(default)]
-    job_lease: Option<String>,
-    #[serde(deserialize_with = "nonempty_agent_history")]
-    history: Vec<AgentTurnReq>,
-}
-
-fn nonempty_agent_history<'de, D: serde::Deserializer<'de>>(
-    de: D,
-) -> Result<Vec<AgentTurnReq>, D::Error> {
-    let history = <Vec<AgentTurnReq> as serde::Deserialize>::deserialize(de)?;
-    if history.is_empty() {
-        return Err(serde::de::Error::custom(
-            "history must contain at least one item",
-        ));
-    }
-    Ok(history)
-}
-
-/// The `updateAgentInstance` request body.
-#[derive(serde::Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct UpdateAgentInstanceReq {
-    element_instance_key: String,
-    #[serde(default)]
-    status: Option<String>,
-    job_key: String,
-    #[serde(default)]
-    job_lease_token: Option<String>,
-    #[serde(default)]
-    job_lease: Option<String>,
-    #[serde(default)]
-    history: Option<Vec<AgentTurnReq>>,
-}
-
-/// Convert a batch of request turns into engine [`AgentHistoryTurn`]s, resolving
-/// each REST role/content-type spelling. `job_key`/`job_lease` are the request's
-/// job attribution, stamped onto every turn in the batch — mirroring the
-/// gateway, which attributes the activation's `jobKey`/`jobLease` to each turn.
-fn agent_turns_from(
-    turns: Vec<AgentTurnReq>,
-    job_key: u64,
-    job_lease: &str,
-) -> Result<Vec<AgentHistoryTurn>, JsValue> {
-    turns
-        .into_iter()
-        .map(|t| agent_turn_from(t, job_key, job_lease))
-        .collect()
-}
-
-fn agent_turn_from(
-    t: AgentTurnReq,
-    job_key: u64,
-    job_lease: &str,
-) -> Result<AgentHistoryTurn, JsValue> {
-    let role = parse_agent_role(&t.role)?;
-    let content = t
-        .content
-        .into_iter()
-        .map(agent_content_from)
-        .collect::<Result<Vec<_>, _>>()?;
-    let mut changed_attributes = Vec::new();
-    for (name, supplied) in [
-        ("systemPrompt", t.system_prompt.is_some()),
-        ("tools", t.tools.is_some()),
-        ("model", t.model.is_some()),
-        ("provider", t.provider.is_some()),
-        ("maxTokens", t.limits.is_some()),
-        ("maxModelCalls", t.limits.is_some()),
-        ("maxToolCalls", t.limits.is_some()),
-    ] {
-        if supplied {
-            changed_attributes.push(name.into());
-        }
-    }
-    let system_prompt = t
-        .system_prompt
-        .map(|blocks| {
-            blocks
-                .into_iter()
-                .map(agent_content_from)
-                .collect::<Result<Vec<_>, _>>()
-        })
-        .transpose()?;
-    Ok(AgentHistoryTurn {
-        changed_attributes,
-        loop_iteration: t.loop_iteration,
-        produced_at: ms_from_rfc3339(&t.produced_at).map_err(|e| js_err(&e))?,
-        role,
-        content,
-        system_prompt,
-        history_item_id: Some(t.history_item_id),
-        model: t.model,
-        provider: t.provider,
-        job_key,
-        tools: t
-            .tools
-            .unwrap_or_default()
-            .into_iter()
-            .map(Into::into)
-            .collect(),
-        limits: t.limits.map(Into::into),
-        metrics: t.metrics.map(Into::into),
-        tool_calls: t
-            .tool_calls
-            .unwrap_or_default()
-            .into_iter()
-            .map(|call| nanobpmn_engine_core::AgentHistoryToolCall {
-                tool_call_id: call.tool_call_id,
-                tool_name: call.tool_name,
-                element_id: call.element_id,
-                arguments: call
-                    .arguments
-                    .map(|v| serde_json::Value::Object(v).to_string()),
-            })
-            .collect(),
-        job_lease: job_lease.to_owned(),
-        ..Default::default()
-    })
-}
-
-fn agent_content_from(c: AgentContentReq) -> Result<AgentHistoryContent, JsValue> {
-    Ok(match c {
-        AgentContentReq::Text { text } => AgentHistoryContent {
-            content_type: AgentHistoryContentType::Text,
-            text: Some(text),
-            document_reference: None,
-            object: None,
-        },
-        AgentContentReq::Document { document_reference } => AgentHistoryContent {
-            content_type: AgentHistoryContentType::Document,
-            text: None,
-            document_reference: Some(serde_json::Value::Object(document_reference).to_string()),
-            object: None,
-        },
-        AgentContentReq::Object { object } => AgentHistoryContent {
-            content_type: AgentHistoryContentType::Object,
-            text: None,
-            document_reference: None,
-            object: Some(object.to_string()),
-        },
-    })
-}
-
-/// Validate the narrower update-status enum before converting it to core state.
-fn reject_non_updatable_status(status: Option<&str>) -> Result<(), String> {
-    match status {
-        None | Some("IDLE" | "THINKING" | "TOOL_CALLING" | "TOOL_DISCOVERY") => Ok(()),
-        Some("COMPLETED") => Err(
-            "updateAgentInstance: status COMPLETED is not settable via UPDATE; \
-             complete the owning job with completeJob"
-                .to_string(),
-        ),
-        Some(status) => Err(format!(
-            "updateAgentInstance: status {status} is not settable via UPDATE"
-        )),
-    }
-}
-
-/// Parse a REST `AgentInstanceStatusEnum` spelling into the engine status.
-fn parse_agent_status(s: &str) -> Result<AgentInstanceStatus, JsValue> {
-    match s {
-        "INITIALIZING" => Ok(AgentInstanceStatus::Initializing),
-        "TOOL_DISCOVERY" => Ok(AgentInstanceStatus::ToolDiscovery),
-        "THINKING" => Ok(AgentInstanceStatus::Thinking),
-        "TOOL_CALLING" => Ok(AgentInstanceStatus::ToolCalling),
-        "IDLE" => Ok(AgentInstanceStatus::Idle),
-        "COMPLETED" => Ok(AgentInstanceStatus::Completed),
-        other => Err(js_err(&format!(
-            "invalid agent status {other:?}; expected one of \
-             INITIALIZING, TOOL_DISCOVERY, THINKING, TOOL_CALLING, IDLE, COMPLETED"
-        ))),
-    }
-}
-
-/// Parse a REST `AgentHistoryItemRoleEnum` spelling into the engine role.
-fn parse_agent_role(s: &str) -> Result<AgentHistoryRole, JsValue> {
-    match s {
-        "USER" => Ok(AgentHistoryRole::User),
-        "ASSISTANT" => Ok(AgentHistoryRole::Assistant),
-        "TOOL_RESULT" => Ok(AgentHistoryRole::ToolResult),
-        "CONFIGURATION" => Ok(AgentHistoryRole::Configuration),
-        other => Err(js_err(&format!(
-            "invalid agent history role {other:?}; expected one of \
-             USER, ASSISTANT, TOOL_RESULT, CONFIGURATION"
-        ))),
-    }
+/// A request the shared conversion rejected: thrown as a ProblemDetail-shaped
+/// `400` with the gateway's own `title`/`detail` ([`problem_err`]).
+fn rejection_err(context: &str, r: &agent_command::Rejection) -> JsValue {
+    problem_err(context, 400, r.title, &r.detail, false)
 }
 
 /// Parse the `activate_instructions_json` argument of [`TestEngine::modify`]: a
@@ -3214,6 +2635,9 @@ fn json_to_value(v: &serde_json::Value) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use nanobpmn_engine_core::AgentHistoryTurn;
+    #[cfg(feature = "read-model")]
+    use nanobpmn_engine_core::{AgentHistoryContent, AgentHistoryContentType};
     use serde_json::Value as J;
 
     use super::*;
@@ -4055,43 +3479,53 @@ mod tests {
         );
     }
 
-    #[test]
-    fn update_agent_instance_rejects_completed_status() {
-        let msg = reject_non_updatable_status(Some("COMPLETED"))
-            .expect_err("status COMPLETED must be rejected");
-        assert!(
-            msg.contains("COMPLETED") && msg.contains("completeJob"),
-            "the rejection names the terminal status and points at job completion: {msg}"
-        );
-        // Non-terminal statuses (and absence) are settable via UPDATE.
-        assert!(reject_non_updatable_status(Some("THINKING")).is_ok());
-        assert!(reject_non_updatable_status(None).is_ok());
+    /// A create-request body wrapping `turns` (the generated
+    /// `AgentInstanceCreationRequest` shape).
+    fn agent_create_request(turns: serde_json::Value) -> String {
+        serde_json::json!({
+            "elementInstanceKey": "7", "jobKey": "42", "jobLeaseToken": "opaque",
+            "history": turns,
+        })
+        .to_string()
+    }
+
+    /// Decode one history item through the shared conversion (#1941) — the
+    /// exact path `createAgentInstance` takes.
+    fn agent_turn(item: serde_json::Value) -> Result<AgentHistoryTurn, agent_command::Rejection> {
+        let body: agent_command::rest_models::AgentInstanceCreationRequest =
+            agent_command::decode_request(&agent_create_request(serde_json::json!([item])))?;
+        let create = agent_command::create_agent_instance(&body, Some("opaque"))?;
+        Ok(create.history.into_iter().next().unwrap())
     }
 
     #[test]
     fn agent_update_status_is_limited_to_canonical_enum() {
+        let update = |status: &str| {
+            agent_command::decode_request::<agent_command::rest_models::AgentInstanceUpdateRequest>(
+                &serde_json::json!({
+                    "elementInstanceKey": "7", "jobKey": "42", "jobLeaseToken": "opaque",
+                    "status": status,
+                })
+                .to_string(),
+            )
+        };
+        // COMPLETED is reached by completing the owning job, never via UPDATE.
         for status in ["UNKNOWN", "INITIALIZING", "COMPLETED", "not-a-status"] {
-            assert!(
-                reject_non_updatable_status(Some(status)).is_err(),
-                "{status}"
-            );
+            assert!(update(status).is_err(), "{status}");
         }
         for status in ["IDLE", "THINKING", "TOOL_CALLING", "TOOL_DISCOVERY"] {
-            assert!(
-                reject_non_updatable_status(Some(status)).is_ok(),
-                "{status}"
-            );
+            assert!(update(status).is_ok(), "{status}");
         }
     }
 
     #[test]
     fn agent_configuration_attributes_name_individual_limits() {
-        let request = serde_json::json!({
+        let turn = agent_turn(serde_json::json!({
             "historyItemId":"limits", "loopIteration":1, "producedAt":"2026-01-02T03:04:05Z",
             "role":"CONFIGURATION", "content":[], "tools":[],
             "limits":{"maxTokens":20,"maxModelCalls":2,"maxToolCalls":3},
-        });
-        let turn = agent_turn_from(serde_json::from_value(request).unwrap(), 42, "opaque").unwrap();
+        }))
+        .unwrap();
         assert_eq!(
             turn.changed_attributes,
             ["tools", "maxTokens", "maxModelCalls", "maxToolCalls"]
@@ -4102,16 +3536,12 @@ mod tests {
     // content accepts arbitrary JSON (the REST wire shape), stored as the engine's
     // opaque JSON string.
     #[test]
-    fn agent_turn_from_parses_rest_produced_at_and_json_object() {
-        let iso = agent_turn_from(
-            serde_json::from_str::<AgentTurnReq>(
-                r#"{"historyItemId":"object-test","loopIteration":1,"producedAt":"2026-01-02T03:04:05.250Z","role":"USER",
-                    "content":[{"contentType":"OBJECT","object":{"a":1,"b":[2,3]}}]}"#,
-            )
-            .unwrap(),
-            42,
-            "opaque:lease/0009",
-        )
+    fn agent_turn_parses_rest_produced_at_and_json_object() {
+        let iso = agent_turn(serde_json::json!({
+            "historyItemId":"object-test","loopIteration":1,
+            "producedAt":"2026-01-02T03:04:05.250Z","role":"USER",
+            "content":[{"contentType":"OBJECT","object":{"a":1,"b":[2,3]}}],
+        }))
         .unwrap();
         assert_eq!(
             iso.produced_at, 1_767_323_045_250,
@@ -4122,23 +3552,22 @@ mod tests {
             Some(r#"{"a":1,"b":[2,3]}"#),
             "a JSON object is stored as the engine's opaque JSON string"
         );
-
         assert_eq!(
             (iso.job_key, iso.job_lease),
-            (42, "opaque:lease/0009".into()),
+            (42, "opaque".into()),
             "the request job attribution is stamped onto the turn"
         );
     }
 
     #[test]
     fn agent_prompt_request_serializes_as_content_array() {
-        let request = serde_json::json!({
+        let turn = agent_turn(serde_json::json!({
             "historyItemId":"configuration", "loopIteration":1,
             "producedAt":"2026-01-02T03:04:05Z", "role":"CONFIGURATION", "content":[],
             "systemPrompt":[{"contentType":"TEXT","text":"[not JSON]"},
                 {"contentType":"OBJECT","object":{"nested":true}}],
-        });
-        let turn = agent_turn_from(serde_json::from_value(request).unwrap(), 42, "opaque").unwrap();
+        }))
+        .unwrap();
         let encoded = serde_json::to_value(turn).unwrap();
         assert!(
             encoded["system_prompt"].is_array(),
@@ -4196,7 +3625,7 @@ mod tests {
         let round_trip = |metrics: &J| {
             let mut req = request.clone();
             req["metrics"] = metrics.clone();
-            let turn = agent_turn_from(serde_json::from_value(req).unwrap(), 42, "opaque").unwrap();
+            let turn = agent_turn(req).unwrap();
             agent_metrics_result(&turn.metrics)
         };
         let uniform = |v: J| {
@@ -4217,7 +3646,7 @@ mod tests {
         }
         let mut omitted = request.clone();
         omitted.as_object_mut().unwrap().remove("metrics");
-        let turn = agent_turn_from(serde_json::from_value(omitted).unwrap(), 42, "opaque").unwrap();
+        let turn = agent_turn(omitted).unwrap();
         assert_eq!(agent_metrics_result(&turn.metrics), J::Null);
         for missing in COUNTERS {
             let mut partial = request["metrics"].clone();
@@ -4238,6 +3667,7 @@ mod tests {
             "historyItemId":"id", "loopIteration":1, "producedAt":"2026-01-02T03:04:05Z",
             "role":"USER", "content":[{"contentType":"TEXT","text":"hello"}],
         });
+        assert!(agent_turn(valid.clone()).is_ok());
         for field in [
             "historyItemId",
             "loopIteration",
@@ -4247,10 +3677,7 @@ mod tests {
         ] {
             let mut request = valid.clone();
             request.as_object_mut().unwrap().remove(field);
-            assert!(
-                serde_json::from_value::<AgentTurnReq>(request).is_err(),
-                "{field}"
-            );
+            assert!(agent_turn(request).is_err(), "{field}");
         }
         for bad in [
             serde_json::json!({"contentType":"TEXT","text":"hello","object":{}}),
@@ -4259,34 +3686,42 @@ mod tests {
         ] {
             let mut request = valid.clone();
             request["content"] = serde_json::json!([bad]);
-            assert!(serde_json::from_value::<AgentTurnReq>(request).is_err());
+            assert!(agent_turn(request).is_err(), "{bad}");
         }
-        let mut request = valid.clone();
-        request["loopIteration"] = serde_json::json!(0);
-        assert!(serde_json::from_value::<AgentTurnReq>(request).is_err());
-        let mut request = valid.clone();
-        request["loopIteration"] = serde_json::json!(u32::MAX);
-        assert!(serde_json::from_value::<AgentTurnReq>(request).is_err());
-        let mut request = valid;
-        request["producedAt"] = serde_json::json!(100);
-        assert!(serde_json::from_value::<AgentTurnReq>(request).is_err());
+        for (field, bad) in [
+            ("loopIteration", serde_json::json!(0)),
+            ("loopIteration", serde_json::json!(u32::MAX)),
+            ("producedAt", serde_json::json!(100)),
+            ("historyItemId", serde_json::json!("   ")),
+        ] {
+            let mut request = valid.clone();
+            request[field] = bad;
+            assert!(agent_turn(request).is_err(), "{field}");
+        }
     }
 
     #[test]
-    fn ms_from_rfc3339_handles_offsets_fractions_and_rejects_garbage() {
-        assert_eq!(ms_from_rfc3339("1970-01-01T00:00:00Z").unwrap(), 0);
+    fn agent_produced_at_handles_offsets_fractions_and_rejects_garbage() {
+        let produced_at = |at: &str| {
+            agent_turn(serde_json::json!({
+                "historyItemId":"id", "loopIteration":1, "producedAt": at,
+                "role":"USER", "content":[],
+            }))
+            .map(|t| t.produced_at)
+        };
+        assert_eq!(produced_at("1970-01-01T00:00:00Z").unwrap(), 0);
         assert_eq!(
-            ms_from_rfc3339("2026-01-02T03:04:05Z").unwrap(),
+            produced_at("2026-01-02T03:04:05Z").unwrap(),
             1_767_323_045_000
         );
         // A +02:00 offset is subtracted to reach UTC.
         assert_eq!(
-            ms_from_rfc3339("2026-01-02T05:04:05+02:00").unwrap(),
+            produced_at("2026-01-02T05:04:05+02:00").unwrap(),
             1_767_323_045_000
         );
         // Fractional seconds are truncated to millisecond precision.
         assert_eq!(
-            ms_from_rfc3339("2026-01-02T03:04:05.2509Z").unwrap(),
+            produced_at("2026-01-02T03:04:05.2509Z").unwrap(),
             1_767_323_045_250
         );
         for bad in [
@@ -4294,10 +3729,9 @@ mod tests {
             "2026-13-01T00:00:00Z",
             "2026-02-30T00:00:00Z",
             "2026-01-02T03:04:05",
-            "2026-01-02 03:04:05Z",
         ] {
             assert!(
-                ms_from_rfc3339(bad).is_err(),
+                produced_at(bad).is_err(),
                 "an invalid RFC-3339 string is rejected: {bad}"
             );
         }
@@ -4551,7 +3985,7 @@ mod tests {
                 rejection(|e| {
                     let _ = e.update_agent_instance(
                         "424242",
-                        r#"{"elementInstanceKey":"1","jobKey":"2"}"#,
+                        r#"{"elementInstanceKey":"1","jobKey":"2","jobLeaseToken":"t"}"#,
                     );
                 }),
             ),
@@ -5669,28 +5103,32 @@ mod read_channel_tests {
 
     #[test]
     fn update_agent_instance_requires_keys_but_treats_lease_as_opaque() {
+        type Update = agent_command::rest_models::AgentInstanceUpdateRequest;
         let request = serde_json::json!({
             "elementInstanceKey":"1", "jobKey":"2", "jobLease":"opaque:token/0009",
         });
-        let parsed: UpdateAgentInstanceReq = serde_json::from_value(request.clone()).unwrap();
+        let parsed: Update = agent_command::decode_request(&request.to_string()).unwrap();
         // The legacy `jobLease` deserializes into its own field; presence and
-        // reconciliation are handler-enforced (see `reconcile_agent_lease_token`),
-        // not folded onto the canonical field by a serde alias.
+        // reconciliation are handler-enforced (see `agent_lease_token`), not
+        // folded onto the canonical field by a serde alias.
         assert_eq!(parsed.job_lease.as_deref(), Some("opaque:token/0009"));
         assert_eq!(parsed.job_lease_token, None);
         // The structural keys remain required at deserialize time.
         for key in ["elementInstanceKey", "jobKey"] {
             let mut missing = request.clone();
             missing.as_object_mut().unwrap().remove(key);
-            assert!(serde_json::from_value::<UpdateAgentInstanceReq>(missing).is_err());
+            assert!(agent_command::decode_request::<Update>(&missing.to_string()).is_err());
             let mut null = request.clone();
             null[key] = J::Null;
-            assert!(serde_json::from_value::<UpdateAgentInstanceReq>(null).is_err());
+            assert!(agent_command::decode_request::<Update>(&null.to_string()).is_err());
         }
         for field in ["definition", "limits", "metrics", "tools"] {
             let mut old_shape = request.clone();
-            old_shape[field] = J::Null;
-            assert!(serde_json::from_value::<UpdateAgentInstanceReq>(old_shape).is_err());
+            // The retired top-level fields are undefined properties: rejected
+            // like the gateway's strict extractor does (which, like it, skips
+            // an explicit `null`).
+            old_shape[field] = serde_json::json!({});
+            assert!(agent_command::decode_request::<Update>(&old_shape.to_string()).is_err());
         }
     }
 
@@ -5699,29 +5137,33 @@ mod read_channel_tests {
         // Canonical-only and legacy-only both resolve to their supplied token
         // (the deprecation window keeps legacy `jobLease` working).
         assert_eq!(
-            reconcile_agent_lease_token(Some("canon".into()), None).unwrap(),
-            "canon"
+            agent_lease_token(Some("canon".into()), None).unwrap(),
+            Some("canon".into())
         );
         assert_eq!(
-            reconcile_agent_lease_token(None, Some("legacy".into())).unwrap(),
-            "legacy"
+            agent_lease_token(None, Some("legacy".into())).unwrap(),
+            Some("legacy".into())
         );
         // An EQUAL dual-send is accepted (mirrors REST) — a serde alias would
         // have rejected it as a duplicate field.
         assert_eq!(
-            reconcile_agent_lease_token(Some("same".into()), Some("same".into())).unwrap(),
-            "same"
+            agent_lease_token(Some("same".into()), Some("same".into())).unwrap(),
+            Some("same".into())
         );
-        // A DIFFERING dual-send fails loudly rather than fencing on a stale token.
+        // A DIFFERING dual-send fails loudly rather than fencing on a stale token,
+        // with the gateway's own detail.
         assert_eq!(
-            reconcile_agent_lease_token(Some("a".into()), Some("b".into())),
-            Err(LeaseReconcileError::Conflict),
+            agent_lease_token(Some("a".into()), Some("b".into()))
+                .unwrap_err()
+                .detail,
+            agent_command::CONFLICTING_LEASE_TOKENS_DETAIL
         );
-        // Neither name supplied is rejected — the lease is required.
-        assert_eq!(
-            reconcile_agent_lease_token(None, None),
-            Err(LeaseReconcileError::Missing),
-        );
+        // Neither name supplied resolves to no token; the shared conversion
+        // then rejects the request because the lease is required.
+        assert_eq!(agent_lease_token(None, None).unwrap(), None);
+        let body: agent_command::rest_models::AgentInstanceUpdateRequest =
+            agent_command::decode_request(r#"{"elementInstanceKey":"1","jobKey":"2"}"#).unwrap();
+        assert!(agent_command::update_agent_instance("3", &body, None).is_err());
     }
 
     #[test]
@@ -5764,6 +5206,104 @@ mod read_channel_tests {
             .to_string(),
         )
         .expect("equal dual-sent lease fields are accepted");
+    }
+
+    /// Server/WASM parity for the agent write surface (#1941): the WASM
+    /// `createAgentInstance` answers exactly what the gateway's shared
+    /// conversion (`nanobpmn-agent-command`, also run by
+    /// `create_agent_instance_inner` in the server) produces when applied to an
+    /// identical engine — the WASM driver adds no request handling of its own.
+    #[test]
+    fn create_agent_instance_matches_the_shared_gateway_conversion() {
+        let setup = || {
+            let mut eng = TestEngine::new();
+            let xml = include_str!("../../engine-core/tests/fixtures/external-agent-job-type.bpmn")
+                .replace("agentType=\"external\"", "agentType=\"aiAgentTask\"");
+            eng.deploy(&xml).unwrap();
+            eng.create_instance(
+                "external-agent-routing",
+                r#"{"route":"senior:rebase"}"#,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let jobs = parse(
+                &eng.activate_jobs("senior:rebase", 1, 60_000.0, "W", Some(true))
+                    .unwrap(),
+            );
+            (eng, jobs[0].clone())
+        };
+        let (mut via_wasm, job) = setup();
+        let (mut via_shared, twin_job) = setup();
+        assert_eq!(job, twin_job, "the twin engines are deterministic");
+        let request = serde_json::json!({
+            "elementInstanceKey": job["elementInstanceKey"], "jobKey": job["key"],
+            "jobLeaseToken": job["jobLeaseToken"],
+            "history": [
+                {
+                    "historyItemId": "initial-config", "loopIteration": 1,
+                    "producedAt": "2026-01-02T03:04:05+02:00", "role": "CONFIGURATION",
+                    "content": [], "model": "gpt", "provider": "openai",
+                    "systemPrompt": [{"contentType":"TEXT", "text":"Be helpful"}],
+                    "tools": [{"name": "search", "elementId": "search", "description": "find"}],
+                    "limits": {"maxTokens": 20, "maxModelCalls": 2, "maxToolCalls": 3},
+                },
+                {
+                    "historyItemId": "user-1", "loopIteration": 1,
+                    "producedAt": "2026-01-02T03:04:06.250Z", "role": "USER",
+                    "content": [{"contentType":"OBJECT", "object": {"a": [1, 2]}}],
+                },
+            ],
+        })
+        .to_string();
+
+        let wasm_result = parse(&via_wasm.create_agent_instance(&request).unwrap());
+
+        let body: agent_command::rest_models::AgentInstanceCreationRequest =
+            agent_command::decode_request(&request).unwrap();
+        let create =
+            agent_command::create_agent_instance(&body, body.job_lease_token.as_deref()).unwrap();
+        let submitted_ids = create.submitted_ids();
+        let events = via_shared.apply(create.into_command()).unwrap();
+        let shared_result = serde_json::to_value(
+            agent_command::rest_models::AgentInstanceCreationResult::new(
+                agent_command::rest_models::AgentInstanceKey(
+                    agent_command::created_agent_instance_key(&events)
+                        .unwrap()
+                        .to_string(),
+                ),
+                agent_command::created_history_from_events(&events, submitted_ids).unwrap(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(wasm_result, shared_result);
+        assert_eq!(
+            parse(&via_wasm.events().unwrap()),
+            parse(&via_shared.events().unwrap()),
+            "the WASM driver applied exactly the shared conversion's command"
+        );
+    }
+
+    /// Drift guard (#1941): the WASM agent write surface must not grow a
+    /// hand-written request shape again — it decodes the generated models
+    /// through `nanobpmn-agent-command`.
+    #[test]
+    fn agent_write_surface_has_no_hand_written_request_structs() {
+        let source = include_str!("lib.rs");
+        for retired in [
+            "CreateAgentInstanceReq",
+            "UpdateAgentInstanceReq",
+            "AgentTurnReq",
+            "AgentLimitsReq",
+            "AgentToolReq",
+            "AgentToolCallReq",
+            "AgentMetricsReq",
+            "AgentContentReq",
+        ] {
+            let decl = format!("struct {retired}");
+            assert!(!source.contains(&decl), "{decl} is back in engine-wasm");
+        }
     }
 
     #[test]

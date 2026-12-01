@@ -119,6 +119,50 @@ mod lease_contract_tests {
         );
     }
 
+    /// #1943: `PublishMessage` gained additive `timeToLive` / `messageId`
+    /// (the publication's buffering options). A legacy frame decodes both as
+    /// `None`, unset values are not serialized, and set ones round-trip in
+    /// their camelCase spelling.
+    #[test]
+    fn publish_message_buffering_is_additive_on_the_wire() {
+        let old = serde_json::json!({
+            "type": "publishMessage", "corr": 1, "name": "m", "correlationKey": "k"
+        });
+        let frame: ClientFrame = serde_json::from_value(old).unwrap();
+        let ClientFrame::PublishMessage {
+            time_to_live,
+            message_id,
+            ..
+        } = &frame
+        else {
+            panic!("decodes as a publish message");
+        };
+        assert_eq!((*time_to_live, message_id.as_deref()), (None, None));
+        let wire = serde_json::to_value(&frame).unwrap();
+        assert!(wire.get("timeToLive").is_none() && wire.get("messageId").is_none());
+
+        let buffered = serde_json::json!({
+            "type": "publishMessage", "corr": 2, "name": "m", "correlationKey": "k",
+            "timeToLive": 60000, "messageId": "id-1"
+        });
+        let frame: ClientFrame = serde_json::from_value(buffered.clone()).unwrap();
+        let ClientFrame::PublishMessage {
+            time_to_live,
+            message_id,
+            ..
+        } = &frame
+        else {
+            panic!("decodes as a publish message");
+        };
+        assert_eq!(
+            (*time_to_live, message_id.as_deref()),
+            (Some(60_000), Some("id-1"))
+        );
+        let wire = serde_json::to_value(&frame).unwrap();
+        assert_eq!(wire.get("timeToLive"), buffered.get("timeToLive"));
+        assert_eq!(wire.get("messageId"), buffered.get("messageId"));
+    }
+
     /// #2168: the cluster signal fan-out frame round-trips in its camelCase
     /// wire spelling, carrying the broadcast's pre-minted key and the scoped
     /// partition list.
@@ -670,6 +714,24 @@ pub enum ClientFrame {
         /// first send with no key yet) mints a fresh key on the peer.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_key: Option<String>,
+        /// The publication's Zeebe time-to-live in ms (#1943): a positive
+        /// value buffers an unmatched message on the hash partition. Additive:
+        /// absent (a legacy frame, or no TTL) is `None` — never buffer — and an
+        /// unset value is not serialized, so the legacy wire shape is
+        /// unchanged. Only sent to a peer advertising
+        /// [`cluster_join::FEATURE_PEER_PUBLISH_BUFFERING`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        time_to_live: Option<u64>,
+        /// The publication's Zeebe `messageId` (#1943): a duplicate of a
+        /// still-buffered message is rejected 409. Additive like `timeToLive`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<String>,
+        /// The publication's absolute expiry (engine clock, ms) on a resumed
+        /// partition-0 delivery (#1943 review): the peer's partition 0 neither
+        /// correlates nor starts an instance at or past it. Additive like
+        /// `timeToLive`; absent = no externally fixed deadline.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline: Option<u64>,
     },
     /// **Intra-cluster only.** A gateway fans a broadcast signal out to this
     /// peer (#2168) so it correlates the signal against the open signal

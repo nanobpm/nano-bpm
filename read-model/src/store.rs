@@ -8460,6 +8460,7 @@ fn project_event(
         // that follow carry everything the read model projects.
         | Event::MessageBuffered { .. }
         | Event::MessageExpired { .. }
+        | Event::MessageDeliveryRecorded { .. }
         | Event::BufferedMessageCorrelated { .. }
         // The ack-paced drain's handshake (#1874): a rejection only follows
         // the instance partition closing its own record, which the read model

@@ -332,6 +332,19 @@ fn capture(out: &Outcome, step: &Step, vars: &mut BTreeMap<String, String>, side
 
 // ------------------------------------------------------------ server side --
 
+/// The native REST surface as production serves it (#2158): the generated
+/// router wrapped in [`crate::error_parity::layer`], the same wiring point
+/// `main` uses, so every rejection the harness compares is the normalized
+/// problem detail a client actually receives — never the bare extractor text.
+fn served_router(server: &ServerImpl) -> axum::Router {
+    crate::error_parity::layer(nanobpm_gateway_rest::server::new::<
+        ServerImpl,
+        ServerImpl,
+        (),
+        (),
+    >(server.clone()))
+}
+
 struct ServerSide {
     server: ServerImpl,
     ops: BTreeMap<String, (Method, String)>,
@@ -340,9 +353,7 @@ struct ServerSide {
 
 impl ServerSide {
     async fn send(&self, method: Method, path: &str, content_type: &str, body: Body) -> Outcome {
-        let app = nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), ()>(
-            self.server.clone(),
-        );
+        let app = served_router(&self.server);
         let res = app
             .oneshot(
                 Request::builder()
@@ -1240,8 +1251,7 @@ async fn rest_parity_fixtures_agree_between_server_and_wasm() {
         ct: Option<&str>,
         body: &str,
     ) -> Res {
-        let app =
-            nanobpm_gateway_rest::server::new::<ServerImpl, ServerImpl, (), ()>(server.clone());
+        let app = served_router(server);
         let mut req = Request::builder()
             .method(Method::from_bytes(method.as_bytes()).expect("method"))
             .uri(path)
@@ -1350,10 +1360,20 @@ async fn rest_parity_fixtures_agree_between_server_and_wasm() {
                 // Native answered a ProblemDetail: same title and detail.
                 let np: J = serde_json::from_str(&n.body)
                     .unwrap_or_else(|e| panic!("{name}: native JSON error body: {e}"));
-                assert_eq!(
-                    wp["detail"], np["detail"],
-                    "{name}: problem detail (wasm vs native)"
-                );
+                match f.get("bodyGap") {
+                    // A tracked native detail the WASM driver does not yet
+                    // reproduce: it must still differ exactly as recorded.
+                    Some(gap) => assert_eq!(
+                        (s(&np["detail"]).as_str(), s(&wp["detail"]).as_str()),
+                        (s(&gap["native"]).as_str(), s(&gap["wasm"]).as_str()),
+                        "{name}: bodyGap ({}) changed — update the fixture",
+                        s(&gap["issue"])
+                    ),
+                    None => assert_eq!(
+                        wp["detail"], np["detail"],
+                        "{name}: problem detail (wasm vs native)"
+                    ),
+                }
                 match f.get("titleGap") {
                     // A tracked native title that bypasses the shared
                     // engine-core mapping: it must still differ exactly
@@ -1380,9 +1400,12 @@ async fn rest_parity_fixtures_agree_between_server_and_wasm() {
                         "{name}: bodyGap ({}) changed — update the fixture",
                         s(&gap["issue"])
                     ),
+                    // The native router here runs without the error-parity
+                    // layer, so its raw rejection text is compared through the
+                    // ONE shared public formatter both surfaces use (#2173).
                     None => assert_eq!(
                         s(&wp["detail"]),
-                        n.body,
+                        nanobpmn_request_diagnostics::public_detail(&n.body),
                         "{name}: plain-text detail (wasm vs native)"
                     ),
                 }

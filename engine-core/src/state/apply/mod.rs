@@ -131,6 +131,7 @@ pub fn apply(state: &mut State, event: &Event) {
         Event::MessagePublished { .. }
         | Event::MessageBuffered { .. }
         | Event::MessageExpired { .. }
+        | Event::MessageDeliveryRecorded { .. }
         | Event::BufferedMessageCorrelated { .. }
         | Event::MessageSubscriptionCreated { .. }
         | Event::MessageSubscriptionOpening { .. }

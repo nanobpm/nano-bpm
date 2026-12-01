@@ -40,6 +40,9 @@ use axum::extract::Request;
 use axum::http::{HeaderValue, Method, StatusCode, header::CONTENT_TYPE};
 use axum::middleware::Next;
 use axum::response::Response;
+pub(crate) use nanobpmn_request_diagnostics::{
+    is_untagged_mismatch, leaks, public_detail, sanitize_detail,
+};
 
 /// Upper bound on a response body this layer buffers to rewrite. Extractor
 /// rejections are short strings; anything larger is passed through untouched.
@@ -123,125 +126,6 @@ fn parity_status(status: StatusCode) -> StatusCode {
     } else {
         status
     }
-}
-
-/// Axum extractor rejection prefixes, stripped before classifying a diagnostic.
-const EXTRACTOR_PREFIXES: [&str; 6] = [
-    "Failed to deserialize the JSON body into the target type: ",
-    "Failed to parse the request body as JSON: ",
-    "Failed to deserialize query string: ",
-    "Failed to deserialize form: ",
-    "Failed to buffer the request body: ",
-    "Invalid URL: ",
-];
-
-/// Strips axum extractor prefixes and Rust type names from a rejection text.
-pub(crate) fn sanitize_detail(raw: &str) -> String {
-    let mut text = raw.trim().to_string();
-    for prefix in EXTRACTOR_PREFIXES {
-        if let Some(rest) = text.strip_prefix(prefix) {
-            text = rest.to_string();
-        }
-    }
-    // Classify on the diagnostic's leading phrase only, never a substring:
-    // a quoted rejected value may itself contain these phrases.
-    let diag = diagnostic(&text);
-    // `missing field `x`` → Camunda's `No x provided.`
-    if let Some(field) = diag
-        .strip_prefix("missing field `")
-        .and_then(|rest| rest.split('`').next())
-    {
-        return format!("No {field} provided.");
-    }
-    if is_untagged_mismatch(diag) {
-        return "The request body does not match any of the accepted shapes for this operation."
-            .to_string();
-    }
-    if text == "Expected request with `Content-Type: application/json`" {
-        return "Content-Type is not supported; expected 'application/json'.".to_string();
-    }
-    if text.starts_with("length limit exceeded") {
-        return "The request body exceeds the maximum allowed size.".to_string();
-    }
-    strip_type_names(&text)
-}
-
-/// Removes `struct Foo` / `enum Foo` mentions and Rust primitive type names.
-fn strip_type_names(text: &str) -> String {
-    let mut out = Vec::new();
-    let mut words = text.split(' ').peekable();
-    while let Some(word) = words.next() {
-        if matches!(word, "struct" | "enum" | "untagged") {
-            // Drop the keyword and, for `untagged enum X`, the following words
-            // up to and including the type name.
-            while let Some(next) = words.peek() {
-                let is_kw = matches!(*next, "enum" | "struct");
-                words.next();
-                if !is_kw {
-                    break;
-                }
-            }
-            out.push("value");
-            continue;
-        }
-        out.push(rust_type_to_json(word));
-    }
-    out.join(" ")
-}
-
-/// Whether `text` leaks extractor / Rust text: a [`LEAK_MARKERS`] entry, or a
-/// bare Rust primitive name in a serde expectation (`expected i32`), detected
-/// with the same mapping [`rust_type_to_json`] uses to rewrite it.
-pub(crate) fn leaks(text: &str) -> bool {
-    if LEAK_MARKERS.iter().any(|m| text.contains(m)) {
-        return true;
-    }
-    let mut words = text.split_whitespace();
-    while let Some(word) = words.next() {
-        if word == "expected"
-            && let Some(next) = words.clone().next()
-            && rust_type_to_json(next) != next
-        {
-            return true;
-        }
-    }
-    false
-}
-
-fn rust_type_to_json(word: &str) -> &str {
-    let bare = word.trim_matches(|c: char| c == '`' || c == ',' || c == '.');
-    match bare {
-        "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "i128"
-        | "isize" => "`number`",
-        "f32" | "f64" => "`number`",
-        "bool" => "`boolean`",
-        "String" | "str" => "`string`",
-        _ => word,
-    }
-}
-
-/// The serde diagnostic with any leading `a.b[0]: ` field path removed. A path
-/// carries no spaces or quotes, so a rejected value is never mistaken for it.
-fn diagnostic(text: &str) -> &str {
-    if let Some((path, rest)) = text.split_once(": ")
-        && !path.is_empty()
-        && !path.contains([' ', '"', '`', '\''])
-    {
-        return rest;
-    }
-    text
-}
-
-/// Whether `text` (extractor prefixes allowed) is serde's untagged-enum
-/// mismatch diagnostic, matched by its leading phrase.
-fn is_untagged_mismatch(text: &str) -> bool {
-    let mut text = text.trim();
-    for prefix in EXTRACTOR_PREFIXES {
-        if let Some(rest) = text.strip_prefix(prefix) {
-            text = rest;
-        }
-    }
-    diagnostic(text).starts_with("data did not match any variant of untagged enum")
 }
 
 /// Camunda's validation wording for a `oneOf` body that matched no variant,
@@ -474,20 +358,6 @@ fn scrub_leaks(value: &mut serde_json::Value) {
     }
 }
 
-/// Extractor / Rust text that must never reach a client in an error body.
-pub(crate) const LEAK_MARKERS: &[&str] = &[
-    "Failed to deserialize",
-    "Failed to parse the request body",
-    "untagged enum",
-    "struct ",
-    "enum ",
-    "`u64`",
-    "`i64`",
-    "`i32`",
-    "Invalid URL",
-    "missing field `",
-];
-
 /// A handler- or extractor-built problem detail passes through, except that a
 /// `detail` carrying extractor / Rust text is sanitized and an empty
 /// `instance` is set to the request path (as Camunda does). A problem detail
@@ -513,7 +383,7 @@ async fn scrub_problem(res: Response, path: &str) -> Response {
     if let Some(detail) = problem.get("detail").and_then(|d| d.as_str())
         && leaks(detail)
     {
-        let clean = sanitize_detail(detail);
+        let clean = public_detail(detail);
         problem.insert("detail".into(), clean.into());
         changed = true;
     }

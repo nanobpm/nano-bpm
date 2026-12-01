@@ -1631,9 +1631,11 @@ dependencies = [
  "nano-version-stamp",
  "nanobpm-console-api",
  "nanobpm-gateway-rest",
+ "nanobpmn-agent-command",
  "nanobpmn-engine-core",
  "nanobpmn-engine-wasm",
  "nanobpmn-read-model",
+ "nanobpmn-request-diagnostics",
  "nanobpmn-search",
  "openraft",
  "reqwest",
@@ -1649,6 +1651,19 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "uuid",
+ "validator",
+]
+
+[[package]]
+name = "nanobpmn-agent-command"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "nanobpm-gateway-rest",
+ "nanobpmn-engine-core",
+ "nanobpmn-request-diagnostics",
+ "serde",
+ "serde_json",
  "validator",
 ]
 
@@ -1670,8 +1685,10 @@ dependencies = [
  "js-sys",
  "mime",
  "multer",
+ "nanobpmn-agent-command",
  "nanobpmn-engine-core",
  "nanobpmn-read-model",
+ "nanobpmn-request-diagnostics",
  "nanobpmn-search",
  "serde",
  "serde_json",
@@ -1690,6 +1707,10 @@ dependencies = [
  "sqlite-wasm-rs",
  "tracing",
 ]
+
+[[package]]
+name = "nanobpmn-request-diagnostics"
+version = "0.1.0"
 
 [[package]]
 name = "nanobpmn-search"

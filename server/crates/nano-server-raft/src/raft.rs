@@ -9943,6 +9943,7 @@ mod tests {
                     message_key: None,
                     time_to_live: Some(60_000),
                     message_id: None,
+                    deadline: None,
                 },
                 1_000,
             )

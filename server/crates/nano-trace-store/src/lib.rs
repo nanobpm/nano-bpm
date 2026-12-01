@@ -2683,6 +2683,7 @@ mod tests {
                 message_key: None,
                 time_to_live: None,
                 message_id: None,
+                deadline: None,
             });
         }
         fn set(&mut self, instance_key: u64, vars: &[(&str, Value)]) {

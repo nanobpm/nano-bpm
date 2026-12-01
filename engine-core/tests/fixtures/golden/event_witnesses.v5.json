@@ -174,6 +174,23 @@
     }
   },
   {
+    "MessageBuffered": {
+      "business_id": "biz-1",
+      "correlation_key": "c",
+      "deadline": 70000,
+      "message_id": "id-2",
+      "message_key": 23,
+      "message_name": "m",
+      "partition": 1,
+      "time_to_live": 10000,
+      "variables": {
+        "x": {
+          "Int": 1
+        }
+      }
+    }
+  },
+  {
     "BufferedMessageCorrelated": {
       "instance_key": 23,
       "message_key": 20,
@@ -185,6 +202,14 @@
     "MessageExpired": {
       "message_key": 20,
       "partition": 1
+    }
+  },
+  {
+    "MessageDeliveryRecorded": {
+      "deadline": 60000,
+      "message_key": 20,
+      "partition": 0,
+      "recorded_at": 1000
     }
   },
   {

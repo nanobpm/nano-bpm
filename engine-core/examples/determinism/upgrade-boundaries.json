@@ -37,7 +37,8 @@
         "multi-instance-body-output-mapping (#1999)",
         "CalledProcessSeeded (#2114)",
         "message-start-lock (#2137)",
-        "call-release-output-retained (#2118)"
+        "call-release-output-retained (#2118)",
+        "message-delivery-record (#1943)"
       ]
     }
   ]
