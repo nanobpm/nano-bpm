@@ -21,13 +21,29 @@ const CARGO_TOOL = join('.github', 'actions', 'cargo-tool');
 const code = (text) =>
   text.split('\n').map((line, i) => ({ c: line.replace(/(^|\s)#.*$/, ''), n: i + 1 }));
 
+/** The text of the `cmd` invocation in line c: from `cmd` to the next unquoted |, ;, & or ). */
+function segment(c, cmd) {
+  const m = c.match(new RegExp(`(^|[\\s;&|(])${cmd}\\s+(-|https?:|["$])`));
+  if (!m) return null;
+  let q = null;
+  const start = m.index + m[1].length;
+  for (let i = start; i < c.length; i++) {
+    const ch = c[i];
+    if (q) { if (ch === q) q = null; }
+    else if (ch === '"' || ch === "'") q = ch;
+    else if (ch === '|' || ch === ';' || ch === '&' || ch === ')') return c.slice(start, i);
+  }
+  return c.slice(start);
+}
+
 /** Lines that download with curl/wget without bounded retries on all errors. */
 export function unretriedFetch(text) {
   return code(text)
     .filter(({ c }) => {
-      if (/(^|[\s;&|(])curl\s+(-|https?:|["$])/.test(c)) return !(/--retry[=\s]+0*[1-9]\d*\b/.test(c) && /--retry-all-errors\b/.test(c) && /\s(--fail(-with-body)?|-[a-zA-Z]*f[a-zA-Z]*)(?=\s|$)/.test(c));
-      if (/(^|[\s;&|(])wget\s+(-|https?:|["$])/.test(c))
-        return !(/(--tries[=\s]|\s-t\s*)0*[1-9]\d*\b/.test(c) && /--retry-on-http-error[=\s]\S*(403|5\d\d)/.test(c));
+      const cu = segment(c, 'curl');
+      if (cu !== null && !(/--retry[=\s]+0*[1-9]\d*\b/.test(cu) && /--retry-all-errors\b/.test(cu) && /\s(--fail(-with-body)?|-[a-zA-Z]*f[a-zA-Z]*)(?=\s|$)/.test(cu))) return true;
+      const wg = segment(c, 'wget');
+      if (wg !== null && !(/(--tries[=\s]|\s-t\s*)0*[1-9]\d*\b/.test(wg) && /--retry-on-http-error[=\s]\S*(403|5\d\d)/.test(wg))) return true;
       return false;
     })
     .map(({ n }) => `line ${n}`);
@@ -108,6 +124,11 @@ test('unretriedFetch flags bare curl/wget and accepts retried ones', () => {
   assert.deepEqual(unretriedFetch('wget --tries=0 --retry-on-http-error=403,500,502,503 https://x'), ['line 1'], 'tries=0 is unbounded');
   assert.deepEqual(unretriedFetch('wget --tries=5 --retry-on-http-error=403,500,502,503 https://x'), []);
   assert.deepEqual(unretriedFetch('# curl https://x is how not to do it'), []);
+  assert.deepEqual(unretriedFetch('curl -sSL --retry 5 --retry-all-errors https://x | tar -xzf -'), ['line 1'], 'flags of a piped command do not count for curl');
+  assert.deepEqual(unretriedFetch('curl -sSL https://x | tar -xzf - --retry 5 --retry-all-errors'), ['line 1']);
+  assert.deepEqual(unretriedFetch('curl -fsSL --retry 5 --retry-all-errors https://x | tar -xzf -'), []);
+  assert.deepEqual(unretriedFetch('wget https://x && foo --tries=5 --retry-on-http-error=403'), ['line 1'], 'wget flags are scoped to its own segment');
+  assert.deepEqual(unretriedFetch('curl -fsSL --retry 5 --retry-all-errors -H "a|b" https://x'), [], 'quoted | does not end the segment');
 });
 
 test('directInstallAction flags taiki-e/install-action', () => {
