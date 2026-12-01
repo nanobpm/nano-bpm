@@ -51,6 +51,12 @@ struct ColdFacets {
     /// `true` when the instance holds known pending work the stranded repair
     /// rejects: a failed (incident-parked) job or an active incident (#2145).
     pending_work: bool,
+    /// `true` when the instance owns any open wait: a live job, an open
+    /// message, signal or conditional subscription, an armed timer or an open
+    /// user task (#2178). The single wait predicate the stranded-suspect scan
+    /// reads, derived at insert from every wait kind an [`InstanceSnapshot`]
+    /// carries, so a waiting instance is never paged in and re-spilled.
+    waits: bool,
 }
 
 /// A resident index from routing keys to the cold instance that owns them.
@@ -124,6 +130,17 @@ impl ColdIndex {
                 facets.pending_work = true;
             }
         }
+        // #2178: conditional subscriptions have no routing entry in the
+        // index, but an open one is still a wait.
+        facets.waits = !facets.activatable_job_types.is_empty()
+            || !facets.messages.is_empty()
+            || !facets.signals.is_empty()
+            || !facets.timers.is_empty()
+            || !facets.user_tasks.is_empty()
+            || snapshot
+                .conditional_subscriptions
+                .iter()
+                .any(|s| s.state == MessageSubscriptionState::Open);
         for &scope in snapshot.instance.active.keys() {
             self.by_scope.insert(scope, key);
             facets.scopes.push(scope);
@@ -199,9 +216,9 @@ impl ColdIndex {
     /// at most `scan_limit` cold instances strictly after `after`, ascending,
     /// and returns the instances among them (roots and call-activity children
     /// alike) with no cold children and no wait state of
-    /// their own (no live job, open subscription, armed timer or open user
-    /// task) and no known pending work (failed job, active incident), plus the
-    /// cursor to resume from — the last key *examined*, or `None` once the
+    /// their own (no live job, open message/signal/conditional subscription,
+    /// armed timer or open user task: the `waits` facet, #2178) and no known
+    /// pending work (failed job, active incident), plus the cursor to resume from — the last key *examined*, or `None` once the
     /// index is exhausted. The budget bounds entries examined, not matches, so
     /// a backlog of non-suspects (parents of cold children, pending work) still
     /// makes bounded progress per sweep instead of being walked in full (#2145
@@ -229,13 +246,7 @@ impl ColdIndex {
             // event is repairable exactly like a child. An instance with cold
             // children is waiting on them, not stranded — the child is the
             // suspect and its rehydration brings the ancestors in.
-            if !self.by_parent.contains_key(key)
-                && !f.pending_work
-                && f.activatable_job_types.is_empty()
-                && f.messages.is_empty()
-                && f.timers.is_empty()
-                && f.user_tasks.is_empty()
-            {
+            if !self.by_parent.contains_key(key) && !f.pending_work && !f.waits {
                 suspects.push(*key);
             }
         }
@@ -647,6 +658,73 @@ mod tests {
         // Exhausting the index ends the pass.
         assert_eq!(idx.stranded_child_suspects(Some(35), 2), (vec![40], None));
         assert_eq!(idx.stranded_child_suspects(Some(40), 2), (vec![], None));
+    }
+
+    /// #2178 (from the #2155 review): an instance blocked on ANY open
+    /// subscription is waiting, not stranded. The suspect scan once ignored
+    /// signal and conditional subscriptions, so the stranded sweep paged such
+    /// an instance in, found nothing to repair, memory pressure spilled it
+    /// again, and the next sweep paged it back in: an endless spill/restore
+    /// cycle. Each wait kind a cold snapshot can own must exclude it, and only
+    /// an OPEN subscription counts as a wait.
+    #[test]
+    fn instances_blocked_on_any_subscription_are_not_stranded_suspects() {
+        use nanobpmn_engine_core::{ConditionalSubscription, SignalSubscription};
+        let idle = |key: Key| {
+            let mut snap = snapshot_with_job(key, key + 1, "w");
+            snap.jobs[0].state = JobState::Completed;
+            snap
+        };
+        let signal = |key: Key, state| SignalSubscription {
+            key: key + 2,
+            instance_key: key,
+            element_instance_key: 0,
+            element_id: "s".into(),
+            signal_name: "go".into(),
+            state,
+            kind: MessageSubscriptionKind::IntermediateCatch,
+        };
+        let conditional = |key: Key, state| ConditionalSubscription {
+            key: key + 3,
+            instance_key: key,
+            element_instance_key: 0,
+            element_id: "c".into(),
+            condition: "=x > 1".into(),
+            referenced_vars: vec!["x".into()],
+            state,
+            kind: MessageSubscriptionKind::IntermediateCatch,
+        };
+        let mut idx = ColdIndex::default();
+        let mut on_signal = idle(10);
+        on_signal
+            .signal_subscriptions
+            .push(signal(10, MessageSubscriptionState::Open));
+        idx.insert(&on_signal);
+        let mut on_condition = idle(20);
+        on_condition
+            .conditional_subscriptions
+            .push(conditional(20, MessageSubscriptionState::Open));
+        idx.insert(&on_condition);
+        // Settled subscriptions are history, not waits: still suspects.
+        let mut settled = idle(30);
+        settled
+            .signal_subscriptions
+            .push(signal(30, MessageSubscriptionState::Correlated));
+        settled
+            .conditional_subscriptions
+            .push(conditional(30, MessageSubscriptionState::Correlated));
+        idx.insert(&settled);
+        assert_eq!(idx.stranded_child_suspects(None, 10), (vec![30], None));
+
+        // Restoring and re-spilling the waiting instances never makes them
+        // suspects: no sweep pages them in again.
+        for _ in 0..3 {
+            idx.remove(10);
+            idx.remove(20);
+            idx.insert(&on_signal);
+            idx.insert(&on_condition);
+            assert_eq!(idx.stranded_child_suspects(None, 10), (vec![30], None));
+        }
     }
 
     #[test]

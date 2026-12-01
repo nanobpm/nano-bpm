@@ -246,6 +246,66 @@ cmd_prev_release() {
   "$BIN/determinism_corpus" cross-release "$out/head.jsonl" "$out/prev.jsonl" \
     --corpus "$out/compat.jsonl" --prev-tag "$tag" \
     --allowlist "$ENGINE/examples/determinism/divergence-allowlist.json" "${golden[@]}"
+
+  mixed_binary_split "$out" "$prev_bin" "$tag" "${golden[@]}"
+}
+
+# mixed_binary_split OUT PREV_BIN TAG GOLDEN_FLAGS... — mixed-binary rollout
+# evidence (#2178). The cells above run every replica on ONE binary; a rolling
+# upgrade runs an old-binary replica alongside a new one. Here the previous
+# release applies the first half of the compatible corpus and writes its
+# snapshot (its recovery point); HEAD boots from that snapshot — the upgraded
+# replica — and applies the rest. The stitched run must match the
+# previous release's run up to the ratified divergence allowlist (the
+# allowlist's staleness check reads the whole run, so it is not re-applied
+# HEAD-vs-stitched: the stitched suffix already is HEAD). Then the
+# upgraded replica crosses the stranded-repair upgrade boundary (#2145), which
+# the previous release cannot decode and so never saw, and must emit exactly
+# what a HEAD-only replica emits for the same entries.
+mixed_binary_split() {
+  local out="$1" prev_bin="$2" tag="$3"; shift 3
+  local allow="$ENGINE/examples/determinism/divergence-allowlist.json"
+  local total; total=$(grep -c . "$out/compat.jsonl")
+  local split=$((total / 2))
+  "$prev_bin" "$out/compat.jsonl" --out "$out/mixed-a.jsonl" --state-every "$STATE_EVERY" \
+    --stop-after "$split" --snapshot-out "$out/prev-snap.json"
+  "$BIN/determinism_replay" "$out/compat.jsonl" --out "$out/mixed-b.jsonl" --state-every "$STATE_EVERY" \
+    --resume "$out/prev-snap.json" --start-at "$split" --snapshot-out "$out/mixed-snap.json"
+  cat "$out/mixed-a.jsonl" "$out/mixed-b.jsonl" >"$out/mixed.jsonl"
+  echo "mixed-binary split at $split of $total: $tag prefix, HEAD suffix"
+  "$BIN/determinism_corpus" cross-release "$out/mixed.jsonl" "$out/prev.jsonl" \
+    --corpus "$out/compat.jsonl" --prev-tag "$tag" --allowlist "$allow" "$@"
+
+  # Across the boundary: the same tail on the upgraded replica and on a
+  # HEAD-only replica of the same corpus.
+  "$BIN/determinism_replay" "$out/compat.jsonl" --out "$out/head-full.jsonl" \
+    --snapshot-out "$out/head-snap.json"
+  boundary_tail >"$out/boundary.jsonl"
+  local side
+  for side in mixed head; do
+    "$BIN/determinism_replay" "$out/boundary.jsonl" --out "$out/$side-boundary.jsonl" \
+      --resume "$out/$side-snap.json"
+    if grep -qE '"(err|undecodable)"' "$out/$side-boundary.jsonl"; then
+      echo "::error::mixed-binary: the $side replica rejected the upgrade boundary (#2178)"
+      cat "$out/$side-boundary.jsonl"
+      exit 1
+    fi
+  done
+  if ! cmp -s "$out/mixed-boundary.jsonl" "$out/head-boundary.jsonl"; then
+    echo "::error::mixed-binary: the upgraded replica diverged from HEAD across the stranded-repair boundary (#2178)"
+    diff "$out/mixed-boundary.jsonl" "$out/head-boundary.jsonl" | head -20 || true
+    exit 1
+  fi
+  echo "mixed-binary: upgraded replica agrees with HEAD across the boundary"
+}
+
+# boundary_tail — the stranded-repair upgrade boundary (#2145) and a repair
+# naming no live instance (a deterministic no-op on any state).
+boundary_tail() {
+  local max=18446744073709551615
+  printf '{"now":9000000000000,"command":"MarkStrandedRepairBoundary"}\n'
+  printf '{"now":9000000000001,"command":"MarkStrandedRepairBoundary"}\n'
+  printf '{"now":9000000000002,"command":{"RecoverStrandedCompletions":{"instance_keys":[%s],"call_releases":[[%s,%s]]}}}\n' "$max" "$max" "$max"
 }
 
 case "${1:-}" in
