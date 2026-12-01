@@ -27,8 +27,8 @@ use nanobpmn_engine_core::{
     GenericResource, JobActivationOptions, ProblemKind, UserTaskChangeset, Value,
 };
 use nanobpmn_request_diagnostics::{
-    decode_title, json_syntax_detail, one_of_required_detail, public_detail, sanitize_detail,
-    BAD_REQUEST_TITLE,
+    decode_title, is_untagged_mismatch, json_syntax_detail, one_of_required_detail, public_detail,
+    sanitize_detail, BAD_REQUEST_TITLE,
 };
 use nanobpmn_search::{models, types};
 use serde::Serialize;
@@ -330,6 +330,10 @@ pub(crate) struct Problem {
     status: u16,
     title: String,
     detail: String,
+    /// The body failed to decode because it matched no variant of a `oneOf`
+    /// (untagged enum). Only these get the missing-selector rewrite, as on
+    /// the native middleware (#2102).
+    untagged_mismatch: bool,
 }
 
 impl Problem {
@@ -339,6 +343,7 @@ impl Problem {
             status: kind.status(),
             title: kind.title().to_string(),
             detail: detail.into(),
+            untagged_mismatch: false,
         }
     }
 
@@ -348,6 +353,7 @@ impl Problem {
             status: 500,
             title: "INTERNAL".to_string(),
             detail: detail.into(),
+            untagged_mismatch: false,
         }
     }
 
@@ -359,6 +365,7 @@ impl Problem {
             status: 400,
             title: decode_title(raw).to_string(),
             detail: detail.into(),
+            untagged_mismatch: is_untagged_mismatch(raw),
         }
     }
 
@@ -376,6 +383,7 @@ impl From<EngineError> for Problem {
             status: p.status,
             title: p.title.to_string(),
             detail: p.detail,
+            untagged_mismatch: false,
         }
     }
 }
@@ -498,6 +506,7 @@ fn resolve(method: &str, path: &str) -> Result<(&'static Route, Vec<String>), Pr
             status: 405,
             title: "METHOD_NOT_ALLOWED".to_string(),
             detail: format!("{method} is not supported on {path}"),
+            untagged_mismatch: false,
         });
     }
     Err(Problem::of(
@@ -534,6 +543,7 @@ fn media_type(
         status: 415,
         title: "Unsupported Media Type".to_string(),
         detail: UNSUPPORTED_MEDIA_TYPE_DETAIL.to_string(),
+        untagged_mismatch: false,
     })
 }
 
@@ -678,11 +688,13 @@ fn lookup<T: Serialize>(l: nanobpmn_search::get::Lookup<T>) -> Handled {
             status: 404,
             title: title.to_string(),
             detail,
+            untagged_mismatch: false,
         }),
         Lookup::Invalid { title, detail } => Err(Problem {
             status: 400,
             title: title.to_string(),
             detail,
+            untagged_mismatch: false,
         }),
     }
 }
@@ -691,7 +703,7 @@ fn lookup<T: Serialize>(l: nanobpmn_search::get::Lookup<T>) -> Handled {
 /// variant-selecting fields gets Camunda's "at least one of" detail, through
 /// the table and wording the native error-parity layer uses (#2102).
 fn one_of_required(p: Problem, method: &str, path: &str, raw: &str) -> Problem {
-    if p.status != 400 {
+    if p.status != 400 || !p.untagged_mismatch {
         return p;
     }
     let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
@@ -706,6 +718,7 @@ fn one_of_required(p: Problem, method: &str, path: &str, raw: &str) -> Problem {
             status: 400,
             title: BAD_REQUEST_TITLE.to_string(),
             detail,
+            untagged_mismatch: false,
         },
         None => p,
     }

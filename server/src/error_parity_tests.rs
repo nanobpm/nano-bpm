@@ -192,6 +192,16 @@ async fn long_key_guard_follows_router_matching() {
         problem(&a)["detail"],
         "Failed to convert 'processInstanceKey' with value: 'A'"
     );
+    // axum serves GET routes for HEAD: the key is converted the same way.
+    let a = send(
+        &app,
+        Method::HEAD,
+        "/v2/process-instances/not-a-key",
+        None,
+        Body::empty(),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
     for path in ["/v2/process-instances/", "/v2/jobs//completion"] {
         let method = if path.ends_with('/') {
             Method::GET

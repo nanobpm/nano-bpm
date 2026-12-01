@@ -1155,6 +1155,12 @@ fn request_decoding_errors_use_the_shared_public_formatter() {
             json!({ "processDefinitionId": "p", "bogus": 1 }),
         ),
         ("wrong type", json!({ "processDefinitionId": true })),
+        // A non-selector field of the wrong type: the custom decoder's own
+        // error, never the missing-selector rewrite (#2102).
+        (
+            "non-selector wrong type",
+            json!({ "processDefinitionVersionTag": 42 }),
+        ),
     ] {
         let raw = body.to_string();
         let res = eng.handle_request("POST", "/v2/process-instances", &headers, &raw);
@@ -1172,14 +1178,20 @@ fn request_decoding_errors_use_the_shared_public_formatter() {
             models::ProcessInstanceCreationInstruction,
         >(raw.as_bytes())
         {
-            // A `oneOf` body with no selecting field gets Camunda's
-            // "at least one of" wording on both surfaces (#2102).
-            let expected = nanobpmn_request_diagnostics::one_of_required_detail(
-                "POST",
-                "/v2/process-instances",
-                |f| body.get(f).is_some_and(|v| !v.is_null()),
-            )
-            .unwrap_or_else(|| public_detail(&e));
+            // Only a `oneOf` no-variant-matched failure with no selecting
+            // field gets Camunda's "at least one of" wording, as on the
+            // native middleware (#2102); every other decode error keeps its
+            // own detail.
+            let expected = nanobpmn_request_diagnostics::is_untagged_mismatch(&e)
+                .then(|| {
+                    nanobpmn_request_diagnostics::one_of_required_detail(
+                        "POST",
+                        "/v2/process-instances",
+                        |f| body.get(f).is_some_and(|v| !v.is_null()),
+                    )
+                })
+                .flatten()
+                .unwrap_or_else(|| public_detail(&e));
             assert_eq!(detail, expected, "{case}");
         }
     }

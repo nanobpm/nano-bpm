@@ -268,8 +268,15 @@ fn load_contract() -> Contract {
 /// the method — an unsupported method then reaches the 405 fallback), a
 /// parameter never matches an empty segment (a missing key reaches the 404
 /// fallback), and the value checked is the percent-decoded one the handler
-/// would receive (`%31%32%33` is the valid key `123`).
+/// would receive (`%31%32%33` is the valid key `123`). axum serves every GET
+/// route for `HEAD` too and the spec has no HEAD operations, so `HEAD` is
+/// matched as `GET`.
 pub(crate) fn invalid_long_key_param(method: &str, path: &str) -> Option<(String, String)> {
+    let method = if method.eq_ignore_ascii_case("HEAD") {
+        "GET"
+    } else {
+        method
+    };
     let segments: Vec<&str> = path.split('/').collect();
     let matches = |r: &&KeyRoute| {
         r.segments.len() == segments.len()
