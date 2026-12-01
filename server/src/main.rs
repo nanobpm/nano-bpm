@@ -12061,21 +12061,37 @@ impl ServerImpl {
                 &correlation_key,
                 topology.num_partitions,
             );
-            let node = self.partition_write_node(hash_partition);
-            if node != topology.node_id {
-                let link = self.peers.link(node).await.map_err(|e| {
-                    tracing::warn!("message dedup pre-flight: node {node} unreachable: {e}");
+            // Every writer this publication needs (the hash partition and
+            // partition 0) must be able to buffer it BEFORE anything applies:
+            // an unsupported partition-0 writer would otherwise be skipped
+            // after the hash partition buffered, answering 200 while the
+            // message-start subscriptions never see it (#1943 review).
+            let mut writers = vec![self.partition_write_node(hash_partition)];
+            if hash_partition != 0 {
+                writers.push(self.partition_write_node(0));
+            }
+            let mut links = std::collections::BTreeMap::new();
+            for &w in &writers {
+                if w == topology.node_id || links.contains_key(&w) {
+                    continue;
+                }
+                let link = self.peers.link(w).await.map_err(|e| {
+                    tracing::warn!("message buffering pre-flight: node {w} unreachable: {e}");
                     CorrelateError::SubscriptionOpenPending
                 })?;
                 if !link
                     .supports(nano_falcon_protocol::cluster_join::FEATURE_PEER_PUBLISH_BUFFERING)
                 {
                     tracing::warn!(
-                        "message dedup pre-flight: node {node} does not support message \
-                         buffering; not sending a buffered publication to it"
+                        "message buffering pre-flight: node {w} does not support message \
+                         buffering; not applying a buffered publication anywhere"
                     );
                     return Err(CorrelateError::SubscriptionOpenPending);
                 }
+                links.insert(w, link);
+            }
+            let node = writers[0];
+            if let Some(link) = links.get(&node) {
                 let res = link
                     .publish_message(
                         name.clone(),
@@ -12116,22 +12132,67 @@ impl ServerImpl {
                     );
                     return Err(CorrelateError::SubscriptionOpenPending);
                 }
-                completed.insert(hash_partition);
+            } else {
+                // This node is the best-known hash writer — possibly only as
+                // the static-owner fallback during an election. Apply the hash
+                // partition alone first and require it to provably apply (a
+                // minted key or a correlated instance); a skipped (`NotHere`)
+                // or failed apply fails closed before partition 0 applies
+                // (#1943 review).
+                let (k, i, failed) = self
+                    .correlate_message_local_tracked(
+                        name.clone(),
+                        correlation_key.clone(),
+                        engine_vars.clone(),
+                        business_id.clone(),
+                        Some(vec![hash_partition]),
+                        operation_reference,
+                        None,
+                        &buffering,
+                    )
+                    .await?;
+                if failed || (k.is_none() && i.is_none()) {
+                    tracing::warn!(
+                        "message buffering pre-flight: local hash partition {hash_partition} \
+                         not applied"
+                    );
+                    return Err(CorrelateError::SubscriptionOpenPending);
+                }
+                pre_key = k;
+                pre_instance = i;
             }
+            completed.insert(hash_partition);
         }
-        let (local_key, local_instance, local_failed) = self
-            .correlate_message_local_tracked(
-                name.clone(),
-                correlation_key.clone(),
-                engine_vars,
-                business_id.clone(),
-                None,
-                operation_reference,
-                // Partition 0 records the key the hash partition minted.
-                pre_key,
-                &buffering,
+        // The local apply is scoped to the partitions not yet completed, so a
+        // leadership move after the pre-flight cannot re-apply the hash
+        // partition here (#1943 review).
+        let local_scope: Option<Vec<u64>> = if completed.is_empty() {
+            None
+        } else {
+            let num_partitions = self.engine.topology().num_partitions;
+            Some(
+                (0..num_partitions)
+                    .filter(|p| !completed.contains(p))
+                    .collect(),
             )
-            .await?;
+        };
+        let (local_key, local_instance, local_failed) =
+            if local_scope.as_ref().is_some_and(|s| s.is_empty()) {
+                (None, None, false)
+            } else {
+                self.correlate_message_local_tracked(
+                    name.clone(),
+                    correlation_key.clone(),
+                    engine_vars,
+                    business_id.clone(),
+                    local_scope,
+                    operation_reference,
+                    // Partition 0 records the key the hash partition minted.
+                    pre_key,
+                    &buffering,
+                )
+                .await?
+            };
         let mut message_key = pre_key.or(local_key);
         let mut instance = pre_instance.or(local_instance);
 
@@ -38016,6 +38077,72 @@ mod clustered_startup_tests {
             n, 0,
             "partition 0 must not apply before the hash pre-flight"
         );
+    }
+
+    /// #1943 review: when this gateway writes the hash partition but the
+    /// partition-0 writer cannot buffer, nothing may apply: otherwise the hash
+    /// partition buffers the message, partition 0 is skipped, and the client
+    /// gets a 200 although message-start subscriptions never see it.
+    #[tokio::test]
+    async fn buffered_publication_with_unsupported_partition_zero_writer_applies_nothing() {
+        let partitions = (2..64u64)
+            .find(|n| nanobpmn_engine_core::subscription_partition("", *n) % 2 == 1)
+            .expect("a partition count placing the empty key on node 1");
+        // Node 0 owns partition 0 and advertises no buffering capability.
+        let node0_topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["unused".into(), "unused".into()],
+            num_partitions: partitions,
+            replication_factor: 1,
+        };
+        let node0 = build_server_in_memory(
+            node0_topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect(),
+            node0_topology,
+        );
+        node0
+            .advertise_cluster_features
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let node0_url = serve_node(&node0).await;
+        let topology = cluster::Topology {
+            node_id: 1,
+            peers: vec![node0_url, "http://unused".into()],
+            num_partitions: partitions,
+            replication_factor: 1,
+        };
+        let node1 = build_server_in_memory(
+            topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect(),
+            topology,
+        );
+        let res = node1
+            .publish_message_cluster(
+                "order-placed".into(),
+                String::new(),
+                None,
+                None,
+                None,
+                MessageBuffering {
+                    time_to_live: Some(60_000),
+                    message_id: Some("m-1".into()),
+                },
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "a publication partition 0 cannot buffer must not succeed, got {res:?}"
+        );
+        let mut buffered = 0;
+        for h in node1.engine.all() {
+            buffered += h.with(|j| j.engine().state().buffered_messages.len()).await;
+        }
+        assert_eq!(buffered, 0, "the hash partition must not buffer it");
     }
 
     #[tokio::test]
