@@ -10,13 +10,15 @@
 //
 // CLI:
 //   node scripts/upgrade-boundary.mjs straddled OLD NEW [LEDGER]
-//     exit 0: prints the first straddled boundary version
-//     exit 1: prints nothing; OLD -> NEW crosses no boundary
+//     exit 0:  prints nothing; OLD -> NEW crosses no boundary
+//     exit 10: prints the first straddled boundary version
 //     exit 2: usage error; exit 3: any other error (missing/unparsable
 //     ledger, malformed version). Callers must branch on the exact code and
-//     fail closed on anything but 0/1 (#2132).
+//     fail closed on anything but 0/10 (#2132). Neither success code is 1,
+//     which is what node itself exits with on an uncaught crash (e.g. a
+//     missing import), so a crash can never read as "no boundary".
 
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cmpRelease, parseRelease } from "./allowlist-version.mjs";
@@ -58,7 +60,18 @@ export function straddledBoundary(ledger, a, b) {
   return null;
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Compare real paths: import.meta.url is symlink-resolved but argv[1] is not
+// (e.g. macOS /var -> /private/var), and a missed match would silently skip
+// the CLI and exit 0 ("no boundary") — a fail-open.
+const isMain = () => {
+  try {
+    return !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+};
+
+if (isMain()) {
   const [cmd, oldV, newV, ledgerPath] = process.argv.slice(2);
   if (cmd !== "straddled" || !oldV || !newV) {
     console.error("usage: upgrade-boundary.mjs straddled OLD NEW [LEDGER]");
@@ -74,7 +87,7 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
   }
   if (hit) {
     console.log(hit);
-    process.exit(0);
+    process.exit(10);
   }
-  process.exit(1);
+  process.exit(0);
 }

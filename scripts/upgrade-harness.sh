@@ -59,8 +59,8 @@ check_straddle() {
   local rc=0 out
   out=$(node "$ROOT/scripts/upgrade-boundary.mjs" straddled "$1" "$NEW_VERSION") || rc=$?
   case "$rc" in
-    0) echo "$out"; return 10 ;;
-    1) return 0 ;;
+    10) echo "$out"; return 10 ;;
+    0) return 0 ;;
     *) echo "::error::upgrade-boundary check failed (exit $rc) for $1 -> v$NEW_VERSION" >&2; return 1 ;;
   esac
 }
