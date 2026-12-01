@@ -4,7 +4,7 @@
 //   * prebuilt cargo tools only through .github/actions/cargo-tool (cached on
 //     tool@version, retried taiki-e/install-action on a miss) — never a direct
 //     taiki-e/install-action, whose uncached fetch 403'd in the engine-core job;
-//   * curl/wget only with --retry N + --retry-all-errors (curl) / --tries (wget),
+//   * curl/wget only with --retry N + --retry-all-errors (curl) / --tries=N + --retry-on-http-error (wget),
 //     so a 403/5xx is retried rather than fatal;
 //   * Maven jobs restore ~/.m2 (setup-java `cache: maven`) and the JVM client
 //     configures resolver retries in .mvn/maven.config.
@@ -25,7 +25,8 @@ export function unretriedFetch(text) {
   return code(text)
     .filter(({ c }) => {
       if (/(^|[\s;&|(])curl\s+(-|https?:|["$])/.test(c)) return !(/--retry\s+\d/.test(c) && /--retry-all-errors\b/.test(c));
-      if (/(^|[\s;&|(])wget\s+(-|https?:|["$])/.test(c)) return !/(--tries=\d|\s-t\s*\d)/.test(c);
+      if (/(^|[\s;&|(])wget\s+(-|https?:|["$])/.test(c))
+        return !(/(--tries[=\s]|\s-t\s*)0*[1-9]\d*\b/.test(c) && /--retry-on-http-error[=\s]\S*(403|5\d\d)/.test(c));
       return false;
     })
     .map(({ n }) => `line ${n}`);
@@ -36,6 +37,46 @@ export function directInstallAction(text) {
   return code(text)
     .filter(({ c }) => /uses:\s*taiki-e\/install-action@/.test(c))
     .map(({ n }) => `line ${n}`);
+}
+
+const indent = (l) => l.match(/^\s*/)[0].length;
+
+/** The lines of the YAML step (list item) containing line i, bounded by its own indentation. */
+function stepAt(lines, i) {
+  let start = i;
+  while (start > 0 && !/^\s*-\s/.test(lines[start])) start--;
+  const base = indent(lines[start]);
+  let end = start + 1;
+  while (end < lines.length && (lines[end].trim() === '' || indent(lines[end]) > base)) end++;
+  return lines.slice(start, end);
+}
+
+/** cargo-tool steps whose own `with.version` is not an exact x.y.z pin. */
+export function unpinnedCargoTool(text) {
+  const lines = text.split('\n').map((l) => l.replace(/(^|\s)#.*$/, ''));
+  return lines.flatMap((l, i) => {
+    if (!/uses:\s*\.\/\.github\/actions\/cargo-tool\b/.test(l)) return [];
+    const pinned = stepAt(lines, i).some((s) => /^\s*version:\s*["']?\d+\.\d+\.\d+["']?\s*$/.test(s));
+    return pinned ? [] : [`line ${i + 1}`];
+  });
+}
+
+/** Jobs that run mvn without their own setup-java `cache: maven`. */
+export function uncachedMavenJobs(text) {
+  const lines = text.split('\n').map((l) => l.replace(/(^|\s)#.*$/, ''));
+  const jobsAt = lines.findIndex((l) => /^jobs:\s*$/.test(l));
+  if (jobsAt < 0) return [];
+  const jobs = [];
+  for (let i = jobsAt + 1; i < lines.length; i++) {
+    if (/^\S/.test(lines[i])) break;
+    const m = lines[i].match(/^  ([\w-]+):\s*$/);
+    if (m) jobs.push({ name: m[1], body: [] });
+    else if (jobs.length) jobs[jobs.length - 1].body.push(lines[i]);
+  }
+  return jobs
+    .filter(({ body }) => body.some((l) => /(^\s*|run:\s*|\$\(|[;&|]\s*)mvn\s/.test(l)))
+    .filter(({ body }) => !body.some((l, i) => /uses:\s*actions\/setup-java@/.test(l) && stepAt(body, i).some((s) => /^\s*cache:\s*maven\s*$/.test(s))))
+    .map(({ name }) => name);
 }
 
 function walk(dir) {
@@ -54,7 +95,9 @@ test('unretriedFetch flags bare curl/wget and accepts retried ones', () => {
   assert.deepEqual(unretriedFetch('curl -fsSL --retry 5 https://x'), ['line 1'], '--retry alone does not retry a 403');
   assert.deepEqual(unretriedFetch('curl -fsSL --retry 5 --retry-all-errors https://x'), []);
   assert.deepEqual(unretriedFetch('x\n  wget https://x'), ['line 2']);
-  assert.deepEqual(unretriedFetch('wget --tries=5 https://x'), []);
+  assert.deepEqual(unretriedFetch('wget --tries=5 https://x'), ['line 1'], '--tries alone does not retry a 403');
+  assert.deepEqual(unretriedFetch('wget --tries=0 --retry-on-http-error=403,500,502,503 https://x'), ['line 1'], 'tries=0 is unbounded');
+  assert.deepEqual(unretriedFetch('wget --tries=5 --retry-on-http-error=403,500,502,503 https://x'), []);
   assert.deepEqual(unretriedFetch('# curl https://x is how not to do it'), []);
 });
 
@@ -62,6 +105,21 @@ test('directInstallAction flags taiki-e/install-action', () => {
   assert.deepEqual(directInstallAction('      - uses: taiki-e/install-action@nextest'), ['line 1']);
   assert.deepEqual(directInstallAction('x\n        uses: taiki-e/install-action@v2'), ['line 2']);
   assert.deepEqual(directInstallAction('      - uses: ./.github/actions/cargo-tool'), []);
+});
+
+test('unpinnedCargoTool checks only the step\'s own version', () => {
+  const step = (v) => `      - uses: ./.github/actions/cargo-tool\n        with:\n          tool: a\n${v}`;
+  assert.deepEqual(unpinnedCargoTool(step('          version: 1.2.3')), []);
+  assert.deepEqual(unpinnedCargoTool(step('          version: 1.2')), ['line 1']);
+  assert.deepEqual(unpinnedCargoTool(step('          version: 1.2.3-latest')), ['line 1']);
+  assert.deepEqual(unpinnedCargoTool(`${step('')}\n${step('          version: 0.24.2')}`), ['line 1'], 'neighbour version must not count');
+});
+
+test('uncachedMavenJobs requires cache per Maven job', () => {
+  const job = (n, cache) =>
+    `  ${n}:\n    steps:\n      - uses: actions/setup-java@v4\n        with:\n          java-version: 21\n${cache ? '          cache: maven\n' : ''}      - run: mvn -B verify\n`;
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('a', true)}${job('b', true)}`), []);
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('a', true)}${job('b', false)}`), ['b']);
 });
 
 test('no workflow or action downloads with an unretried curl/wget', () => {
@@ -78,12 +136,9 @@ test('cargo tools are installed only through the cached cargo-tool action, pinne
     .flatMap((p) => directInstallAction(readFileSync(join(root, p), 'utf8')).map((l) => `${p} ${l}`));
   assert.deepEqual(offenders, []);
   for (const p of files) {
-    const lines = readFileSync(join(root, p), 'utf8').split('\n');
-    lines.forEach((l, i) => {
-      if (!/uses:\s*\.\/\.github\/actions\/cargo-tool\b/.test(l)) return;
-      const block = lines.slice(i + 1, i + 25).join('\n');
-      assert.match(block, /version:\s*\d+\.\d+\.\d+/, `${p} line ${i + 1}: cargo-tool needs an exact pinned version`);
-    });
+    for (const off of unpinnedCargoTool(readFileSync(join(root, p), 'utf8'))) {
+      assert.fail(`${p} ${off}: cargo-tool needs its own exact pinned with.version`);
+    }
   }
   const yml = readFileSync(join(root, CARGO_TOOL, 'action.yml'), 'utf8');
   assert.match(yml, /uses: actions\/cache@/);
@@ -92,12 +147,7 @@ test('cargo tools are installed only through the cached cargo-tool action, pinne
 
 test('Maven jobs cache ~/.m2 and retry transfers', () => {
   for (const p of ciFiles().filter((f) => f.startsWith(join('.github', 'workflows')))) {
-    const lines = readFileSync(join(root, p), 'utf8').split('\n').map((l) => l.replace(/(^|\s)#.*$/, ''));
-    if (!lines.some((l) => /(^\s*|run:\s*|\$\()mvn\s/.test(l))) continue;
-    const javaSteps = lines
-      .map((l, i) => (/uses:\s*actions\/setup-java@/.test(l) ? lines.slice(i + 1, i + 8).join('\n') : null))
-      .filter(Boolean);
-    assert.ok(javaSteps.some((b) => /cache:\s*maven/.test(b)), `${p}: setup-java must set cache: maven`);
+    assert.deepEqual(uncachedMavenJobs(readFileSync(join(root, p), 'utf8')), [], `${p}: every Maven job needs setup-java cache: maven`);
   }
   const cfg = readFileSync(join(root, 'clients', 'nano-bernd-jvm', '.mvn', 'maven.config'), 'utf8');
   assert.match(cfg, /maven\.wagon\.http\.retryHandler\.count=\d/);
