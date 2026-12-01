@@ -13414,7 +13414,12 @@ impl ServerImpl {
             .raft
             .get(p)
             .map(|part| part.raft.metrics().borrow().current_leader);
-        local_write_confirmed_decision(leader, topology.owner_of(p), topology.node_id)
+        local_write_confirmed_decision(
+            leader,
+            self.raft_replicated(),
+            topology.owner_of(p),
+            topology.node_id,
+        )
     }
 
     /// The node a routed-forward `attempt` addresses for partition `p` (#1582).
@@ -30072,16 +30077,20 @@ pub(crate) use nanobpmn_read_model::json_to_value;
 pub(crate) use nanobpmn_read_model::value_to_json;
 
 /// Pure decision behind `local_write_confirmed`: `hosted_leader` is `None` when
-/// no Raft group for the partition is hosted here (static ownership is then
-/// authoritative), else `Some(current_leader)`; a leaderless group
-/// (`Some(None)`) or one led elsewhere is never a confirmed local writer.
+/// no Raft group for the partition is hosted here, else `Some(current_leader)`.
+/// A missing group is authoritative only in Raft-off mode (static ownership);
+/// with Raft on it means the group is not (yet) registered — e.g. during async
+/// bootstrap — and `apply_routed_command` would answer `NotHere`, so it is
+/// never a confirmed writer. A leaderless group (`Some(None)`) or one led
+/// elsewhere is never a confirmed local writer either.
 fn local_write_confirmed_decision(
     hosted_leader: Option<Option<u64>>,
+    raft_replicated: bool,
     static_owner: u32,
     self_id: u32,
 ) -> bool {
     match hosted_leader {
-        None => static_owner == self_id,
+        None => !raft_replicated && static_owner == self_id,
         Some(leader) => leader == Some(u64::from(self_id)),
     }
 }
@@ -38132,11 +38141,16 @@ mod clustered_startup_tests {
     /// not count as a confirmed local writer (the static-owner fallback).
     #[test]
     fn leaderless_partition_is_not_a_confirmed_local_writer() {
-        assert!(!local_write_confirmed_decision(Some(None), 1, 1));
-        assert!(!local_write_confirmed_decision(Some(Some(0)), 1, 1));
-        assert!(local_write_confirmed_decision(Some(Some(1)), 0, 1));
-        assert!(local_write_confirmed_decision(None, 1, 1));
-        assert!(!local_write_confirmed_decision(None, 0, 1));
+        assert!(!local_write_confirmed_decision(Some(None), true, 1, 1));
+        assert!(!local_write_confirmed_decision(Some(Some(0)), true, 1, 1));
+        assert!(local_write_confirmed_decision(Some(Some(1)), true, 0, 1));
+        // Raft off: static ownership is authoritative.
+        assert!(local_write_confirmed_decision(None, false, 1, 1));
+        assert!(!local_write_confirmed_decision(None, false, 0, 1));
+        // Raft on but the group is not registered here (async bootstrap):
+        // apply_routed_command answers NotHere, so never a confirmed writer.
+        assert!(!local_write_confirmed_decision(None, true, 1, 1));
+        assert!(!local_write_confirmed_decision(None, true, 0, 1));
     }
 
     /// #1943 review: when this gateway writes the hash partition but the
