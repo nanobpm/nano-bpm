@@ -124,6 +124,18 @@ ignored silently:
    remaining members afterwards does not undo a divergence a mixed-version
    window already wrote.**"
 
+   Release-note line for the #2137 entry (`message-start-lock`):
+   "**Behaviour change at the upgrade boundary: a message start event now
+   allows only one ACTIVE instance per non-empty correlation key, as Zeebe
+   does — a message published with the same key while that instance is
+   active starts no second instance (it waits for the holder to end when it
+   has a time-to-live, and is dropped otherwise), where the previous release
+   started another instance (https://github.com/nanobpm/nano-bpm/issues/2137).
+   Raft members re-execute committed commands, so a rolling upgrade would
+   leave replicas' journals and state permanently divergent — do NOT roll
+   this release across the cluster. Upgrade only with the cluster quiesced
+   and ALL members on this release.**"
+
    An entry **expires** (must be removed) once the
    previous release is at or past `introduced_in`, and a **stale** entry —
    one the run never needs — fails too, so the file cannot drift. The

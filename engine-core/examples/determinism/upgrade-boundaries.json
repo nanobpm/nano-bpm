@@ -35,7 +35,8 @@
         "forked-parallel-multi-instance (#2108)"
 ,
         "multi-instance-body-output-mapping (#1999)",
-        "CalledProcessSeeded (#2114)"
+        "CalledProcessSeeded (#2114)",
+        "message-start-lock (#2137)"
       ]
     }
   ]

@@ -1334,6 +1334,18 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     {
         g.push(Command::DeployProcess(model));
     }
+    // `message-start-lock`'s DEPLOYMENT likewise goes ahead of the child spawn
+    // (raw-compared deployment key); its publishes run last (`remint_keys`).
+    g.scenario("message-start-lock");
+    let msl = ProcessBuilder::new("msl-process")
+        .message_start_event("msl-start", "msl-go")
+        .message_intermediate_catch_event("msl-wait", "msl-hold", "=\"msl\"")
+        .end_event("msl-end")
+        .connect("msl-start", "msl-wait")
+        .connect("msl-wait", "msl-end")
+        .build()
+        .expect("msl-process");
+    g.push(Command::DeployProcess(msl));
     g.scenario("call-activity-child-activation");
     g.push(create(
         "ca-parent",
@@ -1368,6 +1380,32 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
             ub.iter().any(|e| e.get("IncidentRaised").is_some())
                 && !ub.iter().any(|e| e.get("JobCreated").is_some()),
             "an unarmable boundary fails the host activation before its job"
+        );
+    }
+
+    // ---- One active message-start instance per correlation key (#2137) ----
+    // Zeebe's `MessageCorrelationKeyCheck`: a second publish with the same
+    // non-empty correlation key while the first instance is still active starts
+    // NOTHING (no time-to-live: dropped). The previous release started a
+    // second instance, so the same command journals different events across
+    // the two builds — a ratified upgrade-boundary divergence
+    // (`divergence-allowlist.json`), never a rolling upgrade. It runs after
+    // `unarmable-boundary-timer`: head mints fewer keys (no second instance).
+    g.scenario("message-start-lock");
+    let mut msl_starts = 0;
+    for _ in 0..2 {
+        let events = g.push_json(json!({"CorrelateMessage": {
+            "message_name": "msl-go", "correlation_key": "msl-1", "variables": {}
+        }}));
+        msl_starts += events
+            .iter()
+            .filter(|e| e.get("ProcessInstanceCreated").is_some())
+            .count();
+    }
+    if g.exclude.is_empty() {
+        assert_eq!(
+            msl_starts, 1,
+            "a held message-start lock starts no second same-key instance"
         );
     }
 
