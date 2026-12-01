@@ -24,7 +24,7 @@ const code = (text) =>
 export function unretriedFetch(text) {
   return code(text)
     .filter(({ c }) => {
-      if (/(^|[\s;&|(])curl\s+(-|https?:|["$])/.test(c)) return !(/--retry\s+\d/.test(c) && /--retry-all-errors\b/.test(c));
+      if (/(^|[\s;&|(])curl\s+(-|https?:|["$])/.test(c)) return !(/--retry[=\s]+0*[1-9]\d*\b/.test(c) && /--retry-all-errors\b/.test(c));
       if (/(^|[\s;&|(])wget\s+(-|https?:|["$])/.test(c))
         return !(/(--tries[=\s]|\s-t\s*)0*[1-9]\d*\b/.test(c) && /--retry-on-http-error[=\s]\S*(403|5\d\d)/.test(c));
       return false;
@@ -94,6 +94,8 @@ test('unretriedFetch flags bare curl/wget and accepts retried ones', () => {
   assert.deepEqual(unretriedFetch('run: curl -fsSL https://x -o y'), ['line 1']);
   assert.deepEqual(unretriedFetch('curl -fsSL --retry 5 https://x'), ['line 1'], '--retry alone does not retry a 403');
   assert.deepEqual(unretriedFetch('curl -fsSL --retry 5 --retry-all-errors https://x'), []);
+  assert.deepEqual(unretriedFetch('curl -fsSL --retry 0 --retry-all-errors https://x -o y'), ['line 1'], '--retry 0 disables retries');
+  assert.deepEqual(unretriedFetch('curl -fsSL --retry 00 --retry-all-errors https://x'), ['line 1']);
   assert.deepEqual(unretriedFetch('x\n  wget https://x'), ['line 2']);
   assert.deepEqual(unretriedFetch('wget --tries=5 https://x'), ['line 1'], '--tries alone does not retry a 403');
   assert.deepEqual(unretriedFetch('wget --tries=0 --retry-on-http-error=403,500,502,503 https://x'), ['line 1'], 'tries=0 is unbounded');
@@ -151,6 +153,9 @@ test('Maven jobs cache ~/.m2 and retry transfers', () => {
   }
   const cfg = readFileSync(join(root, 'clients', 'nano-bernd-jvm', '.mvn', 'maven.config'), 'utf8');
   assert.match(cfg, /maven\.wagon\.http\.retryHandler\.count=\d/);
-  assert.match(cfg, /aether\.connector\.http\.retryHandler\.count=\d/);
-  assert.match(cfg, /retryHandler\.serviceUnavailable=.*403/);
+  // Resolver 2.x (Maven 3.10+/4) reads aether.transport.*; 1.x reads aether.connector.*.
+  for (const ns of ['connector', 'transport']) {
+    assert.match(cfg, new RegExp(`aether\\.${ns}\\.http\\.retryHandler\\.count=0*[1-9]`));
+    assert.match(cfg, new RegExp(`aether\\.${ns}\\.http\\.retryHandler\\.serviceUnavailable=.*403`));
+  }
 });
