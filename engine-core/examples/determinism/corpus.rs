@@ -843,6 +843,27 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::ResumeInstance {
         instance_key: m1_instance,
     });
+    // #2177: suspend a definition version (creation is then rejected), and
+    // resume it again.
+    let messaging_key = g
+        .engine
+        .state()
+        .processes
+        .get("messaging")
+        .map(|p| p.key)
+        .unwrap_or(0);
+    g.push(Command::SetProcessDefinitionSuspension {
+        process_definition_key: messaging_key,
+        suspended: true,
+    });
+    g.push(create(
+        "messaging",
+        vars(&[("orderId", Value::Str("o-suspended".into()))]),
+    ));
+    g.push(Command::SetProcessDefinitionSuspension {
+        process_definition_key: messaging_key,
+        suspended: false,
+    });
     let to_cancel = g.push(create(
         "messaging",
         vars(&[("orderId", Value::Str("o-2".into()))]),

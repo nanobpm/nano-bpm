@@ -467,6 +467,14 @@ impl ReadModel {
         Ok(out)
     }
 
+    /// Routes [`ReadStore::suspended_process_instance_keys`] over every shard.
+    pub fn suspended_process_instance_keys(&self) -> Vec<Key> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.suspended_process_instance_keys())
+            .collect()
+    }
+
     pub fn jobs(&self) -> Vec<JobRow> {
         self.shards.iter().flat_map(|s| s.jobs()).collect()
     }

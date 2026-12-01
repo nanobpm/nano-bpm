@@ -119,6 +119,8 @@ pub fn incident_result(incident: &readstore::IncidentRow) -> models::IncidentRes
         types::Nullable::Null,
         models::ElementInstanceKey(incident.element_instance_key.to_string()),
         job_key,
+        // Nano has no storage ordinals; the spec's `null` is "not partitioned".
+        types::Nullable::Null,
     )
 }
 

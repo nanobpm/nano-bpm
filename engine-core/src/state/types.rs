@@ -2787,6 +2787,18 @@ pub struct State {
     /// back to the latest-by-id index via [`State::definition_for`].
     #[cfg_attr(feature = "serde", serde(default))]
     pub process_versions: BTreeMap<Key, DeployedProcess>,
+    /// Process-definition versions (by definition key) currently suspended
+    /// (Camunda 8.11 definition suspension): no new instance may be created
+    /// from them. Maintained by `ProcessDefinitionSuspensionChanged`.
+    /// `serde(default)` so older snapshots deserialize with none suspended.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub suspended_process_definitions: BTreeSet<Key>,
+    /// The revision of the last applied `ProcessDefinitionSuspensionChanged`
+    /// per definition key (#2177): only a strictly newer revision applies, so
+    /// reordered or re-seeded transitions converge on every replica. Absent =
+    /// `0` (never transitioned, or only pre-revision legacy records).
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub process_definition_suspension_revisions: BTreeMap<Key, u64>,
     pub instances: BTreeMap<Key, ProcessInstance>,
     pub jobs: BTreeMap<Key, Job>,
     /// The **settlement ledger** (#1181): for each *leased* job, every recorded
@@ -4116,6 +4128,40 @@ impl State {
             return Some(deployed);
         }
         self.processes.values().find(|d| d.key == key)
+    }
+
+    /// The current suspension revision of a definition version (`0` = none).
+    pub fn definition_suspension_revision(&self, key: Key) -> u64 {
+        self.process_definition_suspension_revisions
+            .get(&key)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The highest deployed version of `process_id` that is NOT suspended
+    /// (Camunda 8.11 definition suspension, #2177): what an unpinned (by-id,
+    /// latest) creation — `CreateInstance` without key/version, a call activity
+    /// — resolves to. Falls back to the latest-by-id index for engines restored
+    /// from pre-retention snapshots (empty `process_versions`).
+    pub fn latest_active_process(&self, process_id: &str) -> Option<&DeployedProcess> {
+        let active = |d: &&DeployedProcess| !self.suspended_process_definitions.contains(&d.key);
+        // Fast path: the latest-by-id entry is the answer whenever it is not
+        // suspended, so ordinary creation stays an indexed lookup. Only a
+        // suspended latest pays for the scan over historical versions.
+        let latest = self.processes.get(process_id);
+        if let Some(deployed) = latest.filter(active) {
+            return Some(deployed);
+        }
+        if let Some(deployed) = self
+            .process_versions
+            .values()
+            .filter(|d| d.definition.id == process_id)
+            .filter(active)
+            .max_by_key(|d| d.version)
+        {
+            return Some(deployed);
+        }
+        self.processes.get(process_id).filter(active)
     }
 
     /// The exact deployed version of `process_id` with version number `version`,

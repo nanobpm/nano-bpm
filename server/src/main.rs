@@ -765,7 +765,7 @@ impl ServerImpl {
         };
         let link = self.peer_link(node).await?;
         match link.apply_cluster_variable(p, command).await {
-            Ok(r) if r.status == 200 => serde_json::from_value(r.body.unwrap_or_default())
+            Ok(r) if r.status == 200 => decode_peer_body(r.body.unwrap_or_default())
                 .map_err(|e| (502, format!("malformed cluster-variable reply: {e}"))),
             Ok(r) => Err((r.status, peer_detail(&r))),
             Err(e) => Err((503, e.to_string())),
@@ -5031,6 +5031,28 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
             version_tag: resource.version_tag.clone(),
         });
     }
+    // Re-emit every process version's suspension state (#2177) after the
+    // versions themselves. Both states are emitted — not only the suspended
+    // ones — so a seeded replica that still holds a stale `suspended` from
+    // before a resumption it missed converges too (the apply is idempotent).
+    //
+    // Versions never transitioned (revision 0) are skipped: the receiver's
+    // default is already "active at revision 0", and a revision-0 event can
+    // never override a newer one it holds. Emitting them anyway would put a
+    // variant OLD-binary peers cannot decode into every seed broadcast and
+    // break a mixed-binary rolling upgrade (upgrade-harness).
+    for key in seed_versions(&state.process_versions, &state.processes, |d| d.key).into_keys() {
+        if state.definition_suspension_revision(key) == 0 {
+            continue;
+        }
+        events.push(Event::ProcessDefinitionSuspensionChanged {
+            process_definition_key: key,
+            suspended: state.suspended_process_definitions.contains(&key),
+            // The seed carries the version's revision, so applying it never
+            // overrides a newer transition the target already holds (#2177).
+            revision: state.definition_suspension_revision(key),
+        });
+    }
     events
 }
 
@@ -8591,6 +8613,13 @@ impl ServerImpl {
                 b.fetch_variables.as_ref(),
                 b.request_timeout,
             ),
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
+                b,
+            ) => (
+                b.await_completion,
+                b.fetch_variables.as_ref(),
+                b.request_timeout,
+            ),
         };
         let await_completion = await_completion.unwrap_or(false);
 
@@ -8603,6 +8632,9 @@ impl ServerImpl {
                 b,
             ) => b.operation_reference,
             models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
+                b,
+            ) => b.operation_reference,
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
                 b,
             ) => b.operation_reference,
         };
@@ -8618,6 +8650,9 @@ impl ServerImpl {
             models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
                 b,
             ) => b.variables.as_ref(),
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
+                b,
+            ) => b.variables.as_ref(),
         }
         .map(from_object_map)
         .unwrap_or_default();
@@ -8629,6 +8664,9 @@ impl ServerImpl {
                 b,
             ) => (b.tags.clone(), b.business_id.clone()),
             models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
+                b,
+            ) => (b.tags.clone(), b.business_id.clone()),
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
                 b,
             ) => (b.tags.clone(), b.business_id.clone()),
         };
@@ -8651,6 +8689,18 @@ impl ServerImpl {
             models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(
                 b,
             ) => (None, Some(b.process_definition_key.0.clone()), None),
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(
+                b,
+            ) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    "Invalid data",
+                    400,
+                    nanobpmn_search::convert::version_tag_create_rejection(
+                        &b.process_definition_id,
+                        &b.process_definition_version_tag,
+                    ),
+                )));
+            }
         };
 
         // ADR-0020 Tier-1: shed if the engine's shared write path (raft-log fsync)
@@ -8687,6 +8737,9 @@ impl ServerImpl {
                     b.variables.as_ref()
                 }
                 models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(b) => {
+                    b.variables.as_ref()
+                }
+                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(b) => {
                     b.variables.as_ref()
                 }
             }
@@ -8792,6 +8845,9 @@ impl ServerImpl {
                 models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(b) => {
                     b.variables.as_ref()
                 }
+                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(b) => {
+                    b.variables.as_ref()
+                }
             }
             .and_then(|m| wire_variables(Some(m)));
             let first = if self.placement_mode.balances() {
@@ -8822,6 +8878,9 @@ impl ServerImpl {
                     b.variables.as_ref()
                 }
                 models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByKey(b) => {
+                    b.variables.as_ref()
+                }
+                models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionByVersionTag(b) => {
                     b.variables.as_ref()
                 }
             }
@@ -9589,7 +9648,16 @@ impl ServerImpl {
 
         // Optional user-task-listener result (Camunda `JobResult` for user-task
         // jobs): a denial and/or corrections. `None` for ordinary completions.
-        let task_result = task_result_from_completion(body);
+        let task_result = match task_result_from_completion(body) {
+            Ok(r) => r,
+            Err(detail) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    "Invalid data",
+                    400,
+                    detail,
+                )));
+            }
+        };
 
         // Engine parity (`EngineError::TaskListenerJobWithVariables`): a
         // task-listener result cannot carry variables. Reject at the boundary
@@ -11462,7 +11530,7 @@ impl ServerImpl {
                 .forward_get(node, crate::falcon::ReadKind::ProcessInstance, key)
                 .await;
             return Ok(match (status, body) {
-                (200, Some(b)) => match serde_json::from_value(b) {
+                (200, Some(b)) => match decode_peer_body(b) {
                     Ok(r) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(r),
                     Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Peer error", 500, e.to_string()),
@@ -14696,8 +14764,7 @@ impl ServerImpl {
                     crate::falcon::record_peer_backlog(node, backlog);
                 }
                 let jobs_val = body.get("jobs").cloned().unwrap_or(body);
-                serde_json::from_value::<Vec<models::ActivatedJobResult>>(jobs_val)
-                    .unwrap_or_default()
+                decode_peer_vec::<models::ActivatedJobResult>(jobs_val).unwrap_or_default()
             }
             _ => Vec::new(),
         }
@@ -14996,9 +15063,10 @@ impl ServerImpl {
         };
         match res {
             Ok(r) if is_ok_status(r.status) => {
-                match r.body.and_then(|b| {
-                    serde_json::from_value::<models::CreateProcessInstanceResult>(b).ok()
-                }) {
+                match r
+                    .body
+                    .and_then(|b| decode_peer_body::<models::CreateProcessInstanceResult>(b).ok())
+                {
                     Some(result) => ForwardCreateOutcome::Created(result),
                     None => ForwardCreateOutcome::Error(
                         500,
@@ -15236,7 +15304,7 @@ impl ServerImpl {
             match res {
                 Ok(r) if is_ok_status(r.status) => {
                     return match r.body.and_then(|b| {
-                        serde_json::from_value::<models::CreateProcessInstanceResult>(b).ok()
+                        decode_peer_body::<models::CreateProcessInstanceResult>(b).ok()
                     }) {
                         Some(result) => Resp::Status200_TheProcessInstanceWasCreated(result),
                         None => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
@@ -15550,7 +15618,7 @@ impl ServerImpl {
                 .forward_get(node, crate::falcon::ReadKind::Incident, key)
                 .await;
             return Ok(match (status, body) {
-                (200, Some(b)) => match serde_json::from_value(b) {
+                (200, Some(b)) => match decode_peer_body(b) {
                     Ok(r) => Resp::Status200_TheIncidentIsSuccessfullyReturned(r),
                     Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Peer error", 500, e.to_string()),
@@ -17206,9 +17274,10 @@ impl ServerImpl {
                     message_name: e.message_name,
                     partition_id: e.partition_id,
                     process_definition_id: e.process_definition_id,
-                    process_definition_key: models::ProcessDefinitionKey(
-                        e.process_definition_key.unwrap_or_default(),
-                    ),
+                    process_definition_key: e
+                        .process_definition_key
+                        .map(models::ProcessDefinitionKey)
+                        .map_or(types::Nullable::Null, types::Nullable::Present),
                     process_instance_key: models::ProcessInstanceKey(
                         e.process_instance_key.to_string(),
                     ),
@@ -17374,7 +17443,7 @@ impl ServerImpl {
                 .forward_get(node, crate::falcon::ReadKind::ElementInstance, key)
                 .await;
             return Ok(match (status, body) {
-                (200, Some(b)) => match serde_json::from_value(b) {
+                (200, Some(b)) => match decode_peer_body(b) {
                     Ok(r) => Resp::Status200_TheElementInstanceIsSuccessfullyReturned(r),
                     Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Peer error", 500, e.to_string()),
@@ -18129,7 +18198,7 @@ impl ServerImpl {
             }
         };
 
-        let assignee = body.assignee.clone().unwrap_or_default();
+        let assignee = body.assignee.clone();
         // Per the v2 contract, assignment overrides an existing assignee unless
         // the caller explicitly opts out with allowOverride = false.
         let allow_override = match &body.allow_override {
@@ -18364,7 +18433,7 @@ impl ServerImpl {
                         .forward_get(node, crate::falcon::ReadKind::UserTask, user_task_key)
                         .await;
                     return Ok(match (status, body) {
-                        (200, Some(b)) => match serde_json::from_value(b) {
+                        (200, Some(b)) => match decode_peer_body(b) {
                             Ok(r) => Resp::Status200_TheUserTaskIsSuccessfullyReturned(r),
                             Err(e) => {
                                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
@@ -18431,8 +18500,7 @@ impl ServerImpl {
                         .forward_get(node, crate::falcon::ReadKind::UserTask, user_task_key)
                         .await;
                     match (status, body) {
-                        (200, Some(b)) => match serde_json::from_value::<models::UserTaskResult>(b)
-                        {
+                        (200, Some(b)) => match decode_peer_body::<models::UserTaskResult>(b) {
                             Ok(r) => match r.form_key {
                                 types::Nullable::Present(fk) => match fk.0.parse::<u64>() {
                                     Ok(k) => Some(k),
@@ -18727,22 +18795,35 @@ impl ServerImpl {
             Some(types::Nullable::Null) => Some(Vec::new()),
             None => None,
         };
-        let to_date = |n: &Option<types::Nullable<chrono::DateTime<chrono::Utc>>>| match n {
-            Some(types::Nullable::Present(dt)) => Some(Some(dt.to_rfc3339())),
-            Some(types::Nullable::Null) => Some(None),
-            None => None,
-        };
         let to_priority = |n: &Option<types::Nullable<u8>>| match n {
             Some(types::Nullable::Present(p)) => Some(*p as i32),
             _ => None,
         };
 
+        // Dates are spec `ClearableDateTime`s: `null`/absent preserves, the
+        // empty string clears (one canonical decoder, shared with the wasm engine).
+        let dates = changeset.map(|cs| {
+            Ok::<_, String>((
+                nanobpmn_search::convert::clearable_date("dueDate", &cs.due_date)?,
+                nanobpmn_search::convert::clearable_date("followUpDate", &cs.follow_up_date)?,
+            ))
+        });
+        let (due_date, follow_up_date) = match dates.transpose() {
+            Ok(d) => d.unwrap_or_default(),
+            Err(detail) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    "Invalid data",
+                    400,
+                    detail,
+                )));
+            }
+        };
         let engine_changeset = match changeset {
             Some(cs) => nanobpmn_engine_core::UserTaskChangeset {
                 candidate_groups: to_list(&cs.candidate_groups),
                 candidate_users: to_list(&cs.candidate_users),
-                due_date: to_date(&cs.due_date),
-                follow_up_date: to_date(&cs.follow_up_date),
+                due_date,
+                follow_up_date,
                 priority: to_priority(&cs.priority),
             },
             None => nanobpmn_engine_core::UserTaskChangeset::default(),
@@ -18831,7 +18912,7 @@ impl ServerImpl {
                         .forward_get(node, crate::falcon::ReadKind::Variable, key)
                         .await;
                     return Ok(match (status, body) {
-                        (200, Some(b)) => match serde_json::from_value(b) {
+                        (200, Some(b)) => match decode_peer_body(b) {
                             Ok(r) => Resp::Status200_TheVariableIsSuccessfullyReturned(r),
                             Err(e) => {
                                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
@@ -18858,6 +18939,335 @@ impl ServerImpl {
                 )))
             }
         }
+    }
+
+    /// Applies a process-definition suspend (`suspend = true`) or resume over
+    /// the selected versions (#2177, Camunda 8.11). Runs on the deploy
+    /// partition's owner like a deployment: the
+    /// `ProcessDefinitionSuspensionChanged` events are deployment-class, so they
+    /// are journaled on partition 0 and fanned out to every other local
+    /// partition, Raft replica and peer exactly as `ProcessDeployed` is — every
+    /// partition then rejects a new instance of a suspended version. Serialized
+    /// with deployments through `deploy_pipeline`.
+    ///
+    /// Errors are `(status, detail)`: 400 for a malformed key, 404 when nothing
+    /// matches, 503 when this node does not own the deploy partition.
+    async fn apply_definition_suspension(
+        &self,
+        selection: DefinitionSelection,
+        suspend: bool,
+    ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
+        if !self.engine.topology().is_local(0) {
+            return Err((
+                503,
+                format!(
+                    "process-definition suspension must be sent to the deploy-partition owner \
+                     (node {})",
+                    self.engine.topology().owner_of(0)
+                ),
+            ));
+        }
+        // Admission (#1932): the detached owner task below is bounded by the
+        // same `deploy_owners` slots as a deployment; shed with 503 when
+        // saturated, and hold the permit through replication.
+        let Ok(owner_permit) = self.deploy_owners.clone().try_acquire_owned() else {
+            return Err((
+                503,
+                "Too many deployments are in flight; retry later".to_string(),
+            ));
+        };
+        let owner = self.clone();
+        let requested = selection.clone();
+        let task = tokio::spawn(async move {
+            let _owner_permit = owner_permit;
+            // Detached like the deploy owner (#1855): a cancelled caller must not
+            // leave partition 0 changed but the other partitions unreplicated.
+            let _serial = owner.deploy_pipeline.clone().lock_owned().await;
+            let sel = requested;
+            let applied = owner
+                .engine
+                .deploy_partition()
+                .with(move |journal: &mut Journal| {
+                    let targets = select_definition_versions(journal.engine().state(), &sel);
+                    let mut events: Vec<Event> = Vec::new();
+                    let mut outcomes = Vec::with_capacity(targets.len());
+                    let mut commits = Vec::new();
+                    // A mid-loop failure must not skip the wait/replicate/broadcast of
+                    // the versions already changed (their events are journaled on
+                    // partition 0): carry the error out alongside them.
+                    let mut failure: Option<(u16, String)> = None;
+                    for (key, version) in targets {
+                        let (evs, commit) =
+                            match journal.apply_command(Command::SetProcessDefinitionSuspension {
+                                process_definition_key: key,
+                                suspended: suspend,
+                            }) {
+                                Ok(applied) => applied,
+                                Err(e) => {
+                                    failure = Some((e.problem_kind().status(), e.to_string()));
+                                    break;
+                                }
+                            };
+                        outcomes.push(DefinitionSuspensionOutcome {
+                            process_definition_key: key,
+                            version,
+                            changed: !evs.is_empty(),
+                        });
+                        events.extend(evs.iter().cloned());
+                        commits.push(commit);
+                    }
+                    (Arc::new(events), commits, outcomes, failure)
+                })
+                .await;
+            let (events, commits, outcomes, failure) = applied;
+            for commit in commits {
+                commit.wait().await;
+            }
+            if !events.is_empty() {
+                owner.replicate_deployment(&events).await;
+                owner.install_into_raft_replicas(&events).await;
+                owner.broadcast_deployment(&events, None).await;
+            }
+            if let Some(err) = failure {
+                return Err(err);
+            }
+            Ok(outcomes)
+        });
+        let outcomes = match task.await {
+            Ok(r) => r?,
+            Err(e) => return Err((500, format!("definition suspension task failed: {e}"))),
+        };
+        if outcomes.is_empty() {
+            let what = match &selection {
+                DefinitionSelection::Key(k) => format!("key '{k}'"),
+                DefinitionSelection::Id {
+                    process_definition_id,
+                    version: Some(v),
+                    ..
+                } => format!("id '{process_definition_id}' and version {v}"),
+                DefinitionSelection::Id {
+                    process_definition_id,
+                    ..
+                } => format!("id '{process_definition_id}'"),
+            };
+            return Err((404, format!("No process definition found with {what}")));
+        }
+        Ok(outcomes)
+    }
+
+    /// The process instances `includeProcessInstances` changes (#2177): every
+    /// instance of a selected version that is in the state the transition
+    /// leaves (`ACTIVE` for a suspension, `SUSPENDED` for a resumption).
+    fn definition_suspension_instance_items(
+        &self,
+        outcomes: &[DefinitionSuspensionOutcome],
+        from: ProcessInstanceState,
+    ) -> Vec<BatchItem> {
+        let keys: std::collections::BTreeSet<String> = outcomes
+            .iter()
+            .map(|o| o.process_definition_key.to_string())
+            .collect();
+        let mut items: Vec<u64> = self
+            .store
+            .process_instances()
+            .into_iter()
+            .filter(|i| i.state == from && keys.contains(&i.process_definition_key))
+            .map(|i| i.key)
+            .collect();
+        items.sort_unstable();
+        items.into_iter().map(BatchItem::process_instance).collect()
+    }
+
+    /// `POST /v2/process-definitions/suspension` (`suspendProcessDefinitions`,
+    /// Camunda 8.11, #2177): suspends the selected version(s) so no new
+    /// instance can be created from them; with `includeProcessInstances`, a
+    /// `SUSPEND_PROCESS_INSTANCE` batch operation also suspends their ACTIVE
+    /// instances.
+    pub(crate) async fn suspend_process_definitions_impl(
+        &self,
+        body: &models::ProcessDefinitionSuspensionInstruction,
+    ) -> Result<apis::process_definition::SuspendProcessDefinitionsResponse, ()> {
+        use apis::process_definition::SuspendProcessDefinitionsResponse as Resp;
+        use models::ProcessDefinitionSuspensionInstruction as I;
+        let (selection, include) = match body {
+            I::ProcessDefinitionSuspensionInstructionByKey(b) => {
+                let Ok(key) = b.process_definition_key.0.parse::<u64>() else {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
+                        format!(
+                            "Process definition key '{}' is not a valid key.",
+                            b.process_definition_key.0
+                        ),
+                    )));
+                };
+                (DefinitionSelection::Key(key), b.include_process_instances)
+            }
+            I::ProcessDefinitionSuspensionInstructionById(b) => (
+                DefinitionSelection::Id {
+                    process_definition_id: b.process_definition_id.clone(),
+                    version: b.process_definition_version,
+                    tenant_id: b.tenant_id.clone(),
+                },
+                b.include_process_instances,
+            ),
+        };
+        let outcomes = match self.apply_definition_suspension(selection, true).await {
+            Ok(o) => o,
+            Err((404, d)) => {
+                return Ok(Resp::Status404_NoProcessDefinitionMatchesTheRequest(
+                    rejection(ProblemKind::NotFound, d),
+                ));
+            }
+            Err((503, d)) => {
+                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
+                    d,
+                )));
+            }
+            Err((_, d)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Internal error",
+                        500,
+                        d,
+                    )),
+                );
+            }
+        };
+        let batch_operation_key = if include.unwrap_or(false) {
+            let items =
+                self.definition_suspension_instance_items(&outcomes, ProcessInstanceState::Active);
+            let key = self.drive_process_instance_batch(
+                models::BatchOperationTypeEnum::SuspendProcessInstance,
+                items,
+                |server, instance| async move {
+                    match server.suspend_instance_core(instance, None).await {
+                        TransitionInstanceOutcome::Ok => Ok(()),
+                        TransitionInstanceOutcome::Conflict(d)
+                        | TransitionInstanceOutcome::NotFound(d)
+                        | TransitionInstanceOutcome::Unavailable(d)
+                        | TransitionInstanceOutcome::Internal(d) => Err(d),
+                    }
+                },
+            );
+            types::Nullable::Present(key.to_string())
+        } else {
+            types::Nullable::Null
+        };
+        let versions = outcomes
+            .iter()
+            .map(|o| {
+                models::ProcessDefinitionSuspensionVersionResult::new(
+                    models::ProcessDefinitionKey(o.process_definition_key.to_string()),
+                    o.version,
+                    if o.changed {
+                        "SUSPENDED"
+                    } else {
+                        "ALREADY_SUSPENDED"
+                    }
+                    .to_string(),
+                )
+            })
+            .collect();
+        Ok(Resp::Status200_TheSuspensionRequestWasAccepted(
+            models::ProcessDefinitionSuspensionResult::new(versions, batch_operation_key),
+        ))
+    }
+
+    /// `POST /v2/process-definitions/resumption` (`resumeProcessDefinitions`,
+    /// Camunda 8.11, #2177): resumes the selected version(s) so new instances
+    /// can be created again; with `includeProcessInstances`, a
+    /// `RESUME_PROCESS_INSTANCE` batch operation also resumes their SUSPENDED
+    /// instances.
+    pub(crate) async fn resume_process_definitions_impl(
+        &self,
+        body: &models::ProcessDefinitionResumptionInstruction,
+    ) -> Result<apis::process_definition::ResumeProcessDefinitionsResponse, ()> {
+        use apis::process_definition::ResumeProcessDefinitionsResponse as Resp;
+        use models::ProcessDefinitionResumptionInstruction as I;
+        let (selection, include) = match body {
+            I::ProcessDefinitionResumptionInstructionByKey(b) => {
+                let Ok(key) = b.process_definition_key.0.parse::<u64>() else {
+                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                        ProblemKind::InvalidArgument,
+                        format!(
+                            "Process definition key '{}' is not a valid key.",
+                            b.process_definition_key.0
+                        ),
+                    )));
+                };
+                (DefinitionSelection::Key(key), b.include_process_instances)
+            }
+            I::ProcessDefinitionResumptionInstructionById(b) => (
+                DefinitionSelection::Id {
+                    process_definition_id: b.process_definition_id.clone(),
+                    version: b.process_definition_version,
+                    tenant_id: b.tenant_id.clone(),
+                },
+                b.include_process_instances,
+            ),
+        };
+        let outcomes = match self.apply_definition_suspension(selection, false).await {
+            Ok(o) => o,
+            Err((404, d)) => {
+                return Ok(Resp::Status404_NoProcessDefinitionMatchesTheRequest(
+                    rejection(ProblemKind::NotFound, d),
+                ));
+            }
+            Err((503, d)) => {
+                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                    ProblemKind::Unavailable,
+                    d,
+                )));
+            }
+            Err((_, d)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Internal error",
+                        500,
+                        d,
+                    )),
+                );
+            }
+        };
+        let batch_operation_key = if include.unwrap_or(false) {
+            let items = self
+                .definition_suspension_instance_items(&outcomes, ProcessInstanceState::Suspended);
+            let key = self.drive_process_instance_batch(
+                models::BatchOperationTypeEnum::ResumeProcessInstance,
+                items,
+                |server, instance| async move {
+                    match server.resume_instance_core(instance, None).await {
+                        TransitionInstanceOutcome::Ok => Ok(()),
+                        TransitionInstanceOutcome::Conflict(d)
+                        | TransitionInstanceOutcome::NotFound(d)
+                        | TransitionInstanceOutcome::Unavailable(d)
+                        | TransitionInstanceOutcome::Internal(d) => Err(d),
+                    }
+                },
+            );
+            types::Nullable::Present(key.to_string())
+        } else {
+            types::Nullable::Null
+        };
+        let versions = outcomes
+            .iter()
+            .map(|o| {
+                models::ProcessDefinitionResumptionVersionResult::new(
+                    models::ProcessDefinitionKey(o.process_definition_key.to_string()),
+                    o.version,
+                    if o.changed {
+                        "RESUMED"
+                    } else {
+                        "ALREADY_RESUMED"
+                    }
+                    .to_string(),
+                )
+            })
+            .collect();
+        Ok(Resp::Status200_TheResumptionRequestWasAccepted(
+            models::ProcessDefinitionResumptionResult::new(versions, batch_operation_key),
+        ))
     }
 
     /// Searches deployed process definitions. Every deployed version of each
@@ -26543,17 +26953,9 @@ impl ServerImpl {
     /// matched by the request filter and resolve each one (#1863).
     async fn resolve_incidents_batch_operation_impl(
         &self,
-        body: &Option<models::ProcessInstanceIncidentResolutionBatchOperationRequest>,
+        req: &models::ProcessInstanceIncidentResolutionBatchOperationRequest,
     ) -> Result<apis::process_instance::ResolveIncidentsBatchOperationResponse, ()> {
         use apis::process_instance::ResolveIncidentsBatchOperationResponse as Resp;
-        let Some(req) = body.as_ref() else {
-            return Ok(Resp::Status400_TheProcessInstanceBatchOperationFailed(
-                rejection(
-                    ProblemKind::InvalidArgument,
-                    "A process instance filter is required.".to_string(),
-                ),
-            ));
-        };
         let op_type = models::BatchOperationTypeEnum::ResolveIncident;
         // Incident resolution honours the call-activity hierarchy filters; `state`
         // is ignored/overridden to ACTIVE by the matcher (spec §416-418).
@@ -27450,6 +27852,8 @@ fn decision_instance_result(
             .parse()
             .unwrap_or(models::DecisionInstanceStateEnum::Unknown),
         tenant_id: row.tenant_id.clone(),
+        // Nano has no storage ordinals (8.11); `null` per the spec.
+        storage_ordinal: types::Nullable::Null,
     }
 }
 
@@ -27479,6 +27883,7 @@ fn decision_instance_get_result(
         root_process_instance_key,
         state,
         tenant_id,
+        storage_ordinal,
     } = decision_instance_result(row);
     models::DecisionInstanceGetQueryResult {
         business_id,
@@ -27499,6 +27904,7 @@ fn decision_instance_get_result(
         root_process_instance_key,
         state,
         tenant_id,
+        storage_ordinal,
         evaluated_inputs: decision_instance_inputs(&row.inputs_json),
         matched_rules: decision_instance_rules(&row.rules_json),
     }
@@ -27538,13 +27944,72 @@ fn process_definition_result(
 }
 
 /// The `ProcessDefinitionStateEnum` values the spec admits on the filter.
-const PROCESS_DEFINITION_STATES: [&str; 3] = ["ACTIVE", "DRAINING", "DELETED"];
+const PROCESS_DEFINITION_STATES: [&str; 4] = ["ACTIVE", "SUSPENDED", "DRAINING", "DELETED"];
 
 /// A definition's lifecycle state: the single source for both the result's
-/// `state` and the search `state` filter. Nano has no process-definition
-/// deletion, so no definition is ever `DRAINING` or `DELETED`.
-fn process_definition_state(_deployed: &readstore::ProcessDefinitionRow) -> &'static str {
-    PROCESS_DEFINITION_STATES[0]
+/// `state` and the search `state` filter. A suspended version (#2177) is
+/// `SUSPENDED`, so the `ACTIVE` filter excludes it. Nano has no
+/// process-definition deletion, so no definition is ever `DRAINING` or
+/// `DELETED`.
+fn process_definition_state(deployed: &readstore::ProcessDefinitionRow) -> &'static str {
+    if deployed.suspended {
+        PROCESS_DEFINITION_STATES[1]
+    } else {
+        PROCESS_DEFINITION_STATES[0]
+    }
+}
+
+/// Which process-definition versions a suspend/resume request (#2177)
+/// selects: one version by key, or by BPMN id (every version, or one).
+#[derive(Clone, Debug)]
+enum DefinitionSelection {
+    Key(u64),
+    Id {
+        process_definition_id: String,
+        version: Option<u32>,
+        tenant_id: Option<String>,
+    },
+}
+
+/// One selected version and whether the request changed its suspension
+/// state (`false` = it was already in the requested state).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct DefinitionSuspensionOutcome {
+    process_definition_key: u64,
+    version: i32,
+    changed: bool,
+}
+
+/// Resolves a [`DefinitionSelection`] against the deploy partition's
+/// definition registry, key-ordered. Empty when nothing matches.
+fn select_definition_versions(
+    state: &nanobpmn_engine_core::State,
+    selection: &DefinitionSelection,
+) -> Vec<(u64, i32)> {
+    let versions = seed_versions(&state.process_versions, &state.processes, |d| d.key);
+    match selection {
+        DefinitionSelection::Key(key) => versions
+            .get(key)
+            .map(|d| vec![(d.key, d.version)])
+            .unwrap_or_default(),
+        DefinitionSelection::Id {
+            process_definition_id,
+            version,
+            tenant_id,
+        } => {
+            // Nano serves the single default tenant: any other tenant holds no
+            // definitions.
+            if tenant_id.as_deref().is_some_and(|t| t != "<default>") {
+                return Vec::new();
+            }
+            versions
+                .values()
+                .filter(|d| d.definition.id == *process_definition_id)
+                .filter(|d| version.is_none_or(|v| i64::from(v) == i64::from(d.version)))
+                .map(|d| (d.key, d.version))
+                .collect()
+        }
+    }
 }
 
 /// The byte length beyond which a variable value is truncated in search results
@@ -27694,7 +28159,7 @@ fn element_instance_result(
     let root_process_instance_key = roots.root_process_instance_key(row.instance_key);
 
     models::ElementInstanceResult::new(
-        row.process_definition_id.clone(),
+        types::Nullable::Present(row.process_definition_id.clone()),
         start_date,
         end_date,
         row.element_id.clone(),
@@ -27708,7 +28173,9 @@ fn element_instance_result(
         types::Nullable::Present(models::ProcessInstanceKey(
             root_process_instance_key.to_string(),
         )),
-        models::ProcessDefinitionKey(row.process_definition_key.clone()),
+        types::Nullable::Present(models::ProcessDefinitionKey(
+            row.process_definition_key.clone(),
+        )),
         incident_key,
     )
 }
@@ -28238,9 +28705,13 @@ fn job_search_result(
         job_key: models::JobKey(job.key.to_string()),
         kind: job_kind_enum,
         listener_event_type: job_listener_event_type_enum,
-        process_definition_id,
-        process_definition_key: models::ProcessDefinitionKey(process_definition_key),
+        process_definition_id: types::Nullable::Present(process_definition_id),
+        process_definition_key: types::Nullable::Present(models::ProcessDefinitionKey(
+            process_definition_key,
+        )),
         process_instance_key: models::ProcessInstanceKey(job.instance_key.to_string()),
+        // Nano has no storage ordinals (8.11); `null` per the spec.
+        storage_ordinal: types::Nullable::Null,
         root_process_instance_key,
         business_id,
         retries: job.retries,
@@ -28746,11 +29217,13 @@ fn reject_task_result_with_variables(
 /// it. See [`user_task_corrections_from_model`] for the field-by-field mapping.
 fn task_result_from_completion(
     body: &Option<models::JobCompletionRequest>,
-) -> Option<TaskListenerJobResult> {
-    let result = body.as_ref()?.result.as_ref()?;
+) -> Result<Option<TaskListenerJobResult>, String> {
+    let Some(result) = body.as_ref().and_then(|b| b.result.as_ref()) else {
+        return Ok(None);
+    };
     let user = match result {
         models::JobResult::JobResultUserTask(u) => u,
-        models::JobResult::JobResultAdHocSubProcess(_) => return None,
+        models::JobResult::JobResultAdHocSubProcess(_) => return Ok(None),
     };
 
     let denied = match &user.denied {
@@ -28771,7 +29244,7 @@ fn task_result_from_completion(
     };
 
     let corrections = match &user.corrections {
-        Some(types::Nullable::Present(c)) => user_task_corrections_from_model(c),
+        Some(types::Nullable::Present(c)) => user_task_corrections_from_model(c)?,
         _ => UserTaskCorrections::default(),
     };
 
@@ -28782,9 +29255,9 @@ fn task_result_from_completion(
     };
     // An all-default result is an ordinary completion; keep it on the fast path.
     if mapped.is_empty() {
-        None
+        Ok(None)
     } else {
-        Some(mapped)
+        Ok(Some(mapped))
     }
 }
 
@@ -28793,7 +29266,9 @@ fn task_result_from_completion(
 /// value *or* an omitted field preserves the persisted attribute (uncorrected,
 /// `None`); an attribute is *cleared* by providing an empty String (assignee,
 /// dates) or an empty list (candidate collections).
-fn user_task_corrections_from_model(c: &models::JobResultCorrections) -> UserTaskCorrections {
+fn user_task_corrections_from_model(
+    c: &models::JobResultCorrections,
+) -> Result<UserTaskCorrections, String> {
     fn opt_string(field: &Option<types::Nullable<String>>) -> Option<String> {
         match field {
             Some(types::Nullable::Present(s)) => Some(s.clone()),
@@ -28808,25 +29283,25 @@ fn user_task_corrections_from_model(c: &models::JobResultCorrections) -> UserTas
             Some(types::Nullable::Null) | None => None,
         }
     }
-    fn opt_date(field: &Option<types::Nullable<chrono::DateTime<chrono::Utc>>>) -> Option<String> {
-        match field {
-            Some(types::Nullable::Present(dt)) => Some(dt.to_rfc3339()),
-            // `null` (and absent) preserve the value; clearing is an empty String.
-            Some(types::Nullable::Null) | None => None,
-        }
-    }
+    // `null` (and absent) preserve the value; the empty String clears it
+    // (the engine's corrections encode a clear as `Some("")`).
+    let opt_date = |name: &str,
+                    field: &Option<types::Nullable<models::ClearableDateTime>>|
+     -> Result<Option<String>, String> {
+        Ok(nanobpmn_search::convert::clearable_date(name, field)?.map(Option::unwrap_or_default))
+    };
     let priority = match &c.priority {
         Some(types::Nullable::Present(p)) => Some(i32::from(*p)),
         _ => None,
     };
-    UserTaskCorrections {
+    Ok(UserTaskCorrections {
         assignee: opt_string(&c.assignee),
         candidate_groups: opt_list(&c.candidate_groups),
         candidate_users: opt_list(&c.candidate_users),
-        due_date: opt_date(&c.due_date),
-        follow_up_date: opt_date(&c.follow_up_date),
+        due_date: opt_date("dueDate", &c.due_date)?,
+        follow_up_date: opt_date("followUpDate", &c.follow_up_date)?,
         priority,
-    }
+    })
 }
 
 fn from_object_map(
@@ -28852,6 +29327,50 @@ fn wire_variables(
 /// by-key handlers reply `204`; both mean the command applied.
 fn is_ok_status(status: u16) -> bool {
     status == 200 || status == 204
+}
+
+/// Decodes a peer's response body into a typed REST model, tolerating fields
+/// the peer's build predates. During a rolling upgrade a peer on the previous
+/// release answers with the shape of ITS spec: a field this build's spec has
+/// since made required (e.g. the nullable `storageOrdinal`, Camunda 8.11) is
+/// simply absent, and a strict decode turned every forwarded read into a 500
+/// (#2177 upgrade harness). An absent top-level field is read as `null` — the
+/// "unknown" the old peer could not report. A non-nullable field still fails to
+/// decode (null is rejected), so this never invents a value. Every peer-body
+/// decode goes through here so the tolerance cannot drift between sites.
+fn decode_peer_body<T: serde::de::DeserializeOwned>(
+    mut body: serde_json::Value,
+) -> Result<T, serde_json::Error> {
+    // Bounded: each pass fills one previously-absent field, or stops.
+    for _ in 0..64 {
+        match serde_json::from_value::<T>(body.clone()) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                let msg = e.to_string();
+                let missing = msg
+                    .strip_prefix("missing field `")
+                    .and_then(|rest| rest.split_once('`'))
+                    .map(|(name, _)| name.to_string());
+                match (missing, body.as_object_mut()) {
+                    (Some(name), Some(obj)) if !obj.contains_key(&name) => {
+                        obj.insert(name, serde_json::Value::Null);
+                    }
+                    _ => return Err(e),
+                }
+            }
+        }
+    }
+    serde_json::from_value::<T>(body)
+}
+
+/// [`decode_peer_body`] over a JSON array of peer results (element-wise).
+fn decode_peer_vec<T: serde::de::DeserializeOwned>(
+    body: serde_json::Value,
+) -> Result<Vec<T>, serde_json::Error> {
+    match body {
+        serde_json::Value::Array(items) => items.into_iter().map(decode_peer_body).collect(),
+        other => serde_json::from_value(other),
+    }
 }
 
 /// Extracts a human-readable detail from a peer's error `CommandResult` body
@@ -34860,6 +35379,47 @@ mod clustered_startup_tests {
         assert!(drg_pos < dec_pos, "DRG must precede its decision");
     }
 
+    /// Mixed-binary rolling upgrade (#2177): the deployment seed broadcast
+    /// reaches OLD-binary peers that cannot decode
+    /// `ProcessDefinitionSuspensionChanged`, so a seed for definitions that
+    /// were never suspended/resumed (revision 0 — nothing to converge, and a
+    /// revision-0 event can never override a receiver) must not carry one.
+    #[tokio::test]
+    async fn deployment_seed_omits_suspension_events_for_never_transitioned_versions() {
+        let node0 = clustered_node(0);
+        let process = ProcessBuilder::new("plain-proc")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("valid process");
+        let state = node0
+            .engine
+            .deploy_partition()
+            .with(move |journal| {
+                journal
+                    .apply_command(Command::DeployResources(vec![process]))
+                    .expect("deploy process")
+                    .1
+                    .blocking_wait();
+                journal.state().clone()
+            })
+            .await;
+        let events = deployment_replication_events_from_state(&state);
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::ProcessDeployed { .. })),
+            "process seeded"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. })),
+            "a never-suspended seed must stay decodable by old-binary peers"
+        );
+    }
+
     /// #1467 finding F1 (reworked in #1338): every journal SHARES one spill
     /// store, so a sweep built from only ONE partition's live set scans the
     /// whole store and deletes the OTHER partition's live rows. The GC must run
@@ -37729,6 +38289,251 @@ mod clustered_startup_tests {
         assert!(matches!(
             search("BOGUS").await,
             Resp::Status400_TheProvidedDataIsNotValid(_)
+        ));
+    }
+
+    /// `POST /v2/process-definitions/suspension` and `/resumption` (#2177):
+    /// suspend by key reports `SUSPENDED`, a repeat `ALREADY_SUSPENDED`; the
+    /// suspended version is `SUSPENDED` in search (excluded by `ACTIVE`) and
+    /// rejects new instances; `includeProcessInstances` suspends running
+    /// instances through a batch operation; resume by id reverses all of it;
+    /// an unknown definition is a 404.
+    #[tokio::test]
+    async fn process_definition_suspension_and_resumption() {
+        use apis::process_definition::ResumeProcessDefinitionsResponse as Resume;
+        use apis::process_definition::SearchProcessDefinitionsResponse as Search;
+        use apis::process_definition::SuspendProcessDefinitionsResponse as Suspend;
+        let server = ServerImpl::default();
+        let proc = ProcessBuilder::new("susp")
+            .start_event("s")
+            .service_task("t", "susp-work")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .expect("valid process");
+        let mut names = std::collections::HashMap::new();
+        names.insert("susp".to_string(), "susp.bpmn".to_string());
+        server
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy succeeds");
+        let create_body =
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
+                models::ProcessInstanceCreationInstructionById::new("susp".to_string()),
+            );
+        let created = match server.create_process_instance_impl(&create_body).await {
+            Ok(apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(r)) => r,
+            other => panic!("expected 200 create, got {other:?}"),
+        };
+        let def_key = created.process_definition_key.0.clone();
+        let instance_key: u64 = created.process_instance_key.0.parse().expect("key");
+        // Wait for the read model to project the definition and the instance.
+        let mut projected = false;
+        for _ in 0..400 {
+            if server
+                .store
+                .process_definitions()
+                .iter()
+                .any(|d| d.process_id == "susp")
+                && server
+                    .store
+                    .process_instances()
+                    .iter()
+                    .any(|i| i.key == instance_key)
+            {
+                projected = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(projected, "definition and instance are projected");
+
+        let suspend = |include: bool| {
+            let server = &server;
+            let key = def_key.clone();
+            async move {
+                let mut b = models::ProcessDefinitionSuspensionInstructionByKey::new(
+                    models::ProcessDefinitionKey(key),
+                );
+                b.include_process_instances = Some(include);
+                server
+                    .suspend_process_definitions_impl(
+                        &models::ProcessDefinitionSuspensionInstruction::ProcessDefinitionSuspensionInstructionByKey(b),
+                    )
+                    .await
+                    .unwrap()
+            }
+        };
+        let state_of = |server: &ServerImpl, state: &str| {
+            let state = state.to_string();
+            let server = server.clone();
+            async move {
+                match server
+                    .search_process_definitions_impl(&Some(models::ProcessDefinitionSearchQuery {
+                        page: None,
+                        sort: None,
+                        filter: Some(models::ProcessDefinitionFilter {
+                            state: Some(state),
+                            process_definition_id: Some(models::StringFilterProperty::String(
+                                "susp".to_string(),
+                            )),
+                            ..models::ProcessDefinitionFilter::new()
+                        }),
+                    }))
+                    .await
+                    .unwrap()
+                {
+                    Search::Status200_TheProcessDefinitionSearchResult(r) => r.items.len(),
+                    other => panic!("expected 200, got {other:?}"),
+                }
+            }
+        };
+
+        // Suspend by key, with the running instances.
+        let r = match suspend(true).await {
+            Suspend::Status200_TheSuspensionRequestWasAccepted(r) => r,
+            other => panic!("expected 200 suspension, got {other:?}"),
+        };
+        assert_eq!(r.process_definitions.len(), 1);
+        assert_eq!(r.process_definitions[0].process_definition_key.0, def_key);
+        assert_eq!(r.process_definitions[0].process_definition_version, 1);
+        assert_eq!(r.process_definitions[0].outcome, "SUSPENDED");
+        assert!(matches!(r.batch_operation_key, types::Nullable::Present(_)));
+
+        // Creation is rejected while suspended.
+        assert!(!matches!(
+            server.create_process_instance_impl(&create_body).await,
+            Ok(apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(_))
+        ));
+        // The running instance is suspended by the batch.
+        let mut suspended = false;
+        for _ in 0..400 {
+            if server
+                .store
+                .process_instances()
+                .iter()
+                .any(|i| i.key == instance_key && i.state == ProcessInstanceState::Suspended)
+            {
+                suspended = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            suspended,
+            "includeProcessInstances suspends the running instance"
+        );
+
+        // Search reports SUSPENDED and ACTIVE excludes it.
+        let mut searched = false;
+        for _ in 0..400 {
+            if state_of(&server, "SUSPENDED").await == 1 {
+                searched = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(searched, "the suspended version is SUSPENDED in search");
+        assert_eq!(state_of(&server, "ACTIVE").await, 0);
+
+        // Repeat: ALREADY_SUSPENDED, no batch without includeProcessInstances.
+        let r = match suspend(false).await {
+            Suspend::Status200_TheSuspensionRequestWasAccepted(r) => r,
+            other => panic!("expected 200 suspension, got {other:?}"),
+        };
+        assert_eq!(r.process_definitions[0].outcome, "ALREADY_SUSPENDED");
+        assert!(matches!(r.batch_operation_key, types::Nullable::Null));
+
+        // Resume by id (all versions), with the instances.
+        let mut by_id = models::ProcessDefinitionResumptionInstructionById::new("susp".to_string());
+        by_id.include_process_instances = Some(true);
+        let resume_body =
+            models::ProcessDefinitionResumptionInstruction::ProcessDefinitionResumptionInstructionById(by_id);
+        let r = match server
+            .resume_process_definitions_impl(&resume_body)
+            .await
+            .unwrap()
+        {
+            Resume::Status200_TheResumptionRequestWasAccepted(r) => r,
+            other => panic!("expected 200 resumption, got {other:?}"),
+        };
+        assert_eq!(r.process_definitions.len(), 1);
+        assert_eq!(r.process_definitions[0].outcome, "RESUMED");
+        assert!(matches!(r.batch_operation_key, types::Nullable::Present(_)));
+        assert!(matches!(
+            server.create_process_instance_impl(&create_body).await,
+            Ok(apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(_))
+        ));
+        let mut resumed = false;
+        for _ in 0..400 {
+            if server
+                .store
+                .process_instances()
+                .iter()
+                .any(|i| i.key == instance_key && i.state == ProcessInstanceState::Active)
+            {
+                resumed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            resumed,
+            "includeProcessInstances resumes the suspended instance"
+        );
+        // Repeat resume: ALREADY_RESUMED.
+        let r = match server
+            .resume_process_definitions_impl(&resume_body)
+            .await
+            .unwrap()
+        {
+            Resume::Status200_TheResumptionRequestWasAccepted(r) => r,
+            other => panic!("expected 200 resumption, got {other:?}"),
+        };
+        assert_eq!(r.process_definitions[0].outcome, "ALREADY_RESUMED");
+
+        // Unknown definition: 404 (by key and by id), malformed key: 400.
+        let unknown = models::ProcessDefinitionSuspensionInstruction::ProcessDefinitionSuspensionInstructionByKey(
+            models::ProcessDefinitionSuspensionInstructionByKey::new(models::ProcessDefinitionKey(
+                "999999".to_string(),
+            )),
+        );
+        assert!(matches!(
+            server
+                .suspend_process_definitions_impl(&unknown)
+                .await
+                .unwrap(),
+            Suspend::Status404_NoProcessDefinitionMatchesTheRequest(_)
+        ));
+        let unknown_id =
+            models::ProcessDefinitionResumptionInstruction::ProcessDefinitionResumptionInstructionById(
+                models::ProcessDefinitionResumptionInstructionById::new("nope".to_string()),
+            );
+        assert!(matches!(
+            server
+                .resume_process_definitions_impl(&unknown_id)
+                .await
+                .unwrap(),
+            Resume::Status404_NoProcessDefinitionMatchesTheRequest(_)
+        ));
+        let malformed = models::ProcessDefinitionSuspensionInstruction::ProcessDefinitionSuspensionInstructionByKey(
+            models::ProcessDefinitionSuspensionInstructionByKey::new(models::ProcessDefinitionKey(
+                "abc".to_string(),
+            )),
+        );
+        assert!(matches!(
+            server
+                .suspend_process_definitions_impl(&malformed)
+                .await
+                .unwrap(),
+            Suspend::Status400_TheProvidedDataIsNotValid(_)
         ));
     }
 
@@ -41372,7 +42177,10 @@ mod clustered_startup_tests {
         let items = search(None).await;
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].process_definition_id, "waiter");
-        assert_eq!(items[0].process_definition_key.0, source_key);
+        assert_eq!(
+            items[0].process_definition_key,
+            types::Nullable::Present(models::ProcessDefinitionKey(source_key.clone()))
+        );
         let by_source = search(Some(models::CorrelatedMessageSubscriptionFilter {
             process_definition_id: Some(models::StringFilterProperty::String("waiter".to_string())),
             ..models::CorrelatedMessageSubscriptionFilter::new()
@@ -44981,7 +45789,7 @@ mod clustered_startup_tests {
             user_task_key: task_key.to_string(),
         };
         let body = models::UserTaskAssignmentRequest {
-            assignee: Some("alice".into()),
+            assignee: "alice".into(),
             allow_override: None,
             action: None,
         };
@@ -44994,7 +45802,7 @@ mod clustered_startup_tests {
         // The assign really mutated node 0's state: re-assigning with
         // allowOverride=false is now rejected as already-assigned (409).
         let body_no_override = models::UserTaskAssignmentRequest {
-            assignee: Some("bob".into()),
+            assignee: "bob".into(),
             allow_override: Some(types::Nullable::Present(false)),
             action: None,
         };
@@ -45066,7 +45874,7 @@ mod clustered_startup_tests {
         // applies locally and hits the engaged pause -> 503. The adapter must map
         // that typed 503 verbatim instead of collapsing it to (500, None).
         let assign_body = serde_json::to_value(models::UserTaskAssignmentRequest {
-            assignee: Some("alice".into()),
+            assignee: "alice".into(),
             allow_override: None,
             action: None,
         })
@@ -54589,6 +55397,35 @@ mod subscription_placement_tests {
             .expect("deploy after drain");
     }
 
+    /// #2177: definition suspension runs in a detached owner task like a
+    /// deploy, so it takes the same `deploy_owners` permit: when the owner
+    /// slots are saturated it is shed with 503 without spawning anything,
+    /// and the permit is returned once it completes.
+    #[tokio::test]
+    async fn definition_suspension_is_bounded_by_deploy_owner_permits() {
+        let mut server = single_node_multi_partition();
+        server.deploy_owners = Arc::new(tokio::sync::Semaphore::new(1));
+        let held = server
+            .deploy_owners
+            .clone()
+            .try_acquire_owned()
+            .expect("one permit");
+        let err = server
+            .apply_definition_suspension(DefinitionSelection::Key(1), true)
+            .await
+            .expect_err("saturated owners must shed");
+        assert_eq!(err.0, 503);
+        assert_eq!(server.deploy_owners.available_permits(), 0);
+        drop(held);
+        // Unsaturated: admitted (404 for an unknown key), permit returned.
+        let err = server
+            .apply_definition_suspension(DefinitionSelection::Key(1), true)
+            .await
+            .expect_err("unknown key");
+        assert_eq!(err.0, 404);
+        assert_eq!(server.deploy_owners.available_permits(), 1);
+    }
+
     /// Signed timeout updates use canonical job lookup and validation; zero is
     /// a valid duration, not a transport-specific error masking an unknown job.
     #[tokio::test]
@@ -55445,7 +56282,7 @@ mod subscription_placement_tests {
         resolve_req.operation_reference = Some(RESOLVE_REF);
         let apis::process_instance::ResolveIncidentsBatchOperationResponse::Status200_TheBatchOperationRequestWasCreated(created) =
             server
-                .resolve_incidents_batch_operation_impl(&Some(resolve_req))
+                .resolve_incidents_batch_operation_impl(&resolve_req)
                 .await
                 .expect("resolve batch")
         else {
@@ -60018,6 +60855,65 @@ mod adhoc_result_mapping_tests {
     }
 }
 
+/// #2177 upgrade harness: a previous-release peer answers forwarded reads in
+/// the shape of ITS spec, without fields this build's spec has since made
+/// required (the nullable `storageOrdinal`). Peer-body decoding must accept
+/// that shape (absent → null) and must still reject a missing non-nullable field.
+#[cfg(test)]
+mod peer_body_decode_tests {
+    use super::*;
+
+    /// A `ProcessInstanceResult` exactly as a pre-8.11-spec peer serializes it.
+    fn old_peer_process_instance() -> serde_json::Value {
+        serde_json::json!({
+            "processDefinitionId": "demo",
+            "processDefinitionName": null,
+            "processDefinitionVersion": 1,
+            "processDefinitionVersionTag": null,
+            "startDate": "2026-12-01T00:00:00Z",
+            "endDate": null,
+            "state": "ACTIVE",
+            "suspendedDate": null,
+            "hasIncident": false,
+            "tenantId": "<default>",
+            "processInstanceKey": "2251799813685249",
+            "processDefinitionKey": "1",
+            "parentProcessInstanceKey": null,
+            "parentElementInstanceKey": null,
+            "rootProcessInstanceKey": null,
+            "tags": [],
+            "businessId": null
+        })
+    }
+
+    #[test]
+    fn old_peer_body_without_a_newly_required_nullable_field_decodes() {
+        // The strict decode is what turned forwarded reads into 500s.
+        assert!(
+            serde_json::from_value::<models::ProcessInstanceResult>(old_peer_process_instance())
+                .is_err()
+        );
+        let r: models::ProcessInstanceResult =
+            decode_peer_body(old_peer_process_instance()).expect("old peer shape decodes");
+        assert!(matches!(r.storage_ordinal, types::Nullable::Null));
+        let v: Vec<models::ProcessInstanceResult> =
+            decode_peer_vec(serde_json::Value::Array(vec![
+                old_peer_process_instance(),
+                old_peer_process_instance(),
+            ]))
+            .expect("old peer array decodes");
+        assert_eq!(v.len(), 2);
+    }
+
+    #[test]
+    fn a_missing_non_nullable_field_is_still_rejected() {
+        let mut body = old_peer_process_instance();
+        body.as_object_mut()
+            .map(|o| o.remove("processDefinitionId"));
+        assert!(decode_peer_body::<models::ProcessInstanceResult>(body).is_err());
+    }
+}
+
 #[cfg(test)]
 mod task_result_mapping_tests {
     use super::*;
@@ -60026,7 +60922,7 @@ mod task_result_mapping_tests {
     /// so the fast path builds a plain `complete_job_with` command.
     #[test]
     fn plain_and_adhoc_completions_have_no_task_result() {
-        assert!(task_result_from_completion(&None).is_none());
+        assert!(task_result_from_completion(&None).unwrap().is_none());
         let body = models::JobCompletionRequest {
             business_id: None,
             job_lease_token: None,
@@ -60034,7 +60930,7 @@ mod task_result_mapping_tests {
             variables: None,
             result: None,
         };
-        assert!(task_result_from_completion(&Some(body)).is_none());
+        assert!(task_result_from_completion(&Some(body)).unwrap().is_none());
 
         let adhoc = models::JobResultAdHocSubProcess {
             activate_elements: None,
@@ -60049,7 +60945,7 @@ mod task_result_mapping_tests {
             variables: None,
             result: Some(models::JobResult::JobResultAdHocSubProcess(adhoc)),
         };
-        assert!(task_result_from_completion(&Some(body)).is_none());
+        assert!(task_result_from_completion(&Some(body)).unwrap().is_none());
     }
 
     /// A user-task result that neither denies nor corrects is an ordinary
@@ -60065,7 +60961,7 @@ mod task_result_mapping_tests {
                 models::JobResultUserTask::new(),
             )),
         };
-        assert!(task_result_from_completion(&Some(body)).is_none());
+        assert!(task_result_from_completion(&Some(body)).unwrap().is_none());
     }
 
     /// #592 follow-up #3: a user-task-listener denial must be carried to the
@@ -60085,7 +60981,9 @@ mod task_result_mapping_tests {
             variables: None,
             result: Some(models::JobResult::JobResultUserTask(user)),
         };
-        let mapped = task_result_from_completion(&Some(body)).expect("task result");
+        let mapped = task_result_from_completion(&Some(body))
+            .unwrap()
+            .expect("task result");
         assert!(mapped.denied);
         assert_eq!(mapped.denied_reason.as_deref(), Some("needs manager"));
         assert!(mapped.corrections.is_empty());
@@ -60110,7 +61008,7 @@ mod task_result_mapping_tests {
             variables: None,
             result: Some(models::JobResult::JobResultUserTask(user)),
         };
-        assert!(task_result_from_completion(&Some(body)).is_none());
+        assert!(task_result_from_completion(&Some(body)).unwrap().is_none());
 
         // Explicit denied = false with a reason behaves the same way.
         let user = models::JobResultUserTask {
@@ -60126,10 +61024,53 @@ mod task_result_mapping_tests {
             variables: None,
             result: Some(models::JobResult::JobResultUserTask(user)),
         };
-        assert!(task_result_from_completion(&Some(body)).is_none());
+        assert!(task_result_from_completion(&Some(body)).unwrap().is_none());
     }
 
     /// User-task corrections map field-for-field onto the engine's
+    /// 8.11 create-by-version-tag must decode as its own variant, never as
+    /// by-id: the generated untagged enum would otherwise drop the tag and
+    /// silently start the latest version (the schema's `not` is not generated).
+    #[test]
+    fn create_instruction_with_version_tag_decodes_as_by_version_tag() {
+        use models::ProcessInstanceCreationInstruction as I;
+        let tagged: I = serde_json::from_str(
+            r#"{"processDefinitionId":"p","processDefinitionVersionTag":"v1"}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(&tagged, I::ProcessInstanceCreationInstructionByVersionTag(b)
+                if b.process_definition_version_tag == "v1"),
+            "got {tagged:?}"
+        );
+        let by_id: I = serde_json::from_str(r#"{"processDefinitionId":"p"}"#).unwrap();
+        assert!(matches!(
+            by_id,
+            I::ProcessInstanceCreationInstructionById(_)
+        ));
+        let by_key: I = serde_json::from_str(r#"{"processDefinitionKey":"1"}"#).unwrap();
+        assert!(matches!(
+            by_key,
+            I::ProcessInstanceCreationInstructionByKey(_)
+        ));
+        // A present tag must be a string and never accompanies a key: a null,
+        // numeric, boolean or object tag must not fall back to by-id / by-key
+        // and start the latest active version.
+        for body in [
+            r#"{"processDefinitionId":"p","processDefinitionVersionTag":null}"#,
+            r#"{"processDefinitionId":"p","processDefinitionVersionTag":7}"#,
+            r#"{"processDefinitionId":"p","processDefinitionVersionTag":true}"#,
+            r#"{"processDefinitionId":"p","processDefinitionVersionTag":{}}"#,
+            r#"{"processDefinitionKey":"1","processDefinitionVersionTag":null}"#,
+            r#"{"processDefinitionKey":"1","processDefinitionVersionTag":"v1"}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<I>(body).is_err(),
+                "{body} must be rejected"
+            );
+        }
+    }
+
     /// `UserTaskCorrections`, honouring the OpenAPI contract
     /// (`spec/jobs.yaml` `JobResultCorrections`): a JSON `null` (or omitted)
     /// field *preserves* the persisted value (`None`, uncorrected), while an
@@ -60144,7 +61085,7 @@ mod task_result_mapping_tests {
             due_date: Some(types::Nullable::Null),
             // present (epoch) date -> corrected to that value.
             follow_up_date: Some(types::Nullable::Present(
-                chrono::Utc.timestamp_opt(0, 0).unwrap(),
+                models::ClearableDateTime::DateTimeUtc(chrono::Utc.timestamp_opt(0, 0).unwrap()),
             )),
             candidate_users: Some(types::Nullable::Present(vec!["u1".to_string()])),
             // empty list clears the candidate groups.
@@ -60164,7 +61105,9 @@ mod task_result_mapping_tests {
             variables: None,
             result: Some(models::JobResult::JobResultUserTask(user)),
         };
-        let mapped = task_result_from_completion(&Some(body)).expect("task result");
+        let mapped = task_result_from_completion(&Some(body))
+            .unwrap()
+            .expect("task result");
         assert!(!mapped.denied);
         let c = &mapped.corrections;
         assert_eq!(c.assignee.as_deref(), Some("alice"));
@@ -60206,7 +61149,7 @@ mod task_result_mapping_tests {
             result: Some(models::JobResult::JobResultUserTask(user)),
         };
         // All-null corrections correct nothing -> ordinary completion (fast path).
-        assert!(task_result_from_completion(&Some(body)).is_none());
+        assert!(task_result_from_completion(&Some(body)).unwrap().is_none());
     }
 
     /// #592 follow-up: a user-task-listener result completed *with* variables is
@@ -61422,26 +62365,18 @@ mod batch_operation_tests {
     }
 
     #[tokio::test]
-    async fn incident_resolution_requires_a_filter_and_mints_the_right_type() {
+    async fn incident_resolution_mints_the_right_type() {
         use apis::process_instance::ResolveIncidentsBatchOperationResponse as Resp;
 
         let server = ServerImpl::default();
 
-        // A missing body is invalid input → 400, never a 500.
-        assert!(matches!(
-            server
-                .resolve_incidents_batch_operation_impl(&None)
-                .await
-                .unwrap(),
-            Resp::Status400_TheProcessInstanceBatchOperationFailed(_)
-        ));
-
-        // A present filter mints a RESOLVE_INCIDENT batch.
+        // The body is required by the spec (8.11), so a missing one is rejected
+        // by the generated router before this handler runs. A present filter mints a RESOLVE_INCIDENT batch.
         let req = models::ProcessInstanceIncidentResolutionBatchOperationRequest::new(
             models::ProcessInstanceFilter::new(),
         );
         let created = match server
-            .resolve_incidents_batch_operation_impl(&Some(req))
+            .resolve_incidents_batch_operation_impl(&req)
             .await
             .unwrap()
         {
@@ -65564,6 +66499,13 @@ mod no_direct_engine_apply_guard {
         // Uses the clock-implicit `apply_command` for the batched resource/DRG/
         // form/generic-resource commands.
         "ServerImpl::deploy_resources_locally_with_forms",
+        // Process-definition suspend/resume (#2177) is a deployment-class
+        // write on the same partition-0 owner path: topology-guarded
+        // (`topology().is_local(0)`), serialized with deploys through
+        // `deploy_pipeline`, and fanned out exactly like a deployment
+        // (`replicate_deployment` / `install_into_raft_replicas` /
+        // `broadcast_deployment`).
+        "ServerImpl::apply_definition_suspension",
         // The partition-indexed Raft-aware funnel the cross-partition routing
         // pump (`correlate_message_everywhere`, `drive_subscription_routing`)
         // applies through: proposes via the target's Raft leader, applies

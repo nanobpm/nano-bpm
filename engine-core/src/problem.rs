@@ -127,6 +127,7 @@ impl EngineError {
             | E::BusinessIdOnChildInstance { .. }
             | E::BusinessIdAlreadyAssigned { .. }
             | E::InstanceTransitionInvalid { .. }
+            | E::ProcessDefinitionSuspended { .. }
             | E::IncidentNotResolvable { .. }
             | E::UserTaskNotActive { .. }
             | E::UserTaskAlreadyAssigned { .. }

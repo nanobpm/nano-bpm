@@ -518,6 +518,118 @@ def apply_strict_bodies(server: str, models: str) -> tuple[str, int]:
     return server, count
 
 
+def fix_untagged_creation_instruction_order(models: str) -> tuple[str, bool]:
+    """Try `ProcessInstanceCreationInstructionByVersionTag` before `...ById`.
+
+    Upstream (8.11) splits create-by-id into by-id and by-version-tag variants
+    and keeps them apart with `not: required: [processDefinitionVersionTag]` on
+    the by-id schema. The generator drops `not`, and the by-id struct no longer
+    denies unknown fields, so serde's untagged decode (variants tried in order)
+    would read `{processDefinitionId, processDefinitionVersionTag}` as by-id and
+    silently start the LATEST version, dropping the tag. The by-version-tag
+    variant REQUIRES the tag, so trying it first matches exactly the bodies that
+    carry one and lets every other body fall through unchanged. Fails closed if
+    the enum exists but no longer has the expected shape.
+    """
+    head = "pub enum ProcessInstanceCreationInstruction {"
+    start = models.find(head)
+    if start == -1:
+        return models, False
+    end = models.index("\n}\n", start) + 1
+    body = models[start:end]
+    by_id = "    ProcessInstanceCreationInstructionById(models::ProcessInstanceCreationInstructionById),\n"
+    by_tag = re.search(
+        r"    ProcessInstanceCreationInstructionByVersionTag\(\s*models::ProcessInstanceCreationInstructionByVersionTag,?\s*\),\n",
+        body,
+    )
+    if by_id not in body or by_tag is None:
+        raise SystemExit(
+            "postprocess: ProcessInstanceCreationInstruction no longer has the by-id/by-version-tag "
+            "variants this fix reorders; revisit fix_untagged_creation_instruction_order"
+        )
+    if body.index(by_id) < by_tag.start():
+        tag_text = by_tag.group(0)
+        body = body.replace(tag_text, "", 1).replace(by_id, tag_text + by_id, 1)
+    return models[:start] + body + models[end:], True
+
+
+CREATION_INSTRUCTION_DECODER = """
+/// Strict decode of `ProcessInstanceCreationInstruction` (postprocess-generated.py).
+///
+/// The schema's `not: required: [processDefinitionVersionTag]` exclusion on the
+/// by-id and by-key variants is not generated, so an untagged decode alone
+/// would read `{processDefinitionId, processDefinitionVersionTag: null}` (or a
+/// numeric tag, or a tag next to `processDefinitionKey`) as by-id / by-key and
+/// silently start the LATEST active version. A present tag therefore must be a
+/// string and must not accompany `processDefinitionKey`; every other body goes
+/// through the unchanged untagged decode.
+impl<'de> serde::Deserialize<'de> for ProcessInstanceCreationInstruction {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(serde::Deserialize)]
+        #[serde(untagged)]
+        #[allow(non_camel_case_types, clippy::large_enum_variant)]
+        enum ProcessInstanceCreationInstructionWire {
+            ByKey(models::ProcessInstanceCreationInstructionByKey),
+            ByVersionTag(models::ProcessInstanceCreationInstructionByVersionTag),
+            ById(models::ProcessInstanceCreationInstructionById),
+        }
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if let Some(obj) = value.as_object() {
+            if let Some(tag) = obj.get("processDefinitionVersionTag") {
+                if !tag.is_string() {
+                    return Err(serde::de::Error::custom(
+                        "processDefinitionVersionTag must be a string when present",
+                    ));
+                }
+                if obj.contains_key("processDefinitionKey") {
+                    return Err(serde::de::Error::custom(
+                        "processDefinitionVersionTag cannot be combined with processDefinitionKey",
+                    ));
+                }
+            }
+        }
+        let wire: ProcessInstanceCreationInstructionWire =
+            serde_json::from_value(value).map_err(serde::de::Error::custom)?;
+        Ok(match wire {
+            ProcessInstanceCreationInstructionWire::ByKey(v) => {
+                Self::ProcessInstanceCreationInstructionByKey(v)
+            }
+            ProcessInstanceCreationInstructionWire::ByVersionTag(v) => {
+                Self::ProcessInstanceCreationInstructionByVersionTag(v)
+            }
+            ProcessInstanceCreationInstructionWire::ById(v) => {
+                Self::ProcessInstanceCreationInstructionById(v)
+            }
+        })
+    }
+}
+"""
+
+
+def fix_creation_instruction_strict_decode(models: str) -> tuple[str, bool]:
+    """Replace the derived untagged `Deserialize` with `CREATION_INSTRUCTION_DECODER`."""
+    head = "pub enum ProcessInstanceCreationInstruction {"
+    start = models.find(head)
+    if start == -1:
+        return models, False
+    derive = "#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]\n#[serde(untagged)]\n"
+    at = models.rfind(derive, 0, start)
+    if at == -1 or models.find("\n", at + len(derive)) > start:
+        raise SystemExit(
+            "postprocess: ProcessInstanceCreationInstruction no longer has the derived untagged "
+            "Deserialize; revisit fix_creation_instruction_strict_decode"
+        )
+    models = (
+        models[:at]
+        + "#[derive(Debug, Clone, PartialEq, serde::Serialize)]\n#[serde(untagged)]\n"
+        + models[at + len(derive) :]
+    )
+    return models + CREATION_INSTRUCTION_DECODER, True
+
+
 def main(argv: list[str]) -> int:
     if len(argv) != 2:
         print(f"usage: {argv[0]} <generated-crate-dir>", file=sys.stderr)
@@ -535,6 +647,8 @@ def main(argv: list[str]) -> int:
     models, optional_props = fix_optional_discriminators(models)
     models, discriminator_keys = fix_discriminator_mapping_values(models)
     models, pagination_structs = fix_pagination_disambiguation(models)
+    models, creation_reordered = fix_untagged_creation_instruction_order(models)
+    models, creation_strict = fix_creation_instruction_strict_decode(models)
     models, regex_count = fix_html_escaped_regex_patterns(models)
     models, xss_count = fix_default_tenant_xss_false_positive(models)
 
@@ -572,6 +686,8 @@ def main(argv: list[str]) -> int:
     else:
         print("  pagination structs disambiguated: none")
     print(f"  discriminator mapping keys applied: {len(discriminator_keys)}")
+    print(f"  creation instruction by-version-tag tried before by-id: {'yes' if creation_reordered else 'no'}")
+    print(f"  creation instruction strict version-tag decode: {'yes' if creation_strict else 'no'}")
     print(f"  HTML-escaped regex patterns unescaped: {regex_count}")
     print(f"  default-tenant XSS false positive fixed: {xss_count}")
     print(f"  optional JSON bodies made bodyless-tolerant: {optional_json_count}")

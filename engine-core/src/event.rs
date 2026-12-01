@@ -1291,6 +1291,28 @@ pub enum Event {
     /// replay-safe new variant.
     ProcessInstanceResumed { instance_key: Key },
 
+    /// A process definition version was suspended (`suspended: true`) or
+    /// resumed (`false`) by an operator
+    /// ([`crate::Command::SetProcessDefinitionSuspension`], Camunda 8.11).
+    /// While suspended, no new instance can be created from the version.
+    /// Only emitted on an actual change. A deployment-class record
+    /// ([`Event::is_deployment`]): it is journaled on the deployment partition
+    /// and distributed to every partition and peer exactly like the
+    /// `ProcessDeployed` it refers to, so every partition rejects creation of
+    /// the suspended version. Additive, replay-safe new variant.
+    ProcessDefinitionSuspensionChanged {
+        process_definition_key: Key,
+        suspended: bool,
+        /// Per-version monotonic suspension revision (#2177): the owner
+        /// stamps each transition one past the version's current revision,
+        /// and an applier only applies a strictly newer one, so delivery
+        /// reordering and snapshot-seed replay cannot undo a newer state.
+        /// `serde(default)`: records journaled before revisions existed
+        /// decode as `0` (the single upgrade boundary).
+        #[cfg_attr(feature = "serde", serde(default))]
+        revision: u64,
+    },
+
     /// A business id was assigned to a root process instance as part of a job
     /// completion (Camunda 8.10 `JobCompletionRequest.businessId`). Emitted at
     /// most once per instance, immediately before the completing
@@ -2602,7 +2624,8 @@ impl Event {
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }
             | Event::ClusterVariableDeleted { .. }
-            | Event::StartInstanceDispatched { .. } => None,
+            | Event::StartInstanceDispatched { .. }
+            | Event::ProcessDefinitionSuspensionChanged { .. } => None,
         }
     }
 
@@ -2758,6 +2781,7 @@ impl Event {
                 | Event::DecisionDeployed { .. }
                 | Event::FormDeployed { .. }
                 | Event::GenericResourceDeployed { .. }
+                | Event::ProcessDefinitionSuspensionChanged { .. }
         )
     }
 
@@ -2853,6 +2877,10 @@ impl Event {
                 process_definition_key,
                 ..
             } => m = m.max(*deployment_key).max(*process_definition_key),
+            Event::ProcessDefinitionSuspensionChanged {
+                process_definition_key,
+                ..
+            } => m = m.max(*process_definition_key),
             Event::DecisionRequirementsDeployed {
                 deployment_key,
                 decision_requirements_key,

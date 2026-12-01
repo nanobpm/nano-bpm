@@ -1932,6 +1932,7 @@
     "pending_orphan_supersedes": {
       "103": "Cold"
     },
+    "process_definition_suspension_revisions": {},
     "process_versions": {
       "119": {
         "definition": {
@@ -6181,6 +6182,7 @@
     "signal_subscriptions": {},
     "start_timers": {},
     "stranded_repair_boundary": false,
+    "suspended_process_definitions": [],
     "terminal_epoch": 5,
     "timers": {
       "124": {

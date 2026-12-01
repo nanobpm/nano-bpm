@@ -152,6 +152,8 @@ paths:
   # Clock endpoints
   /clock:
     $ref: 'clock.yaml#/paths/~1clock'
+  /clock/add:
+    $ref: 'clock.yaml#/paths/~1clock~1add'
   /clock/reset:
     $ref: 'clock.yaml#/paths/~1clock~1reset'
 
@@ -338,12 +340,16 @@ paths:
     $ref: 'messages.yaml#/paths/~1messages~1publication'
 
   # Process definition endpoints
+  /process-definitions/resumption:
+    $ref: 'process-definitions.yaml#/paths/~1process-definitions~1resumption'
   /process-definitions/search:
     $ref: 'process-definitions.yaml#/paths/~1process-definitions~1search'
   /process-definitions/statistics/message-subscriptions:
     $ref: 'process-definitions.yaml#/paths/~1process-definitions~1statistics~1message-subscriptions'
   /process-definitions/statistics/process-instances:
     $ref: 'process-definitions.yaml#/paths/~1process-definitions~1statistics~1process-instances'
+  /process-definitions/suspension:
+    $ref: 'process-definitions.yaml#/paths/~1process-definitions~1suspension'
   /process-definitions/{processDefinitionKey}:
     $ref: 'process-definitions.yaml#/paths/~1process-definitions~1{processDefinitionKey}'
   /process-definitions/{processDefinitionKey}/form:
@@ -558,6 +564,8 @@ paths:
     $ref: 'user-tasks.yaml#/paths/~1user-tasks~1{userTaskKey}~1effective-variables~1search'
   /user-tasks/{userTaskKey}/form:
     $ref: 'user-tasks.yaml#/paths/~1user-tasks~1{userTaskKey}~1form'
+  /user-tasks/{userTaskKey}/lookup:
+    $ref: 'user-tasks.yaml#/paths/~1user-tasks~1{userTaskKey}~1lookup'
   /user-tasks/{userTaskKey}/variables/search:
     $ref: 'user-tasks.yaml#/paths/~1user-tasks~1{userTaskKey}~1variables~1search'
 
@@ -568,6 +576,10 @@ paths:
     $ref: 'variables.yaml#/paths/~1variables~1{variableKey}'
 
 components:
+  schemas:
+    # No endpoint returns this schema, so it is listed here for clients to generate it.
+    AuthenticatedCamundaUserResult:
+      $ref: 'authentication.yaml#/components/schemas/AuthenticatedCamundaUserResult'
   securitySchemes:
     bearerAuth:
       type: http

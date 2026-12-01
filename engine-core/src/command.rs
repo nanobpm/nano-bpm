@@ -746,6 +746,20 @@ pub enum Command {
     /// idempotent no-op, while an unknown or terminal instance is rejected.
     /// Emits [`crate::Event::ProcessInstanceResumed`].
     ResumeInstance { instance_key: Key },
+    /// Suspend (`suspended: true`) or resume (`false`) one process definition
+    /// version (Camunda 8.11 `POST /process-definitions/suspension` /
+    /// `resumption`). A suspended definition rejects every
+    /// [`Command::CreateInstance`] that resolves to it with
+    /// [`crate::engine::EngineError::ProcessDefinitionSuspended`]; its running
+    /// instances are untouched (the REST layer suspends those separately, via
+    /// a batch of [`Command::SuspendInstance`]). Re-applying the current state
+    /// is an idempotent no-op; an unknown key is rejected with
+    /// `ProcessNotFound`. Emits
+    /// [`crate::Event::ProcessDefinitionSuspensionChanged`] on a change.
+    SetProcessDefinitionSuspension {
+        process_definition_key: Key,
+        suspended: bool,
+    },
     /// Migrate a running process instance to a target process definition
     /// (Zeebe process-instance migration). Each active element instance whose
     /// element id appears as a `source_element_id` in `mapping_instructions` is
@@ -1467,6 +1481,13 @@ impl Command {
                     h.str("terminate_suspended");
                 }
             }
+            Command::SetProcessDefinitionSuspension {
+                process_definition_key,
+                suspended,
+            } => {
+                h.key(*process_definition_key);
+                h.str(if *suspended { "1" } else { "0" });
+            }
             Command::SuspendInstance { instance_key }
             | Command::ResumeInstance { instance_key }
             | Command::ModifyInstance { instance_key, .. }
@@ -1584,6 +1605,7 @@ impl Command {
             Command::CancelInstance { .. } => "cancel_instance",
             Command::SuspendInstance { .. } => "suspend_instance",
             Command::ResumeInstance { .. } => "resume_instance",
+            Command::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
             Command::MigrateInstance { .. } => "migrate_instance",
             Command::ModifyInstance { .. } => "modify_instance",
             Command::DispatchStartInstance { .. } => "dispatch_start_instance",
