@@ -628,6 +628,7 @@ pub fn replay_instance_with_mocks(
                             message_key: None,
                             time_to_live: None,
                             message_id: None,
+                            deadline: None,
                         },
                         clock,
                     );

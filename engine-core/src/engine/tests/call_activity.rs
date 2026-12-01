@@ -2929,6 +2929,7 @@ mod stranded_completion_net {
                     message_key: None,
                     time_to_live: None,
                     message_id: None,
+                    deadline: None,
                 })
                 .unwrap();
             assert!(

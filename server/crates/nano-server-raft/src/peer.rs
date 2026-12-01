@@ -1115,6 +1115,7 @@ impl PeerLink {
         message_key: Option<u64>,
         time_to_live: Option<u64>,
         message_id: Option<String>,
+        deadline: Option<u64>,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::PublishMessage {
             corr,
@@ -1127,6 +1128,7 @@ impl PeerLink {
             message_key: message_key.map(|k| k.to_string()),
             time_to_live,
             message_id,
+            deadline,
         })
         .await
     }

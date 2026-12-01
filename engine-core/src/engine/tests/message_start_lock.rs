@@ -29,6 +29,7 @@ fn publish(key: &str, n: i64, ttl: u64) -> Command {
         message_key: None,
         time_to_live: Some(ttl),
         message_id: None,
+        deadline: None,
     }
 }
 
@@ -330,6 +331,7 @@ fn deferred_start_instance_does_not_reconsume_its_starting_message() {
         message_key: None,
         time_to_live: Some(ttl),
         message_id: None,
+        deadline: None,
     };
     // TTL 0: the first message is not buffered, so only the deferred one is.
     let first = started(&engine.apply_command_at(keyed(1, 0), 1_000).unwrap());

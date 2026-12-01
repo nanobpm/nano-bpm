@@ -692,6 +692,7 @@ fn interrupting_message_boundary_stamps_soft_job_deadline_on_every_replica() {
             message_key: None,
             time_to_live: None,
             message_id: None,
+            deadline: None,
         },
         600,
     );
@@ -1228,6 +1229,7 @@ fn resume_reoffer_cascade_stamps_soft_job_deadline_on_every_replica() {
             message_key: None,
             time_to_live: Some(60_000),
             message_id: None,
+            deadline: None,
         },
         3_000,
     );

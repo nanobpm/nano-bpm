@@ -1534,6 +1534,7 @@ async fn handle_client_frame(
             message_key,
             time_to_live,
             message_id,
+            deadline,
         } => {
             // Only an OMITTED key selects the minting path: a present but
             // unparseable key is a corrupt publication identity and must be
@@ -1568,6 +1569,7 @@ async fn handle_client_frame(
                     &crate::MessageBuffering {
                         time_to_live,
                         message_id,
+                        deadline,
                     },
                 )
                 .await
@@ -3617,6 +3619,7 @@ mod registry_tests {
             message_key: None,
             time_to_live: None,
             message_id: None,
+            deadline: None,
         };
         let status_of = |frame: Option<ServerFrame>| match frame {
             Some(ServerFrame::CommandResult { status, .. }) => status,
@@ -3666,6 +3669,7 @@ mod registry_tests {
             message_key,
             time_to_live: None,
             message_id: None,
+            deadline: None,
         };
         let status_of = |frame: Option<ServerFrame>| match frame {
             Some(ServerFrame::CommandResult { status, .. }) => status,
@@ -3711,6 +3715,7 @@ mod registry_tests {
                 message_key: None,
                 time_to_live,
                 message_id: message_id.map(Into::into),
+                deadline: None,
             }
         };
         let status_of = |frame: Option<ServerFrame>| match frame {

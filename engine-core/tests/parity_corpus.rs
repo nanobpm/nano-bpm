@@ -146,6 +146,7 @@ fn publication(step: &Json) -> Command {
             .get("messageId")
             .and_then(Json::as_str)
             .map(str::to_string),
+        deadline: None,
     }
 }
 

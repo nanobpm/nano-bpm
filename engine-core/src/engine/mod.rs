@@ -5541,6 +5541,7 @@ impl Engine {
                 message_key,
                 time_to_live,
                 message_id,
+                deadline,
             } => {
                 check_business_id(business_id.as_deref())?;
                 // Only the partition owning `hash(correlation_key)` buffers (and
@@ -5590,6 +5591,7 @@ impl Engine {
                                 // a resumed delivery must never outlive it
                                 // (#1943 review).
                                 remaining_ttl: existing.deadline.saturating_sub(now),
+                                deadline: existing.deadline,
                             });
                         }
                     }
@@ -5599,6 +5601,14 @@ impl Engine {
                 // key, so a host retry re-sending it is ALREADY_EXISTS. The
                 // existing record is checked whatever TTL the retry carries
                 // (#1943 review): only CREATING a record needs a positive TTL.
+                // A delivery carrying the buffering partition's absolute
+                // deadline (#1943 review) is checked against it HERE, at the
+                // point of correlation / instance start: an expired
+                // publication never correlates or starts an instance, however
+                // late (delayed, retried) the delivery arrives.
+                if !buffers_here && delivery_expired(deadline, now) {
+                    return Ok((log, queue));
+                }
                 let delivery_keyed = !buffers_here && message_id.is_some() && message_key.is_some();
                 let records_delivery = delivery_keyed && time_to_live > 0;
                 if delivery_keyed {
@@ -5610,6 +5620,7 @@ impl Engine {
                                 message_id: id.to_string(),
                                 message_key: key,
                                 remaining_ttl: deadline.saturating_sub(now),
+                                deadline,
                             });
                         }
                     }
@@ -5639,7 +5650,7 @@ impl Engine {
                         Event::MessageDeliveryRecorded {
                             message_key,
                             partition: self.partition_id,
-                            deadline: now.saturating_add(time_to_live),
+                            deadline: delivery_deadline(deadline, now, time_to_live),
                             recorded_at: now,
                         },
                     );
@@ -21675,6 +21686,27 @@ enum ResolvedStart {
     },
 }
 
+/// Whether a partition-0 delivery whose publication expires at the absolute
+/// `deadline` (if the buffering partition fixed one) is too late at `now`
+/// (#1943 review). Pure and total.
+fn delivery_expired(deadline: Option<u64>, now: u64) -> bool {
+    match deadline {
+        Some(d) => d <= now,
+        None => false,
+    }
+}
+
+/// The deadline a partition-0 delivery record keeps: the buffering
+/// partition's absolute `deadline` when the delivery carries one (never
+/// extended past it), else `now + time_to_live`. Pure and total.
+fn delivery_deadline(deadline: Option<u64>, now: u64, time_to_live: u64) -> u64 {
+    let local = now.saturating_add(time_to_live);
+    match deadline {
+        Some(d) if d < local => d,
+        _ => local,
+    }
+}
+
 /// Marker that precedes the existing publication's key in the
 /// [`EngineError::MessageAlreadyExists`] message. A host that receives the
 /// rejection only as text (a replicated apply, a peer reply) reads the key back
@@ -21702,6 +21734,22 @@ pub fn message_already_exists_remaining_ttl(message: &str) -> Option<u64> {
     let (head, _) = message.rsplit_once(MESSAGE_KEY_MARKER)?;
     let (_, rest) = head.rsplit_once(MESSAGE_REMAINING_TTL_MARKER)?;
     rest.strip_suffix("ms")?.parse().ok()
+}
+
+/// Marker that precedes the existing publication's absolute expiry in the
+/// [`EngineError::MessageAlreadyExists`] message (#1943 review).
+const MESSAGE_DEADLINE_MARKER: &str = ", expires at ";
+
+/// The existing publication's absolute expiry (engine clock, ms) carried by a
+/// rendered [`EngineError::MessageAlreadyExists`] message, or `None` when
+/// `message` is not one (or was rendered by a build that did not carry it).
+/// The one parser for this format.
+pub fn message_already_exists_deadline(message: &str) -> Option<u64> {
+    message_already_exists_remaining_ttl(message)?;
+    let (head, _) = message.rsplit_once(MESSAGE_KEY_MARKER)?;
+    let (head, _) = head.rsplit_once(MESSAGE_REMAINING_TTL_MARKER)?;
+    let (_, rest) = head.rsplit_once(MESSAGE_DEADLINE_MARKER)?;
+    rest.parse().ok()
 }
 
 /// Marker that heads a rendered [`EngineError::MessageRetryMismatch`]
@@ -21843,6 +21891,11 @@ pub enum EngineError {
         /// (#1943 review): a host resuming its delivery uses this, never the
         /// retry's own TTL, so the resumed delivery cannot outlive the original.
         remaining_ttl: u64,
+        /// The existing publication's absolute expiry (engine clock, ms)
+        /// (#1943 review): a host resuming its partition-0 delivery carries it
+        /// on the delivery command, so a delayed delivery is still checked
+        /// against the original window when it applies.
+        deadline: u64,
     },
     /// `CorrelateMessage` retried a `message_id` that is still buffered for the
     /// same message name and correlation key, but with a different `field`
@@ -22450,9 +22503,10 @@ impl std::fmt::Display for EngineError {
                 message_id,
                 message_key,
                 remaining_ttl,
+                deadline,
             } => write!(
                 f,
-                "a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published{MESSAGE_REMAINING_TTL_MARKER}{remaining_ttl}ms{MESSAGE_KEY_MARKER}{message_key})"
+                "a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published{MESSAGE_DEADLINE_MARKER}{deadline}{MESSAGE_REMAINING_TTL_MARKER}{remaining_ttl}ms{MESSAGE_KEY_MARKER}{message_key})"
             ),
             EngineError::MessageRetryMismatch {
                 message_name,

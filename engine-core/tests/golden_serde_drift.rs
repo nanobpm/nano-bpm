@@ -968,6 +968,7 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
                 message_key: None,
                 time_to_live: None,
                 message_id: None,
+                deadline: None,
             },
             T0 + 26,
         )

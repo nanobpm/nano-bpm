@@ -701,6 +701,12 @@ pub enum ClientFrame {
         /// still-buffered message is rejected 409. Additive like `timeToLive`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
+        /// The publication's absolute expiry (engine clock, ms) on a resumed
+        /// partition-0 delivery (#1943 review): the peer's partition 0 neither
+        /// correlates nor starts an instance at or past it. Additive like
+        /// `timeToLive`; absent = no externally fixed deadline.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline: Option<u64>,
     },
     /// **Intra-cluster only.** A gateway fans a broadcast signal out to this
     /// peer (#2168) so it correlates the signal against the open signal

@@ -58,6 +58,7 @@ fn publish(name: &str, key: &str, payload: i64, ttl: u64) -> Command {
         message_key: None,
         time_to_live: Some(ttl),
         message_id: None,
+        deadline: None,
     }
 }
 
