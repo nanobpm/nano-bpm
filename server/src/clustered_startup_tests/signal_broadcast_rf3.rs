@@ -336,6 +336,28 @@ async fn broadcast(node: &ServerImpl) -> apis::signal::BroadcastSignalResponse {
     resp
 }
 
+/// The routing barrier (#2168): once a broadcast answered 200, every
+/// partition's routed follow-up is ALREADY open on the leader of the partition
+/// it was routed to. Checked once, without polling, so a 200 returned before
+/// routing finished fails here instead of being masked by an eventual poll.
+/// Only valid when every routed-to partition had an agreed leader before the
+/// broadcast (the barrier is bounded, see the leader-change test).
+async fn assert_routed_at_reply(alive: &[&ServerImpl], probes: &[Probe], want: &[usize]) {
+    for (i, probe) in probes.iter().enumerate() {
+        let leader =
+            leader_view(alive[0], probe.sub_partition).expect("routed partition has a leader");
+        let node = alive
+            .iter()
+            .find(|n| node_id(n) as u64 == leader)
+            .expect("routed partition's leader is alive");
+        let routed = deliveries(node, std::slice::from_ref(probe)).await[0].1;
+        assert_eq!(
+            routed, want[i],
+            "probe {probe:?}: routed follow-up not open on leader {leader} when the broadcast answered"
+        );
+    }
+}
+
 fn assert_broadcast_200(resp: &apis::signal::BroadcastSignalResponse) {
     assert!(
         matches!(
@@ -369,6 +391,11 @@ async fn boot() -> (
     let (n0, n1, n2, handles) =
         boot_rf3_intake_cluster_with(false, false, None, None, vec![probe_process()]).await;
     let probes = seed_probes([&n0, &n1, &n2]).await;
+    // Every replica applied the creates and agrees on each leader before a
+    // scenario starts, so the zero baseline (and any leader assertion) is
+    // checked against a settled cluster, not a lagging replica.
+    await_agreed_leaders(&[&n0, &n1, &n2]).await;
+    applied_barrier(&[&n0, &n1, &n2]).await;
     await_deliveries(&[&n0, &n1, &n2], &probes, &[0, 0, 0]).await;
     (n0, n1, n2, handles, probes)
 }
@@ -386,6 +413,7 @@ async fn rf3_signal_broadcast_with_one_node_down_then_rejoined() {
     await_agreed_leaders(&[&n0, &n1]).await;
 
     assert_broadcast_200(&broadcast(&n0).await);
+    assert_routed_at_reply(&[&n0, &n1], &probes, &[1, 1, 1]).await;
     await_deliveries(&[&n0, &n1], &probes, &[1, 1, 1]).await;
 
     rejoin(nodes, 2).await;
@@ -396,6 +424,7 @@ async fn rf3_signal_broadcast_with_one_node_down_then_rejoined() {
     // Nothing left blocked: a broadcast through the rejoined node delivers
     // exactly once more, everywhere.
     assert_broadcast_200(&broadcast(&n2).await);
+    assert_routed_at_reply(&nodes, &probes, &[2, 2, 2]).await;
     await_deliveries(&nodes, &probes, &[2, 2, 2]).await;
     assert_replicas_identical(nodes).await;
 
@@ -448,17 +477,20 @@ async fn rf3_signal_broadcast_under_quorum_loss_fails_closed_then_converges() {
     assert_replicas_identical(nodes).await;
 
     assert_broadcast_200(&broadcast(&n0).await);
+    assert_routed_at_reply(&nodes, &probes, &[p0 + 1, 1, 1]).await;
     await_deliveries(&nodes, &probes, &[p0 + 1, 1, 1]).await;
     assert_replicas_identical(nodes).await;
 
     shutdown(nodes, handles).await;
 }
 
-/// Leader change DURING the fan-out: partition 1's leader (node 1) is cut off
-/// at the moment the broadcast starts, so the gateway's first fan-out round
-/// cannot reach it and partition 1 must be delivered to the leader re-elected
-/// among the survivors. Every instance is signalled exactly once; node 1
-/// rejoins identical.
+/// Leader change while the broadcast is in flight: partition 1's leader
+/// (node 1) is cut off immediately before the broadcast, with no wait for the
+/// re-election, so the broadcast must ride out partition 1's election —
+/// whether that wait lands in the fan-out's retry rounds or in partition 0's
+/// routed follow-up (which targets partition 1) is scheduling-dependent; this
+/// test pins the end-to-end contract (200, exactly once, nothing stranded),
+/// not which retry loop absorbed the election. Node 1 rejoins identical.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rf3_signal_broadcast_across_a_leader_change_during_fanout() {
     let (n0, n1, n2, handles, probes) = boot().await;
@@ -468,6 +500,10 @@ async fn rf3_signal_broadcast_across_a_leader_change_during_fanout() {
     cut(nodes, 1).await;
     // No wait for the re-election: the fan-out itself must ride it out.
     assert_broadcast_200(&broadcast(&n0).await);
+    // No `assert_routed_at_reply` here: the routing barrier is bounded by
+    // `ROUTE_ATTEMPT_OBSERVE`, and a follow-up routed into partition 1 can
+    // still be waiting out its election when that bound expires (the detached
+    // task finishes it after the reply), so only eventual routing holds.
     await_deliveries(&[&n0, &n2], &probes, &[1, 1, 1]).await;
 
     rejoin(nodes, 1).await;
