@@ -47,16 +47,66 @@ fn step_library(suite: &J) -> BTreeMap<String, J> {
 }
 
 /// Textual substitution of `{{resource:<name>}}` and `${<var>}`.
+/// Single left-to-right pass: inserted resource/variable text is emitted
+/// verbatim and never rescanned, so a captured value containing `${…}` or
+/// `{{resource:…}}` is preserved literally. Panics on an unresolved token.
 fn substitute(s: &str, res: &BTreeMap<String, String>, vars: &BTreeMap<String, String>) -> String {
-    let mut out = s.to_string();
-    for (name, content) in res {
-        out = out.replace(&format!("{{{{resource:{name}}}}}"), content);
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    loop {
+        let var_at = rest.find("${");
+        let res_at = rest.find("{{resource:");
+        let (at, is_var) = match (var_at, res_at) {
+            (None, None) => break,
+            (Some(v), Some(r)) if r < v => (r, false),
+            (Some(v), _) => (v, true),
+            (None, Some(r)) => (r, false),
+        };
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        if is_var {
+            let end = tail
+                .find('}')
+                .unwrap_or_else(|| panic!("unresolved variable in `{s}`"));
+            let name = &tail[2..end];
+            let value = vars
+                .get(name)
+                .unwrap_or_else(|| panic!("unresolved variable `${{{name}}}` in `{s}`"));
+            out.push_str(value);
+            rest = &tail[end + 1..];
+        } else {
+            let prefix = "{{resource:".len();
+            let end = tail
+                .find("}}")
+                .unwrap_or_else(|| panic!("unterminated resource token in `{s}`"));
+            let name = &tail[prefix..end];
+            let content = res
+                .get(name)
+                .unwrap_or_else(|| panic!("unknown resource `{name}` in `{s}`"));
+            out.push_str(content);
+            rest = &tail[end + 2..];
+        }
     }
-    for (name, value) in vars {
-        out = out.replace(&format!("${{{name}}}"), value);
-    }
-    assert!(!out.contains("${"), "unresolved variable in `{out}`");
+    out.push_str(rest);
     out
+}
+
+#[test]
+fn substitute_inserts_values_verbatim() {
+    let mut vars = BTreeMap::new();
+    vars.insert("a".to_string(), "${z}".to_string());
+    vars.insert("z".to_string(), "x".to_string());
+    let mut res = BTreeMap::new();
+    res.insert("r".to_string(), "<x>${a}</x>".to_string());
+    assert_eq!(substitute("[${a}]", &res, &vars), "[${z}]");
+    assert_eq!(substitute("${z}-${a}", &res, &vars), "x-${z}");
+    assert_eq!(substitute("{{resource:r}}", &res, &vars), "<x>${a}</x>");
+}
+
+#[test]
+#[should_panic(expected = "unresolved variable")]
+fn substitute_rejects_unknown_variable() {
+    substitute("${nope}", &BTreeMap::new(), &BTreeMap::new());
 }
 
 fn type_name(v: &J) -> &'static str {
