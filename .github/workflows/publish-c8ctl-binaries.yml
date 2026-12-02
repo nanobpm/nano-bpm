@@ -96,7 +96,7 @@ jobs:
       # (engine-wasm -> console/src/wasm) so the distribution ships a freshly
       # release-built wasm rather than whatever artifact happens to be committed.
       - name: Install Rust toolchain (wasm32)
-        uses: dtolnay/rust-toolchain@92e73e19cbfb3981e63ef478a16f95f415e634d3 # 1.99.0
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.99.0
           targets: wasm32-unknown-unknown
@@ -273,7 +273,7 @@ jobs:
           path: .
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@92e73e19cbfb3981e63ef478a16f95f415e634d3 # 1.99.0
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.99.0
           targets: ${{ matrix.target }}

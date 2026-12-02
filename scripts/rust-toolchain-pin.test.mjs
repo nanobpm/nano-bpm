@@ -31,7 +31,6 @@ export function pinnedChannel(toml) {
  * `gh api repos/dtolnay/rust-toolchain/commits/<ref> --jq .sha`.
  */
 export const DTOLNAY_SHAS = {
-  '92e73e19cbfb3981e63ef478a16f95f415e634d3': '1.99.0',
   df2a88e9fe4098bad09cb42c3dec7187f15861fc: 'master',
 };
 
@@ -85,6 +84,10 @@ export function drift(yaml, channel, shas = DTOLNAY_SHAS) {
       return;
     }
     if (m[1] === 'master' && input && /^nightly-\d{4}-\d{2}-\d{2}$/.test(input)) return;
+    // A master SHA pin installs exactly its explicit `toolchain:` input, so the
+    // pinned stable channel is allowed there (#2292 review). A bare `@master`
+    // ref still moves, so it only qualifies when SHA-pinned.
+    if (shaPinned && m[1] === 'master' && input === channel) return;
     bad.push(`line ${i + 1}: @${m[1]}`);
   });
   return bad;
@@ -165,6 +168,11 @@ test('drift detector rejects @stable and unpinned @master, allows a pinned night
   assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${master} # master${w}nightly-2026-06-26`, '1.98.1', reg), []);
   assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${master} # master${w}stable`, '1.98.1', reg), ['line 1: @master']);
   assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${master} # master`, '1.98.1', reg), ['line 1: @master']);
+  // A master SHA pin with the pinned stable input is the canonical stable install;
+  // another stable version, or an unpinned @master, is not.
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${master} # master${w}1.98.1`, '1.98.1', reg), []);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${master} # master${w}1.97.0`, '1.98.1', reg), ['line 1: @master']);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@master${w}1.98.1`, '1.98.1'), ['line 1: @master']);
   // A `uses:` under `- name:` still sees its own `with:` block.
   assert.deepEqual(
     drift(`  - name: x\n    uses: dtolnay/rust-toolchain@${master} # master\n    with:\n      toolchain: stable`, '1.98.1', reg),
