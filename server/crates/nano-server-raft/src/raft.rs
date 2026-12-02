@@ -1196,12 +1196,21 @@ fn read_snapshot_ptr(dir: &Path) -> Option<StoredSnapshot> {
     })
 }
 
-/// The log index the durable snapshot in `dir` covers, iff its pointer parses
-/// AND the `.bin` body it names is physically present (`None` otherwise). Used
-/// by the #2241 upgrade repair to verify a legacy owner's compaction really
-/// left a snapshot behind before stamping the partition-0 marker.
-pub fn durable_snapshot_index(dir: &Path) -> Option<u64> {
-    read_snapshot_ptr(dir).and_then(|s| s.meta.last_log_id.map(|id| id.index))
+/// The single source of truth for where a durable partition keeps its
+/// snapshots relative to its log dir (#2241: a probe that guessed the layout
+/// read the wrong directory).
+fn snapshot_dir_of(log_dir: &Path) -> std::path::PathBuf {
+    log_dir.join("snapshots")
+}
+
+/// The log index the durable snapshot of the partition whose LOG dir is
+/// `log_dir` covers (read from its `snapshots/` subdirectory, the layout
+/// `bootstrap_member` uses), iff its pointer parses AND the `.bin` body it
+/// names is physically present (`None` otherwise). Used by the #2241 upgrade
+/// repair to verify a legacy owner's compaction really left a snapshot behind
+/// before stamping the partition-0 marker.
+pub fn durable_snapshot_index(log_dir: &Path) -> Option<u64> {
+    read_snapshot_ptr(&snapshot_dir_of(log_dir)).and_then(|s| s.meta.last_log_id.map(|id| id.index))
 }
 
 /// Whether hosting `log_dir`'s durable on-disk log would hit a **purge-hole** —
@@ -1239,7 +1248,7 @@ pub fn durable_log_has_purge_hole(log_dir: &Path) -> bool {
     };
     // The snapshot `apply` will restore covers `[.., last_applied]`.
     let last_applied =
-        read_snapshot_ptr(&log_dir.join("snapshots")).and_then(|s| s.meta.last_log_id);
+        read_snapshot_ptr(&snapshot_dir_of(log_dir)).and_then(|s| s.meta.last_log_id);
     // Snapshot already at/after the commit point ⇒ boot reapply is a no-op ⇒ no hole.
     if last_applied
         .map(|a| a.index >= committed.index)
@@ -4413,7 +4422,7 @@ impl RaftPartition {
         log_dir: impl AsRef<std::path::Path>,
     ) -> anyhow::Result<Self> {
         let log_dir = log_dir.as_ref().to_path_buf();
-        let snapshot_dir = log_dir.join("snapshots");
+        let snapshot_dir = snapshot_dir_of(&log_dir);
         let journal_durable_dir = journal_durable_dir(&engine).await;
         // The divergence gate runs BEFORE the fallible log-store open and
         // state-machine construction below: a setup failure must not abort the
@@ -4596,7 +4605,7 @@ impl RaftPartition {
         // dir for the volatile (in-memory-log) deployments.
         let volatile_snap = log_dir.is_none();
         let snapshot_dir = match log_dir.as_ref() {
-            Some(dir) => dir.join("snapshots"),
+            Some(dir) => snapshot_dir_of(dir),
             None => PartitionStateMachine::temp_snapshot_dir(partition_id),
         };
         // Live current-leader signal the state machine's terminal-eviction gate
@@ -9360,6 +9369,44 @@ mod tests {
     /// snapshot must win. Restoring the older snapshot over the journal-rebuilt
     /// engine would discard the journaled suffix and make openraft re-execute
     /// it — a duplicate `ProcessInstanceCreated` and shifted key counters.
+    /// #2241 review: the repair probe takes the partition's LOG dir (the one
+    /// `bootstrap_member` is given) and must find the snapshot the state
+    /// machine wrote under its `snapshots/` subdirectory — probing the log dir
+    /// itself saw every real compaction as "missing" and fenced the owner.
+    #[tokio::test]
+    async fn durable_snapshot_index_probes_the_log_dirs_snapshot_subdir() {
+        let dir = unique_log_dir("2241-durable-snap");
+        let snap_dir = dir.join("snapshots");
+        assert_eq!(durable_snapshot_index(&dir), None);
+        let engine = durable_engine(&dir.join("journal"));
+        let mut sm = Arc::new(
+            PartitionStateMachine::new(
+                engine.clone(),
+                0,
+                snap_dir.clone(),
+                None,
+                0,
+                false,
+                Arc::new(AtomicU64::new(u64::MAX)),
+            )
+            .expect("sm"),
+        );
+        apply_entry(
+            &sm,
+            1,
+            vec![ReplicatedCommand::new(wait_process_command(), 1)],
+        )
+        .await
+        .expect("1");
+        let mut builder = sm.get_snapshot_builder().await;
+        let _ = builder.build_snapshot().await.expect("snapshot at 1");
+        drop(builder);
+        drop(sm);
+        shutdown_engine(engine).await;
+        assert_eq!(durable_snapshot_index(&dir), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn boot_prefers_a_journal_ahead_of_an_older_snapshot() {
         let dir = unique_log_dir("1405-boot-newest");
@@ -9962,7 +10009,7 @@ mod tests {
             shutdown_engine(engine).await;
         }
         assert!(
-            read_snapshot_ptr(&log_dir.join("snapshots")).is_none(),
+            read_snapshot_ptr(&snapshot_dir_of(&log_dir)).is_none(),
             "no Raft snapshot: the bootstrap path under test"
         );
 
