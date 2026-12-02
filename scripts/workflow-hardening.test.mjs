@@ -135,14 +135,6 @@ test('the guard rejects tag, branch and comment-less refs and accepts pins', () 
 });
 
 /**
- * Script-injection guard (#2286): a value a dispatcher or caller controls must
- * reach shell code through `env:` and a quoted shell variable, never through a
- * `${{ }}` expression spliced into a `run:` script. Flags, inside `run:` blocks,
- * `${{ github.event.inputs.* }}`, `${{ inputs.* }}`, and `${{ steps.<id>.outputs.* }}`
- * where step `<id>` itself derives from `github.event.inputs` (laundering an
- * input through a step output does not make it safe).
- */
-/**
  * Every `${{ ... }}` expression body in `line`. Quote-aware: a `}}` inside a
  * single-quoted expression string literal (`format('{0}}', x)`) does not end
  * the expression. An unterminated expression yields its remainder, so an
@@ -165,10 +157,20 @@ export function expressions(line) {
   return out;
 }
 
+/**
+ * Script-injection guard (#2286): a value a dispatcher or caller controls must
+ * reach shell code through `env:` and a quoted shell variable, never through a
+ * `${{ }}` expression spliced into a `run:` script. Flags, inside `run:` blocks,
+ * `${{ github.event.inputs.* }}`, `${{ inputs.* }}`, and `${{ steps.<id>.outputs.* }}`
+ * where step `<id>` itself derives from `github.event.inputs` (laundering an
+ * input through a step output does not make it safe).
+ */
 export function runInjections(name, text) {
   const lines = text.split('\n');
   // Steps (by id) whose own block references a dispatch input.
-  const tainted = new Set();
+  // Iterated to a fixpoint: a step reading a tainted step's outputs is itself
+  // tainted, so multi-hop laundering is caught.
+  const blocks = [];
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(/^(\s*)(?:-\s+)?id:\s*['"]?([\w-]+)/);
     if (!m) continue;
@@ -178,7 +180,19 @@ export function runInjections(name, text) {
     const ind = lines[s].match(/^(\s*)/)[1].length;
     let e = s + 1;
     while (e < lines.length && !(lines[e].trim() && lines[e].match(/^(\s*)/)[1].length <= ind)) e++;
-    if (/github\.event\.inputs\.|(^|[^.\w])inputs\./.test(lines.slice(s, e).join('\n'))) tainted.add(m[2]);
+    blocks.push([m[2], lines.slice(s, e).join('\n')]);
+  }
+  const tainted = new Set();
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const [id, blk] of blocks) {
+      if (tainted.has(id)) continue;
+      const refs = [...blk.matchAll(/steps\.([\w-]+)\.outputs/g)].map((o) => o[1]);
+      if (/github\.event\.inputs\.|(^|[^.\w])inputs\./.test(blk) || refs.some((r) => tainted.has(r))) {
+        tainted.add(id);
+        changed = true;
+      }
+    }
   }
   const bad = [];
   for (let i = 0; i < lines.length; i++) {
@@ -235,17 +249,23 @@ test('the injection guard flags inputs, laundered outputs, and accepts env-passe
     '      T: ${{ inputs.tag }}',
     '    run: echo "tag=$T" >> "$GITHUB_OUTPUT"',
     '  - run: echo "${{ steps.wc.outputs.tag }}"',
+    '  - id: hop',
+    '    env:',
+    '      V: ${{ steps.wc.outputs.tag }}',
+    '    run: echo "y=$V" >> "$GITHUB_OUTPUT"',
+    '  - run: echo "${{ steps.hop.outputs.y }}"',
     '  - run: |',
     '      echo ok',
     '    env:',
     '      S: ${{ github.event.inputs.seeds }}',
   ].join('\n');
   const bad = runInjections('w', wf);
-  assert.equal(bad.length, 6, bad.join('\n'));
+  assert.equal(bad.length, 7, bad.join('\n'));
   assert.match(bad[0], /w:9: .*steps\.old/);
   assert.match(bad[1], /inputs\.tool/);
   assert.match(bad[2], /github\.event\.inputs\.seeds/);
   assert.match(bad[3], /inputs\.fmt/);
   assert.match(bad[4], /steps\.old\.outputs\.fb/);
   assert.match(bad[5], /steps\.wc/);
+  assert.match(bad[6], /steps\.hop/);
 });
