@@ -21638,7 +21638,13 @@ impl ServerImpl {
                             p0_owner_legacy = true;
                             Some(dir)
                         }
-                        P0Hosting::Fenced => continue,
+                        P0Hosting::Fenced => {
+                            // Unhosted after recovery: bar the GC sweep, as the
+                            // hosting-error path does, so it cannot reap the
+                            // legacy partition's cold/spill rows (#2241).
+                            server.gc_recovery_incomplete.store(true, Ordering::Relaxed);
+                            continue;
+                        }
                     }
                 } else {
                     log_dir
@@ -21792,7 +21798,13 @@ impl ServerImpl {
                             )
                             .await
                             .inspect(|_| p0_repaired_dir = Some(dir)),
-                            P0Hosting::Fenced => continue,
+                            P0Hosting::Fenced => {
+                                // Unhosted after recovery: bar the GC sweep, as the
+                                // hosting-error path does, so it cannot reap the
+                                // legacy partition's cold/spill rows (#2241).
+                                server.gc_recovery_incomplete.store(true, Ordering::Relaxed);
+                                continue;
+                            }
                         }
                     } else {
                         crate::raft::RaftPartition::bootstrap_member(
