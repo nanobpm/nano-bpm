@@ -109,8 +109,16 @@ const SCOPE_PREFIX = "${{ inputs.cache-scope != 'ci' && format('{0}-', inputs.ca
 /** Actions whose cache is ON unless an input turns it off: [name, uses-regex, off-input]. */
 export const DEFAULT_ON_CACHE_ACTIONS = [
   ['setup-uv', /uses:\s*astral-sh\/setup-uv@/, 'enable-cache'],
-  ['setup-zig', /uses:\s*mlugg\/setup-zig@/, 'use-cache'],
 ];
+
+/**
+ * Actions that restore an unscoped cache no input can switch off, so a release
+ * job must not use them at all. mlugg/setup-zig always restores its compiler
+ * tarball from `setup-zig-tarball-<name>` and runs it unverified on a hit
+ * (minisign is only checked on download); `use-cache` only covers the Zig
+ * global cache (#2286).
+ */
+export const ALWAYS_CACHE_ACTIONS = [['setup-zig', /uses:\s*mlugg\/setup-zig@/]];
 
 export function releaseCacheUses(text, cacheBearing) {
   const bad = [];
@@ -127,6 +135,9 @@ export function releaseCacheUses(text, cacheBearing) {
       if (re.test(l) && !new RegExp(`^\\s*${input}:\\s*['"]?false['"]?\\s*$`, 'm').test(stepWith(lines, i))) {
         bad.push(`line ${i + 1}: ${name} without ${input}: false`);
       }
+    }
+    for (const [name, re] of ALWAYS_CACHE_ACTIONS) {
+      if (re.test(l)) bad.push(`line ${i + 1}: ${name} (always restores an unscoped cache)`);
     }
     const m = l.match(/uses:\s*\.\/\.github\/actions\/([\w-]+)/);
     if (!m) return;
@@ -241,7 +252,8 @@ test('the release-cache guard flags every CI-shared cache shape', () => {
     'line 10: actions/cache',
     'line 11: build-tools without cache-scope: release',
     'line 18: setup-uv without enable-cache: false',
-    'line 22: setup-zig without use-cache: false',
+    'line 22: setup-zig (always restores an unscoped cache)',
+    'line 25: setup-zig (always restores an unscoped cache)',
   ]);
 });
 

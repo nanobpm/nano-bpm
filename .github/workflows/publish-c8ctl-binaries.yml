@@ -282,11 +282,18 @@ jobs:
 
       - name: Install zig (cross C compiler/linker)
         if: matrix.zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
-        with:
-          version: 0.13.0
-          # setup-zig caches its global cache by default; release builds start cold (#2286).
-          use-cache: false
+        shell: bash
+        # Not mlugg/setup-zig: it restores its compiler tarball from an
+        # unscoped cache and runs it unverified on a hit (#2286). Download
+        # from ziglang.org and check the pinned SHA-256 every run instead.
+        run: |
+          set -euo pipefail
+          name=zig-linux-x86_64-0.13.0
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name.tar.xz" "https://ziglang.org/download/0.13.0/$name.tar.xz"
+          echo "d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea  $RUNNER_TEMP/$name.tar.xz" | sha256sum -c -
+          tar -xJf "$RUNNER_TEMP/$name.tar.xz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/$name/zig" version
 
       - name: Install cargo-zigbuild
         if: matrix.zig
@@ -307,8 +314,8 @@ jobs:
           #     rejects. The unpinned/latest install pulls 0.23.3 and hits this.
           # 0.23.2 has the cortex-arg filter but predates the 32-bit ARM
           # regression. Verified locally (zig 0.13.0, cdylib crate) that x86_64,
-          # aarch64 and armv7 all cross-compile cleanly. Bump this and `setup-zig`
-          # above together so the pair stays compatible.
+          # aarch64 and armv7 all cross-compile cleanly. Bump this and the zig
+          # install above together so the pair stays compatible.
           tool: cargo-zigbuild
           version: 0.23.2
 
