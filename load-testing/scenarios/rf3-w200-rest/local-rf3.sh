@@ -68,9 +68,15 @@ summarize() {
     # PROGRESS ticker, but only if it covers the whole measurement window.
     rc=${LGRC[$i]}
     if [ "$rc" = 0 ] && grep -h '^RESULT' "$OUT/loadgen-$i.log"; then continue; fi
+    # Ticks are deltas since the previous tick and can be late under load, so
+    # divide by the elapsed time actually covered (previous tick -> last tick),
+    # never by the tick count.
     if [ "$rc" = 124 ] && awk -v n="$i" -v d="$DUR" '/^PROGRESS/ {
-        split($2,t,"="); split($4,c,"="); if (t[2]>15 && t[2]<=15+d) {sum+=c[2]; k++; if (t[2]>last) last=t[2]} }
-      END { if (k && last >= 15+d-1) { printf "node %d: completed/s=%.0f (PROGRESS mean over %d ticks)\n", n, sum/k, k; exit 0 }
+        split($2,t,"="); split($4,c,"="); ts=t[2]+0
+        if (ts>15 && ts<=15+d) { if (!k) start=(seen ? prev : 15); sum+=c[2]; k++; last=ts }
+        prev=ts; seen=1 }
+      END { span=last-start
+            if (k && last >= 15+d-1 && span > 0) { printf "node %d: completed/s=%.0f (PROGRESS, %d completions over %.1fs)\n", n, sum/span, sum, span; exit 0 }
             exit 1 }' "$OUT/loadgen-$i.log"; then continue; fi
     echo "node $i: FAILED (loadgen exit $rc, no RESULT and PROGRESS does not cover the ${DUR}s window; see $OUT/loadgen-$i.log)"
   done

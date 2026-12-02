@@ -24,10 +24,16 @@ count of `timeout after 1s when AppendEntries` per node), `rpc-metrics-<n>.txt`
 
 ## Results (2026-12-02, one 14-core Apple-silicon laptop, `DURABILITY=async`, 90 s)
 
-| build | commit | completed jobs/s (node 0 / 1 / 2) | AppendEntries 1 s timeouts |
+| build | commit | job handler invocations/s (node 0 / 1 / 2) | AppendEntries 1 s timeouts |
 |---|---|---|---|
 | before | `d80c57f~1` (main before #2256) | 37 / 38 / 39 (≈114 total) | 0 / 0 / 0 |
 | after | `9c3de8b` (main, includes #2256) | 34 / 34 / 35 (≈103 total) | 0 / 0 / 0 |
+
+The rate column is loadgen's `completed` counter, which increments when the
+job handler is entered, before the completion request is sent. It therefore
+counts handler invocations, not acknowledged completions: a failed completion
+or a reactivated job still counts. Read it as an upper bound on completed
+jobs/s.
 
 Per-stage RPC latency on the `after` build (node 0, about 7k AppendEntries
 each way; nodes 1 and 2 are the same within noise):
@@ -57,7 +63,13 @@ AppendEntries averaged about 640 bytes on the wire (4.4 MB over 6,929 RPCs).
   `PROD_CONNS=8`, which is leader-durable create latency. That is far below the
   ~4k jobs/s where the 1 s timeouts were seen. Batches are therefore small
   (about 640 B). The multi-MB AppendEntries that #2256 targets do not occur
-  here. To confirm the fix where it matters, run this script with the same
-  metrics on the multi-host perf-matrix cluster
-  (`DURABILITY=sync` on real disks). The metrics now say directly which stage,
-  if any, breaches the deadline.
+  here. To confirm the fix where it matters, rerun the same workload with the
+same metrics on the multi-host perf-matrix cluster (`DURABILITY=sync` on real
+disks). `local-rf3.sh` cannot do that as it stands: it hard-codes the three
+nodes to loopback addresses and starts every gateway and loadgen locally, so
+running it on a perf-cluster host still puts the whole cluster on one machine.
+A multi-host run needs the nodes started on separate hosts (one gateway per
+host, `NANOBPMN_NODES` listing the real addresses) and one loadgen pointed at
+each node's `BASE_URL`; the summary steps (RESULT/PROGRESS, AppendEntries
+timeout count, `nanobpm_raft_rpc` scrape) apply unchanged. The metrics then
+say directly which stage, if any, breaches the deadline.
