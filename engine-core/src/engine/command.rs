@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::{
     adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
     limit_error_message, message_start_lock, migration, opens_start_chain, publication_decision,
-    start_message_guard, step_guard, Drive, Engine, EngineError, Paused, RunToCompletion, Step,
+    resource_deletion, start_message_guard, step_guard, Drive, Engine, EngineError, Paused, RunToCompletion, Step,
     StepDriver,
 };
 use crate::command::Command;
@@ -3724,6 +3724,31 @@ impl Engine {
                             self.emit(&mut log, event);
                         }
                     }
+                }
+            }
+
+            Command::DeleteResource { resource_key } => {
+                // Gather: classify the key and count the definition's live
+                // instances resident on this partition.
+                let kind = self.state.deployed_resource_kind(resource_key);
+                let live = match kind {
+                    Some(resource_deletion::DeletedResourceKind::Process) => {
+                        self.state.live_instances_of_definition(resource_key)
+                    }
+                    _ => 0,
+                };
+                // Decide: the pure kernel.
+                match (resource_deletion::deletion_step(kind, live), kind) {
+                    (resource_deletion::DeletionStep::Delete, Some(kind)) => {
+                        self.emit(&mut log, Event::ResourceDeleted { resource_key, kind });
+                    }
+                    (resource_deletion::DeletionStep::RejectLiveInstances, _) => {
+                        return Err(EngineError::ResourceHasLiveInstances {
+                            resource_key,
+                            live_instances: live,
+                        });
+                    }
+                    _ => return Err(EngineError::ResourceNotFound { resource_key }),
                 }
             }
 

@@ -117,6 +117,8 @@
   "DeleteDecisionInstance.instance_key",
   "DeleteProcessInstanceHistory",
   "DeleteProcessInstanceHistory.instance_key",
+  "DeleteResource",
+  "DeleteResource.resource_key",
   "DeployBundle",
   "DeployBundle.adhoc",
   "DeployBundle.condition",

@@ -2950,6 +2950,14 @@ pub struct State {
     /// (#2186).
     #[cfg_attr(feature = "serde", serde(default))]
     pub process_definition_suspension_revisions: BTreeMap<Key, u64>,
+    /// Tombstones of deleted resources (#1954): resource key → the kind
+    /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
+    /// ignored, so an out-of-order durable copy or a re-seed can never
+    /// resurrect a deleted version, and the deployment seed carries the
+    /// deletions so a seeded replica drops them too. `serde(default)` so older
+    /// snapshots deserialize with none deleted.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deleted_resources: BTreeMap<Key, crate::engine::resource_deletion::DeletedResourceKind>,
     pub instances: BTreeMap<Key, ProcessInstance>,
     pub jobs: BTreeMap<Key, Job>,
     /// The **settlement ledger** (#1181): for each *leased* job, every recorded
@@ -4716,6 +4724,64 @@ impl State {
                     revision: self.definition_suspension_revision(key),
                 },
             )
+            .collect()
+    }
+
+    /// Classifies `key` against the deployed resource versions (#1954): the
+    /// kind of deployed resource it names, or `None`. A decision key is not a
+    /// deletable resource (Camunda deletes the whole DRG by its key).
+    pub fn deployed_resource_kind(
+        &self,
+        key: Key,
+    ) -> Option<crate::engine::resource_deletion::DeletedResourceKind> {
+        use crate::engine::resource_deletion::DeletedResourceKind as K;
+        if self.process_by_key(key).is_some() {
+            Some(K::Process)
+        } else if self.decision_requirements_versions.contains_key(&key)
+            || self.decision_requirements.values().any(|d| d.key == key)
+        {
+            Some(K::DecisionRequirements)
+        } else if self.form_versions.contains_key(&key) || self.forms.values().any(|f| f.key == key)
+        {
+            Some(K::Form)
+        } else if self.resource_versions.contains_key(&key)
+            || self.resources.values().any(|r| r.key == key)
+        {
+            Some(K::Resource)
+        } else {
+            None
+        }
+    }
+
+    /// The number of resident live (active, suspended or terminating)
+    /// instances created from process-definition version `key` (#1954).
+    pub fn live_instances_of_definition(&self, key: Key) -> usize {
+        self.instances
+            .values()
+            .filter(|i| {
+                i.process_definition_key == key
+                    && matches!(
+                        i.state,
+                        ProcessInstanceState::Active
+                            | ProcessInstanceState::Suspended
+                            | ProcessInstanceState::Terminating
+                    )
+            })
+            .count()
+    }
+
+    /// The deployment-seed records of every deleted resource (#1954): one
+    /// `ResourceDeleted` per tombstone, so a seeded replica that already holds
+    /// a deleted version drops it, and never re-installs it from the seed's
+    /// own deploy records (which no longer carry it). Empty when nothing was
+    /// ever deleted, which keeps such a seed decodable by old-binary peers.
+    pub fn resource_deletion_seed(&self) -> Vec<crate::event::Event> {
+        self.deleted_resources
+            .iter()
+            .map(|(key, kind)| crate::event::Event::ResourceDeleted {
+                resource_key: *key,
+                kind: *kind,
+            })
             .collect()
     }
 

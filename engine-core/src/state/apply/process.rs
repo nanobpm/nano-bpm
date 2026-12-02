@@ -21,6 +21,11 @@ pub(super) fn apply_process(state: &mut State, event: &Event) {
             process,
             ..
         } => {
+            // A deleted version (#1954) never comes back from an out-of-order
+            // durable copy or a re-seed.
+            if state.deleted_resources.contains_key(process_definition_key) {
+                return;
+            }
             let mut definition = process.clone();
             definition.normalize_legacy_agent_tasks();
             let deployed = DeployedProcess {

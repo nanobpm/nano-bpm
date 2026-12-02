@@ -127,6 +127,16 @@ pub enum Command {
     /// replica-local; the event's apply removes the root and every resident
     /// descendant from engine state, so snapshots and reseeds never resurrect it.
     DeleteProcessInstanceHistory { instance_key: Key },
+    /// Delete a deployed resource (#1954; Camunda 8.8 `POST
+    /// /resources/{resourceKey}/deletion`): a process-definition version, a
+    /// decision requirements graph (with every decision it contains), a form
+    /// version or a generic-resource version, named by its key. Rejected with
+    /// [`crate::EngineError::ResourceNotFound`] when the key names no deployed
+    /// resource, and with [`crate::EngineError::ResourceHasLiveInstances`] while
+    /// a process definition still has live instances on this partition. On
+    /// success emits [`Event::ResourceDeleted`], a deployment-class record that
+    /// is distributed to every partition exactly like the deploy it undoes.
+    DeleteResource { resource_key: Key },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
     /// [`crate::EngineError::ClusterVariableAlreadyExists`] when one already
@@ -1380,6 +1390,9 @@ impl Command {
             Command::DeleteProcessInstanceHistory { instance_key } => {
                 h.key(*instance_key);
             }
+            Command::DeleteResource { resource_key } => {
+                h.key(*resource_key);
+            }
             Command::CreateClusterVariable {
                 tenant_id, name, ..
             }
@@ -1635,6 +1648,7 @@ impl Command {
             Command::DeployBundle(_) => "deploy_bundle",
             Command::DeleteDecisionInstance { .. } => "delete_decision_instance",
             Command::DeleteProcessInstanceHistory { .. } => "delete_process_instance_history",
+            Command::DeleteResource { .. } => "delete_resource",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",

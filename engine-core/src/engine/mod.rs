@@ -51,6 +51,7 @@ mod modify;
 mod multi_instance;
 mod publication_decision;
 mod resolve;
+pub mod resource_deletion;
 mod setup;
 mod start_message_guard;
 mod step_guard;
@@ -750,6 +751,16 @@ pub enum EngineError {
         process_id: String,
         process_definition_key: Key,
     },
+    /// `DeleteResource` named a key that is no deployed process definition,
+    /// decision requirements graph, form or generic resource (#1954).
+    ResourceNotFound { resource_key: Key },
+    /// `DeleteResource` named a process definition that still has live
+    /// (active, suspended or terminating) instances (#1954; Camunda 8.8
+    /// refuses to delete a definition while instances of it are running).
+    ResourceHasLiveInstances {
+        resource_key: Key,
+        live_instances: usize,
+    },
     /// `EvaluateDecision` referenced a decision (by id or key) that was never
     /// deployed. `reference` describes it (`id 'x'` / `key 123`).
     DecisionNotFound { reference: String },
@@ -1314,6 +1325,18 @@ impl std::fmt::Display for EngineError {
             EngineError::DecisionNotFound { reference } => {
                 write!(f, "no deployed decision with {reference}")
             }
+            EngineError::ResourceNotFound { resource_key } => write!(
+                f,
+                "Expected to delete resource but no resource found with key `{resource_key}`"
+            ),
+            EngineError::ResourceHasLiveInstances {
+                resource_key,
+                live_instances,
+            } => write!(
+                f,
+                "Expected to delete process definition with key `{resource_key}` but there \
+                 are still {live_instances} running instance(s) of it"
+            ),
             EngineError::MessageAlreadyExists {
                 message_name,
                 correlation_key,
@@ -1765,6 +1788,8 @@ impl EngineError {
             EngineError::ProcessNotFound { .. }
             | EngineError::ProcessDefinitionSuspended { .. }
             | EngineError::DecisionNotFound { .. }
+            | EngineError::ResourceNotFound { .. }
+            | EngineError::ResourceHasLiveInstances { .. }
             | EngineError::ClusterVariableAlreadyExists { .. }
             | EngineError::MessageAlreadyExists { .. }
             | EngineError::MessageRetryMismatch { .. }

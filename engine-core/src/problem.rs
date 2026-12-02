@@ -102,6 +102,7 @@ impl EngineError {
             E::InstanceUnavailable { .. } => K::Unavailable,
 
             E::DecisionNotFound { .. }
+            | E::ResourceNotFound { .. }
             | E::JobNotFound { .. }
             | E::ClusterVariableNotFound { .. }
             | E::InstanceNotFound { .. }
@@ -129,6 +130,7 @@ impl EngineError {
             | E::BusinessIdAlreadyAssigned { .. }
             | E::InstanceTransitionInvalid { .. }
             | E::ProcessDefinitionSuspended { .. }
+            | E::ResourceHasLiveInstances { .. }
             | E::IncidentNotResolvable { .. }
             | E::UserTaskNotActive { .. }
             | E::UserTaskAlreadyAssigned { .. }

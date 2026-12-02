@@ -1,5 +1,8 @@
 //! Resource-family appliers: decision/form/generic-resource deploys and decision evaluation.
 
+use std::collections::BTreeMap;
+
+use crate::engine::resource_deletion::{successor_latest, DeletedResourceKind};
 use crate::event::Event;
 use crate::state::types::*;
 
@@ -11,6 +14,12 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             drg,
             ..
         } => {
+            if state
+                .deleted_resources
+                .contains_key(decision_requirements_key)
+            {
+                return;
+            }
             let deployed = DeployedDrg {
                 key: *decision_requirements_key,
                 version: *version,
@@ -41,6 +50,12 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             version,
             ..
         } => {
+            if state
+                .deleted_resources
+                .contains_key(decision_requirements_key)
+            {
+                return;
+            }
             // The DRG carrying this decision was applied by the preceding
             // DecisionRequirementsDeployed event; look it up by its exact key in
             // the version-retention map (the latest-by-id index may already point
@@ -83,6 +98,9 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             schema,
             version_tag,
         } => {
+            if state.deleted_resources.contains_key(form_key) {
+                return;
+            }
             let deployed = DeployedForm {
                 key: *form_key,
                 version: *version,
@@ -114,6 +132,9 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             content,
             version_tag,
         } => {
+            if state.deleted_resources.contains_key(resource_key) {
+                return;
+            }
             let deployed = DeployedResource {
                 key: *resource_key,
                 version: *version,
@@ -194,5 +215,127 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             state.cluster_variables.remove(tenant_id.as_deref(), name)
         }
         _ => unreachable!(),
+    }
+}
+
+/// Applies [`Event::ResourceDeleted`] (#1954): removes the deleted version,
+/// re-points the latest-by-id index at the highest remaining version, retracts
+/// a process version's start subscriptions and timers, and records the
+/// tombstone that keeps an out-of-order deploy copy from resurrecting it.
+/// Idempotent: re-applying (replay, re-seed) finds nothing left to remove.
+pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
+    let Event::ResourceDeleted { resource_key, kind } = event else {
+        return;
+    };
+    let key = *resource_key;
+    state.deleted_resources.insert(key, *kind);
+    match kind {
+        DeletedResourceKind::Process => {
+            remove_version(
+                &mut state.process_versions,
+                &mut state.processes,
+                key,
+                |d| d.key,
+                |d| d.version,
+                |d| d.definition.id.clone(),
+            );
+            state.suspended_process_definitions.remove(&key);
+            state.process_definition_suspension_revisions.remove(&key);
+            state
+                .start_timers
+                .retain(|_, t| t.process_definition_key != key);
+            state
+                .message_start_subscriptions
+                .retain(|_, s| s.process_definition_key != key);
+        }
+        DeletedResourceKind::DecisionRequirements => {
+            remove_version(
+                &mut state.decision_requirements_versions,
+                &mut state.decision_requirements,
+                key,
+                |d| d.key,
+                |d| d.version,
+                |d| d.drg.id.clone(),
+            );
+            let decision_keys: Vec<Key> = state
+                .decision_versions
+                .values()
+                .filter(|d| d.decision_requirements_key == key)
+                .map(|d| d.key)
+                .chain(
+                    state
+                        .decisions
+                        .values()
+                        .filter(|d| d.decision_requirements_key == key)
+                        .map(|d| d.key),
+                )
+                .collect();
+            for decision_key in decision_keys {
+                remove_version(
+                    &mut state.decision_versions,
+                    &mut state.decisions,
+                    decision_key,
+                    |d| d.key,
+                    |d| d.version,
+                    |d| d.decision_id.clone(),
+                );
+            }
+        }
+        DeletedResourceKind::Form => remove_version(
+            &mut state.form_versions,
+            &mut state.forms,
+            key,
+            |f| f.key,
+            |f| f.version,
+            |f| f.form_id.clone(),
+        ),
+        DeletedResourceKind::Resource => remove_version(
+            &mut state.resource_versions,
+            &mut state.resources,
+            key,
+            |r| r.key,
+            |r| r.version,
+            |r| r.resource_id.clone(),
+        ),
+    }
+}
+
+/// Removes version `key` from a `(versions-by-key, latest-by-id)` index pair
+/// and, when it was the latest of its id, re-points the latest entry at the
+/// highest remaining version (the pure [`successor_latest`] kernel) or drops
+/// it when none remains.
+fn remove_version<T: Clone>(
+    versions: &mut BTreeMap<Key, T>,
+    latest: &mut BTreeMap<String, T>,
+    key: Key,
+    key_of: impl Fn(&T) -> Key,
+    version_of: impl Fn(&T) -> i32,
+    id_of: impl Fn(&T) -> String,
+) {
+    let removed = versions.remove(&key);
+    // The id: from the removed version, or (pre-retention snapshots, whose
+    // `*_versions` is empty) from the latest entry carrying the key.
+    let id = match removed.as_ref() {
+        Some(v) => id_of(v),
+        None => match latest.values().find(|v| key_of(v) == key) {
+            Some(v) => id_of(v),
+            None => return,
+        },
+    };
+    if latest.get(&id).map(&key_of) != Some(key) {
+        return;
+    }
+    // Gather the remaining versions of the id (the deleted one is already
+    // gone from `versions`, so no index is excluded) and let the kernel pick.
+    let candidates: Vec<&T> = versions.values().filter(|v| id_of(v) == id).collect();
+    let numbers: Vec<i32> = candidates.iter().map(|v| version_of(v)).collect();
+    match successor_latest(&numbers, usize::MAX).and_then(|i| candidates.get(i)) {
+        Some(next) => {
+            let next = (*next).clone();
+            latest.insert(id, next);
+        }
+        None => {
+            latest.remove(&id);
+        }
     }
 }

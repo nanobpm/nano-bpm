@@ -604,6 +604,7 @@
         "version": 1
       }
     },
+    "deleted_resources": {},
     "event_gateway_runtime_latched": true,
     "form_versions": {},
     "forms": {},
