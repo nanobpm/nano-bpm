@@ -4020,6 +4020,7 @@ fn rebuild_from_surviving_tail(
     surviving: &[&Event],
     export_ctx: &str,
 ) -> rusqlite::Result<()> {
+    // #2147: reset keeps archived correlations (an evicted instance's only copy).
     shard.reset()?;
     if floor > 0 {
         shard.advance_exported(floor as usize)?;
