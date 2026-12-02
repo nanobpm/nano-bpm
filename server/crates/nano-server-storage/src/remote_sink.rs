@@ -447,7 +447,11 @@ impl ProjectionSink for TeeSink {
         Ok(outcome)
     }
 
-    fn prune_terminal(&self, max_keep: usize, max_delete: usize) -> anyhow::Result<usize> {
+    fn prune_terminal(
+        &self,
+        max_keep: usize,
+        max_delete: usize,
+    ) -> anyhow::Result<nanobpmn_read_model::EvictionSummary> {
         // Retention applies to the local authoritative store; the remote target
         // manages its own history.
         self.local.prune_terminal(max_keep, max_delete)

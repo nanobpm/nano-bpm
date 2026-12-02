@@ -5974,23 +5974,79 @@ fn build_server(
     // own field); drop ours so each shard's receiver closes on server shutdown.
     drop(senders);
     let shard_count = pending.len().max(1);
-    // Read-model retention (opt-in): split the budget across shards so the TOTAL
-    // retained history stays bounded by the configured maximum.
-    let shard_retention = match retention_from_env() {
+    // Read-model retention (#1781): measure the disk, derive the reserve and the
+    // budget from FREE space (not capacity alone), resolve the mode, and split
+    // the budget across shards so the TOTAL retained history stays bounded.
+    let read_model_bytes: u64 = pending
+        .iter()
+        .map(|(_, shard, _, _)| shard.db_page_stats().0)
+        .sum();
+    let disk_inputs = history_disk_inputs(read_model_bytes);
+    let history_reserve = history_reserve_bytes(&disk_inputs);
+    let retention = retention_from_env(adaptive_history_high_bytes_from_env(
+        &disk_inputs,
+        history_reserve,
+    ));
+    let mib = |b: u64| b / 1024 / 1024;
+    tracing::info!(
+        mode = retention.mode_label(),
+        capacity_mib = disk_inputs.capacity.map(mib),
+        free_mib = disk_inputs.free.map(mib),
+        read_model_mib = mib(read_model_bytes),
+        reserve_mib = mib(history_reserve),
+        "read-model retention inputs"
+    );
+    nano_server_storage::metrics::set_history_retention_mode(retention.mode_label());
+    nano_server_storage::metrics::set_history_storage_bytes("read_model", read_model_bytes);
+    let disk_pressure = nano_server_storage::disk_pressure::global();
+    disk_pressure.set_reserve(if disk_pressure_shed_enabled() {
+        history_reserve
+    } else {
+        0
+    });
+    disk_pressure.observe(disk_inputs.free);
+    let mut archive_dir: Option<std::path::PathBuf> = None;
+    let shard_retention = match retention {
         RetentionCfg::Off => ShardRetention::Off,
         RetentionCfg::Fixed(cap) => ShardRetention::Fixed((cap / shard_count).max(1)),
-        RetentionCfg::Adaptive { total_high_bytes } => ShardRetention::Adaptive {
-            high_bytes: (total_high_bytes / shard_count as u64).max(1),
-        },
+        RetentionCfg::Drop { total_high_bytes } => {
+            nano_server_storage::metrics::set_history_storage_bytes("budget", total_high_bytes);
+            ShardRetention::Adaptive {
+                high_bytes: (total_high_bytes / shard_count as u64).max(1),
+            }
+        }
+        RetentionCfg::Archive {
+            total_high_bytes,
+            dir,
+        } => {
+            nano_server_storage::metrics::set_history_storage_bytes("budget", total_high_bytes);
+            archive_dir = Some(dir);
+            ShardRetention::Adaptive {
+                high_bytes: (total_high_bytes / shard_count as u64).max(1),
+            }
+        }
     };
-    match shard_retention {
-        ShardRetention::Off => {}
-        ShardRetention::Fixed(cap) => tracing::info!(
-            "read-model retention: fixed, {cap} terminal instance(s)/shard ({shard_count} shard(s))"
+    match (&shard_retention, &archive_dir) {
+        (ShardRetention::Off, _) => tracing::info!(
+            "read-model retention: off — history is never deleted; creates are rejected \
+             once free disk falls below the {} MiB reserve (set NANOBPMN_HISTORY_ARCHIVE_DIR \
+             to archive-then-prune, or NANOBPMN_HISTORY_RETENTION=drop to opt in to deleting)",
+            mib(history_reserve)
         ),
-        ShardRetention::Adaptive { high_bytes } => tracing::info!(
-            "read-model retention: adaptive, {} MiB/shard budget ({shard_count} shard(s))",
-            high_bytes / 1024 / 1024
+        (ShardRetention::Fixed(cap), _) => tracing::warn!(
+            "read-model retention: fixed, {cap} terminal instance(s)/shard ({shard_count} \
+             shard(s)) — evicted history is DELETED without an archive"
+        ),
+        (ShardRetention::Adaptive { high_bytes }, Some(dir)) => tracing::info!(
+            "read-model retention: archive, {} MiB/shard budget ({shard_count} shard(s)), \
+             archiving to {} before eviction",
+            mib(*high_bytes),
+            dir.display()
+        ),
+        (ShardRetention::Adaptive { high_bytes }, None) => tracing::warn!(
+            "read-model retention: drop, {} MiB/shard budget ({shard_count} shard(s)) — \
+             evicted history is DELETED without an archive",
+            mib(*high_bytes)
         ),
     }
     // Exporter-queue backpressure (adaptive by default): the per-shard byte
@@ -6037,10 +6093,11 @@ fn build_server(
         // thread so eviction does not compete for CPU with projection inside the
         // saturated exporter thread. `Off`/`Fixed` need no such thread.
         if let ShardRetention::Adaptive { high_bytes } = shard_retention {
-            spawn_adaptive_pruner(shard.clone(), high_bytes);
+            spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_dir.as_deref());
         }
         let sink = exporter_mode.build_sink(pid, shard);
         spawn_exporter(
+            pid,
             rx,
             sink,
             queued,
@@ -6131,6 +6188,7 @@ fn retry_until_ok<T, E>(
     reason = "startup-only: OS thread spawn at boot; inability to spawn the supporting thread is an unrecoverable boot failure"
 )]
 fn spawn_exporter(
+    partition: u64,
     rx: mpsc::Receiver<ExportBatch>,
     store: Arc<dyn ProjectionSink>,
     queued: Arc<AtomicU64>,
@@ -6328,10 +6386,7 @@ fn spawn_exporter(
                     };
                     if target_keep != 0 {
                         match store.prune_terminal(target_keep, PRUNE_BATCH_MAX) {
-                            Ok(n) if n > 0 => {
-                                tracing::debug!("history retention: evicted {n} terminal instances")
-                            }
-                            Ok(_) => {}
+                            Ok(summary) => record_history_eviction(partition, &summary, false),
                             Err(e) => tracing::warn!("history retention prune failed: {e}"),
                         }
                     }
@@ -6374,20 +6429,97 @@ fn spawn_exporter(
         .expect("spawn read-model exporter thread");
 }
 
-/// Spawns the decoupled adaptive-retention pruner for one shard (opening #1
-/// follow-up). Disk-pressure pruning is expensive relative to a single insert
-/// (it must find and delete the oldest terminal instances), and the exporter
-/// thread is already saturated projecting events at the single-writer ceiling —
-/// so pruning inline there loses the race and the store grows past budget. This
-/// thread owns a *second* SQLite connection to the same shard file and evicts on
-/// its own timer; its small delete transactions interleave with the exporter's
-/// inserts at SQLite's write-lock granularity, giving eviction a fair share of
-/// the writer regardless of the export backlog. Exits when the store is dropped.
+/// Whether disk-pressure degradation (#1781) is armed:
+/// `NANOBPMN_DISK_PRESSURE_SHED=off`/`false`/`0` disables it (the reserve is then
+/// only reported, never enforced). On by default.
+fn disk_pressure_shed_enabled() -> bool {
+    !matches!(
+        std::env::var("NANOBPMN_DISK_PRESSURE_SHED")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("off") | Some("false") | Some("0") | Some("disabled")
+    )
+}
+
+/// Renders an epoch-milliseconds instant as RFC 3339 for eviction logs.
+fn fmt_epoch_ms(ms: Option<u64>) -> String {
+    ms.and_then(|m| i64::try_from(m).ok())
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+/// Records one retention eviction batch (#1781) so history loss is never
+/// silent: counts it in `nanobpm_history_evicted_instances_total{mode}` and logs
+/// how many instances, which key range and which start-time span. A drop
+/// (no archive) logs at WARN; an archived eviction at INFO.
+fn record_history_eviction(
+    partition: u64,
+    summary: &nanobpmn_read_model::EvictionSummary,
+    archived: bool,
+) {
+    if summary.count == 0 {
+        return;
+    }
+    nano_server_storage::metrics::record_history_eviction(archived, summary.count as u64);
+    let (from, to) = (
+        fmt_epoch_ms(summary.min_start_ms),
+        fmt_epoch_ms(summary.max_start_ms),
+    );
+    if archived {
+        tracing::info!(
+            partition,
+            instances = summary.count,
+            min_key = summary.min_key,
+            max_key = summary.max_key,
+            started_from = %from,
+            started_to = %to,
+            "history retention: archived and evicted terminal instances"
+        );
+    } else {
+        tracing::warn!(
+            partition,
+            instances = summary.count,
+            min_key = summary.min_key,
+            max_key = summary.max_key,
+            started_from = %from,
+            started_to = %to,
+            "history retention: DELETED terminal instances without an archive"
+        );
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Spawns the decoupled adaptive-retention pruner for one shard. Disk-pressure
+/// pruning is expensive relative to a single insert (it must find and delete the
+/// oldest terminal instances), and the exporter thread is already saturated
+/// projecting events at the single-writer ceiling — so pruning inline there loses
+/// the race and the store grows past budget. This thread owns a *second* SQLite
+/// connection to the same shard file and evicts on its own timer; its small
+/// delete transactions interleave with the exporter's inserts at SQLite's
+/// write-lock granularity. Exits when the store is dropped. With an
+/// `archive_dir` (archive-then-prune, #1781) every eviction batch is durably
+/// appended to the shard's [`DirArchive`] before it is deleted; an archive
+/// failure rolls the batch back, so the store keeps the history (and, if the
+/// disk keeps filling, disk-pressure degradation takes over).
 #[allow(
     clippy::expect_used,
     reason = "startup-only: OS thread spawn at boot; inability to spawn the supporting thread is an unrecoverable boot failure"
 )]
-fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
+fn spawn_adaptive_pruner(
+    store: Arc<ReadStore>,
+    partition: u64,
+    high_bytes: u64,
+    archive_dir: Option<&std::path::Path>,
+) {
+    use nano_server_storage::history_archive::{DEFAULT_SEGMENT_BYTES, DirArchive};
     // Hold live data between `low_bytes` and `high_bytes` (7/8 hysteresis, matching
     // the former keep-target). Small per-batch/per-wake bounds keep each write-lock
     // acquisition short so the exporter is never starved; the wake cadence lets the
@@ -6396,6 +6528,23 @@ fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
     const BATCH: usize = 4_096;
     const MAX_DELETES_PER_WAKE: usize = 65_536;
     let interval = std::time::Duration::from_millis(200);
+    let mut archive = match archive_dir {
+        None => None,
+        Some(dir) => match DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                // Fail closed: no archive, no pruning. Disk-pressure degradation
+                // bounds growth instead.
+                tracing::error!(
+                    partition,
+                    dir = %dir.display(),
+                    "history archive unavailable ({e}); retention disabled for this shard — \
+                     nothing will be deleted"
+                );
+                return;
+            }
+        },
+    };
     let mut conn = match store.prune_connection() {
         Ok(Some(c)) => c,
         // In-memory store (tests): a second connection is a distinct database, so
@@ -6409,6 +6558,7 @@ fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
     std::thread::Builder::new()
         .name("nanobpmn-pruner".into())
         .spawn(move || {
+            let mut archive_failing = false;
             loop {
                 std::thread::sleep(interval);
                 // The store is dropped on shutdown; nothing else holds a strong ref
@@ -6417,17 +6567,52 @@ fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
                 if Arc::strong_count(&store) <= 1 {
                     break;
                 }
-                match store.adaptive_prune_once(
-                    &mut conn,
-                    high_bytes,
-                    low_bytes,
-                    BATCH,
-                    MAX_DELETES_PER_WAKE,
-                ) {
-                    Ok(n) if n > 0 => {
-                        tracing::debug!("adaptive retention: evicted {n} terminal instances")
+                let archived = archive.is_some();
+                let result = match archive.as_mut() {
+                    Some(a) => {
+                        let mut hook = |lines: &[String]| a.append(lines, unix_now_ms());
+                        store.adaptive_prune_once(
+                            &mut conn,
+                            high_bytes,
+                            low_bytes,
+                            BATCH,
+                            MAX_DELETES_PER_WAKE,
+                            Some(&mut hook),
+                        )
                     }
-                    Ok(_) => {}
+                    None => store.adaptive_prune_once(
+                        &mut conn,
+                        high_bytes,
+                        low_bytes,
+                        BATCH,
+                        MAX_DELETES_PER_WAKE,
+                        None,
+                    ),
+                };
+                match result {
+                    Ok(summary) => {
+                        if summary.count > 0 && archived {
+                            nano_server_storage::metrics::record_history_archive_success(
+                                unix_now_ms() / 1000,
+                            );
+                        }
+                        if archive_failing && summary.count > 0 {
+                            archive_failing = false;
+                            tracing::info!(partition, "history archive recovered");
+                        }
+                        record_history_eviction(partition, &summary, archived);
+                    }
+                    Err(nanobpmn_read_model::PruneError::Archive(e)) => {
+                        nano_server_storage::metrics::record_history_archive_failure();
+                        if !archive_failing {
+                            archive_failing = true;
+                            tracing::error!(
+                                partition,
+                                "history archive did not acknowledge an eviction batch ({e}); \
+                                 nothing was deleted, retrying"
+                            );
+                        }
+                    }
                     Err(e) => tracing::warn!("adaptive retention prune failed: {e}"),
                 }
                 // Size-gated WAL checkpoint on the pruner thread, every wake and
@@ -7775,19 +7960,124 @@ fn spill_reserve_from_limit(limit_bytes: u64) -> u64 {
     limit_bytes / 100 * SPILL_RESERVE_FRACTION_PCT
 }
 
-/// Fallback read-model retention budget in MiB when adaptive mode is selected but
-/// the data-dir filesystem capacity can't be detected (non-Unix, or no data dir).
+/// Fallback read-model retention budget in MiB, used ONLY when the data-dir
+/// filesystem can't be measured (non-Unix, or no data dir). When it can be
+/// measured the budget derives from capacity and free space (#1781) and this
+/// floor does not apply — on a small disk it alone exceeded the free space.
 const DEFAULT_HISTORY_MB: u64 = 8192;
-/// Adaptive read-model retention budget as a percentage of the data-dir
-/// filesystem capacity. Leaves headroom for the journal, the WAL, the
-/// variable-spill store, and the OS before the disk fills (an ENOSPC would abort
-/// the node to preserve durability — see the journal write-failure path).
+/// Upper bound on the retention budget as a percentage of the data-dir
+/// filesystem capacity. The effective budget is further capped by the free
+/// space above the reserve (see [`history_budget_bytes`]).
 const HISTORY_DISK_FRACTION_PCT: u64 = 60;
+/// Default history reserve: this percentage of the data-dir capacity, floored at
+/// [`MIN_HISTORY_RESERVE_BYTES`] and capped at half the disk. Free space below
+/// the reserve is kept for the journal, snapshots, WAL and the OS (an ENOSPC
+/// aborts the node to preserve durability); reaching it puts the node into
+/// disk-pressure degradation (creates rejected) instead (#1781).
+const HISTORY_RESERVE_PCT: u64 = 10;
+/// Floor of the default history reserve (2 GiB).
+const MIN_HISTORY_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Total filesystem capacity (bytes) of the volume holding `path`, or `None`
-/// when it can't be read. Derived from [`disk_space_bytes`].
-fn detect_disk_capacity_bytes(path: &std::path::Path) -> Option<u64> {
-    disk_space_bytes(path).map(|(_, total)| total)
+/// The default history reserve for a volume of `capacity` bytes (#1781):
+/// [`HISTORY_RESERVE_PCT`]% of it, at least [`MIN_HISTORY_RESERVE_BYTES`], but
+/// never more than half the volume (so a tiny dev disk is not permanently
+/// "under pressure"). Pure.
+fn default_history_reserve_bytes(capacity: u64) -> u64 {
+    (capacity / 100 * HISTORY_RESERVE_PCT)
+        .max(MIN_HISTORY_RESERVE_BYTES)
+        .min(capacity / 2)
+}
+
+/// The adaptive retention budget (#1781): at most
+/// `min(HISTORY_DISK_FRACTION_PCT% × capacity, read_model + (free − reserve))`.
+/// Capacity alone over-promised: on a 25 GB root with 10 GB free the old
+/// capacity share (with its 8 GiB floor) was 15 GB, more than the disk had
+/// free, so ENOSPC came before retention. Counting only the free space above
+/// the reserve (plus what the read model already occupies, which eviction can
+/// reuse) keeps the budget reachable. Pure, saturating.
+fn history_budget_bytes(capacity: u64, free: u64, read_model_bytes: u64, reserve: u64) -> u64 {
+    let share = capacity / 100 * HISTORY_DISK_FRACTION_PCT;
+    let reachable = read_model_bytes.saturating_add(free.saturating_sub(reserve));
+    share.min(reachable)
+}
+
+#[cfg(test)]
+mod disk_pressure_rail_tests {
+    use nano_server_storage::disk_pressure::DiskPressure;
+
+    use super::{disk_pressure_shed_reason, observe_disk_pressure};
+
+    #[test]
+    fn creates_are_rejected_only_while_below_the_reserve() {
+        // A local tracker, never the process-global one, so this cannot shed
+        // creates in concurrently running tests.
+        let p = DiskPressure::new();
+        p.set_reserve(2 * 1024 * 1024 * 1024);
+        observe_disk_pressure(&p, Some(10 * 1024 * 1024 * 1024));
+        assert_eq!(disk_pressure_shed_reason(&p), None);
+        observe_disk_pressure(&p, Some(1024 * 1024 * 1024));
+        let reason = disk_pressure_shed_reason(&p).expect("below reserve sheds");
+        assert!(reason.contains("1024 MiB"), "{reason}");
+        assert!(reason.contains("2048 MiB"), "{reason}");
+        observe_disk_pressure(&p, Some(3 * 1024 * 1024 * 1024));
+        assert_eq!(disk_pressure_shed_reason(&p), None);
+    }
+
+    #[test]
+    fn an_unarmed_rail_never_sheds() {
+        let p = DiskPressure::new();
+        observe_disk_pressure(&p, Some(0));
+        assert_eq!(disk_pressure_shed_reason(&p), None);
+    }
+}
+
+#[cfg(test)]
+mod history_budget_tests {
+    use super::{default_history_reserve_bytes, history_budget_bytes};
+
+    const GB: u64 = 1_000_000_000;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn merlin_budget_fits_in_free_space() {
+        // #1781 observed: 25 GB root, 10 GB free, 1.5 GB read model. The old
+        // formula gave ~15 GB (> free). Now: 1.5 + (10 - 2.5) = 9 GB.
+        let cap = 25 * GB;
+        let reserve = default_history_reserve_bytes(cap);
+        assert_eq!(reserve, cap / 100 * 10);
+        let budget = history_budget_bytes(cap, 10 * GB, 1_500_000_000, reserve);
+        assert!(budget < 10 * GB, "budget {budget} must fit in free space");
+        assert_eq!(budget, 1_500_000_000 + 10 * GB - reserve);
+    }
+
+    #[test]
+    fn capacity_share_caps_a_mostly_empty_disk() {
+        let cap = 1000 * GB;
+        let budget = history_budget_bytes(cap, 990 * GB, 0, 100 * GB);
+        assert_eq!(budget, cap / 100 * 60);
+    }
+
+    #[test]
+    fn free_below_reserve_leaves_only_the_current_store() {
+        assert_eq!(history_budget_bytes(100 * GB, GB, 3 * GB, 10 * GB), 3 * GB);
+    }
+
+    #[test]
+    fn saturates_instead_of_overflowing() {
+        assert_eq!(
+            history_budget_bytes(u64::MAX, u64::MAX, u64::MAX, 0),
+            u64::MAX / 100 * 60
+        );
+    }
+
+    #[test]
+    fn reserve_is_floored_and_capped() {
+        assert_eq!(default_history_reserve_bytes(1000 * GB), 100 * GB);
+        assert_eq!(default_history_reserve_bytes(10 * GB), 2 * GIB);
+        // A 3 GiB dev disk: the 2 GiB floor is capped to half the volume.
+        assert_eq!(default_history_reserve_bytes(3 * GIB), 3 * GIB / 2);
+        assert_eq!(default_history_reserve_bytes(0), 0);
+    }
 }
 
 /// `(available, total)` bytes of the volume holding `path`, via `statvfs`, or
@@ -7813,38 +8103,101 @@ fn disk_space_bytes(_path: &std::path::Path) -> Option<(u64, u64)> {
     None
 }
 
-/// The default read-model retention byte budget (total, across all shards) when
-/// no explicit `NANOBPMN_HISTORY_RETENTION_MB` override is set: a fraction of the
-/// data-dir filesystem capacity, else [`DEFAULT_HISTORY_MB`].
-fn default_history_high_bytes() -> u64 {
+/// Disk figures the history budget and reserve derive from (#1781), measured
+/// once at startup on the data-dir volume.
+#[derive(Debug, Clone, Copy)]
+struct HistoryDiskInputs {
+    /// Volume capacity, if measurable.
+    capacity: Option<u64>,
+    /// Free bytes an unprivileged writer can use, if measurable.
+    free: Option<u64>,
+    /// On-disk size of the read model already (reusable by eviction).
+    read_model_bytes: u64,
+}
+
+/// Measures [`HistoryDiskInputs`] for the read-model data dir.
+fn history_disk_inputs(read_model_bytes: u64) -> HistoryDiskInputs {
     let (_, db) = resolve_data_paths();
-    let cap = db
+    let space = db
         .as_deref()
         .and_then(|p| p.parent())
-        .and_then(detect_disk_capacity_bytes);
-    match cap {
-        Some(bytes) => {
-            (bytes / 100 * HISTORY_DISK_FRACTION_PCT).max(DEFAULT_HISTORY_MB * 1024 * 1024)
+        .and_then(disk_space_bytes);
+    HistoryDiskInputs {
+        capacity: space.map(|(_, total)| total),
+        free: space.map(|(free, _)| free),
+        read_model_bytes,
+    }
+}
+
+/// The history reserve (#1781): `NANOBPMN_HISTORY_RESERVE_MB` when set (`0`
+/// disables the reserve and with it disk-pressure degradation), else
+/// [`default_history_reserve_bytes`] of the measured capacity, else `0` (an
+/// unmeasurable volume cannot be guarded).
+fn history_reserve_bytes(inputs: &HistoryDiskInputs) -> u64 {
+    match std::env::var("NANOBPMN_HISTORY_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        Some(mb) => mb.saturating_mul(1024 * 1024),
+        None => inputs
+            .capacity
+            .map(default_history_reserve_bytes)
+            .unwrap_or(0),
+    }
+}
+
+/// The default adaptive retention budget (total, across all shards) when no
+/// explicit `NANOBPMN_HISTORY_RETENTION_MB` is set: [`history_budget_bytes`]
+/// over the measured disk, or [`DEFAULT_HISTORY_MB`] only when the volume
+/// can't be measured.
+fn default_history_high_bytes(inputs: &HistoryDiskInputs, reserve: u64) -> u64 {
+    match (inputs.capacity, inputs.free) {
+        (Some(cap), Some(free)) => {
+            history_budget_bytes(cap, free, inputs.read_model_bytes, reserve).max(1)
         }
-        None => DEFAULT_HISTORY_MB * 1024 * 1024,
+        _ => DEFAULT_HISTORY_MB * 1024 * 1024,
     }
 }
 
 /// Resolved read-model history retention policy (see [`retention_from_env`]).
 #[derive(Debug, PartialEq, Eq)]
 enum RetentionCfg {
-    /// No pruning — history grows with cumulative throughput. Opt-in via
-    /// `NANOBPMN_HISTORY_RETENTION=off` (the adaptive policy is the default).
+    /// No pruning (**the default when no archive target is configured**,
+    /// #1781): history is never deleted without the operator's consent. Disk
+    /// growth is bounded by disk-pressure degradation instead (creates are
+    /// rejected once free space reaches the reserve).
     Off,
-    /// Cap the retained terminal set at a fixed total instance count.
+    /// Cap the retained terminal set at a fixed total instance count, deleting
+    /// the oldest without archiving (legacy opt-in history loss).
     Fixed(usize),
-    /// Prune terminal instances under disk pressure so the read-model store's
-    /// total on-disk size tracks `total_high_bytes` instead of growing without
-    /// bound. The default when nothing is configured.
-    Adaptive { total_high_bytes: u64 },
+    /// Disk-pressure pruning that DELETES evicted history without archiving it.
+    /// Opt-in only (`NANOBPMN_HISTORY_RETENTION=drop`); every batch is logged
+    /// and counted.
+    Drop { total_high_bytes: u64 },
+    /// Archive-then-prune (#1781): disk-pressure pruning where every batch is
+    /// durably written to `dir` before it is deleted. The default whenever
+    /// `NANOBPMN_HISTORY_ARCHIVE_DIR` is set.
+    Archive {
+        total_high_bytes: u64,
+        dir: std::path::PathBuf,
+    },
 }
 
-/// Per-shard slice of a [`RetentionCfg`], handed to each exporter thread.
+impl RetentionCfg {
+    /// The mode label used in logs and the `nanobpm_history_retention_mode`
+    /// metric.
+    fn mode_label(&self) -> &'static str {
+        match self {
+            RetentionCfg::Off => "off",
+            RetentionCfg::Fixed(_) => "fixed",
+            RetentionCfg::Drop { .. } => "drop",
+            RetentionCfg::Archive { .. } => "archive",
+        }
+    }
+}
+
+/// Per-shard slice of a [`RetentionCfg`], handed to each exporter thread. The
+/// archive directory (if any) is passed to the shard's pruner separately.
 #[derive(Clone, Copy)]
 enum ShardRetention {
     Off,
@@ -7860,93 +8213,139 @@ enum ShardRetention {
 /// sweeps delete far fewer than this cap.
 const PRUNE_BATCH_MAX: usize = 16_384;
 
-/// Resolves the read-model retention policy from the environment.
+/// Resolves the read-model retention policy from the environment (#1781).
 ///
-/// Retention bounds the *read model* (projected completed-instance history),
-/// which is otherwise unbounded and — under sustained high throughput — the
-/// dominant memory/disk consumer (each terminal instance keeps its full variable
-/// payload; the journal is compacted independently). It defaults to **adaptive**
-/// (disk-pressure-driven) so the read model is bounded out of the box; a
-/// large-payload workload that previously grew the store without limit now holds
-/// near a disk-fraction budget instead.
+/// Principle: never delete history the operator has neither archived nor
+/// explicitly agreed to lose; under disk pressure, degrade (shed creates)
+/// before deleting or crashing.
 ///
-/// - `NANOBPMN_HISTORY_RETENTION=adaptive`/`auto`/`dynamic` (**default**):
-///   disk-pressure-driven pruning. The store's total on-disk size is held near
-///   `NANOBPMN_HISTORY_RETENTION_MB` (default: [`HISTORY_DISK_FRACTION_PCT`]% of
-///   the data-dir filesystem capacity, or [`DEFAULT_HISTORY_MB`] MiB when the
-///   capacity can't be detected).
-/// - `NANOBPMN_HISTORY_RETENTION=off`/`none`/`disabled`: no pruning — full
-///   history retained, growing without bound (the pre-1.0 behaviour). Opt-in.
-/// - `NANOBPMN_HISTORY_MAX_INSTANCES=<n>` (`n > 0`): legacy fixed cap — retain at
-///   most `n` terminal instances (takes precedence over the adaptive default).
-fn retention_from_env() -> RetentionCfg {
+/// - `NANOBPMN_HISTORY_ARCHIVE_DIR=<dir>`: a local or mounted directory that
+///   evicted history is archived to (gzip NDJSON segments + manifest). When set,
+///   `archive` is the default mode.
+/// - `NANOBPMN_HISTORY_RETENTION=archive`: archive-then-prune, held near
+///   `NANOBPMN_HISTORY_RETENTION_MB` (default [`history_budget_bytes`]). Without
+///   an archive directory it resolves to `off` (nothing is deleted).
+/// - `NANOBPMN_HISTORY_RETENTION=drop` (legacy aliases `adaptive`/`auto`/
+///   `dynamic`): the same budget, but evicted history is deleted without an
+///   archive. Opt-in.
+/// - `NANOBPMN_HISTORY_RETENTION=off`/`none`/`disabled`/`0`: no pruning.
+/// - `NANOBPMN_HISTORY_MAX_INSTANCES=<n>` (`n > 0`): legacy fixed cap (drops).
+/// - Unset: `archive` when an archive directory is configured, else the fixed
+///   cap when set, else `off`.
+fn retention_from_env(high_bytes: u64) -> RetentionCfg {
     resolve_retention(
         std::env::var("NANOBPMN_HISTORY_RETENTION")
             .ok()
             .as_deref()
             .map(str::trim),
         history_max_instances_from_env(),
-        adaptive_history_high_bytes_from_env(),
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_DIR")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        high_bytes,
     )
 }
 
-/// Pure policy selection for [`retention_from_env`] (extracted so the default and
-/// opt-out branches are unit-testable without mutating process env):
-/// - explicit `off`/`none`/`disabled`/`0` -> [`RetentionCfg::Off`] (unbounded);
-/// - explicit `adaptive`/`auto`/`dynamic` -> [`RetentionCfg::Adaptive`];
-/// - else a positive `max_instances` -> [`RetentionCfg::Fixed`];
-/// - else (unset / unrecognised, no fixed cap) -> the adaptive default.
+/// Pure policy selection for [`retention_from_env`] (unit-testable without
+/// mutating process env). See there for the table.
 fn resolve_retention(
     retention: Option<&str>,
     max_instances: usize,
+    archive_dir: Option<&str>,
     high_bytes: u64,
 ) -> RetentionCfg {
-    match retention {
+    let archive = archive_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from);
+    let archive_cfg = |dir: std::path::PathBuf| RetentionCfg::Archive {
+        total_high_bytes: high_bytes,
+        dir,
+    };
+    match retention.map(str::to_ascii_lowercase).as_deref() {
         Some("off") | Some("none") | Some("disabled") | Some("0") => RetentionCfg::Off,
-        Some("adaptive") | Some("auto") | Some("dynamic") => RetentionCfg::Adaptive {
+        Some("drop") | Some("adaptive") | Some("auto") | Some("dynamic") => RetentionCfg::Drop {
             total_high_bytes: high_bytes,
         },
-        // Unset (or any other value): honour the legacy fixed cap when explicitly
-        // set, otherwise fall through to the adaptive default so the read model is
-        // bounded without any configuration.
-        _ => match max_instances {
-            0 => RetentionCfg::Adaptive {
-                total_high_bytes: high_bytes,
-            },
-            cap => RetentionCfg::Fixed(cap),
+        // Archive requested but no target: never fall back to deleting.
+        Some("archive") => archive.map_or(RetentionCfg::Off, archive_cfg),
+        // Unset (or unrecognised): archive when a target exists, then the
+        // explicit legacy fixed cap, else off — never a silent drop.
+        _ => match (archive, max_instances) {
+            (Some(dir), _) => archive_cfg(dir),
+            (None, 0) => RetentionCfg::Off,
+            (None, cap) => RetentionCfg::Fixed(cap),
         },
     }
 }
 
 #[cfg(test)]
 mod retention_policy_tests {
+    use std::path::PathBuf;
+
     use super::{RetentionCfg, resolve_retention};
 
     const BUDGET: u64 = 4096;
 
+    fn archive(dir: &str) -> RetentionCfg {
+        RetentionCfg::Archive {
+            total_high_bytes: BUDGET,
+            dir: PathBuf::from(dir),
+        }
+    }
+
     #[test]
-    fn unset_defaults_to_adaptive() {
+    fn unset_without_archive_target_never_deletes() {
+        // #1781: the old default (adaptive) silently deleted history.
+        assert_eq!(resolve_retention(None, 0, None, BUDGET), RetentionCfg::Off);
         assert_eq!(
-            resolve_retention(None, 0, BUDGET),
-            RetentionCfg::Adaptive {
-                total_high_bytes: BUDGET
-            }
+            resolve_retention(None, 0, Some("  "), BUDGET),
+            RetentionCfg::Off
+        );
+    }
+
+    #[test]
+    fn unset_with_archive_target_defaults_to_archive() {
+        assert_eq!(
+            resolve_retention(None, 0, Some("/nas/history"), BUDGET),
+            archive("/nas/history")
+        );
+        // The archive target wins over a legacy drop cap when the mode is unset.
+        assert_eq!(
+            resolve_retention(None, 500, Some("/nas/history"), BUDGET),
+            archive("/nas/history")
+        );
+    }
+
+    #[test]
+    fn archive_without_target_resolves_to_off_not_drop() {
+        assert_eq!(
+            resolve_retention(Some("archive"), 0, None, BUDGET),
+            RetentionCfg::Off
+        );
+        assert_eq!(
+            resolve_retention(Some("ARCHIVE"), 0, Some("/a"), BUDGET),
+            archive("/a")
         );
     }
 
     #[test]
     fn explicit_off_disables_pruning() {
         for v in ["off", "none", "disabled", "0"] {
-            assert_eq!(resolve_retention(Some(v), 0, BUDGET), RetentionCfg::Off);
+            assert_eq!(
+                resolve_retention(Some(v), 500, Some("/a"), BUDGET),
+                RetentionCfg::Off
+            );
         }
     }
 
     #[test]
-    fn explicit_adaptive_uses_budget() {
-        for v in ["adaptive", "auto", "dynamic"] {
+    fn drop_is_explicit_opt_in_and_legacy_adaptive_aliases_it() {
+        for v in ["drop", "adaptive", "auto", "dynamic"] {
             assert_eq!(
-                resolve_retention(Some(v), 0, BUDGET),
-                RetentionCfg::Adaptive {
+                resolve_retention(Some(v), 0, Some("/a"), BUDGET),
+                RetentionCfg::Drop {
                     total_high_bytes: BUDGET
                 }
             );
@@ -7955,41 +8354,30 @@ mod retention_policy_tests {
 
     #[test]
     fn positive_max_instances_takes_the_fixed_cap() {
-        // No retention var set, but a legacy fixed cap is configured.
         assert_eq!(
-            resolve_retention(None, 500, BUDGET),
+            resolve_retention(None, 500, None, BUDGET),
             RetentionCfg::Fixed(500)
-        );
-    }
-
-    #[test]
-    fn explicit_off_beats_a_fixed_cap() {
-        assert_eq!(
-            resolve_retention(Some("off"), 500, BUDGET),
-            RetentionCfg::Off
         );
     }
 
     #[test]
     fn unrecognised_value_falls_through_to_the_default() {
         assert_eq!(
-            resolve_retention(Some("bogus"), 0, BUDGET),
-            RetentionCfg::Adaptive {
-                total_high_bytes: BUDGET
-            }
+            resolve_retention(Some("bogus"), 0, None, BUDGET),
+            RetentionCfg::Off
         );
     }
 }
 
 /// The adaptive read-model retention byte budget: `NANOBPMN_HISTORY_RETENTION_MB`
 /// when set (`> 0`), else [`default_history_high_bytes`].
-fn adaptive_history_high_bytes_from_env() -> u64 {
+fn adaptive_history_high_bytes_from_env(inputs: &HistoryDiskInputs, reserve: u64) -> u64 {
     std::env::var("NANOBPMN_HISTORY_RETENTION_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
         .map(|mb| mb * 1024 * 1024)
-        .unwrap_or_else(default_history_high_bytes)
+        .unwrap_or_else(|| default_history_high_bytes(inputs, reserve))
 }
 
 /// The resolved exporter-queue backpressure policy (see
@@ -27160,6 +27548,16 @@ impl ServerImpl {
         if let Some(reason) = self.drain_guard_shed() {
             return Some(reason);
         }
+        // Disk-pressure rail (#1781, always on, both SLA modes): free disk is
+        // below the history reserve, so stop starting new instances (in-flight
+        // work keeps completing) rather than run into an ENOSPC abort or delete
+        // history the operator never agreed to lose. One relaxed load.
+        if let Some(reason) =
+            disk_pressure_shed_reason(nano_server_storage::disk_pressure::global())
+        {
+            crate::metrics::record_admission_shed("disk_pressure");
+            return Some(reason);
+        }
         let cq_limit = self.admission_max_create_queue;
         // Post-credit backlog shed threshold: a burst backstop a margin *above* the
         // unified admission setpoint (the servo's operating band), not the raw
@@ -31668,8 +32066,50 @@ fn sample_storage_usage(
     }
     let (segments, bytes) = shared.uncompacted_usage();
     health.set_journal_usage(segments, bytes);
-    health.set_disk(disk_space_bytes(&shared.dir));
+    let disk = disk_space_bytes(&shared.dir);
+    health.set_disk(disk);
     log_health_alert_transitions(health, thresholds);
+    observe_disk_pressure(
+        nano_server_storage::disk_pressure::global(),
+        disk.map(|(free, _)| free),
+    );
+}
+
+/// Feeds a free-space sample to the disk-pressure rail (#1781) and logs each
+/// transition once: ERROR on entering degradation, INFO on leaving it.
+fn observe_disk_pressure(
+    pressure: &nano_server_storage::disk_pressure::DiskPressure,
+    free: Option<u64>,
+) {
+    match pressure.observe(free) {
+        Some(true) => tracing::error!(
+            free_mib = pressure.free() / 1024 / 1024,
+            reserve_mib = pressure.reserve() / 1024 / 1024,
+            "DISK PRESSURE: free disk below the history reserve — rejecting new process \
+             instances (in-flight work continues). Add disk, configure \
+             NANOBPMN_HISTORY_ARCHIVE_DIR, or opt in to NANOBPMN_HISTORY_RETENTION=drop"
+        ),
+        Some(false) => tracing::info!(
+            free_mib = pressure.free() / 1024 / 1024,
+            "disk pressure cleared — accepting new process instances again"
+        ),
+        None => {}
+    }
+}
+
+/// The create-admission rejection message while the node is in disk-pressure
+/// degradation (#1781), else `None`.
+fn disk_pressure_shed_reason(
+    pressure: &nano_server_storage::disk_pressure::DiskPressure,
+) -> Option<String> {
+    pressure.degraded().then(|| {
+        format!(
+            "Disk pressure: free disk ({} MiB) is below the history reserve ({} MiB); new \
+             process instances are rejected until space is freed. Retry after a backoff.",
+            pressure.free() / 1024 / 1024,
+            pressure.reserve() / 1024 / 1024,
+        )
+    })
 }
 
 /// Logs each degraded cause once on entry (WARN) and once on exit (INFO).
@@ -33048,7 +33488,7 @@ mod snapshot_health_tick_tests {
         let (free, total) = disk_space_bytes(&std::env::temp_dir()).expect("statvfs");
         assert!(total > 0 && free <= total);
         assert_eq!(
-            detect_disk_capacity_bytes(&std::env::temp_dir()),
+            disk_space_bytes(&std::env::temp_dir()).map(|(_, total)| total),
             Some(total)
         );
     }

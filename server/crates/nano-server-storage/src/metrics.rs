@@ -97,6 +97,13 @@ struct Metrics {
     /// means the remote exporter rejected a batch as unacceptable; the node
     /// dropped it (delivery is best-effort in remote mode) rather than wedging.
     read_model_export_drops_total: IntCounter,
+    /// Read-model history retention (#1781) — see `record_history_eviction`.
+    history_evicted_instances_total: prometheus::IntCounterVec,
+    history_archive_failures_total: IntCounter,
+    history_archive_last_success_seconds: IntGauge,
+    history_storage_bytes: prometheus::IntGaugeVec,
+    history_retention_mode: prometheus::IntGaugeVec,
+    disk_pressure_degraded: IntGauge,
     /// Off-heap orphans quarantined inside replicated (Raft) state-machine
     /// application, where the durable `VariablesLost` incident is deliberately
     /// NOT raised (it would mint a replica-local key and wall-clock timestamp,
@@ -584,6 +591,54 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     )
     .expect("valid counter");
 
+    let history_evicted_instances_total = prometheus::IntCounterVec::new(
+        prometheus::Opts::new(
+            "nanobpm_history_evicted_instances_total",
+            "Terminal process instances evicted from the read model by history \
+             retention (#1781), by how: `archive` (durably archived first) or \
+             `drop` (deleted without an archive — opt-in history loss).",
+        ),
+        &["mode"],
+    )
+    .expect("valid counter");
+    let history_archive_failures_total = IntCounter::new(
+        "nanobpm_history_archive_failures_total",
+        "History archive batches the archive target did not acknowledge; the \
+         eviction was rolled back, so nothing was deleted (#1781).",
+    )
+    .expect("valid counter");
+    let history_archive_last_success_seconds = IntGauge::new(
+        "nanobpm_history_archive_last_success_timestamp_seconds",
+        "Unix time of the last history batch durably acknowledged by the archive \
+         (0 = none yet). Archive lag = now minus this while evictions are due (#1781).",
+    )
+    .expect("valid gauge");
+    let history_storage_bytes = prometheus::IntGaugeVec::new(
+        prometheus::Opts::new(
+            "nanobpm_history_storage_bytes",
+            "Read-model history storage figures (#1781): `read_model` (live bytes \
+             across shards), `budget` (retention budget), `disk_free` (free bytes on \
+             the data volume), `reserve` (free-space floor kept for journal/snapshots/OS).",
+        ),
+        &["kind"],
+    )
+    .expect("valid gauge");
+    let history_retention_mode = prometheus::IntGaugeVec::new(
+        prometheus::Opts::new(
+            "nanobpm_history_retention_mode",
+            "The active read-model retention mode (1 on the active `mode` label): \
+             off, archive, drop or fixed (#1781).",
+        ),
+        &["mode"],
+    )
+    .expect("valid gauge");
+    let disk_pressure_degraded = IntGauge::new(
+        "nanobpm_disk_pressure_degraded",
+        "1 while free disk is below the history reserve and new process instances \
+         are rejected (disk-pressure degradation, #1781); 0 otherwise.",
+    )
+    .expect("valid gauge");
+
     let stream_connections_active = IntGauge::new(
         "nanobpm_stream_connections_active",
         "Active falcon WebSocket connections.",
@@ -1026,6 +1081,12 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(stream_credit_stalls_total.clone())))
         .and(registry.register(Box::new(read_model_export_retries_total.clone())))
         .and(registry.register(Box::new(read_model_export_drops_total.clone())))
+        .and(registry.register(Box::new(history_evicted_instances_total.clone())))
+        .and(registry.register(Box::new(history_archive_failures_total.clone())))
+        .and(registry.register(Box::new(history_archive_last_success_seconds.clone())))
+        .and(registry.register(Box::new(history_storage_bytes.clone())))
+        .and(registry.register(Box::new(history_retention_mode.clone())))
+        .and(registry.register(Box::new(disk_pressure_degraded.clone())))
         .and(registry.register(Box::new(offheap_orphans_unreported_total.clone())))
         .and(registry.register(Box::new(stream_connections_active.clone())))
         .and(registry.register(Box::new(stream_frame_processing_seconds.clone())))
@@ -1106,6 +1167,12 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         stream_credit_stalls_total,
         read_model_export_retries_total,
         read_model_export_drops_total,
+        history_evicted_instances_total,
+        history_archive_failures_total,
+        history_archive_last_success_seconds,
+        history_storage_bytes,
+        history_retention_mode,
+        disk_pressure_degraded,
         offheap_orphans_unreported_total,
         stream_connections_active,
         stream_frame_processing_seconds,
@@ -1833,6 +1900,53 @@ pub fn record_read_model_export_retry() {
 /// allowed to wedge the pipeline.
 pub fn record_read_model_export_drop() {
     METRICS.read_model_export_drops_total.inc();
+}
+
+/// Counts `count` terminal instances evicted by history retention (#1781),
+/// labelled `archive` (archived before deletion) or `drop` (deleted without an
+/// archive — the opt-in loss the operator chose).
+pub fn record_history_eviction(archived: bool, count: u64) {
+    let mode = if archived { "archive" } else { "drop" };
+    METRICS
+        .history_evicted_instances_total
+        .with_label_values(&[mode])
+        .inc_by(count);
+}
+
+/// Records one history archive batch the target failed to acknowledge (#1781).
+pub fn record_history_archive_failure() {
+    METRICS.history_archive_failures_total.inc();
+}
+
+/// Records a history archive batch durably acknowledged at `unix_secs`.
+pub fn record_history_archive_success(unix_secs: u64) {
+    METRICS
+        .history_archive_last_success_seconds
+        .set(unix_secs.min(i64::MAX as u64) as i64);
+}
+
+/// Sets one read-model history storage figure (`read_model`, `budget`,
+/// `disk_free`, `reserve`) in bytes (#1781).
+pub fn set_history_storage_bytes(kind: &str, bytes: u64) {
+    METRICS
+        .history_storage_bytes
+        .with_label_values(&[kind])
+        .set(bytes.min(i64::MAX as u64) as i64);
+}
+
+/// Marks `mode` as the active read-model retention mode (#1781).
+pub fn set_history_retention_mode(mode: &str) {
+    for m in ["off", "archive", "drop", "fixed"] {
+        METRICS
+            .history_retention_mode
+            .with_label_values(&[m])
+            .set(i64::from(m == mode));
+    }
+}
+
+/// Sets the disk-pressure degradation flag gauge (#1781).
+pub fn set_disk_pressure_degraded(degraded: bool) {
+    METRICS.disk_pressure_degraded.set(i64::from(degraded));
 }
 
 /// Records one off-heap-orphan quarantine detected inside replicated (Raft)
