@@ -1099,10 +1099,43 @@ function scopeOpen(code, from, pos, isLambda) {
   for (let k = from; k < pos; k++) {
     const c = code[k];
     if (c === '(' || c === '{' || c === '[') depth++;
-    else if (c === ')' || c === '}' || c === ']') { if (--depth < 0) return false; }
+    else if (c === ')' || c === '}' || c === ']') {
+      if (--depth < 0) {
+        // A local declared in a `for (...)` / `try (...)` header stays in
+        // scope through the statement that header governs (#2264 review).
+        if (c !== ')' || isLambda) return false;
+        const open = matchingOpen(code, k);
+        if (open < 0 || !/\b(?:for|try)\s*$/.test(code.slice(Math.max(0, open - 10), open))) return false;
+        return pos < governedEnd(code, k + 1);
+      }
+    }
     else if (exprLambda && depth === 0 && (c === ',' || c === ';')) return false;
   }
   return true;
+}
+
+/** Index of the `(` matching the `)` at `close`, or -1. */
+function matchingOpen(code, close) {
+  let depth = 0;
+  for (let k = close; k >= 0; k--) {
+    const c = code[k];
+    if (c === ')' || c === '}' || c === ']') depth++;
+    else if (c === '(' || c === '{' || c === '[') { if (--depth === 0) return k; }
+  }
+  return -1;
+}
+
+/** End index of the statement (block or single statement) starting at `from`. */
+function governedEnd(code, from) {
+  let i = from;
+  while (i < code.length && /\s/.test(code[i])) i++;
+  if (code[i] !== '{') return i + statementText(code, i).length + 1;
+  let depth = 0;
+  for (let k = i; k < code.length; k++) {
+    if (code[k] === '{') depth++;
+    else if (code[k] === '}' && --depth === 0) return k;
+  }
+  return code.length;
 }
 
 /** Whether the occurrence of `f` at `pos` declares a binding (local or lambda parameter) rather than using one. */

@@ -1201,3 +1201,30 @@ for (const [form, expired] of [
     assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
   });
 }
+
+// A local declared in a for/try header stays in scope through the governed
+// statement, so it shadows the field there (#2264 review).
+for (const [form, body] of [
+  ['enhanced-for block', 'for (Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder : bs) { process(miBuilder); }'],
+  ['enhanced-for statement', 'for (Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder : bs) process(miBuilder);'],
+  ['classic for', 'for (Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder = null; ; ) { process(miBuilder); }'],
+  ['try-with-resources', 'try (var miBuilder = res()) { process(miBuilder); }'],
+]) {
+  test(`a helper called with a ${form} local shadowing the field is not expanded per row (#2264 review)`, () => {
+    const chains = parseFile(`class T {${SHADOW_HDR}
+      void t(java.util.List<Consumer<MultiInstanceLoopCharacteristicsBuilder>> bs) { ${body} }
+    }`);
+    assert.equal(chains.length, 1);
+    assert.equal(chains[0].variant, null);
+  });
+}
+
+test('a for-header local goes out of scope after its loop (#2264 review)', () => {
+  const chains = parseFile(`class T {${SHADOW_HDR}
+      void t(java.util.List<Consumer<MultiInstanceLoopCharacteristicsBuilder>> bs) {
+        for (Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder : bs) { bs.size(); }
+        process(miBuilder);
+      }
+    }`);
+  assert.equal(chains.length, 2);
+});
