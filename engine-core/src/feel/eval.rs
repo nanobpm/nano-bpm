@@ -32,18 +32,28 @@ pub struct Budget {
     depth: usize,
     steps: u64,
     elements: u64,
+    /// Set once any budget limit fires. Budget errors are terminal: a caller
+    /// that otherwise falls back on an evaluation error (the filter-index
+    /// probe) must check this and propagate instead of suppressing (#2301).
+    exhausted: bool,
 }
 
 impl Budget {
     fn enter(&mut self) -> Result<(), FeelError> {
         self.depth = self.depth.saturating_add(1);
         if self.depth > MAX_EVAL_DEPTH {
+            self.exhausted = true;
             return Err(FeelError(format!(
                 "evaluation exceeded the maximum depth of {MAX_EVAL_DEPTH} \
                  (nesting or recursive function calls)"
             )));
         }
         self.step()
+    }
+
+    /// Whether a budget limit has fired during this evaluation.
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.exhausted
     }
 
     fn leave(&mut self) {
@@ -53,6 +63,7 @@ impl Budget {
     fn step(&mut self) -> Result<(), FeelError> {
         self.steps = self.steps.saturating_add(1);
         if self.steps > MAX_EVAL_STEPS {
+            self.exhausted = true;
             return Err(FeelError(format!(
                 "evaluation exceeded its budget of {MAX_EVAL_STEPS} steps"
             )));
@@ -67,6 +78,7 @@ impl Budget {
             .steps
             .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
         if self.steps > MAX_EVAL_STEPS {
+            self.exhausted = true;
             return Err(FeelError(format!(
                 "evaluation exceeded its budget of {MAX_EVAL_STEPS} steps"
             )));
@@ -125,6 +137,7 @@ impl Budget {
             .elements
             .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
         if self.elements > MAX_EVAL_ELEMENTS {
+            self.exhausted = true;
             return Err(FeelError(format!(
                 "evaluation exceeded its budget of {MAX_EVAL_ELEMENTS} allocated elements"
             )));
@@ -616,7 +629,11 @@ fn eval_index(obj: &Node, idx: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelErro
     // a 1-based element (negative counts from the end). Otherwise it is a
     // boolean filter evaluated per element, with the item's own bindings in
     // scope.
-    if let Ok(n) = eval_node(idx, ctx) {
+    let probe = eval_node(idx, ctx);
+    if probe.is_err() && ctx.budget.is_exhausted() {
+        return probe;
+    }
+    if let Ok(n) = probe {
         if let Some(f) = n.as_f64() {
             let len = i64::try_from(list.len()).unwrap_or(i64::MAX);
             let i = f as i64;

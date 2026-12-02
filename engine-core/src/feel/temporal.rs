@@ -15,6 +15,9 @@ pub struct Date {
     pub day: u32,
 }
 
+/// Longest accepted zone id (`@Zone` suffix) in bytes (#2301).
+pub const MAX_ZONE_ID_LEN: usize = 64;
+
 /// A wall-clock time, optionally carrying a UTC offset (seconds) and/or a zone
 /// id (only the offset participates in arithmetic; the zone id round-trips for
 /// rendering — we do not embed a timezone database).
@@ -244,6 +247,10 @@ impl Time {
     /// Parse `HH:MM:SS[.fff][Z|±HH:MM][@Zone]`.
     pub fn parse(s: &str) -> Option<Time> {
         let (body, zone) = match s.split_once('@') {
+            // A zone id is copied into every derived time value, so bound its
+            // length at the only place one is created (#2301). IANA ids are
+            // well under this limit.
+            Some((_, zone)) if zone.is_empty() || zone.len() > MAX_ZONE_ID_LEN => return None,
             Some((body, zone)) => (body, Some(zone.to_string())),
             None => (s, None),
         };

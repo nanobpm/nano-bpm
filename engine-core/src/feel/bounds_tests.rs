@@ -78,8 +78,21 @@ fn deepest_accepted_nesting_evaluates_on_a_worker_stack() {
 
 #[test]
 fn unbounded_recursion_through_a_function_is_a_typed_error() {
-    let expr = "{f: function(g, n) g(g, n + 1), r: f(f, 0)}.r".to_string();
-    let e = err_of(expr);
+    // Runs on the recursion stack: the depth limit is sized against it, and
+    // unoptimised frames on some hosts (macOS) overflow the 2 MiB worker stack.
+    let e = std::thread::Builder::new()
+        .stack_size(RECURSION_STACK)
+        .spawn(|| {
+            eval(
+                "{f: function(g, n) g(g, n + 1), r: f(f, 0)}.r",
+                &BTreeMap::new(),
+            )
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+        .unwrap_err()
+        .0;
     assert!(e.contains("maximum depth"), "{e}");
     const {
         assert!(MAX_EVAL_DEPTH > MAX_NESTING_DEPTH);
@@ -464,4 +477,33 @@ fn replacement_template_processing_is_budgeted() {
     let r = on_worker_stack(move || eval("replace(s, \"a\", t)", &vars));
     let err = r.unwrap_err().0;
     assert!(err.contains("step budget"), "{err}");
+}
+
+#[test]
+fn budget_error_in_filter_index_is_not_suppressed() {
+    // The index probe falls back to boolean filtering on an ordinary error,
+    // but a budget error must propagate, not be retried per element (#2301).
+    for expr in [
+        "[1, 2][{f: function(g, n) g(g, n + 1), r: f(f, 0)}.r]",
+        "[1][{f: function(g, n) g(g, n + 1), r: f(f, 0)}.r]",
+    ] {
+        let r = std::thread::Builder::new()
+            .stack_size(RECURSION_STACK)
+            .spawn(move || eval(expr, &BTreeMap::new()))
+            .unwrap()
+            .join()
+            .unwrap();
+        let e = r.unwrap_err().0;
+        assert!(e.contains("exceeded"), "{expr}: {e}");
+    }
+}
+
+#[test]
+fn oversized_zone_id_is_rejected_at_parse() {
+    use super::temporal::{Time, MAX_ZONE_ID_LEN};
+    let ok = format!("10:00:00@{}", "Z".repeat(MAX_ZONE_ID_LEN));
+    assert!(Time::parse(&ok).is_some());
+    let long = format!("10:00:00@{}", "Z".repeat(MAX_ZONE_ID_LEN + 1));
+    assert!(Time::parse(&long).is_none());
+    assert!(Time::parse("10:00:00@").is_none());
 }
