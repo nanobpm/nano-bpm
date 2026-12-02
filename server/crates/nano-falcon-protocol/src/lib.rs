@@ -222,6 +222,19 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #1954: the resource-deletion forward round-trips its exact wire shape.
+    #[test]
+    fn delete_resource_wire_shape() {
+        let wire = serde_json::json!({"type": "deleteResource", "corr": 5, "resourceKey": 42});
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::DeleteResource { corr, resource_key } = &frame else {
+            panic!("decodes as a resource-deletion forward");
+        };
+        assert_eq!((*corr, *resource_key), (5, 42));
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #2179: the definition-suspension forward round-trips its exact wire
     /// shape (both selection forms) and its outcome body.
     #[test]
@@ -837,6 +850,18 @@ pub enum ClientFrame {
         corr: u64,
         process_definition_keys: Vec<u64>,
         suspended: bool,
+    },
+    /// **Intra-cluster only.** A gateway that does not own the deploy partition
+    /// (partition 0) forwards a resource deletion (#1954) to its owner, which
+    /// applies `Command::DeleteResource` like a deployment and fans the
+    /// `ResourceDeleted` event out. Answered by a `CommandResult`: 200 with the
+    /// deleted resource's `DeletedResourceKind` as JSON, or 404/409/503/5xx
+    /// with the detail string. Only sent while every peer advertises
+    /// `FEATURE_RESOURCE_DELETION` (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    DeleteResource {
+        corr: u64,
+        resource_key: u64,
     },
     /// **Intra-cluster only.** A gateway forwards a by-key process-instance
     /// resumption to the peer that owns the instance's partition. Answered by a

@@ -1082,6 +1082,14 @@ impl PeerLink {
         .await
     }
 
+    /// Forwards a resource deletion (#1954) to this peer (the deploy-partition
+    /// owner), which applies it like a deployment and fans it out. A 200 reply
+    /// carries the deleted resource's kind.
+    pub async fn delete_resource(&self, resource_key: u64) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::DeleteResource { corr, resource_key })
+            .await
+    }
+
     /// Asks this peer for the keys of the instances of `process_definition_keys`
     /// its read model projects in the state a definition suspend
     /// (`suspended = false`: ACTIVE) or resume (`suspended = true`: SUSPENDED)

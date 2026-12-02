@@ -938,6 +938,7 @@ async fn handle_client_frame(
         ClientFrame::DeleteInstanceHistory { .. } => "delete_instance_history",
         ClientFrame::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
         ClientFrame::ListDefinitionInstances { .. } => "list_definition_instances",
+        ClientFrame::DeleteResource { .. } => "delete_resource",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
         ClientFrame::RouteSubscription { .. } => "route_subscription",
@@ -1586,6 +1587,24 @@ async fn handle_client_frame(
                 status: 200,
                 body: Some(Value::from(keys)),
             });
+        }
+        ClientFrame::DeleteResource { corr, resource_key } => {
+            // A non-owner gateway forwarded this to the deploy-partition owner
+            // (#1954). Apply it locally only: a node that no longer owns
+            // partition 0 answers 503 and never forwards again.
+            let frame = match server.delete_resource_local(resource_key).await {
+                Ok(kind) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: serde_json::to_value(kind).ok(),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
         }
         ClientFrame::InstallDeployment {
             corr,

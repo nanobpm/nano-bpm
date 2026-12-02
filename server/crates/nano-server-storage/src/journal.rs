@@ -2659,7 +2659,8 @@ impl Journal {
             | Command::UnassignUserTask { .. }
             | Command::UpdateUserTask { .. }
             | Command::SuspendInstance { .. }
-            | Command::DeleteProcessInstanceHistory { .. } => false,
+            | Command::DeleteProcessInstanceHistory { .. }
+            | Command::DeleteResource { .. } => false,
             Command::CompleteJob { job_key, .. }
             | Command::FailJob { job_key, .. }
             | Command::ThrowJobError { job_key, .. } => {

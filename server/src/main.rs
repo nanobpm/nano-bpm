@@ -5623,6 +5623,7 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // never-transitioned version is omitted, so a never-suspended seed stays
     // decodable by OLD-binary peers in a mixed-binary rolling upgrade.
     events.extend(state.definition_suspension_seed());
+    events.extend(state.resource_deletion_seed());
     events
 }
 
@@ -20879,6 +20880,24 @@ impl ServerImpl {
         from: ProcessInstanceState,
     ) -> Result<Vec<BatchItem>, (u16, String)> {
         let def_keys: Vec<u64> = outcomes.iter().map(|o| o.process_definition_key).collect();
+        Ok(self
+            .cluster_definition_instance_keys(&def_keys, from)
+            .await?
+            .into_iter()
+            .map(BatchItem::process_instance)
+            .collect())
+    }
+
+    /// The keys of every instance of `def_keys` in state `from` (`ACTIVE` or
+    /// `SUSPENDED`), collected from EVERY node's read model (#2205) — each node
+    /// projects only its own partitions. Any peer that cannot answer fails the
+    /// collection (503).
+    async fn cluster_definition_instance_keys(
+        &self,
+        def_keys: &[u64],
+        from: ProcessInstanceState,
+    ) -> Result<std::collections::BTreeSet<u64>, (u16, String)> {
+        let def_keys: Vec<u64> = def_keys.to_vec();
         let mut all: std::collections::BTreeSet<u64> = self
             .local_definition_instance_keys(&def_keys, from)
             .into_iter()
@@ -20922,7 +20941,273 @@ impl ServerImpl {
                 .unwrap_or_default();
             all.extend(keys);
         }
-        Ok(all.into_iter().map(BatchItem::process_instance).collect())
+        Ok(all)
+    }
+
+    /// `POST /v2/resources/{resourceKey}/deletion` (`deleteResource`, #1954):
+    /// deletes a deployed process definition, decision requirements
+    /// definition, form or generic resource with Camunda 8.8 semantics — a
+    /// process definition with live (`ACTIVE` or `SUSPENDED`) instances
+    /// anywhere in the cluster is rejected 409, never drained. With
+    /// `deleteHistory: true` on a process definition, a
+    /// `DELETE_PROCESS_INSTANCE` batch then deletes the history of its ENDED
+    /// instances through the shared batch seam and
+    /// [`Self::delete_process_instance_history_core`], and is returned in
+    /// `batchOperation`; for every other resource type the flag is ignored.
+    pub(crate) async fn delete_resource_impl(
+        &self,
+        path_params: &models::DeleteResourcePathParams,
+        body: &Option<models::DeleteResourceRequest>,
+    ) -> Result<apis::resource::DeleteResourceResponse, ()> {
+        use apis::resource::DeleteResourceResponse as Resp;
+        let fail = |(status, detail): (u16, String)| match status {
+            400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            )),
+            404 => Resp::Status404_TheResourceIsNotFound(rejection(ProblemKind::NotFound, detail)),
+            409 => Resp::Status409_TheProcessDefinitionIsStillDraining(rejection(
+                ProblemKind::InvalidState,
+                detail,
+            )),
+            503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                ProblemKind::Unavailable,
+                detail,
+            )),
+            _ => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                "Internal error",
+                500,
+                detail,
+            )),
+        };
+        let raw = &path_params.resource_key;
+        let Ok(resource_key) = raw.parse::<u64>() else {
+            return Ok(fail((
+                400,
+                format!("Expected a numeric resourceKey, but got '{raw}'"),
+            )));
+        };
+        let delete_history = body
+            .as_ref()
+            .and_then(|b| b.delete_history)
+            .unwrap_or(false);
+        let operation_reference = body.as_ref().and_then(|b| b.operation_reference);
+        // Rolling-upgrade gate (ADR 0066): the `ResourceDeleted` event fans out
+        // to every node, so every peer must decode it (and the forward frame).
+        if !self
+            .peers
+            .all_peers_support(nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION)
+            .await
+        {
+            return Ok(fail((
+                503,
+                "resource deletion unavailable: a peer does not support it yet \
+                 (rolling upgrade in progress) or is unreachable"
+                    .to_string(),
+            )));
+        }
+        // The engine rejects a definition with live instances on the deploy
+        // partition; instances on every other partition are checked here,
+        // cluster-wide, before the definition is removed.
+        let mut live = 0usize;
+        for from in [
+            ProcessInstanceState::Active,
+            ProcessInstanceState::Suspended,
+        ] {
+            match self
+                .cluster_definition_instance_keys(&[resource_key], from)
+                .await
+            {
+                Ok(keys) => live = live.saturating_add(keys.len()),
+                Err(e) => return Ok(fail(e)),
+            }
+        }
+        if live > 0 {
+            return Ok(fail((
+                409,
+                format!(
+                    "Expected to delete resource with key '{resource_key}', but there are \
+                     {live} running instances of it"
+                ),
+            )));
+        }
+        let kind = match self.apply_resource_deletion(resource_key).await {
+            Ok(kind) => kind,
+            Err(e) => return Ok(fail(e)),
+        };
+        let batch_operation =
+            if delete_history && kind == nanobpmn_engine_core::DeletedResourceKind::Process {
+                let key = self.delete_definition_history_batch(resource_key, operation_reference);
+                types::Nullable::Present(models::BatchOperationCreatedResult::new(
+                    key.to_string(),
+                    models::BatchOperationTypeEnum::DeleteProcessInstance,
+                ))
+            } else {
+                types::Nullable::Null
+            };
+        Ok(Resp::Status200_TheResourceIsDeleted(
+            models::DeleteResourceResponse::new(
+                models::ResourceKey(resource_key.to_string()),
+                batch_operation,
+            ),
+        ))
+    }
+
+    /// Mints the `DELETE_PROCESS_INSTANCE` batch of a `deleteHistory` resource
+    /// deletion (#1954): every ENDED (COMPLETED or TERMINATED) instance of the
+    /// deleted process definition, live store and terminal archive alike, with
+    /// descendants covered by a selected ancestor dropped — the same selection
+    /// and per-item core as `POST /v2/process-instances/deletion` (#1948).
+    fn delete_definition_history_batch(
+        &self,
+        process_definition_key: u64,
+        operation_reference: Option<i64>,
+    ) -> u64 {
+        let def_key = process_definition_key.to_string();
+        let selected: Vec<u64> = self
+            .store
+            .try_process_instances_any()
+            .unwrap_or_else(|_| self.store.process_instances())
+            .into_iter()
+            .filter(|i| {
+                i.process_definition_key == def_key
+                    && matches!(
+                        i.state,
+                        ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+                    )
+            })
+            .map(|i| i.key)
+            .collect();
+        let items = dedupe_selected_descendants(selected, |key| {
+            self.store
+                .try_parent_process_instance_key_any(key)
+                .ok()
+                .flatten()
+        })
+        .into_iter()
+        .map(BatchItem::process_instance)
+        .collect();
+        self.drive_process_instance_batch(
+            models::BatchOperationTypeEnum::DeleteProcessInstance,
+            items,
+            move |server, instance| async move {
+                match server
+                    .delete_process_instance_history_core(instance, operation_reference)
+                    .await
+                {
+                    TransitionInstanceOutcome::Ok => Ok(()),
+                    TransitionInstanceOutcome::Conflict(d)
+                    | TransitionInstanceOutcome::NotFound(d)
+                    | TransitionInstanceOutcome::Unavailable(d)
+                    | TransitionInstanceOutcome::Internal(d) => Err(d),
+                }
+            },
+        )
+    }
+
+    /// Deletes `resource_key` on the deploy-partition owner (#1954),
+    /// forwarding over the peer link when this node is not the owner.
+    pub(crate) async fn apply_resource_deletion(
+        &self,
+        resource_key: u64,
+    ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+        let owner = self.deploy_target_node();
+        if owner == self.engine.topology().node_id {
+            return self.delete_resource_local(resource_key).await;
+        }
+        let link = self.peers.link(owner).await.map_err(|e| {
+            (
+                503,
+                format!("deploy-partition owner (node {owner}) unreachable: {e}"),
+            )
+        })?;
+        let res = link.delete_resource(resource_key).await.map_err(|e| {
+            // An unknown outcome is safe to retry: a repeated deletion is a
+            // deterministic 404.
+            (503, format!("resource deletion forward failed: {e}"))
+        })?;
+        if res.status != 200 {
+            let detail = res
+                .body
+                .as_ref()
+                .and_then(|b| b.as_str().map(str::to_string))
+                .unwrap_or_else(|| "resource deletion rejected by owner".to_string());
+            return Err((res.status, detail));
+        }
+        let body = res.body.ok_or((
+            502u16,
+            "owner returned no resource deletion body".to_string(),
+        ))?;
+        serde_json::from_value(body)
+            .map_err(|e| (502u16, format!("malformed resource deletion response: {e}")))
+    }
+
+    /// Applies `Command::DeleteResource` on this node only, as the
+    /// deploy-partition owner, and fans the `ResourceDeleted` event out like a
+    /// deployment; never forwards (the peer-frame handler calls this, so two
+    /// nodes that disagree on the owner cannot loop the frame). Serialized
+    /// with deployments through `deploy_pipeline`.
+    pub(crate) async fn delete_resource_local(
+        &self,
+        resource_key: u64,
+    ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+        let owner = self.deploy_target_node();
+        if owner != self.engine.topology().node_id {
+            return Err((
+                503,
+                format!("this node does not own the deploy partition; the owner is node {owner}"),
+            ));
+        }
+        let Ok(owner_permit) = self.deploy_owners.clone().try_acquire_owned() else {
+            return Err((
+                503,
+                "Too many deployments are in flight; retry later".to_string(),
+            ));
+        };
+        let owner = self.clone();
+        let task = tokio::spawn(async move {
+            let _owner_permit = owner_permit;
+            // Detached like the deploy owner (#1855): a cancelled caller must not
+            // leave partition 0 changed but the other partitions unreplicated.
+            let _serial = owner.deploy_pipeline.clone().lock_owned().await;
+            let command = Command::DeleteResource { resource_key };
+            let events: Vec<Event> = if owner.deploys_through_raft() {
+                let (evs, _commit) = owner.propose_partition_command(0, command, false).await?;
+                evs.iter().cloned().collect()
+            } else {
+                let applied = owner
+                    .engine
+                    .deploy_partition()
+                    .with(move |journal: &mut Journal| {
+                        journal
+                            .apply_command(command)
+                            .map(|(evs, commit)| (evs.iter().cloned().collect::<Vec<_>>(), commit))
+                            .map_err(|e| (e.problem_kind().status(), e.to_string()))
+                    })
+                    .await;
+                let (evs, commit) = applied?;
+                commit.wait().await;
+                evs
+            };
+            let kind = events.iter().find_map(|e| match e {
+                Event::ResourceDeleted { kind, .. } => Some(*kind),
+                _ => None,
+            });
+            let events = Arc::new(events);
+            if !events.is_empty() {
+                owner.replicate_deployment(&events).await;
+                owner.install_into_raft_replicas(&events).await;
+                owner.broadcast_deployment(&events, None).await;
+            }
+            kind.ok_or((
+                500,
+                format!("deleting resource '{resource_key}' emitted no ResourceDeleted event"),
+            ))
+        });
+        match task.await {
+            Ok(r) => r,
+            Err(e) => Err((500, format!("resource deletion task failed: {e}"))),
+        }
     }
 
     /// `POST /v2/process-definitions/suspension` (`suspendProcessDefinitions`,
@@ -72296,6 +72581,232 @@ mod process_instance_deletion_tests {
                 .iter()
                 .all(|e| e.instance_key == live)
         );
+    }
+}
+
+/// `POST /v2/resources/{resourceKey}/deletion` (#1954).
+#[cfg(test)]
+mod resource_deletion_tests {
+    use apis::resource::DeleteResourceResponse as Resp;
+
+    use super::*;
+
+    async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..3000 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for: {what}");
+    }
+
+    async fn deploy(server: &ServerImpl, proc: ProcessDefinition) {
+        let id = proc.id.clone();
+        let mut names = std::collections::HashMap::new();
+        names.insert(id.clone(), format!("{id}.bpmn"));
+        server
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy succeeds");
+    }
+
+    async fn create(server: &ServerImpl, id: &str) -> u64 {
+        server
+            .create_for_stream(Some(id.into()), None, std::collections::BTreeMap::new())
+            .await
+            .expect("create the instance")
+            .0
+    }
+
+    fn model(id: &str, user_task: bool, end: &str) -> ProcessDefinition {
+        let b = ProcessBuilder::new(id).start_event("s");
+        let b = if user_task {
+            b.user_task("wait")
+                .end_event(end)
+                .connect("s", "wait")
+                .connect("wait", end)
+        } else {
+            b.end_event(end).connect("s", end)
+        };
+        b.build().expect("valid process")
+    }
+
+    /// The key of the (only) deployed version `version` of `id`.
+    fn definition_key(server: &ServerImpl, id: &str, version: i32) -> u64 {
+        server
+            .store
+            .process_definitions()
+            .into_iter()
+            .find(|d| d.process_id == id && d.version == version)
+            .map(|d| d.key)
+            .expect("definition projected")
+    }
+
+    async fn delete(server: &ServerImpl, key: &str, delete_history: bool) -> Resp {
+        let mut body = models::DeleteResourceRequest::new();
+        body.delete_history = Some(delete_history);
+        server
+            .delete_resource_impl(
+                &models::DeleteResourcePathParams {
+                    resource_key: key.to_string(),
+                },
+                &Some(body),
+            )
+            .await
+            .expect("handler returns a response")
+    }
+
+    /// A definition with a live instance is rejected 409 and stays deployed;
+    /// once the instance ended it is deleted (200, no batch), the read model
+    /// drops it, no new instance can be created from it, and a second
+    /// deletion is 404. A malformed key is 400.
+    #[tokio::test]
+    async fn rejects_live_definition_then_deletes_it() {
+        let server = ServerImpl::default();
+        deploy(&server, model("waiting", true, "e")).await;
+        let def = definition_key(&server, "waiting", 1);
+        let key = create(&server, "waiting").await;
+        eventually("instance projects", || {
+            server.store.process_instance(key).is_some()
+        })
+        .await;
+
+        let live = delete(&server, &def.to_string(), false).await;
+        assert!(
+            matches!(live, Resp::Status409_TheProcessDefinitionIsStillDraining(_)),
+            "live definition must be 409, got {live:?}"
+        );
+        assert!(server.store.process_definition_by_key(def).is_some());
+
+        assert!(matches!(
+            server.cancel_instance_core(key, None).await,
+            CancelInstanceOutcome::Canceled
+        ));
+        eventually("instance terminates", || {
+            server
+                .store
+                .process_instance(key)
+                .is_some_and(|r| r.state == ProcessInstanceState::Terminated)
+        })
+        .await;
+
+        match delete(&server, &def.to_string(), false).await {
+            Resp::Status200_TheResourceIsDeleted(r) => {
+                assert_eq!(r.resource_key.0, def.to_string());
+                assert_eq!(r.batch_operation, types::Nullable::Null);
+            }
+            other => panic!("expected 200, got {other:?}"),
+        }
+        eventually("definition leaves the read model", || {
+            server.store.process_definition_by_key(def).is_none()
+        })
+        .await;
+        assert!(
+            server
+                .create_for_stream(Some("waiting".into()), None, Default::default())
+                .await
+                .is_err(),
+            "a deleted definition cannot start instances"
+        );
+        // History is kept without deleteHistory.
+        assert!(server.store.process_instance(key).is_some());
+
+        let again = delete(&server, &def.to_string(), false).await;
+        assert!(
+            matches!(again, Resp::Status404_TheResourceIsNotFound(_)),
+            "a deleted resource is 404, got {again:?}"
+        );
+        let bad = delete(&server, "not-a-key", false).await;
+        assert!(
+            matches!(bad, Resp::Status400_TheProvidedDataIsNotValid(_)),
+            "got {bad:?}"
+        );
+    }
+
+    /// Deleting the latest version re-resolves `latest` to the previous one:
+    /// a create by id then starts the older version.
+    #[tokio::test]
+    async fn deleting_latest_version_re_resolves_latest() {
+        let server = ServerImpl::default();
+        deploy(&server, model("versioned", false, "e1")).await;
+        deploy(&server, model("versioned", false, "e2")).await;
+        let v1 = definition_key(&server, "versioned", 1);
+        let v2 = definition_key(&server, "versioned", 2);
+        assert!(matches!(
+            delete(&server, &v2.to_string(), false).await,
+            Resp::Status200_TheResourceIsDeleted(_)
+        ));
+        let key = create(&server, "versioned").await;
+        eventually("instance projects on v1", || {
+            server
+                .store
+                .process_instance(key)
+                .is_some_and(|r| r.process_definition_key == v1.to_string())
+        })
+        .await;
+    }
+
+    /// `deleteHistory` on a process definition mints a
+    /// `DELETE_PROCESS_INSTANCE` batch that deletes every ended instance's
+    /// history (#1948 seam) and returns it in `batchOperation`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_history_mints_a_batch_deleting_ended_instances() {
+        use apis::batch_operation::GetBatchOperationResponse as GetResp;
+        let server = ServerImpl::default();
+        deploy(&server, model("straight", false, "e")).await;
+        let def = definition_key(&server, "straight", 1);
+        let a = create(&server, "straight").await;
+        let b = create(&server, "straight").await;
+        eventually("both instances complete", || {
+            [a, b].iter().all(|k| {
+                server
+                    .store
+                    .process_instance(*k)
+                    .is_some_and(|r| r.state == ProcessInstanceState::Completed)
+            })
+        })
+        .await;
+        let batch = match delete(&server, &def.to_string(), true).await {
+            Resp::Status200_TheResourceIsDeleted(r) => match r.batch_operation {
+                types::Nullable::Present(b) => b,
+                types::Nullable::Null => panic!("deleteHistory must return a batch"),
+            },
+            other => panic!("expected 200, got {other:?}"),
+        };
+        assert_eq!(
+            batch.batch_operation_type,
+            models::BatchOperationTypeEnum::DeleteProcessInstance
+        );
+        let path = models::GetBatchOperationPathParams {
+            batch_operation_key: batch.batch_operation_key,
+        };
+        let mut settled = None;
+        for _ in 0..2_000 {
+            let GetResp::Status200_TheBatchOperationWasFound(r) =
+                server.get_batch_operation_impl(&path).await.unwrap()
+            else {
+                panic!("batch must be found");
+            };
+            if r.state != models::BatchOperationStateEnum::Active {
+                settled = Some(r);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let settled = settled.expect("batch settles");
+        assert_eq!(settled.state, models::BatchOperationStateEnum::Completed);
+        assert_eq!(settled.operations_total_count, 2);
+        eventually("history is gone", || {
+            server.store.process_instance(a).is_none() && server.store.process_instance(b).is_none()
+        })
+        .await;
     }
 }
 

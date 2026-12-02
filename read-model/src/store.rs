@@ -6738,7 +6738,10 @@ fn project_resource_deleted(
     let key = resource_key as i64;
     match kind {
         K::Process => {
-            tx.cexecute("DELETE FROM process_definitions WHERE key = ?1", params![key])?;
+            tx.cexecute(
+                "DELETE FROM process_definitions WHERE key = ?1",
+                params![key],
+            )?;
             tx.cexecute(
                 "DELETE FROM definition_elements WHERE process_definition_key = ?1",
                 params![key],
@@ -6762,7 +6765,10 @@ fn project_resource_deleted(
             tx.cexecute("DELETE FROM forms WHERE form_key = ?1", params![key])?;
         }
         K::Resource => {
-            tx.cexecute("DELETE FROM resources WHERE resource_key = ?1", params![key])?;
+            tx.cexecute(
+                "DELETE FROM resources WHERE resource_key = ?1",
+                params![key],
+            )?;
         }
     }
     Ok(())
@@ -10504,7 +10510,10 @@ mod definition_xml_tests {
         assert!(store.resource_by_key(60).is_none());
         // Idempotent: re-delivery (and an unknown key) deletes nothing more.
         store
-            .export(&[&deleted(42, K::Process), &deleted(7, K::DecisionRequirements)])
+            .export(&[
+                &deleted(42, K::Process),
+                &deleted(7, K::DecisionRequirements),
+            ])
             .unwrap();
     }
 
