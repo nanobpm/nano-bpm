@@ -62,6 +62,8 @@ ALL_HARNESSES=(
   message_start_publish_decision_total_and_sound
   start_message_guard_exact
   publication_decision_kernel_is_safe
+  take_flow_arrival_total_and_exact
+  active_path_collector_total_and_exact
 )
 # `--list` prints the canonical harness list (one per line) and exits; the
 # nightly workflow derives its matrix and failure report from it.
