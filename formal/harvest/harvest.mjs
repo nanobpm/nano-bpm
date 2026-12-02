@@ -423,9 +423,12 @@ export function collectParameterisedConsumers(src) {
   if (body === null) return null;
   const rows = [];
   const seen = new Set();
-  splitArgs(body).forEach((rowText, i) => {
-    const r = rowText.trim();
-    if (!r.startsWith('{') || !r.endsWith('}')) return;
+  const rowTexts = splitArgs(body).map((t) => t.trim()).filter((t) => t !== '');
+  // A row that is not a `{…}` shorthand initializer (an explicit
+  // `new Object[] {…}` or a row reference) cannot be decoded: reject the whole
+  // provider rather than report a partial enumeration (#2264 review).
+  if (rowTexts.some((r) => !r.startsWith('{') || !r.endsWith('}'))) return null;
+  rowTexts.forEach((r, i) => {
     const cells = splitArgs(r.slice(1, -1));
     const lead = cells.length ? resolveArg(cells[0]) : UNRESOLVED;
     const sane = typeof lead === 'string' && /^"/.test(cells[0].trim())
@@ -483,6 +486,11 @@ function providerRows(src, annAt) {
   const decl = new RegExp(`\\bObject\\s*\\[\\s*\\]\\s*\\[\\s*\\]\\s+${expr.replace(/\$/g, '\\$')}\\s*=`, 'g');
   const decls = [...masked.matchAll(decl)];
   if (decls.length !== 1) return null;
+  // The local must be used only by its declaration and the `return`: any other
+  // use (a reassignment, `rows[i][k] = …`, passing it to a mutator) could change
+  // the returned value, so the provider is rejected (#2264 review).
+  const uses = masked.match(new RegExp(`(?<![A-Za-z0-9_$.])${expr.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`, 'g')) || [];
+  if (uses.length !== 2) return null;
   const d = decls[0];
   return initOf(statementText(mbody, d.index + d[0].length).trim());
 }
@@ -585,13 +593,15 @@ export function resolveLambda(expr, constants = {}, depth = 0, consumers = {}) {
           ? resolveConsumerArg(acc[1], constants, consumers, depth, true)
           : resolveLambda(`${param} -> ${st}`, constants, depth, consumers);
         if (part === UNRESOLVED) return UNRESOLVED;
-        // Every statement runs on the lambda's ORIGINAL receiver, but the flat
-        // replay keeps the builder the previous call returned. So a statement
-        // that is followed by another must leave the receiver unchanged: a
+        // Every statement runs on the lambda's ORIGINAL receiver, and the
+        // Consumer returns control to that receiver, but the flat replay keeps
+        // the builder the last call returned. So EVERY statement (the last one
+        // too: the enclosing chain continues after it) must leave the receiver
+        // unchanged: a
         // receiver-advancing call (`sp.embeddedSubProcess().startEvent()…`)
         // or an unbalanced nested scope is rejected rather than replaying the
         // next statement onto the wrong builder (#2264 review).
-        if (k < stmts.length - 1 && changesReceiver(part)) return UNRESOLVED;
+        if (changesReceiver(part)) return UNRESOLVED;
         for (const c of part) out.push(c);
       }
       return out;
@@ -964,7 +974,9 @@ export function parseFile(src) {
     const at = clean.indexOf('Bpmn.createExecutableProcess', idx);
     if (at < 0) break;
     const method = enclosingMethod(clean, at);
-    const constants = collectConstants(clean, { from: method ? method.index : 0, to: at });
+    // Captured constants are visible from every lexically enclosing method, so
+    // collect from the OUTERMOST one (#2264 review).
+    const constants = collectConstants(clean, { from: method ? method.outerIndex : 0, to: at });
     const bindings = params ? parameterisedBindings(clean, at, params) : null;
     if (bindings) {
       // One harvested model per parameterisation (#1713): bind the Consumer
@@ -1003,8 +1015,11 @@ function parameterisedBindings(src, at, params) {
   const code = maskLiterals(src);
   const refs = (name) => new RegExp(`(?<![A-Za-z0-9_$.])${name.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`).test(text);
   const out = [];
-  for (const f of params.fields) if (refs(f)) out.push([f, f]);
   const method = enclosingMethod(src, at);
+  // A helper parameter with a field's name shadows that field: it is resolved
+  // through the helper-call bindings below, never as the field (#2264 review).
+  const shadowed = new Set(method ? method.consumerParams : []);
+  for (const f of params.fields) if (!shadowed.has(f) && refs(f)) out.push([f, f]);
   if (method) {
     for (const p of method.consumerParams) {
       if (!refs(p)) continue;
@@ -1037,6 +1052,7 @@ function statementText(src, at) {
 function enclosingMethod(src, at) {
   const re = /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^()]*)\)\s*(?:throws\s[^{;]*)?\{/g;
   let last = null;
+  let first = null;
   let m;
   while ((m = re.exec(src)) && m.index < at) {
     // a declaration has a return type (or modifiers) before its name — skip
@@ -1050,6 +1066,7 @@ function enclosingMethod(src, at) {
     const open = m.index + m[0].length - 1;
     const body = matchBrace(src, open);
     if (body === null || open + 1 + body.length < at) continue;
+    if (!first) first = m;
     last = m;
   }
   if (!last) return null;
@@ -1059,7 +1076,7 @@ function enclosingMethod(src, at) {
     const name = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
     if (name) consumerParams.push(name[1]);
   }
-  return { name: last[1], index: last.index, consumerParams };
+  return { name: last[1], index: last.index, outerIndex: first.index, consumerParams };
 }
 
 // ---------------------------------------------------------------------------

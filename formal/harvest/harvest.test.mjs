@@ -974,3 +974,65 @@ test('a finished local-class method does not become the enclosing method (#2264 
   assert.equal(chains[0].reason, null, JSON.stringify(chains[0]));
   assert.equal(chains[0].processId, 'proc');
 });
+
+test('a provider with an undecodable row is rejected, not partially enumerated (#2264 review)', async () => {
+  const { collectParameterisedConsumers } = await import('./harvest.mjs');
+  const src = `class T {
+    @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+    @Parameterized.Parameters public static Object[][] p() {
+      return new Object[][] { {"par", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+        new Object[] {"seq", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+    } }`;
+  assert.equal(collectParameterisedConsumers(stripComments(src)), null);
+});
+
+test('a reassigned or mutated provider local is rejected (#2264 review)', async () => {
+  const { collectParameterisedConsumers } = await import('./harvest.mjs');
+  const field = '@Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;';
+  const init = 'Object[][] rows = new Object[][] { {"r", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()} };';
+  for (const extra of ['rows = other();', 'rows[0][1] = null;', 'mutate(rows);']) {
+    const src = `class T { ${field}
+      @Parameterized.Parameters public static Object[][] p() { ${init} ${extra} return rows; } }`;
+    assert.equal(collectParameterisedConsumers(stripComments(src)), null, extra);
+  }
+});
+
+test('a receiver-changing FINAL statement of a multi-statement lambda is rejected (#2264 review)', () => {
+  assert.equal(typeof resolveLambda('t -> { t.zeebeJobType("job"); t.endEvent("inner"); }'), 'symbol');
+  const chain = parseChain(
+    'Bpmn.createExecutableProcess("p").startEvent().serviceTask("task", t -> { t.zeebeJobType("job"); t.endEvent("inner"); }).endEvent("outer").done();',
+    0);
+  assert.notEqual(chain.reason, null);
+});
+
+test('constants of a lexically enclosing method are visible inside an anonymous-class method (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      void outer() {
+        final String PID = "proc";
+        Runnable r = new Runnable() { public void run() {
+          Bpmn.createExecutableProcess(PID).startEvent().endEvent().done();
+        } };
+      }
+    }`);
+  assert.equal(chains[0].reason, null, JSON.stringify(chains[0]));
+  assert.equal(chains[0].processId, 'proc');
+});
+
+test('a helper parameter shadowing the parameterised field binds via its call sites only (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+                                {"b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      }
+      BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder) {
+        return Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+      }
+      void t() { process(m -> m.sequential()); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
