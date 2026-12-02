@@ -510,21 +510,23 @@ impl RaftTransport for PeerTransport {
             // workers so it neither stalls the other partitions' replication
             // tasks sharing the worker nor is itself delayed by them.
             let kind = req.kind();
-            let encode_start = std::time::Instant::now();
-            let (rpc, compressed) = encode_request_offloaded(req).await?;
-            crate::metrics::observe_raft_rpc_stage("leader", "encode", encode_start.elapsed());
+            // Stage timers record on drop too (#1933 review): openraft drops
+            // this future on the AppendEntries deadline, and those misses
+            // must land in the series as `outcome="cancelled"`.
+            let encode_timer = crate::metrics::RaftRpcStageTimer::start("leader", "encode");
+            let (rpc, compressed) = encode_timer.finish(encode_request_offloaded(req).await)?;
             crate::metrics::observe_raft_rpc_wire_bytes(kind, rpc.len());
             let link = self
                 .peers
                 .raft_link(target as u32)
                 .await
                 .map_err(|e| TransportError(e.to_string()))?;
-            let rtt_start = std::time::Instant::now();
-            let result = link
-                .raft_rpc(partition, rpc, compressed)
-                .await
-                .map_err(|e| TransportError(e.to_string()))?;
-            crate::metrics::observe_raft_rpc_stage("leader", "round_trip", rtt_start.elapsed());
+            let rtt_timer = crate::metrics::RaftRpcStageTimer::start("leader", "round_trip");
+            let result = rtt_timer.finish(
+                link.raft_rpc(partition, rpc, compressed)
+                    .await
+                    .map_err(|e| TransportError(e.to_string())),
+            )?;
             if result.status != 200 {
                 return Err(TransportError(format!(
                     "peer raft rpc returned status {} (partition {partition}, target {target})",

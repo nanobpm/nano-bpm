@@ -637,13 +637,14 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         HistogramOpts::new(
             "nanobpm_raft_rpc_seconds",
             "Per-stage latency of a peer Raft RPC (#1933): side=leader stage=encode|round_trip, \
-             side=follower stage=decode|dispatch. Attributes AppendEntries deadline misses.",
+             side=follower stage=decode|dispatch; outcome=ok|error|cancelled. Cancelled/failed \
+             stages are recorded too (drop guard), so deadline misses are not survivor-biased.",
         )
         .buckets(vec![
             0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
             10.0,
         ]),
-        &["side", "stage"],
+        &["side", "stage", "outcome"],
     )
     .expect("valid histogram vec");
     let raft_rpc_wire_bytes = prometheus::HistogramVec::new(
@@ -1888,14 +1889,57 @@ pub fn record_peer_link(elapsed: Duration) {
     METRICS.peer_link_seconds.observe(elapsed.as_secs_f64());
 }
 
-/// Records one stage of a peer Raft RPC (#1933). `side` is `leader` or
+/// Times one stage of a peer Raft RPC (#1933). `side` is `leader` or
 /// `follower`; `stage` is `encode`/`round_trip` (leader) or `decode`/`dispatch`
 /// (follower).
-pub fn observe_raft_rpc_stage(side: &str, stage: &str, elapsed: Duration) {
-    METRICS
-        .raft_rpc_seconds
-        .with_label_values(&[side, stage])
-        .observe(elapsed.as_secs_f64());
+///
+/// The elapsed time is ALWAYS recorded: call [`RaftRpcStageTimer::finish`]
+/// with the stage's result to label it `ok`/`error`; if the guard is dropped
+/// unfinished (openraft drops the send future on its AppendEntries deadline, or
+/// a `?` returns early) it records `outcome="cancelled"` on drop. A histogram
+/// that only saw completed stages would be survivor-biased and hide exactly the
+/// deadline misses it exists to attribute.
+#[must_use = "dropping the timer immediately records a cancelled stage"]
+pub struct RaftRpcStageTimer {
+    side: &'static str,
+    stage: &'static str,
+    start: std::time::Instant,
+    done: bool,
+}
+
+impl RaftRpcStageTimer {
+    pub fn start(side: &'static str, stage: &'static str) -> Self {
+        Self {
+            side,
+            stage,
+            start: std::time::Instant::now(),
+            done: false,
+        }
+    }
+
+    /// Records the stage with `outcome` `ok` or `error` per `result`, and
+    /// hands the result back so it composes with `?`.
+    pub fn finish<T, E>(mut self, result: Result<T, E>) -> Result<T, E> {
+        self.record(if result.is_ok() { "ok" } else { "error" });
+        result
+    }
+
+    fn record(&mut self, outcome: &str) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        METRICS
+            .raft_rpc_seconds
+            .with_label_values(&[self.side, self.stage, outcome])
+            .observe(self.start.elapsed().as_secs_f64());
+    }
+}
+
+impl Drop for RaftRpcStageTimer {
+    fn drop(&mut self) {
+        self.record("cancelled");
+    }
 }
 
 /// Records the wire size of an outbound peer Raft RPC of `kind` (#1933).
@@ -2054,13 +2098,13 @@ mod tests {
     #[test]
     fn raft_rpc_stage_and_wire_series_are_exposed() {
         // #1933: the AppendEntries attribution series must reach the exposition.
-        observe_raft_rpc_stage("leader", "encode", Duration::from_millis(3));
-        observe_raft_rpc_stage("follower", "dispatch", Duration::from_millis(7));
+        let _ = RaftRpcStageTimer::start("leader", "encode").finish(Ok::<(), ()>(()));
+        let _ = RaftRpcStageTimer::start("follower", "dispatch").finish(Err::<(), ()>(()));
         observe_raft_rpc_wire_bytes("append_entries", 4096);
         let out = gather();
         for needle in [
-            "nanobpm_raft_rpc_seconds_count{side=\"leader\",stage=\"encode\"}",
-            "nanobpm_raft_rpc_seconds_count{side=\"follower\",stage=\"dispatch\"}",
+            "nanobpm_raft_rpc_seconds_count{outcome=\"ok\",side=\"leader\",stage=\"encode\"}",
+            "nanobpm_raft_rpc_seconds_count{outcome=\"error\",side=\"follower\",stage=\"dispatch\"}",
             "nanobpm_raft_rpc_wire_bytes_count{kind=\"append_entries\"}",
         ] {
             assert!(
@@ -2068,6 +2112,33 @@ mod tests {
                 "{needle} missing from exposition:\n{out}"
             );
         }
+    }
+
+    #[test]
+    fn raft_rpc_stage_dropped_mid_flight_is_recorded_as_cancelled() {
+        // #1933 review: openraft enforces the AppendEntries deadline by
+        // dropping the send future; the stage must still be recorded.
+        let series = |o: &str| {
+            METRICS
+                .raft_rpc_seconds
+                .with_label_values(&["leader", "round_trip", o])
+                .get_sample_count()
+        };
+        let before = series("cancelled");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("runtime");
+        rt.block_on(async {
+            let fut = async {
+                let t = RaftRpcStageTimer::start("leader", "round_trip");
+                std::future::pending::<()>().await;
+                t.finish(Ok::<(), ()>(()))
+            };
+            let r = tokio::time::timeout(Duration::from_millis(5), fut).await;
+            assert!(r.is_err(), "the future must be dropped by the deadline");
+        });
+        assert_eq!(series("cancelled"), before + 1);
     }
 
     #[test]

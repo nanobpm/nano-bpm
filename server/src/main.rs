@@ -5372,11 +5372,12 @@ impl ServerImpl {
         // #1933: inflate + parse runs on the blocking pool for large payloads so
         // the codec CPU never stalls the async workers other partitions'
         // replication needs; the stage timings attribute deadline misses.
-        let decode_start = std::time::Instant::now();
-        let req = crate::raft_net::decode_request_offloaded(rpc.to_owned(), zip)
-            .await
-            .map_err(|e| (400u16, format!("malformed raft rpc: {e}")))?;
-        crate::metrics::observe_raft_rpc_stage("follower", "decode", decode_start.elapsed());
+        let decode_timer = crate::metrics::RaftRpcStageTimer::start("follower", "decode");
+        let req = decode_timer.finish(
+            crate::raft_net::decode_request_offloaded(rpc.to_owned(), zip)
+                .await
+                .map_err(|e| (400u16, format!("malformed raft rpc: {e}"))),
+        )?;
         let part = self.raft.get(partition).ok_or_else(|| {
             (
                 404u16,
@@ -5393,11 +5394,12 @@ impl ServerImpl {
         for feature in inbound_requirements {
             self.peers.require_feature(feature).await;
         }
-        let dispatch_start = std::time::Instant::now();
-        let resp = crate::raft_net::dispatch(&part.raft, req)
-            .await
-            .map_err(|e| (500u16, format!("raft dispatch failed: {e}")))?;
-        crate::metrics::observe_raft_rpc_stage("follower", "dispatch", dispatch_start.elapsed());
+        let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
+        let resp = dispatch_timer.finish(
+            crate::raft_net::dispatch(&part.raft, req)
+                .await
+                .map_err(|e| (500u16, format!("raft dispatch failed: {e}"))),
+        )?;
         if is_snapshot {
             let _required = self.required_cluster_features().await;
         }
