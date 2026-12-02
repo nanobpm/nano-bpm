@@ -26,15 +26,22 @@ runs:
       shell: bash
       env:
         DUCKDB_VERSION: ${{ steps.ver.outputs.duckdb }}
+        DUCKDB_ASSET: ${{ steps.ver.outputs.asset }}
+        DUCKDB_FORMAT: ${{ steps.ver.outputs.format }}
       run: |
         set -euo pipefail
         dir="$HOME/.cache/nanobpm-libduckdb/$DUCKDB_VERSION"
         mkdir -p "$dir"
+        archive="$dir/$DUCKDB_ASSET"
         curl -fsSL --retry 5 --retry-all-errors --retry-delay 10 \
-          -o "$dir/libduckdb.zip" \
-          "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/libduckdb-linux-amd64.zip"
-        unzip -o -q "$dir/libduckdb.zip" -d "$dir"
-        rm "$dir/libduckdb.zip"
+          -o "$archive" \
+          "https://github.com/duckdb/duckdb/releases/download/v${DUCKDB_VERSION}/${DUCKDB_ASSET}"
+        case "$DUCKDB_FORMAT" in
+          zip) unzip -o -q "$archive" -d "$dir" ;;
+          tar.gz) tar -xzf "$archive" -C "$dir" ;;
+          *) echo "::error::unknown libduckdb archive format '$DUCKDB_FORMAT'"; exit 1 ;;
+        esac
+        rm "$archive"
     - name: Point libduckdb-sys at the cached lib
       shell: bash
       env:
