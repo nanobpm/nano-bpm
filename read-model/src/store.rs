@@ -997,7 +997,7 @@ fn attach_archive(conn: &Connection, archive: &Path) -> rusqlite::Result<()> {
     // become terminal), so the per-commit fsync is off the read model's hot path.
     // See `archive_sync_pragma`.
     conn.pragma_update(
-        Some(rusqlite::DatabaseName::Attached("terminal_archive")),
+        Some("terminal_archive"),
         "synchronous",
         archive_sync_pragma(),
     )?;
@@ -2507,7 +2507,7 @@ fn archive_line_for_instance(conn: &Connection, key: i64) -> rusqlite::Result<St
     for (table, column) in PROCESS_INSTANCE_HISTORY_TABLES {
         let mut stmt =
             conn.prepare_cached(&format!("SELECT * FROM {table} WHERE {column} = ?1"))?;
-        let names: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+        let names: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
         let mut rows = stmt.query(params![key])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {

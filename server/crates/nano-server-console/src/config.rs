@@ -209,6 +209,13 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
         "Local or mounted directory that evicted history is archived to (gzip NDJSON segments + manifest). Setting it makes `archive` the default retention mode.",
     ),
     (
+        "NANOBPMN_HISTORY_ARCHIVE_TIMEOUT_SECS",
+        "Exporter & read model",
+        "History archive append timeout (s)",
+        "30",
+        "Bound on one history archive write (#2304). A write that hangs past it is rolled back (nothing is deleted), eviction pauses until the target responds, and WAL reclamation continues.",
+    ),
+    (
         "NANOBPMN_HISTORY_RETENTION_MB",
         "Exporter & read model",
         "History retention budget (MB)",

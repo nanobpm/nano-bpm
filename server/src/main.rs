@@ -6987,7 +6987,7 @@ fn spawn_adaptive_pruner(
     high_bytes: u64,
     archive_dir: Option<&std::path::Path>,
 ) {
-    use nano_server_storage::history_archive::{DEFAULT_SEGMENT_BYTES, DirArchive};
+    use nano_server_storage::history_archive::{BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive};
     // Hold live data between `low_bytes` and `high_bytes` (7/8 hysteresis, matching
     // the former keep-target). Small per-batch/per-wake bounds keep each write-lock
     // acquisition short so the exporter is never starved; the wake cadence lets the
@@ -6998,7 +6998,9 @@ fn spawn_adaptive_pruner(
     let interval = std::time::Duration::from_millis(200);
     let mut archive = match archive_dir {
         None => None,
-        Some(dir) => match DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES) {
+        Some(dir) => match DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
+            .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms))
+        {
             Ok(a) => Some(a),
             Err(e) => {
                 // Fail closed: no archive, no pruning. Disk-pressure degradation
@@ -7035,10 +7037,23 @@ fn spawn_adaptive_pruner(
                 if Arc::strong_count(&store) <= 1 {
                     break;
                 }
+                if let Some(a) = archive.as_mut() {
+                    // While an earlier append is still blocked (#2304), every
+                    // append fails fast; skip the pass instead of re-selecting and
+                    // re-serializing the same history each wake. A dead worker
+                    // (`Err`) falls through so the append surfaces and logs it.
+                    if matches!(a.stalled(), Ok(true)) {
+                        nano_server_storage::metrics::set_history_archive_stalled(partition, true);
+                        store.maybe_checkpoint_wal(&conn);
+                        continue;
+                    }
+                }
                 let archived = archive.is_some();
                 let result = match archive.as_mut() {
                     Some(a) => {
-                        let mut hook = |lines: &[String]| a.append(lines, unix_now_ms());
+                        // Bounded (#2304): a hung target times out instead of
+                        // stalling this thread, which also reclaims the WAL below.
+                        let mut hook = |lines: &[String]| a.append(lines);
                         store.adaptive_prune_once(
                             &mut conn,
                             high_bytes,
@@ -7075,6 +7090,13 @@ fn spawn_adaptive_pruner(
                     }
                     record_history_eviction(partition, &summary, archived);
                 }
+                if let Some(a) = archive.as_mut() {
+                    // A dead worker is surfaced by the next append; report it as stalled.
+                    nano_server_storage::metrics::set_history_archive_stalled(
+                        partition,
+                        a.stalled().unwrap_or(true),
+                    );
+                }
                 match error {
                     None => {}
                     Some(nanobpmn_read_model::PruneError::Archive(e)) => {
@@ -7085,7 +7107,9 @@ fn spawn_adaptive_pruner(
                                 partition,
                                 committed = summary.count,
                                 "history archive did not acknowledge an eviction batch ({e}); \
-                                 that batch was not deleted, retrying"
+                                 that batch was not deleted, retrying (WAL reclamation \
+                                 continues; gauge nanobpm_history_archive_stalled=1 while the \
+                                 target is blocked)"
                             );
                         }
                     }
@@ -7100,6 +7124,49 @@ fn spawn_adaptive_pruner(
             }
         })
         .expect("spawn read-model pruner thread");
+}
+
+/// Bound on one history archive append (#2304), from
+/// `NANOBPMN_HISTORY_ARCHIVE_TIMEOUT_SECS` (default 30 s, minimum 1 s).
+fn history_archive_timeout() -> std::time::Duration {
+    parse_history_archive_timeout(
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_history_archive_timeout(raw: Option<&str>) -> std::time::Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).map_or(
+        nano_server_storage::history_archive::DEFAULT_APPEND_TIMEOUT,
+        |secs| std::time::Duration::from_secs(secs.max(1)),
+    )
+}
+
+#[cfg(test)]
+mod history_archive_timeout_tests {
+    use std::time::Duration;
+
+    use nano_server_storage::history_archive::DEFAULT_APPEND_TIMEOUT;
+
+    use super::parse_history_archive_timeout;
+
+    #[test]
+    fn parses_seconds_with_a_floor_and_default() {
+        assert_eq!(parse_history_archive_timeout(None), DEFAULT_APPEND_TIMEOUT);
+        assert_eq!(
+            parse_history_archive_timeout(Some("x")),
+            DEFAULT_APPEND_TIMEOUT
+        );
+        assert_eq!(
+            parse_history_archive_timeout(Some("5")),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            parse_history_archive_timeout(Some("0")),
+            Duration::from_secs(1)
+        );
+    }
 }
 
 impl AsRef<ServerImpl> for ServerImpl {
@@ -33396,10 +33463,14 @@ pub(crate) enum ShedProbe {
 }
 
 impl ShedProbe {
-    /// Counts a shed under `reason`, only for an enforcing evaluation.
+    /// Counts a shed under `reason`: an enforcing evaluation in
+    /// `nanobpm_admission_shed_total` (a rejected create), an observational one
+    /// separately in `nanobpm_admission_shed_probe_total` (#2304), so load probes
+    /// never inflate the rejected-create count.
     fn record(self, reason: &str) {
-        if self == ShedProbe::Enforce {
-            crate::metrics::record_admission_shed(reason);
+        match self {
+            ShedProbe::Enforce => crate::metrics::record_admission_shed(reason),
+            ShedProbe::Observe => crate::metrics::record_admission_shed_probe(reason),
         }
     }
 }
@@ -40288,6 +40359,7 @@ mod clustered_startup_tests {
         node.mem_watermark_bytes = 1;
         node.mem_pressure_bytes.store(1 << 20, Ordering::Relaxed);
         let before = crate::metrics::provisioning_signals().admission_shed_total;
+        let probes_before = crate::metrics::admission_shed_probe_count("mem_watermark");
         for _ in 0..5 {
             assert_eq!(node.create_load_index(), crate::placement::SHED_LOAD);
         }
@@ -40295,6 +40367,11 @@ mod clustered_startup_tests {
             crate::metrics::provisioning_signals().admission_shed_total,
             before,
             "polling the load index must not count sheds"
+        );
+        // #2304: the polls are counted, but separately as probes.
+        assert!(
+            crate::metrics::admission_shed_probe_count("mem_watermark") >= probes_before + 5,
+            "each tripped load probe is counted in nanobpm_admission_shed_probe_total"
         );
         assert!(node.admission_shed().is_some());
         assert!(
