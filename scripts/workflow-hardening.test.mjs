@@ -142,6 +142,29 @@ test('the guard rejects tag, branch and comment-less refs and accepts pins', () 
  * where step `<id>` itself derives from `github.event.inputs` (laundering an
  * input through a step output does not make it safe).
  */
+/**
+ * Every `${{ ... }}` expression body in `line`. Quote-aware: a `}}` inside a
+ * single-quoted expression string literal (`format('{0}}', x)`) does not end
+ * the expression. An unterminated expression yields its remainder, so an
+ * unrecognised shape is still inspected (fail closed).
+ */
+export function expressions(line) {
+  const out = [];
+  let i = line.indexOf('${{');
+  while (i !== -1) {
+    let j = i + 3;
+    let q = false;
+    while (j < line.length) {
+      if (line[j] === "'") q = !q;
+      else if (!q && line[j] === '}' && line[j + 1] === '}') break;
+      j++;
+    }
+    out.push(line.slice(i + 3, j));
+    i = line.indexOf('${{', j + 2);
+  }
+  return out;
+}
+
 export function runInjections(name, text) {
   const lines = text.split('\n');
   // Steps (by id) whose own block references a dispatch input.
@@ -170,10 +193,9 @@ export function runInjections(name, text) {
       body.push([j, lines[j]]);
     }
     for (const [j, l] of body) {
-      for (const x of l.matchAll(/\$\{\{([^}]*)\}\}/g)) {
-        const expr = x[1];
-        const out = expr.match(/steps\.([\w-]+)\.outputs/);
-        if (/github\.event\.inputs\.|(^|[^.\w])inputs\./.test(expr) || (out && tainted.has(out[1]))) {
+      for (const expr of expressions(l)) {
+        const outs = [...expr.matchAll(/steps\.([\w-]+)\.outputs/g)].map((o) => o[1]);
+        if (/github\.event\.inputs\.|(^|[^.\w])inputs\./.test(expr) || outs.some((o) => tainted.has(o))) {
           bad.push(`${name}:${j + 1}: \${{${expr}}} interpolated into run:`);
         }
       }
@@ -200,6 +222,8 @@ test('the injection guard flags inputs, laundered outputs, and accepts env-passe
     '      go "${{ steps.old.outputs.tag }}"',
     '      go "${{ steps.safe.outputs.x }}"',
     '      go "${{ inputs.tool }}" "${{ github.event.inputs.seeds }}"',
+    "      go \"${{ format('{0}}', inputs.fmt) }}\"",
+    '      go "${{ steps.safe.outputs.x || steps.old.outputs.fb }}"',
     '  - env:',
     '      TAG: ${{ steps.old.outputs.tag }}',
     '    run: go "$TAG"',
@@ -217,9 +241,11 @@ test('the injection guard flags inputs, laundered outputs, and accepts env-passe
     '      S: ${{ github.event.inputs.seeds }}',
   ].join('\n');
   const bad = runInjections('w', wf);
-  assert.equal(bad.length, 4, bad.join('\n'));
+  assert.equal(bad.length, 6, bad.join('\n'));
   assert.match(bad[0], /w:9: .*steps\.old/);
   assert.match(bad[1], /inputs\.tool/);
   assert.match(bad[2], /github\.event\.inputs\.seeds/);
-  assert.match(bad[3], /steps\.wc/);
+  assert.match(bad[3], /inputs\.fmt/);
+  assert.match(bad[4], /steps\.old\.outputs\.fb/);
+  assert.match(bad[5], /steps\.wc/);
 });
