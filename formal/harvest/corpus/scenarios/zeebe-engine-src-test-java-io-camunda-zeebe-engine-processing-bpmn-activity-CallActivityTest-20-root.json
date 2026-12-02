@@ -1,6 +1,6 @@
 {
   "generated": "formal/harvest/normalise.mjs",
-  "process": "wf-root-three-levels",
+  "process": "root",
   "jobs": [],
   "jobCompletionOrder": [],
   "userTasks": [],
