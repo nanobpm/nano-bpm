@@ -6723,6 +6723,51 @@ fn project_message_correlation(
     Ok(())
 }
 
+/// Projects [`Event::ResourceDeleted`] (#1954): removes the deleted
+/// resource's definition rows. A process version takes its element metadata
+/// and any parked suspension with it (search derives `is_latest` from the
+/// remaining rows, so the previous version becomes the latest); a DRG takes
+/// every decision definition it contains. Idempotent: a replay, or a shard
+/// that never held the resource, deletes nothing.
+fn project_resource_deleted(
+    tx: &rusqlite::Transaction<'_>,
+    resource_key: Key,
+    kind: nanobpmn_engine_core::DeletedResourceKind,
+) -> rusqlite::Result<()> {
+    use nanobpmn_engine_core::DeletedResourceKind as K;
+    let key = resource_key as i64;
+    match kind {
+        K::Process => {
+            tx.cexecute("DELETE FROM process_definitions WHERE key = ?1", params![key])?;
+            tx.cexecute(
+                "DELETE FROM definition_elements WHERE process_definition_key = ?1",
+                params![key],
+            )?;
+            tx.cexecute(
+                "DELETE FROM pending_definition_suspensions WHERE key = ?1",
+                params![key],
+            )?;
+        }
+        K::DecisionRequirements => {
+            tx.cexecute(
+                "DELETE FROM decision_definitions WHERE decision_requirements_key = ?1",
+                params![key],
+            )?;
+            tx.cexecute(
+                "DELETE FROM decision_requirements WHERE drg_key = ?1",
+                params![key],
+            )?;
+        }
+        K::Form => {
+            tx.cexecute("DELETE FROM forms WHERE form_key = ?1", params![key])?;
+        }
+        K::Resource => {
+            tx.cexecute("DELETE FROM resources WHERE resource_key = ?1", params![key])?;
+        }
+    }
+    Ok(())
+}
+
 /// The single guarded projection of a definition-suspension transition: a
 /// revisioned transition applies iff strictly newer than the recorded
 /// revision; a pre-revision one (revision 0) iff no revisioned transition is
@@ -8751,6 +8796,10 @@ fn project_event(
             )?;
         }
 
+        Event::ResourceDeleted { resource_key, kind } => {
+            project_resource_deleted(tx, *resource_key, *kind)?;
+        }
+
         Event::ProcessInstanceHistoryDeleted { instance_key } => {
             // #1948: remove an ENDED instance tree's history — the instance row,
             // every descendant (call-activity child) instance, and all their
@@ -10409,6 +10458,54 @@ mod definition_xml_tests {
         assert_eq!(store.process_definition_xml(42).as_deref(), Some(xml));
         // Unknown key has no XML.
         assert_eq!(store.process_definition_xml(999), None);
+    }
+
+    #[test]
+    fn projects_resource_deletion_of_every_kind() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&deployed_event(42, "")]).unwrap();
+        store
+            .export(&[
+                &Event::FormDeployed {
+                    deployment_key: 1,
+                    form_key: 50,
+                    version: 1,
+                    form_id: "f".into(),
+                    resource_name: "f.form".into(),
+                    schema: "{}".into(),
+                    version_tag: None,
+                },
+                &Event::GenericResourceDeployed {
+                    deployment_key: 1,
+                    resource_key: 60,
+                    version: 1,
+                    resource_id: "r.md".into(),
+                    resource_name: "r.md".into(),
+                    content: "#".into(),
+                    version_tag: None,
+                },
+            ])
+            .unwrap();
+        assert!(store.process_definition_by_key(42).is_some());
+        assert!(store.form_by_key(50).is_some());
+        assert!(store.resource_by_key(60).is_some());
+        let deleted = |resource_key, kind| Event::ResourceDeleted { resource_key, kind };
+        store
+            .export(&[
+                &deleted(42, K::Process),
+                &deleted(50, K::Form),
+                &deleted(60, K::Resource),
+            ])
+            .unwrap();
+        assert!(store.process_definition_by_key(42).is_none());
+        assert!(store.process_definitions().is_empty());
+        assert!(store.form_by_key(50).is_none());
+        assert!(store.resource_by_key(60).is_none());
+        // Idempotent: re-delivery (and an unknown key) deletes nothing more.
+        store
+            .export(&[&deleted(42, K::Process), &deleted(7, K::DecisionRequirements)])
+            .unwrap();
     }
 
     #[test]
