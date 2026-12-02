@@ -285,6 +285,8 @@ jobs:
         uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.13.0
+          # setup-zig caches its global cache by default; release builds start cold (#2286).
+          use-cache: false
 
       - name: Install cargo-zigbuild
         if: matrix.zig

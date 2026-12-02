@@ -106,6 +106,12 @@ const SCOPE_PREFIX = "${{ inputs.cache-scope != 'ci' && format('{0}-', inputs.ca
  * runs rust-cache, and any cache-bearing local action without
  * `cache-scope: release`.
  */
+/** Actions whose cache is ON unless an input turns it off: [name, uses-regex, off-input]. */
+export const DEFAULT_ON_CACHE_ACTIONS = [
+  ['setup-uv', /uses:\s*astral-sh\/setup-uv@/, 'enable-cache'],
+  ['setup-zig', /uses:\s*mlugg\/setup-zig@/, 'use-cache'],
+];
+
 export function releaseCacheUses(text, cacheBearing) {
   const bad = [];
   const lines = text.split('\n');
@@ -115,10 +121,12 @@ export function releaseCacheUses(text, cacheBearing) {
     if (/uses:\s*actions\/cache(\/restore)?@/.test(l)) bad.push(`line ${i + 1}: actions/cache`);
     if (/^\s*cache:\s*\S/.test(l)) bad.push(`line ${i + 1}: ${l.trim()}`);
     if (/^\s*rust-cache:\s*['"]?true/.test(l)) bad.push(`line ${i + 1}: rust-cache: true`);
-    // setup-uv caches by default on hosted runners (enable-cache: auto), keyed
-    // without any scope, so a release job must switch it off explicitly.
-    if (/uses:\s*astral-sh\/setup-uv@/.test(l) && !/^\s*enable-cache:\s*['"]?false['"]?\s*$/m.test(stepWith(lines, i))) {
-      bad.push(`line ${i + 1}: setup-uv without enable-cache: false`);
+    // Setup actions that cache by default (keyed without any scope), so a
+    // release job must switch each off explicitly (#2286).
+    for (const [name, re, input] of DEFAULT_ON_CACHE_ACTIONS) {
+      if (re.test(l) && !new RegExp(`^\\s*${input}:\\s*['"]?false['"]?\\s*$`, 'm').test(stepWith(lines, i))) {
+        bad.push(`line ${i + 1}: ${name} without ${input}: false`);
+      }
     }
     const m = l.match(/uses:\s*\.\/\.github\/actions\/([\w-]+)/);
     if (!m) return;
@@ -217,6 +225,12 @@ test('the release-cache guard flags every CI-shared cache shape', () => {
     '      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7',
     '        with:',
     "          enable-cache: 'false'",
+    '      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2',
+    '        with:',
+    '          version: 0.13.0',
+    '      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2',
+    '        with:',
+    '          use-cache: false',
   ].join('\n');
   assert.deepEqual(releaseCacheUses(yml, bearing), [
     'line 1: Swatinem/rust-cache',
@@ -227,6 +241,7 @@ test('the release-cache guard flags every CI-shared cache shape', () => {
     'line 10: actions/cache',
     'line 11: build-tools without cache-scope: release',
     'line 18: setup-uv without enable-cache: false',
+    'line 22: setup-zig without use-cache: false',
   ]);
 });
 
