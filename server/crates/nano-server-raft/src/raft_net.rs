@@ -1328,8 +1328,6 @@ mod codec_tests {
         assert_eq!(progress.bytes_sent(1), Some(512));
     }
 
-    /// A large AppendEntries (the batched journal payload #1933 saw time out)
-    /// with `n` entries carrying a `bytes`-sized string variable each.
     /// #2302 review: retained entries that each fit alone but together
     /// exceed a reduced cap (three ~6 MiB-class entries vs a cap that fits
     /// two) must be split before sending, judged on the exact serialized
@@ -1378,6 +1376,8 @@ mod codec_tests {
         }
     }
 
+    /// A large AppendEntries (the batched journal payload #1933 saw time out)
+    /// with `n` entries carrying a `bytes`-sized string variable each.
     fn heavy_append_entries(n: u64, bytes: usize) -> RaftRpcRequest {
         use nanobpmn_engine_core::Command;
         use openraft::{Entry, EntryPayload, LogId, Vote};
