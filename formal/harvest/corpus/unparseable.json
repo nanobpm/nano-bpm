@@ -2347,25 +2347,40 @@
     "reason": "process-id-not-literal"
   },
   {
-    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-listeners-execution-ExecutionListenerTaskElementsTest-0-unknown",
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-listeners-execution-ExecutionListenerTaskElementsTest-0-process",
     "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/activity/listeners/execution/ExecutionListenerTaskElementsTest.java",
-    "processId": null,
-    "calls": [],
-    "reason": "process-id-not-literal"
+    "processId": "process",
+    "calls": [
+      {
+        "m": "startEvent",
+        "args": []
+      }
+    ],
+    "reason": "chain-ended-without-done"
   },
   {
-    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-listeners-execution-ExecutionListenerTaskElementsTest-1-unknown",
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-listeners-execution-ExecutionListenerTaskElementsTest-1-process",
     "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/activity/listeners/execution/ExecutionListenerTaskElementsTest.java",
-    "processId": null,
-    "calls": [],
-    "reason": "process-id-not-literal"
+    "processId": "process",
+    "calls": [
+      {
+        "m": "startEvent",
+        "args": []
+      }
+    ],
+    "reason": "chain-ended-without-done"
   },
   {
-    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-listeners-execution-ExecutionListenerTaskElementsTest-2-unknown",
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-listeners-execution-ExecutionListenerTaskElementsTest-2-process",
     "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/activity/listeners/execution/ExecutionListenerTaskElementsTest.java",
-    "processId": null,
-    "calls": [],
-    "reason": "process-id-not-literal"
+    "processId": "process",
+    "calls": [
+      {
+        "m": "startEvent",
+        "args": []
+      }
+    ],
+    "reason": "unresolved-arg:serviceTask(t ->\n                      t.zeebeJobTyp)"
   },
   {
     "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-listeners-execution-ExecutionListenerTaskElementsTest-3-process",
@@ -2396,11 +2411,23 @@
     "reason": "unresolved-arg:serviceTask(t ->\n                      t.zeebeJobTyp)"
   },
   {
-    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-listeners-execution-ExecutionListenerTaskElementsTest-5-unknown",
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-listeners-execution-ExecutionListenerTaskElementsTest-5-process",
     "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/activity/listeners/execution/ExecutionListenerTaskElementsTest.java",
-    "processId": null,
-    "calls": [],
-    "reason": "process-id-not-literal"
+    "processId": "process",
+    "calls": [
+      {
+        "m": "startEvent",
+        "args": []
+      },
+      {
+        "m": "zeebeOutput",
+        "args": [
+          "=\"aValue\"",
+          "startEventVar"
+        ]
+      }
+    ],
+    "reason": "unresolved-arg:serviceTask(t ->\n                      t.zeebeJobTyp)"
   },
   {
     "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-listeners-execution-ExecutionListenerTest-0-process",
