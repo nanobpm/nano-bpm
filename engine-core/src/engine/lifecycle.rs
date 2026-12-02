@@ -3233,17 +3233,25 @@ impl Engine {
         // spent, the join does not fire: the arrival waits on the parked join
         // like a rejected one (no token is lost) under a
         // `STEP_BUDGET_EXCEEDED` incident whose resolution re-evaluates it.
+        // A join already parked under an active budget incident stays parked
+        // until that incident resolves, even when a later command's fresh
+        // budget would admit it: the arrival is retained, nothing fires.
+        let budget_parked = |this: &Self, eik: Key| {
+            this.state.incidents.values().any(|i| {
+                i.element_instance_key == eik
+                    && i.kind == state::IncidentKind::StepBudgetExceeded
+                    && i.state == state::IncidentState::Active
+            })
+        };
+        if accepted && open.is_some_and(|eik| budget_parked(self, eik)) {
+            return (events, Vec::new());
+        }
         if accepted && self.charge_activation(instance_key) == super::step_budget::Admission::Park {
             let eik = match open {
                 Some(eik) => eik,
                 None => self.open_join(instance_key, &element_id, scope, &mut events),
             };
-            let already_parked = self.state.incidents.values().any(|i| {
-                i.element_instance_key == eik
-                    && i.kind == state::IncidentKind::StepBudgetExceeded
-                    && i.state == state::IncidentState::Active
-            });
-            if !already_parked {
+            if !budget_parked(self, eik) {
                 let mut incident = self.step_budget_incident(instance_key, eik, element_id);
                 if let Event::IncidentRaised { redrive, .. } = &mut incident {
                     *redrive = None;

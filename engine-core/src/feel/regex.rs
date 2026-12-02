@@ -325,12 +325,10 @@ impl Regex {
             match self.next_span(&chars, pos, &mut budget)? {
                 Some((caps, s, e)) => {
                     out.extend(chars.get(pos..s).unwrap_or_default());
-                    expand(replacement, &caps, &chars, &mut out);
                     if out.len() > MAX_REPLACE_OUTPUT {
-                        return Err(RegexError(format!(
-                            "regex replacement output exceeds {MAX_REPLACE_OUTPUT} bytes"
-                        )));
+                        return Err(replace_output_too_large());
                     }
+                    expand(replacement, &caps, &chars, &mut out)?;
                     if e > pos {
                         pos = e;
                     } else {
@@ -396,7 +394,21 @@ impl Regex {
     }
 }
 
-fn expand(template: &str, caps: &[Option<(usize, usize)>], input: &[char], out: &mut String) {
+fn replace_output_too_large() -> RegexError {
+    RegexError(format!(
+        "regex replacement output exceeds {MAX_REPLACE_OUTPUT} bytes"
+    ))
+}
+
+/// Appends `template` with `$n` group refs expanded, failing before any
+/// append that would take `out` past [`MAX_REPLACE_OUTPUT`] (#2301) — a
+/// template repeating `$0` must not amplify one match unboundedly.
+fn expand(
+    template: &str,
+    caps: &[Option<(usize, usize)>],
+    input: &[char],
+    out: &mut String,
+) -> Result<(), RegexError> {
     let tchars: Vec<char> = template.chars().collect();
     let mut i = 0;
     while let Some(&c) = tchars.get(i) {
@@ -410,14 +422,23 @@ fn expand(template: &str, caps: &[Option<(usize, usize)>], input: &[char], out: 
             }
             let g: usize = num.parse().unwrap_or(usize::MAX);
             if let Some(Some((s, e))) = caps.get(g) {
-                out.extend(input.get(*s..*e).unwrap_or_default());
+                let piece = input.get(*s..*e).unwrap_or_default();
+                let bytes: usize = piece.iter().map(|c| c.len_utf8()).sum();
+                if out.len().saturating_add(bytes) > MAX_REPLACE_OUTPUT {
+                    return Err(replace_output_too_large());
+                }
+                out.extend(piece);
             }
             i = j;
         } else {
+            if out.len().saturating_add(c.len_utf8()) > MAX_REPLACE_OUTPUT {
+                return Err(replace_output_too_large());
+            }
             out.push(c);
             i = next;
         }
     }
+    Ok(())
 }
 
 // --- Regex AST + compiler ---------------------------------------------------

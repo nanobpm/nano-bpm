@@ -101,3 +101,12 @@ fn repeated_class_copies_share_their_items() {
     }
     assert_eq!(copies, 4_000);
 }
+
+#[test]
+fn one_match_cannot_amplify_past_the_output_cap() {
+    let r = re("a+", "");
+    let input = "a".repeat(100_000);
+    let template = "$0".repeat(200);
+    let err = r.replace_all(&input, &template).unwrap_err();
+    assert!(err.0.contains("replacement output exceeds"), "{}", err.0);
+}

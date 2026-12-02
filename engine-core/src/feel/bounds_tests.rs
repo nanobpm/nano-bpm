@@ -286,8 +286,7 @@ fn repeated_reads_of_a_large_input_variable_are_charged() {
 #[test]
 fn closure_captures_are_charged() {
     let err = err_of(
-        "{a: for i in 1..100000 return 0, b: for i in 1..100000 return function() a}.b"
-            .to_string(),
+        "{a: for i in 1..100000 return 0, b: for i in 1..100000 return function() a}.b".to_string(),
     );
     assert!(err.contains("allocated elements"), "{err}");
     // Invoking a closure copies its captured frame too.
@@ -295,6 +294,16 @@ fn closure_captures_are_charged() {
         "{a: for i in 1..100000 return 0, f: function() 0, b: for i in 1..100000 return f()}.b"
             .to_string(),
     );
+    assert!(err.contains("allocated elements"), "{err}");
+}
+
+#[test]
+fn capturing_many_scalar_or_function_entries_is_charged() {
+    // Each closure captures every earlier entry: N(N-1)/2 copied map slots
+    // whose values are functions (no nested payload), so only charging each
+    // copied root catches the quadratic growth.
+    let entries: Vec<String> = (0..5000).map(|i| format!("f{i}: function() 0")).collect();
+    let err = err_of(format!("{{{}}}", entries.join(", ")));
     assert!(err.contains("allocated elements"), "{err}");
 }
 

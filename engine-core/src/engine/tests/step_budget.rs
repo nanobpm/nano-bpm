@@ -151,3 +151,74 @@ fn a_cycle_of_joins_parks_on_a_budget_incident_and_resolution_continues() {
     assert!(engine.active_incidents().is_empty());
     assert!(engine.is_completed(inst), "the re-evaluated join exits");
 }
+
+/// A join parked under an active budget incident must stay parked when a
+/// later command (with a fresh budget) delivers another arrival: it may only
+/// fire once the incident resolves.
+#[test]
+fn a_budget_parked_join_does_not_fire_on_a_later_arrival() {
+    let xml = format!(
+        r#"<bpmn:definitions {NS}><bpmn:process id="joins" isExecutable="true">
+          <bpmn:startEvent id="s" />
+          <bpmn:inclusiveGateway id="j" default="back" />
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="j" />
+          <bpmn:sequenceFlow id="back" sourceRef="j" targetRef="j" />
+          <bpmn:sequenceFlow id="out" sourceRef="j" targetRef="e">
+            <bpmn:conditionExpression>=stop</bpmn:conditionExpression>
+          </bpmn:sequenceFlow>
+        </bpmn:process></bpmn:definitions>"#
+    );
+    let mut engine = Engine::new();
+    engine.set_activation_budget_for_test(50);
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(&xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    let events = engine
+        .apply_command(Command::create_instance_with(
+            "joins",
+            vars(&[("stop", Value::Bool(false))]),
+        ))
+        .unwrap();
+    let inst = events.iter().find_map(|e| e.instance_key()).unwrap();
+    let incident = budget_incident(&engine);
+    engine
+        .apply_command(Command::set_variables(
+            inst,
+            vars(&[("stop", Value::Bool(true))]),
+        ))
+        .unwrap();
+
+    // A later command delivers another arrival at the parked join.
+    let later = engine
+        .apply_command(Command::ModifyInstance {
+            instance_key: inst,
+            activate_instructions: vec![crate::command::ActivateElementInstruction {
+                element_id: "j".into(),
+                ..Default::default()
+            }],
+            terminate_instructions: vec![],
+            terminate_element_ids: vec![],
+            move_instructions: vec![],
+        })
+        .unwrap();
+    let fired = later.iter().any(|e| {
+        matches!(e, Event::ElementActivated { element_instance_key, .. }
+            if *element_instance_key == incident.element_instance_key)
+            || matches!(e, Event::ElementCompleted { element_id, .. } if element_id == "j")
+    });
+    assert!(
+        !fired,
+        "the parked join fired past its active incident: {later:?}"
+    );
+    assert!(!engine.is_completed(inst));
+    assert_eq!(budget_incident(&engine).key, incident.key);
+
+    engine
+        .apply_command(Command::resolve_incident(incident.key))
+        .unwrap();
+    assert!(engine.active_incidents().is_empty());
+    assert!(engine.is_completed(inst), "resolution fires the join");
+}

@@ -99,8 +99,11 @@ impl Budget {
         roots: impl Iterator<Item = &'v FeelVal>,
     ) -> Result<(), FeelError> {
         let remaining = MAX_EVAL_ELEMENTS.saturating_sub(self.elements);
-        let mut total: u64 = 0;
         let mut stack: Vec<(&FeelVal, usize)> = roots.map(|r| (r, 1)).collect();
+        // Every copied root is itself an allocated element (a frame or
+        // closure entry), whatever its payload — a scalar or function root
+        // still costs one map/list slot.
+        let mut total: u64 = u64::try_from(stack.len()).unwrap_or(u64::MAX);
         while let Some((cur, depth)) = stack.pop() {
             if depth > MAX_VALUE_DEPTH {
                 return Err(value_too_deep());
@@ -121,6 +124,13 @@ impl Budget {
                 }
                 FeelVal::Str(s) => {
                     total = total.saturating_add(u64::try_from(s.len()).unwrap_or(u64::MAX));
+                }
+                // A closure's captured frame is part of the value: it nests
+                // (closures capturing closures) and is dropped recursively, so
+                // it is charged and depth-bounded like a context.
+                FeelVal::Function(Func::Lambda { closure, .. }) => {
+                    total = total.saturating_add(u64::try_from(closure.len()).unwrap_or(u64::MAX));
+                    stack.extend(closure.values().map(|i| (i, below)));
                 }
                 _ => {}
             }
@@ -160,6 +170,9 @@ pub(crate) fn value_depth_within(v: &FeelVal, limit: usize) -> Option<usize> {
             FeelVal::Context(m) => stack.extend(m.values().map(|i| (i, below))),
             FeelVal::Range(r) => {
                 stack.extend(r.start.iter().chain(r.end.iter()).map(|i| (i, below)))
+            }
+            FeelVal::Function(Func::Lambda { closure, .. }) => {
+                stack.extend(closure.values().map(|i| (i, below)))
             }
             _ => {}
         }
