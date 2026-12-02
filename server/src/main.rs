@@ -8112,6 +8112,18 @@ mod history_budget_tests {
     }
 
     #[test]
+    fn volume_dir_of_bare_relative_file_is_measurable() {
+        let d = super::volume_dir_of(std::path::Path::new("read-model.sqlite"));
+        assert_eq!(d, std::path::PathBuf::from("."));
+        #[cfg(unix)]
+        assert!(super::disk_space_bytes(&d).is_some());
+        assert_eq!(
+            super::volume_dir_of(std::path::Path::new("a/b.db")),
+            std::path::PathBuf::from("a")
+        );
+    }
+
+    #[test]
     fn reserve_is_floored_and_capped() {
         assert_eq!(default_history_reserve_bytes(1000 * GB), 100 * GB);
         assert_eq!(default_history_reserve_bytes(10 * GB), 2 * GIB);
@@ -8161,8 +8173,8 @@ fn history_disk_inputs(read_model_bytes: u64) -> HistoryDiskInputs {
     let (_, db) = resolve_data_paths();
     let space = db
         .as_deref()
-        .and_then(|p| p.parent())
-        .and_then(disk_space_bytes);
+        .map(volume_dir_of)
+        .and_then(|d| disk_space_bytes(&d));
     HistoryDiskInputs {
         capacity: space.map(|(_, total)| total),
         free: space.map(|(free, _)| free),
@@ -32114,6 +32126,17 @@ fn sample_storage_usage(
     log_health_alert_transitions(health, thresholds);
 }
 
+/// The directory whose volume holds the file `path`. A bare relative file name
+/// (`read-model.sqlite`) has an EMPTY parent, which `statvfs` cannot measure —
+/// that silently made the volume unmeasurable and disabled disk-pressure
+/// shedding (#1781). Every volume probe goes through this one helper.
+fn volume_dir_of(path: &std::path::Path) -> PathBuf {
+    match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
 /// The directories whose volumes hold durable state: the journal's and the
 /// read model's (they may be separate filesystems via `NANOBPMN_READ_DB`).
 fn protected_data_dirs() -> Vec<PathBuf> {
@@ -32121,14 +32144,7 @@ fn protected_data_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = [journal, db]
         .into_iter()
         .flatten()
-        .filter_map(|p| p.parent().map(std::path::Path::to_path_buf))
-        .map(|d| {
-            if d.as_os_str().is_empty() {
-                PathBuf::from(".")
-            } else {
-                d
-            }
-        })
+        .map(|p| volume_dir_of(&p))
         .collect();
     dirs.dedup();
     dirs
