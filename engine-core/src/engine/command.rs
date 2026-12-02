@@ -6768,9 +6768,6 @@ pub fn message_retry_mismatch_field(message: &str) -> Option<&str> {
     Some(field)
 }
 
-/// Whether `definition` declares a process-level (root) conditional start
-/// event — the definitions a [`Command::EvaluateConditionalStartEvents`] can
-/// trigger.
 impl Engine {
     /// The definitions an unkeyed [`Command::EvaluateConditionalStartEvents`]
     /// evaluates: the latest version of every process with a top-level
@@ -6791,6 +6788,9 @@ impl Engine {
     }
 }
 
+/// Whether `definition` declares a process-level (root) conditional start
+/// event — the definitions a [`Command::EvaluateConditionalStartEvents`] can
+/// trigger.
 pub(super) fn has_conditional_start(definition: &ProcessDefinition) -> bool {
     definition
         .elements
