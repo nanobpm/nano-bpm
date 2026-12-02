@@ -130,9 +130,15 @@ impl RaftRpcRequest {
 
     /// Whether this RPC's codec work is heavy enough to run off the async
     /// workers (#1933): AppendEntries / InstallSnapshot carry journal payloads,
-    /// a Vote is a few bytes.
+    /// a Vote is a few bytes. An empty AppendEntries is a heartbeat: it has no
+    /// payload, and must not queue behind large codecs/snapshot work on the
+    /// blocking pool (#1933 review), so it stays inline like a Vote.
     fn heavy_codec(&self) -> bool {
-        !matches!(self, RaftRpcRequest::Vote(_))
+        match self {
+            RaftRpcRequest::Vote(_) => false,
+            RaftRpcRequest::AppendEntries(r) => !r.entries.is_empty(),
+            RaftRpcRequest::InstallSnapshot(_) => true,
+        }
     }
 }
 
@@ -516,11 +522,15 @@ impl RaftTransport for PeerTransport {
             let encode_timer = crate::metrics::RaftRpcStageTimer::start("leader", "encode");
             let (rpc, compressed) = encode_timer.finish(encode_request_offloaded(req).await)?;
             crate::metrics::observe_raft_rpc_wire_bytes(kind, rpc.len());
-            let link = self
-                .peers
-                .raft_link(target as u32)
-                .await
-                .map_err(|e| TransportError(e.to_string()))?;
+            // Link acquisition (connect lock / handshake) can itself consume
+            // the deadline; time it as its own guarded stage (#1933 review).
+            let link_timer = crate::metrics::RaftRpcStageTimer::start("leader", "link");
+            let link = link_timer.finish(
+                self.peers
+                    .raft_link(target as u32)
+                    .await
+                    .map_err(|e| TransportError(e.to_string())),
+            )?;
             let rtt_timer = crate::metrics::RaftRpcStageTimer::start("leader", "round_trip");
             let result = rtt_timer.finish(
                 link.raft_rpc(partition, rpc, compressed)
@@ -1020,5 +1030,30 @@ mod codec_tests {
             .await
             .expect("decode");
         assert_eq!(back.kind(), "vote");
+    }
+
+    /// #1933 review: an empty AppendEntries (heartbeat) is liveness traffic
+    /// with no payload; it must encode inline (no blocking-pool hop), so it
+    /// never queues behind large codecs or snapshot work.
+    #[tokio::test(flavor = "current_thread")]
+    async fn heartbeat_append_entries_encodes_inline() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let req = heavy_append_entries(0, 0);
+        assert!(!req.heavy_codec(), "empty AppendEntries is not heavy");
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let other = tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
+        let (wire, compressed) = encode_request_offloaded(req).await.expect("encode");
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "heartbeat encode hopped to the blocking pool"
+        );
+        other.await.expect("other task");
+        assert!(!compressed);
+        let back = decode_request_offloaded(wire, compressed)
+            .await
+            .expect("decode");
+        assert_eq!(back.kind(), "append_entries");
+        assert!(heavy_append_entries(1, 8).heavy_codec());
     }
 }
