@@ -34721,6 +34721,16 @@ async fn main() {
                 cluster_secret: falcon::cluster_secret_from_env()
                     .map(|s| (falcon::CLUSTER_SECRET_HEADER, std::sync::Arc::from(s))),
                 exempt: remote_auth_exempt,
+                allowed_origins: {
+                    use nano_server_runtime::net_exposure::{
+                        CORS_ORIGINS_ENV, CorsPolicy, resolve_cors,
+                    };
+                    match resolve_cors(std::env::var(CORS_ORIGINS_ENV).ok().as_deref()) {
+                        CorsPolicy::Off => Vec::new(),
+                        CorsPolicy::Any => vec!["*".to_string()],
+                        CorsPolicy::Origins(list) => list,
+                    }
+                },
             },
         );
     }

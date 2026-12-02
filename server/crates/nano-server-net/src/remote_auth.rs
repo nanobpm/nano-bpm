@@ -26,10 +26,33 @@ pub const API_TOKEN_ENV: &str = "NANOBPM_API_TOKEN";
 /// longer). A short token is a guessable token, so it is refused, not warned.
 pub const MIN_API_TOKEN_LEN: usize = 32;
 
-/// Headers a reverse proxy adds. A request carrying one came through a proxy,
-/// so its loopback TCP peer says nothing about the real client: it must
-/// authenticate like any remote peer.
-const FORWARDING_HEADERS: [&str; 3] = ["forwarded", "x-forwarded-for", "x-real-ip"];
+/// Headers a reverse proxy uses to speak for the original client. A request
+/// carrying one came through a proxy, so its loopback TCP peer says nothing
+/// about the real client: it must authenticate like any remote peer. The one
+/// definition shared by this layer and the console's local-operator gate, so
+/// the two cannot drift.
+pub const FORWARDING_HEADERS: [&str; 7] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-server",
+    "x-real-ip",
+];
+
+/// Whether an `authority` (`host[:port]`, bracketed IPv6 allowed) names this
+/// host's loopback (`localhost`, `127.0.0.1`, `::1`).
+pub fn authority_is_loopback(authority: &str) -> bool {
+    let host_name = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if authority.matches(':').count() > 1 {
+        authority
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    matches!(host_name, "localhost" | "127.0.0.1" | "::1")
+}
 
 /// The startup decision: which token (if any) guards remote peers.
 ///
@@ -82,6 +105,26 @@ pub struct RemoteAuth {
     /// bearer (the webhook ingresses, which carry their own secret, and the
     /// liveness probe).
     pub exempt: fn(&str) -> bool,
+    /// Browser origins the operator allowed cross-origin
+    /// (`NANOBPM_CORS_ORIGINS`; `*` = any). A loopback request whose `Origin`
+    /// is neither loopback nor listed is a foreign page in a local browser
+    /// (cross-site WebSocket hijacking, which CORS does not stop): it gets no
+    /// loopback exemption.
+    pub allowed_origins: Vec<String>,
+}
+
+/// Whether the request's `Origin` (if any) may use the loopback exemption:
+/// absent (native clients), loopback, or explicitly allowed.
+fn origin_permits_loopback(auth: &RemoteAuth, headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Ok(origin) = origin.to_str() else {
+        return false;
+    };
+    let origin = origin.trim().trim_end_matches('/');
+    let authority = origin.split_once("://").map(|(_, a)| a).unwrap_or(origin);
+    authority_is_loopback(authority) || auth.allowed_origins.iter().any(|o| o == "*" || o == origin)
 }
 
 /// What [`decide`] concluded about one request.
@@ -102,7 +145,12 @@ pub fn decide(
     headers: &HeaderMap,
 ) -> Decision {
     let proxied = FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h));
-    if peer.is_some_and(|ip| ip.is_loopback()) && !proxied {
+    // `to_canonical` folds IPv4-mapped peers (`::ffff:127.0.0.1`, as seen on a
+    // dual-stack `::` listener) so they are judged like `127.0.0.1`.
+    if peer.is_some_and(|ip| ip.to_canonical().is_loopback())
+        && !proxied
+        && origin_permits_loopback(auth, headers)
+    {
         return Decision::Allow;
     }
     if (auth.exempt)(path) {
@@ -209,6 +257,7 @@ mod tests {
             token: token.map(Arc::from),
             cluster_secret: Some(("x-nano-cluster-secret", Arc::from("cluster-s3cret"))),
             exempt: hooks_exempt,
+            allowed_origins: vec!["http://ide.example:5173".to_string()],
         }
     }
 
@@ -399,5 +448,62 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         let r = call("127.0.0.1:1234", None).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn every_forwarding_header_strips_the_loopback_exemption() {
+        let a = auth(None);
+        for h in FORWARDING_HEADERS {
+            assert_eq!(
+                decide(
+                    &a,
+                    Some("127.0.0.1".parse().unwrap()),
+                    "/v2/topology",
+                    &headers(&[(h, "x")])
+                ),
+                Decision::Unauthorized,
+                "{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn ipv4_mapped_loopback_peer_is_loopback() {
+        assert_eq!(
+            decide(
+                &auth(None),
+                Some("::ffff:127.0.0.1".parse().unwrap()),
+                "/v2/topology",
+                &HeaderMap::new()
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[test]
+    fn foreign_browser_origin_gets_no_loopback_exemption() {
+        let a = auth(Some(TOKEN));
+        let lo = Some("127.0.0.1".parse().unwrap());
+        for o in ["https://evil.example", "null"] {
+            let h = headers(&[("origin", o), ("upgrade", "websocket")]);
+            assert_eq!(decide(&a, lo, "/falcon", &h), Decision::Unauthorized, "{o}");
+        }
+        for o in [
+            "http://localhost:3000",
+            "http://[::1]:8080",
+            "http://ide.example:5173",
+        ] {
+            assert_eq!(
+                decide(&a, lo, "/falcon", &headers(&[("origin", o)])),
+                Decision::Allow,
+                "{o}"
+            );
+        }
+        let bearer = format!("Bearer {TOKEN}");
+        let h = headers(&[
+            ("origin", "https://evil.example"),
+            ("authorization", &bearer),
+        ]);
+        assert_eq!(decide(&a, lo, "/falcon", &h), Decision::Allow);
     }
 }

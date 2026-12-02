@@ -4858,19 +4858,9 @@ async fn config_terminal_set(
     }
 }
 
-/// True when a raw authority (`host`, `host:port`, `[v6]`, or `[v6]:port`)
-/// names a loopback host. Shared by the `Host` and `Origin` checks so their
-/// parsing can never drift.
-fn authority_is_loopback(authority: &str) -> bool {
-    let host_name = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else if authority.matches(':').count() > 1 {
-        authority
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    matches!(host_name, "localhost" | "127.0.0.1" | "::1")
-}
+// `authority_is_loopback` is shared with the gateway's remote-auth layer so
+// the `Host`/`Origin` parsing can never drift.
+use nano_server_net::remote_auth::authority_is_loopback;
 
 /// Single source of truth for the console's "local machine only" gate. All of:
 ///   1. the request arrives from a loopback peer (the socket is local),
@@ -4895,17 +4885,9 @@ pub fn request_is_loopback(peer: &nano_server_net::PeerAddr, headers: &HeaderMap
 /// never local. Unparseable entries are ignored (they trust nothing).
 pub const TRUSTED_PROXIES_ENV: &str = "NANOBPM_TRUSTED_PROXIES";
 
-/// Headers a reverse proxy uses to speak for the original client. Their
-/// presence means the socket peer is not the caller.
-pub const FORWARDING_HEADERS: [&str; 7] = [
-    "forwarded",
-    "x-forwarded-for",
-    "x-forwarded-host",
-    "x-forwarded-proto",
-    "x-forwarded-port",
-    "x-forwarded-server",
-    "x-real-ip",
-];
+/// Headers a reverse proxy uses to speak for the original client (the one
+/// shared definition, issue #2299).
+pub use nano_server_net::remote_auth::FORWARDING_HEADERS;
 
 /// Parses [`TRUSTED_PROXIES_ENV`] (canonicalized, so an IPv4-mapped entry
 /// matches the IPv4 peer).

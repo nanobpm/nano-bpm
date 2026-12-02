@@ -451,6 +451,7 @@ pub async fn run(peers: Vec<String>) {
             token: token.map(Arc::from),
             cluster_secret: None,
             exempt: crate::local_operator::is_webhook_ingress_path,
+            allowed_origins: Vec::new(),
         },
     );
     let addr = std::net::SocketAddr::new(listen_ip, port);
