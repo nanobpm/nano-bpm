@@ -1573,3 +1573,29 @@ test('a Consumer field of a local/anonymous class binds whether declared before 
     assert.deepEqual(miKinds(c), ['parallel']);
   }
 });
+
+test('an anonymous-class Consumer field shadows a same-named outer local, either order (#2305 review)', () => {
+  const run = 'public void run() { Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(MI)).endEvent().done(); }';
+  const field = 'final Consumer<MultiInstanceLoopCharacteristicsBuilder> MI = m -> m.sequential();';
+  for (const body of [`${run} ${field}`, `${field} ${run}`]) {
+    const [c] = parseFile(`class T { void outer() {
+      final Consumer<MultiInstanceLoopCharacteristicsBuilder> MI = m -> m.parallel();
+      new Runnable() { ${body} }; } }`);
+    assert.equal(c.reason, null, JSON.stringify(c));
+    assert.deepEqual(miKinds(c), ['sequential']);
+  }
+});
+
+test('an anonymous-class field shadowing a @Parameter field yields no parameter variants (#2305 review)', () => {
+  const run = 'public void run() { Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done(); }';
+  const field = 'final Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder = m -> m.sequential();';
+  for (const body of [`${run} ${field}`, `${field} ${run}`]) {
+    const chains = parseFile(`class T {${SHADOW_HDR}
+      void outer() { new Runnable() { ${body} }; } }`);
+    const mine = chains.filter((c) => c.end > chains[0].end);
+    assert.equal(mine.length, 1, JSON.stringify(chains));
+    assert.equal(mine[0].reason, null);
+    assert.equal(mine[0].variant, null);
+    assert.deepEqual(miKinds(mine[0]), ['sequential']);
+  }
+});

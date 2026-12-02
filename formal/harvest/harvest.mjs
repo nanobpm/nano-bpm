@@ -472,6 +472,20 @@ export function visibleConsumers(src, decls, at, paramFields = []) {
           // anonymous/local-class method) shadows the captured local.
           !enclosingMethods(src, pos).some((m) => m.index > d.at && m.params.includes(name))) locals.push(d);
       }
+      // A field of a local/anonymous class enclosing `pos` shadows outer
+      // locals and outer fields; only a local declared inside that class
+      // (in one of its methods) still wins (#2305 review).
+      const inner = posOwner === null ? -1 : nestedClassFieldBrace(code, pos, name);
+      if (inner >= 0) {
+        const innerLocals = locals.filter((d) => d.at > inner);
+        if (innerLocals.length === 0) {
+          const own = fields.filter((d) => classBodyBrace(code, d.at) === inner);
+          if (own.length === 1 && resolvesToFieldOf(code, pos, name, inner)) chosen.set(name, own[0]);
+          continue; // shadowed by a non-Consumer inner field, or by an inner parameter/local
+        }
+        locals.length = 0;
+        locals.push(...innerLocals);
+      }
       if (locals.length === 1) chosen.set(name, locals[0]);
       else if (locals.length > 1) {
         amb[name] = `ambiguous-consumer-owner: ${name} (${locals.length} locals in scope)`;
@@ -1405,6 +1419,9 @@ function esc(name) {
  */
 function resolvesToField(code, pos, f) {
   const n = esc(f);
+  // A same-named field of an enclosing local/anonymous class is the binding,
+  // never the top-level field (#2305 review).
+  if (nestedClassFieldBrace(code, pos, f) >= 0) return false;
   // Parameters of EVERY method whose body encloses `pos` shadow the field —
   // including an outer method's parameter captured by an anonymous-class
   // method (#2264 review).
@@ -1426,6 +1443,15 @@ function resolvesToField(code, pos, f) {
     }
   }
   return true;
+}
+
+/**
+ * Whether `f` at `pos` resolves to the field of the nested class whose body
+ * opens at `inner`: no parameter of a method declared inside that class
+ * shadows it (#2305 review).
+ */
+function resolvesToFieldOf(code, pos, f, inner) {
+  return !enclosingMethods(code, pos).some((m) => m.index > inner && m.params.includes(f));
 }
 
 /**
@@ -1573,26 +1599,69 @@ function splitParams(list) {
  * (named, local, or anonymous `new X(…) {`), not inside a method/block.
  */
 function inClassBody(code, at) {
+  return classBodyBrace(code, at) >= 0;
+}
+
+/**
+ * The index of the `{` opening the class body (named, local, or anonymous)
+ * that `at` sits directly in, or -1 when `at` is inside a method/block.
+ */
+function classBodyBrace(code, at) {
   let depth = 0;
   for (let i = at - 1; i >= 0; i--) {
     const c = code[i];
     if (c === '}') depth++;
     else if (c === '{') {
       if (depth > 0) { depth--; continue; }
-      const head = code.slice(Math.max(0, i - 200), i);
-      if (/\b(?:class|interface|enum|record)\s+[A-Za-z_$][^;{}()]*$/.test(head)) return true;
-      // anonymous class: `new Type<…>(…) {` — balance the argument parens back.
-      let j = head.trimEnd().length - 1;
-      if (head[j] !== ')') return false;
-      let pd = 0;
-      for (; j >= 0; j--) {
-        if (head[j] === ')') pd++;
-        else if (head[j] === '(' && --pd === 0) break;
-      }
-      return j > 0 && /\bnew\s+[A-Za-z_$][A-Za-z0-9_$.<>,\s?]*$/.test(head.slice(0, j));
+      return isClassBodyOpen(code, i) ? i : -1;
     }
   }
-  return false;
+  return -1;
+}
+
+/** Whether the `{` at `i` of literal-masked `code` opens a class body. */
+function isClassBodyOpen(code, i) {
+  const head = code.slice(Math.max(0, i - 200), i);
+  if (/\b(?:class|interface|enum|record)\s+[A-Za-z_$][^;{}()]*$/.test(head)) return true;
+  // anonymous class: `new Type<…>(…) {` — balance the argument parens back.
+  let j = head.trimEnd().length - 1;
+  if (head[j] !== ')') return false;
+  let pd = 0;
+  for (; j >= 0; j--) {
+    if (head[j] === ')') pd++;
+    else if (head[j] === '(' && --pd === 0) break;
+  }
+  return j > 0 && /\bnew\s+[A-Za-z_$][A-Za-z0-9_$.<>,\s?]*$/.test(head.slice(0, j));
+}
+
+/**
+ * The `{` of the innermost class body nested inside a method (a local or
+ * anonymous class) that encloses `pos` and directly declares a field named
+ * `f`, or -1 (#2305 review). Such a field shadows every outer local,
+ * parameter, and top-level field of that name throughout the class body,
+ * regardless of declaration order.
+ */
+function nestedClassFieldBrace(code, pos, f) {
+  const decl = new RegExp(`[A-Za-z0-9_$>\\]]\\s+${esc(f)}\\s*[=;,]`, 'g');
+  let depth = 0;
+  for (let i = pos - 1; i >= 0; i--) {
+    const c = code[i];
+    if (c === '}') depth++;
+    else if (c === '{') {
+      if (depth > 0) { depth--; continue; }
+      if (isClassBodyOpen(code, i) && enclosingMethod(code, i) !== null) {
+        const body = matchBrace(code, i);
+        if (body !== null) {
+          let d;
+          decl.lastIndex = 0;
+          while ((d = decl.exec(body))) {
+            if (classBodyBrace(code, i + 1 + d.index + 1) === i) return i;
+          }
+        }
+      }
+    }
+  }
+  return -1;
 }
 
 function paramNames(list) {
