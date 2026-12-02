@@ -2656,6 +2656,21 @@ mod cluster_variable_tests {
         assert!(!super::deploys_through_raft_decision(false, false, true));
     }
 
+    #[test]
+    fn log_deployed_partitions_is_partition_0_exactly_when_deploys_go_through_raft() {
+        // #2241: recovery/rebuild seeding exclusion derives from the same
+        // decision as the deploy path, for every input.
+        for bits in 0u8..8 {
+            let (a, b, c) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            let expected: Vec<u64> = if super::deploys_through_raft_decision(a, b, c) {
+                vec![0]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(super::log_deployed_partitions(a, b, c), expected);
+        }
+    }
+
     /// PR #1670 review: after a failover this node can LEAD a partition it does
     /// not statically own, and the post-apply read-back must reach that
     /// partition's Raft replica actor via `engine_handle_for` — not
