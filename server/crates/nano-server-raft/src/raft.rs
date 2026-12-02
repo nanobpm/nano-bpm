@@ -5168,7 +5168,32 @@ impl RaftPartition {
     /// replaying it would rebuild a replica without them).
     pub async fn compact_to_applied(&self, timeout_ms: u64) -> Result<u64, String> {
         let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
-        let applied = self.compaction_indices().0;
+        // A restarted durable member re-applies its persisted log asynchronously
+        // after `bootstrap_member`, so `last_applied` may still trail it (even be
+        // 0). Wait for it to cover the whole local log: snapshotting early would
+        // leave a replayable legacy prefix behind while the caller stamps the
+        // member as compacted (fail-open). The metrics watch is only populated
+        // once the core has loaded its log state; a round-trip through the core
+        // (which flushes metrics at the top of every loop, after startup)
+        // guarantees `last_log_index` below reflects the persisted log.
+        self.raft
+            .with_raft_state(|_| ())
+            .await
+            .map_err(|e| format!("read raft state: {e}"))?;
+        let mut applied = self.compaction_indices().0;
+        loop {
+            let last_log = self.raft.metrics().borrow().last_log_index.unwrap_or(0);
+            if applied >= last_log {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "applied index {applied} did not reach the last log index {last_log} in time"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            applied = self.compaction_indices().0;
+        }
         if applied == 0 {
             return Ok(0);
         }
@@ -6891,6 +6916,70 @@ mod tests {
         );
         leader.raft.shutdown().await.ok();
         follower.raft.shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn compact_to_applied_on_a_rebooted_durable_member_covers_its_whole_log() {
+        // #2241: a restarted durable member re-applies its persisted (legacy)
+        // log asynchronously after boot. Compacting at once must wait for that,
+        // never report Ok(0) over an uncompacted log the caller then marks done.
+        let raft_dir = unique_log_dir("2241-reboot-compact-raft");
+        let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
+        let first = RaftPartition::bootstrap_member(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport.clone(),
+            Some(raft_dir.clone()),
+            false,
+        )
+        .await
+        .expect("boot");
+        let mut members = BTreeMap::new();
+        members.insert(0, BasicNode::new("local-0"));
+        first.initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || first.raft.metrics().borrow().current_leader
+                == Some(0))
+            .await,
+            "leader elected"
+        );
+        first
+            .propose(deploy_command(), 1_000)
+            .await
+            .expect("deploy");
+        let last_log = first.raft.metrics().borrow().last_log_index.unwrap_or(0);
+        assert!(last_log > 0);
+        first.raft.shutdown().await.ok();
+        drop(first);
+
+        // Reboot the pre-initialized durable group and compact immediately.
+        let rebooted = RaftPartition::bootstrap_member(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport,
+            Some(raft_dir.clone()),
+            false,
+        )
+        .await
+        .expect("reboot");
+        let compacted = rebooted.compact_to_applied(10_000).await.expect("compact");
+        assert!(
+            compacted >= last_log,
+            "compaction covers the whole persisted log: {compacted} < {last_log}"
+        );
+        assert!(
+            rebooted
+                .raft
+                .metrics()
+                .borrow()
+                .purged
+                .is_some_and(|p| p.index >= last_log),
+            "the legacy log is purged, so no replica can replay it"
+        );
+        rebooted.raft.shutdown().await.ok();
+        let _ = std::fs::remove_dir_all(&raft_dir);
     }
 
     /// #1701: a divergence-marked partition heals ITSELF through the public

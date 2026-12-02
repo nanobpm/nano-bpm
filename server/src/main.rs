@@ -21556,6 +21556,7 @@ impl ServerImpl {
             // #2241: set when the legacy partition-0 repair could not move the
             // unmarked state aside, so the marker below is NOT stamped over it.
             let mut p0_owner_legacy = false;
+            let mut p0_compact_failed = false;
             for p in topology.replica_partitions() {
                 // Phase E hand-off (NANOBPMN_RECLAIM_HANDOFF): defer hosting a
                 // partition this node OWNS until AFTER the incumbent probe below.
@@ -21652,6 +21653,31 @@ impl ServerImpl {
                 .await
                 {
                     Ok(part) => {
+                        // #2241: the owner's legacy log lacks pre-#2229
+                        // deployments, so a resyncing replica must never replay
+                        // it. On an upgrade the group is already initialized on
+                        // disk and this member can start replicating as soon as
+                        // it runs, so compact it HERE, before any other
+                        // partition is hosted, not after the hosting loop. On
+                        // failure leave it unmarked so the next boot retries.
+                        if p == 0 && p0_owner_legacy {
+                            match part.compact_to_applied(30_000).await {
+                                Ok(index) => tracing::info!(
+                                    "raft: compacted partition 0's legacy log through index \
+                                     {index} so replicas resync from the owner's snapshot \
+                                     (#2241)"
+                                ),
+                                Err(e) => {
+                                    p0_compact_failed = true;
+                                    tracing::error!(
+                                        "raft: could not compact partition 0's legacy log \
+                                         ({e}); a resyncing replica may replay it without \
+                                         pre-#2229 deployments, retried on the next boot \
+                                         (#2241)"
+                                    );
+                                }
+                            }
+                        }
                         server.raft_registry().insert(Arc::new(part));
                         tracing::info!(
                             "raft: node {} hosting a member for partition {p}",
@@ -21785,27 +21811,6 @@ impl ServerImpl {
                 }
             }
 
-            // #2241: the owner's legacy log lacks pre-#2229 deployments, so a
-            // resyncing replica must never replay it — compact it to a snapshot
-            // BEFORE the group forms. On failure leave it unmarked so the next
-            // boot retries.
-            let mut p0_compact_failed = false;
-            if p0_owner_legacy && let Some(part) = server.raft_registry().get(0) {
-                match part.compact_to_applied(30_000).await {
-                    Ok(index) => tracing::info!(
-                        "raft: compacted partition 0's legacy log through index {index} so \
-                         replicas resync from the owner's snapshot (#2241)"
-                    ),
-                    Err(e) => {
-                        p0_compact_failed = true;
-                        tracing::error!(
-                            "raft: could not compact partition 0's legacy log ({e}); a \
-                             resyncing replica may replay it without pre-#2229 deployments \
-                             — retried on the next boot (#2241)"
-                        );
-                    }
-                }
-            }
             // #2241: partition 0's member now folds every deployment from the
             // Raft log — stamp its durable dir so a later boot never takes it
             // for pre-#2229 legacy state.
