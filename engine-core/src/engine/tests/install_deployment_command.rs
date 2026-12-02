@@ -74,7 +74,10 @@ fn install_outcome_does_not_depend_on_what_the_replica_already_holds() {
     let mut holding = Engine::with_partition(1);
     holding.install_deployment(&deployed);
     let mut empty = Engine::with_partition(1);
-    assert_eq!(install(&mut holding, &deployed), install(&mut empty, &deployed));
+    assert_eq!(
+        install(&mut holding, &deployed),
+        install(&mut empty, &deployed)
+    );
     // Re-installing is idempotent for state and still emits the same records.
     let again = install(&mut empty, &deployed);
     assert_eq!(again, install(&mut holding, &deployed));
@@ -90,7 +93,9 @@ fn a_late_older_deployment_installs_without_regressing_the_latest() {
     let v1 = p0
         .apply_command(Command::DeployProcess(linear_with_task()))
         .unwrap();
-    let v2 = p0.apply_command(Command::DeployProcess(order_v2())).unwrap();
+    let v2 = p0
+        .apply_command(Command::DeployProcess(order_v2()))
+        .unwrap();
     let (k1, k2) = (deployed_key(&v1), deployed_key(&v2));
 
     // The partition's log delivers v2 first, then the late v1.
@@ -158,7 +163,9 @@ fn a_late_older_suspension_change_never_overrides_a_newer_one() {
     install(&mut late, &deployed);
     install(&mut late, &resume);
     install(&mut late, &suspend);
-    assert!(late.apply_command(Command::create_instance("order")).is_ok());
+    assert!(late
+        .apply_command(Command::create_instance("order"))
+        .is_ok());
 }
 
 #[test]

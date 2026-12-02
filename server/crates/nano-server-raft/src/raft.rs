@@ -5832,13 +5832,13 @@ mod tests {
         let legacy_json = serde_json::to_string(&legacy).unwrap();
         assert!(!legacy_json.contains("entry_version"), "{legacy_json}");
 
-        let install = ReplicatedCommand::new(
-            Command::InstallDeployment { events: Vec::new() },
-            10,
-        );
+        let install = ReplicatedCommand::new(Command::InstallDeployment { events: Vec::new() }, 10);
         assert_eq!(install.entry_version, ENTRY_VERSION_DEPLOYMENT_INSTALL);
         let install_json = serde_json::to_string(&install).unwrap();
-        assert!(install_json.contains(r#""entry_version":2"#), "{install_json}");
+        assert!(
+            install_json.contains(r#""entry_version":2"#),
+            "{install_json}"
+        );
         let decoded: ReplicatedCommand = serde_json::from_str(&install_json).unwrap();
         assert_eq!(decoded.entry_version, ENTRY_VERSION_DEPLOYMENT_INSTALL);
         assert!(install.approx_bytes() > legacy.approx_bytes());

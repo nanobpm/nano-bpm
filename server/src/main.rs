@@ -25928,7 +25928,11 @@ impl ServerImpl {
     /// re-proposes partition 0's whole deployment set to every partition
     /// (idempotent, applied in log order) until one pass lands everywhere.
     async fn install_through_partition_logs(&self, events: &Arc<Vec<Event>>) {
-        let carried: Vec<Event> = events.iter().filter(|e| e.is_deployment()).cloned().collect();
+        let carried: Vec<Event> = events
+            .iter()
+            .filter(|e| e.is_deployment())
+            .cloned()
+            .collect();
         if carried.is_empty() {
             return;
         }
@@ -26009,7 +26013,8 @@ impl ServerImpl {
         }) else {
             return;
         };
-        if reconcile.term.load(Ordering::SeqCst) == term && !reconcile.pending.load(Ordering::SeqCst)
+        if reconcile.term.load(Ordering::SeqCst) == term
+            && !reconcile.pending.load(Ordering::SeqCst)
         {
             return;
         }
@@ -26018,7 +26023,11 @@ impl ServerImpl {
             return;
         };
         reconcile.pending.store(false, Ordering::SeqCst);
-        let events = Arc::new(handle.with(|journal| deployment_replication_events(journal)).await);
+        let events = Arc::new(
+            handle
+                .with(|journal| deployment_replication_events(journal))
+                .await,
+        );
         // A deferral during this pass re-arms `pending`.
         self.install_through_partition_logs(&events).await;
         reconcile.term.store(term, Ordering::SeqCst);
@@ -52555,8 +52564,8 @@ mod clustered_startup_tests {
         );
         // Deploy through partition 0's Raft log, as production does once the
         // groups are formed (#2224): every replica of partition 0 folds the
-        // deployment from the log; the other partitions get it through the
-        // peer broadcast.
+        // deployment from the log; every other partition takes it through its
+        // own log as an `InstallDeployment` (#2284).
         node0
             .deploy_resources_locally(
                 procs,
@@ -53313,6 +53322,271 @@ mod clustered_startup_tests {
         for h in handles {
             h.abort();
         }
+    }
+
+    // --- #2284: deployments reach every partition through its own Raft log ---
+    //
+    // Defect class: a replica holding a definition (version, DRG, suspension
+    // state) its partition's log did not deliver diverges from its leader the
+    // moment a create resolves it differently. Under Raft every partition takes
+    // deployments and suspension changes through its OWN log, so every replica
+    // of a partition holds exactly the same definitions at the same index.
+
+    /// Every hosted replica's deployment set (definitions, DRGs, forms,
+    /// resources and suspension state) of partition `p`, per node.
+    async fn deployment_sets(nodes: [&ServerImpl; 3], p: u64) -> Vec<Vec<Event>> {
+        let mut sets = Vec::new();
+        for node in nodes {
+            let handle = node.engine_handle_for(p).expect("every node replicates p");
+            sets.push(handle.with(|j| deployment_replication_events(j)).await);
+        }
+        sets
+    }
+
+    /// Asserts every replica of every partition holds partition 0's leader's
+    /// deployment set, after an applied-index barrier. Returns that set.
+    async fn assert_deployment_parity(nodes: [&ServerImpl; 3]) -> Vec<Event> {
+        parity_barrier(nodes).await;
+        let reference = deployment_sets(nodes, 0).await.remove(0);
+        for p in 0..3u64 {
+            for (n, set) in deployment_sets(nodes, p).await.into_iter().enumerate() {
+                assert_eq!(
+                    set, reference,
+                    "node {n} partition {p} holds exactly partition 0's deployment set"
+                );
+            }
+        }
+        reference
+    }
+
+    fn rf3_callee() -> ProcessDefinition {
+        ProcessBuilder::new("callee")
+            .start_event("start")
+            .service_task("work", "callee-work")
+            .end_event("end")
+            .connect("start", "work")
+            .connect("work", "end")
+            .build()
+            .expect("valid callee")
+    }
+
+    fn rf3_caller() -> ProcessDefinition {
+        ProcessBuilder::new("caller")
+            .start_event("start")
+            .call_activity("call", "callee")
+            .end_event("end")
+            .connect("start", "call")
+            .connect("call", "end")
+            .build()
+            .expect("valid caller")
+    }
+
+    fn rf3_drg() -> nanobpmn_engine_core::dmn::DecisionRequirementsGraph {
+        nanobpmn_engine_core::dmn::parse_dmn(
+            r##"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="rf3-drg" name="RF3 DRG">
+              <decision id="rf3-decision" name="RF3 Decision">
+                <decisionTable hitPolicy="FIRST">
+                  <input id="i"><inputExpression id="ie" typeRef="string"><text>lang</text></inputExpression></input>
+                  <output id="o" name="result" typeRef="string" />
+                  <rule id="r1"><inputEntry id="ie1"><text>-</text></inputEntry>
+                    <outputEntry id="oe1"><text>"ok"</text></outputEntry></rule>
+                </decisionTable>
+              </decision>
+            </definitions>"##,
+        )
+        .expect("valid DMN")
+    }
+
+    async fn rf3_deploy(
+        node: &ServerImpl,
+        processes: Vec<ProcessDefinition>,
+        drgs: Vec<nanobpmn_engine_core::dmn::DecisionRequirementsGraph>,
+    ) -> Arc<Vec<Event>> {
+        let names = processes
+            .iter()
+            .map(|p| (p.id.clone(), format!("{}.bpmn", p.id)))
+            .collect();
+        let drg_names = drgs
+            .iter()
+            .map(|d| (d.id.clone(), format!("{}.dmn", d.id)))
+            .collect();
+        node.deploy_resources_locally(processes, &names, drgs, &drg_names, "<default>")
+            .await
+            .expect("deploy through partition 0's leader")
+            .1
+    }
+
+    /// Creates a `process_id` instance on partition `p` through its leader
+    /// (node `p`), as the create path does.
+    async fn rf3_create_on(nodes: [&ServerImpl; 3], p: u64, process_id: &str) {
+        nodes[p as usize]
+            .propose_partition_command(
+                nanobpmn_engine_core::compose_key(p, 0),
+                Command::create_instance(process_id),
+                false,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("create {process_id} on partition {p}: {e:?}"))
+            .1
+            .wait()
+            .await;
+    }
+
+    /// #2284: a DMN, a call-activity callee and its caller deployed after boot
+    /// reach every replica of EVERY partition through that partition's own log
+    /// (no replica holds a definition its log did not deliver), and callers
+    /// created on partitions 1 and 2 spawn the same callee instances on every
+    /// replica.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_dmn_and_callee_reach_every_partition_through_its_log() {
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        rf3_deploy(&n0, vec![rf3_callee(), rf3_caller()], vec![rf3_drg()]).await;
+        let set = assert_deployment_parity(nodes).await;
+        assert!(
+            set.iter()
+                .any(|e| matches!(e, Event::DecisionRequirementsDeployed { .. }))
+                && set
+                    .iter()
+                    .any(|e| matches!(e, Event::DecisionDeployed { .. })),
+            "the DRG and its decision are in the replicated set"
+        );
+        for p in 0..3u64 {
+            for node in nodes {
+                let has = node
+                    .engine_handle_for(p)
+                    .expect("replica")
+                    .with(|j| {
+                        let s = j.engine().state();
+                        s.decision_version("rf3-decision", 1).is_some()
+                            && s.latest_active_process("callee").is_some()
+                            && s.latest_active_process("caller").is_some()
+                    })
+                    .await;
+                assert!(has, "partition {p}: DMN, callee and caller are installed");
+            }
+        }
+        for p in [1u64, 2] {
+            rf3_create_on(nodes, p, "caller").await;
+        }
+        parity_barrier(nodes).await;
+        let active = assert_replica_parity(nodes).await;
+        assert!(
+            active >= 4,
+            "two callers + two callees are Active on every replica ({active})"
+        );
+        parity_shutdown(nodes, serve).await;
+    }
+
+    /// #2284: suspending a definition reaches every replica of every partition
+    /// through its log, so a create resolving the suspended callee fails (or
+    /// succeeds) identically on the leader and every follower.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_definition_suspension_reaches_every_partition_through_its_log() {
+        use apis::process_definition::SuspendProcessDefinitionsResponse as Suspend;
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        rf3_deploy(&n0, vec![rf3_callee(), rf3_caller()], Vec::new()).await;
+        let mut by_id = models::ProcessDefinitionSuspensionInstructionById::new("callee".into());
+        by_id.include_process_instances = Some(false);
+        match n0
+            .suspend_process_definitions_impl(
+                &models::ProcessDefinitionSuspensionInstruction::ProcessDefinitionSuspensionInstructionById(by_id),
+            )
+            .await
+            .unwrap()
+        {
+            Suspend::Status200_TheSuspensionRequestWasAccepted(_) => {}
+            other => panic!("expected 200 suspension, got {other:?}"),
+        }
+        let set = assert_deployment_parity(nodes).await;
+        assert!(
+            set.iter().any(|e| matches!(
+                e,
+                Event::ProcessDefinitionSuspensionChanged {
+                    suspended: true,
+                    ..
+                }
+            )),
+            "the suspension is in the replicated set"
+        );
+        for p in 0..3u64 {
+            for node in nodes {
+                let suspended = node
+                    .engine_handle_for(p)
+                    .expect("replica")
+                    .with(|j| j.engine().state().latest_active_process("callee").is_none())
+                    .await;
+                assert!(
+                    suspended,
+                    "partition {p}: the callee is suspended on every replica"
+                );
+            }
+        }
+        for p in [1u64, 2] {
+            rf3_create_on(nodes, p, "caller").await;
+        }
+        parity_barrier(nodes).await;
+        assert_replica_parity(nodes).await;
+        parity_shutdown(nodes, serve).await;
+    }
+
+    /// #2284: a LATE delivery of an older deployment (the reconciler
+    /// re-proposing the whole set, or an install that lost a race with a newer
+    /// one) is applied idempotently in log order: it never regresses the newer
+    /// version, never wedges a replica's apply, and every replica of every
+    /// partition stays in parity.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_late_older_deployment_replays_idempotently_in_log_order() {
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        let v1 = rf3_deploy(&n0, vec![rf3_callee()], vec![rf3_drg()]).await;
+        let v2_proc = ProcessBuilder::new("callee")
+            .start_event("start")
+            .service_task("work2", "callee-work-v2")
+            .end_event("end")
+            .connect("start", "work2")
+            .connect("work2", "end")
+            .build()
+            .expect("valid callee v2");
+        rf3_deploy(&n0, vec![v2_proc], Vec::new()).await;
+        // Late, older: re-deliver v1's records into partitions 1 and 2 AFTER v2.
+        for p in [1u64, 2] {
+            nodes[p as usize]
+                .propose_deployment_install_local(p, v1.iter().cloned().collect())
+                .await
+                .unwrap_or_else(|e| panic!("late install on partition {p}: {e:?}"));
+        }
+        // And the reconciler re-proposing the whole current set.
+        n0.deployment_log_reconcile
+            .pending
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        n0.reconcile_deployment_logs().await;
+        assert_deployment_parity(nodes).await;
+        for p in 0..3u64 {
+            for node in nodes {
+                let latest = node
+                    .engine_handle_for(p)
+                    .expect("replica")
+                    .with(|j| {
+                        j.engine()
+                            .state()
+                            .latest_active_process("callee")
+                            .map(|d| d.version)
+                    })
+                    .await;
+                assert_eq!(latest, Some(2), "partition {p}: v2 stays the latest");
+            }
+        }
+        for p in [1u64, 2] {
+            rf3_create_on(nodes, p, "callee").await;
+        }
+        parity_barrier(nodes).await;
+        assert!(assert_replica_parity(nodes).await >= 2);
+        parity_shutdown(nodes, serve).await;
     }
 
     /// #100 guard: under leader-durable RF=3 with leader-local activation and
