@@ -67,10 +67,11 @@ END {
   if (after_only) exit
   if (have_during < 2) print "cluster: FAILED (fewer than 2 Raft progress samples inside the load window; cannot prove progress)"
   if (have_after < 1) print "cluster: FAILED (no post-run Raft progress sample)"
-  # Per replica: whenever a partition's most advanced replica moved between
-  # consecutive in-window samples, every replica of it must have moved too
-  # (progress on other partitions must not mask one stalled replica; an idle
-  # partition, whose maximum did not move, is not required to advance).
+  # Per replica: a replica that was behind its partition's maximum in one
+  # in-window sample must have moved by the next (progress on other partitions
+  # must not mask one stalled replica, and a stationary maximum is still a
+  # target: a replica stuck below it is stalled; a replica level with the
+  # maximum of an idle partition is not required to advance).
   for (n = 0; n < nodes; n++) for (p in parts) {
     prev = ""
     for (i = 1; i <= ns; i++) {
@@ -81,7 +82,7 @@ END {
       # of this one (a target existed below which it then did not move);
       # sequential scrapes of synchronized replicas ([10,11,11] then
       # [11,11,12]) would otherwise flag a newly observed maximum as a stall.
-      if (prev != "" && ((prev, p) in mx) && mx[prev, p] > v[prev, n, p] && mx[key, p] > mx[prev, p] && v[key, n, p] <= v[prev, n, p])
+      if (prev != "" && ((prev, p) in mx) && mx[prev, p] > v[prev, n, p] && v[key, n, p] <= v[prev, n, p])
         printf "node %d: FAILED (partition %s replica stalled at %d between samples %s and %s)\n", n, p, v[key, n, p], psnum, snum[i]
       prev = key; psnum = snum[i]
     }

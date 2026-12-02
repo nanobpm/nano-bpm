@@ -76,6 +76,12 @@ healthy | check healthy pass "" || fails=$((fails+1))
 { for s in 1 2; do for n in 0 1 2; do echo "during $s $n 0 $((s*10))"; done; done
   for n in 0 1 2; do echo "after 3 $n 0 30"; done
 } | check unobserved-partition fail "node 0: FAILED (partition 1 replica missing in during sample 1)" 0 2 || fails=$((fails+1))
+# partition 1 stalled below a STATIONARY target [100,100,90] for three rounds
+# while partition 0 advances everywhere: the maximum never grows, yet node 2 is stuck.
+{ for s in 1 2 3; do for n in 0 1 2; do echo "during $s $n 0 $((s*10))"; done
+    echo "during $s 0 1 100"; echo "during $s 1 1 100"; echo "during $s 2 1 90"; done
+  for n in 0 1 2; do echo "after 4 $n 0 40"; echo "after 4 $n 1 100"; done
+} | check stationary-target-stall fail "node 2: FAILED (partition 1 replica stalled at 90 between samples 1 and 2)" || fails=$((fails+1))
 # one replica of partition 1 stalls while partition 0 keeps its node total growing.
 { for s in 1 2 3; do for n in 0 1 2; do echo "during $s $n 0 $((s*10))"; done
     for n in 0 1; do echo "during $s $n 1 $((s*10))"; done; echo "during $s 2 1 $((s<2?10:15))"; done
