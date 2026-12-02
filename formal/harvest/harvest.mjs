@@ -461,10 +461,16 @@ export function visibleConsumers(src, decls, at, paramFields = []) {
       const locals = [];
       const fields = [];
       for (const d of ds) {
-        const owner = enclosingMethod(src, d.at);
+        // A declaration directly in a class body (including a local or
+        // anonymous class inside a method) is a field, visible regardless of
+        // order; only a method-body declaration is a local (#2305 review).
+        const owner = inClassBody(code, d.at) ? null : enclosingMethod(src, d.at);
         if (owner === null) fields.push(d);
         else if (d.at < pos && posOwner !== null && posOwner.outerIndex === owner.outerIndex &&
-          scopeOpen(code, d.end, pos, false)) locals.push(d);
+          scopeOpen(code, d.end, pos, false) &&
+          // A parameter of a method nested inside the local's scope (an
+          // anonymous/local-class method) shadows the captured local.
+          !enclosingMethods(src, pos).some((m) => m.index > d.at && m.params.includes(name))) locals.push(d);
       }
       if (locals.length === 1) chosen.set(name, locals[0]);
       else if (locals.length > 1) {
@@ -572,6 +578,14 @@ export function isIdentityHelper(src, name) {
     const body = code.slice(open + 1, close).trim();
     if (!new RegExp(`^return\\s+${esc(pm[1])}\\s*;$`).test(body)) return false;
     found++;
+  }
+  // A bodyless (abstract/interface) declaration has no visible body, so the
+  // helper is not provably identity (#2305 review).
+  const bodyless = new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}\\s*\\(([^()]*)\\)\\s*(?:throws\\s[^{;]*)?;`, 'g');
+  while ((m = bodyless.exec(code))) {
+    const before = code.slice(0, m.index).trimEnd();
+    if (!/[A-Za-z0-9_$>\]]$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
+    if (splitParams(m[1]).every((p) => /[A-Za-z0-9_$>\]]\s+[A-Za-z_$][A-Za-z0-9_$]*$/.test(p))) return false;
   }
   return found > 0;
 }
@@ -1362,13 +1376,18 @@ function parameterisedBindings(src, at, params) {
 
 /** How many one-parameter method declarations named `name` the literal-masked `code` has. */
 function oneParamDeclarations(code, name) {
-  const decl = new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}\\s*\\(([^()]*)\\)\\s*(?:throws\\s[^{;]*)?\\{`, 'g');
+  // Bodyless (abstract/interface) declarations end in `;` and count too; an
+  // invocation statement is excluded by the return-type check below and by
+  // requiring each bodyless parameter to be `Type name` (#2305 review).
+  const decl = new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}\\s*\\(([^()]*)\\)\\s*(?:throws\\s[^{;]*)?([{;])`, 'g');
   let n = 0;
   let m;
   while ((m = decl.exec(code))) {
     const before = code.slice(0, m.index).trimEnd();
     if (!/[A-Za-z0-9_$>\]]$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
-    if (paramNames(m[1]).length === 1) n++;
+    const ps = splitParams(m[1]);
+    if (m[2] === ';' && !ps.every((p) => /[A-Za-z0-9_$>\]]\s+[A-Za-z_$][A-Za-z0-9_$]*$/.test(p))) continue;
+    if (ps.length === 1) n++;
   }
   return n;
 }
@@ -1401,6 +1420,8 @@ function resolvesToField(code, pos, f) {
     let d;
     while ((d = re.exec(scope))) {
       const start = outer.outerIndex + d.index + d[0].length;
+      // A field of a local/anonymous class is not a method local (#2305 review).
+      if (re === local && inClassBody(code, outer.outerIndex + d.index)) continue;
       if (scopeOpen(code, start, pos, re === lambda)) return false;
     }
   }
@@ -1517,12 +1538,12 @@ function enclosingMethod(src, at, all = null) {
     if (body === null || open + 1 + body.length < at) continue;
     if (!first) first = m;
     last = m;
-    if (all) all.push({ params: paramNames(m[2]) });
+    if (all) all.push({ index: m.index, params: paramNames(m[2]) });
   }
   if (!last) return null;
   const consumerParams = [];
   const params = paramNames(last[2]);
-  for (const p of splitArgs(last[2])) {
+  for (const p of splitParams(last[2])) {
     if (!/\bConsumer\s*</.test(p)) continue;
     const name = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
     if (name) consumerParams.push(name[1]);
@@ -1530,9 +1551,53 @@ function enclosingMethod(src, at, all = null) {
   return { name: last[1], index: last.index, outerIndex: first.index, consumerParams, params };
 }
 
+/**
+ * Split a declaration parameter list on top-level commas, treating generic
+ * `<…>` as nesting so `Map<String, String> v` stays one parameter (#2305 review).
+ */
+function splitParams(list) {
+  const out = [];
+  let depth = 0;
+  let cur = '';
+  for (const c of list) {
+    if (c === '<' || c === '(' || c === '[' || c === '{') depth++;
+    else if (c === '>' || c === ')' || c === ']' || c === '}') depth = Math.max(0, depth - 1);
+    if (c === ',' && depth === 0) { out.push(cur.trim()); cur = ''; } else cur += c;
+  }
+  if (cur.trim() !== '') out.push(cur.trim());
+  return out;
+}
+
+/**
+ * Whether offset `at` of literal-masked `code` sits directly in a class body
+ * (named, local, or anonymous `new X(…) {`), not inside a method/block.
+ */
+function inClassBody(code, at) {
+  let depth = 0;
+  for (let i = at - 1; i >= 0; i--) {
+    const c = code[i];
+    if (c === '}') depth++;
+    else if (c === '{') {
+      if (depth > 0) { depth--; continue; }
+      const head = code.slice(Math.max(0, i - 200), i);
+      if (/\b(?:class|interface|enum|record)\s+[A-Za-z_$][^;{}()]*$/.test(head)) return true;
+      // anonymous class: `new Type<…>(…) {` — balance the argument parens back.
+      let j = head.trimEnd().length - 1;
+      if (head[j] !== ')') return false;
+      let pd = 0;
+      for (; j >= 0; j--) {
+        if (head[j] === ')') pd++;
+        else if (head[j] === '(' && --pd === 0) break;
+      }
+      return j > 0 && /\bnew\s+[A-Za-z_$][A-Za-z0-9_$.<>,\s?]*$/.test(head.slice(0, j));
+    }
+  }
+  return false;
+}
+
 function paramNames(list) {
   const out = [];
-  for (const p of splitArgs(list)) {
+  for (const p of splitParams(list)) {
     const pn = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
     if (pn) out.push(pn[1]);
   }

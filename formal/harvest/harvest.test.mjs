@@ -1245,7 +1245,9 @@ test('a non-identity lambda helper in a @Parameters row is not unwrapped (#2264 
   assert.deepEqual(collectParameterisedConsumers(stripComments(mk(identity))).rows[0].consumers,
     { miBuilder: 'm -> m.parallel()' });
   // Undeclared helper (unknown body) is not identity either.
-  assert.equal(isIdentityHelper(mk(''), 'forceSequential'), false);
+  assert.equal(isIdentityHelper(mk(''), 'forceSequential'), false);  // A bodyless (abstract) overload has an unknown body: not identity (#2305 review).
+  assert.equal(isIdentityHelper(mk(`${identity}
+  abstract Consumer<MultiInstanceLoopCharacteristicsBuilder> forceSequential(Consumer<MultiInstanceLoopCharacteristicsBuilder> b, int n);`), 'forceSequential'), false);
 });
 
 test('a reassigned parameterised Consumer field is not bound to its row value (#2264 review)', () => {
@@ -1527,4 +1529,47 @@ test('a Consumer in a sibling argument of an enclosing call does not reject the 
     for (const c of byId(id)) { assert.equal(c.reason, null); assert.equal(c.variant, null); }
   }
   for (const c of byId('y')) assert.equal(c.reason, 'indirect-parameterised-consumer: composed reads miBuilder');
+});
+
+// --- round 7 review: owner counting, generic params, nested shadowing, local-class fields ---
+
+test('a nested method parameter shadows a captured outer local Consumer (#2305 review)', () => {
+  const [c] = parseFile(`class T {
+      void outer() { final Consumer<MultiInstanceLoopCharacteristicsBuilder> mi = m -> m.parallel();
+        new Object() { BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> mi) {
+          return Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(mi)).endEvent().done(); } };
+      }
+    }`);
+  assert.deepEqual(miKinds(c), []);
+});
+
+test('bodyless (abstract/interface) declarations count as method owners (#2305 review)', () => {
+  const chains = parseFile(`class T { ${MI_PARAMS}
+      static abstract class A { abstract BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> builder); void t() { process(miBuilder); } }
+      static class B { BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+        return Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(builder)).endEvent().done(); } }
+    }`);
+  assert.ok(chains.length >= 1);
+  for (const c of chains) assert.match(c.reason ?? '', /ambiguous method owner: 2 one-parameter process/);
+});
+
+test('a generic parameter type does not inflate the declaration parameter count (#2305 review)', () => {
+  const chains = parseFile(`class T { ${MI_PARAMS}
+      BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+        return Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(builder)).endEvent().done(); }
+      BpmnModelInstance process(Map<String, String> value) { return null; }
+      void t() { process(miBuilder); }
+    }`);
+  assert.ok(chains.length >= 1);
+  for (const c of chains) assert.match(c.reason ?? '', /ambiguous method owner: 2 one-parameter process/);
+});
+
+test('a Consumer field of a local/anonymous class binds whether declared before or after use (#2305 review)', () => {
+  const run = 'public void run() { Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(MI)).endEvent().done(); }';
+  const field = 'final Consumer<MultiInstanceLoopCharacteristicsBuilder> MI = m -> m.parallel();';
+  for (const body of [`${run} ${field}`, `${field} ${run}`]) {
+    const [c] = parseFile(`class T { void outer() { new Runnable() { ${body} }; } }`);
+    assert.equal(c.reason, null, JSON.stringify(c));
+    assert.deepEqual(miKinds(c), ['parallel']);
+  }
 });
