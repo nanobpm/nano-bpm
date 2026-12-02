@@ -15,7 +15,17 @@
 #   - the RESULT line per loadgen,
 #   - the count of `timeout after 1s when AppendEntries` per node,
 #   - the nanobpm_raft_rpc_seconds / _wire_bytes series per node (absent on
-#     binaries that predate #2256).
+#     binaries that predate #2256),
+#   - per-replica Raft progress (#2296): every node's
+#     nanobpm_raft_last_applied_index{partition} is sampled every
+#     RAFT_SAMPLE_S (default 5) s across the measurement window and once more
+#     after the load stops (waiting up to RAFT_SETTLE_S, default 30, for the
+#     replicas to converge). The run FAILS if any replica's applied total stops
+#     growing between in-window samples, trails its partition's most advanced
+#     replica by more than RAFT_LAG_DURING (default 5000) entries during the
+#     run or RAFT_LAG_AFTER (default 0) after it, or is missing — HTTP
+#     readiness and positive throughput alone can mask a stalled follower,
+#     since leaders keep committing on a majority. See raft-progress.awk.
 set -euo pipefail
 BIN=$1; LABEL=$2; DUR=${3:-120}
 LOADGEN=${LOADGEN:?set LOADGEN}
@@ -24,7 +34,23 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 rm -rf "$OUT"; mkdir -p "$OUT"
 NODES="http://127.0.0.1:18080,http://127.0.0.1:18081,http://127.0.0.1:18082"
 PIDS=()
-cleanup() { kill "${PIDS[@]}" 2>/dev/null || true; wait 2>/dev/null || true; }
+SAMPLER=""
+cleanup() { kill "${PIDS[@]}" $SAMPLER 2>/dev/null || true; wait 2>/dev/null || true; }
+RAFT_SAMPLE_S=${RAFT_SAMPLE_S:-5}; RAFT_SETTLE_S=${RAFT_SETTLE_S:-30}
+RAFT_LAG_DURING=${RAFT_LAG_DURING:-5000}; RAFT_LAG_AFTER=${RAFT_LAG_AFTER:-0}
+# Appends one Raft progress sample (`<phase> <sample> <node> <partition>
+# <applied>` per replica) to stdout; a failed scrape contributes no lines for
+# that node, which raft-progress.awk reports as a missing node.
+raft_sample() { # <phase> <sample>
+  for i in 0 1 2; do
+    curl -fsS --max-time 5 "http://127.0.0.1:$((18080+i))/metrics" 2>/dev/null |
+      sed -n 's/^nanobpm_raft_last_applied_index{partition="\([0-9]*\)"} \([0-9]*\)$/\1 \2/p' |
+      while read -r p a; do echo "$1 $2 $i $p $a"; done || true
+  done
+}
+raft_check() { # <after_only> <samples file>
+  awk -v after_only="$1" -v nodes=3 -v lag_during="$RAFT_LAG_DURING" \
+    -v lag_after="$RAFT_LAG_AFTER" -f "$HERE/raft-progress.awk" "$2"; }
 trap cleanup EXIT
 # The timeout count below matches OpenRaft's ERROR line for a 1 s deadline, so
 # both the deadline and the log filter are pinned per node (an inherited
@@ -69,9 +95,25 @@ for i in 0 1 2; do
     timeout $((DUR + 60)) "$LOADGEN" >"$OUT/loadgen-$i.log" 2>&1 &
   LG+=($!)
 done
+# Sample per-replica Raft progress across the measurement window only (after
+# loadgen's WARMUP_S=15, before its drain), where every replica must advance.
+(
+  sleep 15; k=0; end=$((SECONDS + DUR))
+  while [ "$SECONDS" -lt "$end" ]; do k=$((k+1)); raft_sample during "$k"; sleep "$RAFT_SAMPLE_S"; done
+) >"$OUT/raft-progress.txt" &
+SAMPLER=$!
 # Per-loadgen exit status (`wait a b c` reports only the last child's).
 LGRC=()
 for pid in "${LG[@]}"; do rc=0; wait "$pid" || rc=$?; LGRC+=("$rc"); done
+wait "$SAMPLER" 2>/dev/null || true; SAMPLER=""
+# Post-run convergence: once the load stops every replica must catch up.
+# Retry within RAFT_SETTLE_S; keep only the final sample.
+for t in $(seq "$RAFT_SETTLE_S"); do
+  raft_sample after 999999 >"$OUT/raft-progress-after.txt"
+  [ -z "$(raft_check 1 "$OUT/raft-progress-after.txt")" ] && break
+  sleep 1
+done
+cat "$OUT/raft-progress-after.txt" >>"$OUT/raft-progress.txt"; rm -f "$OUT/raft-progress-after.txt"
 for i in 0 1 2; do
   # A node that died under load fails the run (its peers' loadgens can still
   # report positive rates).
@@ -117,6 +159,12 @@ summarize() {
       echo "node $i: FAILED (replica divergence: divergence_total=$div, DIVERGE log lines=$dlog; see $OUT/node-$i.log)"
     fi
   done
+  # Per-replica Raft progress (#2296): stalls, lag beyond bound, or missing
+  # replicas fail the run even when every loadgen reported positive rates.
+  rp=$(raft_check 0 "$OUT/raft-progress.txt")
+  if [ -n "$rp" ]; then echo "$rp"; else
+    echo "raft progress: every replica advanced across $(awk '$1=="during" {print $2}' "$OUT/raft-progress.txt" | sort -u | wc -l | tr -d ' ') in-window samples and converged after the run"
+  fi
   for i in 0 1 2; do
     # OpenRaft logs each replication RPC error twice (WARN "error replication"
     # and ERROR "RPCError"); count only the ERROR site, 1 s deadline only.

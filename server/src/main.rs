@@ -32209,6 +32209,71 @@ pub(crate) fn recovery_counts(server: &ServerImpl) -> RecoveryCounts {
     c
 }
 
+/// One local Raft replica's progress, as read from openraft's metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RaftProgressRow {
+    partition: u64,
+    last_applied: u64,
+    last_log: u64,
+}
+
+/// Collects [`RaftProgressRow`]s for every Raft partition replica hosted on
+/// this node (empty when Raft is off).
+fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
+    let mut rows = Vec::new();
+    if !raft_enabled() {
+        return rows;
+    }
+    for p in 0..server.engine.topology().num_partitions {
+        let Some(part) = server.raft_registry().get(p) else {
+            continue;
+        };
+        let metrics = part.raft.metrics();
+        let m = metrics.borrow();
+        rows.push(RaftProgressRow {
+            partition: p,
+            last_applied: m.last_applied.map(|l| l.index).unwrap_or(0),
+            last_log: m.last_log_index.unwrap_or(0),
+        });
+    }
+    rows
+}
+
+/// Renders the per-replica Raft progress gauges (#2296). Empty input renders
+/// nothing, so a non-Raft node exposes no series.
+fn render_raft_progress(rows: &[RaftProgressRow]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if rows.is_empty() {
+        return out;
+    }
+    out.push_str(
+        "# HELP nanobpm_raft_last_applied_index Raft log index applied to this \
+         replica's state machine, per partition (computed on scrape).\n\
+         # TYPE nanobpm_raft_last_applied_index gauge\n",
+    );
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "nanobpm_raft_last_applied_index{{partition=\"{}\"}} {}",
+            r.partition, r.last_applied
+        );
+    }
+    out.push_str(
+        "# HELP nanobpm_raft_last_log_index Last Raft log index appended to this \
+         replica's log, per partition (computed on scrape).\n\
+         # TYPE nanobpm_raft_last_log_index gauge\n",
+    );
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "nanobpm_raft_last_log_index{{partition=\"{}\"}} {}",
+            r.partition, r.last_log
+        );
+    }
+    out
+}
+
 /// Builds the Prometheus text-exposition body for `GET /metrics`, including the
 /// base registry, jemalloc gauges, and two **scrape-computed** gauges promoted
 /// so console-less nodes report full fidelity (ADR 0035): the live active
@@ -32276,6 +32341,13 @@ fn metrics_body(server: &ServerImpl) -> String {
              nanobpm_handoff_lag_entries {lag}\n",
         );
     }
+
+    // Per-replica Raft progress (#2296): every local partition replica's
+    // applied and last-log index, computed on scrape. HTTP readiness and
+    // aggregate throughput can mask a stalled replica; comparing these across
+    // nodes (and over time) exposes it.
+    let progress = raft_progress_rows(server);
+    body.push_str(&render_raft_progress(&progress));
 
     // Deprecation-window (#1283) observability. Count of requests that supplied a
     // job lease token under a pre-8.10 legacy field name (`leaseToken` /
@@ -68540,6 +68612,31 @@ mod call_activity_hierarchy_read_model_tests {
             )),
             "the /metrics counter reflects the recorded legacy-name uses"
         );
+    }
+
+    /// The per-replica Raft progress gauges (#2296) render one labelled series
+    /// per partition for applied and last-log index, and nothing without Raft.
+    #[test]
+    fn render_raft_progress_emits_per_partition_gauges() {
+        assert_eq!(render_raft_progress(&[]), "");
+        let body = render_raft_progress(&[
+            RaftProgressRow {
+                partition: 0,
+                last_applied: 7,
+                last_log: 9,
+            },
+            RaftProgressRow {
+                partition: 11,
+                last_applied: 0,
+                last_log: 0,
+            },
+        ]);
+        assert!(body.contains("# TYPE nanobpm_raft_last_applied_index gauge\n"));
+        assert!(body.contains("# TYPE nanobpm_raft_last_log_index gauge\n"));
+        assert!(body.contains("nanobpm_raft_last_applied_index{partition=\"0\"} 7\n"));
+        assert!(body.contains("nanobpm_raft_last_applied_index{partition=\"11\"} 0\n"));
+        assert!(body.contains("nanobpm_raft_last_log_index{partition=\"0\"} 9\n"));
+        assert!(body.contains("nanobpm_raft_last_log_index{partition=\"11\"} 0\n"));
     }
 
     /// The deprecation-window counter must reflect *every* accepted request that
