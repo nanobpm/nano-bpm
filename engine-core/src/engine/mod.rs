@@ -19788,6 +19788,11 @@ impl Engine {
     /// more than one incoming flow.
     fn join_kind(&self, instance_key: Key, element_id: &str) -> Option<JoinKind> {
         let class = self.gateway_class(instance_key, element_id);
+        // Non-gateways are never joins: skip the whole-process incoming-flow
+        // scan so ordinary activations stay O(1) here.
+        if class == join_bookkeeping::GatewayClass::Other {
+            return None;
+        }
         join_bookkeeping::join_kind_of(class, self.incoming_count(instance_key, element_id))
     }
 
@@ -19819,10 +19824,15 @@ impl Engine {
             from: from.to_string(),
             to: to.clone(),
         }];
-        if join_bookkeeping::take_flow_counts_arrival(
-            self.gateway_class(instance_key, &to),
-            self.incoming_count(instance_key, &to),
-        ) {
+        // Only gateways can count arrivals: gather the (whole-process)
+        // incoming count only for them.
+        let class = self.gateway_class(instance_key, &to);
+        if class != join_bookkeeping::GatewayClass::Other
+            && join_bookkeeping::take_flow_counts_arrival(
+                class,
+                self.incoming_count(instance_key, &to),
+            )
+        {
             events.push(Event::ParallelJoinTokenArrived {
                 instance_key,
                 element_id: to.clone(),
