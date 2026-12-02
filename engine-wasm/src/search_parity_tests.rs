@@ -1119,6 +1119,7 @@ fn get_operations_match_the_server_for_found_missing_and_malformed_keys() {
             "999999".to_string(),
             "0".to_string(),
             "-1".to_string(),
+            "9223372036854775808".to_string(),
             "x".to_string(),
             // No empty key: since #2046 the getters are `handle()` routes, and
             // `GET /forms/` (an empty segment) is no route on either surface —
@@ -1126,16 +1127,6 @@ fn get_operations_match_the_server_for_found_missing_and_malformed_keys() {
             // lookup function, which never sees a path.
             format!(" {real}"),
         ]
-    };
-    // Native REST rejects a non-numeric `LongKey` path parameter before the
-    // lookup runs (the spec-derived guard shared with WASM, #2102), so the
-    // server side of the comparison is that guard, then the lookup.
-    let native_guard = |base: &str, key: &str| -> Result<(), String> {
-        match nanobpmn_request_diagnostics::invalid_long_key_param("GET", &format!("{base}/{key}"))
-        {
-            Some((name, value)) => Err(format!("Failed to convert '{name}' with value: '{value}'")),
-            None => Ok(()),
-        }
     };
     let mut found = 0;
     let mut check = |name: &str, wasm: Result<String, String>, server: Result<J, String>| {
@@ -1149,20 +1140,33 @@ fn get_operations_match_the_server_for_found_missing_and_malformed_keys() {
             _ => panic!("{name}: accept/reject differs\n  wasm: {wasm:?}\n  server: {server:?}"),
         }
     };
+    // The native gateway runs the shared spec-derived `LongKey` guard before
+    // the handler (#2102, #2243): a key that is not a Java `long` is a 400
+    // there, never a lookup. The server reference applies it the same way.
+    let guarded = |path: String, lookup: Result<J, String>| {
+        match nanobpmn_request_diagnostics::invalid_long_key_param("GET", &path) {
+            Some((name, value)) => Err(format!("400 {name}={value}")),
+            None => lookup,
+        }
+    };
     for k in probes(&form_key) {
         check(
             &format!("getFormByKey({k:?})"),
             eng.get_form_by_key_json(&k).map_err(|e| e.to_string()),
-            native_guard("/v2/forms", &k)
-                .and_then(|()| server_lookup(nanobpmn_search::get::get_form_by_key(&src, &k))),
+            guarded(
+                format!("/v2/forms/{k}"),
+                server_lookup(nanobpmn_search::get::get_form_by_key(&src, &k)),
+            ),
         );
     }
     for k in probes(&resource_key) {
         check(
             &format!("getResource({k:?})"),
             eng.get_resource_by_key_json(&k).map_err(|e| e.to_string()),
-            native_guard("/v2/resources", &k)
-                .and_then(|()| server_lookup(nanobpmn_search::get::get_resource(&src, &k))),
+            guarded(
+                format!("/v2/resources/{k}"),
+                server_lookup(nanobpmn_search::get::get_resource(&src, &k)),
+            ),
         );
     }
     for k in probes(&agent_key) {
@@ -1171,9 +1175,14 @@ fn get_operations_match_the_server_for_found_missing_and_malformed_keys() {
             agent_eng
                 .get_agent_instance_json(&k)
                 .map_err(|e| e.to_string()),
-            nanobpmn_search::get::get_agent_instance(&k, |key| agent_rm.try_agent_instance(key))
+            guarded(
+                format!("/v2/agent-instances/{k}"),
+                nanobpmn_search::get::get_agent_instance(&k, |key| {
+                    agent_rm.try_agent_instance(key)
+                })
                 .map_err(|e| e.to_string())
                 .and_then(server_lookup),
+            ),
         );
     }
     assert_eq!(found, 3, "each real key resolves on both surfaces");
