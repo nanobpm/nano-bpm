@@ -3204,19 +3204,54 @@ pub fn recover_multi_scoped(
     varstore: Option<&crate::varstore::VarStore>,
     discard_pending_for: &[u64],
 ) -> io::Result<MultiSegRecovery> {
-    let recovery =
-        recover_multi_scoped_unchecked(dir, owned, num_partitions, varstore, discard_pending_for)?;
+    recover_multi_scoped_log_deployed(
+        dir,
+        owned,
+        num_partitions,
+        varstore,
+        discard_pending_for,
+        &[],
+    )
+}
+
+/// [`recover_multi_scoped`] for a node where the partitions in
+/// `log_deployed` fold every deployment from their OWN replicated log (Raft
+/// partition 0, #2224/#2229): recovery never installs a deployment copy
+/// journaled under a sibling partition into them (#2241). Such a copy is a
+/// peer fan-in or failover-leader install that carries only the definitions,
+/// never the message-start subscriptions or timer-start arming; installing it
+/// into a partition-0 replica whose log lags would make the later logged
+/// deploy an idempotent no-op there, so the replica would serve the
+/// definition without its start triggers.
+pub fn recover_multi_scoped_log_deployed(
+    dir: &Path,
+    owned: &[u64],
+    num_partitions: usize,
+    varstore: Option<&crate::varstore::VarStore>,
+    discard_pending_for: &[u64],
+    log_deployed: &[u64],
+) -> io::Result<MultiSegRecovery> {
+    let recovery = recover_multi_scoped_unchecked(
+        dir,
+        owned,
+        num_partitions,
+        varstore,
+        discard_pending_for,
+        log_deployed,
+    )?;
     refuse_legacy_races_after_replay(recovery.engines.iter().map(|(_, e)| e))?;
     Ok(recovery)
 }
 
-/// [`recover_multi_scoped`] without the post-replay legacy-race refusal.
+/// [`recover_multi_scoped_log_deployed`] without the post-replay legacy-race
+/// refusal.
 fn recover_multi_scoped_unchecked(
     dir: &Path,
     owned: &[u64],
     num_partitions: usize,
     varstore: Option<&crate::varstore::VarStore>,
     discard_pending_for: &[u64],
+    log_deployed: &[u64],
 ) -> io::Result<MultiSegRecovery> {
     fs::create_dir_all(dir)?;
     let active_path = dir.join(ACTIVE_NAME);
@@ -3636,11 +3671,17 @@ fn recover_multi_scoped_unchecked(
             // Install partition-agnostic replicated deployments produced under
             // another partition (skips those this partition already replayed as
             // its own tagged events). Version-guarded so it is monotonic.
-            let broadcast_for_p: Vec<Event> = broadcast
-                .iter()
-                .filter(|(tag, _)| *tag != p)
-                .map(|(_, e)| e.clone())
-                .collect();
+            // A partition that folds deployments only from its own replicated
+            // log never takes a sibling's copy (#2241).
+            let broadcast_for_p: Vec<Event> = if log_deployed.contains(&p) {
+                Vec::new()
+            } else {
+                broadcast
+                    .iter()
+                    .filter(|(tag, _)| *tag != p)
+                    .map(|(_, e)| e.clone())
+                    .collect()
+            };
             if !broadcast_for_p.is_empty() {
                 engine.install_deployment_if_newer(&broadcast_for_p);
             }
@@ -6036,6 +6077,70 @@ mod tests {
         assert!(
             engines[&2].instance(inst2).is_some(),
             "partition 2 instance restored (definition arrived via broadcast)"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2241: on a node owning Raft partition 0 AND a sibling, a peer
+    /// deployment copy journaled under the sibling must never be installed into
+    /// a LAGGING partition 0 on recovery: the copy carries no message-start
+    /// subscription or timer-start arming, and partition 0 holding the
+    /// definition would apply the later logged deploy as an idempotent no-op.
+    /// The sibling still recovers the copy; without the exclusion (the plain
+    /// cold-boot form) partition 0 takes it — the defect class this guards.
+    #[test]
+    fn log_deployed_partition_never_takes_a_sibling_deployment_copy() {
+        let dir = temp_dir("log-deployed-p0");
+        let deploy_events: Vec<Event> = {
+            let mut p0 = crate::journal::Journal::in_memory_partition(0);
+            let evs = p0.apply_synced(Command::DeployProcess(demo())).unwrap();
+            evs.iter().cloned().collect()
+        };
+        {
+            let (writer, recovery) =
+                crate::journal::SharedWriter::open_segmented(&dir, &[0, 1], 2, None)
+                    .expect("open clustered");
+            let mut engines: std::collections::BTreeMap<u64, Engine> =
+                recovery.engines.into_iter().collect();
+            let (tx, _rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+            // Partition 0 lags: it never folded the logged deploy.
+            let mut j0 = crate::journal::Journal::from_engine_shared(
+                0,
+                engines.remove(&0).unwrap(),
+                true,
+                &writer,
+            );
+            let mut j1 = crate::journal::Journal::from_engine_shared(
+                1,
+                engines.remove(&1).unwrap(),
+                true,
+                &writer,
+            );
+            j0.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
+            j1.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+            j1.install_deployment_durable(&deploy_events)
+                .blocking_wait();
+            let _ = j1.snapshot_and_rotate().expect("flush via rotate");
+        }
+        let has_demo = |engine: &Engine| engine.state().processes.contains_key("demo");
+
+        let recovery = recover_multi_scoped_log_deployed(&dir, &[0, 1], 2, None, &[0, 1], &[0])
+            .expect("reopen with partition 0 log-deployed");
+        let engines: std::collections::BTreeMap<u64, Engine> =
+            recovery.engines.into_iter().collect();
+        assert!(
+            !has_demo(&engines[&0]),
+            "a log-deployed partition 0 must not take the sibling's deployment copy"
+        );
+        assert!(has_demo(&engines[&1]), "the sibling keeps its own copy");
+
+        let recovery = recover_multi(&dir, &[0, 1], 2, None).expect("reopen unscoped");
+        let engines: std::collections::BTreeMap<u64, Engine> =
+            recovery.engines.into_iter().collect();
+        assert!(
+            has_demo(&engines[&0]),
+            "without the exclusion the broadcast installs into partition 0"
         );
 
         let _ = fs::remove_dir_all(&dir);

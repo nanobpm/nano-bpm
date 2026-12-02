@@ -1336,8 +1336,29 @@ impl SharedWriter {
         num_partitions: u64,
         varstore: Option<&VarStore>,
     ) -> io::Result<(Self, crate::seglog::MultiSegRecovery)> {
-        let recovery =
-            crate::seglog::recover_multi(dir.as_ref(), owned, num_partitions as usize, varstore)?;
+        Self::open_segmented_log_deployed(dir, owned, num_partitions, varstore, &[])
+    }
+
+    /// [`open_segmented`](Self::open_segmented) for a node whose partitions in
+    /// `log_deployed` fold every deployment from their own replicated log
+    /// (Raft partition 0): recovery never installs a sibling partition's
+    /// journaled deployment copy into them (#2241, see
+    /// [`crate::seglog::recover_multi_scoped_log_deployed`]).
+    pub fn open_segmented_log_deployed(
+        dir: impl AsRef<Path>,
+        owned: &[u64],
+        num_partitions: u64,
+        varstore: Option<&VarStore>,
+        log_deployed: &[u64],
+    ) -> io::Result<(Self, crate::seglog::MultiSegRecovery)> {
+        let recovery = crate::seglog::recover_multi_scoped_log_deployed(
+            dir.as_ref(),
+            owned,
+            num_partitions as usize,
+            varstore,
+            owned,
+            log_deployed,
+        )?;
         let shared = Arc::clone(&recovery.shared);
         let seg_active = ActiveSegment::open(Arc::clone(&shared))?;
         let (tx, rx) = mpsc::channel::<WriterMsg>();
