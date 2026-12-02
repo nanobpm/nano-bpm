@@ -155,9 +155,12 @@ Call this out in the release notes of the release that ships resource deletion
 (https://github.com/nanobpm/nano-bpm/issues/1954). Read-model schema 28 keeps
 every retained decision-requirements version in its version tables, but the
 in-place migration from an older schema can only copy the latest DRG per id.
-So the first start on schema 28 flags a one-time full reseed of each read-model
-shard from the engine snapshot (the engine retains every version); the server
-logs it once. Expect that first start to take longer on a large read model.
+So the first start on schema 28 flags a one-time, strictly additive backfill:
+at boot each read-model shard inserts every DRG/decision version the engine
+snapshot retains into the two version tables only (`INSERT OR IGNORE`), then
+clears the flag. It is not a full reseed: every other projection (decision
+evaluations, element and terminal history) and the export cursor are kept as
+they are. The server logs it once.
 Afterwards an older retained DRG version is queryable and deletable through
 `POST /v2/resources/{resourceKey}/deletion`. Resource deletion reaches every
 partition through that partition's own Raft log (`Command::DeleteResource`
