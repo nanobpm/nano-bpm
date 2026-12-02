@@ -967,6 +967,9 @@ dependencies = [
 [[package]]
 name = "nanobpmn-request-diagnostics"
 version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
 
 [[package]]
 name = "nanobpmn-search"

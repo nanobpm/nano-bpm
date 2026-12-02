@@ -210,27 +210,117 @@ fn titled_problem_response(
     res
 }
 
+/// `400` for a request body stream that failed while being peeked.
+///
+/// Titled `Bad Request` like every other HTTP-layer body failure (the same
+/// stream error reaching the extractor is titled by [`decode_title`]), never
+/// the `INVALID_ARGUMENT` that [`problem_response`] derives for a 400.
+pub(crate) fn body_read_failure(path: &str) -> Response {
+    titled_problem_response(
+        StatusCode::BAD_REQUEST,
+        BAD_REQUEST_TITLE,
+        "Failed to read the request body.",
+        path,
+        None,
+    )
+}
+
 /// Axum middleware rewriting every non-problem-detail `/v2` error response
 /// into a Camunda-shaped problem detail.
-pub(crate) async fn guard(req: Request, next: Next) -> Response {
+pub(crate) async fn guard(mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     if !path.starts_with("/v2/") && path != "/v2" {
         return next.run(req).await;
     }
     let method = req.method().clone();
 
-    // Camunda converts `LongKey` path parameters before the handler (and the
-    // body decoding) runs: a non-numeric key is a 400, never a domain 404.
-    if let Some((name, value)) =
-        nanobpmn_request_diagnostics::invalid_long_key_param(method.as_str(), &path)
-    {
-        return titled_problem_response(
-            StatusCode::BAD_REQUEST,
-            http_layer_title(StatusCode::BAD_REQUEST),
-            &format!("Failed to convert '{name}' with value: '{value}'"),
+    // Camunda's checks that run before the handler, in Camunda's order: media
+    // type, `LongKey` path conversion, missing body, pattern-validated path
+    // parameters, required query parameters (#2102, #2237).
+    let content_type = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    // Body-independent checks never wait on the body (#2237): the pre-handler
+    // checks are decided from the headers alone unless their answer depends on
+    // whether the body is empty, and the body is only peeked for its first
+    // non-whitespace byte when a shape rejection is possible at all. So a
+    // bodyless route (`GET /v2/topology`) or a header-rejectable request is
+    // answered without reading a single body byte.
+    let query = req.uri().query().map(str::to_string);
+    let pre = |body_empty: bool| {
+        nanobpmn_request_diagnostics::camunda_request::pre_handler_rejection(
+            method.as_str(),
             &path,
-            None,
-        );
+            query.as_deref(),
+            content_type.as_deref(),
+            body_empty,
+        )
+    };
+    let (if_empty, if_non_empty) = (pre(true), pre(false));
+    let shape_possible = nanobpmn_request_diagnostics::camunda_request::body_shape_rejection(
+        method.as_str(),
+        &path,
+        content_type.as_deref(),
+        b"[",
+    )
+    .is_some();
+    let rejection = if if_empty == if_non_empty {
+        if_non_empty
+    } else {
+        // Only now does emptiness decide the answer. An exact size hint
+        // decides it; a body without one (chunked, no Content-Length) is
+        // peeked so an empty chunked body counts as missing.
+        let empty = match axum::body::HttpBody::size_hint(req.body()).exact() {
+            Some(n) => n == 0,
+            None => {
+                let (parts, body) = req.into_parts();
+                let Ok((body, empty)) = peek_is_empty(body).await else {
+                    return body_read_failure(&path);
+                };
+                req = Request::from_parts(parts, body);
+                empty
+            }
+        };
+        if empty { if_empty } else { if_non_empty }
+    };
+    if let Some(r) = rejection {
+        return rejection_response(r, &path);
+    }
+
+    let mut deferred_shape: Option<ShapeSlot> = None;
+    // A JSON body whose top-level value is not an object is rejected before
+    // the handler too; only its first non-whitespace byte decides (#2237).
+    if shape_possible && axum::body::HttpBody::size_hint(req.body()).exact() != Some(0) {
+        let (parts, body) = req.into_parts();
+        let Ok((body, first)) = peek_first_non_ws(body, PEEK_NON_WS_CAP).await else {
+            return body_read_failure(&path);
+        };
+        let shape = |first: &[u8]| {
+            nanobpmn_request_diagnostics::camunda_request::body_shape_rejection(
+                method.as_str(),
+                &path,
+                content_type.as_deref(),
+                first,
+            )
+        };
+        if first.is_empty() {
+            // The bounded look-ahead was inconclusive (a long whitespace
+            // prefix, or an all-whitespace body): enforce the shape lazily as
+            // the handler's extractor streams the body, so its body limit
+            // still applies and a split-chunk `[1]` is rejected exactly like
+            // a single-chunk one (#2237).
+            let (body, slot) =
+                shape_enforcing(body, method.clone(), path.clone(), content_type.clone());
+            deferred_shape = Some(slot);
+            req = Request::from_parts(parts, body);
+        } else {
+            if let Some(r) = shape(first.as_slice()) {
+                return rejection_response(r, &path);
+            }
+            req = Request::from_parts(parts, body);
+        }
     }
 
     // Only `oneOf` creation bodies need the request to tailor the detail.
@@ -249,12 +339,15 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
             }
             Ok(Prefix::Partial(body)) => (Request::from_parts(parts, body), Bytes::new()),
             Err(_) => {
-                return problem_response(
-                    StatusCode::BAD_REQUEST,
-                    "Failed to read the request body.",
-                    &path,
-                    None,
-                );
+                // A deferred shape rejection makes the wrapped stream fail on
+                // purpose; answer with it, not the generic read failure (#2237).
+                if let Some(r) = deferred_shape
+                    .as_ref()
+                    .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+                {
+                    return rejection_response(r, &path);
+                }
+                return body_read_failure(&path);
             }
         }
     } else {
@@ -262,6 +355,12 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     };
 
     let res = next.run(req).await;
+    if let Some(slot) = deferred_shape {
+        let rejected = slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(r) = rejected {
+            return rejection_response(r, &path);
+        }
+    }
     let status = res.status();
     if !(status.is_client_error() || status.is_server_error()) {
         return res;
@@ -307,6 +406,116 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
         sanitize_detail(&raw)
     };
     titled_problem_response(status, title, &detail, &path, Some(&template))
+}
+
+/// The problem-detail response for a pre-handler [`Rejection`].
+///
+/// [`Rejection`]: nanobpmn_request_diagnostics::camunda_request::Rejection
+fn rejection_response(
+    r: nanobpmn_request_diagnostics::camunda_request::Rejection,
+    path: &str,
+) -> Response {
+    let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_REQUEST);
+    titled_problem_response(status, r.title, &r.detail, path, None)
+}
+
+/// Whether `body` carries no bytes, reading only up to its first non-empty
+/// chunk; the returned body is byte-identical to the original.
+async fn peek_is_empty(body: Body) -> Result<(Body, bool), axum::Error> {
+    use futures_util::StreamExt as _;
+    let mut stream = body.into_data_stream();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut empty = true;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let non_empty = !chunk.is_empty();
+        chunks.push(chunk);
+        if non_empty {
+            empty = false;
+            break;
+        }
+    }
+    let prefix = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, axum::Error>));
+    Ok((Body::from_stream(prefix.chain(stream)), empty))
+}
+
+/// Bound on the bytes [`peek_first_non_ws`] buffers before it gives up and
+/// forwards the body: a whitespace-only prefix must not be buffered without
+/// limit ahead of the route's own body limit (#2237).
+pub(crate) const PEEK_NON_WS_CAP: usize = 4096;
+
+/// Reads `body` until its first non-whitespace byte, buffering at most `cap`
+/// bytes, and returns a body byte-identical to the original (the read chunks
+/// chained with the unread rest) plus that byte. The byte is absent when the
+/// body is all whitespace or the cap is reached first; the body is then left
+/// to the handler's extractor (and its body limit).
+pub(crate) async fn peek_first_non_ws(
+    body: Body,
+    cap: usize,
+) -> Result<(Body, Vec<u8>), axum::Error> {
+    use futures_util::StreamExt as _;
+    let mut stream = body.into_data_stream();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut first = Vec::new();
+    let mut total: usize = 0;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        total = total.saturating_add(chunk.len());
+        let found = chunk.iter().find(|b| !b.is_ascii_whitespace()).copied();
+        chunks.push(chunk);
+        if let Some(b) = found {
+            first.push(b);
+            break;
+        }
+        if total >= cap {
+            break;
+        }
+    }
+    let prefix = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, axum::Error>));
+    Ok((Body::from_stream(prefix.chain(stream)), first))
+}
+
+/// Where [`shape_enforcing`] records a deferred shape rejection.
+pub(crate) type ShapeSlot = std::sync::Arc<
+    std::sync::Mutex<Option<nanobpmn_request_diagnostics::camunda_request::Rejection>>,
+>;
+
+/// Wraps `body` so its first non-whitespace byte is checked against
+/// [`body_shape_rejection`] as it streams past, without buffering. A rejected
+/// shape is recorded in the returned slot and the stream fails at that byte,
+/// so the extractor never deserializes it; the guard then answers with the
+/// recorded rejection.
+///
+/// [`body_shape_rejection`]: nanobpmn_request_diagnostics::camunda_request::body_shape_rejection
+pub(crate) fn shape_enforcing(
+    body: Body,
+    method: Method,
+    path: String,
+    content_type: Option<String>,
+) -> (Body, ShapeSlot) {
+    use futures_util::StreamExt as _;
+    let slot: ShapeSlot = std::sync::Arc::default();
+    let record = slot.clone();
+    let mut decided = false;
+    let stream = body.into_data_stream().map(move |chunk| {
+        let chunk = chunk?;
+        if !decided && let Some(b) = chunk.iter().find(|b| !b.is_ascii_whitespace()).copied() {
+            decided = true;
+            if let Some(r) = nanobpmn_request_diagnostics::camunda_request::body_shape_rejection(
+                method.as_str(),
+                &path,
+                content_type.as_deref(),
+                &[b],
+            ) {
+                *record.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                return Err(axum::Error::new(std::io::Error::other(
+                    "request body is not a JSON object",
+                )));
+            }
+        }
+        Ok(chunk)
+    });
+    (Body::from_stream(stream), slot)
 }
 
 /// Result of [`read_prefix`].

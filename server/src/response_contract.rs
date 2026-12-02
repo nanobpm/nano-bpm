@@ -951,6 +951,60 @@ mod tests {
         );
     }
 
+    /// The checked-in shared `REQUEST_ROUTES` table (both surfaces'
+    /// pre-handler request checks) is exactly what the spec-derived contract
+    /// bundle says (#2237).
+    #[test]
+    fn request_routes_match_contract() {
+        use nanobpmn_request_diagnostics::camunda_request::RequestBody;
+        let raw: Value = serde_json::from_str(CONTRACT_JSON).expect("contract json");
+        let strs = |v: &Value| -> Vec<String> {
+            v.as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|s| s.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let mut bundle: Vec<_> = raw["operations"]
+            .as_array()
+            .expect("operations")
+            .iter()
+            .map(|o| {
+                (
+                    o["method"].as_str().unwrap_or_default().to_string(),
+                    o["path"].as_str().unwrap_or_default().to_string(),
+                    o["requestBody"].as_str().unwrap_or_default().to_string(),
+                    strs(&o["requestContentTypes"]),
+                    strs(&o["requiredQueryParams"]),
+                )
+            })
+            .collect();
+        bundle.sort();
+        let mut shared: Vec<_> = nanobpmn_request_diagnostics::camunda_request::request_routes()
+            .map(|(m, p, b, t, q)| {
+                let body = match b {
+                    RequestBody::None => "none",
+                    RequestBody::Optional => "optional",
+                    RequestBody::Required => "required",
+                };
+                (
+                    m.to_string(),
+                    p.to_string(),
+                    body.to_string(),
+                    t.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                    q.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        shared.sort();
+        assert_eq!(
+            shared, bundle,
+            "request_routes.rs drifted from the spec: run `make generate`"
+        );
+    }
+
     #[test]
     fn contract_loads_and_indexes() {
         // The bundle parses and the motivating operation is present + implemented.

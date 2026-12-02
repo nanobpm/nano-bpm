@@ -916,3 +916,210 @@ fn shared_http_layer_titles_match_canonical_reasons() {
         assert!(CAMUNDA_TITLES.contains(&title), "{title}");
     }
 }
+
+/// A required body sent without an exact size hint (chunked, no
+/// `Content-Length`) and carrying no bytes is a missing body, exactly like a
+/// `Content-Length: 0` one; a chunked body with bytes is still forwarded.
+#[tokio::test]
+async fn chunked_empty_required_body_is_missing() {
+    let app = app();
+    let stream = |chunks: Vec<&'static str>| {
+        Body::from_stream(futures_util::stream::iter(
+            chunks
+                .into_iter()
+                .map(|c| Ok::<_, std::io::Error>(bytes::Bytes::from(c))),
+        ))
+    };
+    for chunks in [vec![], vec![""], vec!["", ""]] {
+        let a = send(&app, Method::PUT, "/v2/groups/g1", None, stream(chunks)).await;
+        assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+        assert_eq!(problem(&a)["detail"], "Required request body is missing");
+    }
+    let a = send(
+        &app,
+        Method::PUT,
+        "/v2/groups/g1",
+        None,
+        stream(vec!["", "{}"]),
+    )
+    .await;
+    assert_ne!(
+        problem(&a)["detail"],
+        "Required request body is missing",
+        "a non-empty chunked body is not missing"
+    );
+}
+
+/// A body that is an unbounded run of whitespace must not be buffered without
+/// limit before the route's body limit applies: the look-ahead stops at its
+/// cap and forwards the stream (#2237).
+#[tokio::test]
+async fn whitespace_prefix_look_ahead_is_bounded() {
+    let endless = futures_util::stream::repeat_with(|| {
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"          "))
+    });
+    let (_body, first) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        peek_first_non_ws(Body::from_stream(endless), PEEK_NON_WS_CAP),
+    )
+    .await
+    .expect("look-ahead must stop at its cap")
+    .expect("stream reads");
+    assert!(first.is_empty());
+}
+
+/// A non-whitespace byte within the cap is still found, and the body is
+/// forwarded byte-identical.
+#[tokio::test]
+async fn whitespace_prefix_look_ahead_finds_first_byte() {
+    let chunks = vec![
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"  \n")),
+        Ok(bytes::Bytes::from_static(b" [1]")),
+    ];
+    let (body, first) = peek_first_non_ws(
+        Body::from_stream(futures_util::stream::iter(chunks)),
+        PEEK_NON_WS_CAP,
+    )
+    .await
+    .expect("stream reads");
+    assert_eq!(first, b"[");
+    let all = axum::body::to_bytes(body, usize::MAX).await.expect("body");
+    assert_eq!(&all[..], b"  \n [1]");
+}
+
+/// Body-independent answers never wait on, or fail on, the body (#2237): a
+/// chunked body that never yields (or errors) must neither stall a bodyless
+/// route nor replace a header-decided 415 with a body-read 400.
+#[tokio::test]
+async fn body_independent_answers_do_not_read_the_body() {
+    let app = app();
+    let pending = || {
+        Body::from_stream(futures_util::stream::pending::<
+            Result<bytes::Bytes, std::io::Error>,
+        >())
+    };
+    let failing = || {
+        Body::from_stream(futures_util::stream::iter([Err::<bytes::Bytes, _>(
+            std::io::Error::other("boom"),
+        )]))
+    };
+    let within = |fut| tokio::time::timeout(std::time::Duration::from_secs(5), fut);
+    // A bodyless route is not stalled by a withheld body.
+    let a = within(send(&app, Method::GET, "/v2/topology", None, pending()))
+        .await
+        .expect("GET /v2/topology must not wait on the body");
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    // A header-decided media-type rejection is immediate and wins over a
+    // failing stream.
+    for body in [pending(), failing()] {
+        let a = within(send(
+            &app,
+            Method::POST,
+            "/v2/process-instances",
+            Some("text/plain"),
+            body,
+        ))
+        .await
+        .expect("415 must not wait on the body");
+        assert_eq!(a.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", a.body);
+    }
+}
+
+/// The bounded whitespace look-ahead must not open a bypass (#2237): a
+/// non-object body split after a whitespace prefix longer than the cap is
+/// rejected exactly like the same bytes in one chunk, never deserialized
+/// into a single-field request (`[1]` → `CancelProcessInstanceRequest`).
+#[tokio::test]
+async fn non_object_body_after_capped_whitespace_is_still_rejected() {
+    let app = app();
+    let path = "/v2/process-instances/2251799813685249/cancellation";
+    let ws = " ".repeat(PEEK_NON_WS_CAP + 1);
+    let one = send(
+        &app,
+        Method::POST,
+        path,
+        Some("application/json"),
+        Body::from(format!("{ws}[1]")),
+    )
+    .await;
+    let split = send(
+        &app,
+        Method::POST,
+        path,
+        Some("application/json"),
+        Body::from_stream(futures_util::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from(ws.clone())),
+            Ok(bytes::Bytes::from_static(b"[1]")),
+        ])),
+    )
+    .await;
+    assert_eq!(one.status, StatusCode::BAD_REQUEST, "{}", one.body);
+    assert_eq!(split.status, one.status, "{}", split.body);
+    assert_eq!(split.body, one.body);
+    // A legitimate object after the same prefix is unaffected.
+    let ok = send(
+        &app,
+        Method::POST,
+        path,
+        Some("application/json"),
+        Body::from_stream(futures_util::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from(ws)),
+            Ok(bytes::Bytes::from_static(b"{}")),
+        ])),
+    )
+    .await;
+    assert_ne!(ok.body, one.body);
+}
+
+/// A body stream that fails while the guard peeks it is an HTTP-layer
+/// `Bad Request`, titled like the same failure reaching the extractor —
+/// never `INVALID_ARGUMENT` (#2237).
+#[tokio::test]
+async fn body_read_failure_is_titled_bad_request() {
+    let app = app();
+    let a = send(
+        &app,
+        Method::POST,
+        "/v2/process-instances/2251799813685249/cancellation",
+        Some("application/json"),
+        Body::from_stream(futures_util::stream::iter([Err::<bytes::Bytes, _>(
+            std::io::Error::other("boom"),
+        )])),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    let p: serde_json::Value = serde_json::from_str(&a.body).expect("json");
+    assert_eq!(p["title"], BAD_REQUEST_TITLE, "{}", a.body);
+}
+
+/// On a `oneOf` creation route the guard itself reads the (shape-wrapped)
+/// body prefix; a non-object top-level value past the capped look-ahead must
+/// still get the shape rejection, not the generic body-read failure (#2237).
+#[tokio::test]
+async fn non_object_body_after_capped_whitespace_on_one_of_route_is_shape_rejected() {
+    let app = app();
+    let path = "/v2/process-instances";
+    let ws = " ".repeat(PEEK_NON_WS_CAP + 1);
+    let short = send(
+        &app,
+        Method::POST,
+        path,
+        Some("application/json"),
+        Body::from("[1]"),
+    )
+    .await;
+    let long = send(
+        &app,
+        Method::POST,
+        path,
+        Some("application/json"),
+        Body::from_stream(futures_util::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from(ws)),
+            Ok(bytes::Bytes::from_static(b"[1]")),
+        ])),
+    )
+    .await;
+    assert_eq!(short.status, StatusCode::BAD_REQUEST, "{}", short.body);
+    assert_eq!(long.status, short.status, "{}", long.body);
+    assert_eq!(long.body, short.body);
+}
