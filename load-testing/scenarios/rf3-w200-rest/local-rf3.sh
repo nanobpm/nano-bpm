@@ -54,20 +54,33 @@ for i in 0 1 2; do
     timeout $((DUR + 60)) "$LOADGEN" >"$OUT/loadgen-$i.log" 2>&1 &
   LG+=($!)
 done
-wait "${LG[@]}" || true
+# Per-loadgen exit status (`wait a b c` reports only the last child's).
+LGRC=()
+for pid in "${LG[@]}"; do rc=0; wait "$pid" || rc=$?; LGRC+=("$rc"); done
 for i in 0 1 2; do
   curl -fs "http://127.0.0.1:$((18080+i))/metrics" | grep -E '^nanobpm_raft_rpc' >"$OUT/rpc-metrics-$i.txt" || true
 done
-{
+summarize() {
   echo "== $LABEL"
   for i in 0 1 2; do
-    # RESULT when loadgen exits cleanly; otherwise derive completed/s from the
-    # PROGRESS ticker (REST worker shutdown can outlive the timeout).
-    grep -h '^RESULT' "$OUT/loadgen-$i.log" || awk -v n="$i" -v d="$DUR" '/^PROGRESS/ {
-        split($2,t,"="); split($4,c,"="); if (t[2]>15 && t[2]<=15+d) {sum+=c[2]; k++} }
-      END { if (k) printf "node %d: completed/s=%.0f (PROGRESS mean over %d ticks)\n", n, sum/k, k; else printf "node %d: no data\n", n }' "$OUT/loadgen-$i.log"
+    # RESULT when loadgen exits cleanly; otherwise (only on a `timeout` kill,
+    # rc 124 — REST worker shutdown can outlive it) derive completed/s from the
+    # PROGRESS ticker, but only if it covers the whole measurement window.
+    rc=${LGRC[$i]}
+    if [ "$rc" = 0 ] && grep -h '^RESULT' "$OUT/loadgen-$i.log"; then continue; fi
+    if [ "$rc" = 124 ] && awk -v n="$i" -v d="$DUR" '/^PROGRESS/ {
+        split($2,t,"="); split($4,c,"="); if (t[2]>15 && t[2]<=15+d) {sum+=c[2]; k++; if (t[2]>last) last=t[2]} }
+      END { if (k && last >= 15+d-1) { printf "node %d: completed/s=%.0f (PROGRESS mean over %d ticks)\n", n, sum/k, k; exit 0 }
+            exit 1 }' "$OUT/loadgen-$i.log"; then continue; fi
+    echo "node $i: FAILED (loadgen exit $rc, no RESULT and PROGRESS does not cover the ${DUR}s window; see $OUT/loadgen-$i.log)"
   done
   for i in 0 1 2; do
-    echo "node $i AppendEntries 1s timeouts: $(grep -cE 'timeout after .* when AppendEntries' "$OUT/node-$i.log" || true)"
+    # OpenRaft logs each replication RPC error twice (WARN "error replication"
+    # and ERROR "RPCError"); count only the ERROR site, 1 s deadline only.
+    echo "node $i AppendEntries 1s timeouts: $(grep -cE 'RPCError.*timeout after 1s when AppendEntries' "$OUT/node-$i.log" || true)"
   done
-} | tee "$OUT/summary.txt"
+}
+summarize > "$OUT/summary.txt"
+cat "$OUT/summary.txt"
+grep -q FAILED "$OUT/summary.txt" && exit 1
+exit 0
