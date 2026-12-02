@@ -469,6 +469,23 @@ struct ResolvedConfigField {
     value: Option<String>,
 }
 
+/// The prefix a pack config field's `env` must carry for `config/ide` to read
+/// and echo its value (issue #2299). A pack manifest is third-party data, so
+/// without this it could name any variable (`AWS_SECRET_ACCESS_KEY`, …) and
+/// have the server disclose it.
+pub const IDE_ENV_PREFIX: &str = "NANOBPMN_";
+
+/// Whether `config/ide` may read env var `name`: it must carry
+/// [`IDE_ENV_PREFIX`] and must not look like one of the server's own
+/// credentials (e.g. `NANOBPMN_CLUSTER_SECRET`).
+pub fn ide_env_readable(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    name.starts_with(IDE_ENV_PREFIX)
+        && !["SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "KEY"]
+            .iter()
+            .any(|w| upper.contains(w))
+}
+
 /// `GET /console/api/config/ide` — toolchain dependencies + language packs.
 pub fn ide_config_json() -> serde_json::Value {
     let packs = extensions::all_extensions();
@@ -506,6 +523,7 @@ pub fn ide_config_json() -> serde_json::Value {
                     value: f
                         .env
                         .as_deref()
+                        .filter(|e| ide_env_readable(e))
                         .and_then(|e| std::env::var(e).ok())
                         .filter(|v| !v.trim().is_empty()),
                 })
@@ -524,6 +542,22 @@ mod tests {
     use nano_server_runtime::backpressure::parse_sla_mode;
 
     use super::*;
+
+    #[test]
+    fn ide_env_reads_are_prefix_restricted() {
+        assert!(ide_env_readable("NANOBPMN_NODE_BIN"));
+        for bad in [
+            "HOME",
+            "AWS_SECRET_ACCESS_KEY",
+            "NODE_OPTIONS",
+            "NANOBPMN_CLUSTER_SECRET",
+            "NANOBPMN_SECRET_TOKEN",
+            "NANOBPMN_WEBHOOK_TOKEN",
+            "nanobpmn_node_bin",
+        ] {
+            assert!(!ide_env_readable(bad), "{bad} must not be readable");
+        }
+    }
 
     #[test]
     fn server_config_reports_sla_mode_and_params() {

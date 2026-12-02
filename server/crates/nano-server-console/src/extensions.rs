@@ -1042,9 +1042,14 @@ fn npm_pack_extract(dir: &Path, pkg_spec: &str) -> Result<(), String> {
 /// that only need one member (e.g. [`fetch_published_changelog`]) share, so the
 /// download step can't drift between them. Requires `npm` on PATH.
 fn npm_pack_download(dir: &Path, pkg_spec: &str) -> Result<String, String> {
+    // Issue #2299: the one `npm pack` choke point validates the spec itself, so
+    // no caller can hand npm an option (`--foo`) or a non-registry source.
+    if !is_valid_pkg_spec(pkg_spec) {
+        return Err(format!("invalid package spec '{pkg_spec}'"));
+    }
     let npm = find_program("npm").ok_or("npm not found on PATH")?;
     let out = std::process::Command::new(&npm)
-        .args(["pack", pkg_spec, "--silent"])
+        .args(["pack", "--silent", "--", pkg_spec])
         .current_dir(dir)
         .output()
         .map_err(|e| format!("npm pack: {e}"))?;
@@ -1423,6 +1428,8 @@ fn is_valid_pkg_name(pkg: &str) -> bool {
     // whole extensions directory.
     fn is_valid_segment(seg: &str) -> bool {
         !seg.is_empty()
+            // Issue #2299: a leading `-` would make npm parse the name as an option.
+            && !seg.starts_with('-')
             && !seg.starts_with('.')
             && !seg.starts_with('_')
             && !seg.contains("..")
@@ -1443,12 +1450,30 @@ fn is_valid_pkg_name(pkg: &str) -> bool {
     }
 }
 
+/// Whether `spec` is `name` or `name@version` (scoped or not) with both parts
+/// passing [`is_valid_pkg_name`] / [`is_valid_pkg_version`] — the only shape
+/// ever handed to an `npm` positional argument (issue #2299).
+fn is_valid_pkg_spec(spec: &str) -> bool {
+    // The version separator is the last `@` that is not the scope's leading one.
+    let split = spec.get(1..).and_then(|rest| rest.rfind('@')).map(|i| i + 1);
+    match split {
+        Some(i) => match (spec.get(..i), spec.get(i + 1..)) {
+            (Some(name), Some(version)) => {
+                is_valid_pkg_name(name) && is_valid_pkg_version(version)
+            }
+            _ => false,
+        },
+        None => is_valid_pkg_name(spec),
+    }
+}
+
 /// Whether a version / dist-tag token is safe to interpolate into an
 /// `npm pack <pkg>@<v>` spec. Restricts to the semver + dist-tag alphabet so a
 /// query param can't smuggle a second spec or a non-registry source via spaces,
 /// slashes, or specifier punctuation (`@`, `:`).
 fn is_valid_pkg_version(v: &str) -> bool {
     !v.is_empty()
+        && !v.starts_with('-')
         && v.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
 }
@@ -2391,8 +2416,17 @@ fn refresh_installed_latest(runner: &dyn NpmRunner, entries: &mut [MarketEntry],
                     else {
                         break;
                     };
-                    let out =
-                        runner.run(&["view", &name, "version", "--prefer-online", "--silent"]);
+                    if !is_valid_pkg_name(&name) {
+                        continue;
+                    }
+                    let out = runner.run(&[
+                        "view",
+                        "--prefer-online",
+                        "--silent",
+                        "--",
+                        &name,
+                        "version",
+                    ]);
                     if let Ok(o) = out
                         && o.status.success()
                     {
@@ -2446,9 +2480,12 @@ pub fn pack_readme(pkg: &str) -> Option<PackReadme> {
     }
     // Not installed (or no bundled README): fall back to the registry. npm's
     // `readme` field carries the full published README markdown.
+    if !is_valid_pkg_name(pkg) {
+        return None;
+    }
     let npm = find_program("npm")?;
     let out = std::process::Command::new(&npm)
-        .args(["view", pkg, "readme", "--silent"])
+        .args(["view", "--silent", "--", pkg, "readme"])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -2838,6 +2875,30 @@ mod tests {
         crate::projects::env_lock()
     }
 
+
+    #[test]
+    fn npm_specs_never_look_like_options() {
+        for bad in [
+            "-g",
+            "--prefix=/tmp",
+            "@-x/y",
+            "@scope/-y",
+            "pkg@--tag",
+            "pkg@1.0.0 --foo",
+            "file:../x",
+            "",
+            "@",
+            "pkg@",
+        ] {
+            assert!(!is_valid_pkg_spec(bad), "{bad:?} must be rejected");
+            assert!(npm_pack_download(Path::new("."), bad).is_err());
+        }
+        assert!(!is_valid_pkg_name("-rf"));
+        assert!(!is_valid_pkg_name("@scope/--x"));
+        for good in ["nano-ide-ext-x", "nano-ide-ext-x@1.2.3", "@nanobpm/pack", "@nanobpm/pack@latest"] {
+            assert!(is_valid_pkg_spec(good), "{good:?} must be accepted");
+        }
+    }
 
     #[cfg(unix)]
     #[test]
