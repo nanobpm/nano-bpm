@@ -83,6 +83,8 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: dtolnay/rust-toolchain@92e73e19cbfb3981e63ef478a16f95f415e634d3 # 1.99.0
+        with:
+          toolchain: 1.99.0
       - name: Install mold linker
         # .cargo/config.toml sets `-fuse-ld=mold` for x86_64-unknown-linux-gnu;
         # without mold every crate link fails with `cannot find 'ld'`.

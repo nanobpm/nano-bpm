@@ -155,7 +155,7 @@ export function runInjections(name, text) {
     const ind = lines[s].match(/^(\s*)/)[1].length;
     let e = s + 1;
     while (e < lines.length && !(lines[e].trim() && lines[e].match(/^(\s*)/)[1].length <= ind)) e++;
-    if (/github\.event\.inputs\./.test(lines.slice(s, e).join('\n'))) tainted.add(m[2]);
+    if (/github\.event\.inputs\.|(^|[^.\w])inputs\./.test(lines.slice(s, e).join('\n'))) tainted.add(m[2]);
   }
   const bad = [];
   for (let i = 0; i < lines.length; i++) {
@@ -206,14 +206,20 @@ test('the injection guard flags inputs, laundered outputs, and accepts env-passe
     '  - run: echo "$TAG"',
     '    env:',
     "      TAG: '${{ inputs.tag }}'",
+    '  - id: wc',
+    '    env:',
+    '      T: ${{ inputs.tag }}',
+    '    run: echo "tag=$T" >> "$GITHUB_OUTPUT"',
+    '  - run: echo "${{ steps.wc.outputs.tag }}"',
     '  - run: |',
     '      echo ok',
     '    env:',
     '      S: ${{ github.event.inputs.seeds }}',
   ].join('\n');
   const bad = runInjections('w', wf);
-  assert.equal(bad.length, 3, bad.join('\n'));
+  assert.equal(bad.length, 4, bad.join('\n'));
   assert.match(bad[0], /w:9: .*steps\.old/);
   assert.match(bad[1], /inputs\.tool/);
   assert.match(bad[2], /github\.event\.inputs\.seeds/);
+  assert.match(bad[3], /steps\.wc/);
 });

@@ -30,11 +30,23 @@ export function drift(yaml, channel) {
     if (!raw) return;
     // A SHA-pinned use (#2286) names its ref in the trailing `# <ref>` comment;
     // the comment is then the ref this guard checks.
-    const m = [raw[0], /^[0-9a-f]{40}$/.test(raw[1]) && raw[2] ? raw[2] : raw[1]];
+    const shaPinned = /^[0-9a-f]{40}$/.test(raw[1]);
+    const m = [raw[0], shaPinned && raw[2] ? raw[2] : raw[1]];
     // The step's explicit `toolchain:` input overrides the action ref, so it
     // must be inspected too. The step spans the following lines that are
     // indented deeper than its `- ` list marker.
-    const indent = line.search(/\S/);
+    // A `uses:` that is not itself the `- ` line (e.g. after `- name:`) belongs
+    // to the nearest preceding list item indented less than it.
+    let indent = line.search(/\S/);
+    if (!/^\s*-\s/.test(line)) {
+      for (let j = i - 1; j >= 0; j--) {
+        const k = lines[j].search(/\S/);
+        if (k >= 0 && k < indent && /^\s*-\s/.test(lines[j])) {
+          indent = k;
+          break;
+        }
+      }
+    }
     const step = [];
     for (let j = i + 1; j < lines.length; j++) {
       const l = lines[j];
@@ -43,6 +55,14 @@ export function drift(yaml, channel) {
       step.push(l);
     }
     const input = step.join('\n').match(/^\s*toolchain:\s*['"]?([^'"\s#]+)/m)?.[1];
+    // The comment is only documentation: the commit behind a per-version SHA
+    // hard-codes its own toolchain, so a SHA pin must state the pinned
+    // toolchain as an explicit input, which is what actually gets installed.
+    if (shaPinned && m[1] !== 'master') {
+      if (input === channel) return;
+      bad.push(`line ${i + 1}: SHA-pinned @${m[1]} must set toolchain: ${channel} (got ${input ?? 'none'})`);
+      return;
+    }
     if (m[1] === channel) {
       if (input === undefined || input === channel) return;
       bad.push(`line ${i + 1}: @${m[1]} overridden by toolchain: ${input}`);
@@ -107,9 +127,26 @@ test('drift detector rejects @stable and unpinned @master, allows a pinned night
   );
   // A SHA pin is checked through its trailing `# <ref>` comment (#2286).
   const sha = 'df2a88e9fe4098bad09cb42c3dec7187f15861fc';
-  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # 1.98.1`, '1.98.1'), []);
-  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # stable`, '1.98.1'), ['line 1: @stable']);
-  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha}`, '1.98.1'), [`line 1: @${sha}`]);
+  const w = '\n    with:\n      toolchain: ';
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # 1.98.1${w}1.98.1`, '1.98.1'), []);
+  // The comment is not trusted: a stale commit relabelled with the new version
+  // still fails without the explicit input (#2292 review).
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # 1.98.1`, '1.98.1'), [
+    'line 1: SHA-pinned @1.98.1 must set toolchain: 1.98.1 (got none)',
+  ]);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # 1.98.1${w}1.97.0`, '1.98.1'), [
+    'line 1: SHA-pinned @1.98.1 must set toolchain: 1.98.1 (got 1.97.0)',
+  ]);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # stable`, '1.98.1'), [
+    'line 1: SHA-pinned @stable must set toolchain: 1.98.1 (got none)',
+  ]);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha}${w}1.98.1`, '1.98.1'), []);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # master${w}nightly-2026-06-26`, '1.98.1'), []);
+  // A `uses:` under `- name:` still sees its own `with:` block.
+  assert.deepEqual(
+    drift(`  - name: x\n    uses: dtolnay/rust-toolchain@${sha} # 1.98.1\n    with:\n      toolchain: 1.98.1`, '1.98.1'),
+    [],
+  );
   // The next step's input is not attributed to this one.
   assert.deepEqual(
     drift('  - uses: dtolnay/rust-toolchain@1.98.1\n  - uses: other@v1\n    with:\n      toolchain: stable', '1.98.1'),
