@@ -83,6 +83,7 @@ mod temporal;
 
 pub mod bpmn;
 pub mod dmn;
+#[warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub mod feel;
 
 pub mod xml;

@@ -1,0 +1,74 @@
+use std::time::{Duration, Instant};
+
+use super::*;
+
+fn re(p: &str, f: &str) -> Regex {
+    Regex::new(p, f).unwrap()
+}
+
+#[test]
+fn basic_matches() {
+    assert!(re("^a.c$", "").is_match("abc").unwrap());
+    assert!(!re("^a.c$", "").is_match("abbc").unwrap());
+    assert!(re("[0-9]+", "").is_match("xx42").unwrap());
+    assert!(re("foo|bar", "").is_match("a bar b").unwrap());
+    assert!(re("AB", "i").is_match("xxabyy").unwrap());
+    assert!(re("a{2,3}", "").is_match("aaa").unwrap());
+    assert!(!re("^a{2,3}$", "").is_match("a").unwrap());
+    assert!(re("^a$", "m").is_match("b\na\nc").unwrap());
+    assert!(!re("^a$", "").is_match("b\na\nc").unwrap());
+}
+
+#[test]
+fn replace_and_split() {
+    assert_eq!(re("a", "").replace_all("banana", "o").unwrap(), "bonono");
+    assert_eq!(re("(\\w+)@(\\w+)", "").replace_all("a@b", "$2.$1").unwrap(), "b.a");
+    assert_eq!(
+        re("\\s*,\\s*", "").split("a, b ,c").unwrap(),
+        vec!["a", "b", "c"]
+    );
+}
+
+#[test]
+fn leftmost_first_priority_matches_backtracking_semantics() {
+    // Greedy vs lazy-ignored alternation order: first branch wins.
+    assert_eq!(re("a|ab", "").find_all("ab").unwrap(), vec!["a"]);
+    assert_eq!(re("ab|a", "").find_all("ab").unwrap(), vec!["ab"]);
+    assert_eq!(re("a*", "").replace_all("baaac", "-").unwrap(), "-b--c-");
+    assert_eq!(re("(a+)(b?)", "").replace_all("aab", "[$1|$2]").unwrap(), "[aa|b]");
+    assert_eq!(re("x(y)?z", "").replace_all("xz", "<$1>").unwrap(), "<>");
+}
+
+/// Red/green for #2301 item 3: a pathological pattern was exponential (or, for
+/// an empty-matching star, unbounded recursion) in the old backtracker.
+#[test]
+fn pathological_patterns_finish_quickly() {
+    let input = format!("{}c", "a".repeat(5_000));
+    let start = Instant::now();
+    assert!(!re("^(a*)*b$", "").is_match(&input).unwrap());
+    assert!(!re("^(a|a)*b$", "").is_match(&input).unwrap());
+    assert!(!re("^(a|aa)+b$", "").is_match(&input).unwrap());
+    assert!(re("(a*)*", "").is_match("b").unwrap());
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[test]
+fn compile_limits_are_typed_errors() {
+    assert!(Regex::new("a{1001}", "").is_err());
+    assert!(Regex::new("a{5,2}", "").is_err());
+    assert!(Regex::new(&"(".repeat(MAX_NESTING + 1), "").is_err());
+    let deep = format!("{}a{}", "(".repeat(MAX_NESTING + 1), ")".repeat(MAX_NESTING + 1));
+    assert!(Regex::new(&deep, "").is_err());
+    // Program blow-up through nested repetition is refused, not allocated.
+    assert!(Regex::new("((a{1000}){1000}){1000}", "").is_err());
+    assert!(Regex::new(&"a".repeat(MAX_PATTERN_CHARS + 1), "").is_err());
+}
+
+#[test]
+fn step_budget_is_a_typed_error() {
+    // A large program against a large input exceeds the step budget.
+    let r = re("(?:a?){1000}(?:a?){1000}b", "");
+    let input = "a".repeat(20_000);
+    let err = r.is_match(&input).unwrap_err();
+    assert!(err.0.contains("step budget"), "{err:?}");
+}

@@ -1,11 +1,50 @@
-//! A compact, dependency-free regular-expression engine.
+//! A compact, dependency-free, **bounded** regular-expression engine (#2301).
 //!
-//! Supports the common subset used by the FEEL `matches`, `replace` and `split`
-//! builtins: literals, `.`, character classes (`[...]` with ranges, negation and
-//! the `\d \w \s` shorthands), anchors `^`/`$`, the quantifiers `* + ?` and
-//! `{n}`/`{n,}`/`{n,m}`, alternation `|`, and capturing/non-capturing groups.
-//! Flags `i` (case-insensitive), `s` (dot matches newline) and `m` (multiline
-//! anchors) are honoured. Matching is a backtracking VM with capture support.
+//! Supports the common subset used by the FEEL `matches`, `replace`, `split`
+//! and `extract` builtins: literals, `.`, character classes (`[...]` with
+//! ranges, negation and the `\d \w \s` shorthands), anchors `^`/`$`, the
+//! quantifiers `* + ?` and `{n}`/`{n,}`/`{n,m}`, alternation `|`, and
+//! capturing/non-capturing groups. Flags `i` (case-insensitive), `s` (dot
+//! matches newline) and `m` (multiline anchors) are honoured.
+//!
+//! # Boundedness
+//!
+//! Matching is a **Pike VM** (Thompson NFA simulation with captures and
+//! leftmost-first thread priority), not a recursive backtracker: at every input
+//! position each program instruction runs at most once, so a search is
+//! `O(input × program)` and never recurses. On top of that:
+//!
+//! - a pattern longer than [`MAX_PATTERN_CHARS`], nested deeper than
+//!   [`MAX_NESTING`], with a repetition count over [`MAX_REPEAT`], or compiling
+//!   to more than [`MAX_PROGRAM`] instructions is rejected at compile time;
+//! - every builtin call runs against a step budget ([`STEP_BUDGET`]) shared
+//!   across all its searches, and exhausting it is a typed [`RegexError`].
+//!
+//! The module is written to the FEEL module's `clippy::arithmetic_side_effects`
+//! and `clippy::indexing_slicing` lints: no unchecked arithmetic or indexing.
+
+/// Longest accepted pattern, in characters.
+pub const MAX_PATTERN_CHARS: usize = 10_000;
+/// Deepest accepted group nesting.
+pub const MAX_NESTING: usize = 64;
+/// Largest accepted `{n,m}` repetition bound (RE2's limit).
+pub const MAX_REPEAT: usize = 1_000;
+/// Largest accepted compiled program, in instructions.
+pub const MAX_PROGRAM: usize = 50_000;
+/// VM steps one builtin call may spend across all its searches.
+pub const STEP_BUDGET: u64 = 20_000_000;
+
+/// A regex compile or match failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RegexError(pub String);
+
+impl RegexError {
+    fn budget() -> RegexError {
+        RegexError(format!(
+            "regex evaluation exceeded its step budget of {STEP_BUDGET}"
+        ))
+    }
+}
 
 #[derive(Clone, Debug)]
 enum Inst {
@@ -34,141 +73,196 @@ enum ClassItem {
 
 pub struct Regex {
     prog: Vec<Inst>,
-    groups: usize,
+    slots: usize,
     icase: bool,
     dotall: bool,
     multiline: bool,
 }
 
-struct Parser {
-    chars: Vec<char>,
-    pos: usize,
-    group_count: usize,
+/// One whole-match span plus capture-group spans, in `char` units.
+type Caps = Vec<Option<(usize, usize)>>;
+
+/// A VM thread: its program counter and capture slots.
+type Thread = (usize, Vec<Option<usize>>);
+
+/// A per-call step budget.
+struct Budget(u64);
+
+impl Budget {
+    fn tick(&mut self) -> Result<(), RegexError> {
+        self.0 = self.0.checked_sub(1).ok_or_else(RegexError::budget)?;
+        Ok(())
+    }
+}
+
+/// The per-search VM state threaded through the epsilon closure.
+struct Vm<'a> {
+    input: &'a [char],
+    mark: Vec<usize>,
+    generation: usize,
+    budget: &'a mut Budget,
 }
 
 impl Regex {
-    pub fn new(pattern: &str, flags: &str) -> Option<Regex> {
+    pub fn new(pattern: &str, flags: &str) -> Result<Regex, RegexError> {
+        let chars: Vec<char> = pattern.chars().collect();
+        if chars.len() > MAX_PATTERN_CHARS {
+            return Err(RegexError(format!(
+                "regex pattern longer than {MAX_PATTERN_CHARS} characters"
+            )));
+        }
         let mut p = Parser {
-            chars: pattern.chars().collect(),
+            chars,
             pos: 0,
             group_count: 0,
+            depth: 0,
         };
         let ast = p.parse_alt()?;
         if p.pos != p.chars.len() {
-            return None;
+            return Err(invalid());
         }
-        let mut prog = Vec::new();
-        prog.push(Inst::Save(0));
-        emit(&ast, &mut prog);
-        prog.push(Inst::Save(1));
-        prog.push(Inst::Match);
-        Some(Regex {
+        let mut prog = vec![Inst::Save(0)];
+        emit(&ast, &mut prog)?;
+        push(&mut prog, Inst::Save(1))?;
+        push(&mut prog, Inst::Match)?;
+        let slots = p
+            .group_count
+            .checked_add(1)
+            .and_then(|g| g.checked_mul(2))
+            .ok_or_else(invalid)?;
+        Ok(Regex {
             prog,
-            groups: p.group_count,
+            slots,
             icase: flags.contains('i'),
             dotall: flags.contains('s'),
             multiline: flags.contains('m'),
         })
     }
 
-    pub fn is_match(&self, input: &str) -> bool {
-        self.find(&input.chars().collect::<Vec<_>>(), 0).is_some()
+    pub fn is_match(&self, input: &str) -> Result<bool, RegexError> {
+        let chars: Vec<char> = input.chars().collect();
+        let mut budget = Budget(STEP_BUDGET);
+        Ok(self.find(&chars, 0, &mut budget)?.is_some())
     }
 
-    /// Returns the captures of the first match: `caps[0]` is the whole match,
-    /// `caps[n]` is group n. Each is `(start, end)` in `char` units.
-    fn find(&self, input: &[char], from: usize) -> Option<Vec<Option<(usize, usize)>>> {
-        for start in from..=input.len() {
-            if let Some(caps) = self.find_at(input, start) {
-                return Some(caps);
-            }
-        }
-        None
-    }
-
-    fn find_at(&self, input: &[char], start: usize) -> Option<Vec<Option<(usize, usize)>>> {
-        let mut caps = vec![None; (self.groups + 1) * 2];
-        if self.run(0, input, start, &mut caps) {
-            let mut out = vec![None; self.groups + 1];
-            for g in 0..=self.groups {
-                if let (Some(s), Some(e)) = (caps[g * 2], caps[g * 2 + 1]) {
-                    out[g] = Some((s, e));
-                }
-            }
-            Some(out)
-        } else {
-            None
-        }
-    }
-
-    fn run(
+    /// The Pike VM: returns the captures of the leftmost-first match starting
+    /// at or after `from`. `caps[0]` is the whole match, `caps[n]` group n.
+    fn find(
         &self,
-        mut pc: usize,
         input: &[char],
-        mut sp: usize,
-        caps: &mut Vec<Option<usize>>,
-    ) -> bool {
+        from: usize,
+        budget: &mut Budget,
+    ) -> Result<Option<Caps>, RegexError> {
+        let mut vm = Vm {
+            input,
+            mark: vec![usize::MAX; self.prog.len()],
+            generation: 0,
+            budget,
+        };
+        let mut clist: Vec<Thread> = Vec::new();
+        let mut nlist: Vec<Thread> = Vec::new();
+        let mut matched: Option<Vec<Option<usize>>> = None;
+        let mut sp = from;
+        self.add_thread(&mut vm, &mut clist, (0, vec![None; self.slots]), sp)?;
         loop {
-            match &self.prog[pc] {
-                Inst::Char(c) => {
-                    if sp < input.len() && self.char_eq(input[sp], *c) {
-                        pc += 1;
-                        sp += 1;
-                    } else {
-                        return false;
+            if clist.is_empty() && matched.is_some() {
+                break;
+            }
+            vm.generation = vm.generation.wrapping_add(1);
+            nlist.clear();
+            let next_sp = sp.saturating_add(1);
+            let current = input.get(sp).copied();
+            for (pc, caps) in clist.drain(..) {
+                vm.budget.tick()?;
+                let advance = match (self.prog.get(pc), current) {
+                    (Some(Inst::Match), _) => {
+                        // Leftmost-first: this thread outranks every thread
+                        // after it in the list, so those are cut off.
+                        matched = Some(caps);
+                        break;
+                    }
+                    (Some(Inst::Char(c)), Some(ch)) => self.char_eq(ch, *c),
+                    (Some(Inst::Any), Some(ch)) => self.dotall || ch != '\n',
+                    (Some(Inst::Class(items, negated)), Some(ch)) => {
+                        self.class_match(ch, items, *negated)
+                    }
+                    _ => false,
+                };
+                if advance {
+                    self.add_thread(&mut vm, &mut nlist, (pc.saturating_add(1), caps), next_sp)?;
+                }
+            }
+            if sp >= input.len() {
+                break;
+            }
+            sp = next_sp;
+            if matched.is_none() {
+                // A fresh search attempt at `sp`, at the lowest priority.
+                self.add_thread(&mut vm, &mut nlist, (0, vec![None; self.slots]), sp)?;
+            }
+            std::mem::swap(&mut clist, &mut nlist);
+        }
+        Ok(matched.map(|slots| {
+            slots
+                .chunks(2)
+                .map(|pair| match pair {
+                    [Some(s), Some(e)] => Some((*s, *e)),
+                    _ => None,
+                })
+                .collect()
+        }))
+    }
+
+    /// Follows the epsilon closure of `thread` at input position `sp` (an
+    /// explicit stack in priority order — never recursion) and appends the
+    /// consuming threads it reaches to `list`. `vm.mark` ensures each
+    /// instruction is added at most once per position.
+    fn add_thread(
+        &self,
+        vm: &mut Vm<'_>,
+        list: &mut Vec<Thread>,
+        thread: Thread,
+        sp: usize,
+    ) -> Result<(), RegexError> {
+        let mut stack = vec![thread];
+        while let Some((pc, mut caps)) = stack.pop() {
+            vm.budget.tick()?;
+            match vm.mark.get_mut(pc) {
+                Some(m) if *m == vm.generation => continue,
+                Some(m) => *m = vm.generation,
+                None => continue,
+            }
+            let next = pc.saturating_add(1);
+            match self.prog.get(pc) {
+                Some(Inst::Jmp(t)) => stack.push((*t, caps)),
+                Some(Inst::Split(a, b)) => {
+                    // Pushed in reverse so `a` (higher priority) is explored first.
+                    stack.push((*b, caps.clone()));
+                    stack.push((*a, caps));
+                }
+                Some(Inst::Save(slot)) => {
+                    if let Some(c) = caps.get_mut(*slot) {
+                        *c = Some(sp);
+                    }
+                    stack.push((next, caps));
+                }
+                Some(Inst::Start) => {
+                    let prev = sp.checked_sub(1).and_then(|i| vm.input.get(i));
+                    if sp == 0 || (self.multiline && prev == Some(&'\n')) {
+                        stack.push((next, caps));
                     }
                 }
-                Inst::Any => {
-                    if sp < input.len() && (self.dotall || input[sp] != '\n') {
-                        pc += 1;
-                        sp += 1;
-                    } else {
-                        return false;
+                Some(Inst::End) => {
+                    if sp >= vm.input.len() || (self.multiline && vm.input.get(sp) == Some(&'\n'))
+                    {
+                        stack.push((next, caps));
                     }
                 }
-                Inst::Class(items, negated) => {
-                    if sp < input.len() && self.class_match(input[sp], items, *negated) {
-                        pc += 1;
-                        sp += 1;
-                    } else {
-                        return false;
-                    }
-                }
-                Inst::Start => {
-                    let ok = sp == 0 || (self.multiline && input[sp - 1] == '\n');
-                    if ok {
-                        pc += 1;
-                    } else {
-                        return false;
-                    }
-                }
-                Inst::End => {
-                    let ok = sp == input.len() || (self.multiline && input[sp] == '\n');
-                    if ok {
-                        pc += 1;
-                    } else {
-                        return false;
-                    }
-                }
-                Inst::Save(slot) => {
-                    let old = caps[*slot];
-                    caps[*slot] = Some(sp);
-                    if self.run(pc + 1, input, sp, caps) {
-                        return true;
-                    }
-                    caps[*slot] = old;
-                    return false;
-                }
-                Inst::Split(a, b) => {
-                    if self.run(*a, input, sp, caps) {
-                        return true;
-                    }
-                    pc = *b;
-                }
-                Inst::Jmp(t) => pc = *t,
-                Inst::Match => return true,
+                Some(_) => list.push((pc, caps)),
+                None => {}
             }
         }
+        Ok(())
     }
 
     fn char_eq(&self, a: char, b: char) -> bool {
@@ -205,127 +299,122 @@ impl Regex {
         hit ^ negated
     }
 
+    /// The captures and whole-match span of the first match at or after `pos`.
+    fn next_span(
+        &self,
+        chars: &[char],
+        pos: usize,
+        budget: &mut Budget,
+    ) -> Result<Option<(Caps, usize, usize)>, RegexError> {
+        Ok(self.find(chars, pos, budget)?.and_then(|caps| {
+            let (s, e) = caps.first().copied().flatten()?;
+            Some((caps, s, e))
+        }))
+    }
+
     /// Replaces every match with `replacement`, expanding `$0`/`$1`… group refs.
-    pub fn replace_all(&self, input: &str, replacement: &str) -> String {
+    pub fn replace_all(&self, input: &str, replacement: &str) -> Result<String, RegexError> {
         let chars: Vec<char> = input.chars().collect();
+        let mut budget = Budget(STEP_BUDGET);
         let mut out = String::new();
         let mut pos = 0;
         while pos <= chars.len() {
-            match self.find(&chars, pos) {
-                Some(caps) => {
-                    // Capture group 0 (the whole match) is always present
-                    // when `find` returns `Some`.
-                    #[allow(
-                        clippy::unwrap_used,
-                        reason = "group 0 is the whole match, always Some on a hit"
-                    )]
-                    let (s, e) = caps[0].unwrap();
-                    out.extend(&chars[pos..s]);
+            match self.next_span(&chars, pos, &mut budget)? {
+                Some((caps, s, e)) => {
+                    out.extend(chars.get(pos..s).unwrap_or_default());
                     expand(replacement, &caps, &chars, &mut out);
                     if e > pos {
                         pos = e;
                     } else {
                         // Zero-width match: emit one char and advance.
-                        if s < chars.len() {
-                            out.push(chars[s]);
+                        if let Some(c) = chars.get(s) {
+                            out.push(*c);
                         }
-                        pos = s + 1;
+                        pos = s.saturating_add(1);
                     }
                 }
                 None => {
-                    out.extend(&chars[pos..]);
+                    out.extend(chars.get(pos..).unwrap_or_default());
                     break;
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Splits `input` on matches, returning the pieces between matches.
-    pub fn split(&self, input: &str) -> Vec<String> {
+    pub fn split(&self, input: &str) -> Result<Vec<String>, RegexError> {
         let chars: Vec<char> = input.chars().collect();
+        let mut budget = Budget(STEP_BUDGET);
         let mut out = Vec::new();
         let mut last = 0;
         let mut pos = 0;
         while pos <= chars.len() {
-            match self.find(&chars, pos) {
-                Some(caps) => {
-                    // Capture group 0 (the whole match) is always present
-                    // when `find` returns `Some`.
-                    #[allow(
-                        clippy::unwrap_used,
-                        reason = "group 0 is the whole match, always Some on a hit"
-                    )]
-                    let (s, e) = caps[0].unwrap();
+            match self.next_span(&chars, pos, &mut budget)? {
+                Some((_, s, e)) => {
                     if e == s {
-                        pos = s + 1;
+                        pos = s.saturating_add(1);
                         continue;
                     }
-                    out.push(chars[last..s].iter().collect());
+                    out.push(chars.get(last..s).unwrap_or_default().iter().collect());
                     last = e;
                     pos = e;
                 }
                 None => break,
             }
         }
-        out.push(chars[last..].iter().collect());
-        out
+        out.push(chars.get(last..).unwrap_or_default().iter().collect());
+        Ok(out)
     }
 
     /// Returns every non-overlapping whole match in `input`, in order (the
     /// `extract` builtin's `findAllIn` semantics).
-    pub fn find_all(&self, input: &str) -> Vec<String> {
+    pub fn find_all(&self, input: &str) -> Result<Vec<String>, RegexError> {
         let chars: Vec<char> = input.chars().collect();
+        let mut budget = Budget(STEP_BUDGET);
         let mut out = Vec::new();
         let mut pos = 0;
         while pos <= chars.len() {
-            match self.find(&chars, pos) {
-                Some(caps) => {
-                    // Capture group 0 (the whole match) is always present
-                    // when `find` returns `Some`.
-                    #[allow(
-                        clippy::unwrap_used,
-                        reason = "group 0 is the whole match, always Some on a hit"
-                    )]
-                    let (s, e) = caps[0].unwrap();
-                    out.push(chars[s..e].iter().collect());
+            match self.next_span(&chars, pos, &mut budget)? {
+                Some((_, s, e)) => {
+                    out.push(chars.get(s..e).unwrap_or_default().iter().collect());
                     // Advance past the match; step one char on a zero-width hit.
-                    pos = if e > s { e } else { s + 1 };
+                    pos = if e > s { e } else { s.saturating_add(1) };
                 }
                 None => break,
             }
         }
-        out
+        Ok(out)
     }
 }
 
 fn expand(template: &str, caps: &[Option<(usize, usize)>], input: &[char], out: &mut String) {
     let tchars: Vec<char> = template.chars().collect();
     let mut i = 0;
-    while i < tchars.len() {
-        if tchars[i] == '$' && i + 1 < tchars.len() && tchars[i + 1].is_ascii_digit() {
-            let mut j = i + 1;
+    while let Some(&c) = tchars.get(i) {
+        let next = i.saturating_add(1);
+        if c == '$' && tchars.get(next).is_some_and(char::is_ascii_digit) {
+            let mut j = next;
             let mut num = String::new();
-            while j < tchars.len() && tchars[j].is_ascii_digit() {
-                num.push(tchars[j]);
-                j += 1;
+            while let Some(&d) = tchars.get(j).filter(|d| d.is_ascii_digit()) {
+                num.push(d);
+                j = j.saturating_add(1);
             }
             let g: usize = num.parse().unwrap_or(usize::MAX);
-            if g < caps.len() {
-                if let Some((s, e)) = caps[g] {
-                    out.extend(&input[s..e]);
-                }
+            if let Some(Some((s, e))) = caps.get(g) {
+                out.extend(input.get(*s..*e).unwrap_or_default());
             }
             i = j;
         } else {
-            out.push(tchars[i]);
-            i += 1;
+            out.push(c);
+            i = next;
         }
     }
 }
 
 // --- Regex AST + compiler ---------------------------------------------------
 
+#[derive(Clone)]
 enum Ast {
     Empty,
     Char(char),
@@ -342,107 +431,135 @@ enum Ast {
     Repeat(Box<Ast>, usize, Option<usize>),
 }
 
-fn emit(ast: &Ast, prog: &mut Vec<Inst>) {
+fn push(prog: &mut Vec<Inst>, inst: Inst) -> Result<usize, RegexError> {
+    if prog.len() >= MAX_PROGRAM {
+        return Err(RegexError(format!(
+            "regex compiles to more than {MAX_PROGRAM} instructions"
+        )));
+    }
+    prog.push(inst);
+    Ok(prog.len().saturating_sub(1))
+}
+
+fn patch(prog: &mut [Inst], at: usize, inst: Inst) {
+    if let Some(slot) = prog.get_mut(at) {
+        *slot = inst;
+    }
+}
+
+/// Compiles `ast`. Recursion is bounded by the parser's [`MAX_NESTING`] cap,
+/// and every push is checked against [`MAX_PROGRAM`], so a repetition blow-up
+/// fails fast instead of allocating.
+fn emit(ast: &Ast, prog: &mut Vec<Inst>) -> Result<(), RegexError> {
     match ast {
         Ast::Empty => {}
-        Ast::Char(c) => prog.push(Inst::Char(*c)),
-        Ast::Any => prog.push(Inst::Any),
-        Ast::Class(items, neg) => prog.push(Inst::Class(items.clone(), *neg)),
-        Ast::Start => prog.push(Inst::Start),
-        Ast::End => prog.push(Inst::End),
+        Ast::Char(c) => {
+            push(prog, Inst::Char(*c))?;
+        }
+        Ast::Any => {
+            push(prog, Inst::Any)?;
+        }
+        Ast::Class(items, neg) => {
+            push(prog, Inst::Class(items.clone(), *neg))?;
+        }
+        Ast::Start => {
+            push(prog, Inst::Start)?;
+        }
+        Ast::End => {
+            push(prog, Inst::End)?;
+        }
         Ast::Group(num, inner) => {
-            if let Some(n) = num {
-                prog.push(Inst::Save(n * 2));
+            let slot = num.and_then(|n| n.checked_mul(2));
+            if let Some(s) = slot {
+                push(prog, Inst::Save(s))?;
             }
-            emit(inner, prog);
-            if let Some(n) = num {
-                prog.push(Inst::Save(n * 2 + 1));
+            emit(inner, prog)?;
+            if let Some(s) = slot {
+                push(prog, Inst::Save(s.saturating_add(1)))?;
             }
         }
         Ast::Concat(items) => {
             for it in items {
-                emit(it, prog);
+                emit(it, prog)?;
             }
         }
-        Ast::Alt(branches) => emit_alt(branches, prog),
+        Ast::Alt(branches) => emit_alt(branches, prog)?,
         Ast::Star(inner) => {
-            let l1 = prog.len();
-            prog.push(Inst::Split(0, 0));
+            let l1 = push(prog, Inst::Split(0, 0))?;
             let body = prog.len();
-            emit(inner, prog);
-            prog.push(Inst::Jmp(l1));
+            emit(inner, prog)?;
+            push(prog, Inst::Jmp(l1))?;
             let l3 = prog.len();
-            prog[l1] = Inst::Split(body, l3);
+            patch(prog, l1, Inst::Split(body, l3));
         }
         Ast::Plus(inner) => {
             let body = prog.len();
-            emit(inner, prog);
+            emit(inner, prog)?;
             let split = prog.len();
-            prog.push(Inst::Split(body, split + 1));
+            push(prog, Inst::Split(body, split.saturating_add(1)))?;
         }
-        Ast::Quest(inner) => {
-            let l1 = prog.len();
-            prog.push(Inst::Split(0, 0));
-            let body = prog.len();
-            emit(inner, prog);
-            let out = prog.len();
-            prog[l1] = Inst::Split(body, out);
-        }
+        Ast::Quest(inner) => emit_quest(inner, prog)?,
         Ast::Repeat(inner, min, max) => {
             for _ in 0..*min {
-                emit(inner, prog);
+                emit(inner, prog)?;
             }
             match max {
                 Some(max) => {
                     for _ in *min..*max {
-                        let l1 = prog.len();
-                        prog.push(Inst::Split(0, 0));
-                        let body = prog.len();
-                        emit(inner, prog);
-                        let out = prog.len();
-                        prog[l1] = Inst::Split(body, out);
+                        emit_quest(inner, prog)?;
                     }
                 }
-                None => emit(&Ast::Star(Box::new(clone_ast(inner))), prog),
+                None => emit(&Ast::Star(inner.clone()), prog)?,
             }
         }
     }
+    Ok(())
 }
 
-fn emit_alt(branches: &[Ast], prog: &mut Vec<Inst>) {
-    if branches.len() == 1 {
-        emit(&branches[0], prog);
-        return;
+fn emit_quest(inner: &Ast, prog: &mut Vec<Inst>) -> Result<(), RegexError> {
+    let l1 = push(prog, Inst::Split(0, 0))?;
+    let body = prog.len();
+    emit(inner, prog)?;
+    let out = prog.len();
+    patch(prog, l1, Inst::Split(body, out));
+    Ok(())
+}
+
+/// Alternation as a chain of splits (first branch preferred), compiled
+/// iteratively so a long `a|b|c|…` does not recurse per branch.
+fn emit_alt(branches: &[Ast], prog: &mut Vec<Inst>) -> Result<(), RegexError> {
+    let mut jumps = Vec::new();
+    let last = branches.len().saturating_sub(1);
+    for (idx, branch) in branches.iter().enumerate() {
+        if idx == last {
+            emit(branch, prog)?;
+        } else {
+            let split = push(prog, Inst::Split(0, 0))?;
+            let first = prog.len();
+            emit(branch, prog)?;
+            jumps.push(push(prog, Inst::Jmp(0))?);
+            let second = prog.len();
+            patch(prog, split, Inst::Split(first, second));
+        }
     }
-    let split = prog.len();
-    prog.push(Inst::Split(0, 0));
-    let first = prog.len();
-    emit(&branches[0], prog);
-    let jmp = prog.len();
-    prog.push(Inst::Jmp(0));
-    let second = prog.len();
-    emit_alt(&branches[1..], prog);
     let end = prog.len();
-    prog[split] = Inst::Split(first, second);
-    prog[jmp] = Inst::Jmp(end);
+    for j in jumps {
+        patch(prog, j, Inst::Jmp(end));
+    }
+    Ok(())
 }
 
-fn clone_ast(a: &Ast) -> Ast {
-    match a {
-        Ast::Empty => Ast::Empty,
-        Ast::Char(c) => Ast::Char(*c),
-        Ast::Any => Ast::Any,
-        Ast::Class(i, n) => Ast::Class(i.clone(), *n),
-        Ast::Start => Ast::Start,
-        Ast::End => Ast::End,
-        Ast::Group(n, i) => Ast::Group(*n, Box::new(clone_ast(i))),
-        Ast::Concat(v) => Ast::Concat(v.iter().map(clone_ast).collect()),
-        Ast::Alt(v) => Ast::Alt(v.iter().map(clone_ast).collect()),
-        Ast::Star(i) => Ast::Star(Box::new(clone_ast(i))),
-        Ast::Plus(i) => Ast::Plus(Box::new(clone_ast(i))),
-        Ast::Quest(i) => Ast::Quest(Box::new(clone_ast(i))),
-        Ast::Repeat(i, a2, b) => Ast::Repeat(Box::new(clone_ast(i)), *a2, *b),
-    }
+// --- Parser -----------------------------------------------------------------
+
+struct Parser {
+    chars: Vec<char>,
+    pos: usize,
+    group_count: usize,
+    depth: usize,
+}
+
+fn invalid() -> RegexError {
+    RegexError("invalid regex".to_string())
 }
 
 impl Parser {
@@ -450,20 +567,28 @@ impl Parser {
         self.chars.get(self.pos).copied()
     }
 
-    fn parse_alt(&mut self) -> Option<Ast> {
+    fn peek_at(&self, ahead: usize) -> Option<char> {
+        self.chars.get(self.pos.saturating_add(ahead)).copied()
+    }
+
+    fn bump(&mut self) {
+        self.pos = self.pos.saturating_add(1);
+    }
+
+    fn parse_alt(&mut self) -> Result<Ast, RegexError> {
         let mut branches = vec![self.parse_concat()?];
         while self.peek() == Some('|') {
-            self.pos += 1;
+            self.bump();
             branches.push(self.parse_concat()?);
         }
         if branches.len() == 1 {
-            branches.pop()
+            branches.pop().ok_or_else(invalid)
         } else {
-            Some(Ast::Alt(branches))
+            Ok(Ast::Alt(branches))
         }
     }
 
-    fn parse_concat(&mut self) -> Option<Ast> {
+    fn parse_concat(&mut self) -> Result<Ast, RegexError> {
         let mut items = Vec::new();
         while let Some(c) = self.peek() {
             if c == '|' || c == ')' {
@@ -471,150 +596,155 @@ impl Parser {
             }
             items.push(self.parse_quant()?);
         }
-        if items.is_empty() {
-            Some(Ast::Empty)
-        } else if items.len() == 1 {
-            items.pop()
-        } else {
-            Some(Ast::Concat(items))
+        match items.len() {
+            0 => Ok(Ast::Empty),
+            1 => items.pop().ok_or_else(invalid),
+            _ => Ok(Ast::Concat(items)),
         }
     }
 
-    fn parse_quant(&mut self) -> Option<Ast> {
+    fn parse_quant(&mut self) -> Result<Ast, RegexError> {
         let atom = self.parse_atom()?;
         let q = match self.peek() {
             Some('*') => {
-                self.pos += 1;
+                self.bump();
                 Ast::Star(Box::new(atom))
             }
             Some('+') => {
-                self.pos += 1;
+                self.bump();
                 Ast::Plus(Box::new(atom))
             }
             Some('?') => {
-                self.pos += 1;
+                self.bump();
                 Ast::Quest(Box::new(atom))
             }
-            Some('{') => {
-                if let Some((min, max)) = self.parse_repeat() {
-                    Ast::Repeat(Box::new(atom), min, max)
-                } else {
-                    return Some(atom);
-                }
-            }
-            _ => return Some(atom),
+            Some('{') => match self.parse_repeat()? {
+                Some((min, max)) => Ast::Repeat(Box::new(atom), min, max),
+                None => return Ok(atom),
+            },
+            _ => return Ok(atom),
         };
         // Accept and ignore a lazy `?` marker.
         if self.peek() == Some('?') {
-            self.pos += 1;
+            self.bump();
         }
-        Some(q)
+        Ok(q)
     }
 
-    fn parse_repeat(&mut self) -> Option<(usize, Option<usize>)> {
-        let save = self.pos;
-        self.pos += 1; // {
-        let mut min = String::new();
-        while let Some(c) = self.peek() {
-            if c.is_ascii_digit() {
-                min.push(c);
-                self.pos += 1;
-            } else {
-                break;
-            }
+    fn read_number(&mut self) -> Result<Option<usize>, RegexError> {
+        let mut digits = String::new();
+        while let Some(c) = self.peek().filter(char::is_ascii_digit) {
+            digits.push(c);
+            self.bump();
         }
+        if digits.is_empty() {
+            return Ok(None);
+        }
+        match digits.parse::<usize>() {
+            Ok(n) if n <= MAX_REPEAT => Ok(Some(n)),
+            _ => Err(RegexError(format!(
+                "regex repetition count exceeds {MAX_REPEAT}"
+            ))),
+        }
+    }
+
+    fn parse_repeat(&mut self) -> Result<Option<(usize, Option<usize>)>, RegexError> {
+        let save = self.pos;
+        self.bump(); // {
+        let min = self.read_number()?;
         let (lo, hi) = if self.peek() == Some(',') {
-            self.pos += 1;
-            let mut max = String::new();
-            while let Some(c) = self.peek() {
-                if c.is_ascii_digit() {
-                    max.push(c);
-                    self.pos += 1;
-                } else {
-                    break;
+            self.bump();
+            (min.unwrap_or(0), self.read_number()?)
+        } else {
+            match min {
+                Some(n) => (n, Some(n)),
+                None => {
+                    self.pos = save;
+                    return Ok(None);
                 }
             }
-            let lo = min.parse().unwrap_or(0);
-            let hi = if max.is_empty() {
-                None
-            } else {
-                Some(max.parse().ok()?)
-            };
-            (lo, hi)
-        } else {
-            let n = min.parse().ok()?;
-            (n, Some(n))
         };
         if self.peek() != Some('}') {
             self.pos = save;
-            return None;
+            return Ok(None);
         }
-        self.pos += 1;
-        Some((lo, hi))
+        self.bump();
+        if hi.is_some_and(|h| h < lo) {
+            return Err(RegexError(
+                "regex repetition {n,m} with m < n".to_string(),
+            ));
+        }
+        Ok(Some((lo, hi)))
     }
 
-    fn parse_atom(&mut self) -> Option<Ast> {
-        match self.peek()? {
+    fn parse_atom(&mut self) -> Result<Ast, RegexError> {
+        match self.peek().ok_or_else(invalid)? {
             '(' => {
-                self.pos += 1;
-                let num = if self.chars.get(self.pos) == Some(&'?')
-                    && self.chars.get(self.pos + 1) == Some(&':')
-                {
-                    self.pos += 2;
+                self.bump();
+                if self.depth >= MAX_NESTING {
+                    return Err(RegexError(format!(
+                        "regex groups nested deeper than {MAX_NESTING}"
+                    )));
+                }
+                let num = if self.peek() == Some('?') && self.peek_at(1) == Some(':') {
+                    self.pos = self.pos.saturating_add(2);
                     None
                 } else {
-                    self.group_count += 1;
+                    self.group_count = self.group_count.saturating_add(1);
                     Some(self.group_count)
                 };
-                let inner = self.parse_alt()?;
+                self.depth = self.depth.saturating_add(1);
+                let inner = self.parse_alt();
+                self.depth = self.depth.saturating_sub(1);
+                let inner = inner?;
                 if self.peek() != Some(')') {
-                    return None;
+                    return Err(invalid());
                 }
-                self.pos += 1;
-                Some(Ast::Group(num, Box::new(inner)))
+                self.bump();
+                Ok(Ast::Group(num, Box::new(inner)))
             }
             '[' => self.parse_class(),
             '.' => {
-                self.pos += 1;
-                Some(Ast::Any)
+                self.bump();
+                Ok(Ast::Any)
             }
             '^' => {
-                self.pos += 1;
-                Some(Ast::Start)
+                self.bump();
+                Ok(Ast::Start)
             }
             '$' => {
-                self.pos += 1;
-                Some(Ast::End)
+                self.bump();
+                Ok(Ast::End)
             }
             '\\' => {
-                self.pos += 1;
-                let c = self.peek()?;
-                self.pos += 1;
-                Some(escape_atom(c))
+                self.bump();
+                let c = self.peek().ok_or_else(invalid)?;
+                self.bump();
+                Ok(escape_atom(c))
             }
             c => {
-                self.pos += 1;
-                Some(Ast::Char(c))
+                self.bump();
+                Ok(Ast::Char(c))
             }
         }
     }
 
-    fn parse_class(&mut self) -> Option<Ast> {
-        self.pos += 1; // [
+    fn parse_class(&mut self) -> Result<Ast, RegexError> {
+        self.bump(); // [
         let negated = self.peek() == Some('^');
         if negated {
-            self.pos += 1;
+            self.bump();
         }
         let mut items = Vec::new();
         while let Some(c) = self.peek() {
             if c == ']' {
-                self.pos += 1;
-                return Some(Ast::Class(items, negated));
+                self.bump();
+                return Ok(Ast::Class(items, negated));
             }
             if c == '\\' {
-                self.pos += 1;
-                let e = self.peek()?;
-                self.pos += 1;
+                self.bump();
+                let e = self.peek().ok_or_else(invalid)?;
+                self.bump();
                 items.push(match e {
                     'd' => ClassItem::Digit,
                     'D' => ClassItem::NotDigit,
@@ -630,19 +760,18 @@ impl Parser {
                 continue;
             }
             // Range a-z?
-            if self.chars.get(self.pos + 1) == Some(&'-')
-                && self.chars.get(self.pos + 2).is_some_and(|&x| x != ']')
-            {
-                let lo = c;
-                let hi = self.chars[self.pos + 2];
-                self.pos += 3;
-                items.push(ClassItem::Range(lo, hi));
-            } else {
-                self.pos += 1;
-                items.push(ClassItem::Single(c));
+            match (self.peek_at(1), self.peek_at(2)) {
+                (Some('-'), Some(hi)) if hi != ']' => {
+                    self.pos = self.pos.saturating_add(3);
+                    items.push(ClassItem::Range(c, hi));
+                }
+                _ => {
+                    self.bump();
+                    items.push(ClassItem::Single(c));
+                }
             }
         }
-        None
+        Err(invalid())
     }
 }
 
@@ -662,27 +791,4 @@ fn escape_atom(c: char) -> Ast {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn basic_matches() {
-        assert!(Regex::new("^a.c$", "").unwrap().is_match("abc"));
-        assert!(!Regex::new("^a.c$", "").unwrap().is_match("abbc"));
-        assert!(Regex::new("[0-9]+", "").unwrap().is_match("xx42"));
-        assert!(Regex::new("foo|bar", "").unwrap().is_match("a bar b"));
-        assert!(Regex::new("AB", "i").unwrap().is_match("xxabyy"));
-        assert!(Regex::new("a{2,3}", "").unwrap().is_match("aaa"));
-        assert!(!Regex::new("^a{2,3}$", "").unwrap().is_match("a"));
-    }
-
-    #[test]
-    fn replace_and_split() {
-        let re = Regex::new("a", "").unwrap();
-        assert_eq!(re.replace_all("banana", "o"), "bonono");
-        let re = Regex::new("(\\w+)@(\\w+)", "").unwrap();
-        assert_eq!(re.replace_all("a@b", "$2.$1"), "b.a");
-        let re = Regex::new("\\s*,\\s*", "").unwrap();
-        assert_eq!(re.split("a, b ,c"), vec!["a", "b", "c"]);
-    }
-}
+mod tests;

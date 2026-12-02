@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::error::FeelError;
 use super::eval::compare;
-use super::regex::Regex;
+use super::regex::{Regex, RegexError};
 use super::temporal::{civil_from_days, Date, DateTime, DtDuration, Time, YmDuration};
 use super::value::{FeelVal, Range};
 
@@ -333,8 +333,8 @@ pub fn call(
                 _ => String::new(),
             };
             let re = Regex::new(&pattern, &flags)
-                .ok_or_else(|| FeelError(format!("invalid regex '{pattern}'")))?;
-            Ok(Bool(re.is_match(&input)))
+                .map_err(|e| regex_error(&pattern, e))?;
+            Ok(Bool(re.is_match(&input).map_err(|e| regex_error(&pattern, e))?))
         }
         "replace" => {
             let input = want_str(&arg(&args, 0), "replace")?;
@@ -345,15 +345,23 @@ pub fn call(
                 _ => String::new(),
             };
             let re = Regex::new(&pattern, &flags)
-                .ok_or_else(|| FeelError(format!("invalid regex '{pattern}'")))?;
-            Ok(Str(re.replace_all(&input, &replacement)))
+                .map_err(|e| regex_error(&pattern, e))?;
+            Ok(Str(re
+                .replace_all(&input, &replacement)
+                .map_err(|e| regex_error(&pattern, e))?))
         }
         "split" => {
             let input = want_str(&arg(&args, 0), "split")?;
             let pattern = want_str(&arg(&args, 1), "split")?;
             let re = Regex::new(&pattern, "")
-                .ok_or_else(|| FeelError(format!("invalid regex '{pattern}'")))?;
-            Ok(List(re.split(&input).into_iter().map(Str).collect()))
+                .map_err(|e| regex_error(&pattern, e))?;
+            Ok(List(
+                re.split(&input)
+                    .map_err(|e| regex_error(&pattern, e))?
+                    .into_iter()
+                    .map(Str)
+                    .collect(),
+            ))
         }
         "string join" => string_join(&args),
         "trim" => Ok(Str(want_str(&arg(&args, 0), "trim")?.trim().to_string())),
@@ -361,8 +369,14 @@ pub fn call(
             let input = want_str(&arg(&args, 0), "extract")?;
             let pattern = want_str(&arg(&args, 1), "extract")?;
             let re = Regex::new(&pattern, "")
-                .ok_or_else(|| FeelError(format!("invalid regex '{pattern}'")))?;
-            Ok(List(re.find_all(&input).into_iter().map(Str).collect()))
+                .map_err(|e| regex_error(&pattern, e))?;
+            Ok(List(
+                re.find_all(&input)
+                    .map_err(|e| regex_error(&pattern, e))?
+                    .into_iter()
+                    .map(Str)
+                    .collect(),
+            ))
         }
         "uuid" => Ok(Str(uuid_v4()?)),
         "to base64" => Ok(Str(base64_encode(
@@ -1708,4 +1722,9 @@ mod cycle_tests {
             s("R3/PT1H")
         );
     }
+}
+
+/// A regex compile or bounded-match failure as a FEEL error (#2301).
+fn regex_error(pattern: &str, e: RegexError) -> FeelError {
+    FeelError(format!("invalid regex '{pattern}': {}", e.0))
 }
