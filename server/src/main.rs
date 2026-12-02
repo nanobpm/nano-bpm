@@ -21149,9 +21149,14 @@ impl ServerImpl {
     /// ([`nanobpmn_engine_core::State::deployed_resource_kind`]) on the local
     /// deploy partition, or by the read model.
     async fn is_decision_requirements_key(&self, resource_key: u64) -> bool {
+        // Partition 0 when hosted here, else any local partition (each holds
+        // the fanned-out deployed definitions). Never `deploy_partition()`:
+        // on a gateway that does not host partition 0 it hits the router's
+        // remote-partition `debug_assert!` before the deletion is forwarded.
         let engine_kind = self
             .engine
-            .deploy_partition()
+            .local_for_partition(0)
+            .unwrap_or_else(|| &self.engine.all()[0])
             .with(move |journal: &mut Journal| {
                 journal
                     .engine()
@@ -73506,6 +73511,32 @@ mod resource_deletion_tests {
                 .is_some_and(|r| r.process_definition_key == v1.to_string())
         })
         .await;
+    }
+
+    /// #1954 review: classifying a `deleteHistory` target on a gateway that
+    /// does not host partition 0 must not touch partition 0's (remote)
+    /// handle: `deploy_partition()` there trips the router's remote-partition
+    /// `debug_assert!` and panics a debug server before the deletion is
+    /// forwarded. It reads any local partition instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drd_classification_on_a_node_without_partition_0_does_not_panic() {
+        let topology = cluster::Topology {
+            node_id: 1,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 2,
+            replication_factor: 1,
+        };
+        assert!(!topology.is_local(0), "node 1 does not host partition 0");
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        assert!(!server.is_decision_requirements_key(4242).await);
     }
 
     /// #1954 review: `deleteHistory: true` on a decision requirements
