@@ -754,10 +754,6 @@ fn migrate_legacy_log(dir: &Path) -> io::Result<()> {
 }
 
 impl RaftLogStore {
-    /// A shared handle to this partition's live log byte footprint, kept current
-    /// after every append/truncate/purge. Read by the compaction governor to make
-    /// byte-based snapshot decisions (the openraft `Raft` handle hides the store
-    /// type, so this is the only way to observe per-partition log bytes).
     /// Exact serialized JSON length of the largest retained (non-purged) entry,
     /// or 0 for an empty log. Startup uses it to refuse a reduced RPC cap the
     /// retained log could not replicate under (#2302 review).
@@ -770,6 +766,10 @@ impl RaftLogStore {
         u64::try_from(max).unwrap_or(u64::MAX)
     }
 
+    /// A shared handle to this partition's live log byte footprint, kept current
+    /// after every append/truncate/purge. Read by the compaction governor to make
+    /// byte-based snapshot decisions (the openraft `Raft` handle hides the store
+    /// type, so this is the only way to observe per-partition log bytes).
     pub fn bytes_handle(&self) -> Arc<AtomicI64> {
         self.bytes.clone()
     }
