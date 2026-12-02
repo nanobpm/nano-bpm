@@ -21010,7 +21010,10 @@ impl ServerImpl {
     /// `DELETE_PROCESS_INSTANCE` batch then deletes the history of its ENDED
     /// instances through the shared batch seam and
     /// [`Self::delete_process_instance_history_core`], and is returned in
-    /// `batchOperation`; for every other resource type the flag is ignored.
+    /// `batchOperation`. On a decision requirements definition the flag is
+    /// rejected 400 before anything is deleted (not supported yet,
+    /// https://github.com/nanobpm/nano-bpm/issues/2306); on forms and generic
+    /// resources it is ignored.
     pub(crate) async fn delete_resource_impl(
         &self,
         path_params: &models::DeleteResourcePathParams,
@@ -21023,7 +21026,7 @@ impl ServerImpl {
                 detail,
             )),
             404 => Resp::Status404_TheResourceIsNotFound(rejection(ProblemKind::NotFound, detail)),
-            409 => Resp::Status409_TheProcessDefinitionIsStillDraining(rejection(
+            409 => Resp::Status409_TheProcessDefinitionStillHasRunningInstances(rejection(
                 ProblemKind::InvalidState,
                 detail,
             )),
@@ -21049,6 +21052,23 @@ impl ServerImpl {
             .and_then(|b| b.delete_history)
             .unwrap_or(false);
         let operation_reference = body.as_ref().and_then(|b| b.operation_reference);
+        // `deleteHistory` on a decision requirements definition is not
+        // supported yet (follow-up
+        // https://github.com/nanobpm/nano-bpm/issues/2306): reject it BEFORE
+        // anything is deleted, never silently ignore the flag. Classified
+        // from the deployed definitions (every node holds them) and the read
+        // model, so either view naming a DRD rejects.
+        if delete_history && self.is_decision_requirements_key(resource_key).await {
+            return Ok(fail((
+                400,
+                format!(
+                    "Expected to delete resource with key '{resource_key}' with deleteHistory, \
+                     but deleting the history of a decision requirements definition is not \
+                     supported yet (see https://github.com/nanobpm/nano-bpm/issues/2306); \
+                     retry without deleteHistory"
+                ),
+            )));
+        }
         // Rolling-upgrade gate (ADR 0066): the `ResourceDeleted` event fans out
         // to every node, so every peer must decode it (and the forward frame).
         if !self
@@ -21122,6 +21142,28 @@ impl ServerImpl {
                 batch_operation,
             ),
         ))
+    }
+
+    /// Whether `resource_key` names a deployed decision requirements
+    /// definition, by the engine's own classifier
+    /// ([`nanobpmn_engine_core::State::deployed_resource_kind`]) on the local
+    /// deploy partition, or by the read model.
+    async fn is_decision_requirements_key(&self, resource_key: u64) -> bool {
+        let engine_kind = self
+            .engine
+            .deploy_partition()
+            .with(move |journal: &mut Journal| {
+                journal
+                    .engine()
+                    .state()
+                    .deployed_resource_kind(resource_key)
+            })
+            .await;
+        engine_kind == Some(nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements)
+            || self
+                .store
+                .decision_requirements_by_key(resource_key)
+                .is_some()
     }
 
     /// The items of the `DELETE_PROCESS_INSTANCE` batch of a `deleteHistory`
@@ -73390,7 +73432,10 @@ mod resource_deletion_tests {
 
         let live = delete(&server, &def.to_string(), false).await;
         assert!(
-            matches!(live, Resp::Status409_TheProcessDefinitionIsStillDraining(_)),
+            matches!(
+                live,
+                Resp::Status409_TheProcessDefinitionStillHasRunningInstances(_)
+            ),
             "live definition must be 409, got {live:?}"
         );
         assert!(server.store.process_definition_by_key(def).is_some());
@@ -73461,6 +73506,66 @@ mod resource_deletion_tests {
                 .is_some_and(|r| r.process_definition_key == v1.to_string())
         })
         .await;
+    }
+
+    /// #1954 review: `deleteHistory: true` on a decision requirements
+    /// definition is not supported yet (follow-up
+    /// https://github.com/nanobpm/nano-bpm/issues/2306), so it is rejected
+    /// 400 BEFORE anything is deleted — never silently ignored. The DRD stays
+    /// deployed, and the same deletion without the flag then succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_history_on_a_drd_is_rejected_and_deletes_nothing() {
+        let server = ServerImpl::default();
+        let dmn_xml = r##"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="greeting-drg" name="Greeting DRG">
+          <decision id="greeting" name="Greeting">
+            <decisionTable hitPolicy="UNIQUE">
+              <input id="i1"><inputExpression id="e1" typeRef="string"><text>lang</text></inputExpression></input>
+              <output id="o1" name="result" typeRef="string" />
+              <rule id="r1"><inputEntry id="ie1"><text>"en"</text></inputEntry>
+                <outputEntry id="oe1"><text>"hello"</text></outputEntry></rule>
+            </decisionTable>
+          </decision>
+        </definitions>"##;
+        let drg = nanobpmn_engine_core::dmn::parse_dmn(dmn_xml).expect("valid DMN");
+        let mut drg_names = std::collections::HashMap::new();
+        drg_names.insert(drg.id.clone(), "greeting.dmn".to_string());
+        server
+            .deploy_resources_locally(
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                vec![drg],
+                &drg_names,
+                "<default>",
+            )
+            .await
+            .expect("dmn deploy succeeds");
+        let find = || {
+            server
+                .store
+                .decision_requirements()
+                .into_iter()
+                .find(|d| d.drg_id == "greeting-drg")
+                .map(|d| d.drg_key)
+        };
+        eventually("drd projects", || find().is_some()).await;
+        let drd = find().expect("drd projected").to_string();
+        match delete(&server, &drd, true).await {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => {
+                let detail = format!("{p:?}");
+                assert!(
+                    detail.contains("2306"),
+                    "detail links the follow-up: {detail}"
+                );
+            }
+            other => panic!("expected 400, got {other:?}"),
+        }
+        assert!(find().is_some(), "a rejected deletion deletes nothing");
+        match delete(&server, &drd, false).await {
+            Resp::Status200_TheResourceIsDeleted(r) => {
+                assert!(matches!(r.batch_operation, types::Nullable::Null));
+            }
+            other => panic!("expected 200, got {other:?}"),
+        }
     }
 
     /// `deleteHistory` on a process definition mints a
