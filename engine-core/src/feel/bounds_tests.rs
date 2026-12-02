@@ -581,3 +581,32 @@ fn zero_width_replacement_matches_java_semantics() {
     let r = on_worker_stack(|| eval("replace(\"abc\", \"b*\", \"X\")", &BTreeMap::new()));
     assert_eq!(r.unwrap(), Value::Str("XaXXcX".to_string()));
 }
+
+/// Range values nest arbitrary bound values; comparing them must walk the
+/// bounds through the charged equality, not the derived `==` (#2301).
+#[test]
+fn range_equality_charges_its_bounds() {
+    use super::value::{FeelVal, Range};
+    let leaf = || FeelVal::List((0..1000).map(FeelVal::Int).collect());
+    let rng = |inner: FeelVal| {
+        FeelVal::Range(Box::new(Range {
+            start: Some(inner),
+            start_inclusive: true,
+            end: Some(leaf()),
+            end_inclusive: false,
+        }))
+    };
+    let l = FeelVal::List(vec![rng(rng(leaf()))]);
+    let mut budget = eval::Budget::default();
+    let before = budget.remaining_steps();
+    assert!(eval::feel_eq(&l, &l.clone(), &mut budget).unwrap());
+    // List + 2 ranges + 3 bound lists of 1001 nodes each.
+    assert_eq!(before - budget.remaining_steps(), 3006);
+    let mut other = l.clone();
+    if let FeelVal::List(v) = &mut other {
+        if let Some(FeelVal::Range(r)) = v.first_mut() {
+            r.end_inclusive = true;
+        }
+    }
+    assert!(!eval::feel_eq(&l, &other, &mut eval::Budget::default()).unwrap());
+}

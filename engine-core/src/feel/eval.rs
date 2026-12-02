@@ -1186,7 +1186,25 @@ fn eq_counted(l: &FeelVal, r: &FeelVal, visited: &mut u64) -> bool {
         // Functions compare by identity, never by a deep walk of the lambda's
         // AST and captured closure, which the step budget would not see (#2301).
         (Function(a), Function(b)) => func_identity_eq(a, b),
+        // Range bounds are arbitrary values: walk them through the charged
+        // equality, never the derived `==` (#2301).
+        (Range(a), Range(b)) => {
+            a.start_inclusive == b.start_inclusive
+                && a.end_inclusive == b.end_inclusive
+                && opt_eq_counted(&a.start, &b.start, visited)
+                && opt_eq_counted(&a.end, &b.end, visited)
+        }
+        // Only scalars reach the derived `==` here: every compound variant
+        // (List, Context, Range, Function) has an arm above.
         _ => l == r,
+    }
+}
+
+fn opt_eq_counted(a: &Option<FeelVal>, b: &Option<FeelVal>, visited: &mut u64) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => eq_counted(x, y, visited),
+        (None, None) => true,
+        _ => false,
     }
 }
 
