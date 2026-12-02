@@ -545,6 +545,14 @@ test('release-scoped tool caches are verified against pinned digests', () => {
   assert.match(cargoTool, /verify-cached-tools\.sh/);
   assert.match(cargoTool, /if: inputs\.cache-scope != 'ci' && steps\.cache\.outputs\.cache-hit == 'true'/);
   assert.match(cargoTool, /if: steps\.cache\.outputs\.cache-hit != 'true' \|\| steps\.verify\.outcome == 'failure'/);
+  // Every install/retry/back-off step gated on a cache miss must also run when
+  // verification wiped the restored binary, or a failed first fetch is never retried.
+  const missGated = cargoTool.split('\n').filter((l) => /if:.*cache-hit != 'true'/.test(l));
+  assert.ok(missGated.length >= 3, 'expected first, back-off and retry steps');
+  for (const l of missGated) {
+    assert.match(l, /\(?steps\.cache\.outputs\.cache-hit != 'true' \|\| steps\.verify\.outcome == 'failure'\)?/, `step lacks reinstall-on-verify-failure: ${l.trim()}`);
+    if (/first\.outcome/.test(l)) assert.match(l, /\(steps\.cache\.outputs\.cache-hit != 'true' \|\| steps\.verify\.outcome == 'failure'\) && /, l.trim());
+  }
   const wasmPack = readFileSync(join(actionsDir, 'wasm-pack-cache', 'action.yml'), 'utf8');
   assert.match(wasmPack, /Cache the wasm-pack binary\n\s+if: inputs\.cache-scope == 'ci'/);
   assert.match(wasmPack, /if: inputs\.cache-scope != 'ci'\n[\s\S]*verify-cached-tools\.sh[\s\S]*nanobpm-wasm-pack/);

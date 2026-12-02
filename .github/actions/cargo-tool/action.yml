@@ -54,7 +54,7 @@ runs:
       if: (steps.cache.outputs.cache-hit != 'true' || steps.verify.outcome == 'failure') && steps.first.outcome == 'failure'
       shell: bash
       run: sleep 30
-    - if: steps.cache.outputs.cache-hit != 'true' && steps.first.outcome == 'failure'
+    - if: (steps.cache.outputs.cache-hit != 'true' || steps.verify.outcome == 'failure') && steps.first.outcome == 'failure'
       uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
       with:
         tool: ${{ inputs.tool }}@${{ inputs.version }}
