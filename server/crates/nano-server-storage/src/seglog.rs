@@ -3345,16 +3345,7 @@ fn recover_multi_scoped_unchecked(
     // older surviving copy never regresses a newer snapshot-held definition. In
     // single-node mode a deployment's tag equals its key partition, so this set
     // is empty and nothing is broadcast.
-    let broadcast: Vec<(u64, Event)> = tagged
-        .iter()
-        .filter(|(tag, e)| {
-            e.is_deployment()
-                && *tag
-                    != (partition_of(e.max_key()) as usize).min(num_partitions.saturating_sub(1))
-                        as u64
-        })
-        .cloned()
-        .collect();
+    let broadcast: Vec<(u64, Event)> = recovery_broadcast_set(tagged.iter(), num_partitions);
 
     // Load the combined snapshot, or fall into the #1071 replay-migrator when it
     // is present but unreadable (incompatible format version, or a payload that no
@@ -3478,17 +3469,7 @@ fn recover_multi_scoped_unchecked(
     // the cold-archived prefix (a cross-partition deployment event may have been
     // compacted out of the hot tail).
     let broadcast: Vec<(u64, Event)> = if migrate {
-        cold_tagged
-            .iter()
-            .chain(tagged.iter())
-            .filter(|(tag, e)| {
-                e.is_deployment()
-                    && *tag
-                        != (partition_of(e.max_key()) as usize)
-                            .min(num_partitions.saturating_sub(1)) as u64
-            })
-            .cloned()
-            .collect()
+        recovery_broadcast_set(cold_tagged.iter().chain(tagged.iter()), num_partitions)
     } else {
         broadcast
     };
@@ -3875,11 +3856,8 @@ pub fn catch_up_shard_legacy(
         shard.reset()?;
         pos = 0;
     }
-    if shard.full_reseed_pending()? {
-        log_upgrade_reseed();
-        let refs: Vec<&Event> = events.iter().collect();
-        reseed_from_engine_state(shard, events.len() as u64, state, &refs)?;
-        return Ok(true);
+    if shard.backfill_retained_definition_versions(state)? {
+        log_definition_versions_backfill();
     }
     let backfilled = shard.backfill_pending_event_waits(state)?;
     if backfilled {
@@ -3921,23 +3899,16 @@ pub fn catch_up_shard(
 ) -> rusqlite::Result<()> {
     let exported = shard.exported_position() as u64;
     match plan_catch_up(exported, floor, surviving.len() as u64) {
-        CatchUpPlan::Resume { .. } if reseed_state.is_some() && shard.full_reseed_pending()? => {
-            // An upgrade boundary (#1954, read-model schema 28): the store
-            // predates the per-version DRG/decision tables and kept only the
-            // latest version of each id, so every older version the engine
-            // retains is restored by reprojecting from the boot snapshot,
-            // which already reflects the surviving tail.
-            if let Some(state) = reseed_state {
-                log_upgrade_reseed();
-                let total = floor.saturating_add(surviving.len() as u64);
-                reseed_from_engine_state(shard, total, state, surviving)?;
-            }
-        }
         CatchUpPlan::Resume { skip } => {
             // A store migrated from before `event_waits` (schema v9) has no rows
             // for waits armed before the upgrade: backfill them from the engine
             // snapshot BEFORE replaying the tail it already reflects (a replayed
             // `*Created` is then a no-op and a replayed settle deletes the row).
+            if let Some(state) = reseed_state
+                && shard.backfill_retained_definition_versions(state)?
+            {
+                log_definition_versions_backfill();
+            }
             if let Some(state) = reseed_state
                 && shard.backfill_pending_event_waits(state)?
             {
@@ -4015,12 +3986,31 @@ pub fn catch_up_shard(
     Ok(())
 }
 
-fn log_upgrade_reseed() {
-    tracing::warn!(
-        "read-model schema upgrade boundary (#1954): reprojecting the read model from the \
-         authoritative engine snapshot so every retained decision-requirements and decision \
-         version is restored. Terminal history is restored from the durable terminal-audit \
-         archive where available."
+/// The recovery broadcast set (#1500): every [`Event::is_recovery_broadcast`]
+/// record whose write tag differs from its key partition — a clustered peer's
+/// durable replicated deployment copy, to be installed into the node's other
+/// owned partitions. The single canonical filter for the hot-tail and the
+/// cold-archive (migration) paths; deletions are excluded (#1954), since each
+/// partition replays its own ordered deletion copy.
+fn recovery_broadcast_set<'a>(
+    tagged: impl Iterator<Item = &'a (u64, Event)>,
+    num_partitions: usize,
+) -> Vec<(u64, Event)> {
+    tagged
+        .filter(|(tag, e)| {
+            e.is_recovery_broadcast()
+                && *tag
+                    != (partition_of(e.max_key()) as usize).min(num_partitions.saturating_sub(1))
+                        as u64
+        })
+        .cloned()
+        .collect()
+}
+
+fn log_definition_versions_backfill() {
+    tracing::info!(
+        "read-model schema upgrade boundary (#1954): backfilled every retained \
+         decision-requirements and decision version from the authoritative engine snapshot"
     );
 }
 
@@ -6173,6 +6163,58 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// #1954: a partition's own ordered `ResourceDeleted` copy (journaled
+    /// under its tag but keyed to the deploy-owning partition) must never be
+    /// broadcast into a sibling partition on recovery — each partition replays
+    /// its own deletion at its own log position, so a broadcast copy would be
+    /// installed out of order and diverge a lagging replica. Deployments keyed
+    /// to a foreign partition are still broadcast. Both the hot-tail and the
+    /// cold-archive migration paths share `recovery_broadcast_set`.
+    #[test]
+    fn recovery_broadcast_set_excludes_ordered_resource_deletions() {
+        let mut p0 = crate::journal::Journal::in_memory_partition(0);
+        let deployed: Vec<Event> = p0
+            .apply_synced(Command::DeployGenericResources(vec![
+                nanobpmn_engine_core::GenericResource {
+                    resource_id: "prompt.md".into(),
+                    resource_name: "prompt.md".into(),
+                    content: "hello".into(),
+                    version_tag: None,
+                },
+            ]))
+            .unwrap()
+            .iter()
+            .filter(|e| e.is_deployment())
+            .cloned()
+            .collect();
+        let resource_key = deployed
+            .iter()
+            .find_map(|e| match e {
+                Event::GenericResourceDeployed { resource_key, .. } => Some(*resource_key),
+                _ => None,
+            })
+            .expect("resource deployed");
+        assert_eq!(partition_of(resource_key), 0);
+        let deletion = Event::ResourceDeleted {
+            resource_key,
+            kind: nanobpmn_engine_core::DeletedResourceKind::Resource,
+        };
+        let mut tagged: Vec<(u64, Event)> = deployed.iter().map(|e| (1, e.clone())).collect();
+        tagged.push((1, deletion.clone()));
+        tagged.push((2, deletion));
+        let set = recovery_broadcast_set(tagged.iter(), 3);
+        assert_eq!(
+            set.len(),
+            deployed.len(),
+            "deployments are broadcast: {set:?}"
+        );
+        assert!(
+            set.iter()
+                .all(|(_, e)| !matches!(e, Event::ResourceDeleted { .. })),
+            "a deletion copy must never be broadcast: {set:?}"
+        );
+    }
+
     /// #1500: the segmented recovery broadcast set must re-install EVERY
     /// deployment kind — DRG, decision, form and generic resource, not just
     /// processes — into a clustered peer's other owned partitions (mirroring the
@@ -6850,11 +6892,12 @@ mod tests {
     }
 
     /// #1954 upgrade boundary: a pre-schema-28 read model kept only the latest
-    /// DRG version of each id. Boot catch-up must reseed it from the engine
+    /// DRG version of each id. Boot catch-up must backfill it from the engine
     /// snapshot, so an older version the engine retains is visible again and
-    /// deleting the latest restores it.
+    /// deleting the latest restores it — WITHOUT resetting any other projected
+    /// history (a standalone decision evaluation lives only in the read model).
     #[test]
-    fn schema_28_upgrade_reseeds_older_retained_drg_versions() {
+    fn schema_28_upgrade_backfills_older_retained_drg_versions() {
         use crate::readstore::ReadStore;
 
         let dir = temp_dir("readmodel-schema28-reseed");
@@ -6878,6 +6921,13 @@ mod tests {
                 .unwrap();
             events.extend(evs.iter().cloned());
         }
+        let evaluated = engine
+            .apply_synced(Command::EvaluateDecision {
+                decision: nanobpmn_engine_core::DecisionReference::Id("base".into()),
+                variables: Default::default(),
+            })
+            .unwrap();
+        events.extend(evaluated.iter().cloned());
         let mut drg_keys: Vec<u64> = engine
             .engine_state()
             .decision_requirements_versions
@@ -6903,11 +6953,16 @@ mod tests {
             .expect("rewind to v27");
         }
         let store = ReadStore::open(Some(&store_path)).expect("migrated store");
-        assert!(store.full_reseed_pending().expect("flag"));
+        assert!(store.definition_versions_backfill_pending().expect("flag"));
         let refs: Vec<&Event> = events.iter().collect();
         catch_up_shard(&store, 0, &refs, Some(engine.engine_state())).expect("catch up");
-        assert!(!store.full_reseed_pending().expect("flag"));
+        assert!(!store.definition_versions_backfill_pending().expect("flag"));
         assert_eq!(store.exported_position(), events.len());
+        assert_eq!(
+            store.decision_instances().len(),
+            1,
+            "the standalone evaluation history survives the upgrade"
+        );
         assert_eq!(
             store.decision_requirements_by_key(v2).map(|d| d.drg_key),
             Some(v2),
@@ -6921,10 +6976,10 @@ mod tests {
             .unwrap();
         let refs: Vec<&Event> = deleted.iter().collect();
         store.export(&refs).expect("export deletion");
-        // Deleting the latest re-points the id at v1, which only the reseed's
+        // Deleting the latest re-points the id at v1, which only the backfilled
         // per-version rows can supply: the older retained version is visible.
         let drgs = store.decision_requirements();
-        assert_eq!(drgs.len(), 1, "v1 is visible after the reseed: {drgs:?}");
+        assert_eq!(drgs.len(), 1, "v1 is visible after the backfill: {drgs:?}");
         assert_eq!(drgs[0].drg_key, v1);
 
         let _ = fs::remove_dir_all(&dir);

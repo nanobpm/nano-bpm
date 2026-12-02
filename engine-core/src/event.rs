@@ -3010,6 +3010,20 @@ impl Event {
         )
     }
 
+    /// Whether a durable copy of this event journaled under a FOREIGN
+    /// partition's write tag must be re-installed into this node's other
+    /// owned partitions on recovery (the recovery broadcast set). Every
+    /// [`Event::is_deployment`] kind except [`Event::ResourceDeleted`]: a
+    /// deletion is ordered through EACH partition's own log (#1954, a
+    /// per-partition `DeleteResource` copy), so every partition already
+    /// replays its own deletion at its own log position. Broadcasting another
+    /// partition's copy would install it out of order — before the recipient's
+    /// own entry — so a lagging replica could reject an earlier committed
+    /// create or emit nothing for its own copy, diverging from its peers.
+    pub fn is_recovery_broadcast(&self) -> bool {
+        self.is_deployment() && !matches!(self, Event::ResourceDeleted { .. })
+    }
+
     /// The partition that owns this event when a shared (untagged) journal is
     /// split per partition on recovery. Normally the partition encoded in
     /// [`Event::max_key`]; a [`Event::RoutedDeliveryRecorded`] record instead

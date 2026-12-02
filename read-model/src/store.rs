@@ -87,16 +87,21 @@ const MESSAGE_START_POSITION_SCHEMA_VERSION: i64 = 16;
 const MESSAGE_SUBSCRIPTION_POSITION_SCHEMA_VERSION: i64 = 21;
 /// The schema version that added the per-key `decision_requirements_versions`
 /// / `decision_definition_versions` tables (#1954). Older stores are
-/// backfilled from their latest-by-id rows, and flagged for a full reseed from
-/// the engine snapshot ([`FULL_RESEED_KEY`]): the latest-by-id rows are the
-/// only versions an older store kept, but the engine retains every version,
-/// so only the engine can restore an older retained DRG/decision version.
+/// backfilled from their latest-by-id rows, and flagged for an additive
+/// backfill of every retained version from the engine snapshot
+/// ([`DEFINITION_VERSIONS_BACKFILL_KEY`]): the latest-by-id rows are the only
+/// versions an older store kept, but the engine retains every version, so only
+/// the engine can restore an older retained DRG/decision version. The backfill
+/// touches nothing but the two version tables, so no projected history
+/// (evaluations, completed elements, terminal instances) is reset.
 const DECISION_VERSIONS_SCHEMA_VERSION: i64 = 28;
-/// `meta` key flagging that this store must be fully reseeded from the boot
-/// engine snapshot before it resumes projecting (an upgrade boundary, #1954:
-/// see [`DECISION_VERSIONS_SCHEMA_VERSION`] and [`ReadStore::full_reseed_pending`]).
-/// The reseed's own schema rebuild drops it.
-const FULL_RESEED_KEY: &str = "full_reseed_pending";
+/// `meta` key flagging that this store's DRG/decision version tables await an
+/// additive backfill from the boot engine snapshot before it resumes
+/// projecting (an upgrade boundary, #1954: see
+/// [`DECISION_VERSIONS_SCHEMA_VERSION`] and
+/// [`ReadStore::backfill_retained_definition_versions`]). The backfill clears
+/// it; so does a reset's schema rebuild (a reseed projects every version).
+const DEFINITION_VERSIONS_BACKFILL_KEY: &str = "definition_versions_backfill_pending";
 /// `meta` key flagging that `message_start_subscriptions` awaits an
 /// engine-state backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
@@ -3078,11 +3083,11 @@ impl ReadStore {
         if stored_version.is_none_or(|v| v < DECISION_VERSIONS_SCHEMA_VERSION) {
             backfill_decision_versions(conn)?;
             // The backfill restores only the latest version of each id; every
-            // older version the engine still retains is restored by a full
-            // reseed from the engine snapshot at boot (#1954).
+            // older version the engine still retains is added from the engine
+            // snapshot at boot (#1954), without resetting any other table.
             conn.execute(
                 "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
-                params![FULL_RESEED_KEY],
+                params![DEFINITION_VERSIONS_BACKFILL_KEY],
             )?;
         }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
@@ -3473,21 +3478,91 @@ impl ReadStore {
         restored
     }
 
-    /// Whether this store was migrated across an upgrade boundary that needs a
-    /// full reseed from the boot engine snapshot (#1954, schema
-    /// [`DECISION_VERSIONS_SCHEMA_VERSION`]). The boot catch-up then reseeds
-    /// (`reset_for_reseed` + `seed_from_engine_state` + cursor plant) instead
-    /// of resuming; the reseed's schema rebuild clears the flag.
-    pub fn full_reseed_pending(&self) -> rusqlite::Result<bool> {
+    /// Whether this store was migrated across the #1954 upgrade boundary
+    /// ([`DECISION_VERSIONS_SCHEMA_VERSION`]) and still awaits
+    /// [`Self::backfill_retained_definition_versions`].
+    pub fn definition_versions_backfill_pending(&self) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Ok(conn
             .query_row(
                 "SELECT v FROM meta WHERE k = ?1",
-                params![FULL_RESEED_KEY],
+                params![DEFINITION_VERSIONS_BACKFILL_KEY],
                 |r| r.get::<_, i64>(0),
             )
             .optional()?
             .is_some())
+    }
+
+    /// Adds every DRG/decision version the engine `state` retains to the
+    /// per-key version tables of a store migrated across the #1954 upgrade
+    /// boundary, then clears the pending flag. Strictly additive (`INSERT OR
+    /// IGNORE` into the two version tables only): every other projection —
+    /// decision evaluations, completed-element rows, terminal history — and
+    /// the export cursor are left untouched, so the caller resumes the normal
+    /// journal replay afterwards. Call it BEFORE replaying the tail the
+    /// `state` already reflects (a replayed deploy is an idempotent upsert and
+    /// a replayed deletion removes the row). No-op returning `false` when no
+    /// backfill is pending.
+    pub fn backfill_retained_definition_versions(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<bool> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let pending = tx
+            .query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![DEFINITION_VERSIONS_BACKFILL_KEY],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
+        if !pending {
+            return Ok(false);
+        }
+        for dep in state
+            .decision_requirements_versions
+            .values()
+            .chain(state.decision_requirements.values())
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO decision_requirements_versions \
+                 (drg_key, drg_id, name, version, resource_name, xml) \
+                 VALUES (?1, ?2, ?3, ?4, '', ?5)",
+                params![
+                    dep.key as i64,
+                    dep.drg.id,
+                    dep.drg.name,
+                    dep.version,
+                    dep.drg.xml
+                ],
+            )?;
+        }
+        for dep in state
+            .decision_versions
+            .values()
+            .chain(state.decisions.values())
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO decision_definition_versions \
+                 (decision_key, decision_id, name, version, decision_requirements_key) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    dep.key as i64,
+                    dep.decision_id,
+                    dep.decision_name,
+                    dep.version,
+                    dep.decision_requirements_key as i64
+                ],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM meta WHERE k = ?1",
+            params![DEFINITION_VERSIONS_BACKFILL_KEY],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Backfills `event_waits` (and, independently, `message_start_subscriptions`)
@@ -10846,13 +10921,14 @@ mod definition_xml_tests {
         assert_eq!(drgs[0].drg_key, 10);
     }
 
-    /// #1954 upgrade boundary: migrating a pre-v28 store flags a full reseed
-    /// from the engine snapshot (the only source of an older retained DRG
-    /// version), and the reseed's own schema rebuild clears the flag.
+    /// #1954 upgrade boundary: migrating a pre-v28 store flags an additive
+    /// version backfill from the engine snapshot (the only source of an older
+    /// retained DRG version); the backfill clears the flag, and so does a
+    /// reseed's schema rebuild.
     #[test]
-    fn migrating_across_decision_versions_flags_a_full_reseed() {
+    fn migrating_across_decision_versions_flags_a_version_backfill() {
         let store = ReadStore::open(None).unwrap();
-        assert!(!store.full_reseed_pending().unwrap());
+        assert!(!store.definition_versions_backfill_pending().unwrap());
         {
             let conn = store.conn.lock().unwrap();
             conn.execute(
@@ -10862,15 +10938,28 @@ mod definition_xml_tests {
             .unwrap();
             ReadStore::ensure_schema_on(&conn).unwrap();
         }
-        assert!(store.full_reseed_pending().unwrap());
+        assert!(store.definition_versions_backfill_pending().unwrap());
+        let state = nanobpmn_engine_core::State::default();
+        assert!(store.backfill_retained_definition_versions(&state).unwrap());
+        assert!(!store.definition_versions_backfill_pending().unwrap());
+        assert!(!store.backfill_retained_definition_versions(&state).unwrap());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::DECISION_VERSIONS_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
         store.reset_for_reseed().unwrap();
-        assert!(!store.full_reseed_pending().unwrap());
+        assert!(!store.definition_versions_backfill_pending().unwrap());
         // A store already at the current version is never flagged.
         {
             let conn = store.conn.lock().unwrap();
             ReadStore::ensure_schema_on(&conn).unwrap();
         }
-        assert!(!store.full_reseed_pending().unwrap());
+        assert!(!store.definition_versions_backfill_pending().unwrap());
     }
 
     #[test]
