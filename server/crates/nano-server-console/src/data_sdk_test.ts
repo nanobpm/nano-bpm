@@ -22,6 +22,8 @@ import {
   resolveEnvTemplate,
   resolveSource,
   SQLITE_BUSY_TIMEOUT_MS,
+  confinedSqlitePath,
+  sqlCodeOnly,
   sqlitePath,
 } from "./data_sdk.ts";
 
@@ -73,6 +75,60 @@ test("sqlitePath refuses paths outside the project", () => {
       threw = true;
     }
     assertEquals(threw, true, `${url} must be refused`);
+  }
+});
+
+// Issue #2299: a symlinked directory or database file must not let a
+// datasource escape the project, whether or not the database exists yet.
+test("confinedSqlitePath refuses symlink escapes", async () => {
+  const { symlinkSync } = await import("node:fs");
+  const root = await makeTempDir();
+  const outside = await makeTempDir();
+  try {
+    await writeTextFile(`${outside}/ext.db`, "");
+    symlinkSync(outside, `${root}/db`);
+    symlinkSync(`${outside}/ext.db`, `${root}/app.db`);
+    for (const url of ["file:./db/new.db", "file:./db/ext.db", "file:./app.db", "file:./db"]) {
+      let threw = false;
+      try {
+        confinedSqlitePath(url, root);
+      } catch {
+        threw = true;
+      }
+      assertEquals(threw, true, `${url} must be refused`);
+    }
+    // In-project paths (existing dir or not yet created) still resolve.
+    assertEquals(confinedSqlitePath("file:./data.db", root), `${root}/data.db`);
+    assertEquals(confinedSqlitePath("file:./sub/x.db", root), `${root}/sub/x.db`);
+    assertEquals(confinedSqlitePath(":memory:", root), ":memory:");
+  } finally {
+    await remove(root);
+    await remove(outside);
+  }
+});
+
+// Issue #2299: the lexical fallback guard (Node without setAuthorizer) must
+// ignore keywords inside literals and comments, but still see real ones.
+test("sqlCodeOnly blanks literals and comments only", () => {
+  const forbidden = /\b(attach|detach|load_extension)\b|\bvacuum\b[\s\S]*\binto\b/i;
+  for (const ok of [
+    "SELECT 'attach' AS message",
+    "SELECT 1 /* detach */",
+    "SELECT 1 -- vacuum into\n",
+    `SELECT "attach" FROM t`,
+    "SELECT 'it''s attach'",
+    "INSERT INTO t VALUES ('load_extension')",
+  ]) {
+    assertEquals(forbidden.test(sqlCodeOnly(ok)), false, ok);
+  }
+  for (const bad of [
+    "ATTACH DATABASE 'x.db' AS x",
+    "/* c */ DETACH x",
+    "SELECT 'a'; attach 'b' as c",
+    "VACUUM INTO 'x.db'",
+    "SELECT load_extension('x')",
+  ]) {
+    assertEquals(forbidden.test(sqlCodeOnly(bad)), true, bad);
   }
 });
 

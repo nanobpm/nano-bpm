@@ -333,8 +333,44 @@ export function sqlitePath(url: string, root: string): string {
   return `${root}/${p}`;
 }
 
+/// [`sqlitePath`] plus symlink containment (issue #2299): the lexical checks
+/// cannot see that `db/` (or `app.db` itself) is a symlink to a directory or
+/// file elsewhere on the host. Resolve the deepest existing ancestor of the
+/// database file — the file itself when it exists, else the dir SQLite would
+/// create it in — and require it to stay under the resolved project root.
+export function confinedSqlitePath(url: string, root: string): string {
+  const p = sqlitePath(url, root);
+  if (p === ":memory:") return p;
+  const realRoot = realpathSync(root);
+  let probe = p;
+  for (;;) {
+    let exists = true;
+    try {
+      lstatSync(probe);
+    } catch {
+      exists = false;
+    }
+    if (exists) {
+      const real = realpathSync(probe);
+      if (real !== realRoot && !real.startsWith(realRoot + pathSep)) {
+        throw new Error(
+          `sqlite datasource url "${url}" resolves outside the project directory`,
+        );
+      }
+      return p;
+    }
+    const parent = dirname(probe);
+    if (parent === probe) {
+      throw new Error(`sqlite datasource url "${url}" has no resolvable directory`);
+    }
+    probe = parent;
+  }
+}
+
 // --- SQLite driver (core) --------------------------------------------------
 
+import { lstatSync, realpathSync } from "node:fs";
+import { dirname, sep as pathSep } from "node:path";
 import * as nodeSqlite from "node:sqlite";
 import { DatabaseSync } from "node:sqlite";
 
@@ -343,6 +379,51 @@ import { DatabaseSync } from "node:sqlite";
 /// and loading native code (`load_extension`). Used as a lexical guard only on
 /// Node builds whose `node:sqlite` lacks `setAuthorizer` (< 24.10).
 const FORBIDDEN_SQL = /\b(attach|detach|load_extension)\b|\bvacuum\b[\s\S]*\binto\b/i;
+
+/// The executable part of `sql`: string literals, quoted identifiers and
+/// comments blanked out (replaced by a space), so the lexical fallback guard
+/// matches only keywords SQLite would execute — `SELECT 'attach'` or
+/// `/* detach */` stay usable. An unterminated quote or comment swallows the
+/// rest, which SQLite rejects anyway.
+export function sqlCodeOnly(sql: string): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const c = sql[i];
+    if (c === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i);
+      i = nl < 0 ? sql.length : nl;
+      out += " ";
+    } else if (c === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end < 0 ? sql.length : end + 2;
+      out += " ";
+    } else if (c === "'" || c === '"' || c === "`" || c === "[") {
+      const close = c === "[" ? "]" : c;
+      let j = i + 1;
+      for (;;) {
+        const k = sql.indexOf(close, j);
+        if (k < 0) {
+          j = sql.length;
+          break;
+        }
+        // A doubled quote is an escaped quote inside the token.
+        if (close !== "]" && sql[k + 1] === close) {
+          j = k + 2;
+          continue;
+        }
+        j = k + 1;
+        break;
+      }
+      i = j;
+      out += " ";
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
 
 /// Deny the [`FORBIDDEN_SQL`] capabilities on `db`: through SQLite's
 /// authorizer where available (it sees every statement, whatever the
@@ -372,7 +453,7 @@ function lockDown(db: DatabaseSync): (sql: string) => void {
     return () => {};
   }
   return (sql: string) => {
-    if (FORBIDDEN_SQL.test(sql)) {
+    if (FORBIDDEN_SQL.test(sqlCodeOnly(sql))) {
       throw new Error("not authorized: ATTACH, DETACH, VACUUM INTO and load_extension are disabled");
     }
   };
@@ -646,7 +727,7 @@ export async function openDataSource(
 
   let ds: DataSource;
   if (resolved.driver === "sqlite") {
-    ds = new SqliteDataSource(sqlitePath(resolved.url, root), () => CACHE.delete(key));
+    ds = new SqliteDataSource(confinedSqlitePath(resolved.url, root), () => CACHE.delete(key));
   } else {
     throw new Error(
       `datasource driver "${resolved.driver}" is not bundled; install a nano-ide-data-${resolved.driver} pack (ADR 0024 §3)`,

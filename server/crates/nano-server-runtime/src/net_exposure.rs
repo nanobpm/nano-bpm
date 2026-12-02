@@ -101,6 +101,20 @@ pub fn resolve_console_remote(env: Option<&str>) -> bool {
     )
 }
 
+/// Whether a gateway bound to `listen_ip` also needs an IPv4-loopback
+/// companion listener on the same port. The server's own internal clients
+/// (spawned workers, trigger drivers, the console proxies) dial
+/// `127.0.0.1:<port>`; a bind to `::1` or to one specific interface address
+/// does not accept that, so those clients would silently fail to connect.
+/// The wildcards already cover IPv4 loopback (`::` is dual-stack on the
+/// supported platforms). Loopback-only, so it never widens exposure.
+pub fn needs_loopback_companion(listen_ip: IpAddr) -> bool {
+    match listen_ip {
+        IpAddr::V4(v4) => !(v4.is_unspecified() || v4 == std::net::Ipv4Addr::LOCALHOST),
+        IpAddr::V6(v6) => !v6.is_unspecified(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +175,15 @@ mod tests {
         assert!(!resolve_console_remote(Some("off")));
         assert!(resolve_console_remote(Some("on")));
         assert!(resolve_console_remote(Some("TRUE")));
+    }
+
+    #[test]
+    fn loopback_companion_only_when_v4_loopback_is_unreachable() {
+        for ip in ["127.0.0.1", "0.0.0.0", "::"] {
+            assert!(!needs_loopback_companion(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["::1", "10.1.2.3", "192.168.0.7", "fe80::1"] {
+            assert!(needs_loopback_companion(ip.parse().unwrap()), "{ip}");
+        }
     }
 }

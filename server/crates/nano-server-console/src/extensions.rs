@@ -1260,13 +1260,13 @@ pub fn template_source(template_id: &str) -> Option<(ExtManifest, PathBuf)> {
         };
         if m.kind == ExtKind::Example && m.id == template_id {
             let dir = base.join(m.app_dir.clone().unwrap_or_else(|| "app".into()));
-            if dir.is_dir() {
+            if template_dir_ok(&base, &dir) {
                 return Some((m, dir));
             }
         }
         if m.templates.iter().any(|t| t.id == template_id) {
             let dir = base.join("templates").join(template_id);
-            if dir.is_dir() {
+            if template_dir_ok(&base, &dir) {
                 return Some((m, dir));
             }
         }
@@ -1285,17 +1285,28 @@ pub fn template_dir_in_root(root: &Path, template_id: &str) -> Option<PathBuf> {
     let m: ExtManifest = serde_json::from_str(&txt).ok()?;
     if m.kind == ExtKind::Example && m.id == template_id {
         let dir = root.join(m.app_dir.clone().unwrap_or_else(|| "app".into()));
-        if dir.is_dir() {
+        if template_dir_ok(root, &dir) {
             return Some(dir);
         }
     }
     if m.templates.iter().any(|t| t.id == template_id) {
         let dir = root.join("templates").join(template_id);
-        if dir.is_dir() {
+        if template_dir_ok(root, &dir) {
             return Some(dir);
         }
     }
     None
+}
+
+/// A resolved template dir is usable only when it is a directory that stays
+/// inside its pack root once symlinks are resolved (issue #2299): a pack must
+/// not point `templates/<id>` (or a parent, or `appDir`) at a host directory
+/// and have it copied into the project.
+fn template_dir_ok(pack_root: &Path, dir: &Path) -> bool {
+    let (Ok(root), Ok(real)) = (pack_root.canonicalize(), dir.canonicalize()) else {
+        return false;
+    };
+    real.is_dir() && real.starts_with(&root)
 }
 
 /// Recursively copy a pack template dir into a project dir.
@@ -2924,6 +2935,57 @@ mod tests {
         assert!(std::fs::symlink_metadata(dst.join("etc")).is_err());
         let _ = std::fs::remove_dir_all(&root);
     }
+    /// Issue #2299: a pack whose template dir, a parent of it (`templates`),
+    /// or an example `appDir` is a symlink out of the pack root resolves to no
+    /// template, so nothing outside the pack is ever copied.
+    #[cfg(unix)]
+    #[test]
+    fn template_dir_refuses_symlinks_out_of_the_pack() {
+        let tmp = std::env::temp_dir().join(format!("nano-ext-tplsym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        let manifest =
+            r#"{"id":"p","kind":"app","displayName":"P","templates":[{"id":"demo","label":"D"}]}"#;
+
+        // 1. templates/demo -> outside
+        let a = tmp.join("a");
+        std::fs::create_dir_all(a.join("templates")).unwrap();
+        std::fs::write(a.join(manifest_name()), manifest).unwrap();
+        std::os::unix::fs::symlink(&outside, a.join("templates/demo")).unwrap();
+        assert_eq!(template_dir_in_root(&a, "demo"), None);
+
+        // 2. templates -> dir outside that holds demo/
+        let b = tmp.join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(outside.join("demo")).unwrap();
+        std::fs::write(b.join(manifest_name()), manifest).unwrap();
+        std::os::unix::fs::symlink(&outside, b.join("templates")).unwrap();
+        assert_eq!(template_dir_in_root(&b, "demo"), None);
+
+        // 3. example appDir -> outside
+        let c = tmp.join("c");
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(
+            c.join(manifest_name()),
+            r#"{"id":"ex","kind":"example","displayName":"E","appDir":"app"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, c.join("app")).unwrap();
+        assert_eq!(template_dir_in_root(&c, "ex"), None);
+
+        // A real in-pack template still resolves.
+        let d = tmp.join("d");
+        std::fs::create_dir_all(d.join("templates/demo")).unwrap();
+        std::fs::write(d.join(manifest_name()), manifest).unwrap();
+        assert_eq!(
+            template_dir_in_root(&d, "demo"),
+            Some(d.join("templates/demo"))
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn install_deps_defaults_false_and_round_trips() {
         // A manifest written before `installDeps` existed must keep parsing and

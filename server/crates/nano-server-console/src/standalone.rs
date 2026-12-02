@@ -410,7 +410,8 @@ pub fn router(cluster: Arc<RemoteCluster>) -> Router {
 pub async fn run(peers: Vec<String>) {
     let cluster = Arc::new(RemoteCluster::new(peers));
     let peer_list = cluster.seeds.join(", ");
-    let app = router(cluster);
+    // Same local-operator boundary as the gateway console (issue #2299).
+    let app = crate::local_operator::apply_console_access_policy(router(cluster));
 
     let port: u16 = std::env::var("PORT")
         .ok()
@@ -456,7 +457,12 @@ pub async fn run(peers: Vec<String>) {
                   process's terminal task, so an unexpected serve error is fatal"
     )]
     {
-        axum::serve(listener, app).await.expect("server error");
+        axum::serve(
+            nano_server_net::NoDelayListener(listener),
+            app.into_make_service_with_connect_info::<nano_server_net::PeerAddr>(),
+        )
+        .await
+        .expect("server error");
     }
 }
 

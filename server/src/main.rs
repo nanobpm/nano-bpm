@@ -34650,17 +34650,7 @@ async fn main() {
             // `/console/api/**` surface (except the webhook ingress, which has
             // its own secret), so every current and future route is covered.
             // Outermost, so a remote peer learns nothing from inner guards.
-            if nano_server_runtime::net_exposure::resolve_console_remote(
-                std::env::var(nano_server_runtime::net_exposure::CONSOLE_REMOTE_ENV)
-                    .ok()
-                    .as_deref(),
-            ) {
-                tracing::warn!("NANOBPM_CONSOLE_REMOTE=on: the console API accepts remote peers");
-            } else {
-                console = console.layer(axum::middleware::from_fn(
-                    nano_server_console::local_operator::local_operator_guard,
-                ));
-            }
+            console = nano_server_console::local_operator::apply_console_access_policy(console);
             app = app.merge(console);
         }
     }
@@ -35540,6 +35530,34 @@ async fn main() {
         }
         println!();
         let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+
+    // Internal clients (workers, trigger drivers, the console proxies) dial
+    // `127.0.0.1:<port>`. When the operator bound `::1` or one specific
+    // interface, keep that reachable with a loopback-only companion listener
+    // on the same port (issue #2299) rather than stranding them.
+    if nano_server_runtime::net_exposure::needs_loopback_companion(listen_ip) {
+        let loopback = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), local_port);
+        match tokio::net::TcpListener::bind(loopback).await {
+            Ok(companion) => {
+                let companion_app = app.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(
+                        NoDelayListener(companion),
+                        companion_app.into_make_service_with_connect_info::<PeerAddr>(),
+                    )
+                    .await
+                    {
+                        tracing::error!("loopback companion listener {loopback} failed: {e}");
+                    }
+                });
+                tracing::info!("internal clients reach the gateway on {loopback}");
+            }
+            Err(e) => tracing::warn!(
+                "could not bind loopback companion {loopback} ({e}); workers and \
+                 trigger drivers dial 127.0.0.1 and will not reach this gateway"
+            ),
+        }
     }
 
     #[allow(

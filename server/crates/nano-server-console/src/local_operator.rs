@@ -78,6 +78,38 @@ pub async fn local_operator_guard(
     next.run(req).await
 }
 
+/// Applies the console access policy to a router serving `/console/api/**`:
+/// the [`local_operator_guard`] layer unless `NANOBPM_CONSOLE_REMOTE` opts in
+/// to remote peers. The **single** place every console-serving entry point
+/// (the gateway in `main.rs`, the standalone console) installs the boundary,
+/// so the two cannot drift (issue #2299). The router must be served with
+/// `ConnectInfo<PeerAddr>`, else the guard fails closed.
+pub fn apply_console_access_policy<S>(router: axum::Router<S>) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let remote = nano_server_runtime::net_exposure::resolve_console_remote(
+        std::env::var(nano_server_runtime::net_exposure::CONSOLE_REMOTE_ENV)
+            .ok()
+            .as_deref(),
+    );
+    with_console_access_policy(router, remote)
+}
+
+/// [`apply_console_access_policy`] with the opt-in passed explicitly (the
+/// testable core).
+pub fn with_console_access_policy<S>(router: axum::Router<S>, remote: bool) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    if remote {
+        tracing::warn!("NANOBPM_CONSOLE_REMOTE=on: the console API accepts remote peers");
+        router
+    } else {
+        router.layer(axum::middleware::from_fn(local_operator_guard))
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Self-target detection for the proxies
 // ---------------------------------------------------------------------------
@@ -218,9 +250,9 @@ mod tests {
     }
 
     async fn status(path: &str, method: Method, peer: &str, origin: Option<&str>) -> StatusCode {
-        let app = Router::new()
-            .fallback(|| async { StatusCode::OK })
-            .layer(axum::middleware::from_fn(local_operator_guard));
+        // Through the same policy function the production entry points call.
+        let app =
+            with_console_access_policy(Router::new().fallback(|| async { StatusCode::OK }), false);
         let mut req = Request::builder()
             .method(method)
             .uri(path)
@@ -283,6 +315,63 @@ mod tests {
                     "{method} {path}: foreign Origin must be refused"
                 );
             }
+        }
+    }
+
+    /// Wiring guard: every entry point that serves the console API installs
+    /// the boundary through [`apply_console_access_policy`], and serves with
+    /// `ConnectInfo<PeerAddr>` so the guard can see the peer. A refactor that
+    /// drops either turns this red instead of silently exposing the API.
+    #[test]
+    fn every_console_entry_point_installs_the_policy() {
+        for (name, src) in [
+            ("main.rs", include_str!("../../../src/main.rs")),
+            ("standalone.rs", include_str!("standalone.rs")),
+        ] {
+            let code: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                code.contains("local_operator::apply_console_access_policy("),
+                "{name} serves the console without apply_console_access_policy"
+            );
+            assert!(
+                code.contains("into_make_service_with_connect_info::<"),
+                "{name} serves without ConnectInfo, so the guard fails closed"
+            );
+            assert!(
+                !code.contains("from_fn(local_operator_guard")
+                    && !code.contains("local_operator::local_operator_guard"),
+                "{name} wires the guard by hand instead of through the policy fn"
+            );
+        }
+    }
+
+    /// The standalone console's real router, behind the real policy, refuses
+    /// a remote peer on its cluster APIs and serves the local operator.
+    #[tokio::test]
+    async fn standalone_console_api_is_local_operator_only() {
+        for (peer, want) in [
+            ("10.1.2.3", StatusCode::FORBIDDEN),
+            ("127.0.0.1", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let app = with_console_access_policy(
+                crate::standalone::router(std::sync::Arc::new(
+                    crate::standalone::RemoteCluster::new(Vec::new()),
+                )),
+                false,
+            );
+            let mut req = Request::builder()
+                .uri("/console/api/projects")
+                .header(header::HOST, "localhost:8080")
+                .body(Body::empty())
+                .unwrap();
+            let addr: SocketAddr = format!("{peer}:40000").parse().unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(nano_server_net::PeerAddr(addr)));
+            assert_eq!(app.oneshot(req).await.unwrap().status(), want, "{peer}");
         }
     }
 

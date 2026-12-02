@@ -433,9 +433,14 @@ pub(crate) const WEBHOOK_AUTH_ENV_PREFIX: &str = "NANO_WEBHOOK_";
 const LOCAL_SECRETS_FILE: &str = ".nano/webhook-secrets.json";
 
 fn local_secrets_path(project: &str) -> Result<std::path::PathBuf, TriggerError> {
-    projects::project_dir(project)
-        .map(|d| d.join(LOCAL_SECRETS_FILE))
-        .ok_or_else(|| TriggerError::Manifest("invalid project name".to_string()))
+    // Through the containment helper (issue #2299): an imported project's
+    // `.nano` dir or the secrets file itself may be a symlink out of the
+    // project, which must not be read, rewritten or chmod-ed.
+    projects::safe_project_path(project, LOCAL_SECRETS_FILE).ok_or_else(|| {
+        TriggerError::Manifest(format!(
+            "invalid project name, or {LOCAL_SECRETS_FILE} resolves outside the project"
+        ))
+    })
 }
 
 fn read_local_secrets(project: &str) -> Result<serde_json::Map<String, Json>, TriggerError> {

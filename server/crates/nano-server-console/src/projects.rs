@@ -11607,6 +11607,12 @@ mod tests {
         assert!(safe_project_path("linkesc", "escape/new.txt").is_none());
         assert!(safe_project_path("linkesc", "escape").is_none());
         assert!(safe_project_path("linkesc", "file-link").is_none());
+        // The webhook secret store resolves through the same helper: a `.nano`
+        // dir symlinked out of the project is refused (triggers.rs).
+        std::fs::write(outside.join("webhook-secrets.json"), r#"{"t":"leaked"}"#).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".nano")).unwrap();
+        assert!(safe_project_path("linkesc", ".nano/webhook-secrets.json").is_none());
+        assert!(crate::triggers::local_webhook_secret("linkesc", "t").is_none());
         // Ordinary in-project paths (existing or not) still resolve.
         assert!(safe_project_path("linkesc", "main.ts").is_some());
         assert!(safe_project_path("linkesc", "src/new.ts").is_some());
