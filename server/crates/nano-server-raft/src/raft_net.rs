@@ -152,8 +152,9 @@ pub fn snapshot_chunk_bytes_for_cap(cap: usize) -> u64 {
         .clamp(1, OPENRAFT_DEFAULT_SNAPSHOT_CHUNK_BYTES)
 }
 
-/// Allowance for an entry's real AppendEntries JSON size over the batcher's
-/// `approx_bytes` estimate (string escaping, entry/log-id framing).
+/// Allowance for an entry's AppendEntries JSON size over the summed exact
+/// serialized sizes of its commands (the batcher measures each command's
+/// exact JSON length at admission): entry/log-id/batch framing.
 const ENTRY_JSON_EXPANSION: u64 = 2;
 
 /// Replication bounds derived from the decoded-RPC cap (#2302 review), so a
@@ -162,7 +163,7 @@ const ENTRY_JSON_EXPANSION: u64 = 2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReplicationBounds {
     /// The batcher stops coalescing once an entry reaches this many bytes (by
-    /// `approx_bytes`).
+    /// exact serialized command size).
     pub fill_bytes: u64,
     /// Largest single command admitted. The batcher overshoots `fill_bytes`
     /// by at most one command, so an entry stays under

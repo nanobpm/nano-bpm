@@ -3499,8 +3499,13 @@ fn replication_bounds() -> crate::raft_net::ReplicationBounds {
 /// Admits `s` into the batch unless it alone exceeds `limit`: such a
 /// command could never replicate under the RPC cap, so it is rejected to its
 /// caller rather than appended (#2302 review). Returns its size if admitted.
+///
+/// The size is the command's EXACT serialized JSON length (never less than
+/// `approx_bytes`): `approx_bytes` ignores some variants' payloads (deploys
+/// carry whole models) and undercounts JSON escaping, so an estimate-based
+/// guard would admit commands that make undecodable AppendEntries.
 fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u64 {
-    let bytes = s.item.approx_bytes();
+    let bytes = submission_bytes(&s.item);
     if bytes > limit {
         let _ = s.resp.send(Err(ProposeError::Other(format!(
             "command of ~{bytes} bytes exceeds the replicated command limit of {limit} bytes \
@@ -3510,6 +3515,12 @@ fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u6
     }
     subs.push(s);
     bytes
+}
+
+/// Sound size of one replicated command for entry accounting: its exact
+/// serialized length, floored by the `approx_bytes` estimate.
+fn submission_bytes(item: &ReplicatedCommand) -> u64 {
+    serialized_len(item).max(item.approx_bytes())
 }
 
 /// One queued command awaiting placement into a batched Raft entry, plus the
@@ -5600,7 +5611,7 @@ mod tests {
             },
             0,
         );
-        let size = cmd.approx_bytes();
+        let size = submission_bytes(&cmd);
         let mut subs = Vec::new();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         let added = admit_submission(
@@ -5627,6 +5638,57 @@ mod tests {
             size
         );
         assert_eq!(subs.len(), 1);
+    }
+
+    /// #2302 adversarial review: admission measures the exact serialized size,
+    /// so commands whose `approx_bytes` undercounts the wire — a deploy (counted
+    /// as a flat base) and control-character strings (escaped 6x) — are
+    /// rejected under a limit their estimate would pass.
+    #[test]
+    fn admit_submission_uses_exact_serialized_size() {
+        let big_deploy = ReplicatedCommand::new(
+            Command::DeployProcess(
+                ProcessBuilder::new("p".repeat(100_000))
+                    .start_event("s")
+                    .end_event("e")
+                    .connect("s", "e")
+                    .build()
+                    .unwrap(),
+            ),
+            0,
+        );
+        let escaped = ReplicatedCommand::new(
+            Command::DeployProcess(
+                ProcessBuilder::new("\u{1}".repeat(10_000))
+                    .start_event("s")
+                    .end_event("e")
+                    .connect("s", "e")
+                    .build()
+                    .unwrap(),
+            ),
+            0,
+        );
+        for cmd in [big_deploy, escaped] {
+            let exact = serialized_len(&cmd);
+            assert!(exact > cmd.approx_bytes() * 2, "estimate undercounts");
+            assert_eq!(submission_bytes(&cmd), exact);
+            let mut subs = Vec::new();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let limit = exact - 1;
+            assert_eq!(
+                admit_submission(
+                    Submission {
+                        item: cmd,
+                        resp: tx
+                    },
+                    limit,
+                    &mut subs
+                ),
+                0
+            );
+            assert!(subs.is_empty());
+            assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
+        }
     }
 
     fn deploy_command() -> Command {
