@@ -2499,28 +2499,43 @@ fn archive_line_for_instance(conn: &Connection, key: i64) -> rusqlite::Result<St
 /// Streams the full records of `keys` to `hook` in sub-batches of at most
 /// `max_bytes` NDJSON bytes (a single oversized record goes alone), so memory
 /// is bounded by the cap rather than by the batch size.
+///
+/// Each sub-batch is captured in its own short read transaction that is
+/// **closed before** `hook` runs (#1781): archive I/O (gzip + fsync on a
+/// possibly slow or stalled mount) must never hold a read snapshot open, or it
+/// would pin the WAL and stop checkpoints reclaiming frames while projection
+/// keeps writing. Records in different sub-batches may come from different
+/// snapshots; phase 2's per-record digest check is what guarantees deletes
+/// match what was archived.
 #[cfg(feature = "native")]
 fn stream_archive_records(
-    conn: &Connection,
+    conn: &mut Connection,
     keys: &[i64],
     max_bytes: usize,
     hook: ArchiveHook<'_, '_>,
 ) -> Result<Vec<u64>, PruneError> {
-    let mut buf: Vec<String> = Vec::new();
-    let mut buf_bytes = 0usize;
     let mut digests = Vec::with_capacity(keys.len());
-    for &key in keys {
-        let line = archive_line_for_instance(conn, key)?;
-        digests.push(archive_line_digest(&line));
-        if !buf.is_empty() && buf_bytes.saturating_add(line.len() + 1) > max_bytes {
-            hook(&buf).map_err(PruneError::Archive)?;
-            buf.clear();
-            buf_bytes = 0;
+    let mut next = 0usize;
+    while next < keys.len() {
+        let mut buf: Vec<String> = Vec::new();
+        let mut buf_bytes = 0usize;
+        {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+            while let Some(&key) = keys.get(next) {
+                let line = archive_line_for_instance(&tx, key)?;
+                let len = line.len().saturating_add(1);
+                if !buf.is_empty() && buf_bytes.saturating_add(len) > max_bytes {
+                    // Not consumed: re-read at the start of the next capture.
+                    break;
+                }
+                digests.push(archive_line_digest(&line));
+                buf_bytes = buf_bytes.saturating_add(len);
+                buf.push(line);
+                next += 1;
+            }
+            tx.commit()?;
         }
-        buf_bytes = buf_bytes.saturating_add(line.len() + 1);
-        buf.push(line);
-    }
-    if !buf.is_empty() {
+        // The capture transaction is closed here: no snapshot spans the hook.
         hook(&buf).map_err(PruneError::Archive)?;
     }
     Ok(digests)
@@ -2698,23 +2713,19 @@ fn prune_oldest_terminal(
         return Ok(summary);
     };
     // Phase 1 — archive, WITHOUT the write lock (#1781): the archive's gzip +
-    // fsync I/O must never stall the projection. A read transaction gives a
-    // consistent snapshot of the batch. Terminal instances are NOT immutable
+    // fsync I/O must never stall the projection, and each capture's read
+    // transaction closes before archive I/O so it never pins the WAL. Terminal instances are NOT immutable
     // (e.g. `SetVariables` still projects onto them), so phase 1 also records a
     // digest of each archived record for phase 2 to revalidate.
-    let (keys, digests): (Vec<i64>, Vec<u64>) = {
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
-        let keys = {
-            let mut stmt = tx.prepare(&select)?;
-            let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
-            rows.collect::<rusqlite::Result<Vec<i64>>>()?
-        };
-        if keys.is_empty() {
-            return Ok(EvictionSummary::default());
-        }
-        let digests = stream_archive_records(&tx, &keys, archive_max_bytes, hook)?;
-        (keys, digests)
+    let keys: Vec<i64> = {
+        let mut stmt = conn.prepare(&select)?;
+        let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
     };
+    if keys.is_empty() {
+        return Ok(EvictionSummary::default());
+    }
+    let digests = stream_archive_records(conn, &keys, archive_max_bytes, hook)?;
     // Phase 2 — delete under the write lock, only keys still present, terminal
     // AND whose current record is byte-identical to what phase 1 archived. A key
     // evicted meanwhile is skipped (the archive may then hold a duplicate, which
@@ -13045,6 +13056,52 @@ mod definition_xml_tests {
         }
         assert_eq!(lock_free_during_hook, Some(true));
         assert!(store.process_instance(1).is_none());
+    }
+
+    #[test]
+    fn archive_io_holds_no_read_snapshot_so_checkpoints_reclaim_the_wal() {
+        // #1781: a slow/stalled archive hook must not pin the WAL. While every
+        // hook call runs, a concurrent writer projects and a TRUNCATE
+        // checkpoint must complete (busy = 0), which is impossible while the
+        // pruner holds a read transaction open.
+        let path = std::env::temp_dir().join(format!(
+            "rm-1781-walpin-{}-{:?}.sqlite",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = ReadStore::open(Some(&path)).unwrap();
+        for k in 1..=3u64 {
+            seed_terminal_with_children(&store, k);
+        }
+        let mut busy: Vec<i64> = Vec::new();
+        {
+            let writer = rusqlite::Connection::open(&path).unwrap();
+            let mut hook = |_: &[String]| -> std::io::Result<()> {
+                writer
+                    .execute(
+                        "UPDATE variables SET value = value WHERE instance_key = 99",
+                        [],
+                    )
+                    .unwrap();
+                let b: i64 = writer
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                    .unwrap();
+                busy.push(b);
+                Ok(())
+            };
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            // Cap 1 forces one hook call per record: every call is checked.
+            let s =
+                super::prune_oldest_terminal(&mut conn, 10, Some(&mut hook), &store.write_lock, 1)
+                    .unwrap();
+            assert_eq!(s.count, 3);
+        }
+        assert_eq!(busy, vec![0, 0, 0], "a read snapshot spanned archive I/O");
+        drop(store);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
     }
 
     #[test]

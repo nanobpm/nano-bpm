@@ -292,17 +292,38 @@ fn acquire_writer_lock(dir: &Path, partition: u64) -> io::Result<File> {
 /// Truncates a torn final line (a crash mid-append leaves no trailing `\n`)
 /// so the next manifest entry starts on its own line and every line parses.
 fn repair_manifest_tail(path: &Path) -> io::Result<()> {
-    let bytes = match std::fs::read(path) {
-        Ok(b) => b,
+    use std::io::{Read, Seek, SeekFrom};
+    // The manifest never rotates, so never load it whole: scan backward from
+    // EOF in bounded chunks for the last newline (#1781).
+    const CHUNK: u64 = 8 * 1024;
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    if bytes.is_empty() || bytes.ends_with(b"\n") {
+    let len = file.metadata()?.len();
+    let mut end = len;
+    let mut buf = vec![0u8; CHUNK as usize];
+    let keep = loop {
+        if end == 0 {
+            break 0;
+        }
+        let start = end.saturating_sub(CHUNK);
+        let n = (end - start) as usize;
+        let chunk = buf
+            .get_mut(..n)
+            .ok_or_else(|| io::Error::other("chunk bound"))?;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(chunk)?;
+        if let Some(i) = chunk.iter().rposition(|&b| b == b'\n') {
+            break start + i as u64 + 1;
+        }
+        end = start;
+    };
+    if keep == len {
         return Ok(());
     }
-    let keep = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
-    let file = OpenOptions::new().write(true).open(path)?;
-    file.set_len(keep as u64)?;
+    file.set_len(keep)?;
     file.sync_all()
 }
 
@@ -920,6 +941,29 @@ mod tests {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success(), "{stdout}");
         assert!(stdout.contains("1 passed"), "{stdout}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn manifest_tail_repair_scans_backward_across_chunks() {
+        // #1781: the repair seeks from EOF in bounded chunks; cover a clean
+        // tail, a torn tail longer than one chunk, and no newline at all.
+        let dir = tmp("tailscan");
+        let p = dir.join("m.ndjson");
+        let line = format!("{}\n", "x".repeat(100));
+        let body = line.repeat(300); // > 8 KiB
+        let cases: [(String, u64); 4] = [
+            (body.clone(), body.len() as u64),
+            (format!("{body}{}", "t".repeat(20_000)), body.len() as u64),
+            ("t".repeat(20_000), 0),
+            (String::new(), 0),
+        ];
+        for (content, want) in cases {
+            std::fs::write(&p, &content).unwrap();
+            repair_manifest_tail(&p).unwrap();
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), want);
+        }
+        repair_manifest_tail(&dir.join("absent")).unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
