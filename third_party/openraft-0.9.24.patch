@@ -1,0 +1,833 @@
+diff -ruN third_party/openraft-0.9.24/src/config/config.rs third_party/openraft-0.9.24/src/config/config.rs
+--- third_party/openraft-0.9.24/src/config/config.rs
++++ third_party/openraft-0.9.24/src/config/config.rs
+@@ -3,6 +3,8 @@
+ use std::ops::Deref;
+ use std::str::FromStr;
+ use std::sync::atomic::AtomicBool;
++use std::sync::atomic::AtomicU64;
++use std::sync::atomic::Ordering;
+ use std::time::Duration;
+ 
+ use anyerror::AnyError;
+@@ -41,6 +43,13 @@
+     where NID: NodeId {
+         match self {
+             SnapshotPolicy::LogsSinceLast(threshold) => {
++                // Apply the process-global recovery multiplier so a returning owner
++                // (or failover incumbent) reclaiming its co-hosted partitions builds
++                // snapshots less often while its state machine is large and the
++                // shared disk is already saturated by catch-up fsyncs. 1.0x
++                // (permille 1000) in steady state, so the cadence is unchanged then.
++                let mult = SNAPSHOT_LOGS_MULTIPLIER_PERMILLE.load(Ordering::Relaxed).max(1000);
++                let threshold = threshold.saturating_mul(mult) / 1000;
+                 state.committed().next_index() >= state.snapshot_last_log_id().next_index() + threshold
+             }
+             SnapshotPolicy::Never => false,
+@@ -48,6 +57,24 @@
+     }
+ }
+ 
++/// Process-global multiplier (in permille; 1000 = 1.0x) applied to every
++/// [`SnapshotPolicy::LogsSinceLast`] threshold at evaluation time.
++///
++/// Kept here rather than in [`Config`] because a `Config` is immutable for the life
++/// of a Raft instance, but the recovery window it targets is dynamic and node-wide:
++/// the host application raises this while a node is a returning owner / failover
++/// incumbent (so co-hosted partitions snapshot rarely while their state machines are
++/// large and the one shared disk is saturated by reclaim fsyncs), then resets it to
++/// 1000. Clamped to a floor of 1000 so it can only ever *stretch* the cadence, never
++/// snapshot more aggressively than the configured threshold.
++pub static SNAPSHOT_LOGS_MULTIPLIER_PERMILLE: AtomicU64 = AtomicU64::new(1000);
++
++/// Set the process-global snapshot-logs multiplier (see
++/// [`SNAPSHOT_LOGS_MULTIPLIER_PERMILLE`]). Values below 1000 are clamped up to 1000.
++pub fn set_snapshot_logs_multiplier_permille(permille: u64) {
++    SNAPSHOT_LOGS_MULTIPLIER_PERMILLE.store(permille.max(1000), Ordering::Relaxed);
++}
++
+ /// Parse number with unit such as 5.3 KB
+ fn parse_bytes_with_unit(src: &str) -> Result<u64, ConfigError> {
+     let res = byte_unit::Byte::from_str(src).map_err(|e| ConfigError::InvalidNumber {
+@@ -128,6 +155,19 @@
+     #[clap(long, default_value = "50")]
+     pub heartbeat_interval: u64,
+ 
++    /// The RPC timeout (milliseconds) for a single AppendEntries call.
++    ///
++    /// Upstream openraft hard-codes this to `heartbeat_interval`, which couples
++    /// the heartbeat CADENCE to the per-RPC DEADLINE: a follower that is alive
++    /// but momentarily busy (e.g. leading its own partitions + applying a large
++    /// catch-up while it rejoins under load) cannot ack within one heartbeat, so
++    /// every AppendEntries is aborted and re-sent — a retry storm that burns
++    /// leader CPU and makes cluster throughput oscillate. Decoupling lets a
++    /// deployment keep fast heartbeats (quick failover) while giving each RPC a
++    /// longer deadline.
++    #[clap(long, default_value = "1000")]
++    pub append_entries_timeout: u64,
++
+     /// The timeout for sending then installing the last snapshot segment,
+     /// in millisecond. It is also used as the timeout for sending a non-last segment, if
+     /// `send_snapshot_timeout` is 0.
+@@ -180,6 +220,17 @@
+     #[clap(long, default_value = "1000")]
+     pub max_in_snapshot_log_to_keep: u64,
+ 
++    /// Extra already-in-snapshot logs to retain while a replication target lags.
++    ///
++    /// When a follower/learner is behind the snapshot point, retain up to this many
++    /// additional already-snapshotted entries (below the `max_in_snapshot_log_to_keep`
++    /// purge point) so the lagging target can catch up by streaming the retained log
++    /// tail instead of installing a full snapshot. Bounded, so a stuck or dead target
++    /// cannot pin the log without bound. `0` (default) disables it, preserving the
++    /// stock `max_in_snapshot_log_to_keep` purge behavior.
++    #[clap(long, default_value = "0")]
++    pub max_extra_log_to_keep_for_lagging: u64,
++
+     /// The minimal number of applied logs to purge in a batch.
+     #[clap(long, default_value = "1")]
+     pub purge_batch_size: u64,
+@@ -262,6 +313,12 @@
+         Duration::from_millis(self.install_snapshot_timeout)
+     }
+ 
++    /// Get the per-RPC AppendEntries timeout, decoupled from the heartbeat
++    /// cadence so a busy-but-alive follower is not guillotined at one heartbeat.
++    pub fn append_entries_timeout(&self) -> Duration {
++        Duration::from_millis(self.append_entries_timeout)
++    }
++
+     /// Get the timeout for sending a non-last snapshot segment.
+     #[deprecated(
+         since = "0.9.0",
+diff -ruN third_party/openraft-0.9.24/src/config/config_test.rs third_party/openraft-0.9.24/src/config/config_test.rs
+--- third_party/openraft-0.9.24/src/config/config_test.rs
++++ third_party/openraft-0.9.24/src/config/config_test.rs
+@@ -47,6 +47,26 @@
+ }
+ 
+ #[test]
++fn test_snapshot_logs_multiplier_clamps_to_floor() {
++    use super::config::set_snapshot_logs_multiplier_permille;
++    use super::config::SNAPSHOT_LOGS_MULTIPLIER_PERMILLE;
++    use std::sync::atomic::Ordering;
++
++    // Below the 1000 (1.0x) floor is clamped up: the recovery multiplier can only
++    // ever stretch the cadence, never snapshot more aggressively than configured.
++    set_snapshot_logs_multiplier_permille(500);
++    assert_eq!(1000, SNAPSHOT_LOGS_MULTIPLIER_PERMILLE.load(Ordering::Relaxed));
++
++    // A genuine stretch is stored verbatim.
++    set_snapshot_logs_multiplier_permille(4000);
++    assert_eq!(4000, SNAPSHOT_LOGS_MULTIPLIER_PERMILLE.load(Ordering::Relaxed));
++
++    // Restore the steady-state 1.0x so this test doesn't perturb others.
++    set_snapshot_logs_multiplier_permille(1000);
++    assert_eq!(1000, SNAPSHOT_LOGS_MULTIPLIER_PERMILLE.load(Ordering::Relaxed));
++}
++
++#[test]
+ fn test_build() -> anyhow::Result<()> {
+     let config = Config::build(&[
+         "foo",
+diff -ruN third_party/openraft-0.9.24/src/config/mod.rs third_party/openraft-0.9.24/src/config/mod.rs
+--- third_party/openraft-0.9.24/src/config/mod.rs
++++ third_party/openraft-0.9.24/src/config/mod.rs
+@@ -7,5 +7,6 @@
+ 
+ pub use config::Config;
+ pub(crate) use config::RuntimeConfig;
++pub use config::set_snapshot_logs_multiplier_permille;
+ pub use config::SnapshotPolicy;
+ pub use error::ConfigError;
+diff -ruN third_party/openraft-0.9.24/src/core/raft_core.rs third_party/openraft-0.9.24/src/core/raft_core.rs
+--- third_party/openraft-0.9.24/src/core/raft_core.rs
++++ third_party/openraft-0.9.24/src/core/raft_core.rs
+@@ -748,7 +748,19 @@
+             end
+         );
+ 
+-        if since == end {
++        // nanobpmn patch: guard `since >= end`, not just `since == end`.
++        //
++        // During a node's rejoin/snapshot-send race the leader can momentarily
++        // compute a degenerate apply window where `since > end` (committed
++        // briefly < last_applied). Upstream 0.9.24 only short-circuits the
++        // `since == end` case, then calls `get_log_entries(since..end)` on the
++        // inverted range. `check_range_matches_entries` treats it as empty and
++        // returns Ok, so the empty `entries` slice reaches the unconditional
++        // `entries[entries.len() - 1]` below and panics with a usize underflow,
++        // killing this partition's RaftCore. Treating `since >= end` as a no-op
++        // makes the degenerate window harmless (the next tick applies normally
++        // once `committed` catches up).
++        if since >= end {
+             return Ok(());
+         }
+ 
+diff -ruN third_party/openraft-0.9.24/src/engine/engine_config.rs third_party/openraft-0.9.24/src/engine/engine_config.rs
+--- third_party/openraft-0.9.24/src/engine/engine_config.rs
++++ third_party/openraft-0.9.24/src/engine/engine_config.rs
+@@ -19,6 +19,11 @@
+     /// The maximum number of applied logs to keep before purging.
+     pub(crate) max_in_snapshot_log_to_keep: u64,
+ 
++    /// Extra already-snapshotted entries to retain while a replication target lags,
++    /// so it can catch up by streaming the retained tail instead of a snapshot install.
++    /// `0` disables it. Bounded so a stuck target cannot pin the log without bound.
++    pub(crate) max_extra_log_to_keep_for_lagging: u64,
++
+     /// The minimal number of applied logs to purge in a batch.
+     pub(crate) purge_batch_size: u64,
+ 
+@@ -34,6 +39,7 @@
+             id: NID::default(),
+             snapshot_policy: SnapshotPolicy::LogsSinceLast(5000),
+             max_in_snapshot_log_to_keep: 1000,
++            max_extra_log_to_keep_for_lagging: 0,
+             purge_batch_size: 256,
+             max_payload_entries: 300,
+             timer_config: time_state::Config::default(),
+@@ -48,6 +54,7 @@
+             id,
+             snapshot_policy: config.snapshot_policy.clone(),
+             max_in_snapshot_log_to_keep: config.max_in_snapshot_log_to_keep,
++            max_extra_log_to_keep_for_lagging: config.max_extra_log_to_keep_for_lagging,
+             purge_batch_size: config.purge_batch_size,
+             max_payload_entries: config.max_payload_entries,
+             timer_config: time_state::Config {
+diff -ruN third_party/openraft-0.9.24/src/engine/engine_impl.rs third_party/openraft-0.9.24/src/engine/engine_impl.rs
+--- third_party/openraft-0.9.24/src/engine/engine_impl.rs
++++ third_party/openraft-0.9.24/src/engine/engine_impl.rs
+@@ -47,6 +47,7 @@
+ use crate::type_config::TypeConfigExt;
+ use crate::AsyncRuntime;
+ use crate::LogId;
++use crate::progress::Progress;
+ use crate::LogIdOptionExt;
+ use crate::Membership;
+ use crate::RaftLogId;
+@@ -429,7 +430,17 @@
+         let is_ok = res.is_ok();
+ 
+         if let Some(tx) = tx {
+-            let resp: AppendEntriesResponse<C::NodeId> = res.into();
++            // Build the response here (not via `From`) so a Conflict carries the
++            // follower's REAL last log id as a hint: the leader uses it to shrink
++            // its replication search window straight to the follower's actual
++            // frontier instead of walking down one RPC per step.
++            let resp: AppendEntriesResponse<C::NodeId> = match res {
++                Ok(()) => AppendEntriesResponse::Success,
++                Err(RejectAppendEntries::ByVote(v)) => AppendEntriesResponse::HigherVote(v),
++                Err(RejectAppendEntries::ByConflictingLogId { .. }) => {
++                    AppendEntriesResponse::Conflict(self.state.last_log_id().cloned())
++                }
++            };
+             self.output.push_command(Command::Respond {
+                 when: None,
+                 resp: Respond::new(Ok(resp), tx),
+@@ -566,11 +577,32 @@
+             return false;
+         }
+ 
+-        self.log_handler().schedule_policy_based_purge();
++        let retain_from = self.lagging_retain_floor();
++        self.log_handler().schedule_policy_based_purge(retain_from);
+         self.try_purge_log();
+         true
+     }
+ 
++    /// Compute the log-retention floor for a lagging replication target, or `None`
++    /// to disable retention (stock purge behavior).
++    ///
++    /// When [`crate::Config::max_extra_log_to_keep_for_lagging`] is non-zero and this
++    /// node is leading, return the lowest log index any replication target still
++    /// needs (its `matching.next_index()`), but never retain more than `cap` entries
++    /// below the snapshot head — so a stuck or dead target cannot pin the log without
++    /// bound. Callers pass the result to [`LogHandler::calc_purge_upto`], which clamps
++    /// the purge point below it.
++    fn lagging_retain_floor(&self) -> Option<u64> {
++        let cap = self.config.max_extra_log_to_keep_for_lagging;
++        if cap == 0 {
++            return None;
++        }
++        let leader = self.leader.as_ref()?;
++        let min_needed = leader.progress.iter().map(|(_, e)| e.matching.next_index()).min()?;
++        let head_next = self.state.snapshot_meta.last_log_id.next_index();
++        Some(min_needed.max(head_next.saturating_sub(cap)))
++    }
++
+     /// Try to purge logs up to the expected position.
+     ///
+     /// If the node is a leader, it will only purge logs when no replication tasks are using them.
+diff -ruN third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
+--- third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
++++ third_party/openraft-0.9.24/src/engine/handler/log_handler/calc_purge_upto_test.rs
+@@ -67,7 +67,7 @@
+             eng.state.purged_next = last_purged.index + 1;
+         }
+         eng.state.snapshot_meta.last_log_id = snapshot_last_log_id;
+-        let got = eng.log_handler().calc_purge_upto();
++        let got = eng.log_handler().calc_purge_upto(None);
+ 
+         assert_eq!(
+             want, got,
+@@ -77,4 +77,37 @@
+     }
+ 
+     Ok(())
++}
++
++#[test]
++fn test_calc_purge_upto_retains_lagging_tail() -> anyhow::Result<()> {
++    // snapshot head at index 4, max_keep=1 => stock purge point is index 3
++    // (purge upto log_id(3,3)). A `retain_from_index` clamps the purge point below
++    // the first index a lagging target still needs, so the retained tail can be
++    // streamed to it instead of a snapshot install.
++    let cases = vec![
++        // retain_from, want
++        // retain_from above the stock purge point: no effect (stock behavior).
++        (Some(4), Some(log_id(3, 3))),
++        // retain_from at/below the stock purge point: clamp down, retaining more.
++        (Some(3), Some(log_id(1, 2))),
++        (Some(2), Some(log_id(1, 1))),
++        (Some(1), Some(log_id(0, 0))),
++        // retain everything already applied: nothing to purge.
++        (Some(0), None),
++        // disabled (None): stock purge point.
++        (None, Some(log_id(3, 3))),
++    ];
++
++    for (retain_from, want) in cases {
++        let mut eng = eng();
++        eng.config.max_in_snapshot_log_to_keep = 1;
++        eng.config.purge_batch_size = 1;
++        eng.state.snapshot_meta.last_log_id = Some(log_id(3, 4));
++
++        let got = eng.log_handler().calc_purge_upto(retain_from);
++        assert_eq!(want, got, "case: retain_from: {:?}", retain_from);
++    }
++
++    Ok(())
+ }
+diff -ruN third_party/openraft-0.9.24/src/engine/handler/log_handler/mod.rs third_party/openraft-0.9.24/src/engine/handler/log_handler/mod.rs
+--- third_party/openraft-0.9.24/src/engine/handler/log_handler/mod.rs
++++ third_party/openraft-0.9.24/src/engine/handler/log_handler/mod.rs
+@@ -54,8 +54,8 @@
+     /// This method is called after building a snapshot, because openraft only purge logs that are
+     /// already included in snapshot.
+     #[tracing::instrument(level = "debug", skip_all)]
+-    pub(crate) fn schedule_policy_based_purge(&mut self) {
+-        if let Some(purge_upto) = self.calc_purge_upto() {
++    pub(crate) fn schedule_policy_based_purge(&mut self, retain_from_index: Option<u64>) {
++        if let Some(purge_upto) = self.calc_purge_upto(retain_from_index) {
+             self.update_purge_upto(purge_upto);
+         }
+     }
+@@ -74,13 +74,27 @@
+     ///
+     /// `max_keep` specifies the number of applied logs to keep.
+     /// `max_keep==0` means every applied log can be purged.
++    ///
++    /// `retain_from_index`, when `Some`, is the first log index that must NOT be
++    /// purged (a lagging replication target still needs it); the purge point is
++    /// clamped below it. The caller is responsible for bounding it (see
++    /// [`crate::Config::max_extra_log_to_keep_for_lagging`]) so a stuck target cannot
++    /// pin the log without bound.
+     #[tracing::instrument(level = "debug", skip_all)]
+-    pub(crate) fn calc_purge_upto(&self) -> Option<LogId<C::NodeId>> {
++    pub(crate) fn calc_purge_upto(&self, retain_from_index: Option<u64>) -> Option<LogId<C::NodeId>> {
+         let st = &self.state;
+         let max_keep = self.config.max_in_snapshot_log_to_keep;
+         let batch_size = self.config.purge_batch_size;
+ 
+-        let purge_end = self.state.snapshot_meta.last_log_id.next_index().saturating_sub(max_keep);
++        let mut purge_end = self.state.snapshot_meta.last_log_id.next_index().saturating_sub(max_keep);
++
++        // Retain logs a lagging replication target still needs so it can stream the
++        // tail instead of installing a snapshot. Never purge at/above the retain
++        // floor; the caller bounds how far below the policy point this can reach, so
++        // a stuck target cannot pin the log without bound.
++        if let Some(retain_from) = retain_from_index {
++            purge_end = purge_end.min(retain_from);
++        }
+ 
+         tracing::debug!(
+             snapshot_last_log_id = debug(self.state.snapshot_meta.last_log_id.clone()),
+diff -ruN third_party/openraft-0.9.24/src/error.rs third_party/openraft-0.9.24/src/error.rs
+--- third_party/openraft-0.9.24/src/error.rs
++++ third_party/openraft-0.9.24/src/error.rs
+@@ -708,7 +708,12 @@
+             Ok(_) => AppendEntriesResponse::Success,
+             Err(e) => match e {
+                 RejectAppendEntries::ByVote(v) => AppendEntriesResponse::HigherVote(v),
+-                RejectAppendEntries::ByConflictingLogId { expect: _, local: _ } => AppendEntriesResponse::Conflict,
++                // The hint (the follower's real last log id) is filled in by the
++                // engine's `handle_append_entries`, which has the follower's state;
++                // this bare `From` conversion has no access to it, so it yields `None`.
++                RejectAppendEntries::ByConflictingLogId { expect: _, local: _ } => {
++                    AppendEntriesResponse::Conflict(None)
++                }
+             },
+         }
+     }
+diff -ruN third_party/openraft-0.9.24/src/lib.rs third_party/openraft-0.9.24/src/lib.rs
+--- third_party/openraft-0.9.24/src/lib.rs
++++ third_party/openraft-0.9.24/src/lib.rs
+@@ -76,6 +76,7 @@
+ pub use crate::change_members::ChangeMembers;
+ pub use crate::config::Config;
+ pub use crate::config::ConfigError;
++pub use crate::config::set_snapshot_logs_multiplier_permille;
+ pub use crate::config::SnapshotPolicy;
+ pub use crate::core::ServerState;
+ pub use crate::entry::Entry;
+diff -ruN third_party/openraft-0.9.24/src/network/snapshot_transport.rs third_party/openraft-0.9.24/src/network/snapshot_transport.rs
+--- third_party/openraft-0.9.24/src/network/snapshot_transport.rs
++++ third_party/openraft-0.9.24/src/network/snapshot_transport.rs
+@@ -195,8 +195,30 @@
+                 "sending snapshot chunk"
+             );
+ 
++            // Derive the per-segment RPC deadline from the snapshot SIZE instead
++            // of using a single fixed wall-clock timeout for every segment.
++            //
++            // `option.hard_ttl()` (from `Config::install_snapshot_timeout`) is the
++            // budget to transfer+install ONE chunk. A non-final segment only writes
++            // its chunk on the receiver, so one unit suffices. The FINAL segment's
++            // RPC, however, only returns after the receiver installs the ENTIRE
++            // snapshot (deserialize + apply the whole state machine), whose cost
++            // scales with the total snapshot size `end`, not with one chunk. Using
++            // the single per-chunk timeout there makes a large snapshot's final RPC
++            // time out and the whole transfer restart forever. So budget the final
++            // segment `n_chunks` units — i.e. `end / chunk_size` — which scales
++            // linearly with snapshot size and needs no future re-guessing as the
++            // resident state grows.
++            let per_chunk_ttl = option.hard_ttl();
++            let rpc_ttl = if done {
++                let n_chunks = (end + chunk_size as u64 - 1) / (chunk_size as u64).max(1);
++                per_chunk_ttl.saturating_mul(n_chunks.max(1) as u32)
++            } else {
++                per_chunk_ttl
++            };
++
+             #[allow(deprecated)]
+-            let res = C::timeout(option.hard_ttl(), net.install_snapshot(req, option.clone())).await;
++            let res = C::timeout(rpc_ttl, net.install_snapshot(req, option.clone())).await;
+ 
+             let resp = match res {
+                 Err(outer_err) => {
+@@ -777,6 +799,115 @@
+         assert_eq!(net.received_offset, vec![0]);
+     }
+ 
++    /// A network where only the FINAL (`done`) InstallSnapshot segment is slow,
++    /// mimicking a receiver that deserializes+applies the whole state machine on
++    /// the last chunk. Non-final chunks return quickly.
++    struct FinalSegmentSlowNetwork {
++        received_offset: Vec<u64>,
++        chunk_delay: Duration,
++        final_delay: Duration,
++    }
++
++    impl<C> RaftNetwork<C> for FinalSegmentSlowNetwork
++    where C: RaftTypeConfig<NodeId = u64>
++    {
++        async fn append_entries(
++            &mut self,
++            _rpc: AppendEntriesRequest<C>,
++            _option: RPCOption,
++        ) -> Result<AppendEntriesResponse<C::NodeId>, RPCError<C::NodeId, C::Node, RaftError<C::NodeId>>> {
++            unimplemented!()
++        }
++
++        async fn vote(
++            &mut self,
++            _rpc: VoteRequest<C::NodeId>,
++            _option: RPCOption,
++        ) -> Result<VoteResponse<C::NodeId>, RPCError<C::NodeId, C::Node, RaftError<C::NodeId>>> {
++            unimplemented!()
++        }
++
++        async fn full_snapshot(
++            &mut self,
++            _vote: Vote<C::NodeId>,
++            _snapshot: Snapshot<C>,
++            _cancel: impl Future<Output = ReplicationClosed> + OptionalSend + 'static,
++            _option: RPCOption,
++        ) -> Result<SnapshotResponse<C::NodeId>, StreamingError<C, Fatal<C::NodeId>>> {
++            unimplemented!()
++        }
++
++        async fn install_snapshot(
++            &mut self,
++            rpc: InstallSnapshotRequest<C>,
++            _option: RPCOption,
++        ) -> Result<
++            InstallSnapshotResponse<C::NodeId>,
++            RPCError<C::NodeId, C::Node, RaftError<C::NodeId, InstallSnapshotError>>,
++        > {
++            self.received_offset.push(rpc.offset);
++            let delay = if rpc.done { self.final_delay } else { self.chunk_delay };
++            sleep(delay).await;
++            Ok(InstallSnapshotResponse { vote: rpc.vote })
++        }
++    }
++
++    async fn run_final_segment(
++        per_chunk_ttl: Duration,
++        chunk_delay: Duration,
++        final_delay: Duration,
++    ) -> (Result<SnapshotResponse<u64>, StreamingError<UTConfig, Fatal<u64>>>, Vec<u64>) {
++        let mut net = FinalSegmentSlowNetwork {
++            received_offset: vec![],
++            chunk_delay,
++            final_delay,
++        };
++
++        let mut opt = RPCOption::new(per_chunk_ttl);
++        opt.snapshot_chunk_size = Some(1);
++        let cancel = futures::future::pending();
++
++        // 3 bytes @ chunk_size=1 => 3 segments; the 3rd is `done`.
++        let res = Chunked::send_snapshot(
++            &mut net,
++            Vote::new(1, 0),
++            Snapshot::<UTConfig>::new(
++                SnapshotMeta {
++                    last_log_id: None,
++                    last_membership: StoredMembership::default(),
++                    snapshot_id: "1-1-1-final".to_string(),
++                },
++                Box::new(Cursor::new(vec![1, 2, 3])),
++            ),
++            cancel,
++            opt,
++        )
++        .await;
++
++        (res, net.received_offset)
++    }
++
++    /// The final segment's RPC deadline must scale with snapshot SIZE
++    /// (`ceil(bytes/chunk_size)` per-chunk units), not use a single per-chunk unit.
++    #[tokio::test]
++    async fn test_final_segment_deadline_scales_with_snapshot_size() {
++        // per-chunk unit = 15ms; 3 segments. Non-final chunks are fast (2ms).
++        // The final install takes 30ms — LONGER than one 15ms unit, so a
++        // non-scaling transport would time the final RPC out. With size scaling
++        // its budget is 3*15ms = 45ms > 30ms, so it must SUCCEED and deliver all
++        // three segments (offsets 0,1,2).
++        let (res, offsets) =
++            run_final_segment(Duration::from_millis(15), Duration::from_millis(2), Duration::from_millis(30)).await;
++        assert!(res.is_ok(), "final segment should fit the size-scaled deadline: {res:?}");
++        assert_eq!(offsets, vec![0, 1, 2]);
++
++        // Sanity: the scaled budget is still FINITE — a final install slower than
++        // the whole 3*15ms=45ms budget still times out (not an unbounded wait).
++        let (res_slow, _) =
++            run_final_segment(Duration::from_millis(15), Duration::from_millis(2), Duration::from_millis(120)).await;
++        assert!(matches!(res_slow, Err(StreamingError::Network(_))), "an over-budget install must still time out");
++    }
++
+     struct PayloadTooLargeNetwork {
+         received_offset: Vec<u64>,
+     }
+diff -ruN third_party/openraft-0.9.24/src/progress/entry/mod.rs third_party/openraft-0.9.24/src/progress/entry/mod.rs
+--- third_party/openraft-0.9.24/src/progress/entry/mod.rs
++++ third_party/openraft-0.9.24/src/progress/entry/mod.rs
+@@ -82,7 +82,7 @@
+                 let lid = Some(upto.clone());
+                 lid > log_id_range.prev
+             }
+-            Inflight::Snapshot { last_log_id: _, .. } => false,
++            Inflight::Snapshot { .. } => false,
+         }
+     }
+ 
+@@ -98,6 +98,21 @@
+             "update_matching"
+         );
+ 
++        // A replication response is applied only if it answers the CURRENT
++        // in-flight request. A response whose id does not match the current
++        // inflight is STALE (a superseded request, e.g. after a walk-down reset
++        // the inflight and a fresh send bumped `curr_inflight_id`): drop it
++        // rather than ack the wrong request and regress/jump `matching` past
++        // the search window.
++        if self.inflight.get_id() != Some(request_id) {
++            tracing::debug!(
++                "dropping stale matching response: inflight id {:?} != response id {}",
++                self.inflight.get_id(),
++                request_id
++            );
++            return Ok(());
++        }
++
+         self.inflight.ack(request_id, matching.clone())?;
+ 
+         debug_assert!(matching >= self.matching);
+@@ -133,6 +148,17 @@
+         );
+ 
+         if let Some(request_id) = request_id {
++            // Drop a stale conflict the same way as a stale matching response:
++            // it must answer the CURRENT in-flight request, or it would shrink
++            // `searching_end` for a request that is no longer in flight.
++            if self.inflight.get_id() != Some(request_id) {
++                tracing::debug!(
++                    "dropping stale conflict response: inflight id {:?} != response id {}",
++                    self.inflight.get_id(),
++                    request_id
++                );
++                return Ok(());
++            }
+             self.inflight.conflict(request_id, conflict)?;
+         }
+ 
+diff -ruN third_party/openraft-0.9.24/src/progress/entry/tests.rs third_party/openraft-0.9.24/src/progress/entry/tests.rs
+--- third_party/openraft-0.9.24/src/progress/entry/tests.rs
++++ third_party/openraft-0.9.24/src/progress/entry/tests.rs
+@@ -78,6 +78,97 @@
+     Ok(())
+ }
+ 
++/// A replication response must be applied only if it answers the CURRENT
++/// in-flight request. A success/conflict whose inflight_id does not match the
++/// leader's current inflight for that target is STALE (a superseded request,
++/// e.g. after a walk-down reset the inflight and a fresh send bumped
++/// `curr_inflight_id`) and must be dropped — never applied to the new request.
++///
++/// Red: a stale success regresses `matching` / a stale conflict shrinks the
++/// search window for a request it does not answer.
++#[test]
++fn test_stale_inflight_success_is_dropped() -> anyhow::Result<()> {
++    // The leader walked the follower down to matching=3, then sent a fresh
++    // AppendEntries (inflight id 2) for (3..8]. A STALE success for the
++    // superseded inflight id 1 (which covered (5..10]) arrives. It must be
++    // dropped: applying it would ack the wrong request and jump `matching`
++    // past the current search window.
++    let mut pe = ProgressEntry::empty(20);
++    pe.matching = Some(log_id(3));
++    pe.curr_inflight_id = 2;
++    pe.inflight = inflight_logs(3, 8).with_id(2);
++
++    // Stale success for the OLD inflight id 1, matching=10 (past the window).
++    pe.update_matching(1, Some(log_id(10)))?;
++
++    // The stale response is dropped: matching and inflight are unchanged.
++    assert_eq!(Some(log_id(3)), pe.matching);
++    assert_eq!(inflight_logs(3, 8).with_id(2), pe.inflight);
++    assert_eq!(20, pe.searching_end);
++
++    Ok(())
++}
++
++#[test]
++fn test_stale_inflight_conflict_is_dropped() -> anyhow::Result<()> {
++    // The leader is mid-search with a fresh inflight (id 2) for (3..8]. A STALE
++    // conflict for the superseded inflight id 1 arrives, claiming conflict at
++    // index 4. It must be dropped: applying it would shrink `searching_end` for
++    // a request that is no longer in flight.
++    let mut pe = ProgressEntry::empty(20);
++    pe.matching = Some(log_id(3));
++    pe.curr_inflight_id = 2;
++    pe.inflight = inflight_logs(3, 8).with_id(2);
++
++    pe.update_conflicting(Some(1), 4)?;
++
++    // The stale conflict is dropped: searching_end and inflight are unchanged.
++    assert_eq!(20, pe.searching_end);
++    assert_eq!(inflight_logs(3, 8).with_id(2), pe.inflight);
++    assert_eq!(Some(log_id(3)), pe.matching);
++
++    Ok(())
++}
++
++/// The matching response (current inflight id) is still applied.
++#[test]
++fn test_current_inflight_response_is_applied() -> anyhow::Result<()> {
++    let mut pe = ProgressEntry::empty(20);
++    pe.matching = Some(log_id(3));
++    pe.curr_inflight_id = 2;
++    pe.inflight = inflight_logs(3, 8).with_id(2);
++
++    pe.update_matching(2, Some(log_id(8)))?;
++    assert_eq!(Some(log_id(8)), pe.matching);
++    assert_eq!(Inflight::None, pe.inflight);
++
++    Ok(())
++}
++
++/// A conflict reported at the follower's REAL last-log frontier (the conflict
++/// hint) shrinks the search window straight to that frontier, so the next probe
++/// starts there instead of walking down one RPC per step.
++#[test]
++fn test_conflict_hint_shrinks_search_to_follower_frontier() -> anyhow::Result<()> {
++    // The leader believes the follower may match up to index 20 and is probing
++    // with inflight (10..15]. The follower actually only has up to index 4 (a
++    // divergent/rebuilt receiver): it reports a conflict at its real frontier,
++    // index 5 (= follower's last index 4, + 1).
++    let mut pe = ProgressEntry::empty(20);
++    pe.matching = None;
++    pe.curr_inflight_id = 1;
++    pe.inflight = inflight_logs(10, 15).with_id(1);
++
++    pe.update_conflicting(Some(1), 5)?;
++
++    // The search window shrinks to the follower's frontier: searching_end = 5,
++    // not merely "one step down" from the probe.
++    assert_eq!(5, pe.searching_end);
++    assert_eq!(Inflight::None, pe.inflight);
++
++    Ok(())
++}
++
+ /// LogStateReader impl for testing
+ struct LogState {
+     last: Option<LogId<u64>>,
+diff -ruN third_party/openraft-0.9.24/src/progress/inflight/mod.rs third_party/openraft-0.9.24/src/progress/inflight/mod.rs
+--- third_party/openraft-0.9.24/src/progress/inflight/mod.rs
++++ third_party/openraft-0.9.24/src/progress/inflight/mod.rs
+@@ -215,8 +215,18 @@
+                 id: _,
+                 log_id_range: logs,
+             } => {
+-                // if prev_log_id==None, it will never conflict
+-                debug_assert_eq!(Some(conflict), logs.prev.index());
++                // The conflict index is the follower's REAL last-log frontier when
++                // the follower supplies a conflict hint, which may differ from the
++                // request's `prev_log_id` (the leader's guess). Without a hint the
++                // two are equal. Either way the in-flight request is answered, so
++                // the inflight is cleared; the conflict VALUE is applied by
++                // `ProgressEntry::update_conflicting`, not here.
++                debug_assert!(
++                    Some(conflict) <= logs.prev.index(),
++                    "conflict {} must not exceed the request's prev_log_id {:?}",
++                    conflict,
++                    logs.prev
++                );
+                 *self = Inflight::None
+             }
+             Inflight::Snapshot { id: _, last_log_id: _ } => {
+diff -ruN third_party/openraft-0.9.24/src/progress/inflight/tests.rs third_party/openraft-0.9.24/src/progress/inflight/tests.rs
+--- third_party/openraft-0.9.24/src/progress/inflight/tests.rs
++++ third_party/openraft-0.9.24/src/progress/inflight/tests.rs
+@@ -148,13 +148,13 @@
+         assert_eq!(Inflight::None, f, "valid conflict");
+     }
+ 
++    // With a conflict hint, the conflict index is the follower's REAL last-log
++    // frontier, which may be BELOW the request's `prev_log_id` (the leader's
++    // guess). That is valid and clears the inflight.
+     {
+-        let res = std::panic::catch_unwind(|| {
+-            let mut f = Inflight::logs(Some(log_id(5)), Some(log_id(10)));
+-            f.conflict(f.id(), 4).unwrap();
+-        });
+-        tracing::info!("res: {:?}", res);
+-        assert!(res.is_err(), "non-matching conflict < prev_log_id");
++        let mut f = Inflight::logs(Some(log_id(5)), Some(log_id(10)));
++        f.conflict(f.id(), 4)?;
++        assert_eq!(Inflight::None, f, "a conflict hint below prev_log_id is valid");
+     }
+ 
+     {
+diff -ruN third_party/openraft-0.9.24/src/raft/message/append_entries.rs third_party/openraft-0.9.24/src/raft/message/append_entries.rs
+--- third_party/openraft-0.9.24/src/raft/message/append_entries.rs
++++ third_party/openraft-0.9.24/src/raft/message/append_entries.rs
+@@ -83,7 +83,13 @@
+ 
+     /// The first log id([`AppendEntriesRequest::prev_log_id`]) of the entries to send does not
+     /// match on the remote target node.
+-    Conflict,
++    ///
++    /// It carries the follower's REAL last log id as a hint, so the leader can shrink its
++    /// replication search window directly to the follower's actual frontier instead of walking
++    /// down one RPC per step. A same-term divergent lineage (a two-lineage hand-off, or a
++    /// follower rebuilt as a fresh receiver) then converges deterministically. `None` means the
++    /// follower's log is empty.
++    Conflict(Option<LogId<NID>>),
+ 
+     /// Seen a vote `v` that does not hold `mine_vote >= v`.
+     /// And a leader's vote(committed vote) must be total order with other vote.
+@@ -93,11 +99,11 @@
+ 
+ impl<NID: NodeId> AppendEntriesResponse<NID> {
+     pub fn is_success(&self) -> bool {
+-        matches!(*self, AppendEntriesResponse::Success)
++        matches!(self, AppendEntriesResponse::Success)
+     }
+ 
+     pub fn is_conflict(&self) -> bool {
+-        matches!(*self, AppendEntriesResponse::Conflict)
++        matches!(self, AppendEntriesResponse::Conflict(_))
+     }
+ }
+ 
+@@ -109,7 +115,7 @@
+                 write!(f, "PartialSuccess({})", m.display())
+             }
+             AppendEntriesResponse::HigherVote(vote) => write!(f, "Higher vote, {}", vote),
+-            AppendEntriesResponse::Conflict => write!(f, "Conflict"),
++            AppendEntriesResponse::Conflict(last) => write!(f, "Conflict({})", last.display()),
+         }
+     }
+ }
+diff -ruN third_party/openraft-0.9.24/src/replication/mod.rs third_party/openraft-0.9.24/src/replication/mod.rs
+--- third_party/openraft-0.9.24/src/replication/mod.rs
++++ third_party/openraft-0.9.24/src/replication/mod.rs
+@@ -429,10 +429,10 @@
+             payload=%payload.summary(),
+             now = debug(leader_time),
+             "start sending append_entries, timeout: {:?}",
+-            self.config.heartbeat_interval
++            self.config.append_entries_timeout()
+         );
+ 
+-        let the_timeout = Duration::from_millis(self.config.heartbeat_interval);
++        let the_timeout = self.config.append_entries_timeout();
+         let option = RPCOption::new(the_timeout);
+         let res = C::timeout(the_timeout, self.network.append_entries(payload, option)).await;
+ 
+@@ -481,11 +481,36 @@
+                     sender_vote: self.session_id.vote_ref().clone(),
+                 }))
+             }
+-            AppendEntriesResponse::Conflict => {
+-                let conflict = sending_range.prev.clone();
+-                debug_assert!(conflict.is_some(), "prev_log_id=None never conflict");
+-
+-                let conflict = conflict.unwrap();
++            AppendEntriesResponse::Conflict(follower_last) => {
++                // A conflict answers a non-empty probe: `prev_log_id=None` (an
++                // empty request / heartbeat) can never conflict. Guard it in every
++                // build — a release build must not fabricate a conflict from a
++                // default leader id at index 0.
++                let Some(prev) = sending_range.prev.clone() else {
++                    tracing::warn!(
++                        req = display(&sending_range),
++                        "conflict response to a prev_log_id=None request; ignoring"
++                    );
++                    return Ok(None);
++                };
++
++                // The follower's real last log id is the conflict hint: the leader
++                // shrinks its search window to the follower's actual frontier (plus
++                // one, the next index to probe) instead of walking down one RPC per
++                // step. With no hint (an older/empty follower), fall back to the
++                // request's own prev log id — the previous behaviour.
++                let conflict = match follower_last {
++                    Some(last) => {
++                        let hint_next = last.index.saturating_add(1);
++                        // Never shrink past the follower's frontier, but also never
++                        // report a conflict ABOVE the range we actually sent.
++                        let prev_next = prev.index.saturating_add(1);
++                        let index = std::cmp::min(hint_next, prev_next);
++                        let leader_id = prev.committed_leader_id().clone();
++                        LogId::new(leader_id, index)
++                    }
++                    None => prev,
++                };
+                 self.send_progress(request_id, ReplicationResult::new(leader_time, Err(conflict)));
+ 
+                 Ok(None)
