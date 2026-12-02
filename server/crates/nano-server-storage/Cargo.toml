@@ -11,7 +11,7 @@ nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
 # module is the server-side facade over it and consumes the `native` backend.
 nanobpmn-read-model = { path = "../../../read-model", features = ["native"] }
 prometheus = { version = "0.13", default-features = false }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "rt", "time"] }
