@@ -3219,9 +3219,20 @@ impl Journal {
             _ => {}
         }
         let mut unavailable = None;
+        // A resource deletion (#1954) is a negative gate: "no live instance of
+        // this definition". A cold row found MISSING is a live instance whose
+        // loss is not yet replicated, not proof of absence — a replica holding
+        // it resident rejects the deletion, so this one must fail closed too.
+        let absent_blocks = matches!(command, Command::DeleteResource { .. });
         for &key in &targets {
-            if self.rehydrate_cold_for(key, command) == ColdRehydration::Unreadable {
-                unavailable.get_or_insert(key);
+            match self.rehydrate_cold_for(key, command) {
+                ColdRehydration::Unreadable => {
+                    unavailable.get_or_insert(key);
+                }
+                ColdRehydration::Absent if absent_blocks => {
+                    unavailable.get_or_insert(key);
+                }
+                _ => {}
             }
         }
         // Commands that cannot advance a token (keyed activation, timeout /
@@ -8606,6 +8617,37 @@ mod tests {
             "{hot_err:?}"
         );
         assert_eq!(format!("{cold_err:?}"), format!("{hot_err:?}"));
+    }
+
+    /// #1954 (review): a cold live instance whose spill row is MISSING is still
+    /// a live instance of the definition until its loss is replicated. The
+    /// deletion must fail closed (retryable `InstanceUnavailable`) rather than
+    /// treat the lost row as "no live instance" — a replica holding the same
+    /// instance resident rejects it, so accepting would diverge replicas.
+    #[test]
+    fn resource_deletion_fails_closed_on_a_missing_cold_row() {
+        let mut journal = cold_journal();
+        let key = deploy_and_create(&mut journal);
+        let definition = journal.instance(key).unwrap().process_definition_key;
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        journal
+            .cold
+            .as_ref()
+            .expect("cold spill configured")
+            .store
+            .forget(&[key])
+            .unwrap();
+
+        let err = journal
+            .apply_synced(Command::DeleteResource {
+                resource_key: definition,
+                distributed: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::InstanceUnavailable { instance_key } if instance_key == key),
+            "{err:?}"
+        );
     }
 
     /// #933 (review) — cold candidate selection must not let a deferred
