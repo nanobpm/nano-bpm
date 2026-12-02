@@ -562,3 +562,22 @@ fn deep_equality_is_charged_per_visited_node() {
     // Root + 2 inner lists + 2000 leaves.
     assert_eq!(before - budget.remaining_steps(), 2003);
 }
+
+#[test]
+fn function_equality_is_identity_not_a_deep_walk() {
+    // Comparing two distinct lambdas must not walk their bodies and closures,
+    // which the step budget cannot see (#2301): distinct instances are unequal,
+    // the same instance is equal.
+    let distinct = on_worker_stack(|| eval("(function(x) x) = (function(x) x)", &BTreeMap::new()));
+    assert_eq!(distinct.unwrap(), Value::Bool(false));
+    let same = on_worker_stack(|| eval("{f: function(x) x, r: f = f}.r", &BTreeMap::new()));
+    assert_eq!(same.unwrap(), Value::Bool(true));
+}
+
+#[test]
+fn zero_width_replacement_matches_java_semantics() {
+    // java.util.regex: "abc".replaceAll("b*", "X") == "XaXXcX" (an empty match
+    // right after a non-empty one is a match of its own).
+    let r = on_worker_stack(|| eval("replace(\"abc\", \"b*\", \"X\")", &BTreeMap::new()));
+    assert_eq!(r.unwrap(), Value::Str("XaXXcX".to_string()));
+}

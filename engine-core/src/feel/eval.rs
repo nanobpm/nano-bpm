@@ -1183,7 +1183,32 @@ fn eq_counted(l: &FeelVal, r: &FeelVal, visited: &mut u64) -> bool {
         | (DateTime(_), DateTime(_))
         | (YmDur(_), YmDur(_))
         | (DtDur(_), DtDur(_)) => compare(l, r) == Some(Ordering::Equal),
+        // Functions compare by identity, never by a deep walk of the lambda's
+        // AST and captured closure, which the step budget would not see (#2301).
+        (Function(a), Function(b)) => func_identity_eq(a, b),
         _ => l == r,
+    }
+}
+
+/// Identity equality for function values: the same builtin, or the same
+/// lambda instance (shared body and closure). O(1) apart from the parameter
+/// names, so it needs no budget charge.
+fn func_identity_eq(a: &Func, b: &Func) -> bool {
+    match (a, b) {
+        (Func::Builtin(x), Func::Builtin(y)) => x == y,
+        (
+            Func::Lambda {
+                params: pa,
+                body: ba,
+                closure: ca,
+            },
+            Func::Lambda {
+                params: pb,
+                body: bb,
+                closure: cb,
+            },
+        ) => Rc::ptr_eq(ba, bb) && Rc::ptr_eq(ca, cb) && pa == pb,
+        _ => false,
     }
 }
 
