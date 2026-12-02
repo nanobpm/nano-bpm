@@ -3241,18 +3241,15 @@ impl Engine {
         // run up to the step budget times per command, so the check must
         // scale with this instance's open incidents only.
         let budget_parked = |this: &Self, eik: Key| {
-            this.state
-                .instances
-                .get(&instance_key)
-                .is_some_and(|inst| {
-                    inst.incidents.iter().any(|k| {
-                        this.state.incidents.get(k).is_some_and(|i| {
-                            i.element_instance_key == eik
-                                && i.kind == state::IncidentKind::StepBudgetExceeded
-                                && i.state == state::IncidentState::Active
-                        })
+            this.state.instances.get(&instance_key).is_some_and(|inst| {
+                inst.incidents.iter().any(|k| {
+                    this.state.incidents.get(k).is_some_and(|i| {
+                        i.element_instance_key == eik
+                            && i.kind == state::IncidentKind::StepBudgetExceeded
+                            && i.state == state::IncidentState::Active
                     })
                 })
+            })
         };
         if accepted && open.is_some_and(|eik| budget_parked(self, eik)) {
             return (events, Vec::new());
