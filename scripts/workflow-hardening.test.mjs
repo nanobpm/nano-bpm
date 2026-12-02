@@ -206,11 +206,22 @@ export function runInjections(name, text) {
       if (lines[j].trim() && lines[j].match(/^(\s*)/)[1].length <= ind) break;
       body.push([j, lines[j]]);
     }
-    for (const [j, l] of body) {
-      for (const expr of expressions(l)) {
+    // Scan the joined body, not line by line: an expression may span lines
+    // (`${{` on one line, `inputs.x }}` on the next) and must still be seen.
+    const joined = body.map(([, l]) => l).join('\n');
+    const starts = [];
+    for (let k = 0, off = 0; k < body.length; off += body[k][1].length + 1, k++) starts.push(off);
+    let from = 0;
+    for (const expr of expressions(joined)) {
+      const at = joined.indexOf('${{', from);
+      from = at + 3 + expr.length;
+      let k = 0;
+      while (k + 1 < starts.length && starts[k + 1] <= at) k++;
+      const j = body[k][0];
+      {
         const outs = [...expr.matchAll(/steps\.([\w-]+)\.outputs/g)].map((o) => o[1]);
         if (/github\.event\.inputs\.|(^|[^.\w])inputs\./.test(expr) || outs.some((o) => tainted.has(o))) {
-          bad.push(`${name}:${j + 1}: \${{${expr}}} interpolated into run:`);
+          bad.push(`${name}:${j + 1}: \${{${expr.replace(/\s+/g, ' ')}}} interpolated into run:`);
         }
       }
     }
@@ -258,9 +269,12 @@ test('the injection guard flags inputs, laundered outputs, and accepts env-passe
     '      echo ok',
     '    env:',
     '      S: ${{ github.event.inputs.seeds }}',
+    '  - run: |',
+    '      echo "${{',
+    '        inputs.multi }}"',
   ].join('\n');
   const bad = runInjections('w', wf);
-  assert.equal(bad.length, 7, bad.join('\n'));
+  assert.equal(bad.length, 8, bad.join('\n'));
   assert.match(bad[0], /w:9: .*steps\.old/);
   assert.match(bad[1], /inputs\.tool/);
   assert.match(bad[2], /github\.event\.inputs\.seeds/);
@@ -268,4 +282,5 @@ test('the injection guard flags inputs, laundered outputs, and accepts env-passe
   assert.match(bad[4], /steps\.old\.outputs\.fb/);
   assert.match(bad[5], /steps\.wc/);
   assert.match(bad[6], /steps\.hop/);
+  assert.match(bad[7], /w:35: .*inputs\.multi/);
 });
