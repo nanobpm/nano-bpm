@@ -278,3 +278,57 @@ fn an_empty_multi_instance_cycle_parks_on_a_budget_incident_and_resolution_conti
     assert!(engine.active_incidents().is_empty());
     assert!(engine.is_completed(inst), "the re-driven body exits");
 }
+
+/// Multi-instance children are activations too (#2301 review): a parallel
+/// fan-out of wait-free children must be charged per child, or a nested
+/// multi-instance multiplies past the budget uncharged.
+#[test]
+fn multi_instance_children_are_charged_to_the_budget() {
+    let xml = format!(
+        r#"<bpmn:definitions {NS} xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"><bpmn:process id="mi" isExecutable="true">
+          <bpmn:startEvent id="s" />
+          <bpmn:task id="t">
+            <bpmn:multiInstanceLoopCharacteristics>
+              <bpmn:extensionElements>
+                <zeebe:loopCharacteristics inputCollection="=for i in 1..200 return i" inputElement="x" />
+              </bpmn:extensionElements>
+            </bpmn:multiInstanceLoopCharacteristics>
+          </bpmn:task>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="t" />
+          <bpmn:sequenceFlow id="f2" sourceRef="t" targetRef="e" />
+        </bpmn:process></bpmn:definitions>"#
+    );
+    let mut engine = Engine::new();
+    engine.set_activation_budget_for_test(50);
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(&xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    let inst = engine
+        .apply_command(Command::create_instance_with("mi", vars(&[])))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    assert!(
+        !engine.is_completed(inst),
+        "200 children must not run on a budget of 50"
+    );
+    let mut rounds = 0;
+    while !engine.is_completed(inst) {
+        let incidents = engine.active_incidents();
+        assert!(!incidents.is_empty(), "parked without an incident");
+        assert!(incidents
+            .iter()
+            .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded));
+        let keys: Vec<_> = incidents.iter().map(|i| i.key).collect();
+        for k in keys {
+            engine.apply_command(Command::resolve_incident(k)).unwrap();
+        }
+        rounds += 1;
+        assert!(rounds < 1000, "resolution must make progress");
+    }
+    assert!(engine.active_incidents().is_empty());
+}

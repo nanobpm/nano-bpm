@@ -168,6 +168,11 @@ impl Regex {
         })
     }
 
+    /// The compiled program size, in instructions.
+    pub fn program_len(&self) -> usize {
+        self.prog.len()
+    }
+
     pub fn is_match(&self, input: &str, steps: &mut u64) -> Result<bool, RegexError> {
         let chars: Vec<char> = input.chars().collect();
         let mut budget = Budget(*steps);

@@ -610,3 +610,16 @@ fn range_equality_charges_its_bounds() {
     }
     assert!(!eval::feel_eq(&l, &other, &mut eval::Budget::default()).unwrap());
 }
+
+/// Regex compilation is work too (#2301 review): compiling a large program
+/// on every iteration must be charged to the step budget, not run free.
+#[test]
+fn repeated_regex_compilation_exhausts_the_step_budget() {
+    let e = err_of("for i in 1..200 return matches(\"a\", \"(a{1000}){40}\")".to_string());
+    assert!(e.contains("budget"), "{e}");
+    // One compile of the same pattern is within budget.
+    assert_eq!(
+        run("matches(\"a\", \"(a{1000}){40}\")".to_string()).unwrap(),
+        Value::Bool(false)
+    );
+}

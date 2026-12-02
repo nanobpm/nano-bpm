@@ -335,7 +335,7 @@ pub fn call(
                 Str(f) => f,
                 _ => String::new(),
             };
-            let re = Regex::new(&pattern, &flags).map_err(|e| regex_error(&pattern, e))?;
+            let re = compile_regex(ctx, &pattern, &flags)?;
             let found = regex_run(ctx, &pattern, |steps| re.is_match(&input, steps))?;
             Ok(Bool(found))
         }
@@ -347,7 +347,7 @@ pub fn call(
                 Str(f) => f,
                 _ => String::new(),
             };
-            let re = Regex::new(&pattern, &flags).map_err(|e| regex_error(&pattern, e))?;
+            let re = compile_regex(ctx, &pattern, &flags)?;
             Ok(Str(regex_run(ctx, &pattern, |steps| {
                 re.replace_all(&input, &replacement, steps)
             })?))
@@ -355,7 +355,7 @@ pub fn call(
         "split" => {
             let input = want_str(&arg(&args, 0), "split")?;
             let pattern = want_str(&arg(&args, 1), "split")?;
-            let re = Regex::new(&pattern, "").map_err(|e| regex_error(&pattern, e))?;
+            let re = compile_regex(ctx, &pattern, "")?;
             Ok(List(
                 regex_run(ctx, &pattern, |steps| re.split(&input, steps))?
                     .into_iter()
@@ -368,7 +368,7 @@ pub fn call(
         "extract" => {
             let input = want_str(&arg(&args, 0), "extract")?;
             let pattern = want_str(&arg(&args, 1), "extract")?;
-            let re = Regex::new(&pattern, "").map_err(|e| regex_error(&pattern, e))?;
+            let re = compile_regex(ctx, &pattern, "")?;
             Ok(List(
                 regex_run(ctx, &pattern, |steps| re.find_all(&input, steps))?
                     .into_iter()
@@ -1789,6 +1789,20 @@ fn regex_run<T>(
     ctx.budget
         .work(usize::try_from(charge).unwrap_or(usize::MAX))?;
     out.map_err(|e| regex_error(pattern, e))
+}
+
+/// Compiles a FEEL regex, charging its parse (pattern characters) and its
+/// compiled program size to the shared step budget (#2301), so repeated
+/// compilation in a loop cannot run unbudgeted.
+fn compile_regex(
+    ctx: &mut super::eval::Ctx,
+    pattern: &str,
+    flags: &str,
+) -> Result<Regex, FeelError> {
+    ctx.budget.work(pattern.chars().count())?;
+    let re = Regex::new(pattern, flags).map_err(|e| regex_error(pattern, e))?;
+    ctx.budget.work(re.program_len())?;
+    Ok(re)
 }
 
 /// A regex compile or bounded-match failure as a FEEL error (#2301).

@@ -444,6 +444,36 @@ impl Engine {
             locals.insert(name, Value::List(Vec::new()));
         }
 
+        // Every child is an element activation and is charged to the per-drain
+        // budget (#2301), so a nested multi-instance cannot multiply past it
+        // uncharged. A refused child parks in ACTIVATING under a
+        // `STEP_BUDGET_EXCEEDED` incident; resolution re-drives its activation
+        // phase (`MiChildActivation`) with a fresh budget.
+        if self.charge_activation(instance_key) == super::step_budget::Admission::Park {
+            let mut events = vec![
+                Event::ElementActivating {
+                    instance_key,
+                    element_instance_key: child_key,
+                    element_id: element_id.clone(),
+                    scope: body_key,
+                    race: None,
+                },
+                Event::MultiInstanceChildActivated {
+                    instance_key,
+                    body_key,
+                    child_key,
+                    index,
+                    local_variables: locals,
+                },
+            ];
+            let mut incident = self.step_budget_incident(instance_key, child_key, element_id);
+            if let Event::IncidentRaised { redrive, .. } = &mut incident {
+                *redrive = Some(state::IoMappingRedrive::MiChildActivation { body_key, index });
+            }
+            events.push(incident);
+            return (events, next_sibling.into_iter().collect());
+        }
+
         // The scoped view this child evaluates its own FEEL attributes (job type,
         // retries, priority) against: the multi-instance body's scope (already
         // applied) overlaid with the child's own `inputElement`/`loopCounter`
