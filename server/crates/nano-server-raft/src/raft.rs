@@ -1196,6 +1196,14 @@ fn read_snapshot_ptr(dir: &Path) -> Option<StoredSnapshot> {
     })
 }
 
+/// The log index the durable snapshot in `dir` covers, iff its pointer parses
+/// AND the `.bin` body it names is physically present (`None` otherwise). Used
+/// by the #2241 upgrade repair to verify a legacy owner's compaction really
+/// left a snapshot behind before stamping the partition-0 marker.
+pub fn durable_snapshot_index(dir: &Path) -> Option<u64> {
+    read_snapshot_ptr(dir).and_then(|s| s.meta.last_log_id.map(|id| id.index))
+}
+
 /// Whether hosting `log_dir`'s durable on-disk log would hit a **purge-hole** —
 /// the case where a node that was down longer than the leader's log-retention
 /// window rejoins with a committed index beyond what its local snapshot covers,

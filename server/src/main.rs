@@ -2904,6 +2904,104 @@ mod cluster_variable_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// #2241 review: a crash between the marker's temp write and its rename
+    /// (and a torn marker) must never get acknowledged member state classified
+    /// as legacy and moved aside: with state it fences, on a fresh dir it
+    /// restamps. A completed stamp is atomic and valid.
+    #[test]
+    fn interrupted_or_torn_partition0_marker_fails_closed_with_state() {
+        let root = std::env::temp_dir().join(format!(
+            "nanobpmn-2241-torn-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("raft").join("p0");
+        let reset = |with_state: bool| {
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("raft")).unwrap();
+            if with_state {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("log.bin"), b"acked").unwrap();
+            }
+        };
+        let tears: [&dyn Fn(); 2] = [
+            // Crash between the temp write and the rename.
+            &|| super::write_deploy_raft_log_marker_staged(&dir, false).unwrap(),
+            // A marker whose content was torn.
+            &|| std::fs::write(super::deploy_raft_log_marker(&dir), b"nanobpmn dep").unwrap(),
+        ];
+        for tear in tears {
+            for owns in [false, true] {
+                reset(true);
+                tear();
+                assert_eq!(
+                    super::read_deploy_raft_log_marker(&dir),
+                    super::MarkerState::Torn
+                );
+                assert_eq!(
+                    super::repair_legacy_partition0_log_dir(Some(dir.clone()), owns),
+                    super::P0Hosting::Fenced,
+                    "owns_p0={owns}"
+                );
+                assert!(dir.join("log.bin").exists(), "state is never moved aside");
+                // Fresh dir: nothing to lose, so the stamp is simply redone.
+                reset(false);
+                tear();
+                assert_eq!(
+                    super::repair_legacy_partition0_log_dir(Some(dir.clone()), owns),
+                    super::P0Hosting::Host(Some(dir.clone()))
+                );
+                assert_eq!(
+                    super::read_deploy_raft_log_marker(&dir),
+                    super::MarkerState::Valid
+                );
+                assert!(!super::deploy_raft_log_marker_tmp(&dir).exists());
+            }
+        }
+        reset(false);
+        assert_eq!(
+            super::read_deploy_raft_log_marker(&dir),
+            super::MarkerState::Absent
+        );
+        super::write_deploy_raft_log_marker(&dir).unwrap();
+        assert_eq!(
+            super::read_deploy_raft_log_marker(&dir),
+            super::MarkerState::Valid
+        );
+        assert!(!super::deploy_raft_log_marker_tmp(&dir).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #2241 review: a legacy owner whose compaction left no durable snapshot
+    /// (or one short of the compacted index) refuses with an explicit error
+    /// instead of stamping the marker and replicating the legacy log.
+    #[test]
+    fn missing_legacy_deployment_snapshot_refuses_explicitly() {
+        let dir = std::path::Path::new("/data/raft/p0");
+        let missing = super::legacy_owner_snapshot_check(7, None, dir).unwrap_err();
+        assert!(
+            missing.to_string().contains("snapshot is missing"),
+            "{missing}"
+        );
+        let stale = super::legacy_owner_snapshot_check(7, Some(6), dir).unwrap_err();
+        assert!(stale.to_string().contains("short of"), "{stale}");
+        assert_eq!(
+            super::legacy_owner_snapshot_check(7, Some(7), dir).unwrap(),
+            7
+        );
+        assert_eq!(
+            super::legacy_owner_snapshot_check(7, Some(9), dir).unwrap(),
+            7
+        );
+        // The real probe: no pointer in an empty dir means "missing".
+        let empty =
+            std::env::temp_dir().join(format!("nanobpmn-2241-nosnap-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(crate::raft::durable_snapshot_index(&empty), None);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
     #[test]
     fn log_deployed_partitions_is_partition_0_exactly_when_deploys_go_through_raft() {
         // #2241: recovery/rebuild seeding exclusion derives from the same
@@ -35886,18 +35984,83 @@ fn deploy_raft_log_marker(dir: &Path) -> PathBuf {
     dir.with_file_name(format!("{name}.deploy-raft-log"))
 }
 
-/// Stamps `dir` (partition 0's Raft member directory) with the
-/// [`deploy_raft_log_marker`], durably (file + parent directory fsync).
-fn write_deploy_raft_log_marker(dir: &Path) -> std::io::Result<()> {
+/// The exact content of a valid deploy-through-Raft-log marker. A marker file
+/// with any other content is TORN (#2241 review) and never trusted either way.
+const DEPLOY_RAFT_LOG_MARKER_CONTENT: &[u8] = b"nanobpmn deploy-raft-log v1\n";
+
+/// The temp file [`write_deploy_raft_log_marker`] writes before its atomic
+/// rename. Its presence means a stamp was interrupted (crash between write and
+/// rename).
+fn deploy_raft_log_marker_tmp(dir: &Path) -> PathBuf {
     let marker = deploy_raft_log_marker(dir);
-    if marker.exists() {
+    let mut name = marker
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".tmp");
+    marker.with_file_name(name)
+}
+
+/// The durable state of partition 0's deploy-through-Raft-log marker.
+#[derive(Debug, PartialEq, Eq)]
+enum MarkerState {
+    /// Neither the marker nor an interrupted stamp exists.
+    Absent,
+    /// A complete, valid marker.
+    Valid,
+    /// A marker with unexpected content, or a leftover temp from an interrupted
+    /// stamp: the dir's provenance is ambiguous.
+    Torn,
+}
+
+/// Classifies the marker for `dir`. An unreadable marker counts as torn so the
+/// caller fails closed rather than treating acknowledged state as legacy.
+fn read_deploy_raft_log_marker(dir: &Path) -> MarkerState {
+    let marker = deploy_raft_log_marker(dir);
+    match std::fs::read(&marker) {
+        Ok(bytes) if bytes == DEPLOY_RAFT_LOG_MARKER_CONTENT => MarkerState::Valid,
+        Ok(_) => MarkerState::Torn,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(deploy_raft_log_marker_tmp(dir)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => MarkerState::Absent,
+                _ => MarkerState::Torn,
+            }
+        }
+        Err(_) => MarkerState::Torn,
+    }
+}
+
+/// Stamps `dir` (partition 0's Raft member directory) with the
+/// [`deploy_raft_log_marker`], durably and atomically: write a temp file,
+/// fsync it, rename it over the marker, then fsync the parent directory. A
+/// crash at any point leaves either no marker (plus a temp, which
+/// [`read_deploy_raft_log_marker`] reports as [`MarkerState::Torn`]) or the
+/// complete marker — never a partial one that reads as valid.
+fn write_deploy_raft_log_marker(dir: &Path) -> std::io::Result<()> {
+    write_deploy_raft_log_marker_staged(dir, true)
+}
+
+/// [`write_deploy_raft_log_marker`] with the final rename optional, so tests
+/// can reproduce a crash between the temp write and the rename.
+fn write_deploy_raft_log_marker_staged(dir: &Path, rename: bool) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let marker = deploy_raft_log_marker(dir);
+    if read_deploy_raft_log_marker(dir) == MarkerState::Valid {
         return Ok(());
     }
     if let Some(parent) = marker.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let file = std::fs::File::create(&marker)?;
-    file.sync_all()?;
+    let tmp = deploy_raft_log_marker_tmp(dir);
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(DEPLOY_RAFT_LOG_MARKER_CONTENT)?;
+        file.sync_all()?;
+    }
+    if !rename {
+        return Ok(());
+    }
+    std::fs::rename(&tmp, &marker)?;
     sync_marker_parent_dir(marker.parent())
 }
 
@@ -35982,9 +36145,16 @@ async fn host_legacy_partition0_owner(
     // member votes or acks, an unmarked dir would be moved aside on a later
     // non-owner boot, discarding acknowledged entries and its vote.
     let compacted = match part.compact_to_applied(30_000).await {
-        Ok(index) => write_deploy_raft_log_marker(&dir)
-            .map(|()| index)
-            .map_err(|e| anyhow::anyhow!("stamping the deploy-through-Raft-log marker: {e}")),
+        Ok(index) => {
+            legacy_owner_snapshot_check(index, crate::raft::durable_snapshot_index(&dir), &dir)
+                .and_then(|index| {
+                    write_deploy_raft_log_marker(&dir)
+                        .map(|()| index)
+                        .map_err(|e| {
+                            anyhow::anyhow!("stamping the deploy-through-Raft-log marker: {e}")
+                        })
+                })
+        }
         Err(e) => Err(anyhow::anyhow!(e)),
     };
     match compacted {
@@ -36008,6 +36178,32 @@ async fn host_legacy_partition0_owner(
                  boot (#2241)"
             )
         }
+    }
+}
+
+/// Verifies a legacy owner's compaction left a durable snapshot covering
+/// `compacted_index` (#2241 review). Without it the owner's log is the only
+/// copy of its state, and a resyncing replica would replay a legacy log that
+/// lacks the pre-#2229 deployments — so a missing (or stale) snapshot refuses
+/// to host partition 0 with an explicit error instead of stamping the marker.
+fn legacy_owner_snapshot_check(
+    compacted_index: u64,
+    snapshot_index: Option<u64>,
+    dir: &Path,
+) -> anyhow::Result<u64> {
+    match snapshot_index {
+        Some(index) if index >= compacted_index => Ok(compacted_index),
+        Some(index) => anyhow::bail!(
+            "partition 0's legacy deployment snapshot in {} covers index {index}, short of the \
+             compacted index {compacted_index}; refusing to stamp the marker (#2241)",
+            dir.display()
+        ),
+        None => anyhow::bail!(
+            "partition 0's legacy deployment snapshot is missing from {} after compacting \
+             through index {compacted_index}; refusing to stamp the marker or replicate the \
+             legacy log (#2241)",
+            dir.display()
+        ),
     }
 }
 
@@ -36080,7 +36276,33 @@ fn repair_legacy_partition0_log_dir(dir: Option<PathBuf>, owns_p0: bool) -> P0Ho
             return P0Hosting::Fenced;
         }
     };
-    let marked = deploy_raft_log_marker(&dir).exists();
+    let marked = match read_deploy_raft_log_marker(&dir) {
+        MarkerState::Valid => true,
+        MarkerState::Absent => false,
+        // A torn marker or an interrupted stamp: whether this dir already
+        // hosted acknowledged entries under the new format is ambiguous. A
+        // fresh dir has nothing to lose, so restamp it; with local state,
+        // never guess "legacy" (moving it aside could discard acknowledged
+        // entries and votes) — fail closed for the operator.
+        MarkerState::Torn if !has_local_state => {
+            let _ = std::fs::remove_file(deploy_raft_log_marker(&dir));
+            let _ = std::fs::remove_file(deploy_raft_log_marker_tmp(&dir));
+            return host_marked(dir);
+        }
+        MarkerState::Torn => {
+            tracing::error!(
+                "raft: partition 0's deploy-through-Raft-log marker next to {} is torn or its \
+                 stamp was interrupted, and the member holds state: cannot tell legacy from \
+                 acknowledged Raft state, NOT hosting partition 0 on this node. Inspect it, \
+                 then remove {} and {} to have it treated as legacy, or write a valid marker \
+                 (#2241)",
+                dir.display(),
+                deploy_raft_log_marker(&dir).display(),
+                deploy_raft_log_marker_tmp(&dir).display()
+            );
+            return P0Hosting::Fenced;
+        }
+    };
     if owns_p0 && has_local_state && !marked {
         return P0Hosting::OwnerLegacy(dir);
     }
