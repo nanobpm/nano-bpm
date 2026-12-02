@@ -289,7 +289,7 @@ jobs:
         run: |
           set -euo pipefail
           name=zig-linux-x86_64-0.13.0
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/$name.tar.xz" "https://ziglang.org/download/0.13.0/$name.tar.xz"
+          curl -fsSL --retry 3 --retry-all-errors -o "$RUNNER_TEMP/$name.tar.xz" "https://ziglang.org/download/0.13.0/$name.tar.xz"
           echo "d45312e61ebcc48032b77bc4cf7fd6915c11fa16e4aad116b66c9468211230ea  $RUNNER_TEMP/$name.tar.xz" | sha256sum -c -
           tar -xJf "$RUNNER_TEMP/$name.tar.xz" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/$name" >> "$GITHUB_PATH"
