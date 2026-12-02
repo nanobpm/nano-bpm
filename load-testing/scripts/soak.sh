@@ -74,9 +74,9 @@ SNAP_AT=$(( DUR/2 )); [ $SNAP_AT -lt 25 ] && SNAP_AT=25
 ( sleep $SNAP_AT
   echo "--- [$(date +%H:%M:%S)] $LABEL DISK/THROUGHPUT SAMPLE (10s window) ---"
   for ip in $IPS; do
-    read w1 c1 < <(ssh $SSHK $ip "awk '{print \$7}' /sys/block/sda/stat; curl -s localhost:8080/metrics|awk '/^nanobpm_job_completions_total.protocol=.stream/{print \$2}'" 2>/dev/null | paste -sd" ")
+    read w1 c1 < <(ssh $SSHK $ip "awk '{print \$7}' /sys/block/sda/stat; curl -s localhost:8080/metrics|awk '/^nanobpm_job_completions_total/{c+=\$2} END{print c+0}'" 2>/dev/null | paste -sd" ")
     sleep 10
-    read w2 c2 < <(ssh $SSHK $ip "awk '{print \$7}' /sys/block/sda/stat; curl -s localhost:8080/metrics|awk '/^nanobpm_job_completions_total.protocol=.stream/{print \$2}'" 2>/dev/null | paste -sd" ")
+    read w2 c2 < <(ssh $SSHK $ip "awk '{print \$7}' /sys/block/sda/stat; curl -s localhost:8080/metrics|awk '/^nanobpm_job_completions_total/{c+=\$2} END{print c+0}'" 2>/dev/null | paste -sd" ")
     mbps=$(awk "BEGIN{printf \"%.0f\", ($w2-$w1)*512/10/1048576}")
     cps=$(awk "BEGIN{printf \"%.0f\", ($c2-$c1)/10}")
     bl=$(ssh $SSHK $ip "curl -s localhost:8080/metrics|awk '/^nanobpm_active_backlog /{print \$2}'" 2>/dev/null)
