@@ -245,11 +245,15 @@ async fn main() {
     let c0 = shared.completed.load(Ordering::Relaxed);
     shared.measuring.store(true, Ordering::Relaxed);
     let t_measure = Instant::now();
+    // Explicit window markers: harnesses (local-rf3.sh) align their own
+    // sampling to these instead of guessing startup + warmup timing.
+    eprintln!("[loadgen] MEASURE_START");
     tokio::time::sleep(Duration::from_secs_f64(duration_s)).await;
     let elapsed = t_measure.elapsed().as_secs_f64();
     let p1 = shared.produced.load(Ordering::Relaxed);
     let c1 = shared.completed.load(Ordering::Relaxed);
     shared.measuring.store(false, Ordering::Relaxed);
+    eprintln!("[loadgen] MEASURE_END");
 
     // ── Stop + drain ─────────────────────────────────────────
     let _ = stop_tx.send(true);
