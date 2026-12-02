@@ -324,10 +324,6 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
     ),
 ];
 
-/// `GET /console/api/config/server` — SLA mode + the full env-parameter registry.
-///
-/// `current` is the live, possibly runtime-switched mode (the server passes its
-/// `SharedSlaMode` value in); the env var is reported only as the seed source.
 /// A startup parameter's value as `config/server` reports it (issue #2299):
 /// a credential-named parameter is fully masked, any other value has embedded
 /// URL credentials redacted.
@@ -340,6 +336,10 @@ fn redact_param_value(key: &str, value: &str) -> String {
     }
 }
 
+/// `GET /console/api/config/server` — SLA mode + the full env-parameter registry.
+///
+/// `current` is the live, possibly runtime-switched mode (the server passes its
+/// `SharedSlaMode` value in); the env var is reported only as the seed source.
 pub fn server_config_json(current: SlaMode) -> serde_json::Value {
     let raw = std::env::var("NANOBPMN_SLA_MODE").ok();
     let params: Vec<EnvParam> = PARAMS
