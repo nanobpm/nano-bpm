@@ -6260,6 +6260,7 @@ pub async fn project_trigger_enqueue(
     idempotency_key: Option<String>,
     body: serde_json::Value,
 ) -> ApiResult {
+    triggers::check_enqueue_target(name, trigger_id).map_err(trigger_error)?;
     triggers::enqueue(name, trigger_id, idempotency_key.as_deref(), &body)
         .await
         .map(|o| serde_json::to_value(o).unwrap_or_default())

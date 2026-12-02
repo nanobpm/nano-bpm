@@ -1426,6 +1426,11 @@ export type TriggerInfo = {
     action?: {
         [key: string]: unknown;
     } | null;
+    /**
+     * The secret generated for a webhook trigger when it was created (manifest `auth: "local"`, issue #2299). Producers present it as an `X-Webhook-Token` header or `Authorization: Bearer` token on the hooks ingress. Null for triggers without a generated secret. Only reachable by the local operator (the console API is loopback-only).
+     *
+     */
+    webhookSecret?: string | null;
 };
 
 export type SourceKindInfo = {

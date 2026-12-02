@@ -396,14 +396,162 @@ pub(crate) async fn webhook_ingest(
             "trigger '{trigger_id}' (type '{kind}') does not accept webhook ingress"
         )));
     }
-    if let Some(auth) = t
+    let auth = t
         .get("auth")
         .and_then(Json::as_str)
-        .filter(|s| !s.is_empty())
-    {
-        check_webhook_secret(auth, provided_token)?;
+        .filter(|s| !s.trim().is_empty());
+    match auth {
+        Some(auth) => {
+            let expected = webhook_expected_secret(project, trigger_id, auth)?;
+            check_token(&expected, provided_token)?;
+        }
+        // Issue #2299: a `webhook` trigger always requires a secret (one is
+        // generated when the trigger is created). Pack sources keep their
+        // optional `auth`.
+        None if kind == "webhook" => {
+            return Err(TriggerError::Unauthorized(format!(
+                "webhook trigger '{trigger_id}' has no secret; set its `auth` \
+                 (\"{LOCAL_SECRET_AUTH}\" or \"env:{WEBHOOK_AUTH_ENV_PREFIX}…\") to accept events"
+            )));
+        }
+        None => {}
     }
     enqueue(project, trigger_id, idem_key, body).await
+}
+
+/// `auth` value meaning "the secret generated for this trigger when it was
+/// created", kept in the project's local secret store (issue #2299).
+pub(crate) const LOCAL_SECRET_AUTH: &str = "local";
+
+/// The prefix every env var named by a trigger `auth` must carry (issue
+/// #2299), so a manifest cannot make the server compare tokens against — and
+/// so probe — arbitrary process environment such as cloud credentials.
+pub(crate) const WEBHOOK_AUTH_ENV_PREFIX: &str = "NANO_WEBHOOK_";
+
+/// Project-relative path of the generated-secret store. A dotfile, so it is
+/// left out of exports by default.
+const LOCAL_SECRETS_FILE: &str = ".nano/webhook-secrets.json";
+
+fn local_secrets_path(project: &str) -> Result<std::path::PathBuf, TriggerError> {
+    projects::project_dir(project)
+        .map(|d| d.join(LOCAL_SECRETS_FILE))
+        .ok_or_else(|| TriggerError::Manifest("invalid project name".to_string()))
+}
+
+fn read_local_secrets(project: &str) -> Result<serde_json::Map<String, Json>, TriggerError> {
+    let path = local_secrets_path(project)?;
+    match std::fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str::<Json>(&text)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .ok_or_else(|| TriggerError::Apply(format!("{LOCAL_SECRETS_FILE} is not a JSON object"))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
+        Err(e) => Err(TriggerError::Apply(format!("could not read {LOCAL_SECRETS_FILE}: {e}"))),
+    }
+}
+
+/// The generated secret for `trigger_id`, if any.
+pub(crate) fn local_webhook_secret(project: &str, trigger_id: &str) -> Option<String> {
+    read_local_secrets(project)
+        .ok()?
+        .get(trigger_id)
+        .and_then(Json::as_str)
+        .map(str::to_string)
+}
+
+/// A fresh 256-bit secret, hex-encoded.
+fn generate_secret() -> Result<String, TriggerError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes)
+        .map_err(|e| TriggerError::Apply(format!("could not generate a webhook secret: {e}")))?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Generate and store a secret for `trigger_id`; returns it.
+fn store_new_local_secret(project: &str, trigger_id: &str) -> Result<String, TriggerError> {
+    let secret = generate_secret()?;
+    let mut all = read_local_secrets(project)?;
+    all.insert(trigger_id.to_string(), json!(secret));
+    let path = local_secrets_path(project)?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| TriggerError::Apply(format!("could not create {}: {e}", parent.display())))?;
+    }
+    let text = serde_json::to_string_pretty(&Json::Object(all))
+        .map_err(|e| TriggerError::Apply(format!("could not serialize secrets: {e}")))?;
+    std::fs::write(&path, format!("{text}\n"))
+        .map_err(|e| TriggerError::Apply(format!("could not write {LOCAL_SECRETS_FILE}: {e}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(secret)
+}
+
+/// Resolve the secret a trigger's `auth` names. `local` reads the generated
+/// secret; `env:VAR` / `VAR` reads an env var, which must carry
+/// [`WEBHOOK_AUTH_ENV_PREFIX`]. A secret that is declared but unavailable
+/// **fails closed**.
+fn webhook_expected_secret(
+    project: &str,
+    trigger_id: &str,
+    auth: &str,
+) -> Result<String, TriggerError> {
+    let auth = auth.trim();
+    if auth == LOCAL_SECRET_AUTH {
+        return local_webhook_secret(project, trigger_id)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                TriggerError::Apply(format!(
+                    "webhook trigger '{trigger_id}' has no generated secret in \
+                     {LOCAL_SECRETS_FILE}; refusing to accept unauthenticated event"
+                ))
+            });
+    }
+    let var = auth.strip_prefix("env:").unwrap_or(auth);
+    if !var.starts_with(WEBHOOK_AUTH_ENV_PREFIX) {
+        return Err(TriggerError::Manifest(format!(
+            "trigger auth env '{var}' must start with {WEBHOOK_AUTH_ENV_PREFIX}"
+        )));
+    }
+    let expected = std::env::var(var).unwrap_or_default();
+    if expected.is_empty() {
+        return Err(TriggerError::Apply(format!(
+            "webhook secret env '{var}' is unset; refusing to accept unauthenticated event"
+        )));
+    }
+    Ok(expected)
+}
+
+/// The check the manual/synthetic `triggers/enqueue` endpoint applies (issue
+/// #2299): the same trigger lookup and secret resolution as the webhook
+/// ingress. The trigger must be declared, and a trigger that is protected by a
+/// secret (every `webhook` trigger) must have that secret available — the
+/// local operator (the only caller that layer admits) is not asked to present
+/// it, but an event is never enqueued for a trigger the ingress would refuse.
+pub(crate) fn check_enqueue_target(project: &str, trigger_id: &str) -> Result<(), TriggerError> {
+    let manifest = read_manifest(project)?;
+    let t = manifest
+        .get("triggers")
+        .and_then(Json::as_array)
+        .and_then(|ts| {
+            ts.iter()
+                .find(|t| t.get("id").and_then(Json::as_str) == Some(trigger_id))
+        })
+        .ok_or_else(|| TriggerError::Manifest(format!("no trigger '{trigger_id}' in manifest")))?;
+    let kind = t.get("type").and_then(Json::as_str).unwrap_or("");
+    match t
+        .get("auth")
+        .and_then(Json::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(auth) => webhook_expected_secret(project, trigger_id, auth).map(|_| ()),
+        None if kind == "webhook" => Err(TriggerError::Unauthorized(format!(
+            "webhook trigger '{trigger_id}' has no secret"
+        ))),
+        None => Ok(()),
+    }
 }
 
 /// Enforce a webhook's `auth` shared secret. `auth` names an environment
@@ -412,14 +560,14 @@ pub(crate) async fn webhook_ingest(
 /// unset secret env **fails closed** (the hook is declared protected but the
 /// deployment hasn't supplied the secret). HMAC signatures / connection-backed
 /// secrets are a later refinement (§Open questions).
+#[cfg(test)]
 fn check_webhook_secret(auth: &str, provided: Option<&str>) -> Result<(), TriggerError> {
-    let var = auth.strip_prefix("env:").unwrap_or(auth);
-    let expected = std::env::var(var).unwrap_or_default();
-    if expected.is_empty() {
-        return Err(TriggerError::Apply(format!(
-            "webhook secret env '{var}' is unset; refusing to accept unauthenticated event"
-        )));
-    }
+    let expected = webhook_expected_secret("unused", "unused", auth)?;
+    check_token(&expected, provided)
+}
+
+/// Constant-time comparison of a presented token against the expected secret.
+fn check_token(expected: &str, provided: Option<&str>) -> Result<(), TriggerError> {
     match provided {
         Some(tok) if constant_time_eq(tok.as_bytes(), expected.as_bytes()) => Ok(()),
         _ => Err(TriggerError::Unauthorized(
@@ -924,6 +1072,11 @@ pub(crate) async fn triggers_overview(project: &str) -> Result<Json, TriggerErro
                 "builtin": super::trigger_sources::is_builtin(&kind),
                 "recognized": known.contains(&kind),
                 "action": t.get("action").cloned(),
+                // The generated ingress secret (issue #2299), shown to the
+                // local operator so they can configure the producer.
+                "webhookSecret": (t.get("auth").and_then(Json::as_str) == Some(LOCAL_SECRET_AUTH))
+                    .then(|| local_webhook_secret(project, &id))
+                    .flatten(),
             }))
         })
         .collect();
@@ -1078,6 +1231,11 @@ pub(crate) fn add_trigger(
         obj.insert("connection".into(), json!(c));
     }
     obj.insert("action".into(), action.clone());
+    // Issue #2299: every webhook trigger is born with a generated secret.
+    if kind == "webhook" {
+        store_new_local_secret(project, id)?;
+        obj.insert("auth".into(), json!(LOCAL_SECRET_AUTH));
+    }
 
     arr.push(Json::Object(obj));
     write_manifest(project, &manifest)?;
@@ -2463,13 +2621,13 @@ for (let i = 0; i < 100; i++) {
     #[test]
     fn check_webhook_secret_accepts_matching_token() {
         let _g = lock();
-        let var = "NANO_TEST_WH_SECRET_OK";
+        let var = "NANO_WEBHOOK_TEST_SECRET_OK";
         unsafe {
             std::env::set_var(var, "s3cr3t");
         }
-        assert!(check_webhook_secret("env:NANO_TEST_WH_SECRET_OK", Some("s3cr3t")).is_ok());
+        assert!(check_webhook_secret("env:NANO_WEBHOOK_TEST_SECRET_OK", Some("s3cr3t")).is_ok());
         // bare VARNAME form resolves the same env var.
-        assert!(check_webhook_secret("NANO_TEST_WH_SECRET_OK", Some("s3cr3t")).is_ok());
+        assert!(check_webhook_secret("NANO_WEBHOOK_TEST_SECRET_OK", Some("s3cr3t")).is_ok());
         unsafe {
             std::env::remove_var(var);
         }
@@ -2478,16 +2636,16 @@ for (let i = 0; i < 100; i++) {
     #[test]
     fn check_webhook_secret_rejects_wrong_and_missing_token() {
         let _g = lock();
-        let var = "NANO_TEST_WH_SECRET_BAD";
+        let var = "NANO_WEBHOOK_TEST_SECRET_BAD";
         unsafe {
             std::env::set_var(var, "expected");
         }
         assert!(matches!(
-            check_webhook_secret("env:NANO_TEST_WH_SECRET_BAD", Some("nope")),
+            check_webhook_secret("env:NANO_WEBHOOK_TEST_SECRET_BAD", Some("nope")),
             Err(TriggerError::Unauthorized(_))
         ));
         assert!(matches!(
-            check_webhook_secret("env:NANO_TEST_WH_SECRET_BAD", None),
+            check_webhook_secret("env:NANO_WEBHOOK_TEST_SECRET_BAD", None),
             Err(TriggerError::Unauthorized(_))
         ));
         unsafe {
@@ -2499,11 +2657,11 @@ for (let i = 0; i < 100; i++) {
     fn check_webhook_secret_fails_closed_when_env_unset() {
         let _g = lock();
         unsafe {
-            std::env::remove_var("NANO_TEST_WH_SECRET_UNSET");
+            std::env::remove_var("NANO_WEBHOOK_TEST_SECRET_UNSET");
         }
         // Declared protected but no secret supplied → refuse (not Unauthorized).
         assert!(matches!(
-            check_webhook_secret("env:NANO_TEST_WH_SECRET_UNSET", Some("anything")),
+            check_webhook_secret("env:NANO_WEBHOOK_TEST_SECRET_UNSET", Some("anything")),
             Err(TriggerError::Apply(_))
         ));
     }
@@ -2570,17 +2728,23 @@ for (let i = 0; i < 100; i++) {
             eprintln!("skipping: no JS runtime");
             return;
         }
-        let name = setup_app(
-            r#", "triggers": [
-                { "id": "hook", "type": "webhook", "action": { "start": "p" } }
-            ]"#,
-        );
+        let name = setup_app(r#", "triggers": []"#);
+        add_trigger(
+            &name,
+            "hook",
+            "webhook",
+            &Default::default(),
+            None,
+            &json!({ "start": "p" }),
+        )
+        .unwrap();
+        let secret = local_webhook_secret(&name, "hook").expect("generated secret");
         let body = json!({ "n": 1 });
-        let first = webhook_ingest(&name, "hook", None, Some("idem-1"), &body)
+        let first = webhook_ingest(&name, "hook", Some(&secret), Some("idem-1"), &body)
             .await
             .expect("ingest");
         assert!(first.enqueued, "new event is persisted");
-        let dup = webhook_ingest(&name, "hook", None, Some("idem-1"), &body)
+        let dup = webhook_ingest(&name, "hook", Some(&secret), Some("idem-1"), &body)
             .await
             .expect("ingest");
         assert!(!dup.enqueued, "same idempotency key is collapsed");
@@ -2610,13 +2774,13 @@ for (let i = 0; i < 100; i++) {
             eprintln!("skipping: no JS runtime");
             return;
         }
-        let var = "NANO_TEST_WH_INGEST_SECRET";
+        let var = "NANO_WEBHOOK_TEST_INGEST_SECRET";
         unsafe {
             std::env::set_var(var, "letmein");
         }
         let name = setup_app(
             r#", "triggers": [
-                { "id": "hook", "type": "webhook", "auth": "env:NANO_TEST_WH_INGEST_SECRET", "action": { "start": "p" } }
+                { "id": "hook", "type": "webhook", "auth": "env:NANO_WEBHOOK_TEST_INGEST_SECRET", "action": { "start": "p" } }
             ]"#,
         );
         // Wrong token → Unauthorized, nothing persisted.
@@ -2629,6 +2793,73 @@ for (let i = 0; i < 100; i++) {
         assert!(ok.enqueued);
         unsafe {
             std::env::remove_var(var);
+        }
+    }
+
+    // --- issue #2299: webhook secrets are mandatory -----------------------
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn webhook_without_secret_is_refused_by_ingress_and_enqueue() {
+        let _g = lock();
+        let name = setup_app(
+            r#", "triggers": [
+                { "id": "hook", "type": "webhook", "action": { "start": "p" } }
+            ]"#,
+        );
+        let err = webhook_ingest(&name, "hook", None, None, &json!({})).await;
+        assert!(matches!(err, Err(TriggerError::Unauthorized(_))));
+        assert!(matches!(
+            check_enqueue_target(&name, "hook"),
+            Err(TriggerError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            check_enqueue_target(&name, "ghost"),
+            Err(TriggerError::Manifest(_))
+        ));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn generated_webhook_secret_is_required() {
+        let _g = lock();
+        let name = setup_app(r#", "triggers": []"#);
+        add_trigger(
+            &name,
+            "hook",
+            "webhook",
+            &Default::default(),
+            None,
+            &json!({ "start": "p" }),
+        )
+        .unwrap();
+        let manifest = read_manifest(&name).unwrap();
+        assert_eq!(manifest["triggers"][0]["auth"], json!(LOCAL_SECRET_AUTH));
+        let secret = local_webhook_secret(&name, "hook").expect("secret stored");
+        assert_eq!(secret.len(), 64);
+        assert!(!serde_json::to_string(&manifest).unwrap().contains(&secret));
+        for bad in [None, Some("wrong")] {
+            let r = webhook_ingest(&name, "hook", bad, None, &json!({})).await;
+            assert!(matches!(r, Err(TriggerError::Unauthorized(_))));
+        }
+        assert!(check_enqueue_target(&name, "hook").is_ok());
+        let overview = triggers_overview(&name).await.unwrap();
+        assert_eq!(overview["triggers"][0]["webhookSecret"], json!(secret));
+    }
+
+    #[test]
+    fn auth_env_names_must_carry_the_prefix() {
+        unsafe {
+            std::env::set_var("NANO_2299_NOT_ALLOWED", "x");
+        }
+        for auth in ["env:NANO_2299_NOT_ALLOWED", "HOME", "env:AWS_SECRET_ACCESS_KEY"] {
+            assert!(
+                matches!(
+                    check_webhook_secret(auth, Some("x")),
+                    Err(TriggerError::Manifest(_))
+                ),
+                "{auth} must be refused"
+            );
         }
     }
 
