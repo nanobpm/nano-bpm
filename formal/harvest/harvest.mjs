@@ -1019,6 +1019,14 @@ function parameterisedBindings(src, at, params) {
   // A helper parameter with a field's name shadows that field: it is resolved
   // through the helper-call bindings below, never as the field (#2264 review).
   const shadowed = new Set(method ? method.consumerParams : []);
+  // So does a local `Consumer<…> name = …` declared in the enclosing method
+  // before the chain: Java resolves the local, never the field (#2264 review).
+  if (method) {
+    const localRe = /\bConsumer\s*<[^;=(){}]*>\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g;
+    const scope = code.slice(method.index, at);
+    let lm;
+    while ((lm = localRe.exec(scope))) shadowed.add(lm[1]);
+  }
   for (const f of params.fields) if (!shadowed.has(f) && refs(f)) out.push([f, f]);
   if (method) {
     for (const p of method.consumerParams) {
