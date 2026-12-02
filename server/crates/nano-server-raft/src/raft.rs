@@ -3400,7 +3400,8 @@ fn raft_config(partition_id: u64) -> Config {
         // replication collapses. Bounding entries-per-RPC (with the byte-bounded
         // entries from the propose batcher) keeps each AppendEntries shippable
         // within the timeout. Env-tunable (`NANOBPMN_RAFT_MAX_PAYLOAD_ENTRIES`).
-        max_payload_entries: raft_env_u64("NANOBPMN_RAFT_MAX_PAYLOAD_ENTRIES", 16),
+        // Further clamped to the decoded-RPC cap (#2302 review).
+        max_payload_entries: replication_bounds().payload_entries,
         // PER-CHUNK budget for an InstallSnapshot segment RPC. openraft's default
         // is a mere 200 ms, and because `send_snapshot_timeout` is 0 that same
         // value also bounds the FINAL segment — whose RPC only returns after the
@@ -3480,11 +3481,35 @@ const MAX_PROPOSE_BATCH: usize = 1024;
 /// replication collapses and (sharing the stream transport) starves client
 /// traffic, wedging producers. Bounding the entry by bytes keeps each entry (and
 /// thus each AppendEntries, with `max_payload_entries`) shippable in time. The
-/// batch always contains at least its first command, so a lone oversized command
-/// still makes progress. Env-tunable (`NANOBPMN_RAFT_MAX_ENTRY_BYTES`, default
+/// batch always contains its first admitted command, so a lone command over the
+/// budget still makes progress; only a command over the cap-derived
+/// `command_limit_bytes` (which could never replicate) is rejected. Env-tunable (`NANOBPMN_RAFT_MAX_ENTRY_BYTES`, default
 /// 1 MiB).
-fn max_entry_bytes() -> u64 {
-    raft_env_u64("NANOBPMN_RAFT_MAX_ENTRY_BYTES", 1024 * 1024)
+///
+/// Clamped (with `NANOBPMN_RAFT_MAX_PAYLOAD_ENTRIES`) to the decoded-RPC cap
+/// (#2302 review) so every AppendEntries decodes on the follower.
+fn replication_bounds() -> crate::raft_net::ReplicationBounds {
+    crate::raft_net::replication_bounds_for_cap(
+        crate::raft_net::max_rpc_payload_bytes(),
+        raft_env_u64("NANOBPMN_RAFT_MAX_ENTRY_BYTES", 1024 * 1024),
+        raft_env_u64("NANOBPMN_RAFT_MAX_PAYLOAD_ENTRIES", 16),
+    )
+}
+
+/// Admits `s` into the batch unless it alone exceeds `limit`: such a
+/// command could never replicate under the RPC cap, so it is rejected to its
+/// caller rather than appended (#2302 review). Returns its size if admitted.
+fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u64 {
+    let bytes = s.item.approx_bytes();
+    if bytes > limit {
+        let _ = s.resp.send(Err(ProposeError::Other(format!(
+            "command of ~{bytes} bytes exceeds the replicated command limit of {limit} bytes \
+             (derived from NANOBPMN_RAFT_MAX_RPC_BYTES)"
+        ))));
+        return 0;
+    }
+    subs.push(s);
+    bytes
 }
 
 /// One queued command awaiting placement into a batched Raft entry, plus the
@@ -3664,7 +3689,9 @@ impl Batcher {
     ) -> Self {
         let (hi_tx, mut hi_rx) = tokio::sync::mpsc::unbounded_channel::<Submission>();
         let (lo_tx, mut lo_rx) = tokio::sync::mpsc::unbounded_channel::<Submission>();
-        let max_bytes = max_entry_bytes();
+        let bounds = replication_bounds();
+        let max_bytes = bounds.fill_bytes;
+        let command_limit = bounds.command_limit_bytes;
         let gate_raft = raft.clone();
         let gate_transport = transport.clone();
         tokio::spawn(async move {
@@ -3698,10 +3725,13 @@ impl Batcher {
                 // Track the coalesced entry's payload size so a batch of large
                 // (e.g. 50 KB-variable) commands stays within `max_bytes` and the
                 // entry remains shippable in one AppendEntries within the RPC
-                // timeout. The first command is always included, so a lone command
-                // larger than the budget still makes progress.
-                let mut batch_bytes = first.item.approx_bytes();
-                let mut subs = vec![first];
+                // timeout. A lone command larger than the budget still makes
+                // progress; one over the cap-derived limit is rejected.
+                let mut subs = Vec::new();
+                let mut batch_bytes = admit_submission(first, command_limit, &mut subs);
+                if subs.is_empty() {
+                    continue;
+                }
                 // Drain ALL pending high-priority (drain) commands into this
                 // batch first, bounded by the count and byte caps — so a
                 // completion never queues behind a backlog of creates in a later
@@ -3709,8 +3739,7 @@ impl Batcher {
                 while subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
                     match hi_rx.try_recv() {
                         Ok(s) => {
-                            batch_bytes += s.item.approx_bytes();
-                            subs.push(s);
+                            batch_bytes += admit_submission(s, command_limit, &mut subs);
                         }
                         Err(_) => break,
                     }
@@ -3723,8 +3752,7 @@ impl Batcher {
                 while subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
                     match lo_rx.try_recv() {
                         Ok(s) => {
-                            batch_bytes += s.item.approx_bytes();
-                            subs.push(s);
+                            batch_bytes += admit_submission(s, command_limit, &mut subs);
                         }
                         Err(_) => break,
                     }
@@ -5559,6 +5587,47 @@ mod tests {
     use nanobpmn_engine_core::ProcessBuilder;
 
     use super::*;
+
+    /// #2302 review: a command over the cap-derived limit is rejected to its
+    /// caller instead of being appended into an entry no follower can decode;
+    /// one within the limit is admitted.
+    #[test]
+    fn admit_submission_rejects_commands_over_the_limit() {
+        let cmd = ReplicatedCommand::new(
+            Command::CancelInstance {
+                instance_key: 1,
+                terminate_suspended: false,
+            },
+            0,
+        );
+        let size = cmd.approx_bytes();
+        let mut subs = Vec::new();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let added = admit_submission(
+            Submission {
+                item: cmd.clone(),
+                resp: tx,
+            },
+            size - 1,
+            &mut subs,
+        );
+        assert_eq!(added, 0);
+        assert!(subs.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            admit_submission(
+                Submission {
+                    item: cmd,
+                    resp: tx
+                },
+                size,
+                &mut subs
+            ),
+            size
+        );
+        assert_eq!(subs.len(), 1);
+    }
 
     fn deploy_command() -> Command {
         let proc = ProcessBuilder::new("p")

@@ -152,6 +152,57 @@ pub fn snapshot_chunk_bytes_for_cap(cap: usize) -> u64 {
         .clamp(1, OPENRAFT_DEFAULT_SNAPSHOT_CHUNK_BYTES)
 }
 
+/// Allowance for an entry's real AppendEntries JSON size over the batcher's
+/// `approx_bytes` estimate (string escaping, entry/log-id framing).
+const ENTRY_JSON_EXPANSION: u64 = 2;
+
+/// Replication bounds derived from the decoded-RPC cap (#2302 review), so a
+/// reduced `NANOBPMN_RAFT_MAX_RPC_BYTES` can never produce an AppendEntries
+/// every follower rejects (which retries cannot shrink, stalling commits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicationBounds {
+    /// The batcher stops coalescing once an entry reaches this many bytes (by
+    /// `approx_bytes`).
+    pub fill_bytes: u64,
+    /// Largest single command admitted. The batcher overshoots `fill_bytes`
+    /// by at most one command, so an entry stays under
+    /// `fill_bytes + command_limit_bytes`.
+    pub command_limit_bytes: u64,
+    /// Entries per AppendEntries RPC.
+    pub payload_entries: u64,
+}
+
+impl ReplicationBounds {
+    /// Worst-case approx bytes of one coalesced entry.
+    pub fn max_entry_bytes(&self) -> u64 {
+        self.fill_bytes.saturating_add(self.command_limit_bytes)
+    }
+}
+
+/// Pure derivation of [`ReplicationBounds`] from the RPC cap and the
+/// configured entry budget / entries-per-RPC. Total: never zero, never panics.
+pub fn replication_bounds_for_cap(
+    cap: usize,
+    configured_fill_bytes: u64,
+    configured_payload_entries: u64,
+) -> ReplicationBounds {
+    let envelope = SNAPSHOT_RPC_ENVELOPE_BYTES.min(cap / 2);
+    let room =
+        u64::try_from(cap.saturating_sub(envelope)).unwrap_or(u64::MAX) / ENTRY_JSON_EXPANSION;
+    // Shrink entries-per-RPC first, so each entry keeps room for twice the
+    // configured fill (the fill plus one overshooting command).
+    let fill_room = configured_fill_bytes.max(1).saturating_mul(2);
+    let payload_entries = configured_payload_entries.min(room / fill_room).max(1);
+    let per_entry = room / payload_entries;
+    let fill_bytes = configured_fill_bytes.min(per_entry / 2).max(1);
+    let command_limit_bytes = per_entry.saturating_sub(fill_bytes).max(1);
+    ReplicationBounds {
+        fill_bytes,
+        command_limit_bytes,
+        payload_entries,
+    }
+}
+
 /// Reverses [`encode_rpc_payload`]: returns the raw JSON, decompressing iff
 /// `compressed`. Bounded by [`max_rpc_payload_bytes`].
 pub fn decode_rpc_payload(payload: &str, compressed: bool) -> Result<String, String> {
@@ -795,6 +846,36 @@ mod codec_tests {
                 "cap {cap}"
             );
         }
+    }
+
+    /// #2302 review: an AppendEntries of `payload_entries` worst-case
+    /// entries (JSON expansion included) fits the cap at the floor, a reduced
+    /// cap and the default; default fill/entries are unchanged, and the floor
+    /// falls back to one entry per RPC.
+    #[test]
+    fn replication_bounds_fit_rpc_cap() {
+        for cap in [
+            64 * 1024,
+            1024 * 1024,
+            4 * 1024 * 1024,
+            DEFAULT_MAX_RPC_PAYLOAD_BYTES,
+        ] {
+            let b = replication_bounds_for_cap(cap, 1024 * 1024, 16);
+            assert!(b.fill_bytes > 0 && b.command_limit_bytes > 0 && b.payload_entries > 0);
+            let worst = b.payload_entries * b.max_entry_bytes() * ENTRY_JSON_EXPANSION;
+            assert!(worst <= cap as u64, "cap {cap}: {b:?}");
+        }
+        let d = replication_bounds_for_cap(DEFAULT_MAX_RPC_PAYLOAD_BYTES, 1024 * 1024, 16);
+        assert_eq!((d.fill_bytes, d.payload_entries), (1024 * 1024, 16));
+        assert!(d.command_limit_bytes >= 1024 * 1024);
+        let floor = replication_bounds_for_cap(64 * 1024, 1024 * 1024, 16);
+        assert_eq!(floor.payload_entries, 1);
+        // Degenerate configuration stays total.
+        let b = replication_bounds_for_cap(0, 0, 0);
+        assert_eq!(
+            (b.fill_bytes, b.command_limit_bytes, b.payload_entries),
+            (1, 1, 1)
+        );
     }
 
     /// #1661: the outbound requirement is derived from the entries actually
