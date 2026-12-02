@@ -306,20 +306,77 @@ export async function manifestWorkers(
 }
 
 /// Turn a datasource `url` into a filesystem path for file-backed drivers.
-/// Accepts `file:./app.db`, `file:app.db`, `file:/abs/app.db`, a bare relative
-/// or absolute path, or `:memory:`. Relative paths resolve against the project
+/// Accepts `file:./app.db`, `file:app.db`, a bare relative path,
+/// or `:memory:`. Relative paths resolve against the project
 /// root so `file:./app.db` is the same file wherever the consumer's cwd is.
+///
+/// The file must stay inside the project directory (issue #2299): an absolute
+/// path (POSIX or Windows), a `..` segment, or a URI query is refused, so a
+/// datasource can never open — and so read or write — a database elsewhere on
+/// the host.
 export function sqlitePath(url: string, root: string): string {
   let p = url.startsWith("file:") ? url.slice("file:".length) : url;
   if (p === "" || p === ":memory:") return ":memory:";
   while (p.startsWith("./")) p = p.slice(2);
-  if (!p.startsWith("/")) p = `${root}/${p}`;
-  return p;
+  const segments = p.split(/[\\/]/);
+  if (
+    p.startsWith("/") ||
+    p.startsWith("\\") ||
+    /^[A-Za-z]:/.test(p) ||
+    p.includes("?") ||
+    segments.includes("..")
+  ) {
+    throw new Error(
+      `sqlite datasource url "${url}" must name a file inside the project directory`,
+    );
+  }
+  return `${root}/${p}`;
 }
 
 // --- SQLite driver (core) --------------------------------------------------
 
+import * as nodeSqlite from "node:sqlite";
 import { DatabaseSync } from "node:sqlite";
+
+/// Statements a datasource connection may never run (issue #2299): reaching
+/// another database file (`ATTACH`, which also backs `VACUUM INTO`), `DETACH`,
+/// and loading native code (`load_extension`). Used as a lexical guard only on
+/// Node builds whose `node:sqlite` lacks `setAuthorizer` (< 24.10).
+const FORBIDDEN_SQL = /\b(attach|detach|load_extension)\b|\bvacuum\b[\s\S]*\binto\b/i;
+
+/// Deny the [`FORBIDDEN_SQL`] capabilities on `db`: through SQLite's
+/// authorizer where available (it sees every statement, whatever the
+/// spelling), else by refusing statement text that names them.
+function lockDown(db: DatabaseSync): (sql: string) => void {
+  const withAuth = db as DatabaseSync & {
+    setAuthorizer?: (
+      cb: (action: number, a: string | null, b: string | null) => number,
+    ) => void;
+  };
+  // A namespace read, not a named import: `constants` is absent on the oldest
+  // supported Node, where a missing named export would fail module load.
+  const SQLITE = (nodeSqlite as { constants?: Record<string, number> }).constants;
+  if (typeof withAuth.setAuthorizer === "function" && SQLITE) {
+    withAuth.setAuthorizer((action, a, b) => {
+      if (action === SQLITE.SQLITE_ATTACH || action === SQLITE.SQLITE_DETACH) {
+        return SQLITE.SQLITE_DENY;
+      }
+      if (
+        action === SQLITE.SQLITE_FUNCTION &&
+        (a ?? b ?? "").toLowerCase() === "load_extension"
+      ) {
+        return SQLITE.SQLITE_DENY;
+      }
+      return SQLITE.SQLITE_OK;
+    });
+    return () => {};
+  }
+  return (sql: string) => {
+    if (FORBIDDEN_SQL.test(sql)) {
+      throw new Error("not authorized: ATTACH, DETACH, VACUUM INTO and load_extension are disabled");
+    }
+  };
+}
 
 /** How long a connection waits for a contended SQLite lock before failing (#1287). */
 export const SQLITE_BUSY_TIMEOUT_MS = 5000;
@@ -452,8 +509,13 @@ class SqliteDataSource implements DataSource {
   #db: DatabaseSync;
   #onClose?: () => void;
 
+  #guard: (sql: string) => void;
+
   constructor(path: string, onClose?: () => void) {
-    this.#db = new DatabaseSync(path);
+    // Extension loading stays off (the node:sqlite default, pinned here), and
+    // ATTACH/DETACH/VACUUM INTO are denied (issue #2299).
+    this.#db = new DatabaseSync(path, { allowExtension: false } as never);
+    this.#guard = lockDown(this.#db);
     // Every data op runs in its own process with its own connection, so a
     // project DB routinely has concurrent writers (a webhook enqueue racing an
     // inbox poll). node:sqlite's default busy timeout is 0, which fails the
@@ -467,11 +529,13 @@ class SqliteDataSource implements DataSource {
   }
 
   query(sql: string, params: unknown[] = []): Promise<Row[]> {
+    this.#guard(sql);
     const rows = this.#db.prepare(sql).all(...(params as never[]));
     return Promise.resolve(rows as Row[]);
   }
 
   exec(sql: string, params: unknown[] = []): Promise<ExecResult> {
+    this.#guard(sql);
     const r = this.#db.prepare(sql).run(...(params as never[]));
     return Promise.resolve({
       changed: Number(r.changes),

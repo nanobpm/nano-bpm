@@ -51,9 +51,63 @@ test("resolveSource flips driver+url from env", () => {
 test("sqlitePath resolves file: urls against project root", () => {
   assertEquals(sqlitePath("file:./app.db", "/proj"), "/proj/app.db");
   assertEquals(sqlitePath("file:app.db", "/proj"), "/proj/app.db");
-  assertEquals(sqlitePath("file:/abs/app.db", "/proj"), "/abs/app.db");
   assertEquals(sqlitePath("app.db", "/proj"), "/proj/app.db");
+  assertEquals(sqlitePath("file:./db/app.db", "/proj"), "/proj/db/app.db");
   assertEquals(sqlitePath(":memory:", "/proj"), ":memory:");
+});
+
+// Issue #2299: a datasource file must stay inside the project directory.
+test("sqlitePath refuses paths outside the project", () => {
+  for (const url of [
+    "file:/abs/app.db",
+    "/etc/passwd",
+    "file:../other/app.db",
+    "file:./db/../../x.db",
+    "C:/x.db",
+    "file:app.db?mode=ro",
+  ]) {
+    let threw = false;
+    try {
+      sqlitePath(url, "/proj");
+    } catch {
+      threw = true;
+    }
+    assertEquals(threw, true, `${url} must be refused`);
+  }
+});
+
+// Issue #2299: a datasource connection can never reach another database file
+// or load native code.
+test("openDataSource denies ATTACH, DETACH, VACUUM INTO and load_extension", async () => {
+  const root = await makeTempDir();
+  await writeTextFile(
+    `${root}/nano.app.json`,
+    JSON.stringify({
+      data: { default: "app", sources: { app: { driver: "sqlite", url: "file:./locked.db" } } },
+    }),
+  );
+  const ds = await openDataSource(undefined, { cwd: root });
+  try {
+    await ds.exec("CREATE TABLE t (x INTEGER)");
+    for (const sql of [
+      `ATTACH DATABASE '${root}/other.db' AS other`,
+      "DETACH DATABASE main",
+      `VACUUM INTO '${root}/copy.db'`,
+      "SELECT load_extension('nope')",
+    ]) {
+      await assertRejects(
+        async () => {
+          await (sql.startsWith("SELECT") ? ds.query(sql) : ds.exec(sql));
+        },
+      );
+    }
+    // Ordinary statements still work.
+    await ds.exec("INSERT INTO t (x) VALUES (1)");
+    assertEquals((await ds.query("SELECT x FROM t")).length, 1);
+  } finally {
+    ds.close();
+    await remove(root, { recursive: true });
+  }
 });
 
 test("openDataSource: SQLite roundtrip, tx, and schema", async () => {
