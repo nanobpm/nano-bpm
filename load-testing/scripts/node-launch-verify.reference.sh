@@ -41,10 +41,9 @@ if [ -n "$EXP_MODE" ] && [ "$EXP_MODE" != "sqlite" ]; then
   EXP_ARG+=(--setenv=NANOBPMN_READ_EXPORTER="$EXP_MODE")
   [ -n "$EXP_ENDPOINT" ] && EXP_ARG+=(--setenv=NANOBPMN_EXPORTER_ENDPOINT="$EXP_ENDPOINT")
 fi
-# Falcon cluster-channel secret (ADR 0039). Omitted => launcher does not set the env
-# (byte-identical to the pre-0039 launcher: /cluster stays open on the load-test VPC).
-SEC_ARG=()
-[ -n "$CLUSTER_SECRET" ] && SEC_ARG+=(--setenv=NANOBPMN_CLUSTER_SECRET="$CLUSTER_SECRET")
+# Falcon cluster-channel secret (ADR 0039). Always set: the guard above exits 2
+# when $6 is empty, so every node gets the shared secret (#2302).
+SEC_ARG=(--setenv=NANOBPMN_CLUSTER_SECRET="$CLUSTER_SECRET")
 sudo systemd-run --unit=nano --collect \
   --uid=$(id -u) --gid=$(id -g) \
   --setenv=HOME=$HOME --setenv=PORT=8080 \
@@ -66,4 +65,4 @@ sudo systemd-run --unit=nano --collect \
   --setenv=NANOBPMN_STREAM_LIVENESS_MS="$LIVENESS" \
   $HOME/nano-gw
 sleep 3
-systemctl is-active nano.service && echo "LAUNCHED-VERIFY node-$NID replicate_activation=DEFAULT maxBacklog=$MAXBKLOG liveness=$LIVENESS exporter=${EXP_MODE:-sqlite} cluster_secret=$([ -n "$CLUSTER_SECRET" ] && echo set || echo unset) sha $(sha256sum ~/nano-gw|cut -c1-16)"
+systemctl is-active nano.service && echo "LAUNCHED-VERIFY node-$NID replicate_activation=DEFAULT maxBacklog=$MAXBKLOG liveness=$LIVENESS exporter=${EXP_MODE:-sqlite} cluster_secret=set sha $(sha256sum ~/nano-gw|cut -c1-16)"
