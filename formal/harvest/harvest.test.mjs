@@ -1514,3 +1514,17 @@ test('a local shadowing the parameterised field is not an indirect read (#2305 r
     for (const c of chains) assert.doesNotMatch(c.reason ?? '', /indirect-parameterised-consumer/);
   }
 });
+
+test('a Consumer in a sibling argument of an enclosing call does not reject the chain (#2305 review)', () => {
+  const chains = parseFile(`class T { ${MI_PARAMS}
+      private final Consumer<MultiInstanceLoopCharacteristicsBuilder> composed = m -> { miBuilder.accept(m); };
+      void a() { accept(Bpmn.createExecutableProcess("plain").startEvent().endEvent().done(), composed); }
+      void b() { pair(Bpmn.createExecutableProcess("x").startEvent().endEvent().done(), Bpmn.createExecutableProcess("y").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(composed)).endEvent().done()); }
+    }`);
+  const byId = (id) => chains.filter((c) => c.processId === id);
+  for (const id of ['plain', 'x']) {
+    assert.ok(byId(id).length >= 1);
+    for (const c of byId(id)) { assert.equal(c.reason, null); assert.equal(c.variant, null); }
+  }
+  for (const c of byId('y')) assert.equal(c.reason, 'indirect-parameterised-consumer: composed reads miBuilder');
+});

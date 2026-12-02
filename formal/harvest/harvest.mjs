@@ -1189,7 +1189,7 @@ export function parseFile(src) {
     const { consumers, ambiguous } = visibleConsumers(clean, consumerDecls, at, params ? params.fields : []);
     // A chain that references a Consumer whose owner could not be decided gets
     // that diagnostic as its reason, never a guessed model (#2305).
-    const chainText = maskLiterals(statementText(clean, at));
+    const chainText = maskLiterals(chainSource(clean, at));
     // Follow named Consumers transitively (with a visited set against
     // cycles): a diagnosed Consumer reached only through another Consumer's
     // body must still reject the chain (#2305 review).
@@ -1253,6 +1253,39 @@ export function parseFile(src) {
 }
 
 /**
+ * The source text of the createExecutableProcess chain at `at`: the head call
+ * plus its run of `.name(args)` calls, ending after `.done()` or at the first
+ * token that is not a chained call. Unlike statementText it never extends into
+ * sibling arguments of an enclosing call (`accept(chain, composed)`), so a
+ * Consumer used beside the chain cannot be attributed to it (#2305 review).
+ * Falls back to the whole statement when the chain is unbalanced.
+ */
+function chainSource(src, at) {
+  let i = at + 'Bpmn.createExecutableProcess'.length;
+  for (;;) {
+    while (i < src.length && /\s/.test(src[i])) i++;
+    if (src[i] === '(') {
+      const c = callArgs(src, i);
+      if (!c) return statementText(src, at);
+      i = c.end;
+      continue;
+    }
+    if (src[i] !== '.') return src.slice(at, i);
+    const mstart = i + 1;
+    let j = mstart;
+    while (j < src.length && /[A-Za-z0-9_]/.test(src[j])) j++;
+    if (j === mstart) return src.slice(at, i);
+    const name = src.slice(mstart, j);
+    i = j;
+    if (name === 'done') {
+      while (i < src.length && /\s/.test(src[i])) i++;
+      if (src[i] === '(') { const d = callArgs(src, i); return src.slice(at, d ? d.end : i); }
+      return src.slice(at, i);
+    }
+  }
+}
+
+/**
  * The parameterised-Consumer bindings a chain at `at` depends on, as
  * `[[name, field]…]` (bind `name` to the row value of parameter `field`), or
  * null when it depends on none. A chain depends on a field when its statement
@@ -1265,7 +1298,7 @@ export function parseFile(src) {
  */
 function parameterisedBindings(src, at, params) {
   // String/char literals are masked so `"miBuilder"` is not a field use (#2264 review).
-  const text = maskLiterals(statementText(src, at));
+  const text = maskLiterals(chainSource(src, at));
   const code = maskLiterals(src);
   const refs = (name) => new RegExp(`(?<![A-Za-z0-9_$.])${name.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`).test(text);
   // Each USE of field `f` in the statement is resolved at its own position, so
