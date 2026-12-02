@@ -1022,10 +1022,14 @@ function parameterisedBindings(src, at, params) {
   // So does a local `Consumer<…> name = …` declared in the enclosing method
   // before the chain: Java resolves the local, never the field (#2264 review).
   if (method) {
-    const localRe = /\bConsumer\s*<[^;=(){}]*>\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=/g;
+    // Any declaration form counts: typed (`Consumer<X> name =`), `var`/`final var`,
+    // and declare-then-assign (`Consumer<X> name;`) (#2264 review).
     const scope = code.slice(method.index, at);
-    let lm;
-    while ((lm = localRe.exec(scope))) shadowed.add(lm[1]);
+    for (const f of params.fields) {
+      const n = f.replace(/\$/g, '\\$');
+      const decl = new RegExp(`(?:\\bvar|>|\\bConsumer)\\s+${n}\\s*[=;]`);
+      if (decl.test(scope)) shadowed.add(f);
+    }
   }
   for (const f of params.fields) if (!shadowed.has(f) && refs(f)) out.push([f, f]);
   if (method) {

@@ -1054,3 +1054,40 @@ test('a local Consumer shadowing the parameterised field is not expanded per row
   assert.equal(chains.length, 1);
   assert.equal(chains[0].variant, null);
 });
+
+test('a `var` local shadowing the parameterised field is not expanded per row (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+                                {"b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      }
+      void t() {
+        final var miBuilder = (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential();
+        Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+      }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a declared-then-assigned local shadowing the parameterised field is not expanded per row (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+                                {"b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      }
+      void t() {
+        Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+        miBuilder = m -> m.sequential();
+        Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+      }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
