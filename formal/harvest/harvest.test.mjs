@@ -1620,3 +1620,30 @@ test('a sibling method parameter in an anonymous class is not a field and hides 
     new Runnable() { ${run.replace('(miBuilder))', '(MI))').replace('String miBuilder', 'String MI')} }; } }`);
   assert.deepEqual(miKinds(o), ['parallel'], JSON.stringify(o));
 });
+
+test('nested local shadowing: the innermost Consumer local wins, parallel and sequential (#2305 review)', () => {
+  const chain = 'Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(MI)).endEvent().done();';
+  const C = 'Consumer<MultiInstanceLoopCharacteristicsBuilder>';
+  for (const [outer, inner] of [['parallel', 'sequential'], ['sequential', 'parallel']]) {
+    for (const wrap of [
+      (b) => `new Runnable() { public void run() { ${b} } };`,
+      (b) => `class L { void run() { ${b} } }`,
+    ]) {
+      const [c] = parseFile(`class T { void outer() { final ${C} MI = m -> m.${outer}();
+        ${wrap(`final ${C} MI = m -> m.${inner}(); ${chain}`)} } }`);
+      assert.equal(c.reason, null, JSON.stringify(c));
+      assert.deepEqual(miKinds(c), [inner]);
+    }
+  }
+});
+
+test('nested local shadowing: an inner non-Consumer local hides the outer Consumer (#2305 review)', () => {
+  const chain = 'Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(MI)).endEvent().done();';
+  for (const kind of ['parallel', 'sequential']) {
+    const [c] = parseFile(`class T { void outer() {
+      final Consumer<MultiInstanceLoopCharacteristicsBuilder> MI = m -> m.${kind}();
+      new Runnable() { public void run() { String MI = "x"; ${chain} } }; } }`);
+    assert.notEqual(c.reason, null, JSON.stringify(c));
+    assert.deepEqual(miKinds(c), []);
+  }
+});

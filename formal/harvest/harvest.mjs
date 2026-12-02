@@ -486,6 +486,20 @@ export function visibleConsumers(src, decls, at, paramFields = []) {
         locals.length = 0;
         locals.push(...innerLocals);
       }
+      // Nested shadowing: a local of an anonymous/local-class method nested in
+      // the outer local's scope is the innermost binding and wins, as in Java.
+      // Only locals of the same innermost method remain candidates; two of
+      // those still in scope cannot be told apart and are diagnosed (#2305).
+      if (locals.length > 1) {
+        const depth = (d) => enclosingMethod(src, d.at).index;
+        const deepest = Math.max(...locals.map(depth));
+        const innermost = locals.filter((d) => depth(d) === deepest);
+        locals.length = 0;
+        locals.push(...innermost);
+      }
+      // A later non-Consumer local or lambda parameter of the same name (e.g.
+      // in an anonymous-class method) shadows the chosen Consumer local.
+      if (locals.length === 1 && shadowedByLocal(code, locals[0].end, pos, name)) continue;
       if (locals.length === 1) chosen.set(name, locals[0]);
       else if (locals.length > 1) {
         amb[name] = `ambiguous-consumer-owner: ${name} (${locals.length} locals in scope)`;
