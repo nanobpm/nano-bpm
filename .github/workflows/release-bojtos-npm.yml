@@ -67,6 +67,7 @@ jobs:
       - name: Install binaryen (wasm-opt)
         uses: ./.github/actions/build-tools
         with:
+          cache-scope: release
           binaryen: 'true'
 
       # Build the in-browser engine wasm from source so the published
@@ -76,6 +77,7 @@ jobs:
       - name: Build engine-wasm (make console-wasm)
         uses: ./.github/actions/engine-wasm-pkg
         with:
+          cache-scope: release
           # A release build starts cold rather than from a PR-populated cache.
           rust-cache: 'false'
 

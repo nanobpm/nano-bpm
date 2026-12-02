@@ -8,6 +8,14 @@ description: >-
   libduckdb-sys version locked in processos/Cargo.lock
   (scripts/libduckdb-version.mjs). Only a cold cache touches the network.
   Requires Node on PATH (ubuntu runners ship it).
+inputs:
+  cache-scope:
+    description: >-
+      Cache namespace (#2286). 'ci' (default) keeps the shared CI keys. Any
+      other value (release and publish workflows pass 'release') prefixes every
+      cache key with it, so the job only restores entries written under that
+      scope, never ones main-branch or PR CI can write.
+    default: 'ci'
 runs:
   using: composite
   steps:
@@ -22,7 +30,7 @@ runs:
         path: ~/.cache/nanobpm-libduckdb/${{ steps.ver.outputs.duckdb }}
         # The pinned digest is in the key so entries cached before checksum
         # verification existed (#2286) can never be restored unverified.
-        key: libduckdb-${{ runner.os }}-${{ runner.arch }}-${{ steps.ver.outputs.duckdb }}-${{ steps.ver.outputs.sha256 }}
+        key: ${{ inputs.cache-scope != 'ci' && format('{0}-', inputs.cache-scope) || '' }}libduckdb-${{ runner.os }}-${{ runner.arch }}-${{ steps.ver.outputs.duckdb }}-${{ steps.ver.outputs.sha256 }}
     - name: Download libduckdb (cold cache only)
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash

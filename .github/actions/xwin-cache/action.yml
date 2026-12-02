@@ -10,6 +10,14 @@ description: >-
   version, so a tool bump busts the cache; only a cold cache touches the
   network. The Install cargo-xwin step must run BEFORE this action (the key
   derives from the installed binary's version).
+inputs:
+  cache-scope:
+    description: >-
+      Cache namespace (#2286). 'ci' (default) keeps the shared CI keys. Any
+      other value (release and publish workflows pass 'release') prefixes every
+      cache key with it, so the job only restores entries written under that
+      scope, never ones main-branch or PR CI can write.
+    default: 'ci'
 runs:
   using: composite
   steps:
@@ -33,7 +41,7 @@ runs:
         # XWIN_CACHE_DIR (exported below) redirects cargo-xwin's default
         # ~/.cache/cargo-xwin here, so the cached path is the one it reads.
         path: ~/.cache/cargo-xwin
-        key: cargo-xwin-${{ runner.os }}-${{ runner.arch }}-${{ steps.ver.outputs.version }}
+        key: ${{ inputs.cache-scope != 'ci' && format('{0}-', inputs.cache-scope) || '' }}cargo-xwin-${{ runner.os }}-${{ runner.arch }}-${{ steps.ver.outputs.version }}
     - name: Point cargo-xwin at the cached CRT/SDK
       shell: bash
       # XWIN_ARCH=x86_64: the clippy matrix only ever cross-checks

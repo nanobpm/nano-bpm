@@ -95,12 +95,14 @@ jobs:
         if: matrix.apt != ''
         uses: ./.github/actions/build-tools
         with:
+          cache-scope: release
           apt: ${{ matrix.apt }}
 
       - name: Install mold linker (linux x64)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         uses: ./.github/actions/build-tools
         with:
+          cache-scope: release
           mold: 'true'
 
       # DuckDB (libduckdb-sys) compiles a large amount of C++; a cold build can

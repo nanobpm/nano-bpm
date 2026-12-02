@@ -57,6 +57,7 @@ jobs:
       - name: Install binaryen (wasm-opt)
         uses: ./.github/actions/build-tools
         with:
+          cache-scope: release
           binaryen: 'true'
 
       # Build the wasm from source in the release job so the published tarball

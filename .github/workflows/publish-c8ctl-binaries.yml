@@ -86,8 +86,8 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
-          cache: npm
-          cache-dependency-path: console/package-lock.json
+          # No `cache: npm`: setup-node's npm cache key is shared with CI
+          # (#2286). `npm ci` still verifies every tarball against the lockfile.
 
       # Needed to regenerate the in-browser μ-nano test-run engine from source
       # (engine-wasm -> console/src/wasm) so the distribution ships a freshly
@@ -101,6 +101,7 @@ jobs:
       - name: Install mold linker
         uses: ./.github/actions/build-tools
         with:
+          cache-scope: release
           mold: 'true'
 
       # No Swatinem/rust-cache: release builds start cold (#2286).
@@ -110,9 +111,13 @@ jobs:
         # wasm-bindgen/binaryen tool dir, so `make console-wasm` never depends
         # on a live GitHub Releases download on a warm cache.
         uses: ./.github/actions/wasm-pack-cache
+        with:
+          cache-scope: release
 
       - name: Restore the cached openapi-generator JAR (#1684)
         uses: ./.github/actions/openapi-generator-cache
+        with:
+          cache-scope: release
 
       - name: Generate REST layer + stubs
         shell: bash
@@ -282,6 +287,7 @@ jobs:
         if: matrix.zig
         uses: ./.github/actions/cargo-tool
         with:
+          cache-scope: release
           # Pinned to 0.23.2 — the version compatible with the pinned zig 0.13.0
           # across ALL our targets. The compatible window is a single release:
           #   * aarch64 needs the `-Wl,--fix-cortex-a53-843419` linker-arg filter.

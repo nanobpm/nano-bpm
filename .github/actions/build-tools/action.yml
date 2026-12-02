@@ -12,6 +12,13 @@ description: >-
   path for extra distro packages (`apt` input). Guarded by
   scripts/no-bare-apt.test.mjs: no workflow or other action may call apt-get.
 inputs:
+  cache-scope:
+    description: >-
+      Cache namespace (#2286). 'ci' (default) keeps the shared CI keys. Any
+      other value (release and publish workflows pass 'release') prefixes every
+      cache key with it, so the job only restores entries written under that
+      scope, never ones main-branch or PR CI can write.
+    default: 'ci'
   mold:
     description: Install the mold linker (.cargo/config.toml links x86_64 Linux with -fuse-ld=mold).
     default: 'false'
@@ -38,7 +45,7 @@ runs:
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.cache/nanobpm-build-tools
-        key: build-tools-${{ runner.os }}-${{ runner.arch }}-m${{ inputs.mold }}-b${{ inputs.binaryen }}-${{ hashFiles('.github/actions/build-tools/install.sh') }}
+        key: ${{ inputs.cache-scope != 'ci' && format('{0}-', inputs.cache-scope) || '' }}build-tools-${{ runner.os }}-${{ runner.arch }}-m${{ inputs.mold }}-b${{ inputs.binaryen }}-${{ hashFiles('.github/actions/build-tools/install.sh') }}
     - name: Install build tools
       shell: bash
       env:

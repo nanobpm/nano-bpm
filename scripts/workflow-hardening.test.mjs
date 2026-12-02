@@ -70,33 +70,121 @@ test('every workflow declares a top-level permissions block', () => {
   assert.deepEqual(bad, []);
 });
 
-/** Caches main-branch CI can write, restored by a release/publish workflow. */
-export function releaseCacheUses(text) {
+/** Local composite actions that restore an Actions cache, directly or via a nested local action. */
+export function cacheBearingActions(actions) {
+  const local = (text) => [...text.matchAll(/uses:\s*\.\/\.github\/actions\/([\w-]+)/g)].map((m) => m[1]);
+  const direct = (text) => /uses:\s*(actions\/cache(\/restore)?|Swatinem\/rust-cache)@/.test(text.replace(/(^|\s)#.*$/gm, ''));
+  const set = new Set(Object.keys(actions).filter((a) => direct(actions[a])));
+  let grew = true;
+  while (grew) {
+    grew = false;
+    for (const [a, text] of Object.entries(actions)) {
+      if (!set.has(a) && local(text).some((n) => set.has(n))) {
+        set.add(a);
+        grew = true;
+      }
+    }
+  }
+  return set;
+}
+
+/** The `with:` block text of the step whose `uses:` is on line index i. */
+function stepWith(lines, i) {
+  const after = lines.slice(i + 1);
+  const end = after.findIndex((n) => /^\s*-\s/.test(n) || /^\S/.test(n));
+  return (end < 0 ? after : after.slice(0, end)).join('\n');
+}
+
+const SCOPE_PREFIX = "${{ inputs.cache-scope != 'ci' && format('{0}-', inputs.cache-scope) || '' }}";
+
+/**
+ * Release/publish cache rules (#2286): a release job restores only caches
+ * under the release-scoped key prefix, which CI never writes. Flags direct
+ * cache restores, `cache:` inputs of setup-* actions, an engine-wasm-pkg that
+ * runs rust-cache, and any cache-bearing local action without
+ * `cache-scope: release`.
+ */
+export function releaseCacheUses(text, cacheBearing) {
   const bad = [];
-  text.split('\n').forEach((line, i) => {
+  const lines = text.split('\n');
+  lines.forEach((line, i) => {
     const l = line.replace(/(^|\s)#.*$/, '');
     if (/uses:\s*Swatinem\/rust-cache@/.test(l)) bad.push(`line ${i + 1}: Swatinem/rust-cache`);
-    if (/^\s*cache:\s*['"]?maven/.test(l)) bad.push(`line ${i + 1}: cache: maven`);
+    if (/uses:\s*actions\/cache(\/restore)?@/.test(l)) bad.push(`line ${i + 1}: actions/cache`);
+    if (/^\s*cache:\s*\S/.test(l)) bad.push(`line ${i + 1}: ${l.trim()}`);
     if (/^\s*rust-cache:\s*['"]?true/.test(l)) bad.push(`line ${i + 1}: rust-cache: true`);
-    if (/uses:\s*\.\/\.github\/actions\/engine-wasm-pkg/.test(l)) {
-      // engine-wasm-pkg runs rust-cache unless the caller opts out.
-      const after = text.split('\n').slice(i + 1);
-      const end = after.findIndex((n) => /^\s*-\s/.test(n));
-      const rest = (end < 0 ? after : after.slice(0, end)).join('\n');
-      if (!/rust-cache:\s*['"]?false/.test(rest)) bad.push(`line ${i + 1}: engine-wasm-pkg without rust-cache: 'false'`);
+    const m = l.match(/uses:\s*\.\/\.github\/actions\/([\w-]+)/);
+    if (!m) return;
+    const w = stepWith(lines, i);
+    if (m[1] === 'engine-wasm-pkg' && !/rust-cache:\s*['"]?false/.test(w)) {
+      bad.push(`line ${i + 1}: engine-wasm-pkg without rust-cache: 'false'`);
+    }
+    if (cacheBearing.has(m[1]) && !/^\s*cache-scope:\s*['"]?release['"]?\s*$/m.test(w)) {
+      bad.push(`line ${i + 1}: ${m[1]} without cache-scope: release`);
     }
   });
   return bad;
 }
 
-test('release and publish workflows do not restore CI-writable build caches', () => {
+/** Cache-bearing composite rules: every cache key is scope-prefixed and the scope is forwarded. */
+export function unscopedActionCaches(name, text, cacheBearing) {
+  const bad = [];
+  if (!/^\s{2}cache-scope:\s*$/m.test(text) || !/default:\s*'ci'/.test(text)) bad.push(`${name}: no cache-scope input defaulting to 'ci'`);
+  const lines = text.split('\n');
+  lines.forEach((line, i) => {
+    if (/^\s*key:\s*/.test(line) && !line.includes(`key: ${SCOPE_PREFIX}`)) bad.push(`${name}:${i + 1}: cache key not scope-prefixed`);
+    if (/^\s*restore-keys:/.test(line)) {
+      for (let j = i + 1; j < lines.length && !/^\s*[\w-]+:/.test(lines[j]) && !/^\s*-\s/.test(lines[j]); j++) {
+        if (lines[j].trim() && !lines[j].trim().startsWith(SCOPE_PREFIX)) bad.push(`${name}:${j + 1}: restore key not scope-prefixed`);
+      }
+    }
+    const m = line.match(/uses:\s*\.\/\.github\/actions\/([\w-]+)/);
+    if (m && cacheBearing.has(m[1]) && !/cache-scope:\s*\$\{\{\s*inputs\.cache-scope\s*\}\}/.test(stepWith(lines, i))) {
+      bad.push(`${name}:${i + 1}: ${m[1]} does not forward cache-scope`);
+    }
+  });
+  return bad;
+}
+
+function loadActions() {
+  return Object.fromEntries(
+    readdirSync(actionsDir)
+      .filter((d) => existsSync(join(actionsDir, d, 'action.yml')))
+      .map((d) => [d, readFileSync(join(actionsDir, d, 'action.yml'), 'utf8')]),
+  );
+}
+
+const isRelease = (name) => /\/(release|publish)-[^/]+$/.test(name);
+
+test('release and publish workflows restore only release-scoped caches', () => {
+  const bearing = cacheBearingActions(loadActions());
   const bad = yamlFiles()
-    .filter(({ workflow, name }) => workflow && /\/(release|publish)-[^/]+$/.test(name))
-    .flatMap(({ name, path }) => releaseCacheUses(readFileSync(path, 'utf8')).map((b) => `${name} ${b}`));
+    .filter(({ workflow, name }) => workflow && isRelease(name))
+    .flatMap(({ name, path }) => releaseCacheUses(readFileSync(path, 'utf8'), bearing).map((b) => `${name} ${b}`));
   assert.deepEqual(bad, []);
 });
 
-test('the release-cache guard flags rust-cache, maven cache and an opted-in engine-wasm-pkg', () => {
+test('cache-bearing composite actions prefix every key with the cache scope and forward it', () => {
+  const actions = loadActions();
+  const bearing = cacheBearingActions(actions);
+  assert.ok(bearing.has('build-tools') && bearing.has('engine-wasm-pkg'), 'cache-bearing detection is not vacuous');
+  const bad = [...bearing].flatMap((a) => unscopedActionCaches(a, actions[a], bearing));
+  assert.deepEqual(bad, []);
+});
+
+test('only release and publish workflows write the release cache scope', () => {
+  const bad = yamlFiles()
+    .filter(({ name }) => !isRelease(name))
+    .flatMap(({ name, path }) =>
+      readFileSync(path, 'utf8')
+        .split('\n')
+        .flatMap((l, i) => (/^\s*cache-scope:\s*['"]?release/.test(l) ? [`${name}:${i + 1}`] : [])),
+    );
+  assert.deepEqual(bad, []);
+});
+
+test('the release-cache guard flags every CI-shared cache shape', () => {
+  const bearing = new Set(['build-tools', 'engine-wasm-pkg']);
   const yml = [
     '      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2',
     '          cache: maven',
@@ -105,12 +193,58 @@ test('the release-cache guard flags rust-cache, maven cache and an opted-in engi
     '      - uses: ./.github/actions/engine-wasm-pkg',
     '        with:',
     "          rust-cache: 'false'",
+    '          cache-scope: release',
+    '          cache: npm',
+    '      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4',
+    '      - uses: ./.github/actions/build-tools',
+    '        with:',
+    '          cache-scope: ci',
+    '      - uses: ./.github/actions/build-tools',
+    '        with:',
+    '          cache-scope: release',
+    '      - uses: ./.github/actions/assert-release-ref',
   ].join('\n');
-  assert.deepEqual(releaseCacheUses(yml), [
+  assert.deepEqual(releaseCacheUses(yml, bearing), [
     'line 1: Swatinem/rust-cache',
     'line 2: cache: maven',
     "line 4: engine-wasm-pkg without rust-cache: 'false'",
+    'line 4: engine-wasm-pkg without cache-scope: release',
+    'line 9: cache: npm',
+    'line 10: actions/cache',
+    'line 11: build-tools without cache-scope: release',
   ]);
+});
+
+test('the action-scope guard flags unprefixed keys, restore keys and unforwarded scope', () => {
+  const actions = {
+    leaf: 'uses: actions/cache@x\n',
+    mid: 'uses: ./.github/actions/leaf\n',
+    top: 'uses: ./.github/actions/mid\n',
+    plain: 'uses: actions/checkout@x\n',
+  };
+  assert.deepEqual([...cacheBearingActions(actions)].sort(), ['leaf', 'mid', 'top']);
+  const text = [
+    'inputs:',
+    '  cache-scope:',
+    "    default: 'ci'",
+    '      uses: actions/cache@x',
+    '      with:',
+    '        key: tools-v1',
+    `        key: ${SCOPE_PREFIX}tools-v1`,
+    '        restore-keys: |',
+    '          tools-',
+    `          ${SCOPE_PREFIX}tools-`,
+    '    - uses: ./.github/actions/leaf',
+    '    - uses: ./.github/actions/leaf',
+    '      with:',
+    '        cache-scope: ${{ inputs.cache-scope }}',
+  ].join('\n');
+  assert.deepEqual(unscopedActionCaches('a', text, new Set(['leaf'])), [
+    'a:6: cache key not scope-prefixed',
+    'a:9: restore key not scope-prefixed',
+    'a:11: leaf does not forward cache-scope',
+  ]);
+  assert.deepEqual(unscopedActionCaches('b', 'uses: actions/cache@x\n', new Set()), ["b: no cache-scope input defaulting to 'ci'"]);
 });
 
 test('the guard rejects tag, branch and comment-less refs and accepts pins', () => {
