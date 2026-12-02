@@ -22,16 +22,40 @@ export function pinnedChannel(toml) {
  * allowed exception is `@master` with an explicit pinned `nightly-YYYY-MM-DD`
  * toolchain input (the rustfmt job, pinned via FMT_TOOLCHAIN).
  */
-export function drift(yaml, channel) {
+/**
+ * Every dtolnay/rust-toolchain commit a workflow may SHA-pin, with the branch
+ * it was resolved from. A version-branch commit (`1.99.0`) has no `toolchain`
+ * input: it hard-codes its own version and ignores any `with: toolchain:`, so
+ * neither the `# <ref>` comment nor the input proves what gets installed — only
+ * the commit does (#2292 review). Add an entry only after verifying it with
+ * `gh api repos/dtolnay/rust-toolchain/commits/<ref> --jq .sha`.
+ */
+export const DTOLNAY_SHAS = {
+  '92e73e19cbfb3981e63ef478a16f95f415e634d3': '1.99.0',
+  df2a88e9fe4098bad09cb42c3dec7187f15861fc: 'master',
+};
+
+export function drift(yaml, channel, shas = DTOLNAY_SHAS) {
   const lines = yaml.split('\n');
   const bad = [];
   lines.forEach((line, i) => {
     const raw = line.match(/dtolnay\/rust-toolchain@([^\s#]+)(?:\s*#\s*(\S+))?/);
     if (!raw) return;
-    // A SHA-pinned use (#2286) names its ref in the trailing `# <ref>` comment;
-    // the comment is then the ref this guard checks.
+    // A SHA-pinned use (#2286) resolves to its ref through the verified
+    // registry; the trailing `# <ref>` comment must agree with it.
     const shaPinned = /^[0-9a-f]{40}$/.test(raw[1]);
-    const m = [raw[0], shaPinned && raw[2] ? raw[2] : raw[1]];
+    if (shaPinned) {
+      const known = Object.hasOwn(shas, raw[1]) ? shas[raw[1]] : undefined;
+      if (known === undefined) {
+        bad.push(`line ${i + 1}: unverified SHA @${raw[1]} (add it to DTOLNAY_SHAS)`);
+        return;
+      }
+      if (raw[2] !== known) {
+        bad.push(`line ${i + 1}: SHA @${raw[1]} is ${known}, comment says ${raw[2] ?? 'nothing'}`);
+        return;
+      }
+    }
+    const m = [raw[0], shaPinned ? shas[raw[1]] : raw[1]];
     // The step's explicit `toolchain:` input overrides the action ref, so it
     // must be inspected too. The step spans the following lines that are
     // indented deeper than its `- ` list marker.
@@ -55,14 +79,6 @@ export function drift(yaml, channel) {
       step.push(l);
     }
     const input = step.join('\n').match(/^\s*toolchain:\s*['"]?([^'"\s#]+)/m)?.[1];
-    // The comment is only documentation: the commit behind a per-version SHA
-    // hard-codes its own toolchain, so a SHA pin must state the pinned
-    // toolchain as an explicit input, which is what actually gets installed.
-    if (shaPinned && m[1] !== 'master') {
-      if (input === channel) return;
-      bad.push(`line ${i + 1}: SHA-pinned @${m[1]} must set toolchain: ${channel} (got ${input ?? 'none'})`);
-      return;
-    }
     if (m[1] === channel) {
       if (input === undefined || input === channel) return;
       bad.push(`line ${i + 1}: @${m[1]} overridden by toolchain: ${input}`);
@@ -125,27 +141,34 @@ test('drift detector rejects @stable and unpinned @master, allows a pinned night
     drift('  - uses: dtolnay/rust-toolchain@1.98.1\n    with:\n      toolchain: stable', '1.98.1'),
     ['line 1: @1.98.1 overridden by toolchain: stable'],
   );
-  // A SHA pin is checked through its trailing `# <ref>` comment (#2286).
-  const sha = 'df2a88e9fe4098bad09cb42c3dec7187f15861fc';
+  // A SHA pin resolves through the verified registry, not its comment or input
+  // (#2292 review): a version-branch commit ignores `with: toolchain:`.
+  const v = 'a'.repeat(40);
+  const master = 'b'.repeat(40);
+  const reg = { [v]: '1.98.1', [master]: 'master' };
   const w = '\n    with:\n      toolchain: ';
-  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # 1.98.1${w}1.98.1`, '1.98.1'), []);
-  // The comment is not trusted: a stale commit relabelled with the new version
-  // still fails without the explicit input (#2292 review).
-  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # 1.98.1`, '1.98.1'), [
-    'line 1: SHA-pinned @1.98.1 must set toolchain: 1.98.1 (got none)',
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${v} # 1.98.1`, '1.98.1', reg), []);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${v} # 1.98.1${w}1.98.1`, '1.98.1', reg), []);
+  // A commit for another version passes neither by relabelling nor by input.
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${v} # 1.98.1`, '1.99.0', reg), ['line 1: @1.98.1']);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${v} # 1.99.0${w}1.99.0`, '1.99.0', reg), [
+    `line 1: SHA @${v} is 1.98.1, comment says 1.99.0`,
   ]);
-  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # 1.98.1${w}1.97.0`, '1.98.1'), [
-    'line 1: SHA-pinned @1.98.1 must set toolchain: 1.98.1 (got 1.97.0)',
+  const unknown = 'c'.repeat(40);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${unknown} # 1.98.1${w}1.98.1`, '1.98.1', reg), [
+    `line 1: unverified SHA @${unknown} (add it to DTOLNAY_SHAS)`,
   ]);
-  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # stable`, '1.98.1'), [
-    'line 1: SHA-pinned @stable must set toolchain: 1.98.1 (got none)',
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${v}${w}1.98.1`, '1.98.1', reg), [
+    `line 1: SHA @${v} is 1.98.1, comment says nothing`,
   ]);
-  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha}${w}1.98.1`, '1.98.1'), []);
-  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # master${w}nightly-2026-06-26`, '1.98.1'), []);
+  // The master commit needs a pinned nightly input; a stable input is rejected.
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${master} # master${w}nightly-2026-06-26`, '1.98.1', reg), []);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${master} # master${w}stable`, '1.98.1', reg), ['line 1: @master']);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${master} # master`, '1.98.1', reg), ['line 1: @master']);
   // A `uses:` under `- name:` still sees its own `with:` block.
   assert.deepEqual(
-    drift(`  - name: x\n    uses: dtolnay/rust-toolchain@${sha} # 1.98.1\n    with:\n      toolchain: 1.98.1`, '1.98.1'),
-    [],
+    drift(`  - name: x\n    uses: dtolnay/rust-toolchain@${master} # master\n    with:\n      toolchain: stable`, '1.98.1', reg),
+    ['line 2: @master'],
   );
   // The next step's input is not attributed to this one.
   assert.deepEqual(
