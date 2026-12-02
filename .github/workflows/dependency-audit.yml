@@ -43,7 +43,7 @@ jobs:
         workspace: [engine-core, read-model, processos, engine-wasm, server]
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120.0
       - uses: ./.github/actions/cargo-tool
         with:
           tool: cargo-deny

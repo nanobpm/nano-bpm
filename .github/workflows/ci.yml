@@ -309,7 +309,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/sccache
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
@@ -372,7 +372,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120.0
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine-core
@@ -413,7 +413,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120.0
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: engine-core
@@ -545,7 +545,7 @@ jobs:
         # tag-gated AND run .github/actions/assert-release-ref; a manual run
         # from a branch once shipped a side-branch server in the plugin.
         run: node --test scripts/release-ref-gate.test.mjs
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           targets: wasm32-unknown-unknown
           components: clippy
@@ -699,7 +699,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/sccache
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
@@ -1147,7 +1147,7 @@ jobs:
             ~/.elan
             formal/lean/.lake
           key: lean-${{ hashFiles('formal/lean/lean-toolchain', 'formal/lean/lakefile.lean', 'formal/lean/lake-manifest.json') }}
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120.0
       - uses: actions/cache@v4
         with:
           # feel-scala jar (formal/feel-scala/fetch-feel-scala.sh): its version is
@@ -1269,7 +1269,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: '24'
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@v2
@@ -1328,7 +1328,7 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: ./.github/actions/sccache
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           components: clippy
           # The Windows clippy-matrix entries (#1372) cross-check the MSVC target.
@@ -1404,7 +1404,7 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: astral-sh/setup-uv@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           components: clippy
           # The Windows clippy-matrix entries (#1372) cross-check the MSVC target.

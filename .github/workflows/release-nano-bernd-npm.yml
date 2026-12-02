@@ -46,7 +46,7 @@ jobs:
       - name: Upgrade npm (OIDC-capable)
         run: npm install -g npm@11.5.1
 
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           targets: wasm32-unknown-unknown
 
