@@ -304,12 +304,20 @@ impl Connection {
     /// enforced, a client that receives the frame may send a create that the
     /// reader processes before a post-send add lands (multi-threaded runtime),
     /// which would be a spurious 429. A dropped send rolls the credit back.
+    ///
+    /// Outbound capacity is reserved (`try_reserve`) *before* the counter is
+    /// credited (#2302): crediting first and rolling back on a full buffer lets
+    /// the reader consume the temporary increment in between, leaving a
+    /// negative balance after the rollback that a later top-up over-grants.
     fn grant_submission_credits(&self, n: i64) -> bool {
-        saturating_credit_add(&self.submission_outstanding, n);
-        if !self.send(ServerFrame::SubmissionCredits { n }) {
-            saturating_credit_sub(&self.submission_outstanding, n);
+        if self.closed.load(Ordering::Relaxed) {
             return false;
         }
+        let Ok(permit) = self.tx.try_reserve() else {
+            return false;
+        };
+        saturating_credit_add(&self.submission_outstanding, n);
+        permit.send(ServerFrame::SubmissionCredits { n });
         true
     }
 }
@@ -4132,6 +4140,35 @@ mod registry_tests {
             0,
             "a dropped grant must NOT inflate outstanding"
         );
+    }
+
+    #[test]
+    fn a_refused_credit_grant_never_exposes_a_transient_credit() {
+        // Regression (#2302): the counter was credited before a full-buffer send
+        // failed and then rolled back, so a concurrent reader could consume the
+        // transient credit and leave a negative balance that a later top-up
+        // over-grants. Capacity must be reserved before the counter moves.
+        let (conn, _rx) = test_connection_with_rx(1, 1);
+        assert!(conn.send(ServerFrame::SubmissionCredits { n: 1 }));
+        let stop = AtomicBool::new(false);
+        let stolen = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut stolen = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    if consume_submission_credit(&conn.submission_outstanding, true).is_some() {
+                        stolen += 1;
+                    }
+                }
+                stolen
+            });
+            for _ in 0..200_000 {
+                assert!(!conn.grant_submission_credits(1));
+            }
+            stop.store(true, Ordering::Relaxed);
+            reader.join().unwrap_or(u32::MAX)
+        });
+        assert_eq!(stolen, 0, "no create may be admitted on a refused grant");
+        assert_eq!(conn.submission_outstanding.load(Ordering::Relaxed), 0);
     }
 
     #[test]
