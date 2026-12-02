@@ -42,6 +42,9 @@ mod regex;
 pub(crate) mod temporal;
 mod value;
 
+#[cfg(test)]
+mod bounds_tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 pub use env::{with_env, with_host_env, EvalEnv};
@@ -523,6 +526,16 @@ fn collect_free_vars(
         }
     }
 }
+
+/// Whether `expr` nests deeper than the FEEL parser's maximum depth (#2301).
+/// Deploy rejects such an expression up front; any other parse failure is left
+/// to the runtime incident path.
+pub fn exceeds_max_nesting_depth(expr: &str) -> bool {
+    lexer::tokenize(strip_marker(expr)).is_ok_and(parser::exceeds_max_depth)
+}
+
+/// The maximum FEEL expression nesting depth (#2301).
+pub const MAX_NESTING_DEPTH: usize = parser::MAX_NESTING_DEPTH;
 
 fn evaluate(expr: &str, ctx: &BTreeMap<String, Value>) -> Result<value::FeelVal, FeelError> {
     let src = strip_marker(expr);

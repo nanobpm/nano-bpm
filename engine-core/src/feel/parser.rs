@@ -4,8 +4,35 @@ use super::ast::{BinOp, CallArgs, Node, Quantifier, RangeNode};
 use super::error::FeelError;
 use super::lexer::Tok;
 
+/// Deepest expression nesting the parser accepts (#2301). Every nested AST
+/// node is produced either by a recursive `parse_bp` or by one iteration of an
+/// operator / postfix chain loop; both count, so the resulting tree — and every
+/// recursive walk over it (evaluation, free-variable collection, drop) — is at
+/// most this deep. Exceeding it is a typed [`FeelError`], never a stack
+/// overflow.
+pub const MAX_NESTING_DEPTH: usize = 128;
+
+/// Whether parsing `tokens` fails on the [`MAX_NESTING_DEPTH`] limit (as
+/// opposed to succeeding or failing on a syntax error). Used to reject an
+/// over-deep expression at deploy time.
+pub fn exceeds_max_depth(tokens: Vec<Tok>) -> bool {
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        depth_exceeded: false,
+    };
+    let _ = parser.parse_bp(0);
+    parser.depth_exceeded
+}
+
 pub fn parse(tokens: Vec<Tok>) -> Result<Node, FeelError> {
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        depth_exceeded: false,
+    };
     let node = parser.parse_bp(0)?;
     parser.expect_end()?;
     Ok(node)
@@ -14,6 +41,8 @@ pub fn parse(tokens: Vec<Tok>) -> Result<Node, FeelError> {
 struct Parser {
     tokens: Vec<Tok>,
     pos: usize,
+    depth: usize,
+    depth_exceeded: bool,
 }
 
 const BP_UNARY: u8 = 11;
@@ -94,14 +123,36 @@ impl Parser {
         }
     }
 
+    /// Counts one more level of AST nesting, failing past
+    /// [`MAX_NESTING_DEPTH`].
+    fn descend(&mut self) -> Result<(), FeelError> {
+        self.depth = self.depth.saturating_add(1);
+        if self.depth > MAX_NESTING_DEPTH {
+            self.depth_exceeded = true;
+            return Err(FeelError(format!(
+                "expression nesting exceeds the maximum depth of {MAX_NESTING_DEPTH}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Parses an expression with binding power >= `min_bp`.
     fn parse_bp(&mut self, min_bp: u8) -> Result<Node, FeelError> {
+        let saved = self.depth;
+        let result = self.parse_bp_inner(min_bp);
+        self.depth = saved;
+        result
+    }
+
+    fn parse_bp_inner(&mut self, min_bp: u8) -> Result<Node, FeelError> {
+        self.descend()?;
         let mut lhs = self.parse_prefix()?;
 
         loop {
             // Range operator `a..b` (low precedence, inclusive both ends).
             if min_bp <= RANGE_LBP && self.peek() == Some(&Tok::DotDot) {
                 self.pos += 1;
+                self.descend()?;
                 let end = self.parse_bp(RANGE_RBP)?;
                 lhs = Node::Range(RangeNode {
                     start_inclusive: true,
@@ -118,6 +169,7 @@ impl Parser {
                     match k.as_str() {
                         "between" => {
                             self.pos += 1;
+                self.descend()?;
                             let low = self.parse_bp(RANGE_RBP)?;
                             self.expect_keyword("and")?;
                             let high = self.parse_bp(RANGE_RBP)?;
@@ -126,12 +178,14 @@ impl Parser {
                         }
                         "in" => {
                             self.pos += 1;
+                self.descend()?;
                             let rhs = self.parse_in_rhs()?;
                             lhs = Node::In(Box::new(lhs), Box::new(rhs));
                             continue;
                         }
                         "instance" => {
                             self.pos += 1;
+                self.descend()?;
                             self.expect_keyword("of")?;
                             let ty = self.read_type_name()?;
                             lhs = Node::InstanceOf(Box::new(lhs), ty);
@@ -147,6 +201,7 @@ impl Parser {
                     break;
                 }
                 self.pos += 1;
+                self.descend()?;
                 let rhs = self.parse_bp(rbp)?;
                 lhs = Node::Bin(op, Box::new(lhs), Box::new(rhs));
                 continue;
@@ -448,13 +503,26 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self, mut node: Node) -> Result<Node, FeelError> {
+        let saved = self.depth;
+        let result = self.parse_postfix_chain(&mut node);
+        self.depth = saved;
+        result.map(|()| node)
+    }
+
+    fn parse_postfix_chain(&mut self, node: &mut Node) -> Result<(), FeelError> {
         loop {
+            if matches!(
+                self.peek(),
+                Some(Tok::Dot) | Some(Tok::LBracket) | Some(Tok::LParen)
+            ) {
+                self.descend()?;
+            }
             match self.peek() {
                 Some(Tok::Dot) => {
                     self.pos += 1;
                     match self.next() {
                         Some(Tok::Ident(name)) => {
-                            node = Node::Member(Box::new(node), name);
+                            *node = Node::Member(Box::new(std::mem::replace(node, Node::Null)), name);
                         }
                         _ => return Err(FeelError("expected a name after '.'".to_string())),
                     }
@@ -463,17 +531,17 @@ impl Parser {
                     self.pos += 1;
                     let inner = self.parse_bp(0)?;
                     self.expect(Tok::RBracket)?;
-                    node = Node::Index(Box::new(node), Box::new(inner));
+                    *node = Node::Index(Box::new(std::mem::replace(node, Node::Null)), Box::new(inner));
                 }
                 Some(Tok::LParen) => {
                     self.pos += 1;
                     let args = self.parse_call_args()?;
-                    node = Node::Call(Box::new(node), args);
+                    *node = Node::Call(Box::new(std::mem::replace(node, Node::Null)), args);
                 }
                 _ => break,
             }
         }
-        Ok(node)
+        Ok(())
     }
 
     fn parse_call_args(&mut self) -> Result<CallArgs, FeelError> {

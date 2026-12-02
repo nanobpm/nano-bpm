@@ -6905,3 +6905,38 @@ fn should_reject_a_dangling_error_ref_on_a_start_event_outside_an_event_subproce
         );
     }
 }
+
+/// #2301: an expression nested past the FEEL parser's depth limit can never
+/// evaluate, so deploy rejects it, naming the element — in an attribute
+/// (`zeebe:taskDefinition type`) or in element text (a flow condition).
+#[test]
+fn rejects_over_deep_feel_expression_at_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let in_attr = ORDER_BPMN.replace("type=\"payment\"", &format!("type=\"{deep}\""));
+    match parse_bpmn(&in_attr) {
+        Err(ParseError::InvalidProcess { process_id, reason }) => {
+            assert_eq!(process_id, "order");
+            assert!(reason.contains("'charge'") && reason.contains("depth"), "{reason}");
+        }
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+    let in_text = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done"><bpmn:conditionExpression>{deep}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+        ),
+    );
+    match parse_bpmn(&in_text) {
+        Err(ParseError::InvalidProcess { reason, .. }) => {
+            assert!(reason.contains("'f2'"), "{reason}")
+        }
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+    // At the limit it still deploys.
+    let ok = format!("={}1{}", "(".repeat(100), ")".repeat(100));
+    assert!(parse_bpmn(&ORDER_BPMN.replace("type=\"payment\"", &format!("type=\"{ok}\""))).is_ok());
+}

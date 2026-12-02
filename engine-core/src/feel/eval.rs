@@ -11,10 +11,83 @@ use super::temporal::{Date, DateTime, DtDuration, Time, YmDuration};
 use super::value::{FeelVal, Func, Range};
 use crate::model::Value;
 
+/// Deepest evaluation nesting (AST depth plus user-function call depth) one
+/// evaluation may reach (#2301). Exceeding it is a typed [`FeelError`].
+pub const MAX_EVAL_DEPTH: usize = 160;
+
+/// Evaluation steps (node visits plus iteration items) one evaluation may
+/// spend (#2301).
+pub const MAX_EVAL_STEPS: u64 = 5_000_000;
+
+/// Elements one evaluation may allocate (#2301): list items produced by
+/// iteration, list literals and builtins, plus characters of strings built by
+/// concatenation and builtins.
+pub const MAX_EVAL_ELEMENTS: u64 = 10_000_000;
+
+/// The per-evaluation resource budget. It travels with the evaluation across
+/// user-function calls (which build a fresh [`Ctx`]), so recursion through
+/// lambdas cannot reset it.
+#[derive(Default, Debug)]
+pub struct Budget {
+    depth: usize,
+    steps: u64,
+    elements: u64,
+}
+
+impl Budget {
+    fn enter(&mut self) -> Result<(), FeelError> {
+        self.depth = self.depth.saturating_add(1);
+        if self.depth > MAX_EVAL_DEPTH {
+            return Err(FeelError(format!(
+                "evaluation exceeded the maximum depth of {MAX_EVAL_DEPTH} \
+                 (nesting or recursive function calls)"
+            )));
+        }
+        self.step()
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn step(&mut self) -> Result<(), FeelError> {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > MAX_EVAL_STEPS {
+            return Err(FeelError(format!(
+                "evaluation exceeded its budget of {MAX_EVAL_STEPS} steps"
+            )));
+        }
+        Ok(())
+    }
+
+    fn charge(&mut self, n: usize) -> Result<(), FeelError> {
+        self.elements = self
+            .elements
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if self.elements > MAX_EVAL_ELEMENTS {
+            return Err(FeelError(format!(
+                "evaluation exceeded its budget of {MAX_EVAL_ELEMENTS} allocated elements"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Charges the size of a freshly built value: a list's items or a
+    /// string's characters.
+    fn charge_value(&mut self, v: &FeelVal) -> Result<(), FeelError> {
+        match v {
+            FeelVal::List(items) => self.charge(items.len()),
+            FeelVal::Str(s) => self.charge(s.len()),
+            _ => Ok(()),
+        }
+    }
+}
+
 /// A lexical scope: a stack of frames over the engine's base variable map.
 pub struct Ctx<'a> {
     base: &'a BTreeMap<String, Value>,
     scopes: Vec<BTreeMap<String, FeelVal>>,
+    budget: Budget,
 }
 
 impl<'a> Ctx<'a> {
@@ -22,6 +95,7 @@ impl<'a> Ctx<'a> {
         Ctx {
             base,
             scopes: Vec::new(),
+            budget: Budget::default(),
         }
     }
 
@@ -49,7 +123,16 @@ pub fn evaluate(node: &Node, base: &BTreeMap<String, Value>) -> Result<FeelVal, 
     eval_node(node, &mut ctx)
 }
 
+/// Evaluates one node under the evaluation [`Budget`]: every visit costs a
+/// step and one level of depth for its duration.
 fn eval_node(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
+    ctx.budget.enter()?;
+    let result = eval_node_inner(node, ctx);
+    ctx.budget.leave();
+    result
+}
+
+fn eval_node_inner(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
     match node {
         Node::Null => Ok(FeelVal::Null),
         Node::BoolLit(b) => Ok(FeelVal::Bool(*b)),
@@ -104,6 +187,7 @@ fn eval_node(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
         },
         Node::Bin(op, lhs, rhs) => eval_binary(*op, lhs, rhs, ctx),
         Node::List(items) => {
+            ctx.budget.charge(items.len())?;
             let values = items
                 .iter()
                 .map(|n| eval_node(n, ctx))
@@ -200,16 +284,20 @@ fn eval_for(
         ctx.push(frame.clone());
         let v = eval_node(body, ctx);
         ctx.pop();
+        ctx.budget.charge(1)?;
         out.push(v?);
         return Ok(());
     }
-    let (name, source) = &clauses[0];
+    let Some(((name, source), rest)) = clauses.split_first() else {
+        return Ok(());
+    };
     ctx.push(frame.clone());
-    let items = iterable(&eval_node(source, ctx)?);
+    let source = eval_node(source, ctx);
     ctx.pop();
-    for item in items {
+    for item in Iterable::new(source?) {
+        ctx.budget.step()?;
         frame.insert(name.clone(), item);
-        eval_for(&clauses[1..], body, ctx, frame, out)?;
+        eval_for(rest, body, ctx, frame, out)?;
     }
     frame.remove(name);
     Ok(())
@@ -230,24 +318,59 @@ fn eval_quant(
     Ok(FeelVal::Bool(outcome))
 }
 
-/// Turns a value into an iteration source: lists iterate their items; a range of
-/// integers expands to the inclusive sequence; anything else yields itself.
-fn iterable(v: &FeelVal) -> Vec<FeelVal> {
-    match v {
-        FeelVal::List(items) => items.clone(),
-        FeelVal::Range(r) => {
-            if let (Some(FeelVal::Int(a)), Some(FeelVal::Int(b))) = (&r.start, &r.end) {
-                let (a, b) = (*a, *b);
-                if a <= b {
-                    (a..=b).map(FeelVal::Int).collect()
+/// An iteration source (#2301): lists iterate their items; a range of integers
+/// yields its inclusive sequence **lazily** (so `for i in 1..1000000000` costs
+/// budget per item, never a billion-element allocation up front); anything
+/// else yields itself.
+enum Iterable {
+    Items(std::vec::IntoIter<FeelVal>),
+    /// The next integer to yield, the last one, and the direction.
+    Ints {
+        next: Option<i64>,
+        last: i64,
+        descending: bool,
+    },
+}
+
+impl Iterable {
+    fn new(v: FeelVal) -> Iterable {
+        match v {
+            FeelVal::List(items) => Iterable::Items(items.into_iter()),
+            FeelVal::Range(r) => match (&r.start, &r.end) {
+                (Some(FeelVal::Int(a)), Some(FeelVal::Int(b))) => Iterable::Ints {
+                    next: Some(*a),
+                    last: *b,
+                    descending: a > b,
+                },
+                _ => Iterable::Items(vec![FeelVal::Range(r)].into_iter()),
+            },
+            other => Iterable::Items(vec![other].into_iter()),
+        }
+    }
+}
+
+impl Iterator for Iterable {
+    type Item = FeelVal;
+
+    fn next(&mut self) -> Option<FeelVal> {
+        match self {
+            Iterable::Items(items) => items.next(),
+            Iterable::Ints {
+                next,
+                last,
+                descending,
+            } => {
+                let current = (*next)?;
+                *next = if current == *last {
+                    None
+                } else if *descending {
+                    current.checked_sub(1)
                 } else {
-                    (b..=a).rev().map(FeelVal::Int).collect()
-                }
-            } else {
-                vec![v.clone()]
+                    current.checked_add(1)
+                };
+                Some(FeelVal::Int(current))
             }
         }
-        other => vec![other.clone()],
     }
 }
 
@@ -352,20 +475,28 @@ fn eval_call(callee: &Node, args: &CallArgs, ctx: &mut Ctx) -> Result<FeelVal, F
 /// Invokes a function value with already-evaluated positional arguments.
 pub fn apply(func: &Func, args: Vec<FeelVal>, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
     match func {
-        Func::Builtin(name) => builtins::call(name, args, ctx),
+        Func::Builtin(name) => {
+            let v = builtins::call(name, args, ctx)?;
+            ctx.budget.charge_value(&v)?;
+            Ok(v)
+        }
         Func::Lambda {
             params,
             body,
             closure,
         } => {
             let mut body_ctx = Ctx::new(ctx.base);
+            // The budget follows the call so recursion cannot reset it.
+            body_ctx.budget = std::mem::take(&mut ctx.budget);
             body_ctx.push((**closure).clone());
             let mut frame = BTreeMap::new();
             for (i, p) in params.iter().enumerate() {
                 frame.insert(p.clone(), args.get(i).cloned().unwrap_or(FeelVal::Null));
             }
             body_ctx.push(frame);
-            eval_node(body, &mut body_ctx)
+            let result = eval_node(body, &mut body_ctx);
+            ctx.budget = std::mem::take(&mut body_ctx.budget);
+            result
         }
     }
 }
@@ -551,9 +682,15 @@ fn eval_binary(op: BinOp, lhs: &Node, rhs: &Node, ctx: &mut Ctx) -> Result<FeelV
         BinOp::Le => cmp_op(&l, &r, |o| o.is_le()),
         BinOp::Gt => cmp_op(&l, &r, |o| o.is_gt()),
         BinOp::Ge => cmp_op(&l, &r, |o| o.is_ge()),
-        BinOp::And | BinOp::Or => unreachable!("handled above"),
+        // Handled (short-circuiting) above.
+        BinOp::And | BinOp::Or => None,
     };
-    Ok(out.unwrap_or(FeelVal::Null))
+    let out = out.unwrap_or(FeelVal::Null);
+    if op == BinOp::Add {
+        // String concatenation can double a value per step; charge it.
+        ctx.budget.charge_value(&out)?;
+    }
+    Ok(out)
 }
 
 const NANOS_PER_SEC: i128 = 1_000_000_000;
