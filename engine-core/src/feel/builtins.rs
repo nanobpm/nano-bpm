@@ -918,6 +918,14 @@ fn context_put(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
             map.insert(k, v.clone());
         }
         (FeelVal::List(keys), Some(v)) => {
+            // The key path drives `put_nested`'s recursion and the nesting of
+            // the result: bound it like any other evaluation depth (#2301).
+            if keys.len() > super::eval::MAX_EVAL_DEPTH {
+                return Err(FeelError(format!(
+                    "context put: key path longer than {} entries",
+                    super::eval::MAX_EVAL_DEPTH
+                )));
+            }
             put_nested(&mut map, &keys, v.clone());
         }
         _ => {}

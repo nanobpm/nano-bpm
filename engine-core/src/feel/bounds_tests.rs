@@ -155,3 +155,79 @@ fn catastrophic_regex_is_bounded() {
     let e = err_of("matches(\"a\", \"a{100000}\")".to_string());
     assert!(e.contains("invalid regex"), "{e}");
 }
+
+#[test]
+fn parenthesised_postfix_chains_count_their_full_height() {
+    // `((x.a…a).a…a)…`: each parenthesised level hides the height already
+    // built; the parser must still count it (#2301 review).
+    // Checked at the parser (deploy-time) layer, not only at evaluation.
+    let parse_err = |e: String| {
+        on_worker_stack(move || {
+            super::parser::parse(super::lexer::tokenize(&e).unwrap())
+                .unwrap_err()
+                .0
+        })
+    };
+    let mut expr = "x".to_string();
+    for _ in 0..60 {
+        expr = format!("({expr}){}", ".a".repeat(60));
+    }
+    assert!(parse_err(expr).contains("maximum depth"));
+    // The same for an operator chain over a deep parenthesised prefix.
+    let mut expr = "x".to_string();
+    for _ in 0..60 {
+        expr = format!("({expr}){}", " + 1".repeat(60));
+    }
+    assert!(parse_err(expr).contains("maximum depth"));
+    // Shallow shapes are unaffected.
+    assert!(run(format!("({}) + 1", vec!["1"; 50].join(" + "))).is_ok());
+}
+
+#[test]
+fn long_flat_for_clause_list_is_a_typed_error() {
+    for kw in ["for", "some", "every"] {
+        let clauses = (0..5_000)
+            .map(|i| format!("x{i} in [1]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let body = if kw == "for" {
+            "return 0"
+        } else {
+            "satisfies true"
+        };
+        let expr = format!("{kw} {clauses} {body}");
+        assert!(err_of(expr).contains("maximum depth"), "{kw}");
+    }
+}
+
+#[test]
+fn context_put_long_key_path_is_a_typed_error() {
+    let err = err_of("context put({}, for i in 1..100000 return \"a\", 0)".to_string());
+    assert!(err.contains("key path"), "{err}");
+    assert!(run("context put({}, [\"a\", \"b\"], 1)".to_string()).is_ok());
+}
+
+#[test]
+fn nested_value_doubling_exhausts_the_element_budget() {
+    let mut entries = vec!["v0: [1]".to_string()];
+    for i in 1..64 {
+        entries.push(format!("v{i}: [v{p}, v{p}]", p = i - 1));
+    }
+    let err = err_of(format!("{{{}}}", entries.join(", ")));
+    assert!(err.contains("allocated elements"), "{err}");
+}
+
+#[test]
+fn quadratic_string_replacement_is_a_typed_error() {
+    let s = "a".repeat(100_000);
+    let mut vars = BTreeMap::new();
+    vars.insert("s".to_string(), Value::Str(s));
+    let r = on_worker_stack(move || eval("replace(s, \"a\", s)", &vars));
+    assert!(r.unwrap_err().0.contains("replacement output"));
+}
+
+#[test]
+fn nested_empty_repetition_compiles_quickly() {
+    let r = run("matches(\"x\", \"(?:(?:(?:){1000}){1000}){1000}x\")".to_string());
+    assert!(r.is_ok(), "{r:?}");
+}

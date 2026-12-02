@@ -20,6 +20,7 @@ pub fn exceeds_max_depth(tokens: Vec<Tok>) -> bool {
         tokens,
         pos: 0,
         depth: 0,
+        peak: 0,
         depth_exceeded: false,
     };
     let _ = parser.parse_bp(0);
@@ -31,6 +32,7 @@ pub fn parse(tokens: Vec<Tok>) -> Result<Node, FeelError> {
         tokens,
         pos: 0,
         depth: 0,
+        peak: 0,
         depth_exceeded: false,
     };
     let node = parser.parse_bp(0)?;
@@ -42,6 +44,10 @@ struct Parser {
     tokens: Vec<Tok>,
     pos: usize,
     depth: usize,
+    /// Deepest level reached since the current prefix started: the height of
+    /// a just-built prefix subtree, so a postfix / operator chain wrapping it
+    /// counts from the subtree's real height, not its starting level (#2301).
+    peak: usize,
     depth_exceeded: bool,
 }
 
@@ -127,6 +133,7 @@ impl Parser {
     /// [`MAX_NESTING_DEPTH`].
     fn descend(&mut self) -> Result<(), FeelError> {
         self.depth = self.depth.saturating_add(1);
+        self.peak = self.peak.max(self.depth);
         if self.depth > MAX_NESTING_DEPTH {
             self.depth_exceeded = true;
             return Err(FeelError(format!(
@@ -146,7 +153,12 @@ impl Parser {
 
     fn parse_bp_inner(&mut self, min_bp: u8) -> Result<Node, FeelError> {
         self.descend()?;
+        let outer_peak = self.peak;
+        self.peak = self.depth;
         let mut lhs = self.parse_prefix()?;
+        // Continue the operator chain from the prefix subtree's full height.
+        self.depth = self.depth.max(self.peak);
+        self.peak = self.peak.max(outer_peak);
 
         loop {
             // Range operator `a..b` (low precedence, inclusive both ends).
@@ -239,6 +251,9 @@ impl Parser {
             Tok::Ident(name) => self.parse_ident(name)?,
             other => return Err(FeelError(format!("unexpected token {other:?}"))),
         };
+        // A parenthesised / bracketed prefix may already be deep: start the
+        // postfix chain from its height so `((x).a…a).a…a` is counted fully.
+        self.depth = self.depth.max(self.peak);
         self.parse_postfix(node)
     }
 

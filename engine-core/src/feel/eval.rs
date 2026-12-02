@@ -81,6 +81,36 @@ impl Budget {
             _ => Ok(()),
         }
     }
+
+    /// Charges the full recursive size of a value about to be deep-copied
+    /// (#2301): every nested list item / context entry plus string bytes.
+    /// The walk is iterative and stops once the remaining budget is spent,
+    /// so its own cost is bounded by the budget it charges.
+    fn charge_copy(&mut self, v: &FeelVal) -> Result<(), FeelError> {
+        let remaining = MAX_EVAL_ELEMENTS.saturating_sub(self.elements);
+        let mut total: u64 = 0;
+        let mut stack: Vec<&FeelVal> = vec![v];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                FeelVal::List(items) => {
+                    total = total.saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX));
+                    stack.extend(items.iter());
+                }
+                FeelVal::Context(m) => {
+                    total = total.saturating_add(u64::try_from(m.len()).unwrap_or(u64::MAX));
+                    stack.extend(m.values());
+                }
+                FeelVal::Str(s) => {
+                    total = total.saturating_add(u64::try_from(s.len()).unwrap_or(u64::MAX));
+                }
+                _ => {}
+            }
+            if total > remaining {
+                break;
+            }
+        }
+        self.charge(usize::try_from(total).unwrap_or(usize::MAX))
+    }
 }
 
 /// A lexical scope: a stack of frames over the engine's base variable map.
@@ -106,6 +136,21 @@ impl<'a> Ctx<'a> {
             }
         }
         self.base.get(name).map(|v| FeelVal::from_value(v.clone()))
+    }
+
+    /// [`Ctx::lookup`] for a variable reference being evaluated: a value
+    /// held in a local scope (a context entry, a `for` binding, a lambda
+    /// parameter) is charged its full recursive size before it is
+    /// deep-copied, so `{a: [1], b: [a,a], c: [b,b], …}` cannot double its
+    /// memory per entry under the element budget (#2301).
+    fn lookup_charged(&mut self, name: &str) -> Result<Option<FeelVal>, FeelError> {
+        for frame in self.scopes.iter().rev() {
+            if let Some(v) = frame.get(name) {
+                self.budget.charge_copy(v)?;
+                return Ok(Some(v.clone()));
+            }
+        }
+        Ok(self.base.get(name).map(|v| FeelVal::from_value(v.clone())))
     }
 
     fn push(&mut self, frame: BTreeMap<String, FeelVal>) {
@@ -144,7 +189,7 @@ fn eval_node_inner(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
         Node::StrLit(s) => Ok(FeelVal::Str(s.clone())),
         Node::AtLit(s) => builtins::parse_temporal(s)
             .ok_or_else(|| FeelError(format!("invalid temporal literal @\"{s}\""))),
-        Node::Var(name) => Ok(ctx.lookup(name).unwrap_or_else(|| {
+        Node::Var(name) => Ok(ctx.lookup_charged(name)?.unwrap_or_else(|| {
             if name == "camunda" {
                 // #1296 / Camunda 8.10: a `camunda.secrets.<name>` reference
                 // is a TRUSTED secret pointer. It is never resolved during
@@ -304,7 +349,12 @@ fn eval_for(
     for item in Iterable::new(source?) {
         ctx.budget.step()?;
         frame.insert(name.clone(), item);
-        eval_for(rest, body, ctx, frame, out)?;
+        // Each clause recurses once: charge it to the depth budget so a long
+        // flat clause list cannot overflow the stack (#2301).
+        ctx.budget.enter()?;
+        let r = eval_for(rest, body, ctx, frame, out);
+        ctx.budget.leave();
+        r?;
     }
     frame.remove(name);
     Ok(())

@@ -31,6 +31,10 @@ pub const MAX_NESTING: usize = 64;
 pub const MAX_REPEAT: usize = 1_000;
 /// Largest accepted compiled program, in instructions.
 pub const MAX_PROGRAM: usize = 50_000;
+/// Largest output (in bytes) `replace_all` builds (#2301): a replacement that
+/// re-inserts the input per match could otherwise grow quadratically before
+/// any caller-side allocation charge runs.
+pub const MAX_REPLACE_OUTPUT: usize = 10_000_000;
 /// VM steps one builtin call may spend across all its searches.
 pub const STEP_BUDGET: u64 = 20_000_000;
 
@@ -322,6 +326,11 @@ impl Regex {
                 Some((caps, s, e)) => {
                     out.extend(chars.get(pos..s).unwrap_or_default());
                     expand(replacement, &caps, &chars, &mut out);
+                    if out.len() > MAX_REPLACE_OUTPUT {
+                        return Err(RegexError(format!(
+                            "regex replacement output exceeds {MAX_REPLACE_OUTPUT} bytes"
+                        )));
+                    }
                     if e > pos {
                         pos = e;
                     } else {
@@ -499,8 +508,16 @@ fn emit(ast: &Ast, prog: &mut Vec<Inst>) -> Result<(), RegexError> {
         }
         Ast::Quest(inner) => emit_quest(inner, prog)?,
         Ast::Repeat(inner, min, max) => {
-            for _ in 0..*min {
+            // A copy that emits no instructions (e.g. a nested empty group)
+            // emits none on every copy, so stop after the first: otherwise
+            // `(?:(?:(?:){1000}){1000}){1000}` walks the AST a billion times
+            // without ever tripping MAX_PROGRAM (#2301).
+            let before = prog.len();
+            for i in 0..*min {
                 emit(inner, prog)?;
+                if i == 0 && prog.len() == before {
+                    break;
+                }
             }
             match max {
                 Some(max) => {
