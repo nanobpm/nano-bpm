@@ -174,8 +174,15 @@ fn eval_node_inner(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
             match v {
                 FeelVal::Int(i) => Ok(FeelVal::num(-(i as f64))),
                 FeelVal::Double(d) => Ok(FeelVal::num(-d)),
-                FeelVal::YmDur(d) => Ok(FeelVal::YmDur(YmDuration::new(-d.months))),
-                FeelVal::DtDur(d) => Ok(FeelVal::DtDur(DtDuration::from_nanos(-d.nanos))),
+                // Overflow is an ill-typed result: `null` (#2301).
+                FeelVal::YmDur(d) => Ok(d
+                    .months
+                    .checked_neg()
+                    .map_or(FeelVal::Null, |m| FeelVal::YmDur(YmDuration::new(m)))),
+                FeelVal::DtDur(d) => Ok(d
+                    .nanos
+                    .checked_neg()
+                    .map_or(FeelVal::Null, |n| FeelVal::DtDur(DtDuration::from_nanos(n)))),
                 // An ill-typed operand is a suppressed failure: `null` (#1392).
                 _ => Ok(FeelVal::Null),
             }
@@ -387,19 +394,20 @@ fn eval_index(obj: &Node, idx: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelErro
     // scope.
     if let Ok(n) = eval_node(idx, ctx) {
         if let Some(f) = n.as_f64() {
-            let len = list.len() as i64;
+            let len = i64::try_from(list.len()).unwrap_or(i64::MAX);
             let i = f as i64;
             let resolved = if i > 0 {
-                i - 1
+                i.saturating_sub(1)
             } else if i < 0 {
-                len + i
+                len.saturating_add(i)
             } else {
                 return Ok(FeelVal::Null);
             };
-            if resolved < 0 || resolved >= len {
-                return Ok(FeelVal::Null);
-            }
-            return Ok(list[resolved as usize].clone());
+            return Ok(usize::try_from(resolved)
+                .ok()
+                .and_then(|r| list.get(r))
+                .cloned()
+                .unwrap_or(FeelVal::Null));
         }
     }
     // A boolean filter, evaluated per element.
@@ -448,7 +456,10 @@ fn eval_call(callee: &Node, args: &CallArgs, ctx: &mut Ctx) -> Result<FeelVal, F
                 let pos = params.iter().position(|p| *p == k).ok_or_else(|| {
                     FeelError(format!("unknown parameter '{k}' for function '{name}'"))
                 })?;
-                slots[pos] = eval_node(node, ctx)?;
+                let v = eval_node(node, ctx)?;
+                if let Some(slot) = slots.get_mut(pos) {
+                    *slot = v;
+                }
             }
             slots
         }
@@ -459,7 +470,10 @@ fn eval_call(callee: &Node, args: &CallArgs, ctx: &mut Ctx) -> Result<FeelVal, F
                     .iter()
                     .position(|p| p == k)
                     .ok_or_else(|| FeelError(format!("unknown parameter '{k}'")))?;
-                slots[pos] = eval_node(node, ctx)?;
+                let v = eval_node(node, ctx)?;
+                if let Some(slot) = slots.get_mut(pos) {
+                    *slot = v;
+                }
             }
             slots
         }
@@ -721,11 +735,15 @@ fn add(l: &FeelVal, r: &FeelVal) -> Option<FeelVal> {
             Some(FeelVal::DateTime(d.add_dt(*dt)))
         }
         (Time(t), DtDur(dt)) | (DtDur(dt), Time(t)) => {
-            let nanos = t.nano_of_day() + dt.nanos;
+            let nanos = t.nano_of_day().checked_add(dt.nanos)?;
             Some(FeelVal::Time(time_from_nanos(nanos, t)))
         }
-        (YmDur(a), YmDur(b)) => Some(FeelVal::YmDur(YmDuration::new(a.months + b.months))),
-        (DtDur(a), DtDur(b)) => Some(FeelVal::DtDur(DtDuration::from_nanos(a.nanos + b.nanos))),
+        (YmDur(a), YmDur(b)) => Some(FeelVal::YmDur(YmDuration::new(
+            a.months.checked_add(b.months)?,
+        ))),
+        (DtDur(a), DtDur(b)) => Some(FeelVal::DtDur(DtDuration::from_nanos(
+            a.nanos.checked_add(b.nanos)?,
+        ))),
         _ => None,
     }
 }
@@ -735,39 +753,47 @@ fn sub(l: &FeelVal, r: &FeelVal) -> Option<FeelVal> {
     if let (Some(a), Some(b)) = (l.as_f64(), r.as_f64()) {
         return Some(FeelVal::num(a - b));
     }
+    // Every integer operation below is checked: overflow is `null` (#2301).
     match (l, r) {
         (Date(a), Date(b)) => Some(FeelVal::DtDur(DtDuration::from_seconds(
-            (a.epoch_day() - b.epoch_day()) * 86_400,
+            a.epoch_day()
+                .checked_sub(b.epoch_day())?
+                .checked_mul(86_400)?,
         ))),
         (DateTime(a), DateTime(b)) => Some(FeelVal::DtDur(DtDuration::from_nanos(
-            a.epoch_nanos() - b.epoch_nanos(),
+            a.epoch_nanos().checked_sub(b.epoch_nanos())?,
         ))),
         (Time(a), Time(b)) => Some(FeelVal::DtDur(DtDuration::from_nanos(
-            a.nano_of_day() - b.nano_of_day(),
+            a.nano_of_day().checked_sub(b.nano_of_day())?,
         ))),
-        (Date(d), YmDur(y)) => Some(FeelVal::Date(d.add_months(-y.months))),
+        (Date(d), YmDur(y)) => Some(FeelVal::Date(d.add_months(y.months.checked_neg()?))),
         (Date(d), DtDur(dt)) => {
             let base = super::temporal::DateTime {
                 date: *d,
                 time: super::temporal::Time::new(0, 0, 0, 0),
             };
             Some(FeelVal::Date(
-                base.add_dt(DtDuration::from_nanos(-dt.nanos)).date,
+                base.add_dt(DtDuration::from_nanos(dt.nanos.checked_neg()?))
+                    .date,
             ))
         }
         (DateTime(d), YmDur(y)) => Some(FeelVal::DateTime(super::temporal::DateTime {
-            date: d.date.add_months(-y.months),
+            date: d.date.add_months(y.months.checked_neg()?),
             time: d.time.clone(),
         })),
         (DateTime(d), DtDur(dt)) => Some(FeelVal::DateTime(
-            d.add_dt(DtDuration::from_nanos(-dt.nanos)),
+            d.add_dt(DtDuration::from_nanos(dt.nanos.checked_neg()?)),
         )),
         (Time(t), DtDur(dt)) => Some(FeelVal::Time(time_from_nanos(
-            t.nano_of_day() - dt.nanos,
+            t.nano_of_day().checked_sub(dt.nanos)?,
             t,
         ))),
-        (YmDur(a), YmDur(b)) => Some(FeelVal::YmDur(YmDuration::new(a.months - b.months))),
-        (DtDur(a), DtDur(b)) => Some(FeelVal::DtDur(DtDuration::from_nanos(a.nanos - b.nanos))),
+        (YmDur(a), YmDur(b)) => Some(FeelVal::YmDur(YmDuration::new(
+            a.months.checked_sub(b.months)?,
+        ))),
+        (DtDur(a), DtDur(b)) => Some(FeelVal::DtDur(DtDuration::from_nanos(
+            a.nanos.checked_sub(b.nanos)?,
+        ))),
         _ => None,
     }
 }

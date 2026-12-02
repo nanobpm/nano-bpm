@@ -210,8 +210,10 @@ pub fn literal_secret_references(expr: &str) -> std::collections::BTreeSet<Strin
 /// `f(camunda.secrets)` does not (the chain is not a full reference).
 fn collect_secret_paths(node: &ast::Node, out: &mut std::collections::BTreeSet<String>) {
     if let Some(chain) = member_chain(node) {
-        if chain.len() == 3 && chain[0] == "camunda" && chain[1] == "secrets" {
-            out.insert(chain[2].clone());
+        if let [root, ns, name] = chain.as_slice() {
+            if root == "camunda" && ns == "secrets" {
+                out.insert(name.clone());
+            }
         }
         return;
     }
@@ -672,7 +674,8 @@ fn structural_secret_names(
             if root == "camunda" && !ctx.contains_key("camunda") && !shadowed.contains("camunda") {
                 if let [ReadStep::Key(s), ReadStep::Key(name)] = steps.as_slice() {
                     if s == "secrets" {
-                        *out.entry(name.clone()).or_default() += 1;
+                        let n = out.entry(name.clone()).or_default();
+                        *n = n.saturating_add(1);
                     }
                 }
                 return;
@@ -729,7 +732,8 @@ fn count_secret_names_value(v: &Value, out: &mut BTreeMap<String, usize>) {
     match v {
         Value::Str(s) => {
             if let Some(name) = secret_reference_name(s) {
-                *out.entry(name.to_string()).or_default() += 1;
+                let n = out.entry(name.to_string()).or_default();
+                *n = n.saturating_add(1);
             }
         }
         Value::List(items) => items.iter().for_each(|i| count_secret_names_value(i, out)),

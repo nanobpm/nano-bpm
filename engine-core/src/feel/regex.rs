@@ -253,8 +253,7 @@ impl Regex {
                     }
                 }
                 Some(Inst::End) => {
-                    if sp >= vm.input.len() || (self.multiline && vm.input.get(sp) == Some(&'\n'))
-                    {
+                    if sp >= vm.input.len() || (self.multiline && vm.input.get(sp) == Some(&'\n')) {
                         stack.push((next, caps));
                     }
                 }
@@ -670,9 +669,7 @@ impl Parser {
         }
         self.bump();
         if hi.is_some_and(|h| h < lo) {
-            return Err(RegexError(
-                "regex repetition {n,m} with m < n".to_string(),
-            ));
+            return Err(RegexError("regex repetition {n,m} with m < n".to_string()));
         }
         Ok(Some((lo, hi)))
     }

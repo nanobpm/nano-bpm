@@ -81,12 +81,15 @@ fn unbounded_recursion_through_a_function_is_a_typed_error() {
     let expr = "{f: function(g, n) g(g, n + 1), r: f(f, 0)}.r".to_string();
     let e = err_of(expr);
     assert!(e.contains("maximum depth"), "{e}");
-    assert!(MAX_EVAL_DEPTH > MAX_NESTING_DEPTH);
+    const {
+        assert!(MAX_EVAL_DEPTH > MAX_NESTING_DEPTH);
+    }
 }
 
 #[test]
 fn bounded_recursion_still_evaluates() {
-    let expr = "{f: function(g, n) if n = 0 then 0 else 1 + g(g, n - 1), r: f(f, 20)}.r".to_string();
+    let expr =
+        "{f: function(g, n) if n = 0 then 0 else 1 + g(g, n - 1), r: f(f, 20)}.r".to_string();
     assert_eq!(run(expr).unwrap(), Value::Int(20));
 }
 
@@ -122,7 +125,9 @@ fn huge_range_iteration_is_lazy_and_budgeted() {
 fn nested_iteration_exhausts_the_step_budget() {
     let e = err_of("for a in 1..5000, b in 1..5000 return 0".to_string());
     assert!(e.contains("budget"), "{e}");
-    assert!(MAX_EVAL_STEPS < 5000 * 5000);
+    const {
+        assert!(MAX_EVAL_STEPS < 5000 * 5000);
+    }
 }
 
 #[test]
@@ -137,7 +142,9 @@ fn doubling_allocation_exhausts_the_element_budget() {
             .to_string(),
     );
     assert!(e.contains("allocated elements"), "{e}");
-    assert!(MAX_EVAL_ELEMENTS < 1 << 60);
+    const {
+        assert!(MAX_EVAL_ELEMENTS < 1 << 60);
+    }
 }
 
 #[test]

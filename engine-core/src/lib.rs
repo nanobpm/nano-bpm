@@ -83,7 +83,10 @@ mod temporal;
 
 pub mod bpmn;
 pub mod dmn;
-#[warn(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+// FEEL evaluates untrusted expressions over untrusted data: every operation
+// is checked/saturating and every index is a `get`, so no input can panic it
+// (#2301). Enforced here so a new unchecked site fails clippy.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub mod feel;
 
 pub mod xml;

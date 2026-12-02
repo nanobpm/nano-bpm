@@ -6920,7 +6920,10 @@ fn rejects_over_deep_feel_expression_at_deploy() {
     match parse_bpmn(&in_attr) {
         Err(ParseError::InvalidProcess { process_id, reason }) => {
             assert_eq!(process_id, "order");
-            assert!(reason.contains("'charge'") && reason.contains("depth"), "{reason}");
+            assert!(
+                reason.contains("'charge'") && reason.contains("depth"),
+                "{reason}"
+            );
         }
         other => panic!("expected InvalidProcess, got {other:?}"),
     }

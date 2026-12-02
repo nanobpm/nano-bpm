@@ -83,7 +83,7 @@ impl Parser {
     fn next(&mut self) -> Option<Tok> {
         let tok = self.tokens.get(self.pos).cloned();
         if tok.is_some() {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
         }
         tok
     }
@@ -94,7 +94,7 @@ impl Parser {
         } else {
             Err(FeelError(format!(
                 "trailing tokens after expression: {:?}",
-                &self.tokens[self.pos..]
+                self.tokens.get(self.pos..).unwrap_or_default()
             )))
         }
     }
@@ -108,7 +108,7 @@ impl Parser {
 
     fn eat_keyword(&mut self, kw: &str) -> bool {
         if matches!(self.peek(), Some(Tok::Ident(s)) if s == kw) {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             true
         } else {
             false
@@ -151,7 +151,7 @@ impl Parser {
         loop {
             // Range operator `a..b` (low precedence, inclusive both ends).
             if min_bp <= RANGE_LBP && self.peek() == Some(&Tok::DotDot) {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 self.descend()?;
                 let end = self.parse_bp(RANGE_RBP)?;
                 lhs = Node::Range(RangeNode {
@@ -168,8 +168,8 @@ impl Parser {
                 if let Some(Tok::Ident(k)) = self.peek() {
                     match k.as_str() {
                         "between" => {
-                            self.pos += 1;
-                self.descend()?;
+                            self.pos = self.pos.saturating_add(1);
+                            self.descend()?;
                             let low = self.parse_bp(RANGE_RBP)?;
                             self.expect_keyword("and")?;
                             let high = self.parse_bp(RANGE_RBP)?;
@@ -177,15 +177,15 @@ impl Parser {
                             continue;
                         }
                         "in" => {
-                            self.pos += 1;
-                self.descend()?;
+                            self.pos = self.pos.saturating_add(1);
+                            self.descend()?;
                             let rhs = self.parse_in_rhs()?;
                             lhs = Node::In(Box::new(lhs), Box::new(rhs));
                             continue;
                         }
                         "instance" => {
-                            self.pos += 1;
-                self.descend()?;
+                            self.pos = self.pos.saturating_add(1);
+                            self.descend()?;
                             self.expect_keyword("of")?;
                             let ty = self.read_type_name()?;
                             lhs = Node::InstanceOf(Box::new(lhs), ty);
@@ -200,7 +200,7 @@ impl Parser {
                 if lbp < min_bp {
                     break;
                 }
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 self.descend()?;
                 let rhs = self.parse_bp(rbp)?;
                 lhs = Node::Bin(op, Box::new(lhs), Box::new(rhs));
@@ -245,7 +245,7 @@ impl Parser {
     /// `[` already consumed: either a list literal or a closed interval `[a..b]`.
     fn parse_bracket(&mut self) -> Result<Node, FeelError> {
         if self.peek() == Some(&Tok::RBracket) {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             return Ok(Node::List(Vec::new()));
         }
         let first = self.parse_bp(0)?;
@@ -260,7 +260,7 @@ impl Parser {
         }
         let mut items = vec![first];
         while self.peek() == Some(&Tok::Comma) {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             items.push(self.parse_bp(0)?);
         }
         self.expect(Tok::RBracket)?;
@@ -292,7 +292,7 @@ impl Parser {
                             }
                             k.push(' ');
                             k.push_str(n);
-                            self.pos += 1;
+                            self.pos = self.pos.saturating_add(1);
                         }
                         k
                     }
@@ -305,7 +305,7 @@ impl Parser {
                 let value = self.parse_bp(0)?;
                 entries.push((key, value));
                 if self.peek() == Some(&Tok::Comma) {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     continue;
                 }
                 break;
@@ -361,7 +361,7 @@ impl Parser {
                                 params.push(p);
                                 // Optional `: type` annotation — consume and ignore.
                                 if self.peek() == Some(&Tok::Colon) {
-                                    self.pos += 1;
+                                    self.pos = self.pos.saturating_add(1);
                                     self.read_type_name()?;
                                 }
                             }
@@ -372,7 +372,7 @@ impl Parser {
                             }
                         }
                         if self.peek() == Some(&Tok::Comma) {
-                            self.pos += 1;
+                            self.pos = self.pos.saturating_add(1);
                             continue;
                         }
                         break;
@@ -390,7 +390,7 @@ impl Parser {
                         Some(Tok::Ident(n)) if !is_keyword(n) => {
                             full.push(' ');
                             full.push_str(n);
-                            self.pos += 1;
+                            self.pos = self.pos.saturating_add(1);
                         }
                         // Allow keywords (`and`, `of`, …) inside a multi-word
                         // builtin name (e.g. `date and time`, `day of week`)
@@ -400,7 +400,7 @@ impl Parser {
                         {
                             full.push(' ');
                             full.push_str(n);
-                            self.pos += 1;
+                            self.pos = self.pos.saturating_add(1);
                         }
                         _ => break,
                     }
@@ -426,7 +426,7 @@ impl Parser {
             let source = self.parse_bp(0)?;
             clauses.push((name, source));
             if self.peek() == Some(&Tok::Comma) {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 continue;
             }
             break;
@@ -447,22 +447,22 @@ impl Parser {
         };
         match self.peek() {
             Some(Tok::Lt) => {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 let v = self.parse_bp(CMP_LBP)?;
                 Ok(make_range(None, false, Some(Box::new(v)), false))
             }
             Some(Tok::Le) => {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 let v = self.parse_bp(CMP_LBP)?;
                 Ok(make_range(None, false, Some(Box::new(v)), true))
             }
             Some(Tok::Gt) => {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 let v = self.parse_bp(CMP_LBP)?;
                 Ok(make_range(Some(Box::new(v)), false, None, false))
             }
             Some(Tok::Ge) => {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 let v = self.parse_bp(CMP_LBP)?;
                 Ok(make_range(Some(Box::new(v)), true, None, false))
             }
@@ -477,16 +477,16 @@ impl Parser {
             other => return Err(FeelError(format!("expected a type name, got {other:?}"))),
         };
         let extend = |p: &mut Parser, words: &[&str]| -> bool {
-            if p.tokens.len() < p.pos + words.len() {
+            if p.tokens.len() < p.pos.saturating_add(words.len()) {
                 return false;
             }
             for (i, w) in words.iter().enumerate() {
-                match p.tokens.get(p.pos + i) {
+                match p.tokens.get(p.pos.saturating_add(i)) {
                     Some(Tok::Ident(s)) if s == w => {}
                     _ => return false,
                 }
             }
-            p.pos += words.len();
+            p.pos = p.pos.saturating_add(words.len());
             true
         };
         let name = match first.as_str() {
@@ -519,22 +519,26 @@ impl Parser {
             }
             match self.peek() {
                 Some(Tok::Dot) => {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     match self.next() {
                         Some(Tok::Ident(name)) => {
-                            *node = Node::Member(Box::new(std::mem::replace(node, Node::Null)), name);
+                            *node =
+                                Node::Member(Box::new(std::mem::replace(node, Node::Null)), name);
                         }
                         _ => return Err(FeelError("expected a name after '.'".to_string())),
                     }
                 }
                 Some(Tok::LBracket) => {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     let inner = self.parse_bp(0)?;
                     self.expect(Tok::RBracket)?;
-                    *node = Node::Index(Box::new(std::mem::replace(node, Node::Null)), Box::new(inner));
+                    *node = Node::Index(
+                        Box::new(std::mem::replace(node, Node::Null)),
+                        Box::new(inner),
+                    );
                 }
                 Some(Tok::LParen) => {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     let args = self.parse_call_args()?;
                     *node = Node::Call(Box::new(std::mem::replace(node, Node::Null)), args);
                 }
@@ -546,7 +550,7 @@ impl Parser {
 
     fn parse_call_args(&mut self) -> Result<CallArgs, FeelError> {
         if self.peek() == Some(&Tok::RParen) {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             return Ok(CallArgs::Positional(Vec::new()));
         }
         // Named args when the first argument looks like `name: …` (the name may
@@ -556,7 +560,7 @@ impl Parser {
             let mut saw_ident = false;
             while matches!(self.tokens.get(k), Some(Tok::Ident(s)) if !is_keyword(s)) {
                 saw_ident = true;
-                k += 1;
+                k = k.saturating_add(1);
             }
             saw_ident && self.tokens.get(k) == Some(&Tok::Colon)
         };
@@ -577,13 +581,13 @@ impl Parser {
                     }
                     name.push(' ');
                     name.push_str(n);
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                 }
                 self.expect(Tok::Colon)?;
                 let value = self.parse_bp(0)?;
                 args.push((name, value));
                 if self.peek() == Some(&Tok::Comma) {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     continue;
                 }
                 break;
@@ -595,7 +599,7 @@ impl Parser {
             loop {
                 args.push(self.parse_bp(0)?);
                 if self.peek() == Some(&Tok::Comma) {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     continue;
                 }
                 break;
