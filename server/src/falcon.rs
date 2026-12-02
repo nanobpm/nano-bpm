@@ -300,10 +300,12 @@ impl Connection {
     /// send result makes a dropped grant self-heal on the next top-up pass.
     /// Returns whether the grant was enqueued.
     ///
-    /// The counter is credited *before* the frame is enqueued: with the window
-    /// enforced, a client that receives the frame may send a create that the
-    /// reader processes before a post-send add lands (multi-threaded runtime),
-    /// which would be a spurious 429. A dropped send rolls the credit back.
+    /// Ordering: outbound capacity is reserved first, then the counter is
+    /// credited, then the frame is sent through the permit. Crediting before the
+    /// send matters: with the window enforced, a client that receives the frame
+    /// may send a create that the reader processes before a post-send add lands
+    /// (multi-threaded runtime), which would be a spurious 429. There is no
+    /// rollback: a full buffer fails the reservation before any credit.
     ///
     /// Outbound capacity is reserved (`try_reserve`) *before* the counter is
     /// credited (#2302): crediting first and rolling back on a full buffer lets
