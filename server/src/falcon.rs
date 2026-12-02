@@ -527,6 +527,61 @@ pub fn internal_addr_from_env() -> Option<std::net::SocketAddr> {
         .and_then(|s| s.parse().ok())
 }
 
+/// Where the intra-cluster `/cluster` channel is mounted (#2302 item 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterMount {
+    /// Not mounted at all: a single-node gateway has no peers, so the
+    /// intra-cluster channel is pure attack surface.
+    None,
+    /// On the dedicated internal listener (`NANOBPMN_INTERNAL_ADDR`), the
+    /// preferred placement.
+    Internal,
+    /// Merged into the public app, isolated by path and shared secret only.
+    Public,
+}
+
+/// Why the gateway refuses to start its intra-cluster channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClusterChannelError {
+    /// A multi-node topology without `NANOBPMN_CLUSTER_SECRET`: the channel
+    /// would accept unauthenticated peers, so boot fails closed.
+    MissingSecret,
+}
+
+impl std::fmt::Display for ClusterChannelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingSecret => f.write_str(
+                "a multi-node topology requires NANOBPMN_CLUSTER_SECRET: the intra-cluster \
+                 /cluster channel would otherwise accept unauthenticated peers (ADR 0039)",
+            ),
+        }
+    }
+}
+
+/// Decides whether and where to mount `/cluster` (#2302 item 1). Pure, so every
+/// topology is covered by a unit test: a single node never mounts it, and a
+/// multi-node topology without a shared secret fails closed instead of serving
+/// an unauthenticated channel. With a secret, the internal listener wins when
+/// configured.
+pub fn plan_cluster_channel(
+    single_node: bool,
+    has_secret: bool,
+    has_internal_addr: bool,
+) -> Result<ClusterMount, ClusterChannelError> {
+    if single_node {
+        return Ok(ClusterMount::None);
+    }
+    if !has_secret {
+        return Err(ClusterChannelError::MissingSecret);
+    }
+    if has_internal_addr {
+        Ok(ClusterMount::Internal)
+    } else {
+        Ok(ClusterMount::Public)
+    }
+}
+
 fn submission_window_from_env() -> i64 {
     std::env::var("NANOBPMN_STREAM_SUBMISSION_WINDOW")
         .ok()
@@ -627,6 +682,9 @@ async fn cluster_ws_handler(
         .advertise_cluster_version
         .load(std::sync::atomic::Ordering::Relaxed);
     let worker = params.worker.unwrap_or_default();
+    // Bound peer frames (#2302): never buffer an unbounded message from a peer.
+    let ws_cap = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
+    let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
     let mut response = ws.on_upgrade(move |socket| handle_socket(socket, state, worker));
     // Answer with our own partition count + features + version so the dialer
     // can refuse a mismatch from its side and learn what we can decode.
@@ -4510,6 +4568,62 @@ mod asyncapi_spec_guard {
                 !frame.is_public(),
                 "intra-cluster frame {frame:?} must be refused on the client channel"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod cluster_channel_plan_tests {
+    use super::{ClusterChannelError, ClusterMount, plan_cluster_channel};
+
+    #[test]
+    fn single_node_never_mounts_cluster_channel() {
+        for secret in [false, true] {
+            for internal in [false, true] {
+                assert_eq!(
+                    plan_cluster_channel(true, secret, internal),
+                    Ok(ClusterMount::None)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn multi_node_without_secret_fails_closed() {
+        for internal in [false, true] {
+            assert_eq!(
+                plan_cluster_channel(false, false, internal),
+                Err(ClusterChannelError::MissingSecret)
+            );
+        }
+    }
+
+    #[test]
+    fn multi_node_with_secret_prefers_internal_listener() {
+        assert_eq!(
+            plan_cluster_channel(false, true, true),
+            Ok(ClusterMount::Internal)
+        );
+        assert_eq!(
+            plan_cluster_channel(false, true, false),
+            Ok(ClusterMount::Public)
+        );
+    }
+
+    /// The defect class: in no topology is an unauthenticated `/cluster`
+    /// mounted (every mounted plan implies a secret).
+    #[test]
+    fn no_topology_mounts_an_unauthenticated_channel() {
+        for single in [false, true] {
+            for internal in [false, true] {
+                if let Ok(ClusterMount::Internal | ClusterMount::Public) =
+                    plan_cluster_channel(single, false, internal)
+                {
+                    panic!(
+                        "unauthenticated /cluster mounted (single={single}, internal={internal})"
+                    );
+                }
+            }
         }
     }
 }

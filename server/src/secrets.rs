@@ -54,6 +54,48 @@ pub(crate) use nano_server_runtime::secret_env::DEFAULT_SECRET_ENV_PREFIX;
 /// The env var that overrides the secret env-var prefix.
 pub(crate) use nano_server_runtime::secret_env::SECRET_ENV_PREFIX_ENV;
 
+/// The operator opt-in that enables activation-time secret resolution
+/// (#2303). Off by default: until the gateway authenticates callers, any
+/// client that can activate a job could read a resolved secret, so an operator
+/// must explicitly accept that before `NANOBPMN_SECRET_*` values are handed
+/// out.
+pub(crate) const SECRET_RESOLUTION_ENABLED_ENV: &str = "NANOBPMN_SECRET_RESOLUTION_ENABLED";
+
+/// Parses the [`SECRET_RESOLUTION_ENABLED_ENV`] value: only an explicit
+/// `true` / `1` / `yes` / `on` (case-insensitive) opts in; unset or anything
+/// else stays off (fail closed).
+pub(crate) fn resolution_enabled(value: Option<&str>) -> bool {
+    value.is_some_and(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        )
+    })
+}
+
+/// The activation-time secret store, or `None` when the operator has not
+/// opted in (#2303). With `None`, activation leaves trusted references as
+/// their `camunda.secrets.<name>` reference text. Logs the decision at
+/// startup so an operator can see why references are (not) resolved.
+pub(crate) fn store_from_env() -> Option<std::sync::Arc<dyn SecretStore>> {
+    if resolution_enabled(std::env::var(SECRET_RESOLUTION_ENABLED_ENV).ok().as_deref()) {
+        tracing::warn!(
+            "secret resolution ENABLED ({SECRET_RESOLUTION_ENABLED_ENV}): trusted \
+             camunda.secrets.<name> references are resolved from the environment into \
+             activated jobs, and the API is unauthenticated — any caller able to activate \
+             a job can read them"
+        );
+        Some(std::sync::Arc::new(EnvSecretStore::from_env()))
+    } else {
+        tracing::info!(
+            "secret resolution disabled: camunda.secrets.<name> references are left \
+             unresolved at job activation because the API is unauthenticated; set \
+             {SECRET_RESOLUTION_ENABLED_ENV}=true to opt in"
+        );
+        None
+    }
+}
+
 /// A secret provider consulted at job activation.
 pub(crate) trait SecretStore: Send + Sync {
     /// The store id surfaced in incident messages.
@@ -236,6 +278,18 @@ mod tests {
         SecretProvenance {
             path: path.to_string(),
             secrets: names.iter().map(|n| n.to_string()).collect(),
+        }
+    }
+
+    /// #2303: resolution is opt-in; only explicit truthy values enable it.
+    #[test]
+    fn resolution_is_off_unless_explicitly_enabled() {
+        assert!(!resolution_enabled(None));
+        for off in ["", "false", "0", "no", "off", "maybe"] {
+            assert!(!resolution_enabled(Some(off)), "{off:?} must stay off");
+        }
+        for on in ["true", "TRUE", "1", "yes", "on", " true "] {
+            assert!(resolution_enabled(Some(on)), "{on:?} must opt in");
         }
     }
 

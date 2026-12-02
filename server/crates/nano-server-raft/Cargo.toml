@@ -40,6 +40,7 @@ flate2 = "1.1.9"
 base64 = "0.22.1"
 
 [dev-dependencies]
+proptest = "1"
 # The #1405 fail-closed apply tests corrupt a replica's cold-spill row directly
 # (the #1388 failure shape), which needs raw SQLite access to the store file.
 rusqlite = { version = "0.32", features = ["bundled"] }

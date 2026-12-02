@@ -215,8 +215,7 @@
   ],
   "excludedCrates": {
     "load-testing/rust-worker": "load-test harness, not shipped; not in any production build.",
-    "third_party/openraft-0.9.24": "vendored upstream source (patched dependency), not our code.",
-    "third_party/proc-macro-error2-2.0.1": "vendored upstream source (patched dependency), not our code."
+    "third_party/openraft-0.9.24": "vendored upstream source (patched dependency), not our code."
   },
   "exemptFeatures": {
     "processos": {

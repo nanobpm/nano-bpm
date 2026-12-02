@@ -487,7 +487,15 @@ impl PeerLink {
         }
         let (ws, resp) = match tokio::time::timeout(
             connect_timeout(),
-            tokio_tungstenite::connect_async(request),
+            tokio_tungstenite::connect_async_with_config(
+                request,
+                Some(
+                    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                        .max_message_size(Some(crate::raft_net::max_cluster_ws_message_bytes()))
+                        .max_frame_size(Some(crate::raft_net::max_cluster_ws_message_bytes())),
+                ),
+                false,
+            ),
         )
         .await
         {

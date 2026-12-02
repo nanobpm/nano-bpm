@@ -133,27 +133,27 @@
     ]
   },
   {
-    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-CallActivityTest-20-wf-root-three-levels",
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-CallActivityTest-20-root",
     "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/activity/CallActivityTest.java",
-    "processId": "wf-root-three-levels",
+    "processId": "root",
     "cells": [
       "element:CallActivity",
       "element:StartEvent"
     ]
   },
   {
-    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-CallActivityTest-21-wf-root-three-levels",
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-CallActivityTest-21-root",
     "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/activity/CallActivityTest.java",
-    "processId": "wf-root-three-levels",
+    "processId": "root",
     "cells": [
       "element:CallActivity",
       "element:StartEvent"
     ]
   },
   {
-    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-CallActivityTest-22-wf-root-three-levels",
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-activity-CallActivityTest-22-root",
     "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/activity/CallActivityTest.java",
-    "processId": "wf-root-three-levels",
+    "processId": "root",
     "cells": [
       "element:CallActivity",
       "element:StartEvent"
@@ -874,6 +874,66 @@
       "element:EndEvent",
       "element:ExclusiveGateway",
       "element:ParallelGateway",
+      "element:StartEvent"
+    ]
+  },
+  {
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-multiinstance-MultiInstanceActivityTest-0-process-parallel",
+    "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/multiinstance/MultiInstanceActivityTest.java",
+    "processId": "process",
+    "cells": [
+      "element:EndEvent",
+      "element:ServiceTask",
+      "element:StartEvent"
+    ]
+  },
+  {
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-multiinstance-MultiInstanceActivityTest-0-process-sequential",
+    "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/multiinstance/MultiInstanceActivityTest.java",
+    "processId": "process",
+    "cells": [
+      "element:EndEvent",
+      "element:ServiceTask",
+      "element:StartEvent"
+    ]
+  },
+  {
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-multiinstance-MultiInstanceActivityTest-1-process-parallel",
+    "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/multiinstance/MultiInstanceActivityTest.java",
+    "processId": "process",
+    "cells": [
+      "element:EndEvent",
+      "element:ServiceTask",
+      "element:StartEvent"
+    ]
+  },
+  {
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-multiinstance-MultiInstanceActivityTest-1-process-sequential",
+    "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/multiinstance/MultiInstanceActivityTest.java",
+    "processId": "process",
+    "cells": [
+      "element:EndEvent",
+      "element:ServiceTask",
+      "element:StartEvent"
+    ]
+  },
+  {
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-multiinstance-MultiInstanceActivityTest-2-process-parallel",
+    "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/multiinstance/MultiInstanceActivityTest.java",
+    "processId": "process",
+    "cells": [
+      "element:EndEvent",
+      "element:ServiceTask",
+      "element:StartEvent"
+    ]
+  },
+  {
+    "id": "zeebe-engine-src-test-java-io-camunda-zeebe-engine-processing-bpmn-multiinstance-MultiInstanceActivityTest-2-process-sequential",
+    "source": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/multiinstance/MultiInstanceActivityTest.java",
+    "processId": "process",
+    "cells": [
+      "element:EndEvent",
+      "element:ServiceTask",
       "element:StartEvent"
     ]
   },

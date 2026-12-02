@@ -2033,12 +2033,12 @@ mod cluster_variable_tests {
     ) -> ServerImpl {
         use nanobpmn_engine_core::{IoMapping, Mapping};
         let server = ServerImpl {
-            secret_store: Arc::new(crate::secrets::MapSecretStore(
+            secret_store: Some(Arc::new(crate::secrets::MapSecretStore(
                 std::collections::BTreeMap::from([
                     ("TOKEN".to_string(), "s3cr3t".to_string()),
                     ("DIRECT".to_string(), "direct-value".to_string()),
                 ]),
-            )),
+            ))),
             ..ServerImpl::default()
         };
         for (name, kind) in [
@@ -2183,6 +2183,22 @@ mod cluster_variable_tests {
         let jobs = activate_secret_jobs(&server).await;
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].variables["token"].0, json!("s3cr3t"));
+    }
+
+    /// #2303: without operator opt-in (no secret store), activation leaves
+    /// every reference — trusted or missing — as its reference text and
+    /// raises no incident.
+    #[tokio::test]
+    async fn job_activation_without_opt_in_leaves_references_unresolved() {
+        let mut server = secret_job_server("MISSING").await;
+        server.secret_store = None;
+        let jobs = activate_secret_jobs(&server).await;
+        assert_eq!(jobs.len(), 1, "the job is delivered, not failed");
+        let vars = &jobs[0].variables;
+        assert_eq!(vars["token"].0, json!("camunda.secrets.TOKEN"));
+        assert_eq!(vars["direct"].0, json!("camunda.secrets.MISSING"));
+        let leaked = serde_json::to_string(&jobs[0].variables).expect("json");
+        assert!(!leaked.contains("s3cr3t"), "no secret value: {leaked}");
     }
 
     /// #1640: a process variable shadowing the trusted cluster root (same
@@ -2654,6 +2670,374 @@ mod cluster_variable_tests {
         assert!(super::deploys_through_raft_decision(true, false, false));
         assert!(!super::deploys_through_raft_decision(false, true, false));
         assert!(!super::deploys_through_raft_decision(false, false, true));
+    }
+
+    #[test]
+    fn partition0_legacy_resync_only_for_unmarked_non_owner_state() {
+        // #2241: only a non-owner with unmarked local state resyncs.
+        for bits in 0u8..8 {
+            let (owns, has, marked) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            assert_eq!(
+                super::partition0_needs_legacy_resync(owns, has, marked),
+                !owns && has && !marked,
+                "owns={owns} has_state={has} marked={marked}"
+            );
+        }
+    }
+
+    /// #2241 adversarial finding: a [`super::P0Hosting::Fenced`] partition 0 is
+    /// unhosted after recovery, so both hosting loops (which share
+    /// `repair_partition0_or_bar_gc`) must latch `gc_recovery_incomplete` —
+    /// otherwise the node-wide GC sweep reaps the legacy partition's rows.
+    /// Non-fenced outcomes must leave the latch clear.
+    #[cfg(unix)]
+    #[test]
+    fn fenced_partition0_bars_the_gc_sweep() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = std::env::temp_dir().join(format!(
+            "nano-p0-fenced-gc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let raft = root.join("raft");
+        let dir = raft.join("p0");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log.bin"), b"legacy").unwrap();
+
+        // Owner with legacy state is hosted (OwnerLegacy): latch stays clear.
+        let latch = AtomicBool::new(false);
+        assert_eq!(
+            super::repair_partition0_or_bar_gc(Some(dir.clone()), true, &latch),
+            super::P0Hosting::OwnerLegacy(dir.clone())
+        );
+        assert!(!latch.load(Ordering::Relaxed));
+
+        std::fs::set_permissions(&raft, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let moved_ok = std::fs::rename(&dir, raft.join("probe")).is_ok();
+        if moved_ok {
+            // Running as root: permissions do not bar the rename.
+            eprintln!("skipped fenced-path check: running as root");
+            std::fs::rename(raft.join("probe"), &dir).unwrap();
+        } else {
+            assert_eq!(
+                super::repair_partition0_or_bar_gc(Some(dir.clone()), false, &latch),
+                super::P0Hosting::Fenced
+            );
+            assert!(
+                latch.load(Ordering::Relaxed),
+                "a fenced partition 0 must bar the GC sweep"
+            );
+        }
+        std::fs::set_permissions(&raft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #2241: an UNREADABLE partition-0 dir is fenced, never treated as fresh
+    /// and stamped — a stamped unreadable legacy dir would later resume without
+    /// the replica resync or owner compaction.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_partition0_dir_is_fenced_not_stamped() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "nanobpmn-2241-unreadable-p0-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("raft").join("p0");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log.bin"), b"legacy").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&dir).is_ok() {
+            // Running as root: permissions do not bar reading, nothing to prove.
+            eprintln!("skipped: running as root, read_dir ignores permissions");
+        } else {
+            for owns_p0 in [false, true] {
+                assert_eq!(
+                    super::repair_legacy_partition0_log_dir(Some(dir.clone()), owns_p0),
+                    super::P0Hosting::Fenced,
+                    "owns_p0={owns_p0}"
+                );
+                assert!(
+                    !super::deploy_raft_log_marker(&dir).exists(),
+                    "an unreadable dir must never be stamped (owns_p0={owns_p0})"
+                );
+            }
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #2241 legacy-state regression: a pre-#2229 partition-0 replica
+    /// directory on a non-owner is moved aside (kept, never deleted) so the
+    /// member boots empty and installs the owner's state; the owner, a marked
+    /// directory and an absent directory are left untouched; the marker is
+    /// idempotent and makes the next boot resume.
+    #[test]
+    fn legacy_partition0_replica_dir_is_moved_aside_on_a_non_owner() {
+        let root = std::env::temp_dir().join(format!(
+            "nanobpmn-2241-legacy-p0-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("raft").join("p0");
+        let legacy = |dir: &std::path::Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("log.bin"), b"legacy").unwrap();
+        };
+        let asides = |root: &std::path::Path| -> Vec<String> {
+            std::fs::read_dir(root.join("raft"))
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| n.starts_with("p0.legacy-"))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // In-memory member: nothing to repair.
+        assert_eq!(
+            super::repair_legacy_partition0_log_dir(None, false),
+            super::P0Hosting::Host(None)
+        );
+
+        // Absent dir (a fresh node): hosted as-is, nothing moved.
+        assert_eq!(
+            super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
+            super::P0Hosting::Host(Some(dir.clone()))
+        );
+        assert!(asides(&root).is_empty());
+        assert!(
+            super::deploy_raft_log_marker(&dir).exists(),
+            "a hosted dir is stamped BEFORE hosting, so a voter is never unmarked"
+        );
+        std::fs::remove_file(super::deploy_raft_log_marker(&dir)).unwrap();
+
+        // The owner keeps its legacy state: it is the authoritative copy.
+        legacy(&dir);
+        assert_eq!(
+            super::repair_legacy_partition0_log_dir(Some(dir.clone()), true),
+            super::P0Hosting::OwnerLegacy(dir.clone())
+        );
+        assert!(dir.join("log.bin").exists(), "the owner's state is kept");
+
+        // A non-owner's unmarked state is moved aside, intact.
+        assert_eq!(
+            super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
+            super::P0Hosting::Host(Some(dir.clone()))
+        );
+        assert!(!dir.exists(), "the member boots from an empty dir");
+        assert!(
+            super::deploy_raft_log_marker(&dir).exists(),
+            "the moved-aside member is stamped before it is hosted"
+        );
+        let moved = asides(&root);
+        assert_eq!(moved.len(), 1, "moved aside exactly once: {moved:?}");
+        assert!(
+            root.join("raft").join(&moved[0]).join("log.bin").exists(),
+            "the legacy state is kept for the operator"
+        );
+
+        // Once stamped, a later boot resumes its (new-format) state.
+        legacy(&dir);
+        super::write_deploy_raft_log_marker(&dir).unwrap();
+        super::write_deploy_raft_log_marker(&dir).unwrap();
+        assert!(root.join("raft").join("p0.deploy-raft-log").exists());
+        assert_eq!(
+            super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
+            super::P0Hosting::Host(Some(dir.clone()))
+        );
+        assert!(dir.join("log.bin").exists(), "a marked member resumes");
+        assert_eq!(asides(&root).len(), 1);
+
+        // A FAILED move fences partition 0 (not hosted) and leaves it unmarked, so
+        // the caller does not stamp the marker and the next boot retries.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::remove_file(super::deploy_raft_log_marker(&dir));
+            let raft = root.join("raft");
+            std::fs::set_permissions(&raft, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let moved_ok = std::fs::rename(&dir, raft.join("probe")).is_ok();
+            if moved_ok {
+                // Running as root: permissions do not bar the rename.
+                eprintln!("skipped fenced-path check: running as root");
+                std::fs::rename(raft.join("probe"), &dir).unwrap();
+            } else {
+                assert_eq!(
+                    super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
+                    super::P0Hosting::Fenced
+                );
+                assert!(
+                    dir.join("log.bin").exists(),
+                    "the legacy state is left in place, unhosted"
+                );
+            }
+            std::fs::set_permissions(&raft, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                !super::deploy_raft_log_marker(&dir).exists(),
+                "left unmarked"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #2241 review: a marker that cannot be stamped before hosting fences
+    /// partition 0 instead of hosting an unmarked voter that a later boot
+    /// would move aside (losing acknowledged writes / its vote).
+    #[cfg(unix)]
+    #[test]
+    fn partition0_marker_write_failure_fences_instead_of_hosting_unmarked() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "nanobpmn-2241-marker-fail-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let raft = root.join("raft");
+        std::fs::create_dir_all(&raft).unwrap();
+        let dir = raft.join("p0");
+        std::fs::set_permissions(&raft, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = std::fs::File::create(raft.join("probe")).is_ok();
+        if !writable {
+            for owns in [false, true] {
+                assert_eq!(
+                    super::repair_legacy_partition0_log_dir(Some(dir.clone()), owns),
+                    super::P0Hosting::Fenced,
+                    "owns_p0={owns}"
+                );
+            }
+        }
+        std::fs::set_permissions(&raft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #2241 review: a crash between the marker's temp write and its rename
+    /// (and a torn marker) must never get acknowledged member state classified
+    /// as legacy and moved aside: with state it fences, on a fresh dir it
+    /// restamps. A completed stamp is atomic and valid.
+    #[test]
+    fn interrupted_or_torn_partition0_marker_fails_closed_with_state() {
+        let root = std::env::temp_dir().join(format!(
+            "nanobpmn-2241-torn-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("raft").join("p0");
+        let reset = |with_state: bool| {
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("raft")).unwrap();
+            if with_state {
+                std::fs::create_dir_all(&dir).unwrap();
+                std::fs::write(dir.join("log.bin"), b"acked").unwrap();
+            }
+        };
+        let tears: [&dyn Fn(); 2] = [
+            // Crash between the temp write and the rename.
+            &|| super::write_deploy_raft_log_marker_staged(&dir, false).unwrap(),
+            // A marker whose content was torn.
+            &|| std::fs::write(super::deploy_raft_log_marker(&dir), b"nanobpmn dep").unwrap(),
+        ];
+        for tear in tears {
+            for owns in [false, true] {
+                reset(true);
+                tear();
+                assert_eq!(
+                    super::read_deploy_raft_log_marker(&dir),
+                    super::MarkerState::Torn
+                );
+                assert_eq!(
+                    super::repair_legacy_partition0_log_dir(Some(dir.clone()), owns),
+                    super::P0Hosting::Fenced,
+                    "owns_p0={owns}"
+                );
+                assert!(dir.join("log.bin").exists(), "state is never moved aside");
+                // Fresh dir: nothing to lose, so the stamp is simply redone.
+                reset(false);
+                tear();
+                assert_eq!(
+                    super::repair_legacy_partition0_log_dir(Some(dir.clone()), owns),
+                    super::P0Hosting::Host(Some(dir.clone()))
+                );
+                assert_eq!(
+                    super::read_deploy_raft_log_marker(&dir),
+                    super::MarkerState::Valid
+                );
+                assert!(!super::deploy_raft_log_marker_tmp(&dir).exists());
+            }
+        }
+        reset(false);
+        assert_eq!(
+            super::read_deploy_raft_log_marker(&dir),
+            super::MarkerState::Absent
+        );
+        super::write_deploy_raft_log_marker(&dir).unwrap();
+        assert_eq!(
+            super::read_deploy_raft_log_marker(&dir),
+            super::MarkerState::Valid
+        );
+        assert!(!super::deploy_raft_log_marker_tmp(&dir).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #2241 review: a legacy owner whose compaction left no durable snapshot
+    /// (or one short of the compacted index) refuses with an explicit error
+    /// instead of stamping the marker and replicating the legacy log.
+    #[test]
+    fn missing_legacy_deployment_snapshot_refuses_explicitly() {
+        let dir = std::path::Path::new("/data/raft/p0");
+        let missing = super::legacy_owner_snapshot_check(7, None, dir).unwrap_err();
+        assert!(
+            missing.to_string().contains("snapshot is missing"),
+            "{missing}"
+        );
+        let stale = super::legacy_owner_snapshot_check(7, Some(6), dir).unwrap_err();
+        assert!(stale.to_string().contains("short of"), "{stale}");
+        assert_eq!(
+            super::legacy_owner_snapshot_check(7, Some(7), dir).unwrap(),
+            7
+        );
+        assert_eq!(
+            super::legacy_owner_snapshot_check(7, Some(9), dir).unwrap(),
+            7
+        );
+        // Adversarial review: nothing compacted (applied 0) needs no snapshot,
+        // otherwise such a legacy owner would stay fenced on every boot.
+        assert_eq!(super::legacy_owner_snapshot_check(0, None, dir).unwrap(), 0);
+        assert_eq!(
+            super::legacy_owner_snapshot_check(0, Some(0), dir).unwrap(),
+            0
+        );
+        // The real probe: no pointer in an empty dir means "missing".
+        let empty =
+            std::env::temp_dir().join(format!("nanobpmn-2241-nosnap-{}", std::process::id()));
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(crate::raft::durable_snapshot_index(&empty), None);
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn log_deployed_partitions_is_partition_0_exactly_when_deploys_go_through_raft() {
+        // #2241: recovery/rebuild seeding exclusion derives from the same
+        // decision as the deploy path, for every input.
+        for bits in 0u8..8 {
+            let (a, b, c) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            let expected: Vec<u64> = if super::deploys_through_raft_decision(a, b, c) {
+                vec![0]
+            } else {
+                Vec::new()
+            };
+            assert_eq!(super::log_deployed_partitions(a, b, c), expected);
+        }
     }
 
     /// PR #1670 review: after a failover this node can LEAD a partition it does
@@ -3627,6 +4011,26 @@ pub(crate) fn deploys_through_raft_decision(
     p0_registered || (raft_replicated && p0_replica)
 }
 
+/// The partitions whose engines fold every deployment ONLY from their own
+/// replicated log (#2224, #2229, #2241): partition 0 when deployments go
+/// through its Raft log on this node (see [`deploys_through_raft_decision`]),
+/// else none. Durable recovery and rebuild seeding never install a deployment
+/// copy journaled under a sibling partition into these — the copy carries no
+/// start subscriptions or timer arming, and a lagging partition-0 replica that
+/// already held the definition would apply the later logged deploy as an
+/// idempotent no-op. The single source for every recovery/seed site.
+pub(crate) fn log_deployed_partitions(
+    p0_registered: bool,
+    raft_replicated: bool,
+    p0_replica: bool,
+) -> Vec<u64> {
+    if deploys_through_raft_decision(p0_registered, raft_replicated, p0_replica) {
+        vec![0]
+    } else {
+        Vec::new()
+    }
+}
+
 /// The error for a write to partition `p` when this node hosts no Raft group
 /// for it. During `raft_bootstrap` (the registry fills asynchronously after the
 /// HTTP listener is up) or a group's stop, this is transient: a retryable 503,
@@ -4153,7 +4557,10 @@ pub struct ServerImpl {
     cluster_variable_writes: Arc<tokio::sync::Mutex<()>>,
     /// The secret provider trusted `camunda.secrets.<name>` references resolve
     /// against at job activation (#1640, env-pointer store — ADR 0027 §5).
-    secret_store: Arc<dyn secrets::SecretStore>,
+    /// `None` unless the operator opted in via
+    /// `NANOBPMN_SECRET_RESOLUTION_ENABLED` (#2303): references then stay
+    /// unresolved in activated jobs.
+    secret_store: Option<Arc<dyn secrets::SecretStore>>,
     /// Job-statistics aggregation state (#907). Empty until that slice fills it.
     #[allow(dead_code)]
     job_statistics: JobStatisticsState,
@@ -4802,7 +5209,7 @@ impl ServerImpl {
             placement_swrr: Arc::new(std::sync::Mutex::new(Vec::new())),
             batch_operations: BatchOperationStore::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
-            secret_store: Arc::new(secrets::EnvSecretStore::from_env()),
+            secret_store: secrets::store_from_env(),
             job_statistics: JobStatisticsState::default(),
             #[cfg(feature = "console")]
             trace_store: Arc::new(nano_trace_store::TraceStore::from_env()),
@@ -5974,23 +6381,83 @@ fn build_server(
     // own field); drop ours so each shard's receiver closes on server shutdown.
     drop(senders);
     let shard_count = pending.len().max(1);
-    // Read-model retention (opt-in): split the budget across shards so the TOTAL
-    // retained history stays bounded by the configured maximum.
-    let shard_retention = match retention_from_env() {
+    // Read-model retention (#1781): measure the disk, derive the reserve and the
+    // budget from FREE space (not capacity alone), resolve the mode, and split
+    // the budget across shards so the TOTAL retained history stays bounded.
+    let read_model_bytes: u64 = pending
+        .iter()
+        .map(|(_, shard, _, _)| shard.db_page_stats().0)
+        .sum();
+    let disk_inputs = history_disk_inputs(read_model_bytes);
+    let history_reserve = history_reserve_bytes(&disk_inputs);
+    let retention = retention_from_env(adaptive_history_high_bytes_from_env(
+        &disk_inputs,
+        history_reserve,
+    ));
+    let mib = |b: u64| b / 1024 / 1024;
+    tracing::info!(
+        mode = retention.mode_label(),
+        capacity_mib = disk_inputs.capacity.map(mib),
+        free_mib = disk_inputs.free.map(mib),
+        read_model_mib = mib(read_model_bytes),
+        reserve_mib = mib(history_reserve),
+        "read-model retention inputs"
+    );
+    nano_server_storage::metrics::set_history_retention_mode(retention.mode_label());
+    nano_server_storage::metrics::set_history_storage_bytes("read_model", read_model_bytes);
+    let disk_pressure = nano_server_storage::disk_pressure::global();
+    disk_pressure.set_reserve(if disk_pressure_shed_enabled() {
+        history_reserve
+    } else {
+        0
+    });
+    // Every volume holding durable state is protected, sampled the same way at
+    // startup and afterwards (journal-independent: also with the segmented
+    // journal off), so the rail never judges one volume and then another.
+    observe_disk_pressure(disk_pressure, protected_disk_free());
+    spawn_disk_pressure_sampler();
+    let mut archive_dir: Option<std::path::PathBuf> = None;
+    let shard_retention = match retention {
         RetentionCfg::Off => ShardRetention::Off,
         RetentionCfg::Fixed(cap) => ShardRetention::Fixed((cap / shard_count).max(1)),
-        RetentionCfg::Adaptive { total_high_bytes } => ShardRetention::Adaptive {
-            high_bytes: (total_high_bytes / shard_count as u64).max(1),
-        },
+        RetentionCfg::Drop { total_high_bytes } => {
+            nano_server_storage::metrics::set_history_storage_bytes("budget", total_high_bytes);
+            ShardRetention::Adaptive {
+                high_bytes: (total_high_bytes / shard_count as u64).max(1),
+            }
+        }
+        RetentionCfg::Archive {
+            total_high_bytes,
+            dir,
+        } => {
+            nano_server_storage::metrics::set_history_storage_bytes("budget", total_high_bytes);
+            archive_dir = Some(dir);
+            ShardRetention::Adaptive {
+                high_bytes: (total_high_bytes / shard_count as u64).max(1),
+            }
+        }
     };
-    match shard_retention {
-        ShardRetention::Off => {}
-        ShardRetention::Fixed(cap) => tracing::info!(
-            "read-model retention: fixed, {cap} terminal instance(s)/shard ({shard_count} shard(s))"
+    match (&shard_retention, &archive_dir) {
+        (ShardRetention::Off, _) => tracing::info!(
+            "read-model retention: off — history is never deleted; creates are rejected \
+             once free disk falls below the {} MiB reserve (set NANOBPMN_HISTORY_ARCHIVE_DIR \
+             to archive-then-prune, or NANOBPMN_HISTORY_RETENTION=drop to opt in to deleting)",
+            mib(history_reserve)
         ),
-        ShardRetention::Adaptive { high_bytes } => tracing::info!(
-            "read-model retention: adaptive, {} MiB/shard budget ({shard_count} shard(s))",
-            high_bytes / 1024 / 1024
+        (ShardRetention::Fixed(cap), _) => tracing::warn!(
+            "read-model retention: fixed, {cap} terminal instance(s)/shard ({shard_count} \
+             shard(s)) — evicted history is DELETED without an archive"
+        ),
+        (ShardRetention::Adaptive { high_bytes }, Some(dir)) => tracing::info!(
+            "read-model retention: archive, {} MiB/shard budget ({shard_count} shard(s)), \
+             archiving to {} before eviction",
+            mib(*high_bytes),
+            dir.display()
+        ),
+        (ShardRetention::Adaptive { high_bytes }, None) => tracing::warn!(
+            "read-model retention: drop, {} MiB/shard budget ({shard_count} shard(s)) — \
+             evicted history is DELETED without an archive",
+            mib(*high_bytes)
         ),
     }
     // Exporter-queue backpressure (adaptive by default): the per-shard byte
@@ -6037,10 +6504,11 @@ fn build_server(
         // thread so eviction does not compete for CPU with projection inside the
         // saturated exporter thread. `Off`/`Fixed` need no such thread.
         if let ShardRetention::Adaptive { high_bytes } = shard_retention {
-            spawn_adaptive_pruner(shard.clone(), high_bytes);
+            spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_dir.as_deref());
         }
         let sink = exporter_mode.build_sink(pid, shard);
         spawn_exporter(
+            pid,
             rx,
             sink,
             queued,
@@ -6131,6 +6599,7 @@ fn retry_until_ok<T, E>(
     reason = "startup-only: OS thread spawn at boot; inability to spawn the supporting thread is an unrecoverable boot failure"
 )]
 fn spawn_exporter(
+    partition: u64,
     rx: mpsc::Receiver<ExportBatch>,
     store: Arc<dyn ProjectionSink>,
     queued: Arc<AtomicU64>,
@@ -6328,10 +6797,7 @@ fn spawn_exporter(
                     };
                     if target_keep != 0 {
                         match store.prune_terminal(target_keep, PRUNE_BATCH_MAX) {
-                            Ok(n) if n > 0 => {
-                                tracing::debug!("history retention: evicted {n} terminal instances")
-                            }
-                            Ok(_) => {}
+                            Ok(summary) => record_history_eviction(partition, &summary, false),
                             Err(e) => tracing::warn!("history retention prune failed: {e}"),
                         }
                     }
@@ -6374,20 +6840,97 @@ fn spawn_exporter(
         .expect("spawn read-model exporter thread");
 }
 
-/// Spawns the decoupled adaptive-retention pruner for one shard (opening #1
-/// follow-up). Disk-pressure pruning is expensive relative to a single insert
-/// (it must find and delete the oldest terminal instances), and the exporter
-/// thread is already saturated projecting events at the single-writer ceiling —
-/// so pruning inline there loses the race and the store grows past budget. This
-/// thread owns a *second* SQLite connection to the same shard file and evicts on
-/// its own timer; its small delete transactions interleave with the exporter's
-/// inserts at SQLite's write-lock granularity, giving eviction a fair share of
-/// the writer regardless of the export backlog. Exits when the store is dropped.
+/// Whether disk-pressure degradation (#1781) is armed:
+/// `NANOBPMN_DISK_PRESSURE_SHED=off`/`false`/`0` disables it (the reserve is then
+/// only reported, never enforced). On by default.
+fn disk_pressure_shed_enabled() -> bool {
+    !matches!(
+        std::env::var("NANOBPMN_DISK_PRESSURE_SHED")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("off") | Some("false") | Some("0") | Some("disabled")
+    )
+}
+
+/// Renders an epoch-milliseconds instant as RFC 3339 for eviction logs.
+fn fmt_epoch_ms(ms: Option<u64>) -> String {
+    ms.and_then(|m| i64::try_from(m).ok())
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+/// Records one retention eviction batch (#1781) so history loss is never
+/// silent: counts it in `nanobpm_history_evicted_instances_total{mode}` and logs
+/// how many instances, which key range and which start-time span. A drop
+/// (no archive) logs at WARN; an archived eviction at INFO.
+fn record_history_eviction(
+    partition: u64,
+    summary: &nanobpmn_read_model::EvictionSummary,
+    archived: bool,
+) {
+    if summary.count == 0 {
+        return;
+    }
+    nano_server_storage::metrics::record_history_eviction(archived, summary.count as u64);
+    let (from, to) = (
+        fmt_epoch_ms(summary.min_start_ms),
+        fmt_epoch_ms(summary.max_start_ms),
+    );
+    if archived {
+        tracing::info!(
+            partition,
+            instances = summary.count,
+            min_key = summary.min_key,
+            max_key = summary.max_key,
+            started_from = %from,
+            started_to = %to,
+            "history retention: archived and evicted terminal instances"
+        );
+    } else {
+        tracing::warn!(
+            partition,
+            instances = summary.count,
+            min_key = summary.min_key,
+            max_key = summary.max_key,
+            started_from = %from,
+            started_to = %to,
+            "history retention: DELETED terminal instances without an archive"
+        );
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Spawns the decoupled adaptive-retention pruner for one shard. Disk-pressure
+/// pruning is expensive relative to a single insert (it must find and delete the
+/// oldest terminal instances), and the exporter thread is already saturated
+/// projecting events at the single-writer ceiling — so pruning inline there loses
+/// the race and the store grows past budget. This thread owns a *second* SQLite
+/// connection to the same shard file and evicts on its own timer; its small
+/// delete transactions interleave with the exporter's inserts at SQLite's
+/// write-lock granularity. Exits when the store is dropped. With an
+/// `archive_dir` (archive-then-prune, #1781) every eviction batch is durably
+/// appended to the shard's [`DirArchive`] before it is deleted; an archive
+/// failure rolls the batch back, so the store keeps the history (and, if the
+/// disk keeps filling, disk-pressure degradation takes over).
 #[allow(
     clippy::expect_used,
     reason = "startup-only: OS thread spawn at boot; inability to spawn the supporting thread is an unrecoverable boot failure"
 )]
-fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
+fn spawn_adaptive_pruner(
+    store: Arc<ReadStore>,
+    partition: u64,
+    high_bytes: u64,
+    archive_dir: Option<&std::path::Path>,
+) {
+    use nano_server_storage::history_archive::{BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive};
     // Hold live data between `low_bytes` and `high_bytes` (7/8 hysteresis, matching
     // the former keep-target). Small per-batch/per-wake bounds keep each write-lock
     // acquisition short so the exporter is never starved; the wake cadence lets the
@@ -6396,6 +6939,25 @@ fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
     const BATCH: usize = 4_096;
     const MAX_DELETES_PER_WAKE: usize = 65_536;
     let interval = std::time::Duration::from_millis(200);
+    let mut archive = match archive_dir {
+        None => None,
+        Some(dir) => match DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
+            .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms))
+        {
+            Ok(a) => Some(a),
+            Err(e) => {
+                // Fail closed: no archive, no pruning. Disk-pressure degradation
+                // bounds growth instead.
+                tracing::error!(
+                    partition,
+                    dir = %dir.display(),
+                    "history archive unavailable ({e}); retention disabled for this shard — \
+                     nothing will be deleted"
+                );
+                return;
+            }
+        },
+    };
     let mut conn = match store.prune_connection() {
         Ok(Some(c)) => c,
         // In-memory store (tests): a second connection is a distinct database, so
@@ -6409,6 +6971,7 @@ fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
     std::thread::Builder::new()
         .name("nanobpmn-pruner".into())
         .spawn(move || {
+            let mut archive_failing = false;
             loop {
                 std::thread::sleep(interval);
                 // The store is dropped on shutdown; nothing else holds a strong ref
@@ -6417,18 +6980,83 @@ fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
                 if Arc::strong_count(&store) <= 1 {
                     break;
                 }
-                match store.adaptive_prune_once(
-                    &mut conn,
-                    high_bytes,
-                    low_bytes,
-                    BATCH,
-                    MAX_DELETES_PER_WAKE,
-                ) {
-                    Ok(n) if n > 0 => {
-                        tracing::debug!("adaptive retention: evicted {n} terminal instances")
+                if let Some(a) = archive.as_mut() {
+                    // While an earlier append is still blocked (#2304), every
+                    // append fails fast; skip the pass instead of re-selecting and
+                    // re-serializing the same history each wake. A dead worker
+                    // (`Err`) falls through so the append surfaces and logs it.
+                    if matches!(a.stalled(), Ok(true)) {
+                        nano_server_storage::metrics::set_history_archive_stalled(partition, true);
+                        store.maybe_checkpoint_wal(&conn);
+                        continue;
                     }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!("adaptive retention prune failed: {e}"),
+                }
+                let archived = archive.is_some();
+                let result = match archive.as_mut() {
+                    Some(a) => {
+                        // Bounded (#2304): a hung target times out instead of
+                        // stalling this thread, which also reclaims the WAL below.
+                        let mut hook = |lines: &[String]| a.append(lines);
+                        store.adaptive_prune_once(
+                            &mut conn,
+                            high_bytes,
+                            low_bytes,
+                            BATCH,
+                            MAX_DELETES_PER_WAKE,
+                            Some(&mut hook),
+                        )
+                    }
+                    None => store.adaptive_prune_once(
+                        &mut conn,
+                        high_bytes,
+                        low_bytes,
+                        BATCH,
+                        MAX_DELETES_PER_WAKE,
+                        None,
+                    ),
+                };
+                // A failed pass may still have committed earlier chunks: record
+                // them first so no committed eviction goes unreported.
+                let (summary, error) = match result {
+                    Ok(summary) => (summary, None),
+                    Err(e) => (e.committed, Some(e.error)),
+                };
+                if summary.count > 0 {
+                    if archived {
+                        nano_server_storage::metrics::record_history_archive_success(
+                            unix_now_ms() / 1000,
+                        );
+                    }
+                    if archive_failing && error.is_none() {
+                        archive_failing = false;
+                        tracing::info!(partition, "history archive recovered");
+                    }
+                    record_history_eviction(partition, &summary, archived);
+                }
+                if let Some(a) = archive.as_mut() {
+                    // A dead worker is surfaced by the next append; report it as stalled.
+                    nano_server_storage::metrics::set_history_archive_stalled(
+                        partition,
+                        a.stalled().unwrap_or(true),
+                    );
+                }
+                match error {
+                    None => {}
+                    Some(nanobpmn_read_model::PruneError::Archive(e)) => {
+                        nano_server_storage::metrics::record_history_archive_failure();
+                        if !archive_failing {
+                            archive_failing = true;
+                            tracing::error!(
+                                partition,
+                                committed = summary.count,
+                                "history archive did not acknowledge an eviction batch ({e}); \
+                                 that batch was not deleted, retrying (WAL reclamation \
+                                 continues; gauge nanobpm_history_archive_stalled=1 while the \
+                                 target is blocked)"
+                            );
+                        }
+                    }
+                    Some(e) => tracing::warn!("adaptive retention prune failed: {e}"),
                 }
                 // Size-gated WAL checkpoint on the pruner thread, every wake and
                 // independent of whether we pruned: concentrates all checkpoint
@@ -6439,6 +7067,49 @@ fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
             }
         })
         .expect("spawn read-model pruner thread");
+}
+
+/// Bound on one history archive append (#2304), from
+/// `NANOBPMN_HISTORY_ARCHIVE_TIMEOUT_SECS` (default 30 s, minimum 1 s).
+fn history_archive_timeout() -> std::time::Duration {
+    parse_history_archive_timeout(
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_history_archive_timeout(raw: Option<&str>) -> std::time::Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).map_or(
+        nano_server_storage::history_archive::DEFAULT_APPEND_TIMEOUT,
+        |secs| std::time::Duration::from_secs(secs.max(1)),
+    )
+}
+
+#[cfg(test)]
+mod history_archive_timeout_tests {
+    use std::time::Duration;
+
+    use nano_server_storage::history_archive::DEFAULT_APPEND_TIMEOUT;
+
+    use super::parse_history_archive_timeout;
+
+    #[test]
+    fn parses_seconds_with_a_floor_and_default() {
+        assert_eq!(parse_history_archive_timeout(None), DEFAULT_APPEND_TIMEOUT);
+        assert_eq!(
+            parse_history_archive_timeout(Some("x")),
+            DEFAULT_APPEND_TIMEOUT
+        );
+        assert_eq!(
+            parse_history_archive_timeout(Some("5")),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            parse_history_archive_timeout(Some("0")),
+            Duration::from_secs(1)
+        );
+    }
 }
 
 impl AsRef<ServerImpl> for ServerImpl {
@@ -7775,19 +8446,165 @@ fn spill_reserve_from_limit(limit_bytes: u64) -> u64 {
     limit_bytes / 100 * SPILL_RESERVE_FRACTION_PCT
 }
 
-/// Fallback read-model retention budget in MiB when adaptive mode is selected but
-/// the data-dir filesystem capacity can't be detected (non-Unix, or no data dir).
+/// Fallback read-model retention budget in MiB, used ONLY when the data-dir
+/// filesystem can't be measured (non-Unix, or no data dir). When it can be
+/// measured the budget derives from capacity and free space (#1781) and this
+/// floor does not apply — on a small disk it alone exceeded the free space.
 const DEFAULT_HISTORY_MB: u64 = 8192;
-/// Adaptive read-model retention budget as a percentage of the data-dir
-/// filesystem capacity. Leaves headroom for the journal, the WAL, the
-/// variable-spill store, and the OS before the disk fills (an ENOSPC would abort
-/// the node to preserve durability — see the journal write-failure path).
+/// Upper bound on the retention budget as a percentage of the data-dir
+/// filesystem capacity. The effective budget is further capped by the free
+/// space above the reserve (see [`history_budget_bytes`]).
 const HISTORY_DISK_FRACTION_PCT: u64 = 60;
+/// Default history reserve: this percentage of the data-dir capacity, floored at
+/// [`MIN_HISTORY_RESERVE_BYTES`] and capped at half the disk. Free space below
+/// the reserve is kept for the journal, snapshots, WAL and the OS (an ENOSPC
+/// aborts the node to preserve durability); reaching it puts the node into
+/// disk-pressure degradation (creates rejected) instead (#1781).
+const HISTORY_RESERVE_PCT: u64 = 10;
+/// Floor of the default history reserve (2 GiB).
+const MIN_HISTORY_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Total filesystem capacity (bytes) of the volume holding `path`, or `None`
-/// when it can't be read. Derived from [`disk_space_bytes`].
-fn detect_disk_capacity_bytes(path: &std::path::Path) -> Option<u64> {
-    disk_space_bytes(path).map(|(_, total)| total)
+/// The default history reserve for a volume of `capacity` bytes (#1781):
+/// [`HISTORY_RESERVE_PCT`]% of it, at least [`MIN_HISTORY_RESERVE_BYTES`], but
+/// never more than half the volume (so a tiny dev disk is not permanently
+/// "under pressure"). Pure.
+fn default_history_reserve_bytes(capacity: u64) -> u64 {
+    (capacity / 100 * HISTORY_RESERVE_PCT)
+        .max(MIN_HISTORY_RESERVE_BYTES)
+        .min(capacity / 2)
+}
+
+/// The adaptive retention budget (#1781): at most
+/// `min(HISTORY_DISK_FRACTION_PCT% × capacity, read_model + (free − reserve))`.
+/// Capacity alone over-promised: on a 25 GB root with 10 GB free the old
+/// capacity share (with its 8 GiB floor) was 15 GB, more than the disk had
+/// free, so ENOSPC came before retention. Counting only the free space above
+/// the reserve (plus what the read model already occupies, which eviction can
+/// reuse) keeps the budget reachable. Pure, saturating.
+fn history_budget_bytes(capacity: u64, free: u64, read_model_bytes: u64, reserve: u64) -> u64 {
+    let share = capacity / 100 * HISTORY_DISK_FRACTION_PCT;
+    let reachable = read_model_bytes.saturating_add(free.saturating_sub(reserve));
+    share.min(reachable)
+}
+
+#[cfg(test)]
+mod disk_pressure_rail_tests {
+    use nano_server_storage::disk_pressure::DiskPressure;
+
+    use super::{disk_pressure_shed_reason, observe_disk_pressure};
+
+    #[test]
+    fn creates_are_rejected_only_while_below_the_reserve() {
+        // A local tracker, never the process-global one, so this cannot shed
+        // creates in concurrently running tests.
+        let p = DiskPressure::new();
+        p.set_reserve(2 * 1024 * 1024 * 1024);
+        observe_disk_pressure(&p, Some(10 * 1024 * 1024 * 1024));
+        assert_eq!(disk_pressure_shed_reason(&p), None);
+        observe_disk_pressure(&p, Some(1024 * 1024 * 1024));
+        let reason = disk_pressure_shed_reason(&p).expect("below reserve sheds");
+        assert!(reason.contains("1024 MiB"), "{reason}");
+        assert!(reason.contains("2048 MiB"), "{reason}");
+        observe_disk_pressure(&p, Some(3 * 1024 * 1024 * 1024));
+        assert_eq!(disk_pressure_shed_reason(&p), None);
+    }
+
+    #[test]
+    fn the_tightest_measurable_volume_decides() {
+        assert_eq!(super::min_known_free(&[Some(10), Some(3)]), Some(3));
+        assert_eq!(super::min_known_free(&[None, Some(7)]), Some(7));
+        assert_eq!(super::min_known_free(&[None, None]), None);
+        assert_eq!(super::min_known_free(&[]), None);
+    }
+
+    #[test]
+    fn forwarded_creates_obey_disk_pressure_without_placement_protection() {
+        let p = DiskPressure::new();
+        p.set_reserve(2 * 1024 * 1024 * 1024);
+        observe_disk_pressure(&p, Some(1024 * 1024 * 1024));
+        let (status, reason) = super::forwarded_create_admission(false, || None, &p)
+            .expect("degraded owner rejects forwarded creates");
+        assert_eq!(status, 503);
+        assert!(reason.starts_with("Disk pressure"), "{reason}");
+        // Placement protection on: the full gate (which includes the rail)
+        // decides and its shed is rerouteable.
+        let (_, rerouted) =
+            super::forwarded_create_admission(true, || Some("x".to_string()), &p).unwrap();
+        assert!(
+            rerouted.starts_with(super::PLACEMENT_SHED_MARKER),
+            "{rerouted}"
+        );
+        observe_disk_pressure(&p, Some(3 * 1024 * 1024 * 1024));
+        assert_eq!(super::forwarded_create_admission(false, || None, &p), None);
+    }
+
+    #[test]
+    fn an_unarmed_rail_never_sheds() {
+        let p = DiskPressure::new();
+        observe_disk_pressure(&p, Some(0));
+        assert_eq!(disk_pressure_shed_reason(&p), None);
+    }
+}
+
+#[cfg(test)]
+mod history_budget_tests {
+    use super::{default_history_reserve_bytes, history_budget_bytes};
+
+    const GB: u64 = 1_000_000_000;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn merlin_budget_fits_in_free_space() {
+        // #1781 observed: 25 GB root, 10 GB free, 1.5 GB read model. The old
+        // formula gave ~15 GB (> free). Now: 1.5 + (10 - 2.5) = 9 GB.
+        let cap = 25 * GB;
+        let reserve = default_history_reserve_bytes(cap);
+        assert_eq!(reserve, cap / 100 * 10);
+        let budget = history_budget_bytes(cap, 10 * GB, 1_500_000_000, reserve);
+        assert!(budget < 10 * GB, "budget {budget} must fit in free space");
+        assert_eq!(budget, 1_500_000_000 + 10 * GB - reserve);
+    }
+
+    #[test]
+    fn capacity_share_caps_a_mostly_empty_disk() {
+        let cap = 1000 * GB;
+        let budget = history_budget_bytes(cap, 990 * GB, 0, 100 * GB);
+        assert_eq!(budget, cap / 100 * 60);
+    }
+
+    #[test]
+    fn free_below_reserve_leaves_only_the_current_store() {
+        assert_eq!(history_budget_bytes(100 * GB, GB, 3 * GB, 10 * GB), 3 * GB);
+    }
+
+    #[test]
+    fn saturates_instead_of_overflowing() {
+        assert_eq!(
+            history_budget_bytes(u64::MAX, u64::MAX, u64::MAX, 0),
+            u64::MAX / 100 * 60
+        );
+    }
+
+    #[test]
+    fn volume_dir_of_bare_relative_file_is_measurable() {
+        let d = super::volume_dir_of(std::path::Path::new("read-model.sqlite"));
+        assert_eq!(d, std::path::PathBuf::from("."));
+        #[cfg(unix)]
+        assert!(super::disk_space_bytes(&d).is_some());
+        assert_eq!(
+            super::volume_dir_of(std::path::Path::new("a/b.db")),
+            std::path::PathBuf::from("a")
+        );
+    }
+
+    #[test]
+    fn reserve_is_floored_and_capped() {
+        assert_eq!(default_history_reserve_bytes(1000 * GB), 100 * GB);
+        assert_eq!(default_history_reserve_bytes(10 * GB), 2 * GIB);
+        // A 3 GiB dev disk: the 2 GiB floor is capped to half the volume.
+        assert_eq!(default_history_reserve_bytes(3 * GIB), 3 * GIB / 2);
+        assert_eq!(default_history_reserve_bytes(0), 0);
+    }
 }
 
 /// `(available, total)` bytes of the volume holding `path`, via `statvfs`, or
@@ -7813,38 +8630,101 @@ fn disk_space_bytes(_path: &std::path::Path) -> Option<(u64, u64)> {
     None
 }
 
-/// The default read-model retention byte budget (total, across all shards) when
-/// no explicit `NANOBPMN_HISTORY_RETENTION_MB` override is set: a fraction of the
-/// data-dir filesystem capacity, else [`DEFAULT_HISTORY_MB`].
-fn default_history_high_bytes() -> u64 {
+/// Disk figures the history budget and reserve derive from (#1781), measured
+/// once at startup on the data-dir volume.
+#[derive(Debug, Clone, Copy)]
+struct HistoryDiskInputs {
+    /// Volume capacity, if measurable.
+    capacity: Option<u64>,
+    /// Free bytes an unprivileged writer can use, if measurable.
+    free: Option<u64>,
+    /// On-disk size of the read model already (reusable by eviction).
+    read_model_bytes: u64,
+}
+
+/// Measures [`HistoryDiskInputs`] for the read-model data dir.
+fn history_disk_inputs(read_model_bytes: u64) -> HistoryDiskInputs {
     let (_, db) = resolve_data_paths();
-    let cap = db
+    let space = db
         .as_deref()
-        .and_then(|p| p.parent())
-        .and_then(detect_disk_capacity_bytes);
-    match cap {
-        Some(bytes) => {
-            (bytes / 100 * HISTORY_DISK_FRACTION_PCT).max(DEFAULT_HISTORY_MB * 1024 * 1024)
+        .map(volume_dir_of)
+        .and_then(|d| disk_space_bytes(&d));
+    HistoryDiskInputs {
+        capacity: space.map(|(_, total)| total),
+        free: space.map(|(free, _)| free),
+        read_model_bytes,
+    }
+}
+
+/// The history reserve (#1781): `NANOBPMN_HISTORY_RESERVE_MB` when set (`0`
+/// disables the reserve and with it disk-pressure degradation), else
+/// [`default_history_reserve_bytes`] of the measured capacity, else `0` (an
+/// unmeasurable volume cannot be guarded).
+fn history_reserve_bytes(inputs: &HistoryDiskInputs) -> u64 {
+    match std::env::var("NANOBPMN_HISTORY_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        Some(mb) => mb.saturating_mul(1024 * 1024),
+        None => inputs
+            .capacity
+            .map(default_history_reserve_bytes)
+            .unwrap_or(0),
+    }
+}
+
+/// The default adaptive retention budget (total, across all shards) when no
+/// explicit `NANOBPMN_HISTORY_RETENTION_MB` is set: [`history_budget_bytes`]
+/// over the measured disk, or [`DEFAULT_HISTORY_MB`] only when the volume
+/// can't be measured.
+fn default_history_high_bytes(inputs: &HistoryDiskInputs, reserve: u64) -> u64 {
+    match (inputs.capacity, inputs.free) {
+        (Some(cap), Some(free)) => {
+            history_budget_bytes(cap, free, inputs.read_model_bytes, reserve).max(1)
         }
-        None => DEFAULT_HISTORY_MB * 1024 * 1024,
+        _ => DEFAULT_HISTORY_MB * 1024 * 1024,
     }
 }
 
 /// Resolved read-model history retention policy (see [`retention_from_env`]).
 #[derive(Debug, PartialEq, Eq)]
 enum RetentionCfg {
-    /// No pruning — history grows with cumulative throughput. Opt-in via
-    /// `NANOBPMN_HISTORY_RETENTION=off` (the adaptive policy is the default).
+    /// No pruning (**the default when no archive target is configured**,
+    /// #1781): history is never deleted without the operator's consent. Disk
+    /// growth is bounded by disk-pressure degradation instead (creates are
+    /// rejected once free space reaches the reserve).
     Off,
-    /// Cap the retained terminal set at a fixed total instance count.
+    /// Cap the retained terminal set at a fixed total instance count, deleting
+    /// the oldest without archiving (legacy opt-in history loss).
     Fixed(usize),
-    /// Prune terminal instances under disk pressure so the read-model store's
-    /// total on-disk size tracks `total_high_bytes` instead of growing without
-    /// bound. The default when nothing is configured.
-    Adaptive { total_high_bytes: u64 },
+    /// Disk-pressure pruning that DELETES evicted history without archiving it.
+    /// Opt-in only (`NANOBPMN_HISTORY_RETENTION=drop`); every batch is logged
+    /// and counted.
+    Drop { total_high_bytes: u64 },
+    /// Archive-then-prune (#1781): disk-pressure pruning where every batch is
+    /// durably written to `dir` before it is deleted. The default whenever
+    /// `NANOBPMN_HISTORY_ARCHIVE_DIR` is set.
+    Archive {
+        total_high_bytes: u64,
+        dir: std::path::PathBuf,
+    },
 }
 
-/// Per-shard slice of a [`RetentionCfg`], handed to each exporter thread.
+impl RetentionCfg {
+    /// The mode label used in logs and the `nanobpm_history_retention_mode`
+    /// metric.
+    fn mode_label(&self) -> &'static str {
+        match self {
+            RetentionCfg::Off => "off",
+            RetentionCfg::Fixed(_) => "fixed",
+            RetentionCfg::Drop { .. } => "drop",
+            RetentionCfg::Archive { .. } => "archive",
+        }
+    }
+}
+
+/// Per-shard slice of a [`RetentionCfg`], handed to each exporter thread. The
+/// archive directory (if any) is passed to the shard's pruner separately.
 #[derive(Clone, Copy)]
 enum ShardRetention {
     Off,
@@ -7860,93 +8740,139 @@ enum ShardRetention {
 /// sweeps delete far fewer than this cap.
 const PRUNE_BATCH_MAX: usize = 16_384;
 
-/// Resolves the read-model retention policy from the environment.
+/// Resolves the read-model retention policy from the environment (#1781).
 ///
-/// Retention bounds the *read model* (projected completed-instance history),
-/// which is otherwise unbounded and — under sustained high throughput — the
-/// dominant memory/disk consumer (each terminal instance keeps its full variable
-/// payload; the journal is compacted independently). It defaults to **adaptive**
-/// (disk-pressure-driven) so the read model is bounded out of the box; a
-/// large-payload workload that previously grew the store without limit now holds
-/// near a disk-fraction budget instead.
+/// Principle: never delete history the operator has neither archived nor
+/// explicitly agreed to lose; under disk pressure, degrade (shed creates)
+/// before deleting or crashing.
 ///
-/// - `NANOBPMN_HISTORY_RETENTION=adaptive`/`auto`/`dynamic` (**default**):
-///   disk-pressure-driven pruning. The store's total on-disk size is held near
-///   `NANOBPMN_HISTORY_RETENTION_MB` (default: [`HISTORY_DISK_FRACTION_PCT`]% of
-///   the data-dir filesystem capacity, or [`DEFAULT_HISTORY_MB`] MiB when the
-///   capacity can't be detected).
-/// - `NANOBPMN_HISTORY_RETENTION=off`/`none`/`disabled`: no pruning — full
-///   history retained, growing without bound (the pre-1.0 behaviour). Opt-in.
-/// - `NANOBPMN_HISTORY_MAX_INSTANCES=<n>` (`n > 0`): legacy fixed cap — retain at
-///   most `n` terminal instances (takes precedence over the adaptive default).
-fn retention_from_env() -> RetentionCfg {
+/// - `NANOBPMN_HISTORY_ARCHIVE_DIR=<dir>`: a local or mounted directory that
+///   evicted history is archived to (gzip NDJSON segments + manifest). When set,
+///   `archive` is the default mode.
+/// - `NANOBPMN_HISTORY_RETENTION=archive`: archive-then-prune, held near
+///   `NANOBPMN_HISTORY_RETENTION_MB` (default [`history_budget_bytes`]). Without
+///   an archive directory it resolves to `off` (nothing is deleted).
+/// - `NANOBPMN_HISTORY_RETENTION=drop` (legacy aliases `adaptive`/`auto`/
+///   `dynamic`): the same budget, but evicted history is deleted without an
+///   archive. Opt-in.
+/// - `NANOBPMN_HISTORY_RETENTION=off`/`none`/`disabled`/`0`: no pruning.
+/// - `NANOBPMN_HISTORY_MAX_INSTANCES=<n>` (`n > 0`): legacy fixed cap (drops).
+/// - Unset: `archive` when an archive directory is configured, else the fixed
+///   cap when set, else `off`.
+fn retention_from_env(high_bytes: u64) -> RetentionCfg {
     resolve_retention(
         std::env::var("NANOBPMN_HISTORY_RETENTION")
             .ok()
             .as_deref()
             .map(str::trim),
         history_max_instances_from_env(),
-        adaptive_history_high_bytes_from_env(),
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_DIR")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        high_bytes,
     )
 }
 
-/// Pure policy selection for [`retention_from_env`] (extracted so the default and
-/// opt-out branches are unit-testable without mutating process env):
-/// - explicit `off`/`none`/`disabled`/`0` -> [`RetentionCfg::Off`] (unbounded);
-/// - explicit `adaptive`/`auto`/`dynamic` -> [`RetentionCfg::Adaptive`];
-/// - else a positive `max_instances` -> [`RetentionCfg::Fixed`];
-/// - else (unset / unrecognised, no fixed cap) -> the adaptive default.
+/// Pure policy selection for [`retention_from_env`] (unit-testable without
+/// mutating process env). See there for the table.
 fn resolve_retention(
     retention: Option<&str>,
     max_instances: usize,
+    archive_dir: Option<&str>,
     high_bytes: u64,
 ) -> RetentionCfg {
-    match retention {
+    let archive = archive_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from);
+    let archive_cfg = |dir: std::path::PathBuf| RetentionCfg::Archive {
+        total_high_bytes: high_bytes,
+        dir,
+    };
+    match retention.map(str::to_ascii_lowercase).as_deref() {
         Some("off") | Some("none") | Some("disabled") | Some("0") => RetentionCfg::Off,
-        Some("adaptive") | Some("auto") | Some("dynamic") => RetentionCfg::Adaptive {
+        Some("drop") | Some("adaptive") | Some("auto") | Some("dynamic") => RetentionCfg::Drop {
             total_high_bytes: high_bytes,
         },
-        // Unset (or any other value): honour the legacy fixed cap when explicitly
-        // set, otherwise fall through to the adaptive default so the read model is
-        // bounded without any configuration.
-        _ => match max_instances {
-            0 => RetentionCfg::Adaptive {
-                total_high_bytes: high_bytes,
-            },
-            cap => RetentionCfg::Fixed(cap),
+        // Archive requested but no target: never fall back to deleting.
+        Some("archive") => archive.map_or(RetentionCfg::Off, archive_cfg),
+        // Unset (or unrecognised): archive when a target exists, then the
+        // explicit legacy fixed cap, else off — never a silent drop.
+        _ => match (archive, max_instances) {
+            (Some(dir), _) => archive_cfg(dir),
+            (None, 0) => RetentionCfg::Off,
+            (None, cap) => RetentionCfg::Fixed(cap),
         },
     }
 }
 
 #[cfg(test)]
 mod retention_policy_tests {
+    use std::path::PathBuf;
+
     use super::{RetentionCfg, resolve_retention};
 
     const BUDGET: u64 = 4096;
 
+    fn archive(dir: &str) -> RetentionCfg {
+        RetentionCfg::Archive {
+            total_high_bytes: BUDGET,
+            dir: PathBuf::from(dir),
+        }
+    }
+
     #[test]
-    fn unset_defaults_to_adaptive() {
+    fn unset_without_archive_target_never_deletes() {
+        // #1781: the old default (adaptive) silently deleted history.
+        assert_eq!(resolve_retention(None, 0, None, BUDGET), RetentionCfg::Off);
         assert_eq!(
-            resolve_retention(None, 0, BUDGET),
-            RetentionCfg::Adaptive {
-                total_high_bytes: BUDGET
-            }
+            resolve_retention(None, 0, Some("  "), BUDGET),
+            RetentionCfg::Off
+        );
+    }
+
+    #[test]
+    fn unset_with_archive_target_defaults_to_archive() {
+        assert_eq!(
+            resolve_retention(None, 0, Some("/nas/history"), BUDGET),
+            archive("/nas/history")
+        );
+        // The archive target wins over a legacy drop cap when the mode is unset.
+        assert_eq!(
+            resolve_retention(None, 500, Some("/nas/history"), BUDGET),
+            archive("/nas/history")
+        );
+    }
+
+    #[test]
+    fn archive_without_target_resolves_to_off_not_drop() {
+        assert_eq!(
+            resolve_retention(Some("archive"), 0, None, BUDGET),
+            RetentionCfg::Off
+        );
+        assert_eq!(
+            resolve_retention(Some("ARCHIVE"), 0, Some("/a"), BUDGET),
+            archive("/a")
         );
     }
 
     #[test]
     fn explicit_off_disables_pruning() {
         for v in ["off", "none", "disabled", "0"] {
-            assert_eq!(resolve_retention(Some(v), 0, BUDGET), RetentionCfg::Off);
+            assert_eq!(
+                resolve_retention(Some(v), 500, Some("/a"), BUDGET),
+                RetentionCfg::Off
+            );
         }
     }
 
     #[test]
-    fn explicit_adaptive_uses_budget() {
-        for v in ["adaptive", "auto", "dynamic"] {
+    fn drop_is_explicit_opt_in_and_legacy_adaptive_aliases_it() {
+        for v in ["drop", "adaptive", "auto", "dynamic"] {
             assert_eq!(
-                resolve_retention(Some(v), 0, BUDGET),
-                RetentionCfg::Adaptive {
+                resolve_retention(Some(v), 0, Some("/a"), BUDGET),
+                RetentionCfg::Drop {
                     total_high_bytes: BUDGET
                 }
             );
@@ -7955,41 +8881,30 @@ mod retention_policy_tests {
 
     #[test]
     fn positive_max_instances_takes_the_fixed_cap() {
-        // No retention var set, but a legacy fixed cap is configured.
         assert_eq!(
-            resolve_retention(None, 500, BUDGET),
+            resolve_retention(None, 500, None, BUDGET),
             RetentionCfg::Fixed(500)
-        );
-    }
-
-    #[test]
-    fn explicit_off_beats_a_fixed_cap() {
-        assert_eq!(
-            resolve_retention(Some("off"), 500, BUDGET),
-            RetentionCfg::Off
         );
     }
 
     #[test]
     fn unrecognised_value_falls_through_to_the_default() {
         assert_eq!(
-            resolve_retention(Some("bogus"), 0, BUDGET),
-            RetentionCfg::Adaptive {
-                total_high_bytes: BUDGET
-            }
+            resolve_retention(Some("bogus"), 0, None, BUDGET),
+            RetentionCfg::Off
         );
     }
 }
 
 /// The adaptive read-model retention byte budget: `NANOBPMN_HISTORY_RETENTION_MB`
 /// when set (`> 0`), else [`default_history_high_bytes`].
-fn adaptive_history_high_bytes_from_env() -> u64 {
+fn adaptive_history_high_bytes_from_env(inputs: &HistoryDiskInputs, reserve: u64) -> u64 {
     std::env::var("NANOBPMN_HISTORY_RETENTION_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
         .map(|mb| mb * 1024 * 1024)
-        .unwrap_or_else(default_history_high_bytes)
+        .unwrap_or_else(|| default_history_high_bytes(inputs, reserve))
 }
 
 /// The resolved exporter-queue backpressure policy (see
@@ -15682,10 +16597,12 @@ impl ServerImpl {
         // marker) so ingress can reroute it to an owner with headroom, instead of
         // being overrun by work placed on it. This closes the gap where forwarded
         // creates bypassed the owner's own admission gates. Off by default.
-        if self.placement_mode.protects()
-            && let Some(reason) = self.create_should_shed()
-        {
-            return Err((503, format!("{PLACEMENT_SHED_MARKER} {reason}")));
+        if let Some(err) = forwarded_create_admission(
+            self.placement_mode.protects(),
+            || self.create_should_shed(),
+            nano_server_storage::disk_pressure::global(),
+        ) {
+            return Err(err);
         }
         // ADR-0020 Tier-1: a forwarded create is still subject to the owner node's
         // global engine-saturation guard (the shared write path is this node's).
@@ -21135,46 +22052,72 @@ impl ServerImpl {
             // Partition 0 folds deployments from its Raft log once this node
             // hosts its member (#2224): never install the fan-in into it.
             let skip_p0 = owner.deploys_through_raft();
-            let handles: Vec<DeepthiHandle> = owner
-                .engine
-                .topology()
-                .local_partitions()
-                .into_iter()
-                .filter(|p| !(skip_p0 && *p == 0))
-                .filter_map(|p| owner.engine.local_for_partition(p).cloned())
-                .collect();
-            let Some(first) = handles.first() else {
-                owner.install_into_raft_replicas(&Arc::new(events)).await;
-                return;
-            };
             let events = Arc::new(events);
-            let durable = {
-                let events = Arc::clone(&events);
-                // Owner's durable commit under its shared guard.
-                let _lifecycle = first.lifecycle_shared().await;
-                first
-                    .with(move |journal| {
-                        journal.install_deployment_durable_ref(&events, operation_reference)
-                    })
-                    .await
-            };
-            for handle in handles.iter().skip(1) {
-                let events = Arc::clone(&events);
-                // Each sibling install under its own shared guard.
-                let _lifecycle = handle.lifecycle_shared().await;
-                handle
-                    .with(move |journal| journal.install_deployment(&events))
-                    .await;
-            }
+            let durable = owner
+                .install_into_owned_partitions_durably(&events, operation_reference, skip_p0)
+                .await;
             // Under Raft (RF>1) also fan into any follower replica engine actors.
             owner.install_into_raft_replicas(&events).await;
-            durable.wait().await;
+            if let Some(durable) = durable {
+                durable.wait().await;
+            }
         });
         if let Err(e) = task.await
             && e.is_panic()
         {
             std::panic::resume_unwind(e.into_panic());
         }
+    }
+
+    /// Installs `events` into this node's owned partitions (partition 0
+    /// excluded when `skip_p0`): ONE durable copy on the first of them plus an
+    /// in-memory copy on the rest. The restart demux replays the durable copy
+    /// into every owned partition, so the definitions (and suspensions) survive
+    /// this node's independent restart. Returns the durable copy's commit for
+    /// the caller to await before acknowledging, or `None` when no owned
+    /// partition takes the install. The single canonical owned-partition
+    /// install for every node that does not journal the deployment itself on a
+    /// partition it owns: a broadcast receiver
+    /// ([`install_replicated_deployment`](Self::install_replicated_deployment))
+    /// and a partition-0 Raft leader that does not statically own partition 0
+    /// ([`replicate_deployment`](Self::replicate_deployment), #2241).
+    ///
+    /// Every install holds that engine's lifecycle lock SHARED (#1473); the
+    /// durable owner's guard is released BEFORE the sibling fan-out.
+    async fn install_into_owned_partitions_durably(
+        &self,
+        events: &Arc<Vec<Event>>,
+        operation_reference: Option<i64>,
+        skip_p0: bool,
+    ) -> Option<Commit> {
+        let handles: Vec<DeepthiHandle> = self
+            .engine
+            .topology()
+            .local_partitions()
+            .into_iter()
+            .filter(|p| !(skip_p0 && *p == 0))
+            .filter_map(|p| self.engine.local_for_partition(p).cloned())
+            .collect();
+        let first = handles.first()?;
+        let durable = {
+            let events = Arc::clone(events);
+            // Owner's durable commit under its shared guard.
+            let _lifecycle = first.lifecycle_shared().await;
+            first
+                .with(move |journal| {
+                    journal.install_deployment_durable_ref(&events, operation_reference)
+                })
+                .await
+        };
+        for handle in handles.iter().skip(1) {
+            let events = Arc::clone(events);
+            // Each sibling install under its own shared guard.
+            let _lifecycle = handle.lifecycle_shared().await;
+            handle
+                .with(move |journal| journal.install_deployment(&events))
+                .await;
+        }
+        Some(durable)
     }
 
     /// Forwards a deploy to the partition-0 owner over the Falcon protocol and
@@ -21416,6 +22359,9 @@ impl ServerImpl {
             // under RF>1), there is no owned actor, so we build a dedicated
             // replica engine actor here (seeded with the current deployments) for
             // the state machine to apply the replicated log into.
+            // #2241: set when this node owns partition 0 and its dir holds
+            // unmarked legacy state (hosted held, then compacted).
+            let mut p0_owner_legacy = false;
             for p in topology.replica_partitions() {
                 // Phase E hand-off (NANOBPMN_RECLAIM_HANDOFF): defer hosting a
                 // partition this node OWNS until AFTER the incumbent probe below.
@@ -21479,6 +22425,25 @@ impl ServerImpl {
                 } else {
                     raft_log_dir_for(p)
                 };
+                // #2241 upgrade repair: a legacy partition-0 replica that never
+                // folded deployments from the Raft log resyncs from the owner.
+                let log_dir = if p == 0 {
+                    match repair_partition0_or_bar_gc(
+                        log_dir,
+                        topology.is_local(0),
+                        &server.gc_recovery_incomplete,
+                    ) {
+                        P0Hosting::Host(dir) => dir,
+                        P0Hosting::OwnerLegacy(dir) => {
+                            p0_owner_legacy = true;
+                            Some(dir)
+                        }
+                        // The helper already barred the GC sweep (#2241).
+                        P0Hosting::Fenced => continue,
+                    }
+                } else {
+                    log_dir
+                };
                 // One core per partition (issue #1455): construct + register under
                 // the partition's rebuild lock, and skip if a concurrent
                 // promotion/hand-off rebuild already hosted a member — inserting
@@ -21487,16 +22452,31 @@ impl ServerImpl {
                 if server.raft_registry().get(p).is_some() {
                     continue;
                 }
-                match crate::raft::RaftPartition::bootstrap_member(
-                    topology.node_id as u64,
-                    p,
-                    engine,
-                    transport.clone(),
-                    log_dir,
-                    evict_terminal,
-                )
-                .await
-                {
+                let hosted = if p == 0 && p0_owner_legacy {
+                    // #2241: replication held until the legacy log is compacted.
+                    let Some(dir) = log_dir else {
+                        continue;
+                    };
+                    host_legacy_partition0_owner(
+                        topology.node_id as u64,
+                        engine,
+                        transport.clone(),
+                        dir.clone(),
+                        evict_terminal,
+                    )
+                    .await
+                } else {
+                    crate::raft::RaftPartition::bootstrap_member(
+                        topology.node_id as u64,
+                        p,
+                        engine,
+                        transport.clone(),
+                        log_dir,
+                        evict_terminal,
+                    )
+                    .await
+                };
+                match hosted {
                     Ok(part) => {
                         server.raft_registry().insert(Arc::new(part));
                         tracing::info!(
@@ -21589,6 +22569,38 @@ impl ServerImpl {
                             false,
                         )
                         .await
+                    } else if p == 0 {
+                        // #2241: resuming the owner's on-disk lineage takes the
+                        // same legacy repair as the non-deferred hosting loop.
+                        match repair_partition0_or_bar_gc(
+                            raft_log_dir_for(0),
+                            true,
+                            &server.gc_recovery_incomplete,
+                        ) {
+                            P0Hosting::Host(dir) => {
+                                crate::raft::RaftPartition::bootstrap_member(
+                                    me,
+                                    p,
+                                    engine,
+                                    transport.clone(),
+                                    dir,
+                                    false,
+                                )
+                                .await
+                            }
+                            P0Hosting::OwnerLegacy(dir) => {
+                                host_legacy_partition0_owner(
+                                    me,
+                                    engine,
+                                    transport.clone(),
+                                    dir,
+                                    false,
+                                )
+                                .await
+                            }
+                            // The helper already barred the GC sweep (#2241).
+                            P0Hosting::Fenced => continue,
+                        }
                     } else {
                         crate::raft::RaftPartition::bootstrap_member(
                             me,
@@ -23682,20 +24694,33 @@ impl ServerImpl {
             // a healthy sibling's pending rows are its LIVE spilled payloads
             // (the only copy rehydration reads) and must survive the repair.
             let owned = self.engine.topology().local_partitions();
-            let recovery = seglog::recover_multi_scoped(
+            // Under Raft, partition 0 folds deployments only from its own log:
+            // neither the recovery broadcast nor the rebuild seed may install a
+            // sibling's deployment copy into it (#2241).
+            let log_deployed = log_deployed_partitions(
+                self.raft.get(0).is_some(),
+                self.raft_replicated(),
+                self.engine.topology().is_replica(0),
+            );
+            let recovery = seglog::recover_multi_scoped_log_deployed(
                 &dir,
                 &owned,
                 num_partitions,
                 varstore.as_deref(),
                 &[p],
+                &log_deployed,
             )?;
             let mut engines = recovery.engines;
             // Seed from the DURABLY recovered deployment owner (#1473).
-            let seed = owned
-                .first()
-                .and_then(|owner| engines.iter().find(|(pid, _)| pid == owner))
-                .map(|(_, e)| deployment_replication_events_from_state(e.state()))
-                .unwrap_or_default();
+            let seed = if log_deployed.contains(&p) {
+                Vec::new()
+            } else {
+                owned
+                    .first()
+                    .and_then(|owner| engines.iter().find(|(pid, _)| pid == owner))
+                    .map(|(_, e)| deployment_replication_events_from_state(e.state()))
+                    .unwrap_or_default()
+            };
             let engine = engines
                 .iter()
                 .position(|(pid, _)| *pid == p)
@@ -24021,11 +25046,25 @@ impl ServerImpl {
         if self.engine.is_single() {
             return;
         }
-        // Every local partition but the deployment partition (0), which applied
-        // the deployment itself. A node that does not own partition 0 (e.g. its
-        // Raft leader after a failover, #2224) installs into ALL of its owned
-        // partitions.
         let topology = self.engine.topology().clone();
+        // A node that does not statically own partition 0 (e.g. its Raft
+        // leader after a failover, #2224) journals the deployment only in its
+        // partition-0 REPLICA, never in an owned journal, and the broadcast
+        // skips the sender — so an in-memory install would be lost on this
+        // node's independent restart or rebuild. It takes the same durable
+        // owned-partition install a broadcast receiver does (#2241).
+        if !topology.is_local(0) {
+            if let Some(durable) = self
+                .install_into_owned_partitions_durably(events, None, true)
+                .await
+            {
+                durable.wait().await;
+            }
+            return;
+        }
+        // Every local partition but the deployment partition (0), which applied
+        // the deployment itself and journals it: the restart demux re-derives
+        // the sibling copies from it.
         for p in topology.local_partitions() {
             if p == 0 {
                 continue;
@@ -25153,6 +26192,10 @@ impl ServerImpl {
         &self,
         activated: Vec<ActivatedJobWithIdentity>,
     ) -> Vec<ActivatedJobWithIdentity> {
+        // #2303: without operator opt-in, references stay unresolved.
+        let Some(store) = self.secret_store.as_ref() else {
+            return activated;
+        };
         if activated.iter().all(|a| a.secret_provenance.is_empty()) {
             return activated;
         }
@@ -25165,7 +26208,7 @@ impl ServerImpl {
             match secrets::resolve_job_variables(
                 &a.job.variables,
                 &a.secret_provenance,
-                self.secret_store.as_ref(),
+                store.as_ref(),
             ) {
                 Ok(None) => out.push(a),
                 Ok(Some(resolved)) => {
@@ -26969,9 +28012,9 @@ impl ServerImpl {
     /// [`crate::drain_guard::DrainGuard::take_credits`], not by rejecting creates —
     /// so only the hard valve surfaces as an admission shed. Returns the
     /// client-facing retry reason.
-    fn drain_guard_shed(&self) -> Option<String> {
+    fn drain_guard_shed(&self, probe: ShedProbe) -> Option<String> {
         if self.drain_guard.is_halted() {
-            crate::metrics::record_admission_shed("drain_halt");
+            probe.record("drain_halt");
             return Some(
                 "Admission control: completion drain stalled (~0 completions/s while a \
                  large active backlog is held); halting new instance creation until the \
@@ -27150,6 +28193,13 @@ impl ServerImpl {
     ///   disk, so in admission mode these rails bite far later than the
     ///   latency gate would have.
     pub(crate) fn admission_shed(&self) -> Option<String> {
+        self.admission_shed_probe(ShedProbe::Enforce)
+    }
+
+    /// [`Self::admission_shed`] with an explicit [`ShedProbe`]: an
+    /// [`ShedProbe::Observe`] evaluation (placement load polling) decides
+    /// identically but never counts a shed, since nothing was rejected.
+    pub(crate) fn admission_shed_probe(&self, probe: ShedProbe) -> Option<String> {
         // Drain-stall guard hard valve (always on, both SLA modes): the liveness
         // rail. If the completion drain has fully stalled with a large backlog
         // held, shed new creates *first* — before any latency/memory rail — so
@@ -27157,7 +28207,17 @@ impl ServerImpl {
         // the drain can recover. (The soft servo does not shed here; it paces
         // intake at the submission-credit layer.) Cheapest possible check (a
         // relaxed atomic load on a flag the ~1 Hz monitor publishes).
-        if let Some(reason) = self.drain_guard_shed() {
+        if let Some(reason) = self.drain_guard_shed(probe) {
+            return Some(reason);
+        }
+        // Disk-pressure rail (#1781, always on, both SLA modes): free disk is
+        // below the history reserve, so stop starting new instances (in-flight
+        // work keeps completing) rather than run into an ENOSPC abort or delete
+        // history the operator never agreed to lose. One relaxed load.
+        if let Some(reason) =
+            disk_pressure_shed_reason(nano_server_storage::disk_pressure::global())
+        {
+            probe.record("disk_pressure");
             return Some(reason);
         }
         let cq_limit = self.admission_max_create_queue;
@@ -27186,7 +28246,7 @@ impl ServerImpl {
         // gathered in memory toward an OOM — the coarse resident-byte rails below
         // are the late backstop, this is the early one.
         if cq_limit > 0 && create_queue >= cq_limit {
-            crate::metrics::record_admission_shed("create_queue");
+            probe.record("create_queue");
             return Some(format!(
                 "Admission control: create queue depth {create_queue} at or above the \
                  configured limit of {cq_limit}. Retry after a backoff."
@@ -27207,7 +28267,7 @@ impl ServerImpl {
         if latency_mode && backlog_limit > 0 {
             let backlog = self.runnable_backlog.load(Ordering::Relaxed);
             if backlog >= backlog_limit {
-                crate::metrics::record_admission_shed("active_backlog");
+                probe.record("active_backlog");
                 return Some(format!(
                     "Admission control: {backlog} runnable jobs at or above the \
                      active-backlog cap of {backlog_limit}.{}",
@@ -27215,7 +28275,7 @@ impl ServerImpl {
                 ));
             }
             if create_queue >= backlog_limit {
-                crate::metrics::record_admission_shed("create_backlog");
+                probe.record("create_backlog");
                 return Some(format!(
                     "Admission control: create backlog {create_queue} at or above the \
                      active-backlog cap of {backlog_limit}.{}",
@@ -27242,7 +28302,7 @@ impl ServerImpl {
         if self.pipeline_bytes_watermark > 0 {
             let bytes = self.pipeline_bytes.load(Ordering::Relaxed);
             if bytes >= self.pipeline_bytes_watermark {
-                crate::metrics::record_admission_shed("pipeline_bytes");
+                probe.record("pipeline_bytes");
                 return Some(format!(
                     "Admission control: in-flight create payload {} MiB at or above the \
                      configured watermark of {} MiB. Retry after a backoff.",
@@ -27265,7 +28325,7 @@ impl ServerImpl {
         if self.mem_watermark_bytes > 0 {
             let resident = self.mem_pressure_bytes.load(Ordering::Relaxed);
             if resident >= self.mem_watermark_bytes {
-                crate::metrics::record_admission_shed("mem_watermark");
+                probe.record("mem_watermark");
                 return Some(format!(
                     "Admission control: resident memory {} MiB at or above the \
                      configured watermark of {} MiB. Retry after a backoff.",
@@ -27289,10 +28349,15 @@ impl ServerImpl {
     /// by the receiving-peer create path (to shed back to the ingress node for
     /// rerouting) and by [`create_load_index`](Self::create_load_index).
     pub(crate) fn create_should_shed(&self) -> Option<String> {
+        self.create_should_shed_probe(ShedProbe::Enforce)
+    }
+
+    /// [`Self::create_should_shed`] with an explicit [`ShedProbe`].
+    pub(crate) fn create_should_shed_probe(&self, probe: ShedProbe) -> Option<String> {
         if self.submission_pressure() {
             return Some("Backpressure: create-processing concurrency at capacity.".to_string());
         }
-        self.admission_shed()
+        self.admission_shed_probe(probe)
     }
 
     /// ADR-0020 **Tier-2** per-process-definition admission gate. Given a create's
@@ -27494,7 +28559,10 @@ impl ServerImpl {
     /// of relaxed atomic loads plus the admission-gate checks, no engine
     /// round-trip beyond the create-queue gauge.
     pub(crate) fn create_load_index(&self) -> i64 {
-        if self.create_should_shed().is_some() {
+        // Observe: polling the load index rejects nothing, so it must not
+        // count admission sheds (it would inflate nanobpm_admission_shed_total
+        // on every gossip/placement poll while a rail is tripped).
+        if self.create_should_shed_probe(ShedProbe::Observe).is_some() {
             crate::placement::SHED_LOAD
         } else {
             self.create_occupancy_index()
@@ -31668,8 +32736,158 @@ fn sample_storage_usage(
     }
     let (segments, bytes) = shared.uncompacted_usage();
     health.set_journal_usage(segments, bytes);
-    health.set_disk(disk_space_bytes(&shared.dir));
+    let disk = disk_space_bytes(&shared.dir);
+    health.set_disk(disk);
     log_health_alert_transitions(health, thresholds);
+}
+
+/// The directory whose volume holds the file `path`. A bare relative file name
+/// (`read-model.sqlite`) has an EMPTY parent, which `statvfs` cannot measure —
+/// that silently made the volume unmeasurable and disabled disk-pressure
+/// shedding (#1781). Every volume probe goes through this one helper.
+fn volume_dir_of(path: &std::path::Path) -> PathBuf {
+    match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// The directories whose volumes hold durable state: the journal's and the
+/// read model's (they may be separate filesystems via `NANOBPMN_READ_DB`).
+fn protected_data_dirs() -> Vec<PathBuf> {
+    let (journal, db) = resolve_data_paths();
+    let mut dirs: Vec<PathBuf> = [journal, db]
+        .into_iter()
+        .flatten()
+        .map(|p| volume_dir_of(&p))
+        .collect();
+    dirs.dedup();
+    dirs
+}
+
+/// The smallest measurable free space across `samples` — the rail degrades
+/// when ANY protected volume is below the reserve. `None` only when no volume
+/// could be measured.
+fn min_known_free(samples: &[Option<u64>]) -> Option<u64> {
+    samples.iter().flatten().copied().min()
+}
+
+/// Free bytes on the tightest protected volume (see [`protected_data_dirs`]).
+fn protected_disk_free() -> Option<u64> {
+    let samples: Vec<Option<u64>> = protected_data_dirs()
+        .iter()
+        .map(|d| disk_space_bytes(d).map(|(free, _)| free))
+        .collect();
+    min_known_free(&samples)
+}
+
+/// Refreshes the disk-pressure rail (#1781) on its own thread for every
+/// persistent deployment, independent of the journal mode, so a node both
+/// enters degradation as the disk fills and leaves it once space is freed.
+fn spawn_disk_pressure_sampler() {
+    if protected_data_dirs().is_empty() {
+        return; // in-memory: nothing on disk to protect
+    }
+    let spawned = std::thread::Builder::new()
+        .name("disk-pressure".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(STORAGE_USAGE_SAMPLE_INTERVAL);
+                observe_disk_pressure(
+                    nano_server_storage::disk_pressure::global(),
+                    protected_disk_free(),
+                );
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::error!("could not start the disk-pressure sampler: {e}");
+    }
+}
+
+/// Feeds a free-space sample to the disk-pressure rail (#1781) and logs each
+/// transition once: ERROR on entering degradation, INFO on leaving it.
+fn observe_disk_pressure(
+    pressure: &nano_server_storage::disk_pressure::DiskPressure,
+    free: Option<u64>,
+) {
+    if pressure.note_measurability(free) {
+        tracing::warn!(
+            "DISK PRESSURE UNMEASURABLE: free space of no protected data volume could be \
+             read — the disk-pressure rail fails open and cannot reject creates before \
+             the disk fills (gauge nanobpm_disk_pressure_unmeasurable=1)"
+        );
+    }
+    match pressure.observe(free) {
+        Some(true) => tracing::error!(
+            free_mib = pressure.free() / 1024 / 1024,
+            reserve_mib = pressure.reserve() / 1024 / 1024,
+            "DISK PRESSURE: free disk below the history reserve — rejecting new process \
+             instances (in-flight work continues). Add disk, configure \
+             NANOBPMN_HISTORY_ARCHIVE_DIR, or opt in to NANOBPMN_HISTORY_RETENTION=drop"
+        ),
+        Some(false) => tracing::info!(
+            free_mib = pressure.free() / 1024 / 1024,
+            "disk pressure cleared — accepting new process instances again"
+        ),
+        None => {}
+    }
+}
+
+/// The owner-side admission decision for a forwarded create. With placement
+/// protection on, the full [`ServerImpl::create_should_shed`] gate applies and a
+/// shed carries [`PLACEMENT_SHED_MARKER`] so ingress reroutes. With it off, the
+/// disk-pressure rail (#1781) still applies: it is always on, so a forwarded
+/// create must never bypass it just because placement protection is disabled.
+fn forwarded_create_admission(
+    placement_protects: bool,
+    should_shed: impl FnOnce() -> Option<String>,
+    pressure: &nano_server_storage::disk_pressure::DiskPressure,
+) -> Option<(u16, String)> {
+    if placement_protects {
+        return should_shed().map(|reason| (503, format!("{PLACEMENT_SHED_MARKER} {reason}")));
+    }
+    disk_pressure_shed_reason(pressure).map(|reason| {
+        ShedProbe::Enforce.record("disk_pressure");
+        (503, reason)
+    })
+}
+
+/// Whether an admission-gate evaluation is a real create rejection
+/// ([`Enforce`](ShedProbe::Enforce): counted in `nanobpm_admission_shed_total`)
+/// or an observational poll such as the placement load index
+/// ([`Observe`](ShedProbe::Observe): same decision, never counted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShedProbe {
+    Enforce,
+    Observe,
+}
+
+impl ShedProbe {
+    /// Counts a shed under `reason`: an enforcing evaluation in
+    /// `nanobpm_admission_shed_total` (a rejected create), an observational one
+    /// separately in `nanobpm_admission_shed_probe_total` (#2304), so load probes
+    /// never inflate the rejected-create count.
+    fn record(self, reason: &str) {
+        match self {
+            ShedProbe::Enforce => crate::metrics::record_admission_shed(reason),
+            ShedProbe::Observe => crate::metrics::record_admission_shed_probe(reason),
+        }
+    }
+}
+
+/// The create-admission rejection message while the node is in disk-pressure
+/// degradation (#1781), else `None`.
+fn disk_pressure_shed_reason(
+    pressure: &nano_server_storage::disk_pressure::DiskPressure,
+) -> Option<String> {
+    pressure.degraded().then(|| {
+        format!(
+            "Disk pressure: free disk ({} MiB) is below the history reserve ({} MiB); new \
+             process instances are rejected until space is freed. Retry after a backoff.",
+            pressure.free() / 1024 / 1024,
+            pressure.reserve() / 1024 / 1024,
+        )
+    })
 }
 
 /// Logs each degraded cause once on entry (WARN) and once on exit (INFO).
@@ -33054,7 +34272,7 @@ mod snapshot_health_tick_tests {
         let (free, total) = disk_space_bytes(&std::env::temp_dir()).expect("statvfs");
         assert!(total > 0 && free <= total);
         assert_eq!(
-            detect_disk_capacity_bytes(&std::env::temp_dir()),
+            disk_space_bytes(&std::env::temp_dir()).map(|(_, total)| total),
             Some(total)
         );
     }
@@ -33576,11 +34794,12 @@ async fn main() {
                         .map(std::path::Path::to_path_buf)
                         .unwrap_or_else(|| std::path::PathBuf::from("."));
                     let owned: Vec<u64> = (0..partitions as u64).collect();
-                    let (shared, recovery) = SharedWriter::open_segmented(
+                    let (shared, recovery) = SharedWriter::open_segmented_log_deployed(
                         &dir,
                         &owned,
                         partitions as u64,
                         varstore.as_deref(),
+                        &log_deployed_partitions(false, raft_enabled(), topology.is_replica(0)),
                     )
                     .unwrap_or_else(|e| {
                         panic!(
@@ -33682,11 +34901,12 @@ async fn main() {
                         .parent()
                         .map(std::path::Path::to_path_buf)
                         .unwrap_or_else(|| std::path::PathBuf::from("."));
-                    let (shared, recovery) = SharedWriter::open_segmented(
+                    let (shared, recovery) = SharedWriter::open_segmented_log_deployed(
                         &dir,
                         &owned,
                         partitions as u64,
                         varstore.as_deref(),
+                        &log_deployed_partitions(false, raft_enabled(), topology.is_replica(0)),
                     )
                     .unwrap_or_else(|e| {
                         panic!(
@@ -34266,20 +35486,35 @@ async fn main() {
     // isolation) or merged into the public app behind the shared secret.
     let cluster_secret = falcon::cluster_secret_from_env();
     let internal_addr = falcon::internal_addr_from_env();
-    if cluster_secret.is_none() && !server.engine.topology().is_single_node() {
+    let cluster_mount = match falcon::plan_cluster_channel(
+        server.engine.topology().is_single_node(),
+        cluster_secret.is_some(),
+        internal_addr.is_some(),
+    ) {
+        Ok(mount) => mount,
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        }
+    };
+    if cluster_mount == falcon::ClusterMount::Public {
         tracing::warn!(
-            "intra-cluster /cluster channel is UNAUTHENTICATED: set NANOBPMN_CLUSTER_SECRET \
-             (and ideally NANOBPMN_INTERNAL_ADDR) to gate peer traffic — see ADR 0039"
+            "intra-cluster /cluster channel is served on the PUBLIC listener (secret-gated). \
+             To isolate it, NANOBPMN_INTERNAL_ADDR alone is NOT enough: peers still dial \
+             each node's NANOBPMN_NODES address + /cluster, so you must also route that \
+             path to the internal listener (e.g. a proxy); direct internal-address \
+             dialing is deferred (ADR 0039)"
         );
     }
+    // The cluster router lives in at most one place: a dedicated internal
+    // listener, the public app, or nowhere (single node).
     let cluster_router =
-        falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone());
-    // The cluster router lives in exactly one place: a dedicated internal
-    // listener when an internal address is configured, else merged into the
-    // public app.
-    let (public_cluster_router, internal_cluster_router) = match internal_addr {
-        Some(_) => (None, Some(cluster_router)),
-        None => (Some(cluster_router), None),
+        || falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone());
+    let (public_cluster_router, internal_cluster_router) = match cluster_mount {
+        falcon::ClusterMount::None => (None, None),
+        falcon::ClusterMount::Internal => (None, Some(cluster_router())),
+        falcon::ClusterMount::Public => (Some(cluster_router()), None),
     };
 
     // Clustered partition-0 owner: push the seeded/recovered deployment
@@ -35779,6 +37014,379 @@ fn raft_log_dir_for(partition: u64) -> Option<PathBuf> {
     let (journal, _) = resolve_data_paths();
     let root = journal?.parent()?.to_path_buf();
     Some(root.join("raft").join(format!("p{partition}")))
+}
+
+/// The marker file that records a partition-0 Raft member directory as
+/// folding every deployment from partition 0's Raft log (#2229, #2241): a
+/// sibling of the member directory (`<data_dir>/raft/p0.deploy-raft-log`), so
+/// it never sits inside the log store's own layout.
+fn deploy_raft_log_marker(dir: &Path) -> PathBuf {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "p0".to_string());
+    dir.with_file_name(format!("{name}.deploy-raft-log"))
+}
+
+/// The exact content of a valid deploy-through-Raft-log marker. A marker file
+/// with any other content is TORN (#2241 review) and never trusted either way.
+const DEPLOY_RAFT_LOG_MARKER_CONTENT: &[u8] = b"nanobpmn deploy-raft-log v1\n";
+
+/// The temp file [`write_deploy_raft_log_marker`] writes before its atomic
+/// rename. Its presence means a stamp was interrupted (crash between write and
+/// rename).
+fn deploy_raft_log_marker_tmp(dir: &Path) -> PathBuf {
+    let marker = deploy_raft_log_marker(dir);
+    let mut name = marker
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(".tmp");
+    marker.with_file_name(name)
+}
+
+/// The durable state of partition 0's deploy-through-Raft-log marker.
+#[derive(Debug, PartialEq, Eq)]
+enum MarkerState {
+    /// Neither the marker nor an interrupted stamp exists.
+    Absent,
+    /// A complete, valid marker.
+    Valid,
+    /// A marker with unexpected content, or a leftover temp from an interrupted
+    /// stamp: the dir's provenance is ambiguous.
+    Torn,
+}
+
+/// Classifies the marker for `dir`. An unreadable marker counts as torn so the
+/// caller fails closed rather than treating acknowledged state as legacy.
+fn read_deploy_raft_log_marker(dir: &Path) -> MarkerState {
+    let marker = deploy_raft_log_marker(dir);
+    match std::fs::read(&marker) {
+        Ok(bytes) if bytes == DEPLOY_RAFT_LOG_MARKER_CONTENT => MarkerState::Valid,
+        Ok(_) => MarkerState::Torn,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(deploy_raft_log_marker_tmp(dir)) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => MarkerState::Absent,
+                _ => MarkerState::Torn,
+            }
+        }
+        Err(_) => MarkerState::Torn,
+    }
+}
+
+/// Stamps `dir` (partition 0's Raft member directory) with the
+/// [`deploy_raft_log_marker`], durably and atomically: write a temp file,
+/// fsync it, rename it over the marker, then fsync the parent directory. A
+/// crash at any point leaves either no marker (plus a temp, which
+/// [`read_deploy_raft_log_marker`] reports as [`MarkerState::Torn`]) or the
+/// complete marker — never a partial one that reads as valid.
+fn write_deploy_raft_log_marker(dir: &Path) -> std::io::Result<()> {
+    write_deploy_raft_log_marker_staged(dir, true)
+}
+
+/// [`write_deploy_raft_log_marker`] with the final rename optional, so tests
+/// can reproduce a crash between the temp write and the rename.
+fn write_deploy_raft_log_marker_staged(dir: &Path, rename: bool) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let marker = deploy_raft_log_marker(dir);
+    if read_deploy_raft_log_marker(dir) == MarkerState::Valid {
+        return Ok(());
+    }
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = deploy_raft_log_marker_tmp(dir);
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(DEPLOY_RAFT_LOG_MARKER_CONTENT)?;
+        file.sync_all()?;
+    }
+    if !rename {
+        return Ok(());
+    }
+    std::fs::rename(&tmp, &marker)?;
+    sync_marker_parent_dir(marker.parent())
+}
+
+/// Makes the marker's directory entry durable. On Unix this is a directory
+/// fsync, and a failure propagates (fail closed). Windows cannot flush a
+/// directory handle (`FlushFileBuffers` on one opened read-only returns
+/// `ERROR_ACCESS_DENIED`) and NTFS journals the entry with the file's own
+/// `sync_all`, so there it is a no-op: propagating that error would fence
+/// partition 0 on every Windows boot.
+fn sync_marker_parent_dir(parent: Option<&Path>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = parent {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = parent;
+    Ok(())
+}
+
+/// Whether partition 0's member must be resynced from the owner at boot
+/// rather than resume its local state (#2241) — the pure upgrade-repair
+/// decision. Before #2229 a deployment was applied outside partition 0's Raft
+/// log on partition 0's static owner only; every other replica got the
+/// definitions through an in-memory fan-in, with no message-start subscription
+/// and no timer-start arming, and its key allocator never advanced for the
+/// deployment. Such a replica's saved state is not a valid baseline: resuming
+/// it (`restore_newest_boot_state` keeps it, and an unchanged redeploy skips
+/// trigger creation) serves the definitions without their starts after a
+/// failover. The static owner applied every deployment itself, so its state is
+/// the authoritative one and it keeps it.
+///
+/// Resync exactly when this node does NOT own partition 0, has local member
+/// state, and that state carries no deploy-through-Raft-log marker.
+fn partition0_needs_legacy_resync(owns_p0: bool, has_local_state: bool, marked: bool) -> bool {
+    !owns_p0 && has_local_state && !marked
+}
+
+/// How partition 0's member is hosted after the #2241 upgrade repair.
+#[derive(Debug, PartialEq, Eq)]
+enum P0Hosting {
+    /// Host from this dir as-is (`None` = in-memory member). Already marked,
+    /// fresh, or moved aside to empty on a non-owner.
+    Host(Option<PathBuf>),
+    /// This node OWNS partition 0 and its dir holds unmarked legacy state: host
+    /// it, then compact its log to a snapshot BEFORE forming the group, so a
+    /// resyncing replica installs the authoritative snapshot instead of
+    /// replaying a legacy log that lacks pre-#2229 deployments.
+    OwnerLegacy(PathBuf),
+    /// Legacy state on a non-owner could not be moved aside: do NOT host
+    /// partition 0 on this node (fail closed) — a replica missing start
+    /// subscriptions, timer arming and allocator state must never become
+    /// leader. The next boot retries the repair.
+    Fenced,
+}
+
+/// Hosts this node's partition-0 member from its unmarked legacy (pre-#2229)
+/// directory (#2241) with outbound replication HELD, compacts its log to a
+/// freshly built snapshot, and only then releases replication. The legacy log
+/// lacks pre-#2229 deployments, so a resyncing replica must reach the owner's
+/// state through that snapshot, never by replaying the log — and a restored
+/// leader would start replaying it to peers the moment its core runs. Fails
+/// closed: if compaction fails the member is retired and NOT returned, so
+/// partition 0 is not hosted on this node this boot (the next boot retries)
+/// rather than replicating a log that rebuilds replicas without deployments.
+async fn host_legacy_partition0_owner(
+    node_id: u64,
+    engine: DeepthiHandle,
+    transport: Arc<dyn crate::raft_net::RaftTransport>,
+    dir: PathBuf,
+    evict_terminal: bool,
+) -> anyhow::Result<crate::raft::RaftPartition> {
+    let part = crate::raft::RaftPartition::bootstrap_member_held(
+        node_id,
+        0,
+        engine,
+        transport,
+        Some(dir.clone()),
+        evict_terminal,
+    )
+    .await?;
+    // Stamp the marker BEFORE replication is released (fail closed): once the
+    // member votes or acks, an unmarked dir would be moved aside on a later
+    // non-owner boot, discarding acknowledged entries and its vote.
+    let compacted = match part.compact_to_applied(30_000).await {
+        Ok(index) => {
+            legacy_owner_snapshot_check(index, crate::raft::durable_snapshot_index(&dir), &dir)
+                .and_then(|index| {
+                    write_deploy_raft_log_marker(&dir)
+                        .map(|()| index)
+                        .map_err(|e| {
+                            anyhow::anyhow!("stamping the deploy-through-Raft-log marker: {e}")
+                        })
+                })
+        }
+        Err(e) => Err(anyhow::anyhow!(e)),
+    };
+    match compacted {
+        Ok(index) => {
+            tracing::info!(
+                "raft: compacted partition 0's legacy log through index {index} so replicas \
+                 resync from the owner's snapshot (#2241)"
+            );
+            if let Err(e) = part.release_outbound().await {
+                tracing::warn!("raft: releasing partition 0 replication: {e} (#2241)");
+            }
+            Ok(part)
+        }
+        Err(e) => {
+            if let Err(re) = part.retire().await {
+                tracing::error!("raft: retiring partition 0 after a failed compaction: {re}");
+            }
+            anyhow::bail!(
+                "could not compact partition 0's legacy log ({e}); not hosting it this boot \
+                 so no replica replays it without pre-#2229 deployments, retried on the next \
+                 boot (#2241)"
+            )
+        }
+    }
+}
+
+/// Verifies a legacy owner's compaction left a durable snapshot covering
+/// `compacted_index` (#2241 review). Without it the owner's log is the only
+/// copy of its state, and a resyncing replica would replay a legacy log that
+/// lacks the pre-#2229 deployments — so a missing (or stale) snapshot refuses
+/// to host partition 0 with an explicit error instead of stamping the marker.
+fn legacy_owner_snapshot_check(
+    compacted_index: u64,
+    snapshot_index: Option<u64>,
+    dir: &Path,
+) -> anyhow::Result<u64> {
+    match snapshot_index {
+        // Nothing compacted (applied index 0, e.g. a dir holding only a vote
+        // or an uncommitted suffix): there is no compacted prefix a replica
+        // could miss, so no snapshot is required.
+        _ if compacted_index == 0 => Ok(0),
+        Some(index) if index >= compacted_index => Ok(compacted_index),
+        Some(index) => anyhow::bail!(
+            "partition 0's legacy deployment snapshot in {} covers index {index}, short of the \
+             compacted index {compacted_index}; refusing to stamp the marker (#2241)",
+            dir.display()
+        ),
+        None => anyhow::bail!(
+            "partition 0's legacy deployment snapshot is missing from {} after compacting \
+             through index {compacted_index}; refusing to stamp the marker or replicate the \
+             legacy log (#2241)",
+            dir.display()
+        ),
+    }
+}
+
+/// The single entry point both hosting loops use for the #2241 repair: a
+/// [`P0Hosting::Fenced`] partition 0 stays unhosted after recovery, so its
+/// live set is not authoritative — latch `gc_recovery_incomplete` (as the
+/// hosting-error path does) so the node-wide GC sweep cannot reap its
+/// cold/spill rows.
+fn repair_partition0_or_bar_gc(
+    dir: Option<PathBuf>,
+    owns_p0: bool,
+    gc_recovery_incomplete: &AtomicBool,
+) -> P0Hosting {
+    let hosting = repair_legacy_partition0_log_dir(dir, owns_p0);
+    if hosting == P0Hosting::Fenced {
+        gc_recovery_incomplete.store(true, Ordering::Relaxed);
+    }
+    hosting
+}
+
+/// Stamps the deploy-through-Raft-log marker for `dir` BEFORE partition 0 is
+/// hosted from it, failing closed. The member may vote or acknowledge writes
+/// as soon as it is hosted, so an unmarked dir that a later non-owner boot
+/// moved aside would discard acknowledged entries and its vote (#2241). A
+/// marker that cannot be written therefore yields [`P0Hosting::Fenced`].
+fn host_marked(dir: PathBuf) -> P0Hosting {
+    match write_deploy_raft_log_marker(&dir) {
+        Ok(()) => P0Hosting::Host(Some(dir)),
+        Err(e) => {
+            tracing::error!(
+                "raft: could not stamp partition 0's deploy-through-Raft-log marker next to \
+                 {} ({e}); NOT hosting partition 0 on this node until it can be stamped (#2241)",
+                dir.display()
+            );
+            P0Hosting::Fenced
+        }
+    }
+}
+
+/// Applies the #2241 upgrade repair to partition 0's durable member directory
+/// before it is hosted. A legacy (pre-#2229, unmarked) replica directory on a
+/// node that does not own partition 0 is moved aside (`p0.legacy-<unix-secs>`,
+/// kept for the operator, never deleted), so the member boots EMPTY —
+/// uninitialized, so it cannot campaign. The owner's legacy state is the
+/// authoritative copy; it is kept but reported as [`P0Hosting::OwnerLegacy`]
+/// so the caller compacts the owner's log before the group forms, forcing the
+/// empty replica onto the owner's snapshot. A failed move yields
+/// [`P0Hosting::Fenced`].
+///
+/// Requires the quiesced all-members upgrade the #2229 ledger entry already
+/// mandates: every replica caught up, so the owner's state holds every
+/// committed entry the moved-aside state did.
+fn repair_legacy_partition0_log_dir(dir: Option<PathBuf>, owns_p0: bool) -> P0Hosting {
+    let Some(dir) = dir else {
+        return P0Hosting::Host(None);
+    };
+    // An unreadable dir must NOT be taken for a fresh one: hosting it would
+    // stamp the marker, and a later boot (once readable) would resume its
+    // unmarked legacy state as if it were new-format, skipping the replica
+    // resync or the owner compaction. Only a dir that does not exist is fresh.
+    let has_local_state = match std::fs::read_dir(&dir) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            tracing::error!(
+                "raft: could not read partition 0's member state at {} ({e}); NOT hosting \
+                 partition 0 on this node until it is readable (#2241)",
+                dir.display()
+            );
+            return P0Hosting::Fenced;
+        }
+    };
+    let marked = match read_deploy_raft_log_marker(&dir) {
+        MarkerState::Valid => true,
+        MarkerState::Absent => false,
+        // A torn marker or an interrupted stamp: whether this dir already
+        // hosted acknowledged entries under the new format is ambiguous. A
+        // fresh dir has nothing to lose, so restamp it; with local state,
+        // never guess "legacy" (moving it aside could discard acknowledged
+        // entries and votes) — fail closed for the operator.
+        MarkerState::Torn if !has_local_state => {
+            let _ = std::fs::remove_file(deploy_raft_log_marker(&dir));
+            let _ = std::fs::remove_file(deploy_raft_log_marker_tmp(&dir));
+            return host_marked(dir);
+        }
+        MarkerState::Torn => {
+            tracing::error!(
+                "raft: partition 0's deploy-through-Raft-log marker next to {} is torn or its \
+                 stamp was interrupted, and the member holds state: cannot tell legacy from \
+                 acknowledged Raft state, NOT hosting partition 0 on this node. Inspect it, \
+                 then remove {} and {} to have it treated as legacy, or write a valid marker \
+                 (#2241)",
+                dir.display(),
+                deploy_raft_log_marker(&dir).display(),
+                deploy_raft_log_marker_tmp(&dir).display()
+            );
+            return P0Hosting::Fenced;
+        }
+    };
+    if owns_p0 && has_local_state && !marked {
+        return P0Hosting::OwnerLegacy(dir);
+    }
+    if !partition0_needs_legacy_resync(owns_p0, has_local_state, marked) {
+        return host_marked(dir);
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "p0".to_string());
+    let aside = dir.with_file_name(format!("{name}.legacy-{secs}"));
+    match std::fs::rename(&dir, &aside) {
+        Ok(()) => {
+            tracing::warn!(
+                "raft: partition 0's local member state at {} predates deployments in the Raft \
+             log (#2229) and this node does not own partition 0: moved it aside to {} and \
+             hosting an empty member so the owner installs its authoritative state (#2241)",
+                dir.display(),
+                aside.display()
+            );
+            host_marked(dir)
+        }
+        Err(e) => {
+            tracing::error!(
+                "raft: partition 0's local member state at {} predates deployments in the Raft \
+             log (#2229) but could not be moved aside ({e}); NOT hosting partition 0 on this \
+             node until the repair succeeds on a later boot (#2241)",
+                dir.display()
+            );
+            P0Hosting::Fenced
+        }
+    }
 }
 
 /// Whether the boot **purge-hole → snapshot fallback** is enabled
@@ -38172,6 +39780,37 @@ mod clustered_startup_tests {
             node.create_load_index(),
             crate::placement::SHED_LOAD,
             "a node past its memory watermark must still hard-shed"
+        );
+    }
+
+    #[test]
+    fn create_load_index_polling_never_counts_admission_sheds() {
+        // Defect class: an observational evaluation of the admission rails
+        // (placement load polling) recorded `nanobpm_admission_shed_total` as if
+        // a create had been rejected, inflating the metric on every poll while
+        // a rail was tripped. Only an enforcing evaluation may count.
+        let mut node = clustered_node(0);
+        node.mem_watermark_bytes = 1;
+        node.mem_pressure_bytes.store(1 << 20, Ordering::Relaxed);
+        let before = crate::metrics::provisioning_signals().admission_shed_total;
+        let probes_before = crate::metrics::admission_shed_probe_count("mem_watermark");
+        for _ in 0..5 {
+            assert_eq!(node.create_load_index(), crate::placement::SHED_LOAD);
+        }
+        assert_eq!(
+            crate::metrics::provisioning_signals().admission_shed_total,
+            before,
+            "polling the load index must not count sheds"
+        );
+        // #2304: the polls are counted, but separately as probes.
+        assert!(
+            crate::metrics::admission_shed_probe_count("mem_watermark") >= probes_before + 5,
+            "each tripped load probe is counted in nanobpm_admission_shed_probe_total"
+        );
+        assert!(node.admission_shed().is_some());
+        assert!(
+            crate::metrics::provisioning_signals().admission_shed_total > before,
+            "an enforcing evaluation still counts the shed"
         );
     }
 
@@ -41125,6 +42764,99 @@ mod clustered_startup_tests {
                 .cmp(&b.decision_evaluation_instance_key)
         });
         items
+    }
+
+    /// #2241: a partition-0 Raft leader that does NOT statically own partition
+    /// 0 (a failover leader) installs every deployment and definition
+    /// suspension into its owned partitions. The broadcast skips the sender
+    /// and its partition-0 replica journals nothing under an owned partition,
+    /// so the install must itself be durable: after the node's independent
+    /// restart (a cold durable recovery of only its own journal) every owned
+    /// partition still resolves the definition AND its suspension.
+    #[tokio::test]
+    async fn non_owning_partition0_leader_journals_deployments_and_suspensions() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-2241-failover-leader-durable-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Node 1 of 2: owns partitions 1 and 3, never partition 0.
+        let topology = cluster::Topology {
+            node_id: 1,
+            peers: vec!["http://n0".into(), "http://n1".into()],
+            num_partitions: 4,
+            replication_factor: 1,
+        };
+        let owned = topology.local_partitions();
+        assert!(!owned.contains(&0), "the node must not own partition 0");
+        let (writer, recovery) = SharedWriter::open_segmented(&dir, &owned, 4, None).unwrap();
+        let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+            recovery.engines.into_iter().collect();
+        let journals: Vec<Journal> = owned
+            .iter()
+            .map(|&p| {
+                let engine = engines
+                    .remove(&p)
+                    .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+                Journal::from_engine_shared(p, engine, true, &writer)
+            })
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+
+        // The events partition 0's replica folded from the Raft log: a deploy
+        // and then a suspension of the deployed version.
+        let mut p0 = Journal::in_memory_partition(0);
+        let proc = ProcessBuilder::new("failover-leader-2241")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("valid process");
+        let (deployed, _) = p0
+            .apply_command(Command::DeployResources(vec![proc]))
+            .expect("deploy on partition 0");
+        let pdk = deployed
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .expect("ProcessDeployed emitted");
+        let (suspended, _) = p0
+            .apply_command(Command::SetProcessDefinitionSuspension {
+                process_definition_key: pdk,
+                suspended: true,
+            })
+            .expect("suspend on partition 0");
+        assert!(!suspended.is_empty(), "the suspension changed state");
+
+        server
+            .replicate_deployment(&Arc::new(deployed.to_vec()))
+            .await;
+        server
+            .replicate_deployment(&Arc::new(suspended.to_vec()))
+            .await;
+        drop(server);
+        drop(writer);
+
+        // Independent restart: recover the node's own journal only.
+        let recovery = seglog::recover_multi(&dir, &owned, 4, None).expect("recover");
+        assert_eq!(recovery.engines.len(), owned.len());
+        for (p, engine) in &recovery.engines {
+            assert!(
+                engine.state().process_by_key(pdk).is_some(),
+                "partition {p} lost the failover leader's deployment on restart"
+            );
+            assert!(
+                engine.state().suspended_process_definitions.contains(&pdk),
+                "partition {p} lost the failover leader's suspension on restart"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #1606: `DeleteDecisionInstanceRequest.operationReference` is threaded

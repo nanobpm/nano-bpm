@@ -278,17 +278,56 @@ export function resolveArg(expr, constants = {}) {
  * builder chain — e.g. MultiInstanceActivityTest's nested-MI test). Only
  * single-literal initialisers are collected.
  */
-export function collectConstants(src) {
+export function collectConstants(src, scope = null) {
   const constants = {};
   // static final fields (class level) and plain final locals (method level).
   // The local form also covers `final var x = "..."`.
+  for (const d of constantDecls(src)) {
+    // A method-local `final` binds only within its own method (#1713): with a
+    // `scope` {from, to} only the locals declared inside it are kept, so a
+    // local in one test method cannot shadow a runtime field (`jobType`) in
+    // another. Without a scope every declaration is collected (legacy/test use).
+    if (scope && d.local && !(d.index >= scope.from && d.index < scope.to)) continue;
+    constants[d.name] = d.value;
+  }
+  return constants;
+}
+
+/** Every single-literal `final` declaration: { name, value, index, local }
+ * where `local` = declared inside a method body (brace depth >= 2). */
+function constantDecls(src) {
   const re = /\b(?:static\s+)?final\s+(?:String|int|long|boolean|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*("(?:[^"\\]|\\.)*"|-?\d+|true|false)\s*;/g;
+  const out = [];
   let m;
   while ((m = re.exec(src))) {
     const v = resolveArg(m[2]);
-    if (v !== UNRESOLVED) constants[m[1]] = v;
+    if (v !== UNRESOLVED) out.push({ name: m[1], value: v, index: m.index, local: insideCode(src, m.index) });
   }
-  return constants;
+  return out;
+}
+
+/**
+ * True when `at` sits inside a method/block body (quote-aware), as opposed to
+ * directly in a class body — a nested class's fields are class-level, not
+ * method locals, however deep the class nests.
+ */
+function insideCode(src, at) {
+  const stack = []; // per open `{`: true = class-like body, false = code block
+  let headerStart = 0;
+  for (let i = 0; i < at; i++) {
+    const c = src[i];
+    if (c === '"' || c === "'") {
+      const q = c;
+      i++;
+      while (i < at && src[i] !== q) i += src[i] === '\\' ? 2 : 1;
+    } else if (c === '{') {
+      const header = src.slice(headerStart, i);
+      stack.push(/\b(?:class|interface|enum|record)\b/.test(header) && !/[)]\s*$/.test(header));
+      headerStart = i + 1;
+    } else if (c === '}') { stack.pop(); headerStart = i + 1; }
+    else if (c === ';') headerStart = i + 1;
+  }
+  return stack.some((cls) => !cls);
 }
 
 /**
@@ -326,26 +365,251 @@ export function collectConsumers(src) {
       else if (c === ';' && depth === 0) { end = i; break; }
     }
     if (end < 0) continue;
-    let expr = src.slice(start, end).trim();
-    // The Zeebe MI tests route the field through an identity helper —
-    //   INPUT_VARIABLE_BUILDER = multiInstance(m -> m.zeebeInput…)
-    // where `private static Consumer<…> multiInstance(Consumer<…> b) { return b; }`.
-    // Unwrap that single-method wrapper to reach the lambda it returns.
-    const wrap = /^[A-Za-z_$][A-Za-z0-9_$]*\s*\(/.exec(expr);
-    if (wrap && !expr.includes('->', 0)) { /* no lambda at all */ }
-    if (wrap) {
-      const open = expr.indexOf('(');
-      const ca = callArgs(expr, open);
-      if (ca && ca.end === expr.length) {
-        const inner = ca.args.trim();
-        if (inner.includes('->')) expr = inner;
-      }
-    }
+    const expr = unwrapConsumerExpr(src.slice(start, end), src);
     // Only a bare lambda (contains `->`, no top-level `.andThen` composition).
     if (!expr.includes('->')) continue;
     consumers[m[1]] = expr;
   }
   return consumers;
+}
+
+/**
+ * Unwrap the identity helper the Zeebe MI tests route a Consumer through —
+ *   INPUT_VARIABLE_BUILDER = multiInstance(m -> m.zeebeInput…)
+ * where `private static Consumer<…> multiInstance(Consumer<…> b) { return b; }`
+ * — to reach the lambda it returns. Any other expression is returned trimmed.
+ * The single canonical unwrap for both named Consumer fields and the
+ * `@Parameterized.Parameters` rows (#1713).
+ */
+function unwrapConsumerExpr(raw, src) {
+  const expr = raw.trim();
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*\s*\(/.test(expr)) {
+    const ca = callArgs(expr, expr.indexOf('('));
+    if (ca && ca.end === expr.length) {
+      const inner = ca.args.trim();
+      // Unwrap only a helper PROVEN to be the identity; any other
+      // lambda-taking helper may transform its Consumer, so the expression
+      // stays unresolved rather than being harvested as its argument (#2264 review).
+      if (inner.includes('->')) {
+        return isIdentityHelper(src, expr.slice(0, expr.indexOf('(')).trim()) ? inner : '';
+      }
+    }
+  }
+  return expr;
+}
+
+/**
+ * True when EVERY declaration of method `name` in `src` is a one-parameter
+ * method whose body is exactly `return <thatParam>;` (and there is at least
+ * one). An overload or any other body makes the helper non-identity.
+ */
+export function isIdentityHelper(src, name) {
+  if (typeof src !== 'string') return false;
+  const code = maskLiterals(src);
+  const decl = new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}\\s*\\(([^()]*)\\)\\s*(?:throws\\s[^{;]*)?\\{`, 'g');
+  let found = 0;
+  let m;
+  while ((m = decl.exec(code))) {
+    // Skip call sites: a declaration is preceded by a return type.
+    const before = code.slice(0, m.index).trimEnd();
+    if (!/[A-Za-z0-9_$>\]]$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
+    const params = m[1].trim();
+    const pm = /^(?:final\s+)?[A-Za-z_$][A-Za-z0-9_$.]*\s*(?:<[^()]*>)?\s+([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(params);
+    if (!pm) return false;
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < code.length; i++) {
+      if (code[i] === '{') depth++;
+      else if (code[i] === '}' && --depth === 0) { close = i; break; }
+    }
+    if (close < 0) return false;
+    const body = code.slice(open + 1, close).trim();
+    if (!new RegExp(`^return\\s+${esc(pm[1])}\\s*;$`).test(body)) return false;
+    found++;
+  }
+  return found > 0;
+}
+
+/**
+ * Collect the RUNTIME-parameterised `Consumer<…>` fields of a JUnit4
+ * `@RunWith(Parameterized.class)` test (#1713) — e.g. MultiInstanceActivityTest's
+ *
+ *   @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+ *   @Parameterized.Parameters public static Object[][] parameters() {
+ *     return new Object[][] { {"parallel", multiInstance(m -> m.parallel()), …}, … };
+ *   }
+ *
+ * A field like `miBuilder` has no static value, but its value per run IS
+ * static: the `@Parameters` rows enumerate it. Returns
+ *   { fields: [name…], rows: [{ label, consumers: { name: <lambda> } }] }
+ * — one row per parameterisation, binding each Consumer field to that row's
+ * lambda (label = the row's leading string literal, else `p<i>`). A row value
+ * that is not a (helper-wrapped) lambda is left unbound, so a chain that needs
+ * it stays unparseable rather than inventing behaviour. Returns null when the
+ * file declares no parameterised Consumer field or no `Object[][]` rows.
+ */
+export function collectParameterisedConsumers(src) {
+  const fieldRe = /@(?:Parameterized\.)?Parameter(?:\s*\(\s*(?:value\s*=\s*)?(\d+)\s*\))?\s+(?:(?:public|protected|private|final)\s+)*Consumer\s*<[^;=(){}]*>\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*;/g;
+  const fieldIdx = [];
+  let m;
+  while ((m = fieldRe.exec(src))) fieldIdx.push({ name: m[2], index: m[1] === undefined ? 0 : Number(m[1]) });
+  if (fieldIdx.length === 0) return null;
+  const ann = /@(?:Parameterized\.)?Parameters\b/.exec(src);
+  if (!ann) return null;
+  const body = providerRows(src, ann.index);
+  if (body === null) return null;
+  const rows = [];
+  const seen = new Set();
+  const masked = maskLiterals(src);
+  const reassigned = new Set(fieldIdx.map((f) => f.name).filter((n) => isFieldReassigned(masked, n)));
+  const rowTexts = splitArgs(body).map((t) => t.trim()).filter((t) => t !== '');
+  // A row that is not a `{…}` shorthand initializer (an explicit
+  // `new Object[] {…}` or a row reference) cannot be decoded: reject the whole
+  // provider rather than report a partial enumeration (#2264 review).
+  if (rowTexts.some((r) => !r.startsWith('{') || !r.endsWith('}'))) return null;
+  rowTexts.forEach((r, i) => {
+    const cells = splitArgs(r.slice(1, -1));
+    const lead = cells.length ? resolveArg(cells[0]) : UNRESOLVED;
+    const sane = typeof lead === 'string' && /^"/.test(cells[0].trim())
+      ? lead.replace(/[^A-Za-z0-9_-]+/g, '_') : '';
+    // Labels become harvest ids, so they must be nonempty and unique: a
+    // repeated or sanitize-colliding label gets its row index appended
+    // (deterministic) instead of overwriting another parameterisation.
+    let label = /[A-Za-z0-9]/.test(sane) ? sane : `p${i}`;
+    if (seen.has(label)) label = `${label}-p${i}`;
+    while (seen.has(label)) label = `${label}_`;
+    seen.add(label);
+    const consumers = {};
+    for (const f of fieldIdx) {
+      const cell = cells[f.index];
+      if (cell === undefined) continue;
+      // A field written anywhere besides its injection no longer holds the
+      // row's value at every use, so it stays unbound (chain unresolved)
+      // rather than substituting the original row lambda (#2264 review).
+      if (reassigned.has(f.name)) continue;
+      const expr = unwrapConsumerExpr(cell, src);
+      if (expr.includes('->')) consumers[f.name] = expr;
+    }
+    rows.push({ label, consumers });
+  });
+  if (rows.length === 0) return null;
+  return { fields: fieldIdx.map((f) => f.name), rows };
+}
+
+/**
+ * True when `name` is the target of an assignment (`name = …`, `this.name = …`,
+ * compound `name += …`) that is not a declaration initialiser. Conservative: a
+ * shadowing local's assignment also counts, which only leaves chains unresolved.
+ */
+export function isFieldReassigned(code, name) {
+  const re = new RegExp(`(?<![A-Za-z0-9_$])(this\\s*\\.\\s*)?${esc(name)}\\s*(?:[-+*/%&|^]|<<|>>>?)?=(?!=)`, 'g');
+  let m;
+  while ((m = re.exec(code))) {
+    if (m[1]) return true;
+    const before = code.slice(0, m.index).trimEnd();
+    if (before.endsWith('.')) continue; // some other object's member
+    // A declaration initialiser is preceded by its type (`Consumer<…> x =`, `var x =`).
+    if (/[A-Za-z0-9_$>\]]$/.test(before) && !/(?:^|[^A-Za-z0-9_$])(?:return|else|case)$/.test(before)) continue;
+    return true;
+  }
+  return false;
+}
+
+/**
+ * The `Object[][]` initializer body the `@Parameters` provider annotated at
+ * `annAt` actually RETURNS, or null when that cannot be established statically.
+ * Only the provider's own body is searched, and only its `return` expression
+ * counts: `return new Object[][] {…};`, or `return X;` where `X` is a local
+ * `Object[][] X = new Object[][] {…};` declared in that body. An unrelated
+ * array elsewhere in the file (or an unused one inside the provider) never
+ * supplies rows (#2264 review).
+ */
+function providerRows(src, annAt) {
+  const head = /\b[A-Za-z_$][A-Za-z0-9_$]*\s*\([^()]*\)\s*(?:throws\s[^{;]*)?\{/g;
+  head.lastIndex = annAt;
+  const hm = head.exec(src);
+  if (!hm) return null;
+  const open = hm.index + hm[0].length - 1;
+  const mbody = matchBrace(src, open);
+  if (mbody === null) return null;
+  const masked = maskLiterals(mbody);
+  const rets = [...masked.matchAll(/\breturn\b/g)];
+  if (rets.length !== 1) return null;
+  const expr = statementText(mbody, rets[0].index + 'return'.length).trim();
+  const arrRe = /^new\s+Object\s*\[\s*\]\s*\[\s*\]\s*\{/;
+  const initOf = (e) => {
+    const am = arrRe.exec(e);
+    if (!am) return null;
+    const b = matchBrace(e, am[0].length - 1);
+    return b !== null && e.slice(am[0].length + b.length).trim() === '}' ? b : null;
+  };
+  if (arrRe.test(expr)) return initOf(expr);
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(expr)) return null;
+  const decl = new RegExp(`\\bObject\\s*\\[\\s*\\]\\s*\\[\\s*\\]\\s+${expr.replace(/\$/g, '\\$')}\\s*=`, 'g');
+  const decls = [...masked.matchAll(decl)];
+  if (decls.length !== 1) return null;
+  // The local must be used only by its declaration and the `return`: any other
+  // use (a reassignment, `rows[i][k] = …`, passing it to a mutator) could change
+  // the returned value, so the provider is rejected (#2264 review).
+  const uses = masked.match(new RegExp(`(?<![A-Za-z0-9_$.])${expr.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`, 'g')) || [];
+  if (uses.length !== 2) return null;
+  const d = decls[0];
+  return initOf(statementText(mbody, d.index + d[0].length).trim());
+}
+
+/** `src` with the contents of string/char literals blanked to spaces (offsets preserved). */
+export function maskLiterals(src) {
+  let out = '';
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < src.length && src[j] !== c) j += src[j] === '\\' ? 2 : 1;
+      j = Math.min(j, src.length - 1);
+      out += c + ' '.repeat(Math.max(0, j - i - 1)) + (j > i ? src[j] : '');
+      i = j;
+    } else out += c;
+  }
+  return out;
+}
+
+/** The text between the `{` at `open` and its matching `}` (quote-aware), or null. */
+function matchBrace(src, open) {
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"' || c === "'") {
+      const q = c;
+      i++;
+      while (i < src.length && src[i] !== q) i += src[i] === '\\' ? 2 : 1;
+    } else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) return src.slice(open + 1, i);
+  }
+  return null;
+}
+
+// Calls that move the replay onto a different builder than their receiver.
+const RECEIVER_ADVANCING = new Set([
+  'startEvent', 'endEvent', 'serviceTask', 'sendTask', 'receiveTask',
+  'userTask', 'businessRuleTask', 'scriptTask', 'manualTask', 'task',
+  'callActivity', 'subProcess', 'adHocSubProcess',
+  'exclusiveGateway', 'parallelGateway', 'inclusiveGateway', 'eventBasedGateway',
+  'intermediateCatchEvent', 'intermediateThrowEvent', 'boundaryEvent',
+  'moveToNode', 'moveToActivity', 'moveToLastGateway',
+  'moveToLastExclusiveGateway', 'moveToLastParallelGateway',
+  'moveToLastInclusiveGateway', 'connectTo', 'embeddedSubProcess', 'subProcessDone',
+]);
+
+/** True when replaying `calls` leaves the replay on a different builder than it started on. */
+function changesReceiver(calls) {
+  let open = 0;
+  for (const c of calls) {
+    if (c.m === 'pop') { open--; continue; }
+    if (open === 0 && RECEIVER_ADVANCING.has(c.m)) return true;
+    if (opensNestedScope(c.m)) open++;
+  }
+  return open !== 0;
 }
 
 // Sentinel marking that a lambda argument already pushed its calls (see parseChain).
@@ -376,7 +640,36 @@ export function resolveLambda(expr, constants = {}, depth = 0, consumers = {}) {
   if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(param)) return UNRESOLVED;
   let body = expr.slice(arrow + 2).trim();
   // Block body: strip braces; only a single `return`-less statement chain.
-  if (body.startsWith('{') && body.endsWith('}')) body = body.slice(1, -1).trim();
+  if (body.startsWith('{') && body.endsWith('}')) {
+    body = body.slice(1, -1).trim();
+    // A multi-statement block (#1713) — `m -> { m.zeebeInput…(…); miBuilder.accept(m); }`
+    // — applies each statement to the same parameter in order: a chain on the
+    // parameter resolves as its own lambda, and `X.accept(param)` applies the
+    // Consumer X (a named or parameterised Consumer) to it.
+    const stmts = splitStatements(body);
+    if (stmts.length > 1) {
+      const out = [];
+      for (let k = 0; k < stmts.length; k++) {
+        const st = stmts[k];
+        const acc = new RegExp(`^([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\.\\s*accept\\s*\\(\\s*${param.replace(/\$/g, '\\$')}\\s*\\)$`).exec(st);
+        const part = acc
+          ? resolveConsumerArg(acc[1], constants, consumers, depth, true)
+          : resolveLambda(`${param} -> ${st}`, constants, depth, consumers);
+        if (part === UNRESOLVED) return UNRESOLVED;
+        // Every statement runs on the lambda's ORIGINAL receiver, and the
+        // Consumer returns control to that receiver, but the flat replay keeps
+        // the builder the last call returned. So EVERY statement (the last one
+        // too: the enclosing chain continues after it) must leave the receiver
+        // unchanged: a
+        // receiver-advancing call (`sp.embeddedSubProcess().startEvent()…`)
+        // or an unbalanced nested scope is rejected rather than replaying the
+        // next statement onto the wrong builder (#2264 review).
+        if (changesReceiver(part)) return UNRESOLVED;
+        for (const c of part) out.push(c);
+      }
+      return out;
+    }
+  }
   // The body must be `param.method(...).method(...)` — i.e. every call is on the
   // parameter or on the value the previous call returned. Collapse whitespace
   // runs so a chain the source wraps (`sp ->\n  sp.zeebeInput…` or
@@ -483,6 +776,28 @@ export function resolveLambda(expr, constants = {}, depth = 0, consumers = {}) {
   return calls;
 }
 
+/** Split a block body on top-level `;` (quote/nesting-aware), dropping empties. */
+function splitStatements(body) {
+  const out = [];
+  let depth = 0;
+  let cur = '';
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === '"' || c === "'") {
+      const q = c;
+      let j = i + 1;
+      while (j < body.length && body[j] !== q) j += body[j] === '\\' ? 2 : 1;
+      cur += body.slice(i, j + 1);
+      i = j;
+    } else if (c === '(' || c === '{' || c === '[') { depth++; cur += c; }
+    else if (c === ')' || c === '}' || c === ']') { depth--; cur += c; }
+    else if (c === ';' && depth === 0) { if (cur.trim()) out.push(cur.trim()); cur = ''; }
+    else cur += c;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
+}
+
 /**
  * Resolve a Consumer-valued argument — a named `Consumer<…>` field reference or
  * an `.andThen(...)` composition of one — into the flat list of `{m, args}`
@@ -491,9 +806,11 @@ export function resolveLambda(expr, constants = {}, depth = 0, consumers = {}) {
  * the reference is not a collected consumer or the composition is not statically
  * replayable. `pop` markers are stripped: the caller flattens these calls into
  * the ENCLOSING scope (the scope `multiInstance` opened), so they must not close
- * it themselves.
+ * it themselves. `keepPops` keeps them instead: a `X.accept(param)` statement
+ * applies X directly to the lambda's receiver, so any scope X opens must still
+ * be closed before the next statement (#2264 review).
  */
-function resolveConsumerArg(expr, constants, consumers, depth) {
+function resolveConsumerArg(expr, constants, consumers, depth, keepPops = false) {
   const t = expr.trim();
   // Split a top-level `.andThen(` composition: `BASE.andThen(X).andThen(Y)`.
   // Each part is either a collected consumer name or an inline lambda.
@@ -526,7 +843,7 @@ function resolveConsumerArg(expr, constants, consumers, depth) {
     }
     const resolved = resolveLambda(lam, constants, depth, consumers);
     if (resolved === UNRESOLVED) return UNRESOLVED;
-    for (const c of resolved) if (c.m !== 'pop') calls.push(c);
+    for (const c of resolved) if (keepPops || c.m !== 'pop') calls.push(c);
   }
   return calls;
 }
@@ -704,19 +1021,296 @@ function opensNestedScope(m) {
 }
 
 /** Find every createExecutableProcess chain in a source file. */
+//
+// Each returned chain carries `index` (its position among the file's
+// createExecutableProcess chains — stable, so harvest ids do not shift) and
+// `variant` (null, or the `@Parameterized.Parameters` row label when the chain
+// depends on a runtime-parameterised Consumer — see expandParameterised).
 export function parseFile(src) {
   const clean = stripComments(src);
-  const constants = collectConstants(clean);
   const consumers = collectConsumers(clean);
+  const params = collectParameterisedConsumers(clean);
   const chains = [];
   let idx = 0;
+  let index = 0;
   for (;;) {
     const at = clean.indexOf('Bpmn.createExecutableProcess', idx);
     if (at < 0) break;
-    chains.push(parseChain(clean, at, constants, consumers));
+    const method = enclosingMethod(clean, at);
+    // Captured constants are visible from every lexically enclosing method, so
+    // collect from the OUTERMOST one (#2264 review).
+    const constants = collectConstants(clean, { from: method ? method.outerIndex : 0, to: at });
+    const bindings = params ? parameterisedBindings(clean, at, params) : null;
+    if (bindings) {
+      // Row lambdas are declared at class scope (the provider), so they never
+      // see the chain method's `final` locals: a row lambda naming one would be
+      // resolved against the wrong binding (a local shadowing a class
+      // constant), so such a row is left unresolved (#2264 review).
+      const classConstants = collectConstants(clean, { from: 0, to: 0 });
+      const methodLocals = Object.keys(constants).filter((k) =>
+        !Object.hasOwn(classConstants, k) || classConstants[k] !== constants[k]);
+
+      // One harvested model per parameterisation (#1713): bind the Consumer
+      // field (and any helper parameter its call sites pass it to) to each
+      // row's concrete lambda.
+      for (const row of params.rows) {
+        const bound = { ...consumers };
+        let unbound = null;
+        for (const [name, field] of bindings) {
+          if (!Object.hasOwn(row.consumers, field)) { unbound = field; continue; }
+          const expr = row.consumers[field];
+          const masked = maskLiterals(expr);
+          const shadow = methodLocals.find((k) =>
+            new RegExp(`(?<![A-Za-z0-9_$.])${esc(k)}(?![A-Za-z0-9_$])`).test(masked));
+          if (shadow !== undefined) { unbound = `${field} (row lambda names method-local ${shadow})`; continue; }
+          bound[name] = expr;
+        }
+        const parsed = parseChain(clean, at, constants, bound);
+        // A field the row could not bind (non-identity helper, reassigned
+        // field, non-lambda cell) must not be replayed as an opaque argument:
+        // the chain is unresolved for that row (#2264 review).
+        if (unbound !== null && parsed.reason === null) parsed.reason = `parameterised-consumer-unresolved: ${unbound}`;
+        chains.push({ ...parsed, index, variant: row.label });
+      }
+    } else {
+      chains.push({ ...parseChain(clean, at, constants, consumers), index, variant: null });
+    }
     idx = at + 'Bpmn.createExecutableProcess'.length;
+    index++;
   }
   return chains;
+}
+
+/**
+ * The parameterised-Consumer bindings a chain at `at` depends on, as
+ * `[[name, field]…]` (bind `name` to the row value of parameter `field`), or
+ * null when it depends on none. A chain depends on a field when its statement
+ * references the field directly (`miBuilder.accept(m)`), or references a
+ * Consumer PARAMETER of its enclosing helper method that some call site in the
+ * file passes the bare field to (`process(builder)` called as
+ * `process(miBuilder)`). Call sites passing a composition
+ * (`process(miBuilder.andThen(m -> …))`) are not expanded: the helper's model is
+ * harvested once per parameterisation, from its plain `process(miBuilder)` use.
+ */
+function parameterisedBindings(src, at, params) {
+  // String/char literals are masked so `"miBuilder"` is not a field use (#2264 review).
+  const text = maskLiterals(statementText(src, at));
+  const code = maskLiterals(src);
+  const refs = (name) => new RegExp(`(?<![A-Za-z0-9_$.])${name.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`).test(text);
+  // Each USE of field `f` in the statement is resolved at its own position, so
+  // an in-chain lambda parameter `miBuilder -> …` is not mistaken for the
+  // field (#2264 review).
+  const fieldUse = (f) => {
+    const re = new RegExp(`(?<![A-Za-z0-9_$.])${esc(f)}(?![A-Za-z0-9_$])`, 'g');
+    let u;
+    while ((u = re.exec(text))) {
+      const pos = at + u.index;
+      if (!isDeclarationAt(code, pos, f) && resolvesToField(code, pos, f)) return true;
+    }
+    return false;
+  };
+  const out = [];
+  const method = enclosingMethod(src, at);
+  // A bare field name resolves to the field only when no binding in the
+  // enclosing scope shadows it (#2264 review).
+  for (const f of params.fields) if (fieldUse(f)) out.push([f, f]);
+  // Only a single-parameter helper binds by a one-argument `name(field)` call
+  // site: an overload of another arity would bind the wrong parameter (#2264
+  // review). Arguments are not resolved positionally.
+  if (method && method.params.length === 1) {
+    for (const p of method.consumerParams) {
+      if (!refs(p)) continue;
+      // A helper parameter written before the chain no longer holds the
+      // caller's value: bind it to a non-row key so every row is unresolved.
+      if (isFieldReassigned(code.slice(method.index, at), p)) {
+        out.push([p, `${p} (reassigned helper parameter)`]);
+        continue;
+      }
+      // A call site binds the helper parameter to field `f` only when its
+      // argument `f` resolves (lexically, at THAT call site) to the field — a
+      // caller's shadowing local/parameter is a different binding (#2264 review).
+      // Several distinct fields passed to the same helper make the binding
+      // ambiguous (one model per call site): leave every row unresolved rather
+      // than silently harvest only the first (#2264 review).
+      const bound = new Set();
+      for (const f of params.fields) {
+        const call = new RegExp(`(?<![A-Za-z0-9_$.])${esc(method.name)}\\s*\\(\\s*${esc(f)}\\s*\\)`, 'g');
+        let c;
+        while ((c = call.exec(code))) {
+          if (resolvesToField(code, c.index, f)) { bound.add(f); break; }
+        }
+      }
+      if (bound.size === 1) out.push([p, [...bound][0]]);
+      else if (bound.size > 1) out.push([p, `${p} (ambiguous: ${[...bound].join(', ')})`]);
+    }
+  }
+  return out.length ? out : null;
+}
+
+function esc(name) {
+  return name.replace(/\$/g, '\\$');
+}
+
+/**
+ * Whether the bare name `f` at `pos` (in literal-masked `code`) resolves to the
+ * class field `f`, i.e. no innermost binding shadows it: a parameter of the
+ * enclosing method (any type), a local declared before `pos` in that method in
+ * any form (typed `Consumer<X> f =`, `var f =`, declare-then-assign `X f;`), or
+ * a lambda parameter named `f` (#2264 review).
+ */
+function resolvesToField(code, pos, f) {
+  const n = esc(f);
+  // Parameters of EVERY method whose body encloses `pos` shadow the field —
+  // including an outer method's parameter captured by an anonymous-class
+  // method (#2264 review).
+  for (const m of enclosingMethods(code, pos)) if (m.params.includes(f)) return false;
+  const outer = enclosingMethod(code, pos);
+  if (!outer) return true;
+  const scope = code.slice(outer.outerIndex, pos);
+  const local = new RegExp(`(?:\\bvar|(?<!\\b(?:return|throw|else|case|new|yield))[A-Za-z0-9_$>\\]])\\s+${n}\\s*[=;:]`, 'g');
+  const lambda = new RegExp(`(?:(?<![A-Za-z0-9_$.])${n}\\s*->|\\([^()]*(?<![A-Za-z0-9_$.])${n}\\s*\\)\\s*->)`, 'g');
+  // A binding shadows only while its lexical scope is still open at `pos`:
+  // a local's enclosing block, or a lambda's body (#2264 review).
+  for (const re of [local, lambda]) {
+    let d;
+    while ((d = re.exec(scope))) {
+      const start = outer.outerIndex + d.index + d[0].length;
+      if (scopeOpen(code, start, pos, re === lambda)) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether a binding declared just before `from` is still in scope at `pos`:
+ * no bracket opened before `from` closes in between. An expression-bodied
+ * lambda (`isLambda`, body not a `{` block) also ends at a top-level `,`/`;`.
+ */
+function scopeOpen(code, from, pos, isLambda) {
+  let i = from;
+  while (i < pos && /\s/.test(code[i])) i++;
+  const exprLambda = isLambda && code[i] !== '{';
+  let depth = 0;
+  for (let k = from; k < pos; k++) {
+    const c = code[k];
+    if (c === '(' || c === '{' || c === '[') depth++;
+    else if (c === ')' || c === '}' || c === ']') {
+      if (--depth < 0) {
+        // A local declared in a `for (...)` / `try (...)` header stays in
+        // scope through the statement that header governs (#2264 review).
+        if (c !== ')' || isLambda) return false;
+        const open = matchingOpen(code, k);
+        if (open < 0 || !/\b(?:for|try)\s*$/.test(code.slice(Math.max(0, open - 10), open))) return false;
+        return pos < governedEnd(code, k + 1);
+      }
+    }
+    else if (exprLambda && depth === 0 && (c === ',' || c === ';')) return false;
+  }
+  return true;
+}
+
+/** Index of the `(` matching the `)` at `close`, or -1. */
+function matchingOpen(code, close) {
+  let depth = 0;
+  for (let k = close; k >= 0; k--) {
+    const c = code[k];
+    if (c === ')' || c === '}' || c === ']') depth++;
+    else if (c === '(' || c === '{' || c === '[') { if (--depth === 0) return k; }
+  }
+  return -1;
+}
+
+/** End index of the statement (block or single statement) starting at `from`. */
+function governedEnd(code, from) {
+  let i = from;
+  while (i < code.length && /\s/.test(code[i])) i++;
+  if (code[i] !== '{') return i + statementText(code, i).length + 1;
+  let depth = 0;
+  for (let k = i; k < code.length; k++) {
+    if (code[k] === '{') depth++;
+    else if (code[k] === '}' && --depth === 0) return k;
+  }
+  return code.length;
+}
+
+/** Whether the occurrence of `f` at `pos` declares a binding (local or lambda parameter) rather than using one. */
+function isDeclarationAt(code, pos, f) {
+  const after = code.slice(pos + f.length);
+  if (/^\s*->/.test(after)) return true;
+  if (/^\s*[,)]/.test(after)) {
+    // inside a lambda parameter list `(a, f) ->`
+    const close = code.indexOf(')', pos);
+    const open = code.lastIndexOf('(', pos);
+    if (close >= 0 && open >= 0 && !/[()]/.test(code.slice(open + 1, close)) && /^\)\s*->/.test(code.slice(close))) return true;
+  }
+  const before = code.slice(Math.max(0, pos - 80), pos);
+  if (/^\s*[=;:]/.test(after) && /(?:\bvar|(?<!\b(?:return|throw|else|case|new|yield))[A-Za-z0-9_$>\]])\s+$/.test(before)) return true;
+  return false;
+}
+
+/** The statement text from `at` to its terminating top-level `;`. */
+function statementText(src, at) {
+  let depth = 0;
+  for (let i = at; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"' || c === "'") {
+      const q = c;
+      i++;
+      while (i < src.length && src[i] !== q) i += src[i] === '\\' ? 2 : 1;
+    } else if (c === '(' || c === '{' || c === '[') depth++;
+    else if (c === ')' || c === '}' || c === ']') { if (--depth < 0) return src.slice(at, i); }
+    else if (c === ';' && depth === 0) return src.slice(at, i);
+  }
+  return src.slice(at);
+}
+
+/** Every method declaration whose body encloses `at`, outermost first. */
+function enclosingMethods(src, at) {
+  const out = [];
+  enclosingMethod(src, at, out);
+  return out;
+}
+
+/** The nearest method declaration before `at`: its name and Consumer-typed parameter names. */
+function enclosingMethod(src, at, all = null) {
+  const re = /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^()]*)\)\s*(?:throws\s[^{;]*)?\{/g;
+  let last = null;
+  let first = null;
+  let m;
+  while ((m = re.exec(src)) && m.index < at) {
+    // a declaration has a return type (or modifiers) before its name — skip
+    // control-flow heads (`if (…) {`, `for (…) {`) and lambda-free calls.
+    const before = src.slice(Math.max(0, m.index - 80), m.index);
+    if (/\b(if|for|while|switch|catch|synchronized|new|return)\s*$/.test(before) ||
+        ['if', 'for', 'while', 'switch', 'catch', 'synchronized'].includes(m[1])) continue;
+    if (!/[A-Za-z0-9_$>\]]\s+$/.test(before)) continue;
+    // Only a method whose brace-matched body CONTAINS `at` encloses it — a
+    // local/anonymous-class method that already ended does not (#2264 review).
+    const open = m.index + m[0].length - 1;
+    const body = matchBrace(src, open);
+    if (body === null || open + 1 + body.length < at) continue;
+    if (!first) first = m;
+    last = m;
+    if (all) all.push({ params: paramNames(m[2]) });
+  }
+  if (!last) return null;
+  const consumerParams = [];
+  const params = paramNames(last[2]);
+  for (const p of splitArgs(last[2])) {
+    if (!/\bConsumer\s*</.test(p)) continue;
+    const name = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
+    if (name) consumerParams.push(name[1]);
+  }
+  return { name: last[1], index: last.index, outerIndex: first.index, consumerParams, params };
+}
+
+function paramNames(list) {
+  const out = [];
+  for (const p of splitArgs(list)) {
+    const pn = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
+    if (pn) out.push(pn[1]);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -759,10 +1353,10 @@ function* walk(dir) {
 }
 
 /** Derive a stable, filesystem-safe harvest id from the test file + index. */
-function harvestId(file, index, processId) {
+function harvestId(file, index, processId, variant = null) {
   const base = file.replace(/\.java$/, '').replace(/[^A-Za-z0-9]+/g, '-');
   const pid = String(processId).replace(/[^A-Za-z0-9_-]+/g, '_');
-  return `${base}-${index}-${pid}`;
+  return variant ? `${base}-${index}-${pid}-${variant}` : `${base}-${index}-${pid}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -842,8 +1436,8 @@ export function harvest(checkoutRoot, { serialise = true, cacheRoot } = {}) {
       const src = readFileSync(file, 'utf8');
       const rel = relative(checkoutRoot, file);
       const chains = parseFile(src);
-      chains.forEach((chain, index) => {
-        const id = harvestId(rel, index, chain.processId ?? 'unknown');
+      chains.forEach((chain) => {
+        const id = harvestId(rel, chain.index, chain.processId ?? 'unknown', chain.variant);
         const entry = {
           id,
           source: rel,

@@ -52,11 +52,14 @@ nano-provisioning-advisor = { path = "../server/crates/nano-provisioning-advisor
 # system DuckDB needed. CI's clippy+test job instead builds `--no-default-features`
 # with `DUCKDB_DOWNLOAD_LIB=1`, which links a prebuilt DuckDB and skips the ~20-min
 # C++ compile (see `.github/workflows/ci.yml`); release builds keep the default.
-duckdb = { version = "1", default-features = false }
+# Since duckdb 1.20001 (DuckDB 2.x) honouring `DUCKDB_DOWNLOAD_LIB` needs the
+# `download-lib` feature (inert unless the env var is set; CI's DUCKDB_LIB_DIR
+# takes precedence). 1.20001+ also drops the zip 6 build-dep (#2293).
+duckdb = { version = "1.20001", default-features = false, features = ["download-lib"] }
 # Psychological-trace export/import: bundle the investigation transcript, the LLM
 # profiles used (api keys redacted), and a manifest into a single shareable zip.
 # Pinned to the already-locked offline build; `deflate` keeps the archive compact.
-zip = { version = "6", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 
 # Build-time docs processor: the User Guide site at `/guide` is generated from
 # the repository `README.md` (single source of truth) by `build.rs`, which chunks
@@ -69,7 +72,7 @@ zip = { version = "6", default-features = false, features = ["deflate"] }
 sha2 = "0.10"
 
 [build-dependencies]
-pulldown-cmark = { version = "=0.13.3", default-features = false, features = ["html"] }
+pulldown-cmark = { version = "=0.13.6", default-features = false, features = ["html"] }
 
 [profile.release]
 opt-level = "s"
@@ -84,3 +87,6 @@ warnings = "deny"
 [lints.clippy]
 unwrap_used = "deny"
 expect_used = "deny"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

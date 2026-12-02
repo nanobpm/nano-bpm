@@ -754,6 +754,18 @@ fn migrate_legacy_log(dir: &Path) -> io::Result<()> {
 }
 
 impl RaftLogStore {
+    /// Exact serialized JSON length of the largest retained (non-purged) entry,
+    /// or 0 for an empty log. Startup uses it to refuse a reduced RPC cap the
+    /// retained log could not replicate under (#2302 review).
+    pub fn largest_retained_entry_bytes(&self) -> u64 {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut max = 0usize;
+        for s in inner.log.values() {
+            max = max.max(s.ram_len.saturating_sub(1));
+        }
+        u64::try_from(max).unwrap_or(u64::MAX)
+    }
+
     /// A shared handle to this partition's live log byte footprint, kept current
     /// after every append/truncate/purge. Read by the compaction governor to make
     /// byte-based snapshot decisions (the openraft `Raft` handle hides the store
@@ -1480,6 +1492,30 @@ mod tests {
             bytes.push(b'\n');
         }
         std::fs::write(seg_path(dir, start), bytes).unwrap();
+    }
+
+    /// #2302 review: a restart with a reduced RPC cap must see the exact
+    /// size of the largest retained entry and refuse to start when that entry
+    /// could no longer replicate; the previous cap still starts.
+    #[test]
+    fn reduced_cap_restart_rejects_retained_entry_that_cannot_replicate() {
+        let dir = tmp_dir("reduced-cap");
+        write_segment(&dir, 0, &[0, 1, 2]);
+        let expected = serde_json::to_vec(&entry(2)).unwrap().len() as u64;
+        let store = RaftLogStore::open(&dir).unwrap();
+        assert_eq!(store.largest_retained_entry_bytes(), expected);
+        drop(store);
+        // Reopen (the restart) and check against a cap below the entry size.
+        let store = RaftLogStore::open(&dir).unwrap();
+        let largest = store.largest_retained_entry_bytes();
+        let tiny_cap = usize::try_from(expected).unwrap();
+        let err = crate::raft_net::check_retained_entries_fit_cap(largest, tiny_cap)
+            .expect_err("an entry that cannot fit one AppendEntries must be refused");
+        assert!(err.contains("NANOBPMN_RAFT_MAX_RPC_BYTES"), "{err}");
+        assert!(crate::raft_net::check_retained_entries_fit_cap(largest, 64 * 1024 * 1024).is_ok());
+        // A purged entry no longer counts.
+        assert!(crate::raft_net::check_retained_entries_fit_cap(0, tiny_cap).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn write_state(dir: &Path, last_purged: Option<u64>) {

@@ -233,13 +233,15 @@ incremental = true
 strip = false
 
 
-# Vendored openraft 0.9.24 with a one-line correctness fix. Upstream 0.9.24 (the
-# latest 0.9.x) panics in `RaftCore::apply_to_state_machine` when a node rejoins a
-# loaded cluster: it guards only the `since == end` apply window, so a transient
-# degenerate `since > end` window indexes `entries[len - 1]` on an empty slice
-# (usize underflow) and permanently wedges that partition's Raft (leaderless).
-# The patch changes that guard to `since >= end`. See third_party/openraft-0.9.24
-# (only src/core/raft_core.rs differs from the crates.io release).
+# Vendored openraft 0.9.24 with local correctness/robustness fixes. The first
+# was the `RaftCore::apply_to_state_machine` guard: upstream 0.9.24 (the latest
+# 0.9.x) only short-circuits the `since == end` apply window, so a transient
+# degenerate `since > end` window on rejoin indexes `entries[len - 1]` on an
+# empty slice and wedges that partition's Raft; the patch guards `since >= end`.
+# The COMPLETE delta against the crates.io release is the committed
+# third_party/openraft-0.9.24.patch, verified in CI by
+# scripts/check-vendored-openraft.sh (#2287) — read that patch, not this comment,
+# for what differs.
 [patch.crates-io]
 openraft = { path = "../third_party/openraft-0.9.24" }
 
