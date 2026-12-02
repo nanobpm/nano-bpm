@@ -558,6 +558,35 @@ test('release-scoped tool caches are verified against pinned digests', () => {
   assert.match(wasmPack, /if: inputs\.cache-scope != 'ci'\n[\s\S]*verify-cached-tools\.sh[\s\S]*nanobpm-wasm-pack/);
 });
 
+test('a tolerated verifier failure is always followed by a fail-hard cache removal', () => {
+  for (const name of ['cargo-tool', 'wasm-pack-cache']) {
+    const text = readFileSync(join(actionsDir, name, 'action.yml'), 'utf8');
+    const v = text.indexOf('verify-cached-tools.sh');
+    assert.ok(v > 0, `${name}: no verifier step`);
+    const rest = text.slice(v);
+    const guard = rest.match(/- name: Ensure a rejected cache was removed\n\s+if: steps\.verify\.outcome == 'failure'\n([\s\S]*?)(?=\n    - |$)/);
+    assert.ok(guard, `${name}: verifier failure is not followed by a removal guard`);
+    assert.doesNotMatch(guard[1], /continue-on-error/, `${name}: removal guard must fail the job`);
+    assert.match(guard[1], /rm -rf -- "\$rejected"[\s\S]*exit 1/, `${name}: guard must exit 1 if the cache survives`);
+    assert.ok(rest.indexOf('Ensure a rejected cache was removed') < rest.search(/install-action|make install-wasm-pack/), `${name}: guard must precede install`);
+  }
+});
+
+test('verify-cached-tools discards paths even when mktemp fails', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'verify-cached-tools-'));
+  try {
+    const tool = join(dir, 'tool');
+    writeFileSync(tool, 'x');
+    const r = spawnSync('bash', [verifier, digestsFile, 'scope', tool], {
+      env: { ...process.env, TMPDIR: join(dir, 'does-not-exist') },
+    });
+    assert.notEqual(r.status, 0);
+    assert.ok(!existsSync(tool), 'unverified tool survived a mktemp failure');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test('every cargo-tool pinned in a release workflow has a digest for each runner it uses', () => {
   const digests = readFileSync(digestsFile, 'utf8');
   for (const line of digests.split('\n')) {

@@ -44,6 +44,20 @@ runs:
         TOOL_BIN: ${{ inputs.bin || inputs.tool }}
         TOOL_SCOPE: cargo-tool:${{ inputs.tool }}@${{ inputs.version }}:${{ runner.os }}-${{ runner.arch }}
       run: bash "$GITHUB_WORKSPACE/scripts/verify-cached-tools.sh" "$GITHUB_WORKSPACE/.github/cached-tool-digests.txt" "$TOOL_SCOPE" "$HOME/.cargo/bin/$TOOL_BIN"
+    # A failed verification is only survivable once the rejected cache is
+    # provably gone (#2286): fail the job if anything is still on disk.
+    - name: Ensure a rejected cache was removed
+      if: steps.verify.outcome == 'failure'
+      shell: bash
+      env:
+        REJECTED: $HOME/.cargo/bin/${{{{ inputs.bin || inputs.tool }}}}
+      run: |
+        rejected=$(eval echo "$REJECTED")
+        rm -rf -- "$rejected" || true
+        if [ -e "$rejected" ] || [ -L "$rejected" ]; then
+          echo "::error::unverified cached tool $rejected could not be removed" >&2
+          exit 1
+        fi
     - id: first
       if: steps.cache.outputs.cache-hit != 'true' || steps.verify.outcome == 'failure'
       continue-on-error: true

@@ -19,11 +19,11 @@ manifest=$1
 scope=$2
 shift 2
 
-listing=$(mktemp)
+listing=
 # Any non-zero exit (explicit or via `set -e`) discards every given path.
 cleanup() {
   rc=$?
-  rm -f -- "$listing"
+  [ -z "$listing" ] || rm -f -- "$listing"
   if [ "$rc" -ne 0 ]; then
     for p in "$@"; do { [ -L "$p" ] || chmod -R u+rwx -- "$p" 2>/dev/null; } || true; rm -rf -- "$p" || true; done
     echo "cached-tool verify: discarded unverified cache for $scope; reinstalling from upstream" >&2
@@ -34,6 +34,9 @@ cleanup() {
 trap "cleanup $(printf '%q ' "$@")" EXIT
 
 fail() { echo "::warning::cached-tool verify: $*" >&2; exit 1; }
+
+# Created only after the trap is armed, so a mktemp failure still discards the paths.
+listing=$(mktemp) || fail "cannot create a temp file"
 
 [ -f "$manifest" ] && [ -r "$manifest" ] || fail "manifest $manifest is missing or unreadable"
 
