@@ -29,14 +29,24 @@ trap cleanup EXIT
 for i in 0 1 2; do
   env PORT=$((18080+i)) NANOBPMN_NODES="$NODES" NANOBPMN_NODE_ID=$i \
     NANOBPMN_RF=3 NANOBPMN_PARTITIONS=12 NANOBPMN_RAFT=1 \
-    NANOBPMN_REPLICATION=leader-durable NANOBPMN_DURABILITY=${DURABILITY:-async} \
+    NANOBPMN_REPLICATION=leader-durable NANOBPMN_DURABILITY="${DURABILITY:-async}" \
     NANOBPMN_JOURNAL=segmented NANOBPMN_JOURNAL_LINGER_US=0 \
-    NANOBPMN_DATA_DIR="$OUT/data-$i" RUST_LOG=${RUST_LOG:-warn} \
+    NANOBPMN_DATA_DIR="$OUT/data-$i" RUST_LOG="${RUST_LOG:-warn}" \
     "$BIN" >"$OUT/node-$i.log" 2>&1 &
   PIDS+=($!)
 done
+# Readiness: each launched child must still be alive and have bound its own
+# port (LISTENING_PORT=<port> on stdout) before its topology answers — else a
+# stale cluster on these ports would silently take the load.
 for i in 0 1 2; do
-  for _ in $(seq 120); do curl -fs "http://127.0.0.1:$((18080+i))/v2/topology" >/dev/null && break; sleep 1; done
+  ok=""
+  for _ in $(seq 120); do
+    kill -0 "${PIDS[$i]}" 2>/dev/null || { echo "node $i exited during startup; see $OUT/node-$i.log"; exit 1; }
+    if grep -qx "LISTENING_PORT=$((18080+i))" "$OUT/node-$i.log" &&
+       curl -fs "http://127.0.0.1:$((18080+i))/v2/topology" >/dev/null; then ok=1; break; fi
+    sleep 1
+  done
+  [ -n "$ok" ] || { echo "node $i not ready within 120s; see $OUT/node-$i.log"; exit 1; }
 done
 sleep 10 # let every partition elect a leader
 PDK=""
@@ -49,7 +59,7 @@ done
 LG=()
 for i in 0 1 2; do
   env BASE_URL="http://127.0.0.1:$((18080+i))" PDK="$PDK" TRANSPORT=rest \
-    WORKERS=200 MAXPAR=${MAXPAR:-32} PROD_CONNS=${PROD_CONNS:-8} RATE=0 MAX_INFLIGHT=0 \
+    WORKERS=200 MAXPAR="${MAXPAR:-32}" PROD_CONNS="${PROD_CONNS:-8}" RATE=0 MAX_INFLIGHT=0 \
     WARMUP_S=15 DURATION_S="$DUR" DRAIN_S=10 PROGRESS=1 \
     timeout $((DUR + 60)) "$LOADGEN" >"$OUT/loadgen-$i.log" 2>&1 &
   LG+=($!)
@@ -58,7 +68,11 @@ done
 LGRC=()
 for pid in "${LG[@]}"; do rc=0; wait "$pid" || rc=$?; LGRC+=("$rc"); done
 for i in 0 1 2; do
-  curl -fs "http://127.0.0.1:$((18080+i))/metrics" | grep -E '^nanobpm_raft_rpc' >"$OUT/rpc-metrics-$i.txt" || true
+  # A failed scrape fails the run; a successful scrape with no RPC series
+  # (binaries predating #2256) leaves an empty file.
+  curl -fsS "http://127.0.0.1:$((18080+i))/metrics" >"$OUT/metrics-$i.txt" ||
+    { echo "metrics scrape failed for node $i"; exit 1; }
+  grep -E '^nanobpm_raft_rpc' "$OUT/metrics-$i.txt" >"$OUT/rpc-metrics-$i.txt" || true
 done
 summarize() {
   echo "== $LABEL"
