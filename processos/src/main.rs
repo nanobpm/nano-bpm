@@ -2756,12 +2756,38 @@ async fn put_settings(
     }
 }
 
+/// `sidecarArgs` is appended verbatim to the spawned `llama-server` command line (e.g.
+/// `--host 0.0.0.0`, `--log-file <path>`), so — like `pythonBin`/`llamaBin` — only a local
+/// (loopback) operator may set it (#2300). Returns the 403 response for a remote peer.
+fn deny_remote_sidecar_args(
+    peer: Option<&axum::Extension<access::Peer>>,
+    patch: &settings::ProfilePatch,
+) -> Option<axum::response::Response> {
+    let local = peer.is_some_and(|p| p.0.loopback);
+    if local || patch.sidecar_args.is_none() {
+        return None;
+    }
+    Some(
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "sidecarArgs can only be changed by a local (loopback) operator"
+            })),
+        )
+            .into_response(),
+    )
+}
+
 /// `POST /api/settings/profiles` — create a new LLM profile (optionally seeded from the
 /// body). Returns `{ id, settings }`.
 async fn post_profile(
     State(state): State<AppState>,
+    peer: Option<axum::Extension<access::Peer>>,
     Json(patch): Json<settings::ProfilePatch>,
 ) -> impl IntoResponse {
+    if let Some(denied) = deny_remote_sidecar_args(peer.as_ref(), &patch) {
+        return denied;
+    }
     match state.settings.add_profile(patch) {
         Ok((id, view)) => Json(serde_json::json!({ "id": id, "settings": view })).into_response(),
         Err(e) => unprocessable(e),
@@ -2773,8 +2799,12 @@ async fn post_profile(
 async fn put_profile(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    peer: Option<axum::Extension<access::Peer>>,
     Json(patch): Json<settings::ProfilePatch>,
 ) -> impl IntoResponse {
+    if let Some(denied) = deny_remote_sidecar_args(peer.as_ref(), &patch) {
+        return denied;
+    }
     match state.settings.update_profile(&id, patch) {
         Ok(view) => Json(view).into_response(),
         Err(e) => unprocessable(e),
@@ -7650,6 +7680,37 @@ mod access_router_tests {
             remote,
             Some("tok"),
             r#"{"modelsDir":"/m"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        // sidecarArgs reach the llama-server command line: local-operator-only too.
+        let r = send(
+            Method::POST,
+            "/api/settings/profiles",
+            remote,
+            Some("tok"),
+            r#"{"sidecarArgs":"--host 0.0.0.0"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let r = send(
+            Method::PUT,
+            "/api/settings/profiles/any",
+            remote,
+            Some("tok"),
+            r#"{"sidecarArgs":"--log-file /tmp/x"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let r = send(
+            Method::POST,
+            "/api/settings/profiles",
+            "127.0.0.1:4000",
+            None,
+            r#"{"sidecarArgs":"--ctx-size 4096"}"#,
         )
         .await
         .unwrap();
