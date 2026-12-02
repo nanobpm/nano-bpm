@@ -13,9 +13,11 @@
 //! questions, **without** pre-bucketing into named windows (that labelling is exactly
 //! the inference we want the droid to perform itself).
 //!
-//! Safety: the connection is in-memory and ephemeral, and `query` admits only a single
-//! `SELECT`/`WITH` statement (DDL/DML keywords are rejected), so a tool call can read
-//! but never mutate. The bundled DuckDB engine links no system library.
+//! Safety (#2300): the connection is in-memory and ephemeral, opened with
+//! `enable_external_access = false` (no file, network or extension access) and its
+//! configuration is then locked (`lock_configuration`), so no query can turn access back
+//! on. `query` additionally admits only a single `SELECT`/`WITH` statement (DDL/DML
+//! keywords are rejected) — defence in depth, not the boundary.
 
 use duckdb::types::{TimeUnit, Value};
 use duckdb::{params, Connection};
@@ -53,7 +55,7 @@ pub struct QueryResult {
 impl Analysis {
     /// Build the analytic view from already-materialised traces.
     pub fn build(traces: &[InstanceTrace]) -> Result<Self, String> {
-        let conn = Connection::open_in_memory().map_err(|e| format!("duckdb open: {e}"))?;
+        let conn = open_sandboxed()?;
         conn.execute_batch(SCHEMA)
             .map_err(|e| format!("duckdb schema: {e}"))?;
 
@@ -193,18 +195,39 @@ impl Analysis {
     /// headers). CSV is chosen over Parquet so a bare Python interpreter (stdlib `csv`)
     /// can read them with no `pyarrow`/`pandas` dependency, while a rich interpreter can
     /// still `read_csv`/`read_csv_auto` them.
+    ///
+    /// The connection has no file access (#2300), so rows are read out and written from
+    /// Rust: every column is cast to `VARCHAR` by DuckDB (same text as its CSV writer) and
+    /// NULL becomes an empty field.
     pub fn export_csv(&self, dir: &std::path::Path) -> Result<(), String> {
         for table in ["instances", "jobs", "incidents"] {
             let path = dir.join(format!("{table}.csv"));
-            let sql = format!(
-                "COPY (SELECT * FROM {table}) TO '{}' (HEADER, FORMAT CSV)",
-                path.display()
-            );
-            self.conn
-                .execute_batch(&sql)
+            let body = self
+                .table_csv(table)
                 .map_err(|e| format!("export {table}.csv: {e}"))?;
+            std::fs::write(&path, body).map_err(|e| format!("export {table}.csv: {e}"))?;
         }
         Ok(())
+    }
+
+    fn table_csv(&self, table: &str) -> Result<String, String> {
+        let mut stmt = self
+            .conn
+            .prepare(&format!("SELECT COLUMNS(*)::VARCHAR FROM {table}"))
+            .map_err(|e| e.to_string())?;
+        let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
+        let columns: Vec<String> = rows.as_ref().map(|s| s.column_names()).unwrap_or_default();
+        let mut out = String::new();
+        push_csv_line(&mut out, columns.iter().map(|c| Some(c.as_str())));
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let mut cells: Vec<Option<String>> = Vec::with_capacity(columns.len());
+            for i in 0..columns.len() {
+                let v: Option<String> = row.get(i).map_err(|e| e.to_string())?;
+                cells.push(v);
+            }
+            push_csv_line(&mut out, cells.iter().map(|c| c.as_deref()));
+        }
+        Ok(out)
     }
 
     /// Run one read-only `SELECT`/`WITH` query, capped to [`MAX_ROWS`].
@@ -362,6 +385,38 @@ incidents(instance_key, element_id, kind, reason, started_at, hour, dow,\n\
 One jobs row per executed service/user task; queue_ms is the wait in the worker pool\n\
 (the tail signal for under-provisioning). Use DuckDB SQL: quantile_cont(x, 0.99),\n\
 date_trunc, dayname(started_ts), corr(a,b), etc. Read-only: a single SELECT/WITH only.";
+
+/// Open the in-memory analysis connection with external access disabled and the
+/// configuration locked, so no SQL can read/write files, fetch URLs, or load extensions.
+fn open_sandboxed() -> Result<Connection, String> {
+    let config = duckdb::Config::default()
+        .enable_external_access(false)
+        .and_then(|c| c.enable_autoload_extension(false))
+        .map_err(|e| format!("duckdb config: {e}"))?;
+    let conn =
+        Connection::open_in_memory_with_flags(config).map_err(|e| format!("duckdb open: {e}"))?;
+    conn.execute_batch("SET lock_configuration = true")
+        .map_err(|e| format!("duckdb lock configuration: {e}"))?;
+    Ok(conn)
+}
+
+/// Append one RFC 4180 CSV record (`None` = NULL = empty field).
+fn push_csv_line<'a>(out: &mut String, cells: impl Iterator<Item = Option<&'a str>>) {
+    for (i, cell) in cells.enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let c = cell.unwrap_or("");
+        if c.contains([',', '"', '\n', '\r']) {
+            out.push('"');
+            out.push_str(&c.replace('"', "\"\""));
+            out.push('"');
+        } else {
+            out.push_str(c);
+        }
+    }
+    out.push('\n');
+}
 
 /// Validate the SQL is a single read-only statement and return it trimmed.
 fn guard_read_only(sql: &str) -> Result<String, String> {
@@ -569,5 +624,49 @@ mod tests {
             .query("SELECT kind, count(*) FROM incidents GROUP BY kind")
             .expect("query");
         assert_eq!(r.rows[0][0], "CREDIT_BUREAU_ERROR");
+    }
+
+    /// #2300: the connection itself — not just the keyword filter — refuses external
+    /// access, and the setting cannot be re-enabled. These bypass `guard_read_only`.
+    #[test]
+    fn connection_has_no_external_access_and_is_locked() {
+        let dir = std::env::temp_dir().join(format!("processos-ext-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret = dir.join("secret.csv");
+        std::fs::write(&secret, "a\n1\n").unwrap();
+        let a = Analysis::build(&[trace("1", MON_2024, 10)]).expect("build");
+        let read = format!("SELECT * FROM read_csv_auto('{}')", secret.display());
+        assert!(a
+            .conn
+            .prepare(&read)
+            .and_then(|mut s| s.query([]).map(|_| ()))
+            .is_err());
+        let write = format!("COPY jobs TO '{}'", dir.join("out.csv").display());
+        assert!(a.conn.execute_batch(&write).is_err());
+        assert!(a
+            .conn
+            .execute_batch("SET enable_external_access = true")
+            .is_err());
+        assert!(a
+            .conn
+            .execute_batch("SET lock_configuration = false")
+            .is_err());
+        // The export path still works (written from Rust), with a header + one row.
+        a.export_csv(&dir).expect("export");
+        let jobs = std::fs::read_to_string(dir.join("instances.csv")).unwrap();
+        let mut lines = jobs.lines();
+        assert!(lines.next().unwrap().starts_with("instance_key,"), "{jobs}");
+        assert_eq!(lines.count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn csv_quoting() {
+        let mut s = String::new();
+        push_csv_line(
+            &mut s,
+            [Some("a,b"), None, Some("q\"x"), Some("p")].into_iter(),
+        );
+        assert_eq!(s, "\"a,b\",,\"q\"\"x\",p\n");
     }
 }

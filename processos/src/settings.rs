@@ -570,7 +570,11 @@ impl SettingsStore {
     /// Open the store, loading + migrating the persisted file if present, else seeding a
     /// default local profile. A malformed file degrades to the seeded default.
     pub fn open() -> Self {
-        let path = settings_path();
+        Self::open_at(settings_path())
+    }
+
+    /// Open the store backed by an explicit file (tests and [`open`](Self::open)).
+    pub fn open_at(path: PathBuf) -> Self {
         let settings = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| migrate(&s))
