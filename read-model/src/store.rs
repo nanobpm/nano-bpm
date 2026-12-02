@@ -2505,11 +2505,13 @@ fn stream_archive_records(
     keys: &[i64],
     max_bytes: usize,
     hook: ArchiveHook<'_, '_>,
-) -> Result<(), PruneError> {
+) -> Result<Vec<u64>, PruneError> {
     let mut buf: Vec<String> = Vec::new();
     let mut buf_bytes = 0usize;
+    let mut digests = Vec::with_capacity(keys.len());
     for &key in keys {
         let line = archive_line_for_instance(conn, key)?;
+        digests.push(archive_line_digest(&line));
         if !buf.is_empty() && buf_bytes.saturating_add(line.len() + 1) > max_bytes {
             hook(&buf).map_err(PruneError::Archive)?;
             buf.clear();
@@ -2521,7 +2523,19 @@ fn stream_archive_records(
     if !buf.is_empty() {
         hook(&buf).map_err(PruneError::Archive)?;
     }
-    Ok(())
+    Ok(digests)
+}
+
+/// Content digest of an archived record line, used by phase 2 of
+/// [`prune_oldest_terminal`] to prove the rows it deletes are exactly the rows
+/// phase 1 archived. `DefaultHasher::new()` is fixed-keyed, so the digest is
+/// stable within the process (it is never persisted).
+#[cfg(feature = "native")]
+fn archive_line_digest(line: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    line.hash(&mut h);
+    h.finish()
 }
 
 /// A decoded archived-instance record (#1781), whatever format wrote it.
@@ -2685,9 +2699,10 @@ fn prune_oldest_terminal(
     };
     // Phase 1 — archive, WITHOUT the write lock (#1781): the archive's gzip +
     // fsync I/O must never stall the projection. A read transaction gives a
-    // consistent snapshot of the batch; terminal instances are immutable, so
-    // what is archived here is exactly what phase 2 deletes.
-    let keys: Vec<i64> = {
+    // consistent snapshot of the batch. Terminal instances are NOT immutable
+    // (e.g. `SetVariables` still projects onto them), so phase 1 also records a
+    // digest of each archived record for phase 2 to revalidate.
+    let (keys, digests): (Vec<i64>, Vec<u64>) = {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
         let keys = {
             let mut stmt = tx.prepare(&select)?;
@@ -2697,12 +2712,14 @@ fn prune_oldest_terminal(
         if keys.is_empty() {
             return Ok(EvictionSummary::default());
         }
-        stream_archive_records(&tx, &keys, archive_max_bytes, hook)?;
-        keys
+        let digests = stream_archive_records(&tx, &keys, archive_max_bytes, hook)?;
+        (keys, digests)
     };
-    // Phase 2 — delete under the write lock, only keys still present and
-    // terminal. A key another path evicted meanwhile is simply skipped (the
-    // archive may then hold a duplicate, which consumers dedupe; never a loss).
+    // Phase 2 — delete under the write lock, only keys still present, terminal
+    // AND whose current record is byte-identical to what phase 1 archived. A key
+    // evicted meanwhile is skipped (the archive may then hold a duplicate, which
+    // consumers dedupe); a key updated during archive I/O is kept for the next
+    // sweep, which archives its new state — never a delete of unarchived data.
     let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
     let tx = conn.transaction()?;
     tx.execute_batch(
@@ -2715,8 +2732,10 @@ fn prune_oldest_terminal(
              WHERE key = ?1 AND {}",
             terminal_state_predicate("state")
         ))?;
-        for k in &keys {
-            ins.execute(params![k])?;
+        for (k, digest) in keys.iter().zip(&digests) {
+            if archive_line_digest(&archive_line_for_instance(&tx, *k)?) == *digest {
+                ins.execute(params![k])?;
+            }
         }
     }
     let summary = evict_marked_instances(&tx)?;
@@ -13026,6 +13045,71 @@ mod definition_xml_tests {
         }
         assert_eq!(lock_free_during_hook, Some(true));
         assert!(store.process_instance(1).is_none());
+    }
+
+    #[test]
+    fn an_update_projected_during_archive_io_is_not_deleted_unarchived() {
+        // #1781: terminal instances still accept `SetVariables`; an update that
+        // lands between phase 1 (archive) and phase 2 (delete) must not be
+        // deleted, since the archive holds only the earlier snapshot.
+        let path = std::env::temp_dir().join(format!(
+            "rm-1781-race-{}-{:?}.sqlite",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = ReadStore::open(Some(&path)).unwrap();
+        seed_terminal_with_children(&store, 1);
+        let mut archived = Vec::new();
+        {
+            let writer = rusqlite::Connection::open(&path).unwrap();
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                writer
+                    .execute(
+                        "UPDATE variables SET value = '\"o-updated\"' WHERE instance_key = 1",
+                        [],
+                    )
+                    .unwrap();
+                Ok(())
+            };
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            let s = super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+            assert_eq!(s.count, 0, "changed record must not be deleted");
+        }
+        assert!(store.process_instance(1).is_some());
+        assert!(!archived[0].contains("o-updated"));
+        // The next sweep archives the new state, then deletes it.
+        let mut second = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                second.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            let s = super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+            assert_eq!(s.count, 1);
+        }
+        assert!(second[0].contains("o-updated"));
+        assert!(store.process_instance(1).is_none());
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
     }
 
     /// A format-1 record exactly as the first archive-writing build emitted it.
