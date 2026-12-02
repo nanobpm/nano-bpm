@@ -260,7 +260,7 @@ impl Engine {
     }
 
     /// Whether lenient completion is in effect: the replicated
-    /// [`State::lenient_completion`] (set by [`Command::SetLenientCompletion`])
+    /// [`State::lenient_completion`] (set by [`crate::Command::SetLenientCompletion`])
     /// OR the pre-cutover legacy host flag (see
     /// [`Self::set_legacy_lenient_completion`]).
     pub fn lenient_completion(&self) -> bool {

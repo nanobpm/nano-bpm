@@ -429,8 +429,8 @@ impl Engine {
     /// Records that a compensation handler (already emitted its own
     /// `ElementCompleted` by the caller) finished, and — when it was the throw
     /// event's last outstanding handler — completes the compensation throw event
-    /// and routes its token onward. Shared by the inline ([`complete`]) and
-    /// deferred ([`finalize_compensation_handler`]) completion paths.
+    /// and routes its token onward. Shared by the inline ([`Engine::complete`]) and
+    /// deferred ([`Engine::finalize_compensation_handler`]) completion paths.
     /// `handler_eik` binds the completion to the exact handler instance (#897),
     /// so the reducer retires that instance's outstanding entry — never another
     /// handler's that merely shares the element id.

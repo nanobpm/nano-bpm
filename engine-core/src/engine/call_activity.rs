@@ -435,8 +435,8 @@ impl Engine {
     }
 
     /// Shared child-process spawn for a call activity, whether it is reached on
-    /// an ordinary sequence flow ([`spawn_call_activity_child`]) or as an ad-hoc
-    /// tool ([`activate_adhoc_tool`], issue #1159). Resolves the callee id (a
+    /// an ordinary sequence flow ([`Engine::spawn_call_activity_child`]) or as an ad-hoc
+    /// tool ([`Engine::activate_adhoc_tool`], issue #1159). Resolves the callee id (a
     /// literal or a FEEL `=` expression, evaluated against `eval_view`), guards
     /// runaway recursion, resolves the called definition, and — on success —
     /// creates the child process instance seeded with the caller-prepared

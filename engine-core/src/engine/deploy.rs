@@ -65,7 +65,7 @@ impl Engine {
     }
 
     /// Registers one deployment bundle under a single shared deployment key
-    /// (see [`Command::DeployBundle`]). Processes are preflighted (and may be
+    /// (see [`crate::Command::DeployBundle`]). Processes are preflighted (and may be
     /// rejected) before anything is emitted, so the bundle stays atomic; the
     /// other kinds cannot fail.
     pub(super) fn deploy_bundle(

@@ -5949,7 +5949,7 @@ impl Engine {
     }
 
     /// The processor: decides the events and follow-up work for one lifecycle
-    /// step. Reads state, mints keys, but never mutates [`State`]. `pending` is
+    /// step. Reads state, mints keys, but never mutates [`crate::state::State`]. `pending` is
     /// the rest of the step queue: the flows taken but not yet activated, which
     /// an inclusive join's readiness guard counts as live paths.
     pub(super) fn process_step(

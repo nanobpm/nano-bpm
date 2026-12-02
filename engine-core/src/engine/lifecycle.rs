@@ -635,7 +635,7 @@ impl Engine {
     /// the element's own behaviour. Seeds any ad-hoc `outputCollection`, applies
     /// the input `zeebe:ioMapping`s LOCAL to the element's own scope, runs the
     /// `start` execution-listener gate, then (listener-free) runs
-    /// [`run_activation_body`]. Split out of [`activate`] so a resolved
+    /// [`Engine::run_activation_body`]. Split out of [`Engine::activate`] so a resolved
     /// input-mapping incident can re-drive it ([`Step::RetryActivation`]) to
     /// re-apply the now-fixed mappings and re-enact the behaviour without
     /// re-emitting `ElementActivating`/`ElementActivated` or re-registering the
@@ -655,7 +655,7 @@ impl Engine {
         self.activate_body_in(instance_key, element_id, element_instance_key, scope, scope)
     }
 
-    /// [`activate_body`] evaluating against the variable view of `view_scope`
+    /// [`Engine::activate_body`] evaluating against the variable view of `view_scope`
     /// (the enclosing `scope` normally; the element's own seeded scope for a
     /// [`Step::ResumeSeededActivation`]).
     pub(super) fn activate_body_in(
@@ -713,7 +713,7 @@ impl Engine {
         }
     }
 
-    /// [`activate_body_in`] against an explicit variable view. `view_scope` is
+    /// [`Engine::activate_body_in`] against an explicit variable view. `view_scope` is
     /// the scope that view was built from (the mapping's evaluation scope): it
     /// decides which bindings shadow a trusted cluster-variable root for
     /// secret-reference provenance — only bindings on `view_scope`'s own
@@ -933,7 +933,7 @@ impl Engine {
     /// Runs an element's own activation behaviour — everything after
     /// `ElementActivated`: create the service/agent/user-task job, route the
     /// gateway, open the sub-process/ad-hoc scope, arm boundary events, or
-    /// schedule an immediate `Complete`. Split out of [`activate`] so it can be
+    /// schedule an immediate `Complete`. Split out of [`Engine::activate`] so it can be
     /// deferred until the element's `start` execution-listener chain drains
     /// (ADR 0037). Listener-free elements call it inline with the same key/event
     /// ordering, so their journal is unchanged.
@@ -2078,7 +2078,7 @@ impl Engine {
     /// Emits the deferred completion of an element whose `end` execution-listener
     /// chain has drained (ADR 0037): `ElementCompleted` followed by taking every
     /// outgoing flow. The completing-time work (boundary disarm, result merge,
-    /// output mappings) already ran in [`complete`]; this is only the tail that
+    /// output mappings) already ran in [`Engine::complete`]; this is only the tail that
     /// was parked behind the listener chain.
     pub(super) fn finalize_completion(
         &mut self,
@@ -2305,8 +2305,8 @@ impl Engine {
     ///
     /// Returns events without emitting them so it composes inside the decide-only
     /// `process_step` result, reusing the same teardown primitives as the
-    /// error-boundary / cancel paths ([`scope_teardown_events`],
-    /// [`discard_instance_events`]).
+    /// error-boundary / cancel paths ([`Engine::scope_teardown_events`],
+    /// [`Engine::discard_instance_events`]).
     pub(super) fn complete_terminate_end(
         &mut self,
         instance_key: Key,
@@ -2490,8 +2490,8 @@ impl Engine {
 
     /// The COMPLETED tail of a terminate end event (#985): records the terminate
     /// end's own `ElementCompleted`, then kills every other token in its scope
-    /// and completes that scope (see [`complete_terminate_end`]). Runs inline for
-    /// a listener-free terminate end, or from [`finalize_end_transition`] once
+    /// and completes that scope (see [`Engine::complete_terminate_end`]). Runs inline for
+    /// a listener-free terminate end, or from [`Engine::finalize_end_transition`] once
     /// its `end` execution-listener chain has drained — the element then already
     /// rests in COMPLETING, so this emits no second `ElementCompleting`.
     pub(super) fn finalize_terminate_end(
@@ -3622,7 +3622,7 @@ impl Engine {
     /// Immediately discards every token of `instance_key` (its in-play jobs,
     /// armed timers, open subscriptions and user tasks) and terminates it. This
     /// is the forced-cancel path used to cascade a parent cancellation to a
-    /// call-activity child — unlike [`Command::CancelInstance`] it never defers on
+    /// call-activity child — unlike [`crate::Command::CancelInstance`] it never defers on
     /// user-task `canceling` listeners (a cascade cancel is not interruptible).
     pub(super) fn discard_and_terminate_instance(
         &mut self,
@@ -3639,7 +3639,7 @@ impl Engine {
     /// conditional subscription and created user task on the instance, followed
     /// by `ProcessInstanceTerminated` (whose reducer clears the remaining active
     /// tokens and scopes). Returns the events (does not emit) so it composes
-    /// inside an emit-driven command tail ([`discard_and_terminate_instance`]).
+    /// inside an emit-driven command tail ([`Engine::discard_and_terminate_instance`]).
     pub(super) fn discard_instance_events(&self, instance_key: Key) -> Vec<Event> {
         self.discard_instance_events_with(instance_key, None)
     }
@@ -3660,10 +3660,10 @@ impl Engine {
     /// activated/failed jobs, armed timers, open message/signal/conditional
     /// subscriptions and created user tasks — **without** the terminal instance
     /// record. The caller appends the terminal event: `ProcessInstanceTerminated`
-    /// for a cancel/cascade teardown ([`discard_instance_events`]), or
+    /// for a cancel/cascade teardown ([`Engine::discard_instance_events`]), or
     /// `ProcessInstanceCompleted` for a top-level terminate end event (Zeebe
     /// parity: the terminate end kills every inner token yet the process instance
-    /// itself ends COMPLETED — see [`complete_terminate_end`]). Returns the events
+    /// itself ends COMPLETED — see [`Engine::complete_terminate_end`]). Returns the events
     /// (does not emit) so it composes inside a decide-only `process_step` result.
     pub(super) fn discard_instance_token_events(&self, instance_key: Key) -> Vec<Event> {
         self.discard_instance_token_events_with(instance_key, None)

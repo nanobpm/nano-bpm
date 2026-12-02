@@ -67,14 +67,14 @@ impl Engine {
     /// Runs a multi-instance body's activation body: applies the activity's own
     /// input mappings (local to the body scope), evaluates the input collection,
     /// emits `MultiInstanceActivated`, gates on the body's `start` listeners, and
-    /// fans out the children. Split out of [`activate_multi_instance_body`] so a
+    /// fans out the children. Split out of [`Engine::activate_multi_instance_body`] so a
     /// resolved body input-mapping incident can re-drive it
     /// ([`Step::RetryMiBodyActivation`]) without re-emitting the body's
     /// `ElementActivating`/`ElementActivated`/`VariableScopeCreated`.
     ///
     /// The body evaluates the activity's mappings only to feed the input
     /// collection; the mappings are authoritatively applied — and their eval
-    /// failures raised as incidents — per child in [`activate_mi_child`], where
+    /// failures raised as incidents — per child in [`Engine::activate_mi_child`], where
     /// `inputElement`/`loopCounter` are bound. A body-level mapping that fails
     /// **because** it references those not-yet-bound per-child bindings is
     /// *tolerated* (skipped); a mapping that fails for any other reason is a
@@ -333,9 +333,9 @@ impl Engine {
     /// Fans out a multi-instance body's children (or completes an empty body),
     /// re-derived from the body record: an empty loop completes the body, a
     /// sequential loop starts its first child, a parallel loop starts one child
-    /// per item. Split out of [`activate_multi_instance_body`] so the fan-out can
+    /// per item. Split out of [`Engine::activate_multi_instance_body`] so the fan-out can
     /// be deferred behind the body's `start` execution-listener chain (ADR 0037)
-    /// and resumed from [`advance_listener`] once it drains.
+    /// and resumed from [`Engine::advance_listener`] once it drains.
     pub(super) fn spawn_multi_instance_children(
         &self,
         instance_key: Key,
@@ -580,10 +580,10 @@ impl Engine {
     /// is a JOB_WORKER ad-hoc container), an embedded-sub-process child opens its
     /// scope and activates its inner start event, a call-activity child spawns its
     /// own child process instance, any other kind passes straight through to
-    /// completion. Shared by the first activation ([`activate_mi_child`]) and the
-    /// incident re-drive ([`retry_mi_child_activation`]) so both enact identical
+    /// completion. Shared by the first activation ([`Engine::activate_mi_child`]) and the
+    /// incident re-drive ([`Engine::retry_mi_child_activation`]) so both enact identical
     /// behaviour. Boundary events on the multi-instance activity are armed on the
-    /// body, not here (see [`run_mi_body_activation`]).
+    /// body, not here (see [`Engine::run_mi_body_activation`]).
     ///
     /// Any expression failure (job properties, the ad-hoc active-elements
     /// collection) discards the planned events, rewinds their keys and raises

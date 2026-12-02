@@ -237,7 +237,7 @@ impl Engine {
     /// caller appends it, having already emitted `ElementCompleting` and its
     /// completing-time work (output mappings, result merge, boundary disarm), and
     /// then defers `ElementCompleted` + its structural downstream to the matching
-    /// `finalize_*` (dispatched by [`finalize_end_transition`] once the chain
+    /// `finalize_*` (dispatched by [`Engine::finalize_end_transition`] once the chain
     /// drains). Returns `None` when the element has no end listeners, so the
     /// caller completes inline and its journal stays byte-identical.
     ///
@@ -277,9 +277,9 @@ impl Engine {
     /// COMPLETING with its scope resident, so each finalizer re-derives its
     /// structural tail (`ElementCompleted` + the site's own downstream) from the
     /// current state — no captured context, replay-safe, exactly like the `start`
-    /// side re-derives [`run_activation_body`]. Ordinary elements (service/user/
+    /// side re-derives [`Engine::run_activation_body`]. Ordinary elements (service/user/
     /// script/business-rule tasks, pass-through events) fall through to
-    /// [`finalize_completion`].
+    /// [`Engine::finalize_completion`].
     pub(super) fn finalize_end_transition(
         &mut self,
         instance_key: Key,
@@ -334,8 +334,8 @@ impl Engine {
     /// listener `index` completed (ADR 0037). If another listener remains in the chain, its job is
     /// created; otherwise the chain has drained and the deferred lifecycle
     /// transition runs — a `Start` chain enacts the element's activation
-    /// behaviour ([`run_activation_body`]), an `End` chain emits the deferred
-    /// completion ([`finalize_completion`]).
+    /// behaviour ([`Engine::run_activation_body`]), an `End` chain emits the deferred
+    /// completion ([`Engine::finalize_completion`]).
     pub(super) fn advance_listener(
         &mut self,
         instance_key: Key,

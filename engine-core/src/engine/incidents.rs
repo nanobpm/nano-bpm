@@ -92,7 +92,7 @@ impl Engine {
         }
     }
 
-    /// Process a [`Command::QuarantineOffheapOrphan`] (#1384): raise a durable,
+    /// Process a [`crate::Command::QuarantineOffheapOrphan`] (#1384): raise a durable,
     /// replicated [`state::IncidentKind::VariablesLost`] incident on an instance
     /// whose off-heap variable payload the host's storage layer found definitively
     /// absent (a readable store with no row). The incident parks on the instance
@@ -177,7 +177,7 @@ impl Engine {
     ///
     /// The quarantine idempotency guard must be **replica-identical** (#1574
     /// review), so it reads the replicated dedup tombstone
-    /// ([`State::variables_lost_quarantined`]) first: that set is recorded by the
+    /// ([`crate::state::State::variables_lost_quarantined`]) first: that set is recorded by the
     /// quarantine's own event and is independent of instance residency and
     /// terminal eviction, whereas the `VariablesLost` *incident record* leaves
     /// hot state when its instance cold-spills and is dropped on eviction — a
@@ -202,7 +202,7 @@ impl Engine {
     }
 
     /// Resolves, from THIS (proposing leader's) state, the stamp a replicated
-    /// [`Command::QuarantineOffheapOrphan`] carries (#1447) — every replica then
+    /// [`crate::Command::QuarantineOffheapOrphan`] carries (#1447) — every replica then
     /// applies the identical incident. `None` means nothing should be proposed:
     /// the leader already holds an active `VariablesLost` incident for the
     /// instance, or holds it resident in a terminal state (the loss no longer
@@ -256,7 +256,7 @@ impl Engine {
         })
     }
 
-    /// Process a [`Command::QuarantineColdOrphan`] (#1481): record a durable
+    /// Process a [`crate::Command::QuarantineColdOrphan`] (#1481): record a durable
     /// `VariablesLost` incident for a cold (non-resident) instance whose cold row
     /// is definitively lost. A resident instance defers to
     /// [`process_quarantine_offheap_orphan`](Self::process_quarantine_offheap_orphan).
@@ -288,7 +288,7 @@ impl Engine {
     /// `ProcessInstanceCompleted` — whose reducer, unlike `ProcessInstanceTerminated`,
     /// deliberately leaves incident records untouched — so the terminate end must
     /// close its own open incidents. The caller emits these **after** the token
-    /// cancellations ([`discard_instance_token_events`]) so a failed job's
+    /// cancellations ([`Engine::discard_instance_token_events`]) so a failed job's
     /// `JobCanceled` precedes its `IncidentResolved`; the reducer's job-resurrection
     /// guard then leaves the cancelled job terminal. Returns the events (does not
     /// emit) so it composes inside a decide-only `process_step` result.

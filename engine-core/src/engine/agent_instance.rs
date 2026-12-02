@@ -27,7 +27,7 @@ impl Engine {
     /// The authoritative ownership tuple `(element_id, process_instance_key)` of
     /// the agent instance identified by `agent_instance_key`, or `None` when no
     /// such instance is live. The 8.10 `PATCH /agent-instances/{key}` REST
-    /// request carries neither field, yet [`Command::UpdateAgentInstance`]
+    /// request carries neither field, yet [`crate::Command::UpdateAgentInstance`]
     /// asserts them for its ownership guard; the gateway resolves them here — on
     /// the engine thread, against the primary state — so the update is never
     /// built from an eventually-consistent read-model row.
@@ -559,7 +559,7 @@ impl Engine {
         self.transition_pending_agent_history(agent_instance_key, false)
     }
 
-    /// Shared body of [`Self::commit_agent_history`] / [`Self::discard_agent_history`]:
+    /// Shared body of `commit_agent_history` (test-only) / [`Self::discard_agent_history`]:
     /// collect the currently-PENDING turn keys and emit the single lifecycle
     /// event (`commit` selects COMMITTED vs DISCARDED). Only PENDING turns are
     /// named, so committed/discarded turns stay immutable.
