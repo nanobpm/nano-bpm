@@ -28,6 +28,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use openraft::BasicNode;
@@ -286,6 +287,11 @@ pub struct PartitionNetwork {
     /// Shared with the owning [`RaftPartition`](crate::raft::RaftPartition) so the
     /// hand-off catch-up loop can observe snapshot-transfer byte progress.
     snapshot_progress: Arc<SnapshotSendProgress>,
+    /// Outbound gate shared with the owning member: while `false` every RPC
+    /// this member would send parks before touching the transport, so it
+    /// cannot replicate (#2241: a legacy partition-0 owner
+    /// must not ship its legacy log before compacting it).
+    outbound_open: Arc<AtomicBool>,
 }
 
 impl PartitionNetwork {
@@ -294,10 +300,26 @@ impl PartitionNetwork {
         partition: u64,
         snapshot_progress: Arc<SnapshotSendProgress>,
     ) -> Self {
+        Self::with_outbound_gate(
+            transport,
+            partition,
+            snapshot_progress,
+            Arc::new(AtomicBool::new(true)),
+        )
+    }
+
+    /// [`new`](Self::new) with an explicit outbound gate (see `outbound_open`).
+    pub fn with_outbound_gate(
+        transport: Arc<dyn RaftTransport>,
+        partition: u64,
+        snapshot_progress: Arc<SnapshotSendProgress>,
+        outbound_open: Arc<AtomicBool>,
+    ) -> Self {
         Self {
             transport,
             partition,
             snapshot_progress,
+            outbound_open,
         }
     }
 }
@@ -311,6 +333,7 @@ impl RaftNetworkFactory<RaftConfig> for PartitionNetwork {
             partition: self.partition,
             target,
             snapshot_progress: self.snapshot_progress.clone(),
+            outbound_open: self.outbound_open.clone(),
         }
     }
 }
@@ -321,9 +344,24 @@ pub struct PartitionConnection {
     partition: u64,
     target: NodeId,
     snapshot_progress: Arc<SnapshotSendProgress>,
+    outbound_open: Arc<AtomicBool>,
 }
 
 impl PartitionConnection {
+    /// Sends one RPC — the single choke point every RPC kind goes through.
+    /// While the outbound gate is held the RPC PARKS here (nothing reaches the
+    /// transport) until released or openraft's per-RPC timeout cancels it.
+    /// Parking, not failing: an `Unreachable` error puts openraft's
+    /// replication stream into backoff, which drops the data events queued
+    /// meanwhile and can leave the target's in-flight replication stuck, so
+    /// the released member would never resume shipping to it.
+    async fn send(&self, req: RaftRpcRequest) -> Result<RaftRpcResponse, TransportError> {
+        while !self.outbound_open.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        self.transport.send(self.target, self.partition, req).await
+    }
+
     /// Maps a transport failure to a retryable openraft [`Unreachable`] error.
     fn unreachable<E: std::error::Error + 'static>(
         &self,
@@ -352,12 +390,7 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
         let resp = self
-            .transport
-            .send(
-                self.target,
-                self.partition,
-                RaftRpcRequest::AppendEntries(req),
-            )
+            .send(RaftRpcRequest::AppendEntries(req))
             .await
             .map_err(|e| self.unreachable(e))?;
         match resp {
@@ -372,8 +405,7 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
         _option: RPCOption,
     ) -> Result<VoteResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
         let resp = self
-            .transport
-            .send(self.target, self.partition, RaftRpcRequest::Vote(req))
+            .send(RaftRpcRequest::Vote(req))
             .await
             .map_err(|e| self.unreachable(e))?;
         match resp {
@@ -392,12 +424,7 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
     > {
         let chunk_len = req.data.len();
         let resp = self
-            .transport
-            .send(
-                self.target,
-                self.partition,
-                RaftRpcRequest::InstallSnapshot(req),
-            )
+            .send(RaftRpcRequest::InstallSnapshot(req))
             .await
             .map_err(|e| self.unreachable(e))?;
         match resp {

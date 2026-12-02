@@ -1196,6 +1196,23 @@ fn read_snapshot_ptr(dir: &Path) -> Option<StoredSnapshot> {
     })
 }
 
+/// The single source of truth for where a durable partition keeps its
+/// snapshots relative to its log dir (#2241: a probe that guessed the layout
+/// read the wrong directory).
+fn snapshot_dir_of(log_dir: &Path) -> std::path::PathBuf {
+    log_dir.join("snapshots")
+}
+
+/// The log index the durable snapshot of the partition whose LOG dir is
+/// `log_dir` covers (read from its `snapshots/` subdirectory, the layout
+/// `bootstrap_member` uses), iff its pointer parses AND the `.bin` body it
+/// names is physically present (`None` otherwise). Used by the #2241 upgrade
+/// repair to verify a legacy owner's compaction really left a snapshot behind
+/// before stamping the partition-0 marker.
+pub fn durable_snapshot_index(log_dir: &Path) -> Option<u64> {
+    read_snapshot_ptr(&snapshot_dir_of(log_dir)).and_then(|s| s.meta.last_log_id.map(|id| id.index))
+}
+
 /// Whether hosting `log_dir`'s durable on-disk log would hit a **purge-hole** —
 /// the case where a node that was down longer than the leader's log-retention
 /// window rejoins with a committed index beyond what its local snapshot covers,
@@ -1231,7 +1248,7 @@ pub fn durable_log_has_purge_hole(log_dir: &Path) -> bool {
     };
     // The snapshot `apply` will restore covers `[.., last_applied]`.
     let last_applied =
-        read_snapshot_ptr(&log_dir.join("snapshots")).and_then(|s| s.meta.last_log_id);
+        read_snapshot_ptr(&snapshot_dir_of(log_dir)).and_then(|s| s.meta.last_log_id);
     // Snapshot already at/after the commit point ⇒ boot reapply is a no-op ⇒ no hole.
     if last_applied
         .map(|a| a.index >= committed.index)
@@ -1447,6 +1464,9 @@ pub struct PartitionStateMachine {
     /// (one partition can receive successive snapshots over its lifetime).
     recv_idx: AtomicU64,
     current_snapshot: Mutex<Option<StoredSnapshot>>,
+    /// Bumped each time a locally BUILT snapshot is published as current
+    /// (#2241, read by `RaftPartition::compact_to_applied`).
+    published_builds: Arc<AtomicU64>,
     /// Snapshot files a build or install is still writing / promoting and has
     /// not yet published (#1488). [`reap_superseded_snapshots`] never removes a
     /// path in this set, so an install's prompt reap cannot delete the file a
@@ -1591,6 +1611,7 @@ impl PartitionStateMachine {
             snapshot_idx: AtomicU64::new(0),
             recv_idx: AtomicU64::new(0),
             current_snapshot: Mutex::new(restored),
+            published_builds: Arc::default(),
             in_flight_snapshots: Arc::default(),
             marker: divergence_marker_path(
                 journal_durable_dir.as_deref(),
@@ -2574,6 +2595,7 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         if let Some(previous) = previous.filter(|p| p.path != path) {
             let _ = std::fs::remove_file(&previous.path);
         }
+        self.sm.published_builds.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
         if let Some((reached, release)) = self.test_publish_barrier.take() {
             reached.wait().await;
@@ -4241,6 +4263,9 @@ enum BootGate {
     /// verified the marker and fenced the engine; the member boots
     /// recovery-only and accepts nothing but the leader's snapshot.
     RecoveryOnly,
+    /// As [`RefuseDiverged`](Self::RefuseDiverged), with outbound replication
+    /// held until released (#2241, [`RaftPartition::bootstrap_member_held`]).
+    RefuseDivergedHeld,
 }
 
 /// A Raft-managed partition: the openraft instance plus handles to its stores.
@@ -4287,6 +4312,14 @@ pub struct RaftPartition {
     /// Shared with the state machine: whether this member is still a
     /// recovery-only receiver waiting for the leader's snapshot (#1701).
     recovering: Arc<AtomicBool>,
+    /// Outbound replication gate shared with this member's
+    /// [`PartitionNetwork`] (#2241): while `false` the member sends no RPC.
+    outbound_open: Arc<AtomicBool>,
+    /// Count of snapshots this member's state machine BUILT and published as
+    /// current (#2241): lets [`compact_to_applied`](Self::compact_to_applied)
+    /// wait for a fresh capture, not just a snapshot index an older (possibly
+    /// stale) snapshot already covers.
+    published_builds: Arc<AtomicU64>,
 }
 
 impl RaftPartition {
@@ -4337,8 +4370,14 @@ impl RaftPartition {
         let recovering_flag = state_machine.recovering.clone();
         let snapshot_progress = Arc::new(SnapshotSendProgress::default());
         let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
-        let network =
-            PartitionNetwork::new(transport.clone(), partition_id, snapshot_progress.clone());
+        let outbound_open = Arc::new(AtomicBool::new(true));
+        let published_builds = state_machine.published_builds.clone();
+        let network = PartitionNetwork::with_outbound_gate(
+            transport.clone(),
+            partition_id,
+            snapshot_progress.clone(),
+            outbound_open.clone(),
+        );
         let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
 
         let mut members = BTreeMap::new();
@@ -4364,6 +4403,8 @@ impl RaftPartition {
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             recovering: recovering_flag,
+            outbound_open,
+            published_builds,
         })
     }
 
@@ -4381,7 +4422,7 @@ impl RaftPartition {
         log_dir: impl AsRef<std::path::Path>,
     ) -> anyhow::Result<Self> {
         let log_dir = log_dir.as_ref().to_path_buf();
-        let snapshot_dir = log_dir.join("snapshots");
+        let snapshot_dir = snapshot_dir_of(&log_dir);
         let journal_durable_dir = journal_durable_dir(&engine).await;
         // The divergence gate runs BEFORE the fallible log-store open and
         // state-machine construction below: a setup failure must not abort the
@@ -4417,8 +4458,14 @@ impl RaftPartition {
         state_machine.restore_newest_boot_state().await?;
         let snapshot_progress = Arc::new(SnapshotSendProgress::default());
         let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
-        let network =
-            PartitionNetwork::new(transport.clone(), partition_id, snapshot_progress.clone());
+        let outbound_open = Arc::new(AtomicBool::new(true));
+        let published_builds = state_machine.published_builds.clone();
+        let network = PartitionNetwork::with_outbound_gate(
+            transport.clone(),
+            partition_id,
+            snapshot_progress.clone(),
+            outbound_open.clone(),
+        );
         let raft = openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
 
         // A fresh log needs the one-shot membership bootstrap; a recovered log
@@ -4448,6 +4495,8 @@ impl RaftPartition {
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             recovering: recovering_flag,
+            outbound_open,
+            published_builds,
         })
     }
 
@@ -4486,6 +4535,57 @@ impl RaftPartition {
         .await
     }
 
+    /// [`bootstrap_member`](Self::bootstrap_member) with outbound replication
+    /// HELD (#2241): the member runs (re-applies its log, can be snapshotted
+    /// and purged) but sends no RPC to any peer until
+    /// [`release_outbound`](Self::release_outbound). Used for a legacy
+    /// partition-0 owner, whose restored leader would otherwise start shipping
+    /// its legacy log to a resyncing replica before it is compacted.
+    pub async fn bootstrap_member_held(
+        node_id: NodeId,
+        partition_id: u64,
+        engine: DeepthiHandle,
+        transport: Arc<dyn RaftTransport>,
+        log_dir: Option<std::path::PathBuf>,
+        evict_eligible: bool,
+    ) -> anyhow::Result<Self> {
+        Self::bootstrap_member_inner(
+            node_id,
+            partition_id,
+            engine,
+            transport,
+            log_dir,
+            evict_eligible,
+            BootGate::RefuseDivergedHeld,
+        )
+        .await
+    }
+
+    /// Opens a member booted by
+    /// [`bootstrap_member_held`](Self::bootstrap_member_held) for replication.
+    ///
+    /// Replication streams that ran while held may be wedged on RPCs that
+    /// failed or timed out across the compaction's log purge, so a leader
+    /// re-runs its election: a new term rebuilds every replication stream
+    /// from scratch, and a target behind the purged prefix is then sent the
+    /// snapshot. A non-leader has no streams to reset.
+    pub async fn release_outbound(&self) -> Result<(), String> {
+        let was_held = !self.outbound_open.swap(true, Ordering::SeqCst);
+        if was_held && self.raft.metrics().borrow().current_leader == Some(self.node_id) {
+            self.raft
+                .trigger()
+                .elect()
+                .await
+                .map_err(|e| format!("re-elect after release: {e}"))?;
+        }
+        Ok(())
+    }
+
+    /// Whether this member may currently send RPCs to its peers.
+    pub fn outbound_released(&self) -> bool {
+        self.outbound_open.load(Ordering::SeqCst)
+    }
+
     /// The single construction body behind [`bootstrap_member`],
     /// [`bootstrap_fresh_receiver`] and [`bootstrap_recovery_receiver`]: `gate`
     /// selects whether a divergence-marked partition is refused (every normal
@@ -4499,12 +4599,13 @@ impl RaftPartition {
         evict_eligible: bool,
         gate: BootGate,
     ) -> anyhow::Result<Self> {
+        let outbound_held = gate == BootGate::RefuseDivergedHeld;
         let journal_durable_dir = journal_durable_dir(&engine).await;
         // Anchor snapshots next to the durable log when there is one, else a temp
         // dir for the volatile (in-memory-log) deployments.
         let volatile_snap = log_dir.is_none();
         let snapshot_dir = match log_dir.as_ref() {
-            Some(dir) => dir.join("snapshots"),
+            Some(dir) => snapshot_dir_of(dir),
             None => PartitionStateMachine::temp_snapshot_dir(partition_id),
         };
         // Live current-leader signal the state machine's terminal-eviction gate
@@ -4518,7 +4619,7 @@ impl RaftPartition {
         // before a known-diverged journal is fenced (#1691). A recovery-only
         // boot (#1701) was gated (marker present, engine fenced) by its caller.
         let recovering = match gate {
-            BootGate::RefuseDiverged => {
+            BootGate::RefuseDiverged | BootGate::RefuseDivergedHeld => {
                 refuse_diverged_boot_before_setup(
                     &engine,
                     journal_durable_dir.as_deref(),
@@ -4572,8 +4673,14 @@ impl RaftPartition {
             state_machine.restore_from_current_snapshot().await?;
         }
         let snapshot_progress = Arc::new(SnapshotSendProgress::default());
-        let network =
-            PartitionNetwork::new(transport.clone(), partition_id, snapshot_progress.clone());
+        let outbound_open = Arc::new(AtomicBool::new(!outbound_held));
+        let published_builds = state_machine.published_builds.clone();
+        let network = PartitionNetwork::with_outbound_gate(
+            transport.clone(),
+            partition_id,
+            snapshot_progress.clone(),
+            outbound_open.clone(),
+        );
         // One `Raft` handle, two possible log stores. The handle erases the log
         // storage type, so both arms yield the same `RaftPartition`; building the
         // `Raft` inside each arm avoids needing a common concrete store type. The
@@ -4627,6 +4734,8 @@ impl RaftPartition {
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             recovering: recovering_flag,
+            outbound_open,
+            published_builds,
         })
     }
 
@@ -5158,6 +5267,91 @@ impl RaftPartition {
         let metrics = self.raft.metrics();
         let m = metrics.borrow();
         m.membership_config.membership().get_joint_config().len() > 1
+    }
+
+    /// Snapshots this member at its current applied index and purges its log up
+    /// to that snapshot, waiting (bounded by `timeout_ms`) for both. Afterwards
+    /// a replica that lacks any entry at or below the returned index can only
+    /// catch up by installing the snapshot, never by AppendEntries replay
+    /// (#2241: a legacy partition-0 log lacks pre-#2229 deployments, so
+    /// replaying it would rebuild a replica without them).
+    pub async fn compact_to_applied(&self, timeout_ms: u64) -> Result<u64, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        // A restarted durable member re-applies its persisted log asynchronously
+        // after `bootstrap_member`, so `last_applied` may still trail it (even be
+        // 0). Wait for it to cover the whole local log: snapshotting early would
+        // leave a replayable legacy prefix behind while the caller stamps the
+        // member as compacted (fail-open). The metrics watch is only populated
+        // once the core has loaded its log state; a round-trip through the core
+        // (which flushes metrics at the top of every loop, after startup)
+        // guarantees the committed index read below reflects the persisted log.
+        //
+        // The target is the COMMITTED index, not `last_log_index`: a durable
+        // multi-voter log can retain an uncommitted suffix that startup replay
+        // never applies, and with this member's outbound RPCs held it cannot
+        // commit, so waiting for `last_log_index` would time out and retire the
+        // owner on every boot. Entries past the snapshot are applied on top of
+        // it, so a replica that installs the snapshot never replays the legacy
+        // prefix that lacked deployments.
+        let committed = self
+            .raft
+            .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0))
+            .await
+            .map_err(|e| format!("read raft state: {e}"))?;
+        let mut applied = self.compaction_indices().0;
+        loop {
+            if applied >= committed {
+                break;
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "applied index {applied} did not reach the committed index {committed} in \
+                     time"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            applied = self.compaction_indices().0;
+        }
+        if applied == 0 {
+            return Ok(0);
+        }
+        // Wait for a FRESH build to be published, not merely for the snapshot
+        // index to reach `applied`: an existing snapshot can already sit at
+        // `applied` yet lack state that never advanced the Raft index (legacy
+        // pre-#2229 deployments), and `trigger().snapshot()` only queues the
+        // build. Purging before the new capture is current would let a
+        // replica install the stale one.
+        let builds_before = self.published_builds.load(Ordering::SeqCst);
+        self.raft
+            .trigger()
+            .snapshot()
+            .await
+            .map_err(|e| format!("trigger snapshot: {e}"))?;
+        while self.published_builds.load(Ordering::SeqCst) <= builds_before
+            || self.compaction_indices().1 < applied
+        {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "a fresh snapshot at index {applied} was not published in time"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.raft
+            .trigger()
+            .purge_log(applied)
+            .await
+            .map_err(|e| format!("purge log: {e}"))?;
+        loop {
+            let purged = self.raft.metrics().borrow().purged.map(|l| l.index);
+            if purged.is_some_and(|p| p >= applied) {
+                return Ok(applied);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("log purge did not reach index {applied} in time"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
     }
 
     /// Applied-log index and the index the last local snapshot covers, for the
@@ -6786,6 +6980,342 @@ mod tests {
         drop(part);
         shutdown_engine(engine).await;
         let _ = std::fs::remove_dir_all(&journal_dir);
+        let _ = std::fs::remove_dir_all(&raft_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn compact_to_applied_forces_an_empty_replica_onto_the_snapshot() {
+        // #2241: after the owner compacts its (legacy) log, an empty replica
+        // cannot replay that log from index 1 — it must install the snapshot.
+        use crate::raft_net::LocalCluster;
+        let cluster = LocalCluster::default();
+        let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let leader_engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let leader =
+            RaftPartition::bootstrap_member(0, 0, leader_engine, transport.clone(), None, false)
+                .await
+                .expect("boot leader");
+        cluster.register(0, 0, leader.raft.clone());
+        let mut members = BTreeMap::new();
+        members.insert(0, BasicNode::new("local-0"));
+        leader.initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || leader.raft.metrics().borrow().current_leader
+                == Some(0))
+            .await,
+            "leader elected"
+        );
+        leader
+            .propose(deploy_command(), 1_000)
+            .await
+            .expect("deploy");
+        let applied = leader.compaction_indices().0;
+        assert!(applied > 0);
+        let compacted = leader.compact_to_applied(5_000).await.expect("compact");
+        assert_eq!(compacted, applied);
+        assert!(
+            leader
+                .raft
+                .metrics()
+                .borrow()
+                .purged
+                .is_some_and(|p| p.index >= applied),
+            "the log is purged through the applied index"
+        );
+
+        let follower_engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let follower =
+            RaftPartition::bootstrap_member(1, 0, follower_engine, transport.clone(), None, true)
+                .await
+                .expect("boot follower");
+        cluster.register(0, 1, follower.raft.clone());
+        leader
+            .add_learner(1, BasicNode::new("local-1"))
+            .await
+            .expect("add learner");
+        assert!(
+            wait_until(10_000, || follower
+                .raft
+                .metrics()
+                .borrow()
+                .snapshot
+                .is_some_and(|s| s.index >= applied))
+            .await,
+            "the empty replica catches up through the owner's snapshot"
+        );
+        leader.raft.shutdown().await.ok();
+        follower.raft.shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn compact_to_applied_publishes_a_fresh_snapshot_over_a_same_index_one() {
+        // #2241: an existing snapshot can already sit at the applied index yet
+        // lack state that never advanced the Raft index (legacy deployments).
+        // Compaction must wait for a NEW build to be published, not return as
+        // soon as the old snapshot's index matches.
+        let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
+        let leader = RaftPartition::bootstrap_member(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport,
+            None,
+            false,
+        )
+        .await
+        .expect("boot");
+        let mut members = BTreeMap::new();
+        members.insert(0, BasicNode::new("local-0"));
+        leader.initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || leader.raft.metrics().borrow().current_leader
+                == Some(0))
+            .await,
+            "leader elected"
+        );
+        leader
+            .propose(deploy_command(), 1_000)
+            .await
+            .expect("deploy");
+        let applied = leader.compaction_indices().0;
+        leader.raft.trigger().snapshot().await.expect("snapshot");
+        assert!(
+            wait_until(5_000, || leader.compaction_indices().1 >= applied).await,
+            "a same-index snapshot exists before compaction"
+        );
+        let builds_before = leader.published_builds.load(Ordering::SeqCst);
+        assert_eq!(leader.compaction_indices().0, applied, "no new entries");
+        leader.compact_to_applied(5_000).await.expect("compact");
+        assert!(
+            leader.published_builds.load(Ordering::SeqCst) > builds_before,
+            "compaction returned before a fresh snapshot was published"
+        );
+        leader.raft.shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_held_member_replicates_nothing_until_released() {
+        // #2241: a legacy partition-0 owner is booted with outbound replication
+        // held, so a resyncing replica cannot replay its legacy log before it
+        // is compacted; once compacted and released the replica installs the
+        // snapshot.
+        use crate::raft_net::LocalCluster;
+        let cluster = LocalCluster::default();
+        let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let leader = RaftPartition::bootstrap_member_held(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport.clone(),
+            None,
+            false,
+        )
+        .await
+        .expect("boot leader");
+        assert!(!leader.outbound_released());
+        cluster.register(0, 0, leader.raft.clone());
+        let mut members = BTreeMap::new();
+        members.insert(0, BasicNode::new("local-0"));
+        leader.initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || leader.raft.metrics().borrow().current_leader
+                == Some(0))
+            .await,
+            "leader elected"
+        );
+        leader
+            .propose(deploy_command(), 1_000)
+            .await
+            .expect("deploy");
+        let follower = RaftPartition::bootstrap_member(
+            1,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport.clone(),
+            None,
+            true,
+        )
+        .await
+        .expect("boot follower");
+        cluster.register(0, 1, follower.raft.clone());
+        leader
+            .add_learner(1, BasicNode::new("local-1"))
+            .await
+            .expect("add learner");
+        assert!(
+            !wait_until(1_000, || follower
+                .raft
+                .metrics()
+                .borrow()
+                .last_log_index
+                .is_some())
+            .await,
+            "a held member must not ship any log entry"
+        );
+        let applied = leader.compact_to_applied(5_000).await.expect("compact");
+        leader.release_outbound().await.expect("release");
+        assert!(
+            wait_until(10_000, || follower
+                .raft
+                .metrics()
+                .borrow()
+                .snapshot
+                .is_some_and(|s| s.index >= applied))
+            .await,
+            "the released replica catches up through the owner's snapshot"
+        );
+        leader.raft.shutdown().await.ok();
+        follower.raft.shutdown().await.ok();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn compact_to_applied_on_a_rebooted_durable_member_covers_its_whole_log() {
+        // #2241: a restarted durable member re-applies its persisted (legacy)
+        // log asynchronously after boot. Compacting at once must wait for that,
+        // never report Ok(0) over an uncompacted log the caller then marks done.
+        let raft_dir = unique_log_dir("2241-reboot-compact-raft");
+        let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
+        let first = RaftPartition::bootstrap_member(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport.clone(),
+            Some(raft_dir.clone()),
+            false,
+        )
+        .await
+        .expect("boot");
+        let mut members = BTreeMap::new();
+        members.insert(0, BasicNode::new("local-0"));
+        first.initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || first.raft.metrics().borrow().current_leader
+                == Some(0))
+            .await,
+            "leader elected"
+        );
+        first
+            .propose(deploy_command(), 1_000)
+            .await
+            .expect("deploy");
+        let last_log = first.raft.metrics().borrow().last_log_index.unwrap_or(0);
+        assert!(last_log > 0);
+        first.raft.shutdown().await.ok();
+        drop(first);
+
+        // Reboot the pre-initialized durable group and compact immediately.
+        let rebooted = RaftPartition::bootstrap_member(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport,
+            Some(raft_dir.clone()),
+            false,
+        )
+        .await
+        .expect("reboot");
+        let compacted = rebooted.compact_to_applied(10_000).await.expect("compact");
+        assert!(
+            compacted >= last_log,
+            "compaction covers the whole persisted log: {compacted} < {last_log}"
+        );
+        assert!(
+            rebooted
+                .raft
+                .metrics()
+                .borrow()
+                .purged
+                .is_some_and(|p| p.index >= last_log),
+            "the legacy log is purged, so no replica can replay it"
+        );
+        rebooted.raft.shutdown().await.ok();
+        let _ = std::fs::remove_dir_all(&raft_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn compact_to_applied_on_a_rebooted_member_with_an_uncommitted_suffix_succeeds() {
+        // #2241: a multi-voter durable log can retain an uncommitted suffix
+        // that startup replay never applies. Compaction must target the
+        // committed index, not the last log index, or the held legacy owner
+        // times out and is retired on every boot.
+        let raft_dir = unique_log_dir("2241-uncommitted-suffix-raft");
+        let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
+        let first = RaftPartition::bootstrap_member(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport.clone(),
+            Some(raft_dir.clone()),
+            false,
+        )
+        .await
+        .expect("boot");
+        let mut members = BTreeMap::new();
+        members.insert(0, BasicNode::new("local-0"));
+        first.initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || first.raft.metrics().borrow().current_leader
+                == Some(0))
+            .await,
+            "leader elected"
+        );
+        first
+            .propose(deploy_command(), 1_000)
+            .await
+            .expect("deploy");
+        // Add an unreachable voter: the joint-config entry is appended but can
+        // never commit (node 1 never acks), leaving an uncommitted suffix.
+        first
+            .raft
+            .add_learner(1, BasicNode::new("local-1"), false)
+            .await
+            .expect("add learner");
+        let raft = first.raft.clone();
+        let change = tokio::spawn(async move {
+            let voters: std::collections::BTreeSet<u64> = [0, 1].into_iter().collect();
+            raft.change_membership(voters, false).await
+        });
+        let committed_before = first
+            .raft
+            .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0))
+            .await
+            .expect("state");
+        assert!(
+            wait_until(3_000, || first
+                .raft
+                .metrics()
+                .borrow()
+                .last_log_index
+                .unwrap_or(0)
+                > committed_before)
+            .await,
+            "an uncommitted suffix exists"
+        );
+        let last_log = first.raft.metrics().borrow().last_log_index.unwrap_or(0);
+        change.abort();
+        first.raft.shutdown().await.ok();
+        drop(first);
+
+        let rebooted = RaftPartition::bootstrap_member(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport,
+            Some(raft_dir.clone()),
+            false,
+        )
+        .await
+        .expect("reboot");
+        let compacted = rebooted
+            .compact_to_applied(5_000)
+            .await
+            .expect("compaction must not wait for the uncommitted suffix");
+        assert!(
+            compacted >= committed_before && compacted < last_log,
+            "compacted through the committed prefix only: {compacted} (committed \
+             {committed_before}, last log {last_log})"
+        );
+        rebooted.raft.shutdown().await.ok();
         let _ = std::fs::remove_dir_all(&raft_dir);
     }
 
@@ -8835,6 +9365,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store_dir);
     }
 
+    /// #2241 review: the repair probe takes the partition's LOG dir (the one
+    /// `bootstrap_member` is given) and must find the snapshot the state
+    /// machine wrote under its `snapshots/` subdirectory — probing the log dir
+    /// itself saw every real compaction as "missing" and fenced the owner.
+    #[tokio::test]
+    async fn durable_snapshot_index_probes_the_log_dirs_snapshot_subdir() {
+        let dir = unique_log_dir("2241-durable-snap");
+        let snap_dir = dir.join("snapshots");
+        assert_eq!(durable_snapshot_index(&dir), None);
+        let engine = durable_engine(&dir.join("journal"));
+        let mut sm = Arc::new(
+            PartitionStateMachine::new(
+                engine.clone(),
+                0,
+                snap_dir.clone(),
+                None,
+                0,
+                false,
+                Arc::new(AtomicU64::new(u64::MAX)),
+            )
+            .expect("sm"),
+        );
+        apply_entry(
+            &sm,
+            1,
+            vec![ReplicatedCommand::new(wait_process_command(), 1)],
+        )
+        .await
+        .expect("1");
+        let mut builder = sm.get_snapshot_builder().await;
+        let _ = builder.build_snapshot().await.expect("snapshot at 1");
+        drop(builder);
+        drop(sm);
+        shutdown_engine(engine).await;
+        assert_eq!(durable_snapshot_index(&dir), Some(1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Boot-state selection (#1405): a durable journal AHEAD of the Raft
     /// snapshot must win. Restoring the older snapshot over the journal-rebuilt
     /// engine would discard the journaled suffix and make openraft re-execute
@@ -9441,7 +10009,7 @@ mod tests {
             shutdown_engine(engine).await;
         }
         assert!(
-            read_snapshot_ptr(&log_dir.join("snapshots")).is_none(),
+            read_snapshot_ptr(&snapshot_dir_of(&log_dir)).is_none(),
             "no Raft snapshot: the bootstrap path under test"
         );
 
