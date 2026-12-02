@@ -103,3 +103,18 @@ batch twice. Deduplicate on `instanceKey`.
 | `nanobpm_history_archive_last_success_timestamp_seconds` | Time of the last acknowledged archive batch. Archive lag is now minus this value. |
 | `nanobpm_disk_pressure_degraded` | `1` while new process instances are rejected for disk pressure |
 | `nanobpm_disk_pressure_unmeasurable` | `1` while no protected volume can be measured, so the rail fails open |
+
+### Reading the archive back
+
+Each record carries a `format` version (currently `1`). The read model keeps a
+decoder for every format it has ever written (`decode_archive_record`), and a
+frozen fixture per format pins that older records stay readable.
+`history_archive::read_segment` streams a segment line by line (memory is bounded
+by the per-record cap, not the segment size). It reports and skips corrupt or
+unknown-format records and a torn gzip tail in its `ReadReport`, and does not fail on them.
+
+Eviction streams records to the archive in sub-batches of at most 4 MiB. Archive
+I/O runs on the pruner thread *outside* the write lock that the projection
+(exporter) takes, so a slow archive only slows pruning. Disk-pressure shedding
+bounds the history that accumulates meanwhile. The lock is held only for the
+short delete transaction.

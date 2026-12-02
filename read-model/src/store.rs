@@ -2366,11 +2366,13 @@ fn opt_fold(a: Option<u64>, b: Option<u64>, f: fn(u64, u64) -> u64) -> Option<u6
 }
 
 /// The archive acknowledgement hook for archive-then-prune retention (#1781).
-/// Called once per eviction batch, **inside** the eviction transaction and
-/// before any row is deleted, with one NDJSON line per evicted instance (its
-/// full record: every row of every [`PROCESS_INSTANCE_HISTORY_TABLES`] table).
-/// It must return `Ok` only once the lines are durably stored; an `Err` rolls
-/// the eviction back, so nothing is deleted that was not archived.
+/// Called one or more times per eviction batch (sub-batches of at most
+/// [`ARCHIVE_HOOK_MAX_BYTES`]) before any row is deleted, with one NDJSON line
+/// per evicted instance (its full record: every row of every
+/// [`PROCESS_INSTANCE_HISTORY_TABLES`] table). It runs outside the write lock
+/// the projection uses, so slow archive I/O backpressures only the pruner. It
+/// must return `Ok` only once the lines are durably stored; an `Err` abandons
+/// the batch, so nothing is deleted that was not archived.
 pub type ArchiveHook<'a, 'h> = &'a mut (dyn FnMut(&[String]) -> std::io::Result<()> + 'h);
 
 /// Version of the archived-instance record shape written through
@@ -2452,72 +2454,157 @@ fn sql_cell_json(v: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
     }
 }
 
-/// Renders the full record of every instance in the TEMP `_evict` table as one
-/// NDJSON line each: `{"format":1,"instanceKey":k,"tables":{table:[row,…]}}`,
-/// with every column of every [`PROCESS_INSTANCE_HISTORY_TABLES`] row keyed by
-/// its column name. Schema-agnostic, so a new column is archived without a code
-/// change, and the table list is the same one eviction deletes from.
+/// Upper bound on the NDJSON bytes handed to the [`ArchiveHook`] in one call
+/// (#1781): eviction streams records into sub-batches of at most this size, so
+/// a batch of very large instances never materialises in memory at once. A
+/// single record larger than the cap is delivered alone.
+pub const ARCHIVE_HOOK_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Renders one instance's full record as an NDJSON line:
+/// `{"format":1,"instanceKey":k,"tables":{table:[row,…]}}`, with every column
+/// of every [`PROCESS_INSTANCE_HISTORY_TABLES`] row keyed by its column name.
+/// Schema-agnostic, so a new column is archived without a code change, and the
+/// table list is the same one eviction deletes from. Read back with
+/// [`decode_archive_record`].
 #[cfg(feature = "native")]
-fn archive_lines_for_evict_set(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<Vec<String>> {
-    use std::collections::BTreeMap;
-    let mut records: BTreeMap<i64, serde_json::Map<String, serde_json::Value>> = BTreeMap::new();
-    {
-        let mut stmt = tx.prepare("SELECT key FROM _evict ORDER BY key")?;
-        let keys = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-        for k in keys {
-            records.insert(k?, serde_json::Map::new());
-        }
-    }
+fn archive_line_for_instance(conn: &Connection, key: i64) -> rusqlite::Result<String> {
+    let mut tables = serde_json::Map::new();
     for (table, column) in PROCESS_INSTANCE_HISTORY_TABLES {
-        let mut stmt = tx.prepare(&format!(
-            "SELECT * FROM {table} WHERE {column} IN (SELECT key FROM _evict)"
-        ))?;
+        let mut stmt =
+            conn.prepare_cached(&format!("SELECT * FROM {table} WHERE {column} = ?1"))?;
         let names: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
-        let Some(key_idx) = names.iter().position(|n| n == column) else {
-            continue;
-        };
-        let mut rows = stmt.query([])?;
+        let mut rows = stmt.query(params![key])?;
+        let mut out = Vec::new();
         while let Some(row) = rows.next()? {
-            let owner: i64 = row.get(key_idx)?;
             let mut obj = serde_json::Map::with_capacity(names.len());
             for (i, name) in names.iter().enumerate() {
                 obj.insert(name.clone(), sql_cell_json(row.get_ref(i)?));
             }
-            if let Some(rec) = records.get_mut(&owner) {
-                let slot = rec
-                    .entry((*table).to_string())
-                    .or_insert_with(|| serde_json::Value::Array(Vec::new()));
-                if let serde_json::Value::Array(rows) = slot {
-                    rows.push(serde_json::Value::Object(obj));
-                }
-            }
+            out.push(serde_json::Value::Object(obj));
+        }
+        if !out.is_empty() {
+            tables.insert((*table).to_string(), serde_json::Value::Array(out));
         }
     }
-    Ok(records
-        .into_iter()
-        .map(|(key, tables)| {
-            serde_json::json!({
-                "format": ARCHIVE_RECORD_FORMAT,
-                // SQLite stores keys as i64; a high-partition key (bit 63 set)
-                // reads back negative. Restore the public u64 identity.
-                "instanceKey": key as Key,
-                "tables": tables,
-            })
-            .to_string()
-        })
-        .collect())
+    Ok(serde_json::json!({
+        "format": ARCHIVE_RECORD_FORMAT,
+        // SQLite stores keys as i64; a high-partition key (bit 63 set) reads
+        // back negative. Restore the public u64 identity.
+        "instanceKey": key as Key,
+        "tables": tables,
+    })
+    .to_string())
+}
+
+/// Streams the full records of `keys` to `hook` in sub-batches of at most
+/// `max_bytes` NDJSON bytes (a single oversized record goes alone), so memory
+/// is bounded by the cap rather than by the batch size.
+#[cfg(feature = "native")]
+fn stream_archive_records(
+    conn: &Connection,
+    keys: &[i64],
+    max_bytes: usize,
+    hook: ArchiveHook<'_, '_>,
+) -> Result<(), PruneError> {
+    let mut buf: Vec<String> = Vec::new();
+    let mut buf_bytes = 0usize;
+    for &key in keys {
+        let line = archive_line_for_instance(conn, key)?;
+        if !buf.is_empty() && buf_bytes.saturating_add(line.len() + 1) > max_bytes {
+            hook(&buf).map_err(PruneError::Archive)?;
+            buf.clear();
+            buf_bytes = 0;
+        }
+        buf_bytes = buf_bytes.saturating_add(line.len() + 1);
+        buf.push(line);
+    }
+    if !buf.is_empty() {
+        hook(&buf).map_err(PruneError::Archive)?;
+    }
+    Ok(())
+}
+
+/// A decoded archived-instance record (#1781), whatever format wrote it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivedInstance {
+    /// The record format the line was written in.
+    pub format: u32,
+    /// The evicted process-instance key.
+    pub instance_key: Key,
+    /// Rows per instance-scoped table, each a JSON object keyed by column.
+    pub tables: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Why an archived line could not be decoded. Readers report and skip it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveDecodeError {
+    /// Not a JSON object.
+    Malformed(String),
+    /// A `format` this build has no reader for (written by a newer build).
+    UnknownFormat(u64),
+    /// A required field is missing or has the wrong type.
+    Invalid(&'static str),
+}
+
+impl std::fmt::Display for ArchiveDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed(e) => write!(f, "malformed archive record: {e}"),
+            Self::UnknownFormat(v) => write!(f, "unknown archive record format {v}"),
+            Self::Invalid(field) => write!(f, "archive record field `{field}` missing or invalid"),
+        }
+    }
+}
+
+impl std::error::Error for ArchiveDecodeError {}
+
+/// Decodes one archived NDJSON line, dispatching on its `format`. Every format
+/// ever written keeps a reader here (append an arm when bumping
+/// [`ARCHIVE_RECORD_FORMAT`]; never remove one), so an archive written by an
+/// older build stays readable.
+pub fn decode_archive_record(line: &str) -> Result<ArchivedInstance, ArchiveDecodeError> {
+    let v: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| ArchiveDecodeError::Malformed(e.to_string()))?;
+    let serde_json::Value::Object(mut obj) = v else {
+        return Err(ArchiveDecodeError::Malformed("not a JSON object".into()));
+    };
+    let format = obj
+        .get("format")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(ArchiveDecodeError::Invalid("format"))?;
+    match format {
+        1 => decode_archive_record_v1(&mut obj),
+        other => Err(ArchiveDecodeError::UnknownFormat(other)),
+    }
+}
+
+fn decode_archive_record_v1(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<ArchivedInstance, ArchiveDecodeError> {
+    let instance_key = obj
+        .get("instanceKey")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(ArchiveDecodeError::Invalid("instanceKey"))?;
+    let tables = match obj.remove("tables") {
+        Some(serde_json::Value::Object(t)) => t,
+        _ => return Err(ArchiveDecodeError::Invalid("tables")),
+    };
+    if !tables.values().all(serde_json::Value::is_array) {
+        return Err(ArchiveDecodeError::Invalid("tables"));
+    }
+    Ok(ArchivedInstance {
+        format: 1,
+        instance_key,
+        tables,
+    })
 }
 
 /// Evicts every instance listed in the TEMP `_evict` table from every
 /// instance-scoped table ([`PROCESS_INSTANCE_HISTORY_TABLES`] — the single
 /// canonical list, shared with history deletion so retention can never leave a
-/// table's rows behind), first handing the full records to `archive` when one
-/// is given. Does not commit; the caller owns the transaction.
+/// table's rows behind). Does not commit; the caller owns the transaction.
 #[cfg(feature = "native")]
-fn evict_marked_instances(
-    tx: &rusqlite::Transaction<'_>,
-    archive: Option<ArchiveHook<'_, '_>>,
-) -> Result<EvictionSummary, PruneError> {
+fn evict_marked_instances(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<EvictionSummary> {
     let (count, min_key, max_key, min_start, max_start): (
         i64,
         Option<i64>,
@@ -2532,10 +2619,6 @@ fn evict_marked_instances(
     )?;
     if count == 0 {
         return Ok(EvictionSummary::default());
-    }
-    if let Some(hook) = archive {
-        let lines = archive_lines_for_evict_set(tx)?;
-        hook(&lines).map_err(PruneError::Archive)?;
     }
     for (table, column) in PROCESS_INSTANCE_HISTORY_TABLES {
         tx.execute(
@@ -2575,25 +2658,68 @@ fn prune_oldest_terminal(
     conn: &mut Connection,
     batch: usize,
     archive: Option<ArchiveHook<'_, '_>>,
+    write_lock: &Mutex<()>,
+    archive_max_bytes: usize,
 ) -> Result<EvictionSummary, PruneError> {
     if batch == 0 {
         return Ok(EvictionSummary::default());
     }
+    let select = format!(
+        "SELECT key FROM process_instances WHERE {} ORDER BY key ASC LIMIT ?1",
+        terminal_state_predicate("state")
+    );
+    let Some(hook) = archive else {
+        let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
+             DELETE FROM _evict;",
+        )?;
+        tx.execute(
+            &format!("INSERT INTO _evict(key) {select}"),
+            params![batch as i64],
+        )?;
+        let summary = evict_marked_instances(&tx)?;
+        tx.commit()?;
+        return Ok(summary);
+    };
+    // Phase 1 — archive, WITHOUT the write lock (#1781): the archive's gzip +
+    // fsync I/O must never stall the projection. A read transaction gives a
+    // consistent snapshot of the batch; terminal instances are immutable, so
+    // what is archived here is exactly what phase 2 deletes.
+    let keys: Vec<i64> = {
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+        let keys = {
+            let mut stmt = tx.prepare(&select)?;
+            let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
+            rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        };
+        if keys.is_empty() {
+            return Ok(EvictionSummary::default());
+        }
+        stream_archive_records(&tx, &keys, archive_max_bytes, hook)?;
+        keys
+    };
+    // Phase 2 — delete under the write lock, only keys still present and
+    // terminal. A key another path evicted meanwhile is simply skipped (the
+    // archive may then hold a duplicate, which consumers dedupe; never a loss).
+    let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
     let tx = conn.transaction()?;
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
          DELETE FROM _evict;",
     )?;
-    tx.execute(
-        &format!(
-            "INSERT INTO _evict(key) \
-             SELECT key FROM process_instances WHERE {} \
-             ORDER BY key ASC LIMIT ?1",
+    {
+        let mut ins = tx.prepare(&format!(
+            "INSERT INTO _evict(key) SELECT key FROM process_instances \
+             WHERE key = ?1 AND {}",
             terminal_state_predicate("state")
-        ),
-        params![batch as i64],
-    )?;
-    let summary = evict_marked_instances(&tx, archive)?;
+        ))?;
+        for k in &keys {
+            ins.execute(params![k])?;
+        }
+    }
+    let summary = evict_marked_instances(&tx)?;
     tx.commit()?;
     Ok(summary)
 }
@@ -3426,12 +3552,7 @@ impl ReadStore {
             ),
             params![max_keep as i64, del_limit],
         )?;
-        let summary = match evict_marked_instances(&tx, None) {
-            Ok(s) => s,
-            Err(PruneError::Sql(e)) => return Err(e),
-            // No archive hook is passed, so no archive error can arise.
-            Err(PruneError::Archive(_)) => return Ok(EvictionSummary::default()),
-        };
+        let summary = evict_marked_instances(&tx)?;
         if summary.count == 0 {
             tx.commit()?;
             return Ok(summary);
@@ -3523,9 +3644,16 @@ impl ReadStore {
             // pruner's connection never writes to the WAL while the exporter's
             // does (no `database is locked`); the lock is released between chunks
             // so the exporter interleaves and is never starved for a whole wake.
+            // The write lock is taken inside, for the delete only: archive I/O
+            // runs outside it so it never blocks the exporter (#1781).
             let evicted = {
-                let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-                match prune_oldest_terminal(conn, want, archive.as_deref_mut()) {
+                match prune_oldest_terminal(
+                    conn,
+                    want,
+                    archive.as_deref_mut(),
+                    &self.write_lock,
+                    ARCHIVE_HOOK_MAX_BYTES,
+                ) {
                     Ok(evicted) => evicted,
                     // Earlier chunks of this pass are committed: report them
                     // with the error so the caller still records them.
@@ -12678,7 +12806,14 @@ mod definition_xml_tests {
         // Adaptive path (oldest-first batch).
         {
             let mut conn = store.conn.lock().unwrap();
-            let s = super::prune_oldest_terminal(&mut conn, 1, None).unwrap();
+            let s = super::prune_oldest_terminal(
+                &mut conn,
+                1,
+                None,
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
             assert_eq!(s.count, 1);
             assert_eq!((s.min_key, s.max_key), (1, 1));
         }
@@ -12706,7 +12841,14 @@ mod definition_xml_tests {
                 Ok(())
             };
             let mut conn = store.conn.lock().unwrap();
-            super::prune_oldest_terminal(&mut conn, 10, Some(&mut hook)).unwrap()
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap()
         };
         assert_eq!(summary.count, 2);
         assert_eq!((summary.min_key, summary.max_key), (7, 8));
@@ -12737,7 +12879,14 @@ mod definition_xml_tests {
                 Ok(())
             };
             let mut conn = store.conn.lock().unwrap();
-            super::prune_oldest_terminal(&mut conn, 10, Some(&mut hook)).unwrap()
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap()
         };
         assert_eq!(summary.count, 1);
         assert_eq!((summary.min_key, summary.max_key), (key, key));
@@ -12754,7 +12903,14 @@ mod definition_xml_tests {
         };
         let err = {
             let mut conn = store.conn.lock().unwrap();
-            super::prune_oldest_terminal(&mut conn, 10, Some(&mut hook)).unwrap_err()
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap_err()
         };
         assert!(matches!(err, super::PruneError::Archive(_)), "{err}");
         assert!(store.process_instance(5).is_some());
@@ -12802,6 +12958,139 @@ mod definition_xml_tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn archive_records_stream_in_byte_capped_sub_batches() {
+        // #1781: an eviction batch must not materialise all its records at
+        // once. With a cap smaller than two records, every hook call carries
+        // one record; with a roomy cap, one call carries all.
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=5u64 {
+            seed_terminal_with_children(&store, k);
+        }
+        let mut calls: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                calls.push((lines.len(), lines.iter().map(|l| l.len() + 1).sum()));
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            let s =
+                super::prune_oldest_terminal(&mut conn, 3, Some(&mut hook), &store.write_lock, 1)
+                    .unwrap();
+            assert_eq!(s.count, 3);
+        }
+        assert_eq!(calls.len(), 3, "a record larger than the cap goes alone");
+        assert!(calls.iter().all(|(n, _)| *n == 1));
+        let one = calls[0].1;
+        calls.clear();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                calls.push((lines.len(), lines.iter().map(|l| l.len() + 1).sum()));
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            // Room for exactly one record per call plus slack, never two.
+            let cap = one + one / 2;
+            super::prune_oldest_terminal(&mut conn, 2, Some(&mut hook), &store.write_lock, cap)
+                .unwrap();
+            assert!(calls.iter().all(|(_, b)| *b <= cap), "{calls:?}");
+        }
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn archive_io_runs_without_the_projection_write_lock() {
+        // #1781: archive I/O (gzip + fsync) must never hold the write lock the
+        // exporter needs, or a slow archive stalls projection.
+        let store = ReadStore::open(None).unwrap();
+        seed_terminal_with_children(&store, 1);
+        let mut lock_free_during_hook = None;
+        {
+            let lock = &store.write_lock;
+            let mut hook = |_: &[String]| -> std::io::Result<()> {
+                lock_free_during_hook = Some(lock.try_lock().is_ok());
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            let s = super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+            assert_eq!(s.count, 1);
+        }
+        assert_eq!(lock_free_during_hook, Some(true));
+        assert!(store.process_instance(1).is_none());
+    }
+
+    /// A format-1 record exactly as the first archive-writing build emitted it.
+    /// Frozen: never edit it. When the format is bumped, this must still decode.
+    const FROZEN_FORMAT_1_RECORD: &str = r#"{"format":1,"instanceKey":9223372036854775850,"tables":{"process_instances":[{"key":-9223372036854775766,"state":2,"process_definition_id":"p"}],"variables":[{"instance_key":-9223372036854775766,"name":"orderId","value":"\"o-1\""}]}}"#;
+
+    #[test]
+    fn a_frozen_format_1_record_stays_readable() {
+        let rec = super::decode_archive_record(FROZEN_FORMAT_1_RECORD).unwrap();
+        assert_eq!(rec.format, 1);
+        assert_eq!(rec.instance_key, (1u64 << 63) | 42);
+        assert_eq!(rec.tables["variables"][0]["name"], "orderId");
+    }
+
+    #[test]
+    fn records_written_now_decode_with_the_current_reader() {
+        let store = ReadStore::open(None).unwrap();
+        seed_terminal_with_children(&store, 3);
+        let mut archived = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+        }
+        let rec = super::decode_archive_record(&archived[0]).unwrap();
+        assert_eq!(rec.format, super::ARCHIVE_RECORD_FORMAT);
+        assert_eq!(rec.instance_key, 3);
+        assert_eq!(rec.tables["process_instances"][0]["key"], 3);
+    }
+
+    #[test]
+    fn corrupt_or_unknown_records_are_typed_errors_not_panics() {
+        use super::{ArchiveDecodeError as E, decode_archive_record as d};
+        assert!(matches!(d("{not json"), Err(E::Malformed(_))));
+        assert!(matches!(d("[1]"), Err(E::Malformed(_))));
+        assert_eq!(
+            d(r#"{"instanceKey":1,"tables":{}}"#),
+            Err(E::Invalid("format"))
+        );
+        assert_eq!(
+            d(r#"{"format":99,"instanceKey":1,"tables":{}}"#),
+            Err(E::UnknownFormat(99))
+        );
+        assert_eq!(
+            d(r#"{"format":1,"tables":{}}"#),
+            Err(E::Invalid("instanceKey"))
+        );
+        assert_eq!(
+            d(r#"{"format":1,"instanceKey":1,"tables":[]}"#),
+            Err(E::Invalid("tables"))
+        );
+        assert_eq!(
+            d(r#"{"format":1,"instanceKey":1,"tables":{"t":1}}"#),
+            Err(E::Invalid("tables"))
+        );
     }
 
     #[test]
@@ -15639,9 +15928,15 @@ mod element_instance_tests {
             assert_eq!(store.message_correlation_definitions().len(), 1);
             let evicted = if adaptive {
                 let mut conn = store.conn.lock().unwrap();
-                super::prune_oldest_terminal(&mut conn, 10, None)
-                    .unwrap()
-                    .count
+                super::prune_oldest_terminal(
+                    &mut conn,
+                    10,
+                    None,
+                    &store.write_lock,
+                    super::ARCHIVE_HOOK_MAX_BYTES,
+                )
+                .unwrap()
+                .count
             } else {
                 // keep 1 newest terminal: add a newer completed instance.
                 let newer = match created() {
@@ -15733,9 +16028,15 @@ mod element_instance_tests {
         {
             let mut conn = store.conn.lock().unwrap();
             assert!(
-                super::prune_oldest_terminal(&mut conn, 10, None)
-                    .unwrap()
-                    .count
+                super::prune_oldest_terminal(
+                    &mut conn,
+                    10,
+                    None,
+                    &store.write_lock,
+                    super::ARCHIVE_HOOK_MAX_BYTES
+                )
+                .unwrap()
+                .count
                     >= 1
             );
         }

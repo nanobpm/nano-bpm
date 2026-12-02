@@ -23,6 +23,12 @@
 //! the archive that is still in the read model; the next eviction archives it
 //! again. Duplicates are therefore possible, loss is not. Consumers dedupe on
 //! `instanceKey`.
+//!
+//! Every record carries a `format` version. [`read_segment`] streams a segment
+//! back line by line and decodes each record through the read model's
+//! versioned decoder, which keeps a reader for every format ever written;
+//! corrupt or unknown-format records are reported in a [`ReadReport`] and
+//! skipped, never silently dropped.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -365,6 +371,126 @@ fn instance_key_of(line: &str) -> Option<u64> {
     v.get("instanceKey")?.as_u64()
 }
 
+/// Upper bound on one archived record line the reader will buffer. A longer
+/// line is reported as corrupt and skipped without being held in memory.
+pub const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+
+/// How many corrupt-record samples a [`ReadReport`] keeps (the count is exact).
+const CORRUPT_SAMPLES: usize = 16;
+
+/// One archived record that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorruptRecord {
+    /// 1-based line number within the segment.
+    pub line: u64,
+    /// Why it was skipped.
+    pub reason: String,
+}
+
+/// What a segment read produced besides the records themselves. Corrupt
+/// records are skipped and reported here, never silently dropped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadReport {
+    /// Records decoded and delivered.
+    pub records: u64,
+    /// Records skipped as corrupt (exact count).
+    pub corrupt: u64,
+    /// The first few corrupt records, for the operator.
+    pub corrupt_samples: Vec<CorruptRecord>,
+    /// The segment ended in a torn gzip member (a crash mid-append); reading
+    /// stopped there.
+    pub torn_tail: Option<String>,
+}
+
+impl ReadReport {
+    fn skip(&mut self, line: u64, reason: String) {
+        self.corrupt += 1;
+        if self.corrupt_samples.len() < CORRUPT_SAMPLES {
+            self.corrupt_samples.push(CorruptRecord { line, reason });
+        }
+    }
+}
+
+/// Streams the records of one archive segment to `on_record`, one line at a
+/// time (memory is bounded by `max_record_bytes`, not by the segment size).
+/// Every record format ever written is decoded through
+/// [`nanobpmn_read_model::decode_archive_record`]; a record that does not
+/// decode (garbage, a format from a newer build, an over-long line) is
+/// reported in the returned [`ReadReport`] and skipped. A torn gzip tail ends
+/// the read and is reported too. Only failing to open the file is an `Err`.
+pub fn read_segment(
+    path: &Path,
+    max_record_bytes: usize,
+    mut on_record: impl FnMut(nanobpmn_read_model::ArchivedInstance),
+) -> io::Result<ReadReport> {
+    use std::io::BufRead;
+    let file = File::open(path)?;
+    let mut reader =
+        io::BufReader::new(flate2::read::MultiGzDecoder::new(io::BufReader::new(file)));
+    let mut report = ReadReport::default();
+    let mut buf = Vec::new();
+    let mut line_no = 0u64;
+    loop {
+        buf.clear();
+        let mut overflow = false;
+        // Read one line, keeping at most `max_record_bytes` of it.
+        let ended = loop {
+            let chunk = match reader.fill_buf() {
+                Ok(c) => c,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    report.torn_tail = Some(e.to_string());
+                    break None;
+                }
+            };
+            if chunk.is_empty() {
+                break Some(true);
+            }
+            let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (chunk.len(), false),
+            };
+            if !overflow {
+                let room = max_record_bytes.saturating_sub(buf.len());
+                if take.saturating_sub(usize::from(done)) > room {
+                    overflow = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            reader.consume(take);
+            if done {
+                break Some(false);
+            }
+        };
+        let Some(eof) = ended else { break };
+        if eof && buf.is_empty() && !overflow {
+            break;
+        }
+        line_no += 1;
+        if overflow {
+            report.skip(line_no, format!("record exceeds {max_record_bytes} bytes"));
+        } else {
+            let text = String::from_utf8_lossy(&buf);
+            let text = text.trim_end_matches(['\n', '\r']);
+            if !text.is_empty() {
+                match nanobpmn_read_model::decode_archive_record(text) {
+                    Ok(rec) => {
+                        report.records += 1;
+                        on_record(rec);
+                    }
+                    Err(e) => report.skip(line_no, e.to_string()),
+                }
+            }
+        }
+        if eof {
+            break;
+        }
+    }
+    Ok(report)
+}
+
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> io::Result<()> {
     File::open(dir)?.sync_all()
@@ -419,6 +545,71 @@ mod tests {
             .read_to_string(&mut out)
             .unwrap();
         out
+    }
+
+    fn only_segment(dir: &Path) -> PathBuf {
+        let mut segs: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.to_string_lossy().ends_with(".ndjson.gz"))
+            .collect();
+        assert_eq!(segs.len(), 1, "{segs:?}");
+        segs.remove(0)
+    }
+
+    /// A format-1 record as the first archive-writing build emitted it. Frozen.
+    const FORMAT_1: &str =
+        r#"{"format":1,"instanceKey":7,"tables":{"process_instances":[{"key":7,"state":2}]}}"#;
+
+    #[test]
+    fn reader_decodes_every_format_and_reports_and_skips_corrupt_records() {
+        let dir = tmp("read");
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        let t = 1_795_262_400_000;
+        a.append(&[FORMAT_1.to_string(), "{garbage".to_string()], t)
+            .unwrap();
+        a.append(
+            &[
+                r#"{"format":999,"instanceKey":8,"tables":{}}"#.to_string(),
+                "x".repeat(200),
+                FORMAT_1.replace(":7,", ":9,"),
+            ],
+            t,
+        )
+        .unwrap();
+        let mut keys = Vec::new();
+        let report = read_segment(&only_segment(&dir), 128, |r| keys.push(r.instance_key)).unwrap();
+        assert_eq!(
+            keys,
+            vec![7, 9],
+            "good records on both sides of corrupt ones survive"
+        );
+        assert_eq!(report.records, 2);
+        assert_eq!(report.corrupt, 3);
+        let lines: Vec<u64> = report.corrupt_samples.iter().map(|c| c.line).collect();
+        assert_eq!(lines, vec![2, 3, 4]);
+        assert!(report.corrupt_samples[1].reason.contains("999"));
+        assert!(report.corrupt_samples[2].reason.contains("exceeds 128"));
+        assert!(report.torn_tail.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reader_reports_a_torn_tail_instead_of_failing() {
+        let dir = tmp("read-torn");
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        a.append(&[FORMAT_1.to_string()], 1_795_262_400_000)
+            .unwrap();
+        let seg = only_segment(&dir);
+        let mut f = OpenOptions::new().append(true).open(&seg).unwrap();
+        // The start of a gzip member, cut off by a crash.
+        f.write_all(&[0x1f, 0x8b, 0x08, 0x00, 0x00]).unwrap();
+        drop(f);
+        let mut n = 0;
+        let report = read_segment(&seg, MAX_RECORD_BYTES, |_| n += 1).unwrap();
+        assert_eq!(n, 1);
+        assert!(report.torn_tail.is_some());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
