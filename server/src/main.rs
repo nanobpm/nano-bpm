@@ -4087,6 +4087,13 @@ pub struct ServerImpl {
     /// cancel the submitter at exactly that point.
     #[cfg(test)]
     broadcast_routing_gate_for_test: BroadcastRoutingGate,
+    /// Test-only pause point inside [`ServerImpl::replica_engine_for`] (#2275):
+    /// when set, the builder notifies the first `Notify` after it has read its
+    /// deployment seed but BEFORE it registers the replica, then waits on the
+    /// second — so a test can land a deployment fan-in in exactly the window
+    /// that used to strand the new replica without the definition.
+    #[cfg(test)]
+    replica_seed_gate_for_test: ReplicaSeedGate,
     /// Per-partition lock serializing a core REBUILD (promote / rebuild-as-receiver /
     /// shutdown auto-recovery): the old core is fully shut down and awaited, then the
     /// new core is constructed and registered, all under the partition's lock. Without
@@ -4771,6 +4778,8 @@ impl ServerImpl {
             fail_routing_cascade_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             broadcast_routing_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             partition_rebuild_locks: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -6952,6 +6961,12 @@ impl Drop for RebuildDepthGuard {
         self.depth.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
+
+/// Test-only `(reached, release)` pause point in replica construction (#2275);
+/// see `ServerImpl::replica_seed_gate_for_test`.
+#[cfg(test)]
+type ReplicaSeedGate =
+    Arc<std::sync::Mutex<Option<Arc<(tokio::sync::Notify, tokio::sync::Notify)>>>>;
 
 /// Test-only probe shared by every rebuild critical section: the live depth and
 /// its high-water mark. One per `ServerImpl` (the rebuild lock is per-partition,
@@ -24228,6 +24243,17 @@ impl ServerImpl {
             );
             return None;
         };
+        #[cfg(test)]
+        let gate = self
+            .replica_seed_gate_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        #[cfg(test)]
+        if let Some(gate) = gate {
+            gate.0.notify_one();
+            gate.1.notified().await;
+        }
         let mut journal = Journal::in_memory_partition(p);
         // #2054: a replica engine only ever exists under Raft, so it is always a
         // replicated-apply journal — regardless of whether spill is configured.
@@ -24255,14 +24281,48 @@ impl ServerImpl {
             journal.install_deployment(&seed);
         }
         let handle = DeepthiHandle::spawn(journal, p, None);
-        Some(
-            self.raft_replicas
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(p)
-                .or_insert(handle)
-                .clone(),
-        )
+        let handle = self
+            .raft_replicas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(p)
+            .or_insert(handle)
+            .clone();
+        // Close the seed/registration window (#2275). A deployment whose
+        // `install_into_raft_replicas` snapshotted the replica map BEFORE the
+        // insert above reached neither this replica (absent from the
+        // snapshot) nor, possibly, the seed read earlier — leaving a replica
+        // that rejects the leader's first create of that process and diverges
+        // from it. Every fan-in installs into the owned engines BEFORE it
+        // snapshots the replica map, so re-reading the seed AFTER registering
+        // catches any deploy the snapshot missed: either the snapshot saw this
+        // replica, or the owned engine already holds the definition. The
+        // version-guarded install keeps a concurrently fanned-in newer version.
+        if p != 0 {
+            let Some(reseed) = self.current_deployment_events().await else {
+                tracing::error!(
+                    partition = p,
+                    "raft: cannot re-seed the replica engine for partition {p} after \
+                     registering it (#2275): the deployment seed could not be read within \
+                     {ENGINE_HEALTH_PROBE_BOUND:?}; failing retryably (#1473)"
+                );
+                // Unregister it only if it is still the registered actor, so
+                // the next attempt builds (and seeds) a fresh one.
+                let mut map = self.raft_replicas.lock().unwrap_or_else(|e| e.into_inner());
+                if map.get(&p).is_some_and(|h| h.same_lifecycle(&handle)) {
+                    map.remove(&p);
+                }
+                return None;
+            };
+            if !reseed.is_empty() {
+                // Lifecycle SHARED like every other fan-in (#1473).
+                let _lifecycle = handle.lifecycle_shared().await;
+                handle
+                    .with(move |journal| journal.install_deployment_if_newer(&reseed))
+                    .await;
+            }
+        }
+        Some(handle)
     }
 
     /// The partitions this node currently LEADS: every partition for which it
@@ -55441,6 +55501,85 @@ mod clustered_startup_tests {
         for h in handles.drain(..) {
             h.abort();
         }
+    }
+
+    /// Regression (#2275): a replica engine built CONCURRENTLY with a
+    /// deployment fan-in must still end up holding the definition. Definitions
+    /// reach partitions other than 0 out of the Raft log (in-memory fan-in), so
+    /// a replica that read its deployment seed BEFORE the deploy landed but
+    /// registered itself AFTER `install_into_raft_replicas` snapshotted the
+    /// replica map got neither — and its first replicated `CreateInstance`
+    /// for that process was rejected locally while the leader applied it: a
+    /// replica divergence at the partition's first client entry.
+    #[tokio::test]
+    async fn replica_built_during_a_deploy_fan_in_still_gets_the_definition() {
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".into(),
+                "http://127.0.0.1:2".into(),
+                "http://127.0.0.1:3".into(),
+            ],
+            num_partitions: 3,
+            replication_factor: 3,
+        };
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        let node0 = build_server_in_memory(journals, topology);
+        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        *node0
+            .replica_seed_gate_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+
+        // Build the replica of partition 1; it pauses after reading its seed
+        // (no definitions yet) and before registering itself.
+        let builder = {
+            let node0 = node0.clone();
+            tokio::spawn(async move { node0.replica_engine_for(1).await })
+        };
+        gate.0.notified().await;
+        *node0
+            .replica_seed_gate_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+
+        // A deployment lands in exactly that window: applied on the deploy
+        // partition, fanned into every REGISTERED replica (none yet).
+        let demo = ProcessBuilder::new("race")
+            .start_event("start")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .expect("valid process");
+        let (events, commit) = node0
+            .engine
+            .deploy_partition()
+            .with(move |j: &mut Journal| j.apply_command(Command::DeployProcess(demo)))
+            .await
+            .expect("deploy");
+        commit.wait().await;
+        node0.replicate_deployment(&events).await;
+        node0.install_into_raft_replicas(&events).await;
+
+        gate.1.notify_one();
+        let replica = builder
+            .await
+            .expect("builder task")
+            .expect("replica engine");
+        let seeded = replica
+            .with(|j: &mut Journal| deployment_replication_events(j))
+            .await;
+        assert!(
+            seeded.iter().any(|e| matches!(
+                e,
+                Event::ProcessDeployed { process, .. } if process.id == "race"
+            )),
+            "the replica must hold a definition deployed while it was being built"
+        );
     }
 
     /// Regression: the recovery supervisor must NOT promote a partition that has
