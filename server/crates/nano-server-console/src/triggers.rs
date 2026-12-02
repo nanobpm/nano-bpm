@@ -530,10 +530,14 @@ fn ensure_local_secrets_ignored(project: &str) -> Result<(), TriggerError> {
             )));
         }
     };
-    if existing
+    // Git applies the LAST matching rule, so an earlier entry can be undone
+    // by a later negation (`!webhook-secrets.json`). Only the final effective
+    // rule counts; otherwise re-append so our ignore wins (issue #2299).
+    let last_rule = existing
         .lines()
-        .any(|l| l.trim() == LOCAL_SECRETS_IGNORE_ENTRY || l.trim() == "*")
-    {
+        .map(str::trim)
+        .rfind(|l| !l.is_empty() && !l.starts_with('#'));
+    if matches!(last_rule, Some(l) if l == LOCAL_SECRETS_IGNORE_ENTRY || l == "*") {
         return Ok(());
     }
     let mut text = existing;
@@ -2978,6 +2982,32 @@ for (let i = 0; i < 100; i++) {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn later_negation_does_not_defeat_secret_ignore() {
+        // Git applies the last matching rule: an earlier entry followed by a
+        // negation would publish the secrets, so the entry is re-appended.
+        let _g = lock();
+        let name = setup_app("");
+        let path = projects::safe_project_path(&name, LOCAL_SECRETS_GITIGNORE).unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for prior in [
+            format!("{LOCAL_SECRETS_IGNORE_ENTRY}\n!webhook-secrets.json\n"),
+            "*\n!webhook-secrets.json\n# note\n".to_string(),
+        ] {
+            std::fs::write(&path, &prior).unwrap();
+            ensure_local_secrets_ignored(&name).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            let last = text
+                .lines()
+                .rfind(|l| !l.trim().is_empty() && !l.trim().starts_with('#'));
+            assert_eq!(last, Some(LOCAL_SECRETS_IGNORE_ENTRY), "{text}");
+        }
+        // Already last: idempotent.
+        let before = std::fs::read_to_string(&path).unwrap();
+        ensure_local_secrets_ignored(&name).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
     }
 
     #[test]
