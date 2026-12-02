@@ -894,34 +894,53 @@ fn archive_pending_correlations(conn: &Connection, archive: Option<&Path>) -> ru
         return Ok(());
     }
     if let Some(archive) = archive {
-        attach_archive(conn, archive)?;
-        let copy = (|| -> rusqlite::Result<()> {
-            let cols = shared_column_list(
-                conn,
-                "main",
-                "terminal_archive",
-                "correlated_message_subscriptions",
-            )?;
-            let select = cols
-                .split(", ")
-                .map(|c| format!("c.{c}"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            conn.execute(
-                &format!(
-                    "INSERT OR IGNORE INTO terminal_archive.correlated_message_subscriptions \
-                     ({cols}) SELECT {select} FROM main.correlated_message_subscriptions c \
-                     JOIN temp._correlation_pending p \
-                     ON p.message_key = c.message_key AND p.subscription_key = c.subscription_key"
-                ),
-                [],
-            )?;
-            Ok(())
-        })();
-        let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
-        copy?;
+        copy_correlations_to_archive(conn, archive, true)?;
     }
     conn.execute_batch("DELETE FROM temp._correlation_pending")
+}
+
+/// Copies correlation history rows from the main store into the archive
+/// (`INSERT OR IGNORE`, first write wins). With `pending_only`, only the rows
+/// keyed in `temp._correlation_pending`; the join is driven from that small
+/// table (`CROSS JOIN` fixes the order) and probes the history table's
+/// primary key, so export cost scales with the batch, not the history.
+/// Without it, every row: the reconcile that recovers write-through work a
+/// crash or a failed copy lost with the TEMP queue (#2147).
+fn copy_correlations_to_archive(
+    conn: &Connection,
+    archive: &Path,
+    pending_only: bool,
+) -> rusqlite::Result<()> {
+    attach_archive(conn, archive)?;
+    let copy = (|| -> rusqlite::Result<()> {
+        let cols = shared_column_list(
+            conn,
+            "main",
+            "terminal_archive",
+            "correlated_message_subscriptions",
+        )?;
+        let select = cols
+            .split(", ")
+            .map(|c| format!("c.{c}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = if pending_only {
+            "temp._correlation_pending p CROSS JOIN main.correlated_message_subscriptions c \
+             ON c.message_key = p.message_key AND c.subscription_key = p.subscription_key"
+        } else {
+            "main.correlated_message_subscriptions c"
+        };
+        conn.execute(
+            &format!(
+                "INSERT OR IGNORE INTO terminal_archive.correlated_message_subscriptions \
+                 ({cols}) SELECT {select} FROM {source}"
+            ),
+            [],
+        )?;
+        Ok(())
+    })();
+    let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+    copy
 }
 
 /// Version of the one-time terminal-archive backfill (stored as the value of
@@ -2486,6 +2505,17 @@ impl ReadStore {
                      (#1948); archive replay retries before restoring history"
                 );
             }
+            // #2147: the write-through queue is TEMP, so a crash between the
+            // projection commit and the archive copy drops it; reconcile.
+            if let Some(archive) = store.archive_path.as_deref()
+                && let Err(e) = copy_correlations_to_archive(&conn, archive, false)
+            {
+                tracing::warn!(
+                    error = %e,
+                    "failed to reconcile correlation history into the durable \
+                     audit archive at open (#2147)"
+                );
+            }
         }
         Ok(store)
     }
@@ -2735,6 +2765,17 @@ impl ReadStore {
     pub fn reset_for_reseed(&self) -> rusqlite::Result<()> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // #2147: archive every correlation history row first, so write-through
+        // work a crash or a failed copy dropped is not lost with the tables.
+        if let Some(archive) = &self.archive_path
+            && let Err(e) = copy_correlations_to_archive(&conn, archive, false)
+        {
+            tracing::warn!(
+                error = %e,
+                "failed to reconcile correlation history into the durable audit \
+                 archive before a reseed (#2147)"
+            );
+        }
         rebuild_schema_preserving_retractions(&conn, true)
     }
 
@@ -14852,6 +14893,37 @@ mod element_instance_tests {
         let base = std::env::temp_dir().join(format!("nanobpm-{tag}-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
         base
+    }
+
+    #[test]
+    fn correlation_history_lost_write_through_is_reconciled_before_a_reseed() {
+        // #2147: the write-through queue is TEMP, so a crash (or failed copy)
+        // after the projection commit loses it. Simulate that by deleting the
+        // archived row, then check both the reopen and the reseed reconcile.
+        for reopen in [true, false] {
+            let base = temp_base("2147-lost");
+            let path = base.join("b.sqlite");
+            let mut shard_b = ReadStore::open(Some(&path)).unwrap();
+            let events = remote_correlation_events(7_000_002, 43);
+            shard_b.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            let archive = shard_b.archive_path.clone().unwrap();
+            let n = rusqlite::Connection::open(&archive)
+                .unwrap()
+                .execute("DELETE FROM correlated_message_subscriptions", [])
+                .unwrap();
+            assert_eq!(n, 1, "the write-through archived the row");
+            if reopen {
+                drop(shard_b);
+                shard_b = ReadStore::open(Some(&path)).unwrap();
+            }
+            shard_b.reset_for_reseed().unwrap();
+            shard_b.replay_terminal_archive().unwrap();
+            let after = shard_b.correlated_message_subscriptions();
+            assert_eq!(after.len(), 1, "reopen={reopen}: the correlation survives");
+            assert_eq!(after[0].message_key, 43);
+            drop(shard_b);
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     #[test]
