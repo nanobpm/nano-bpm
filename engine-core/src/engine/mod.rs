@@ -82,7 +82,7 @@ pub use jobs::LEASE_DIGEST_WORKER;
 use lifecycle::{gate_activated, opens_start_chain, RoutingFailure};
 pub use limits::{
     check_business_id, limit_error_message, BUSINESS_ID_MAX_CHARS, MAX_ERROR_MESSAGE_LEN,
-    MAX_JOB_TYPE_LENGTH,
+    MAX_JOB_TYPE_LENGTH, MAX_MULTI_INSTANCE_CARDINALITY,
 };
 #[cfg(feature = "serde")]
 pub use memory::EngineSnapshot;

@@ -184,7 +184,9 @@ impl Engine {
         // `evaluateArrayExpression`: anything but an ARRAY (null, a scalar, a
         // failed evaluation) is an EXTRACT_VALUE_ERROR on the body, never an
         // empty loop (#1398).
-        let items = match expression::evaluate_array(&mi.input_collection, &vars) {
+        let items = match expression::evaluate_array(&mi.input_collection, &vars)
+            .and_then(|items| expression::check_cardinality(&mi.input_collection, items))
+        {
             Ok(items) => items,
             Err(failure) => {
                 let event = self.expression_incident(
