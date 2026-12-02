@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 
-use super::{Engine, EngineError, ResolvedStart};
+use super::{Engine, EngineError};
 use crate::event::Event;
 use crate::model::{ElementId, ElementKind, ProcessDefinition};
 use crate::state::{self, Key};
@@ -753,4 +753,22 @@ impl Engine {
             decision_requirements_id: deployed.drg.id.clone(),
         }
     }
+}
+
+/// A process start event's deploy-time-resolved trigger.
+pub(super) enum ResolvedStart {
+    Message {
+        message_name: String,
+        /// The start event's `io.camunda.tool:name` zeebe:property (#1499).
+        tool_name: Option<String>,
+        /// The start event's `io.camunda.tool:*` zeebe:properties subset.
+        tool_properties: std::collections::BTreeMap<String, String>,
+    },
+    Timer {
+        due_at: u64,
+        interval_millis: u64,
+        repeating: bool,
+        /// A bounded `Rn/…` cycle's fire count (#1596).
+        repetitions: Option<u32>,
+    },
 }

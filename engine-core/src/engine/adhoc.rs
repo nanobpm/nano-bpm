@@ -7,10 +7,7 @@
 use std::collections::{BTreeMap, VecDeque};
 
 use super::resolve::{JobProps, ResolvedUserTask};
-use super::{
-    adhoc_inner_instance_id, boundary, expression, AdHocPostTool, Engine, EngineError,
-    IoMappingFailure, Step,
-};
+use super::{boundary, expression, Engine, EngineError, IoMappingFailure, Step};
 use crate::event::Event;
 use crate::model::{ElementKind, Value};
 use crate::state::{self, Key};
@@ -2687,4 +2684,36 @@ impl Engine {
         }];
         (events, followups)
     }
+}
+
+/// The decision an ad-hoc container makes after a tool's output mappings are
+/// applied, driven by its `<completionCondition>` (ADR 0023 seam 4). Returned by
+/// [`Engine::adhoc_completion_after_tool`] so the leaf path
+/// (`complete_adhoc_tool`) and the mid-chain hand-off (`continue_adhoc_inner_flow`)
+/// share one canonical completion decision.
+pub(super) enum AdHocPostTool {
+    /// The completion condition triggered — finish the container now. `cancel`
+    /// mirrors `cancelRemainingInstances`: `true` cancels any still-active tools,
+    /// `false` completes only because none remain.
+    Complete { cancel: bool },
+    /// `cancelRemainingInstances=false` with other children still active — latch
+    /// the fulfilment (emitting `fulfilled_event` the first time) and park so the
+    /// container completes as its children drain, without a new agent turn or any
+    /// further activation.
+    Defer { fulfilled_event: Option<Box<Event>> },
+    /// The completion condition did not trigger — continue normally.
+    Continue,
+}
+
+/// The postfix Zeebe appends to an ad-hoc sub-process id to form its
+/// `AD_HOC_SUB_PROCESS_INNER_INSTANCE` element id
+/// (`ZeebeConstants.AD_HOC_SUB_PROCESS_INNER_INSTANCE_ID_POSTFIX`). Kept as the
+/// single source of truth so the engine (which mints inner instances) and the
+/// read model (which stamps their element type) agree.
+pub const ADHOC_INNER_INSTANCE_ID_POSTFIX: &str = "#innerInstance";
+
+/// The element id of the `AD_HOC_SUB_PROCESS_INNER_INSTANCE` that nests the tools
+/// of the ad-hoc container `container_element_id`.
+pub fn adhoc_inner_instance_id(container_element_id: &str) -> String {
+    format!("{container_element_id}{ADHOC_INNER_INSTANCE_ID_POSTFIX}")
 }

@@ -8,9 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::resolve::rearm_repetitions;
 use super::{
-    ack_outcome, definition_suspension, event_gateway_race_index, event_gateway_trigger,
-    expression, is_intermediate_catch, start_message_guard, timer_cycle, Engine,
-    PendingCorrelationAck, Step,
+    ack_outcome, definition_suspension, event_gateway_trigger, expression, start_message_guard,
+    timer_cycle, Engine, PendingCorrelationAck, Step,
 };
 use crate::event::Event;
 use crate::model::{ElementId, ElementKind, Value};
@@ -1592,4 +1591,108 @@ impl Engine {
         }
         None
     }
+}
+
+/// Whether `element_id` is an intermediate catch event — the only element
+/// class that takes part in an event-based gateway's deferred choice.
+pub(crate) fn is_intermediate_catch(
+    def: &crate::model::ProcessDefinition,
+    element_id: &str,
+) -> bool {
+    // Delegates to the one shared classification (#2076). Callers such as
+    // `event_gateway_race_index` add the legacy race model's extra
+    // single-incoming requirements on top; `event_gateway_targets` does not
+    // (Zeebe subscribes on every catch target) — an intended difference.
+    def.elements
+        .get(element_id)
+        .is_some_and(|e| e.kind.is_intermediate_catch())
+}
+
+/// One O(V + E) pass over a definition's flow graph indexing which catch
+/// events race in which event-based gateway's deferred choice, so a caller
+/// resolving many catches (runtime sibling withdrawal, migration) pays the
+/// scan once instead of per catch. Catches with no unambiguous owning gateway
+/// are simply absent from the map — the one definition of "race membership"
+/// shared by the runtime withdrawal of losing siblings and by migration
+/// (#1554), so the two can never disagree:
+///
+/// * `catch_id` must be an intermediate catch event (a malformed model routing a
+///   gateway into e.g. a service task must never have that node force-completed,
+///   which would orphan its job);
+/// * it must have exactly one incoming flow — otherwise its token may not have
+///   arrived via the gateway;
+/// * exactly one event-based gateway may route into it — otherwise the owning
+///   race is ambiguous;
+/// * that gateway must itself have exactly one incoming flow — otherwise several
+///   concurrent activations could arm several instances of each sibling in one
+///   scope, and siblings (matched by element id + scope) could not be isolated.
+pub(crate) struct EventGatewayRaceIndex<'a> {
+    owners: BTreeMap<&'a str, &'a crate::model::Element>,
+}
+
+impl<'a> EventGatewayRaceIndex<'a> {
+    /// The gateway `catch_id` races in, or `None` when it is not an
+    /// unambiguous race member.
+    pub(crate) fn owner_of(&self, catch_id: &str) -> Option<&'a crate::model::Element> {
+        self.owners.get(catch_id).copied()
+    }
+
+    /// The catch events racing in `owner`'s deferred choice, in declaration
+    /// order (non-catch targets are never part of the race).
+    pub(crate) fn members_of(&self, owner: &crate::model::Element) -> Vec<&'a str> {
+        let mut members: Vec<&'a str> = Vec::new();
+        for flow in &owner.outgoing {
+            if let Some((id, _)) = self
+                .owners
+                .get_key_value(flow.to.as_str())
+                .filter(|(_, o)| o.id == owner.id)
+            {
+                if !members.contains(id) {
+                    members.push(id);
+                }
+            }
+        }
+        members
+    }
+}
+
+/// Indexes every catch element's owning event-based gateway in one traversal
+/// of the definition: incoming-flow counts first, then a single pass over the
+/// gateways' outgoing flows recording each catch's owner — O(V + E) total,
+/// where per-catch owner lookups would each rescan the whole graph (O(C ×
+/// (V + E)) on catch-heavy models).
+pub(crate) fn event_gateway_race_index(
+    def: &crate::model::ProcessDefinition,
+) -> EventGatewayRaceIndex<'_> {
+    let mut incoming: BTreeMap<&str, usize> = BTreeMap::new();
+    for element in def.elements.values() {
+        for flow in &element.outgoing {
+            *incoming.entry(flow.to.as_str()).or_default() += 1;
+        }
+    }
+    let mut owners: BTreeMap<&str, &crate::model::Element> = BTreeMap::new();
+    for gateway in def.elements.values() {
+        if !matches!(gateway.kind, ElementKind::EventBasedGateway)
+            || incoming.get(gateway.id.as_str()).copied().unwrap_or(0) != 1
+        {
+            continue;
+        }
+        for flow in &gateway.outgoing {
+            let catch = flow.to.as_str();
+            if !is_intermediate_catch(def, catch) || incoming.get(catch).copied().unwrap_or(0) != 1
+            {
+                continue;
+            }
+            // incoming(catch) == 1 makes this gateway's flow the catch's only
+            // incoming flow, so no second gateway can claim it — a second
+            // claimant would itself be a second incoming flow. The ambiguity
+            // checks therefore reduce to the two incoming-count requirements.
+            let previous = owners.insert(catch, gateway);
+            debug_assert!(
+                previous.is_none(),
+                "catch {catch} claimed by two event-based gateways"
+            );
+        }
+    }
+    EventGatewayRaceIndex { owners }
 }

@@ -14,7 +14,10 @@
 //! [`Engine::snapshot`]/[`Engine::from_snapshot`] let a host rewind to any prior
 //! point and replay forward, since [`Engine::emit`] performs no I/O.
 
-use super::{Drive, Engine, EngineError, Paused, StepDriver};
+use std::collections::VecDeque;
+
+use super::Step;
+use super::{Drive, Engine, EngineError, StepDriver};
 use crate::command::Command;
 use crate::event::Event;
 
@@ -101,7 +104,7 @@ impl DebugSession {
 }
 
 /// Pauses after processing exactly one step.
-struct SingleStep;
+pub(super) struct SingleStep;
 
 impl StepDriver for SingleStep {
     fn after_step(&mut self, _events: &[Event]) -> Drive {
@@ -110,7 +113,7 @@ impl StepDriver for SingleStep {
 }
 
 /// Pauses on the first step whose emitted events satisfy any active breakpoint.
-struct Breakpointing<'b> {
+pub(super) struct Breakpointing<'b> {
     breakpoints: &'b [BreakCondition],
 }
 
@@ -196,4 +199,13 @@ impl Engine {
             }
         }
     }
+}
+
+/// The captured mid-drain state of the fixpoint loop: the still-pending work queue
+/// and the conditional-reevaluation cursor. Returned by [`Engine::run_with`] when a
+/// driver pauses, and fed back in to resume exactly where it left off. Opaque to
+/// callers (wraps the private [`Step`] queue), owned by a [`DebugSession`].
+pub(super) struct Paused {
+    pub(super) queue: VecDeque<Step>,
+    pub(super) cursor: usize,
 }

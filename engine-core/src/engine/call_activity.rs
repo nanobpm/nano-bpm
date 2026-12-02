@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use super::{Engine, Step, MAX_CALL_ACTIVITY_DEPTH};
+use super::{Engine, Step};
 use crate::event::Event;
 use crate::model::{ElementKind, Value};
 use crate::state::{self, Key, ProcessInstanceState};
@@ -887,3 +887,8 @@ impl Engine {
         })
     }
 }
+
+/// Maximum depth of the call-activity parent-child chain before a spawning call
+/// activity parks on an incident instead of recursing further. Guards against
+/// self / mutually-recursive callees that never terminate.
+pub(super) const MAX_CALL_ACTIVITY_DEPTH: usize = 1000;

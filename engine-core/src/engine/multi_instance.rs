@@ -7,11 +7,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use super::mi_start;
 use super::resolve::JobProps;
-use super::{
-    boundary, call_activity, expression, first_mi_step, parks_mi_child_activation, resolve, Engine,
-    Step,
-};
+use super::{boundary, call_activity, expression, resolve, Engine, Step};
 use crate::event::Event;
 use crate::model::{ElementId, ElementKind, Value};
 use crate::state::{self, Key};
@@ -1967,5 +1965,58 @@ impl Engine {
         self.process_of_instance(instance_key)?
             .element(element_id)
             .and_then(|e| e.multi_instance.clone())
+    }
+}
+
+/// Whether `events` raise a multi-instance child activation-phase incident on
+/// `child_key` (an input-mapping [`state::IoMappingRedrive::MiChildActivation`]
+/// or a behaviour [`state::IoMappingRedrive::MiChildBehaviour`] failure — a job
+/// property, user-task expression or form-linkage miss): the child stays in
+/// ACTIVATING and its `ElementActivated` is withheld (#1724).
+pub(super) fn parks_mi_child_activation(events: &[Event], child_key: state::Key) -> bool {
+    events.iter().any(|e| {
+        matches!(
+            e,
+            Event::IncidentRaised {
+                element_instance_key,
+                redrive: Some(
+                    state::IoMappingRedrive::MiChildActivation { .. }
+                        | state::IoMappingRedrive::MiChildBehaviour { .. }
+                ),
+                ..
+            } if *element_instance_key == child_key
+        )
+    })
+}
+
+/// The step a multi-instance body queues once it is activated (#1539, #2108):
+/// an empty loop completes the body; a sequential loop activates its first
+/// child directly (Zeebe's `activateChildInstance`); a parallel loop goes
+/// through one batch hop (Zeebe's `ProcessInstanceBatch ACTIVATE`) before its
+/// first child, and each child then queues its next sibling after its own
+/// behaviour (`activate_mi_child`), reproducing Zeebe's FIFO interleaving.
+pub(super) fn first_mi_step(
+    instance_key: Key,
+    element_id: String,
+    body_key: Key,
+    total: usize,
+    sequential: bool,
+) -> Step {
+    match mi_start::mi_start(total, sequential) {
+        mi_start::MiStart::Complete => Step::CompleteMiBody {
+            instance_key,
+            body_key,
+        },
+        mi_start::MiStart::FirstChild => Step::ActivateMiChild {
+            instance_key,
+            element_id,
+            body_key,
+            index: 0,
+        },
+        mi_start::MiStart::Batch => Step::ActivateMiBatch {
+            instance_key,
+            element_id,
+            body_key,
+        },
     }
 }

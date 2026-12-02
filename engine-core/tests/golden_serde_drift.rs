@@ -7,7 +7,7 @@
 //! to read back off disk:
 //!
 //! * [`EngineSnapshot`] / [`State`] — the snapshot graph
-//!   (`engine-core/src/engine/mod.rs`), written into the versioned snapshot
+//!   (`engine-core/src/engine/memory.rs`), written into the versioned snapshot
 //!   envelope introduced by L2 (#1068).
 //! * [`Event`] — the event frame (`engine-core/src/event.rs`). Migration-by-replay
 //!   (#1071) replays the journal under new code, so a silent drift in the event
@@ -165,7 +165,7 @@ fn assert_or_update_golden(name: &str, actual: &str) {
          \n\
          (1) BREAKING change (a field/variant rename, retag, type change or reorder —\n\
              anything serde's additive `#[serde(default)]` forward-compat does NOT\n\
-             rescue): bump SNAPSHOT_FORMAT_VERSION in engine-core/src/engine/mod.rs,\n\
+             rescue): bump SNAPSHOT_FORMAT_VERSION in engine-core/src/engine/memory.rs,\n\
              then regenerate the new-version corpus with\n\
                  UPDATE_GOLDEN=1 cargo test --features serde --test golden_serde_drift\n\
              and ensure #1071's replay-migrator handles the old->new transition.\n\

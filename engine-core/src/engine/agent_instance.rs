@@ -4,7 +4,7 @@
 //! a private `impl Engine` block. Pure movement of whole methods; no logic
 //! change.
 
-use super::{AgentHistoryBase, Engine, EngineError};
+use super::{Engine, EngineError};
 use crate::event::Event;
 use crate::state::{self, Key};
 
@@ -605,4 +605,17 @@ impl Engine {
         self.emit(&mut log, event);
         log
     }
+}
+
+/// The instance-derived context copied off an [`AgentInstance`](crate::agent::AgentInstance)
+/// when materialising a batch of AgentHistory turns, so the borrow is released
+/// before keys are minted / events emitted.
+pub(super) struct AgentHistoryBase {
+    instance_key: Key,
+    element_instance_key: Key,
+    process_instance_key: Key,
+    root_process_instance_key: Key,
+    bpmn_process_id: String,
+    process_definition_key: Key,
+    tenant_id: String,
 }

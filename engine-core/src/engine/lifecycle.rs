@@ -10,10 +10,8 @@ use std::sync::Arc;
 use super::join_guard::JoinKind;
 use super::resolve::JobProps;
 use super::{
-    boundary, call_activity, check_business_id, completion_step, expression, gate_activated,
-    gateway_route, gather_route_guards, join_bookkeeping, join_guard, message_start_lock,
-    opens_start_chain, route_condition_failure, Engine, EngineError, JoinGraph, RoutingFailure,
-    Step,
+    boundary, call_activity, check_business_id, completion_step, expression, gateway_route,
+    join_bookkeeping, join_guard, message_start_lock, Engine, EngineError, Step,
 };
 use crate::event::{Event, MessageStartCorrelation};
 use crate::model::{ElementId, ElementKind, IncomingFlow, Value};
@@ -3792,4 +3790,267 @@ impl Engine {
             None => Ok(Some(business_id)),
         }
     }
+}
+
+/// The dense, index-based view of a process graph the pure join guard
+/// ([`join_guard`]) decides over: the impure *collector* half of the guard.
+///
+/// Nodes are the process's elements in id order. `succ[n]` holds, for element
+/// `n`, its outgoing sequence flows (each with its own flow index into
+/// `taken`) and an edge to every boundary event attached to it; a link throw
+/// has instead only edges to its same-named catches in the same scope
+/// ([`join_guard::NO_FLOW`] for both non-flow edges). `taken[f]` is the number
+/// of tokens waiting on flow `f` into the join (`0` for every other flow).
+pub(super) struct JoinGraph<'a> {
+    pub(super) ids: Vec<&'a str>,
+    pub(super) succ: Vec<Vec<(usize, usize)>>,
+    pub(super) taken: Vec<u32>,
+    pub(super) join: usize,
+}
+
+impl<'a> JoinGraph<'a> {
+    /// The view of `process` for a guard at `join` with `arrivals` counted;
+    /// `None` when `join` is not an element of `process`.
+    pub(super) fn collect(
+        process: &'a crate::model::ProcessDefinition,
+        join: &str,
+        arrivals: &state::FlowArrivals,
+    ) -> Option<Self> {
+        let ids: Vec<&'a str> = process.elements.keys().map(String::as_str).collect();
+        let index_of = |id: &str| ids.binary_search(&id).ok();
+        let join_index = index_of(join)?;
+        let mut succ: Vec<Vec<(usize, usize)>> = vec![Vec::new(); ids.len()];
+        let mut taken = Vec::new();
+        let mut catches: Vec<(&str, Option<&str>, usize)> = Vec::new();
+        for (node, element) in process.elements.values().enumerate() {
+            if let ElementKind::LinkIntermediateCatchEvent { link_name } = &element.kind {
+                catches.push((link_name.as_str(), element.parent.as_deref(), node));
+            }
+            if let Some(host) = element.kind.attached_to().and_then(index_of) {
+                succ[host].push((node, join_guard::NO_FLOW));
+            }
+        }
+        for (node, element) in process.elements.values().enumerate() {
+            if let ElementKind::LinkIntermediateThrowEvent { link_name } = &element.kind {
+                // A link throw hands its token to its catches only: no flows,
+                // no boundary events.
+                succ[node] = catches
+                    .iter()
+                    .filter(|(name, parent, _)| {
+                        *name == link_name.as_str() && *parent == element.parent.as_deref()
+                    })
+                    .map(|(_, _, catch)| (*catch, join_guard::NO_FLOW))
+                    .collect();
+                continue;
+            }
+            let mut flows = Vec::with_capacity(element.outgoing.len());
+            for (index, flow) in element.outgoing.iter().enumerate() {
+                let Some(target) = index_of(&flow.to) else {
+                    continue;
+                };
+                let into_join = target == join_index;
+                let arrived = if into_join {
+                    process
+                        .incoming_flow(&element.id, index)
+                        .map_or(0, |(_, incoming)| arrivals.count(&incoming))
+                } else {
+                    0
+                };
+                flows.push((target, taken.len()));
+                taken.push(join_bookkeeping::flow_tokens(into_join, arrived));
+            }
+            // Flows first, then boundary edges (order is irrelevant to the
+            // decision).
+            flows.append(&mut succ[node]);
+            succ[node] = flows;
+        }
+        Some(Self {
+            ids,
+            succ,
+            taken,
+            join: join_index,
+        })
+    }
+
+    /// The node index of element `id`, if it is one.
+    pub(super) fn index_of(&self, id: &str) -> Option<usize> {
+        self.ids.binary_search(&id).ok()
+    }
+}
+
+/// Why a split gateway could not select an outgoing flow (Zeebe
+/// `CONDITION_ERROR`): a condition failed to evaluate
+/// ([`state::IncidentKind::ExpressionEvaluation`]) or nothing matched and there
+/// is no default ([`state::IncidentKind::NoMatchingSequenceFlow`]).
+#[derive(Debug)]
+pub(super) struct RoutingFailure {
+    pub(super) kind: state::IncidentKind,
+    pub(super) reason: String,
+}
+
+impl RoutingFailure {
+    fn condition(gateway: &str, element_id: &str, expression: &str, err: &str) -> Self {
+        RoutingFailure {
+            kind: state::IncidentKind::ExpressionEvaluation,
+            reason: format!(
+                "failed to evaluate condition '{expression}' at {gateway} gateway \
+                 '{element_id}': {err}"
+            ),
+        }
+    }
+
+    fn no_match(gateway: &str, element_id: &str) -> Self {
+        RoutingFailure {
+            kind: state::IncidentKind::NoMatchingSequenceFlow,
+            reason: format!(
+                "no matching outgoing sequence flow at {gateway} gateway '{element_id}'"
+            ),
+        }
+    }
+}
+
+/// Whether `events` open a `start` execution-listener chain (ADR 0037) on the
+/// element instance `eik`: an `ExecutionListenerJobCreated { event_type: Start }`
+/// record — or an incident raised while creating the chain's first listener job
+/// (`IoMappingRedrive::ExecutionListenerJob { event_type: Start }`), whose
+/// resolution mints that job — means the element stays ACTIVATING behind the
+/// chain, so its `ElementActivated` is deferred to the chain's drain (#1429) and
+/// the caller must NOT insert it. Matches are restricted to `eik`: an activation
+/// can carry OTHER element instances' records (a compensation throw appends its
+/// handlers' activations), whose chains must not suppress this marker.
+pub(super) fn opens_start_chain(events: &[Event], eik: state::Key) -> bool {
+    events.iter().any(|e| match e {
+        Event::ExecutionListenerJobCreated {
+            element_instance_key,
+            event_type: crate::model::ListenerEventType::Start,
+            ..
+        } => *element_instance_key == eik,
+        Event::IncidentRaised {
+            element_instance_key,
+            redrive:
+                Some(state::IoMappingRedrive::ExecutionListenerJob {
+                    event_type: crate::model::ListenerEventType::Start,
+                    ..
+                }),
+            ..
+        } => *element_instance_key == eik,
+        _ => false,
+    })
+}
+
+/// Zeebe parity for activation-time failures: `onActivate` (input mappings, job
+/// expressions) runs BEFORE `transitionToActivated`, so a failure leaves the
+/// element in `ACTIVATING`. If `events` raise an [`state::IoMappingRedrive::Activation`]
+/// incident on the activating element instance, that incident is re-tagged
+/// [`state::IoMappingRedrive::ActivationPending`] (so its resolution emits
+/// `ElementActivated` once the re-run succeeds) and `activated` is withheld;
+/// otherwise `activated` is inserted at `at`. An
+/// [`state::IoMappingRedrive::ActivationBody`] incident (a body-expression
+/// failure after the inputs/listeners succeeded, #1398 review) is likewise
+/// re-tagged [`state::IoMappingRedrive::ActivationBodyPending`] and withholds
+/// `activated` — the body re-run then emits it once it succeeds.
+pub(super) fn gate_activated(mut events: Vec<Event>, activated: Event, at: usize) -> Vec<Event> {
+    let eik = match &activated {
+        Event::ElementActivated {
+            element_instance_key,
+            ..
+        } => *element_instance_key,
+        _ => 0,
+    };
+    let mut parked = false;
+    for e in &mut events {
+        if let Event::IncidentRaised {
+            element_instance_key,
+            redrive: Some(redrive),
+            ..
+        } = e
+        {
+            if *element_instance_key == eik {
+                match redrive {
+                    state::IoMappingRedrive::Activation => {
+                        *redrive = state::IoMappingRedrive::ActivationPending;
+                        parked = true;
+                    }
+                    state::IoMappingRedrive::ActivationBody => {
+                        *redrive = state::IoMappingRedrive::ActivationBodyPending;
+                        parked = true;
+                    }
+                    // Already pending-tagged (the failure site detected the
+                    // pre-activation state itself): still withhold `activated`.
+                    state::IoMappingRedrive::ActivationPending
+                    | state::IoMappingRedrive::ActivationBodyPending => {
+                        parked = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if !parked {
+        events.insert(at.min(events.len()), activated);
+    }
+    events
+}
+
+/// The gathering half of split-gateway routing (#1983): evaluates every
+/// outgoing flow's condition (in execution order) into the dense
+/// [`gateway_route::Guard`] view the pure kernel decides over. Returns the
+/// guards and each position's evaluation error message (if any).
+///
+/// Conditions are NOT side-effect free: FEEL's `random number()` / `uuid()`
+/// advance the command's shared random stream. So the scan keeps the lazy
+/// routing loop's stopping points and returns only the evaluated prefix: it
+/// stops after the first condition error, and — when `stop_on_holds`
+/// (exclusive routing) — after the first holding condition. Neither kernel's
+/// decision depends on guards past those points (a hold / error wins outright),
+/// so deciding over the prefix is exact.
+pub(super) fn gather_route_guards(
+    flows: &[(usize, crate::model::SequenceFlow)],
+    variables: &BTreeMap<String, Value>,
+    stop_on_holds: bool,
+) -> (Vec<gateway_route::Guard>, Vec<Option<String>>) {
+    let mut guards = Vec::with_capacity(flows.len());
+    let mut errors = Vec::with_capacity(flows.len());
+    for (_, flow) in flows {
+        let (guard, error) = if flow.is_default {
+            (gateway_route::Guard::Default, None)
+        } else {
+            match &flow.condition {
+                None => (gateway_route::Guard::Unconditional, None),
+                Some(condition) => match condition.eval(variables) {
+                    Ok(true) => (gateway_route::Guard::Holds, None),
+                    Ok(false) => (gateway_route::Guard::Fails, None),
+                    Err(err) => (gateway_route::Guard::Errors, Some(err.0)),
+                },
+            }
+        };
+        let stop = match guard {
+            gateway_route::Guard::Errors => true,
+            gateway_route::Guard::Holds => stop_on_holds,
+            _ => false,
+        };
+        guards.push(guard);
+        errors.push(error);
+        if stop {
+            break;
+        }
+    }
+    (guards, errors)
+}
+
+/// The [`RoutingFailure`] for the condition at kernel position `pos`.
+pub(super) fn route_condition_failure(
+    gateway: &str,
+    element_id: &str,
+    flows: &[(usize, crate::model::SequenceFlow)],
+    errors: &[Option<String>],
+    pos: usize,
+) -> RoutingFailure {
+    let expression = flows
+        .get(pos)
+        .and_then(|(_, f)| f.condition.as_ref())
+        .map(|c| c.expression.as_str())
+        .unwrap_or_default();
+    let err = errors.get(pos).cloned().flatten().unwrap_or_default();
+    RoutingFailure::condition(gateway, element_id, expression, &err)
 }
