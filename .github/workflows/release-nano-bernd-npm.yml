@@ -16,6 +16,9 @@ on:
       - 'nano-bernd-npm-v*'
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
 jobs:
   publish:
     if: startsWith(github.ref, 'refs/tags/nano-bernd-npm-v')
@@ -29,14 +32,14 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # Only a main-reachable release tag may publish (#1830).
       - uses: ./.github/actions/assert-release-ref
         with:
           tag-pattern: '^nano-bernd-npm-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
@@ -46,7 +49,7 @@ jobs:
       - name: Upgrade npm (OIDC-capable)
         run: npm install -g npm@11.5.1
 
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@92e73e19cbfb3981e63ef478a16f95f415e634d3 # 1.99.0
         with:
           targets: wasm32-unknown-unknown
 

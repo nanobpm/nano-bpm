@@ -35,7 +35,7 @@ runs:
     # verifies the sha256 of every restored archive.
     - name: Cache release archives
       if: inputs.mold == 'true' || inputs.binaryen == 'true'
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.cache/nanobpm-build-tools
         key: build-tools-${{ runner.os }}-${{ runner.arch }}-m${{ inputs.mold }}-b${{ inputs.binaryen }}-${{ hashFiles('.github/actions/build-tools/install.sh') }}

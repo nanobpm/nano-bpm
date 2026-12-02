@@ -53,16 +53,16 @@ jobs:
       # Size of the nightly window (a PR validation run sweeps a small one).
       WINDOW: ${{ github.event_name == 'pull_request' && '8' || '64' }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '21'
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
-      - uses: dtolnay/rust-toolchain@1.99.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@92e73e19cbfb3981e63ef478a16f95f415e634d3 # 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine-core
       - name: Install mold linker
@@ -77,7 +77,7 @@ jobs:
       # into: restoring the build stamp + `.nano-traces-classpath` without
       # ~/.m2 makes capture.sh skip Maven and hand javac missing JAR paths.
       # The `-m2` key suffix invalidates older caches that lacked ~/.m2.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cache/nano-zeebe-traces
@@ -85,9 +85,11 @@ jobs:
           key: zeebe-traces-m2-${{ hashFiles('formal/parity/zeebe-pin.json') }}
       - name: Resolve seeds
         id: seeds
+        env:
+          INPUT_SEEDS: ${{ github.event.inputs.seeds }}
         run: |
-          if [ -n "${{ github.event.inputs.seeds }}" ]; then
-            echo "seeds=${{ github.event.inputs.seeds }}" >> "$GITHUB_OUTPUT"
+          if [ -n "$INPUT_SEEDS" ]; then
+            echo "seeds=$INPUT_SEEDS" >> "$GITHUB_OUTPUT"
           else
             # Rotating window: day number since the epoch x window size, offset
             # past the committed fixed-seed budget (seeds < 1000000).
@@ -107,7 +109,7 @@ jobs:
             --work "$RUNNER_TEMP/fuzz" $file
       - name: Upload the minimised cases
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: zeebe-fuzz-cases
           path: |

@@ -10,7 +10,7 @@ import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { duckdbVersion, libduckdbAsset, lockedCrateVersion } from './libduckdb-version.mjs';
+import { duckdbVersion, libduckdbAsset, libduckdbSha256, lockedCrateVersion } from './libduckdb-version.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -98,6 +98,14 @@ test('libduckdb version derives from processos/Cargo.lock', () => {
   assert.equal(duckdbVersion('1.20103.0'), '2.1.3');
   const lock = readFileSync(join(root, 'processos', 'Cargo.lock'), 'utf8');
   assert.match(duckdbVersion(lockedCrateVersion(lock)), /^\d+\.\d+\.\d+$/);
+});
+
+test('the locked libduckdb release has a pinned sha256 that the action verifies', () => {
+  const lock = readFileSync(join(root, 'processos', 'Cargo.lock'), 'utf8');
+  assert.match(libduckdbSha256(duckdbVersion(lockedCrateVersion(lock))), /^[0-9a-f]{64}$/);
+  assert.throws(() => libduckdbSha256('0.0.0'), /no pinned sha256/);
+  const t = readFileSync(join(root, '.github', 'actions', 'libduckdb', 'action.yml'), 'utf8');
+  assert.match(t, /sha256sum -c/);
 });
 
 // A job with system binaryen (wasm-opt on PATH) makes wasm-pack skip the

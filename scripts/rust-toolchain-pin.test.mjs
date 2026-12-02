@@ -26,8 +26,11 @@ export function drift(yaml, channel) {
   const lines = yaml.split('\n');
   const bad = [];
   lines.forEach((line, i) => {
-    const m = line.match(/dtolnay\/rust-toolchain@([^\s#]+)/);
-    if (!m) return;
+    const raw = line.match(/dtolnay\/rust-toolchain@([^\s#]+)(?:\s*#\s*(\S+))?/);
+    if (!raw) return;
+    // A SHA-pinned use (#2286) names its ref in the trailing `# <ref>` comment;
+    // the comment is then the ref this guard checks.
+    const m = [raw[0], /^[0-9a-f]{40}$/.test(raw[1]) && raw[2] ? raw[2] : raw[1]];
     // The step's explicit `toolchain:` input overrides the action ref, so it
     // must be inspected too. The step spans the following lines that are
     // indented deeper than its `- ` list marker.
@@ -102,6 +105,11 @@ test('drift detector rejects @stable and unpinned @master, allows a pinned night
     drift('  - uses: dtolnay/rust-toolchain@1.98.1\n    with:\n      toolchain: stable', '1.98.1'),
     ['line 1: @1.98.1 overridden by toolchain: stable'],
   );
+  // A SHA pin is checked through its trailing `# <ref>` comment (#2286).
+  const sha = 'df2a88e9fe4098bad09cb42c3dec7187f15861fc';
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # 1.98.1`, '1.98.1'), []);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha} # stable`, '1.98.1'), ['line 1: @stable']);
+  assert.deepEqual(drift(`  - uses: dtolnay/rust-toolchain@${sha}`, '1.98.1'), [`line 1: @${sha}`]);
   // The next step's input is not attributed to this one.
   assert.deepEqual(
     drift('  - uses: dtolnay/rust-toolchain@1.98.1\n  - uses: other@v1\n    with:\n      toolchain: stable', '1.98.1'),

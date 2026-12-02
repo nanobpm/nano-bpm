@@ -9,11 +9,11 @@ description: >-
 runs:
   using: composite
   steps:
-    - uses: actions/setup-java@v5
+    - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
       with:
         distribution: temurin
         java-version: '17'
-    - uses: astral-sh/setup-uv@v7
+    - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
     - name: Restore the cached openapi-generator JAR (#1684)
       uses: ./.github/actions/openapi-generator-cache
     - name: Generate the REST models (scripts/generate.sh)

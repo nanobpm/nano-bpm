@@ -27,12 +27,12 @@ runs:
           echo "binaryen=cached" >> "$GITHUB_OUTPUT"
         fi
     - name: Cache the wasm-pack binary
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.cargo/bin/wasm-pack
         key: wasm-pack-${{ runner.os }}-${{ steps.wasmpack.outputs.version }}
     - name: Cache wasm-pack's downloaded tools (wasm-bindgen, binaryen/wasm-opt)
-      uses: actions/cache@v4
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.cache/nanobpm-wasm-pack
         key: wasm-pack-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.wasmpack.outputs.binaryen }}-${{ steps.wasmpack.outputs.version }}-${{ hashFiles('engine-wasm/Cargo.lock') }}

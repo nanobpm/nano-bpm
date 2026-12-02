@@ -56,7 +56,7 @@ jobs:
     name: Generate REST layer + build console
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # Fail fast if the pushed tag and the gateway crate version disagree. The
       # tag is the source of truth for the stamped binary (NANOBPM_VERSION in
@@ -76,14 +76,14 @@ jobs:
             exit 1
           fi
 
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '17'
 
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
           cache: npm
@@ -93,7 +93,7 @@ jobs:
       # (engine-wasm -> console/src/wasm) so the distribution ships a freshly
       # release-built wasm rather than whatever artifact happens to be committed.
       - name: Install Rust toolchain (wasm32)
-        uses: dtolnay/rust-toolchain@1.99.0
+        uses: dtolnay/rust-toolchain@92e73e19cbfb3981e63ef478a16f95f415e634d3 # 1.99.0
         with:
           targets: wasm32-unknown-unknown
 
@@ -102,10 +102,7 @@ jobs:
         with:
           mold: 'true'
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: console-wasm
-          workspaces: engine-wasm
+      # No Swatinem/rust-cache: release builds start cold (#2286).
 
       - name: Install wasm-pack + restore its cached tool downloads (#1461)
         # Pinned install (Makefile WASM_PACK_VERSION) plus a cached
@@ -157,7 +154,7 @@ jobs:
           node ../scripts/engine-parity.mjs dist/engine-wasm.json
 
       - name: Upload prebuilt sources
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: prebuilt-sources
           include-hidden-files: true
@@ -255,30 +252,27 @@ jobs:
             os: windows-2022
             asset: nanobpm-gateway-rest-server-win32-x64.exe
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # Restore generated/, generated-console/, server/src/stub_impls.rs,
       # server/src/response_contract_schema.json and console/dist into the
       # workspace (all git-ignored, so no conflict with the checkout).
       - name: Download prebuilt sources
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: prebuilt-sources
           path: .
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@1.99.0
+        uses: dtolnay/rust-toolchain@92e73e19cbfb3981e63ef478a16f95f415e634d3 # 1.99.0
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: ${{ matrix.target }}
-          workspaces: server
+      # No Swatinem/rust-cache: release builds start cold (#2286).
 
       - name: Install zig (cross C compiler/linker)
         if: matrix.zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.13.0
 
@@ -359,7 +353,7 @@ jobs:
           mkdir -p dist
           cp "$src" "dist/${{ matrix.asset }}"
 
-      - uses: actions/upload-artifact@v6
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: ${{ matrix.asset }}
           path: dist/${{ matrix.asset }}
@@ -392,17 +386,17 @@ jobs:
       # an actionable error) when the App is not configured.
       - name: Mint the release-automation GitHub App token
         id: app-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         # The PR branches from (and targets) main, not the tag. The App token
         # is persisted for the push so the branch triggers CI.
         with:
           ref: main
           token: ${{ steps.app-token.outputs.token }}
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Open and queue the allowlist pruning PR
@@ -502,7 +496,7 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # Only a main-reachable release tag may publish (#1830).
       - uses: ./.github/actions/assert-release-ref
@@ -510,7 +504,7 @@ jobs:
           tag-pattern: '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
       - name: Download built binaries
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: dist
           pattern: nanobpm-gateway-rest-server-*

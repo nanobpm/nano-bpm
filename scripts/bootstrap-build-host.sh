@@ -34,6 +34,16 @@ done
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
+# fetch_installer URL: download a remote install script to a temp file over
+# HTTPS (TLS 1.2+, fail on HTTP errors) and print its path. The script is then
+# run from disk rather than piped from the network into a shell (#2286), so a
+# truncated or failed download never executes partially.
+fetch_installer() {
+  local f
+  f=$(mktemp)
+  curl --proto '=https' --tlsv1.2 -fsSL -o "$f" "$1"
+  printf '%s\n' "$f"
+}
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ]; then
@@ -83,7 +93,9 @@ if have cargo; then
   log "rust present: $(cargo --version)"
 else
   log "installing rust via rustup"
-  curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain stable --profile minimal
+  installer=$(fetch_installer https://sh.rustup.rs)
+  sh "$installer" -y --default-toolchain stable --profile minimal
+  rm -f "$installer"
   # shellcheck disable=SC1091
   . "$HOME/.cargo/env"
 fi
@@ -96,7 +108,9 @@ if have uv; then
   log "uv present: $(uv --version)"
 else
   log "installing uv"
-  curl -fsSL https://astral.sh/uv/install.sh | sh
+  installer=$(fetch_installer https://astral.sh/uv/install.sh)
+  sh "$installer"
+  rm -f "$installer"
   export PATH="$HOME/.local/bin:$PATH"
 fi
 
@@ -113,7 +127,9 @@ if [ "$WANT_NODE" = 1 ]; then
     log "node present: $(node --version) (npm $(npm --version 2>/dev/null))"
   else
     log "installing Node.js ${NODE_MAJOR}.x via NodeSource"
-    curl -fsSL "https://deb.nodesource.com/setup_${NODE_MAJOR}.x" | $SUDO -E bash - >/dev/null
+    installer=$(fetch_installer "https://deb.nodesource.com/setup_${NODE_MAJOR}.x")
+    $SUDO -E bash "$installer" >/dev/null
+    rm -f "$installer"
     $SUDO DEBIAN_FRONTEND=noninteractive apt-get install -y nodejs >/dev/null
     log "node installed: $(node --version) (npm $(npm --version))"
   fi
