@@ -975,7 +975,7 @@ fn attach_archive(conn: &Connection, archive: &Path) -> rusqlite::Result<()> {
     // become terminal), so the per-commit fsync is off the read model's hot path.
     // See `archive_sync_pragma`.
     conn.pragma_update(
-        Some(rusqlite::DatabaseName::Attached("terminal_archive")),
+        Some("terminal_archive"),
         "synchronous",
         archive_sync_pragma(),
     )?;
