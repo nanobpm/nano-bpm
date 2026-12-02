@@ -210,9 +210,19 @@ fn titled_problem_response(
     res
 }
 
+/// `400` for a request body stream that failed while being peeked.
+fn body_read_failure(path: &str) -> Response {
+    problem_response(
+        StatusCode::BAD_REQUEST,
+        "Failed to read the request body.",
+        path,
+        None,
+    )
+}
+
 /// Axum middleware rewriting every non-problem-detail `/v2` error response
 /// into a Camunda-shaped problem detail.
-pub(crate) async fn guard(req: Request, next: Next) -> Response {
+pub(crate) async fn guard(mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_string();
     if !path.starts_with("/v2/") && path != "/v2" {
         return next.run(req).await;
@@ -227,44 +237,59 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    // An exact size hint decides emptiness; a body without one (chunked, no
-    // Content-Length) is peeked so an empty chunked body counts as missing.
-    let (req, body_empty) = match axum::body::HttpBody::size_hint(req.body()).exact() {
-        Some(n) => (req, n == 0),
-        None => {
-            let (parts, body) = req.into_parts();
-            let Ok((body, empty)) = peek_is_empty(body).await else {
-                return problem_response(
-                    StatusCode::BAD_REQUEST,
-                    "Failed to read the request body.",
-                    &path,
-                    None,
-                );
-            };
-            (Request::from_parts(parts, body), empty)
-        }
+    // Body-independent checks never wait on the body (#2237): the pre-handler
+    // checks are decided from the headers alone unless their answer depends on
+    // whether the body is empty, and the body is only peeked for its first
+    // non-whitespace byte when a shape rejection is possible at all. So a
+    // bodyless route (`GET /v2/topology`) or a header-rejectable request is
+    // answered without reading a single body byte.
+    let query = req.uri().query().map(str::to_string);
+    let pre = |body_empty: bool| {
+        nanobpmn_request_diagnostics::camunda_request::pre_handler_rejection(
+            method.as_str(),
+            &path,
+            query.as_deref(),
+            content_type.as_deref(),
+            body_empty,
+        )
     };
-    if let Some(r) = nanobpmn_request_diagnostics::camunda_request::pre_handler_rejection(
+    let (if_empty, if_non_empty) = (pre(true), pre(false));
+    let shape_possible = nanobpmn_request_diagnostics::camunda_request::body_shape_rejection(
         method.as_str(),
         &path,
-        req.uri().query(),
         content_type.as_deref(),
-        body_empty,
-    ) {
+        b"[",
+    )
+    .is_some();
+    let rejection = if if_empty == if_non_empty {
+        if_non_empty
+    } else {
+        // Only now does emptiness decide the answer. An exact size hint
+        // decides it; a body without one (chunked, no Content-Length) is
+        // peeked so an empty chunked body counts as missing.
+        let empty = match axum::body::HttpBody::size_hint(req.body()).exact() {
+            Some(n) => n == 0,
+            None => {
+                let (parts, body) = req.into_parts();
+                let Ok((body, empty)) = peek_is_empty(body).await else {
+                    return body_read_failure(&path);
+                };
+                req = Request::from_parts(parts, body);
+                empty
+            }
+        };
+        if empty { if_empty } else { if_non_empty }
+    };
+    if let Some(r) = rejection {
         return rejection_response(r, &path);
     }
 
     // A JSON body whose top-level value is not an object is rejected before
     // the handler too; only its first non-whitespace byte decides (#2237).
-    let req = if content_type.is_some() && !body_empty {
+    if shape_possible && axum::body::HttpBody::size_hint(req.body()).exact() != Some(0) {
         let (parts, body) = req.into_parts();
         let Ok((body, first)) = peek_first_non_ws(body, PEEK_NON_WS_CAP).await else {
-            return problem_response(
-                StatusCode::BAD_REQUEST,
-                "Failed to read the request body.",
-                &path,
-                None,
-            );
+            return body_read_failure(&path);
         };
         if let Some(r) = nanobpmn_request_diagnostics::camunda_request::body_shape_rejection(
             method.as_str(),
@@ -274,10 +299,8 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
         ) {
             return rejection_response(r, &path);
         }
-        Request::from_parts(parts, body)
-    } else {
-        req
-    };
+        req = Request::from_parts(parts, body);
+    }
 
     // Only `oneOf` creation bodies need the request to tailor the detail.
     let inspect =

@@ -986,3 +986,41 @@ async fn whitespace_prefix_look_ahead_finds_first_byte() {
     let all = axum::body::to_bytes(body, usize::MAX).await.expect("body");
     assert_eq!(&all[..], b"  \n [1]");
 }
+
+/// Body-independent answers never wait on, or fail on, the body (#2237): a
+/// chunked body that never yields (or errors) must neither stall a bodyless
+/// route nor replace a header-decided 415 with a body-read 400.
+#[tokio::test]
+async fn body_independent_answers_do_not_read_the_body() {
+    let app = app();
+    let pending = || {
+        Body::from_stream(futures_util::stream::pending::<
+            Result<bytes::Bytes, std::io::Error>,
+        >())
+    };
+    let failing = || {
+        Body::from_stream(futures_util::stream::iter([Err::<bytes::Bytes, _>(
+            std::io::Error::other("boom"),
+        )]))
+    };
+    let within = |fut| tokio::time::timeout(std::time::Duration::from_secs(5), fut);
+    // A bodyless route is not stalled by a withheld body.
+    let a = within(send(&app, Method::GET, "/v2/topology", None, pending()))
+        .await
+        .expect("GET /v2/topology must not wait on the body");
+    assert_eq!(a.status, StatusCode::OK, "{}", a.body);
+    // A header-decided media-type rejection is immediate and wins over a
+    // failing stream.
+    for body in [pending(), failing()] {
+        let a = within(send(
+            &app,
+            Method::POST,
+            "/v2/process-instances",
+            Some("text/plain"),
+            body,
+        ))
+        .await
+        .expect("415 must not wait on the body");
+        assert_eq!(a.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", a.body);
+    }
+}
