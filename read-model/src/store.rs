@@ -2784,6 +2784,16 @@ impl ReadStore {
         self.reset_inner(true)
     }
 
+    /// The reset that precedes a rebuild from the journal events at and above
+    /// `floor` (#2147). A zero floor means the rebuild replays the whole
+    /// journal from its start, so it must drop archived correlations exactly
+    /// like [`ReadStore::reset_from_journal_start`]; a positive floor means the
+    /// archive is the only copy of the compacted prefix, so it is kept. Callers
+    /// pass the floor instead of choosing a reset, so the two cannot disagree.
+    pub fn reset_for_rebuild_from(&self, floor: u64) -> rusqlite::Result<()> {
+        self.reset_inner(floor == 0)
+    }
+
     fn reset_inner(&self, clear_archived: bool) -> rusqlite::Result<()> {
         // Serialize against the adaptive pruner's separate connection in-process
         // (see `write_lock`), exactly like `export`/`advance_exported`: `reset`
@@ -15069,6 +15079,38 @@ mod element_instance_tests {
         assert_eq!(keys, vec![7_000_007, 7_000_008]);
         drop(shard_b);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rebuild_reset_from_zero_floor_discards_archived_correlations() {
+        // #2147: a zero-floor surviving-tail rebuild replays the whole journal,
+        // so it must clear the archive exactly like a journal-start reset,
+        // while a positive floor keeps the compacted prefix's only copy.
+        for (floor, expected) in [(0_u64, vec![7_000_010]), (1, vec![7_000_009, 7_000_010])] {
+            let base = temp_base(&format!("2147-floor-{floor}"));
+            let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+            let discarded = remote_correlation_events(7_000_009, 49);
+            shard_b
+                .export(&discarded.iter().collect::<Vec<_>>())
+                .unwrap();
+            shard_b.reset_for_reseed().unwrap();
+            shard_b.reset_for_rebuild_from(floor).unwrap();
+            let replayed = remote_correlation_events(7_000_010, 50);
+            shard_b
+                .export(&replayed.iter().collect::<Vec<_>>())
+                .unwrap();
+            shard_b.reset_for_reseed().unwrap();
+            shard_b.replay_terminal_archive().unwrap();
+            let mut keys: Vec<_> = shard_b
+                .correlated_message_subscriptions()
+                .iter()
+                .map(|r| r.subscription_key)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(keys, expected, "floor {floor}");
+            drop(shard_b);
+            let _ = std::fs::remove_dir_all(&base);
+        }
     }
 
     #[test]

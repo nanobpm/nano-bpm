@@ -4020,7 +4020,9 @@ fn rebuild_from_surviving_tail(
     surviving: &[&Event],
     export_ctx: &str,
 ) -> rusqlite::Result<()> {
-    shard.reset()?;
+    // #2147: a zero floor replays the whole journal and must drop archived
+    // correlations; a positive floor keeps them (the prefix's only copy).
+    shard.reset_for_rebuild_from(floor)?;
     if floor > 0 {
         shard.advance_exported(floor as usize)?;
     }
