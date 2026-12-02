@@ -435,8 +435,8 @@ impl Engine {
     }
 
     /// Shared child-process spawn for a call activity, whether it is reached on
-    /// an ordinary sequence flow ([`spawn_call_activity_child`]) or as an ad-hoc
-    /// tool ([`activate_adhoc_tool`], issue #1159). Resolves the callee id (a
+    /// an ordinary sequence flow ([`Engine::spawn_call_activity_child`]) or as an ad-hoc
+    /// tool ([`Engine::activate_adhoc_tool`], issue #1159). Resolves the callee id (a
     /// literal or a FEEL `=` expression, evaluated against `eval_view`), guards
     /// runaway recursion, resolves the called definition, and — on success —
     /// creates the child process instance seeded with the caller-prepared
@@ -869,4 +869,21 @@ pub(super) enum CallScope {
     /// An event planned earlier in this batch already registers the scope
     /// (listener scope, multi-instance child under its body).
     PreRegistered,
+}
+
+impl Engine {
+    /// Whether `instance_key` can own a call-activity child: `false` only when
+    /// its definition is known, contains no call activity in `elements`, and
+    /// has no ad-hoc catalog. Ad-hoc tools (call activities and their
+    /// follow-ups included) are pruned from `elements` into `d.adhoc`, so any
+    /// ad-hoc container is conservatively a possible owner (r4642693352) —
+    /// fail closed.
+    pub(super) fn may_own_call_activity_child(&self, instance_key: Key) -> bool {
+        self.process_of_instance(instance_key).is_none_or(|d| {
+            !d.adhoc.is_empty()
+                || d.elements
+                    .values()
+                    .any(|e| matches!(e.kind, ElementKind::CallActivity { .. }))
+        })
+    }
 }

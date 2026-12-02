@@ -19,7 +19,7 @@
 # Engine::<fn>"), keeping the scope at the guard surface rather than the whole
 # 19k-line module. boundary.rs and flow_scope.rs are included whole (they are
 # the boundary-event and flow-scope guard modules).
-examine_globs = ["src/engine/mod.rs", "src/engine/boundary.rs", "src/engine/flow_scope.rs"]
+examine_globs = ["src/engine/mod.rs", "src/engine/lifecycle.rs", "src/engine/command.rs", "src/engine/adhoc.rs", "src/engine/multi_instance.rs", "src/engine/timers_catch.rs", "src/engine/deploy.rs", "src/engine/setup.rs", "src/engine/agent_instance.rs", "src/engine/incidents.rs", "src/engine/jobs.rs", "src/engine/listeners.rs", "src/engine/user_task.rs", "src/engine/compensation_escalation.rs", "src/engine/boundary.rs", "src/engine/flow_scope.rs"]
 examine_re = [
     'Engine::\w*join\w*',
     'Engine::\w*gateway\w*',

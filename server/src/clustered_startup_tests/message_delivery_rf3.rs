@@ -267,6 +267,7 @@ async fn boot(
         None,
         vec![starter_process()],
         journal_root,
+        false,
     )
     .await;
     let key = correlation_key();
