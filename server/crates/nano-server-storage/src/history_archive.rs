@@ -124,46 +124,55 @@ impl DirArchive {
     /// gzip reader stops there, hiding every member appended after it. So a
     /// restarted writer starts a fresh segment after the highest existing
     /// sequence for the day.
-    fn segment_for(&mut self, now_ms: u64) -> PathBuf {
+    ///
+    /// Fails closed: if the directory scan or a segment stat errors, the
+    /// append fails instead of guessing a sequence, since a wrong guess can
+    /// reopen a segment with a torn tail and hide every later member.
+    fn segment_for(&mut self, now_ms: u64) -> io::Result<PathBuf> {
         let day = utc_day(now_ms);
         let (mut cur_day, mut seq) = match self.current.take() {
             Some(c) => c,
-            None => (
-                day.clone(),
-                self.last_seq(&day).map_or(0, |s| s.saturating_add(1)),
-            ),
+            None => (day.clone(), next_seq(self.last_seq(&day)?)?),
         };
         if cur_day != day {
             // Re-derive from disk on every day change: the clock may have
             // moved back to a day that already has segments, one of which can
             // carry a torn tail. Never reopen one; start after the highest.
-            seq = self.last_seq(&day).map_or(0, |s| s.saturating_add(1));
+            seq = next_seq(self.last_seq(&day)?)?;
             cur_day = day;
         }
         loop {
             let path = self.segment_path(&cur_day, seq);
-            let full = std::fs::metadata(&path)
-                .map(|m| m.len() >= self.max_segment_bytes)
-                .unwrap_or(false);
+            let full = match std::fs::metadata(&path) {
+                Ok(m) => m.len() >= self.max_segment_bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            };
             if !full {
                 self.current = Some((cur_day, seq));
-                return path;
+                return Ok(path);
             }
-            seq = seq.saturating_add(1);
+            seq = next_seq(Some(seq))?;
         }
     }
 
-    fn last_seq(&self, day: &str) -> Option<u32> {
+    /// Highest existing segment sequence for `day`. Any scan error is
+    /// returned, never read as "no segments" (that would restart at 0).
+    fn last_seq(&self, day: &str) -> io::Result<Option<u32>> {
         let prefix = format!("history-p{}-{day}-", self.partition);
-        std::fs::read_dir(&self.dir)
-            .ok()?
-            .filter_map(|e| e.ok())
-            .filter_map(|e| {
-                let name = e.file_name().into_string().ok()?;
-                let rest = name.strip_prefix(&prefix)?;
-                rest.strip_suffix(".ndjson.gz")?.parse::<u32>().ok()
-            })
-            .max()
+        let mut max = None;
+        for entry in std::fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let parsed = name
+                .strip_prefix(&prefix)
+                .and_then(|r| r.strip_suffix(".ndjson.gz"))
+                .and_then(|r| r.parse::<u32>().ok());
+            if let Some(n) = parsed {
+                max = max.max(Some(n));
+            }
+        }
+        Ok(max)
     }
 
     /// Durably appends one eviction batch. `lines` are the archived records
@@ -179,7 +188,7 @@ impl DirArchive {
             repair_manifest_tail(&self.manifest_path())?;
             self.manifest_tainted = false;
         }
-        let path = self.segment_for(now_ms);
+        let path = self.segment_for(now_ms)?;
         if !path.exists() {
             self.dir_sync_pending = true;
         }
@@ -330,6 +339,17 @@ fn repair_manifest_tail(path: &Path) -> io::Result<()> {
 /// `create_dir_all` that also fsyncs the parent of every directory it
 /// created, so a power loss cannot drop the new directory entries (and with
 /// them the acknowledged archive files beneath) after eviction committed.
+/// The sequence after `last` (0 when there is none). Errors instead of
+/// wrapping or saturating, either of which would reuse an existing segment.
+fn next_seq(last: Option<u32>) -> io::Result<u32> {
+    match last {
+        None => Ok(0),
+        Some(s) => s
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("archive segment sequence exhausted for the day")),
+    }
+}
+
 fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
     let mut missing = Vec::new();
     let mut cur = Some(dir);
@@ -630,6 +650,33 @@ mod tests {
         let report = read_segment(&seg, MAX_RECORD_BYTES, |_| n += 1).unwrap();
         assert_eq!(n, 1);
         assert!(report.torn_tail.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn segment_sequence_never_wraps_or_saturates() {
+        assert_eq!(next_seq(None).unwrap(), 0);
+        assert_eq!(next_seq(Some(4)).unwrap(), 5);
+        assert!(next_seq(Some(u32::MAX)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_archive_dir_fails_the_append_instead_of_reusing_sequence_zero() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("scan-error");
+        let mut a = DirArchive::open(&dir, 1, 1 << 20).unwrap();
+        a.append(&["{\"instanceKey\":1}".to_string()], 0).unwrap();
+        // A fresh writer must scan the dir; make that scan fail.
+        a.current = None;
+        let perms = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let r = a.append(&["{\"instanceKey\":2}".to_string()], 0);
+        std::fs::set_permissions(&dir, perms).unwrap();
+        assert!(
+            r.is_err(),
+            "scan error must fail the append, not restart at seq 0"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
