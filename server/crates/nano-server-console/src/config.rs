@@ -537,6 +537,19 @@ pub fn ide_env_readable(name: &str) -> bool {
     name.starts_with(IDE_ENV_PREFIX) && !env_name_is_secret(name, &prefix)
 }
 
+/// The value an IDE config field may show for env var `env`: `None` unless the
+/// name passes `ide_env_readable` and the value is non-blank, and always run
+/// through the shared value redactor, so an allowed name (e.g.
+/// `NANOBPMN_NODES`) can never leak URL credentials embedded in its value.
+fn ide_field_value(env: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if !ide_env_readable(env) {
+        return None;
+    }
+    lookup(env)
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| nano_server_runtime::secret_env::redact_value(&v))
+}
+
 /// `GET /console/api/config/ide` — toolchain dependencies + language packs.
 pub fn ide_config_json() -> serde_json::Value {
     let packs = extensions::all_extensions();
@@ -574,9 +587,7 @@ pub fn ide_config_json() -> serde_json::Value {
                     value: f
                         .env
                         .as_deref()
-                        .filter(|e| ide_env_readable(e))
-                        .and_then(|e| std::env::var(e).ok())
-                        .filter(|v| !v.trim().is_empty()),
+                        .and_then(|e| ide_field_value(e, |n| std::env::var(n).ok())),
                 })
                 .collect(),
         })
@@ -593,6 +604,22 @@ mod tests {
     use nano_server_runtime::backpressure::parse_sla_mode;
 
     use super::*;
+
+    #[test]
+    fn ide_field_values_redact_embedded_credentials() {
+        let lookup = |_: &str| Some("http://n1:8080, http://admin:hunter2@peer:8080".to_string());
+        let got = ide_field_value("NANOBPMN_NODES", lookup);
+        assert_eq!(got.as_deref(), Some("http://n1:8080, http://***@peer:8080"));
+        let got = ide_field_value("NANOBPMN_NODE_BIN", |_| {
+            Some("https://u:pw@host/bin?token=abc".to_string())
+        });
+        assert_eq!(got.as_deref(), Some("https://***@host/bin?token=***"));
+        assert_eq!(
+            ide_field_value("NANOBPMN_NODE_BIN", |_| Some("  ".into())),
+            None
+        );
+        assert_eq!(ide_field_value("HOME", |_| Some("/x".into())), None);
+    }
 
     #[test]
     fn ide_env_reads_are_prefix_restricted() {

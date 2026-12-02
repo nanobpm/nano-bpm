@@ -1427,7 +1427,10 @@ pub(crate) fn safe_entrypoint(raw: &str) -> Option<&str> {
         return None;
     }
     let path = Path::new(ep);
-    if path.is_absolute()
+    // An option-shaped value (`--require=/tmp/x.cjs`, `-e ...`) is handed to the
+    // runtime as an argv element and would be parsed as a flag, not a file.
+    if ep.starts_with('-')
+        || path.is_absolute()
         || ep.starts_with('/')
         || ep.starts_with('\\')
         || path.components().any(|c| {
@@ -10626,6 +10629,16 @@ mod tests {
         assert_eq!(safe_entrypoint(""), None);
         assert_eq!(safe_entrypoint("/abs.ts"), None);
         assert_eq!(safe_entrypoint("a/../../b.ts"), None);
+        for opt in [
+            "--require=/tmp/payload.cjs",
+            "-r/tmp/payload.cjs",
+            "--import=data:text/javascript,1",
+            " -e",
+            "-",
+        ] {
+            assert_eq!(safe_entrypoint(opt), None, "{opt}");
+        }
+        assert_eq!(safe_entrypoint("src/-dash.ts"), Some("src/-dash.ts"));
     }
 
     #[test]

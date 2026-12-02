@@ -85,12 +85,13 @@ pub fn redact_value(value: &str) -> String {
         .join(",")
 }
 
-/// Splits `value` at each comma that is directly followed by `scheme://`.
+/// Splits `value` at each comma followed (after optional whitespace, which
+/// `cluster.rs` trims from each peer URL) by `scheme://`.
 fn list_items(value: &str) -> Vec<&str> {
     let mut items = Vec::new();
     let mut start = 0;
     for (i, c) in value.char_indices() {
-        if c == ',' && i > start && starts_with_scheme(&value[i + 1..]) {
+        if c == ',' && i > start && starts_with_scheme(value[i + 1..].trim_start()) {
             items.push(&value[start..i]);
             start = i + 1;
         }
@@ -183,6 +184,28 @@ mod tests {
             Ok(DEFAULT_SECRET_ENV_PREFIX)
         );
         assert_eq!(secret_env_prefix(Some("X_")).as_deref(), Ok("X_"));
+    }
+
+    #[test]
+    fn redacts_every_url_in_a_list_with_whitespace_after_commas() {
+        for (input, want) in [
+            (
+                "http://n1:8080, http://bob:hunter2@n2:8080",
+                "http://n1:8080, http://***@n2:8080",
+            ),
+            (
+                "http://a:p1@n1:8080 ,\t http://b:p2@n2:8080",
+                "http://***@n1:8080 ,\t http://***@n2:8080",
+            ),
+            (
+                "http://n1:8080,\n  https://c:p3@n3:8080/x?token=t",
+                "http://n1:8080,\n  https://***@n3:8080/x?token=***",
+            ),
+        ] {
+            let got = redact_value(input);
+            assert_eq!(got, want);
+            assert!(!got.contains("hunter2") && !got.contains("p1") && !got.contains("p3"));
+        }
     }
 
     #[test]

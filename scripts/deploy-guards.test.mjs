@@ -59,3 +59,17 @@ test('API token with a single quote: exit 2, nothing wiped', () => {
   assert.equal(r.status, 2);
   assert.equal(r.sshCalled, false);
 });
+
+for (const [name, tok] of [
+  ['leading-padded', ' '.repeat(31) + 'x'],
+  ['trailing-padded', 'x' + ' '.repeat(31)],
+  ['tab-padded', '\t'.repeat(31) + 'x'],
+  ['newline-padded', 'x'.repeat(16) + '\n' + 'x'.repeat(16)],
+]) {
+  test(`API token with whitespace (${name}): exit 2, nothing wiped`, () => {
+    const r = run({ ...SECRET, NANO_API_TOKEN: tok });
+    assert.equal(r.status, 2);
+    assert.equal(r.sshCalled, false);
+    assert.match(r.stderr, /whitespace/);
+  });
+}
