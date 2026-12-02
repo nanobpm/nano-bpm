@@ -336,7 +336,19 @@ export class FalconClient extends EventEmitter {
 
   private resolveCommand(frame: CommandResultFrame): void {
     const pending = this.pendingCommands.get(frame.corr);
-    if (!pending) return;
+    if (!pending) {
+      // An uncorrelated failure (corr 0) is a refused `subscribe` (#2302): the
+      // server names the job type. Unrecord it so a reconnect does not replay
+      // it, and surface the failure instead of silently dropping job delivery.
+      if (frame.corr === 0 && !(frame.status >= 200 && frame.status < 300)) {
+        const body = frame.body as { jobType?: unknown } | null | undefined;
+        if (body && typeof body === 'object' && typeof body.jobType === 'string') {
+          this.subscriptions.delete(body.jobType);
+        }
+        this.emit('error', new CommandError(frame.status, frame.body));
+      }
+      return;
+    }
     this.pendingCommands.delete(frame.corr);
     if (frame.status >= 200 && frame.status < 300) {
       pending.resolve(frame.body);
@@ -561,9 +573,14 @@ export class FalconClient extends EventEmitter {
   }
 
   private registerAwait(corr: number): Promise<InstanceCompletedFrame> {
-    return new Promise<InstanceCompletedFrame>((resolve, reject) => {
+    const completion = new Promise<InstanceCompletedFrame>((resolve, reject) => {
       this.pendingAwaits.set(corr, { resolve, reject });
     });
+    // A failed command (e.g. the await-cap 429) rejects this promise too, but
+    // the caller exits on the command error before awaiting it. Mark it handled
+    // here so it never becomes an unhandled rejection; awaiting it still throws.
+    completion.catch(() => {});
+    return completion;
   }
 
   private sendCommand(corr: number, frame: ClientFrame): Promise<unknown> {
