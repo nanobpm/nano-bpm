@@ -72,6 +72,9 @@ done
 LGRC=()
 for pid in "${LG[@]}"; do rc=0; wait "$pid" || rc=$?; LGRC+=("$rc"); done
 for i in 0 1 2; do
+  # A node that died under load fails the run (its peers' loadgens can still
+  # report positive rates).
+  kill -0 "${PIDS[$i]}" 2>/dev/null || { echo "node $i exited during the load run; see $OUT/node-$i.log"; exit 1; }
   # A failed scrape fails the run; a successful scrape with no RPC series
   # (binaries predating #2256) leaves an empty file.
   curl -fsS "http://127.0.0.1:$((18080+i))/metrics" >"$OUT/metrics-$i.txt" ||
@@ -102,6 +105,16 @@ summarize() {
             if (k && last >= 15+d-1 && span > 0 && sum > 0 && psum > 0) { printf "node %d: completed/s=%.0f (PROGRESS, %d completions over %.1fs)\n", n, sum/span, sum, span; exit 0 }
             exit 1 }' "$OUT/loadgen-$i.log"; then continue; fi
     echo "node $i: FAILED (loadgen exit $rc, no RESULT with positive producedRate/tput, and PROGRESS does not cover the ${DUR}s window with positive counts; see $OUT/loadgen-$i.log)"
+  done
+  for i in 0 1 2; do
+    # A replica that fail-stopped on divergence and auto-resynced still lets
+    # every loadgen report positive rates, so a degraded run must not pass:
+    # any non-zero divergence counter or DIVERGE log line fails it.
+    div=$(awk '/^nanobpm_raft_divergence_total/ { s+=$NF } END { print s+0 }' "$OUT/metrics-$i.txt")
+    dlog=$(grep -cE 'DIVERGE' "$OUT/node-$i.log" || true)
+    if [ "$div" != 0 ] || [ "$dlog" != 0 ]; then
+      echo "node $i: FAILED (replica divergence: divergence_total=$div, DIVERGE log lines=$dlog; see $OUT/node-$i.log)"
+    fi
   done
   for i in 0 1 2; do
     # OpenRaft logs each replication RPC error twice (WARN "error replication"
