@@ -45,10 +45,10 @@ RAFT_LAG_DURING=${RAFT_LAG_DURING:-5000}; RAFT_LAG_AFTER=${RAFT_LAG_AFTER:-0}
 # fails, so a cluster-wide scrape failure cannot vanish from the record.
 # Partition count: one source for the cluster config and the Raft checker.
 PARTITIONS=${PARTITIONS:-12}
-raft_sample() { # <phase> <sample>
+raft_sample() { # <phase> <sample> [per-scrape timeout s, default 5]
   echo "$1 $2 mark"
   for i in 0 1 2; do
-    curl -fsS --max-time 5 "http://127.0.0.1:$((18080+i))/metrics" 2>/dev/null |
+    curl -fsS --max-time "${3:-5}" "http://127.0.0.1:$((18080+i))/metrics" 2>/dev/null |
       sed -n 's/^nanobpm_raft_last_applied_index{partition="\([0-9]*\)"} \([0-9]*\)$/\1 \2/p' |
       while read -r p a; do echo "$1 $2 $i $p $a"; done || true
   done
@@ -112,10 +112,16 @@ LGRC=()
 for pid in "${LG[@]}"; do rc=0; wait "$pid" || rc=$?; LGRC+=("$rc"); done
 wait "$SAMPLER" 2>/dev/null || true; SAMPLER=""
 # Post-run convergence: once the load stops every replica must catch up.
-# Retry within RAFT_SETTLE_S; keep only the final sample.
-for t in $(seq "$RAFT_SETTLE_S"); do
-  raft_sample after 999999 >"$OUT/raft-progress-after.txt"
+# Retry until a wall-clock RAFT_SETTLE_S deadline (each scrape's timeout is
+# capped by the remaining budget, so hung endpoints cannot stretch it); keep
+# only the final sample. At least one sample is always taken.
+settle_end=$((SECONDS + RAFT_SETTLE_S))
+while :; do
+  left=$((settle_end - SECONDS)); [ "$left" -ge 1 ] || left=1
+  per=$(( (left + 2) / 3 )); [ "$per" -le 5 ] || per=5
+  raft_sample after 999999 "$per" >"$OUT/raft-progress-after.txt"
   [ -z "$(raft_check 1 "$OUT/raft-progress-after.txt")" ] && break
+  [ "$SECONDS" -lt "$settle_end" ] || break
   sleep 1
 done
 cat "$OUT/raft-progress-after.txt" >>"$OUT/raft-progress.txt"; rm -f "$OUT/raft-progress-after.txt"
