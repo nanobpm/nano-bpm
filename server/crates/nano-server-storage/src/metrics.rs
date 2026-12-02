@@ -97,6 +97,14 @@ struct Metrics {
     /// means the remote exporter rejected a batch as unacceptable; the node
     /// dropped it (delivery is best-effort in remote mode) rather than wedging.
     read_model_export_drops_total: IntCounter,
+    /// Read-model history retention (#1781) — see `record_history_eviction`.
+    history_evicted_instances_total: prometheus::IntCounterVec,
+    history_archive_failures_total: IntCounter,
+    history_archive_last_success_seconds: IntGauge,
+    history_storage_bytes: prometheus::IntGaugeVec,
+    history_retention_mode: prometheus::IntGaugeVec,
+    disk_pressure_degraded: IntGauge,
+    disk_pressure_unmeasurable: IntGauge,
     /// Off-heap orphans quarantined inside replicated (Raft) state-machine
     /// application, where the durable `VariablesLost` incident is deliberately
     /// NOT raised (it would mint a replica-local key and wall-clock timestamp,
@@ -283,7 +291,8 @@ struct Metrics {
     /// Cumulative count of admission sheds — one per `createProcessInstance`
     /// rejected by [`admission_shed`](crate::AppServer::admission_shed), labelled
     /// by `reason` (which rail tripped: `create_queue`, `active_backlog`,
-    /// `create_backlog`, `exporter`, `pipeline_bytes`, `mem_watermark`). Lets a
+    /// `create_backlog`, `exporter`, `pipeline_bytes`, `mem_watermark`,
+    /// `disk_pressure`, `drain_halt`). Lets a
     /// dashboard confirm that overload is being *shed* rather than silently
     /// accumulated in memory, and which rail is doing the shedding.
     admission_shed_total: prometheus::IntCounterVec,
@@ -583,6 +592,60 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
          export queue (best-effort remote delivery).",
     )
     .expect("valid counter");
+
+    let history_evicted_instances_total = prometheus::IntCounterVec::new(
+        prometheus::Opts::new(
+            "nanobpm_history_evicted_instances_total",
+            "Terminal process instances evicted from the read model by history \
+             retention (#1781), by how: `archive` (durably archived first) or \
+             `drop` (deleted without an archive — opt-in history loss).",
+        ),
+        &["mode"],
+    )
+    .expect("valid counter");
+    let history_archive_failures_total = IntCounter::new(
+        "nanobpm_history_archive_failures_total",
+        "History archive batches the archive target did not acknowledge; the \
+         eviction was rolled back, so nothing was deleted (#1781).",
+    )
+    .expect("valid counter");
+    let history_archive_last_success_seconds = IntGauge::new(
+        "nanobpm_history_archive_last_success_timestamp_seconds",
+        "Unix time of the last history batch durably acknowledged by the archive \
+         (0 = none yet). Archive lag = now minus this while evictions are due (#1781).",
+    )
+    .expect("valid gauge");
+    let history_storage_bytes = prometheus::IntGaugeVec::new(
+        prometheus::Opts::new(
+            "nanobpm_history_storage_bytes",
+            "Read-model history storage figures (#1781): `read_model` (live bytes \
+             across shards), `budget` (retention budget), `disk_free` (free bytes on \
+             the data volume), `reserve` (free-space floor kept for journal/snapshots/OS).",
+        ),
+        &["kind"],
+    )
+    .expect("valid gauge");
+    let history_retention_mode = prometheus::IntGaugeVec::new(
+        prometheus::Opts::new(
+            "nanobpm_history_retention_mode",
+            "The active read-model retention mode (1 on the active `mode` label): \
+             off, archive, drop or fixed (#1781).",
+        ),
+        &["mode"],
+    )
+    .expect("valid gauge");
+    let disk_pressure_degraded = IntGauge::new(
+        "nanobpm_disk_pressure_degraded",
+        "1 while free disk is below the history reserve and new process instances \
+         are rejected (disk-pressure degradation, #1781); 0 otherwise.",
+    )
+    .expect("valid gauge");
+    let disk_pressure_unmeasurable = IntGauge::new(
+        "nanobpm_disk_pressure_unmeasurable",
+        "1 while no protected data volume's free space can be measured, so the \
+         disk-pressure rail fails open and cannot protect the node (#1781); 0 otherwise.",
+    )
+    .expect("valid gauge");
 
     let stream_connections_active = IntGauge::new(
         "nanobpm_stream_connections_active",
@@ -1026,6 +1089,13 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(stream_credit_stalls_total.clone())))
         .and(registry.register(Box::new(read_model_export_retries_total.clone())))
         .and(registry.register(Box::new(read_model_export_drops_total.clone())))
+        .and(registry.register(Box::new(history_evicted_instances_total.clone())))
+        .and(registry.register(Box::new(history_archive_failures_total.clone())))
+        .and(registry.register(Box::new(history_archive_last_success_seconds.clone())))
+        .and(registry.register(Box::new(history_storage_bytes.clone())))
+        .and(registry.register(Box::new(history_retention_mode.clone())))
+        .and(registry.register(Box::new(disk_pressure_degraded.clone())))
+        .and(registry.register(Box::new(disk_pressure_unmeasurable.clone())))
         .and(registry.register(Box::new(offheap_orphans_unreported_total.clone())))
         .and(registry.register(Box::new(stream_connections_active.clone())))
         .and(registry.register(Box::new(stream_frame_processing_seconds.clone())))
@@ -1106,6 +1176,13 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         stream_credit_stalls_total,
         read_model_export_retries_total,
         read_model_export_drops_total,
+        history_evicted_instances_total,
+        history_archive_failures_total,
+        history_archive_last_success_seconds,
+        history_storage_bytes,
+        history_retention_mode,
+        disk_pressure_degraded,
+        disk_pressure_unmeasurable,
         offheap_orphans_unreported_total,
         stream_connections_active,
         stream_frame_processing_seconds,
@@ -1654,6 +1731,12 @@ pub fn set_engine_cardinality(partition: u64, instances: usize, jobs: usize, act
 /// counter shows shed rate and which rail is active — the observability that
 /// makes "is the cluster shedding or silently gathering?" answerable.
 pub fn record_admission_shed(reason: &str) {
+    // Every shed label must feed the aggregate `admission_shed_total`
+    // (dashboard + provisioning); an unlisted reason silently drops out.
+    debug_assert!(
+        SHED_REASONS.contains(&reason),
+        "admission shed reason {reason:?} missing from SHED_REASONS"
+    );
     METRICS
         .admission_shed_total
         .with_label_values(&[reason])
@@ -1833,6 +1916,60 @@ pub fn record_read_model_export_retry() {
 /// allowed to wedge the pipeline.
 pub fn record_read_model_export_drop() {
     METRICS.read_model_export_drops_total.inc();
+}
+
+/// Counts `count` terminal instances evicted by history retention (#1781),
+/// labelled `archive` (archived before deletion) or `drop` (deleted without an
+/// archive — the opt-in loss the operator chose).
+pub fn record_history_eviction(archived: bool, count: u64) {
+    let mode = if archived { "archive" } else { "drop" };
+    METRICS
+        .history_evicted_instances_total
+        .with_label_values(&[mode])
+        .inc_by(count);
+}
+
+/// Records one history archive batch the target failed to acknowledge (#1781).
+pub fn record_history_archive_failure() {
+    METRICS.history_archive_failures_total.inc();
+}
+
+/// Records a history archive batch durably acknowledged at `unix_secs`.
+pub fn record_history_archive_success(unix_secs: u64) {
+    METRICS
+        .history_archive_last_success_seconds
+        .set(unix_secs.min(i64::MAX as u64) as i64);
+}
+
+/// Sets one read-model history storage figure (`read_model`, `budget`,
+/// `disk_free`, `reserve`) in bytes (#1781).
+pub fn set_history_storage_bytes(kind: &str, bytes: u64) {
+    METRICS
+        .history_storage_bytes
+        .with_label_values(&[kind])
+        .set(bytes.min(i64::MAX as u64) as i64);
+}
+
+/// Marks `mode` as the active read-model retention mode (#1781).
+pub fn set_history_retention_mode(mode: &str) {
+    for m in ["off", "archive", "drop", "fixed"] {
+        METRICS
+            .history_retention_mode
+            .with_label_values(&[m])
+            .set(i64::from(m == mode));
+    }
+}
+
+/// Sets the disk-pressure degradation flag gauge (#1781).
+pub fn set_disk_pressure_degraded(degraded: bool) {
+    METRICS.disk_pressure_degraded.set(i64::from(degraded));
+}
+
+/// Sets the disk-pressure "cannot measure any protected volume" gauge (#1781).
+pub fn set_disk_pressure_unmeasurable(unmeasurable: bool) {
+    METRICS
+        .disk_pressure_unmeasurable
+        .set(i64::from(unmeasurable));
 }
 
 /// Records one off-heap-orphan quarantine detected inside replicated (Raft)
@@ -2035,13 +2172,17 @@ pub struct MetricsSnapshot {
 
 /// The shed rails (labels of `nanobpm_admission_shed_total`), summed into a
 /// single total for the dashboard's "shed since boot" counter.
-const SHED_REASONS: [&str; 6] = [
+const SHED_REASONS: [&str; 10] = [
     "create_queue",
     "active_backlog",
     "create_backlog",
     "exporter",
     "pipeline_bytes",
     "mem_watermark",
+    "disk_pressure",
+    "drain_halt",
+    "tier1_global",
+    "tier2_process",
 ];
 
 /// Reads every metric handle once and returns a point-in-time snapshot.
@@ -2093,6 +2234,30 @@ pub fn snapshot() -> MetricsSnapshot {
 
 #[cfg(test)]
 mod tests {
+    /// Drift guard: every literal reason passed to `record_admission_shed`
+    /// in the server binary must be listed in `SHED_REASONS`, or it drops
+    /// out of the aggregate total (and trips the debug_assert at runtime).
+    #[test]
+    fn every_server_shed_call_site_reason_is_in_shed_reasons() {
+        let main_rs = include_str!("../../../src/main.rs");
+        let needle = "record_admission_shed(\"";
+        let mut found = 0;
+        for (i, _) in main_rs.match_indices(needle) {
+            let rest = &main_rs[i + needle.len()..];
+            let end = rest.find('"').expect("closing quote");
+            let reason = &rest[..end];
+            assert!(
+                super::SHED_REASONS.contains(&reason),
+                "shed reason {reason:?} emitted in server/src/main.rs is missing from SHED_REASONS"
+            );
+            found += 1;
+        }
+        assert!(found > 0, "no record_admission_shed call sites found");
+        for r in super::SHED_REASONS {
+            super::record_admission_shed(r);
+        }
+    }
+
     use super::*;
 
     #[test]

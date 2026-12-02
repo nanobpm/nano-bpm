@@ -1244,6 +1244,9 @@ the whole second steady phase — the disk overshoot is fixed.
 
 ### Tuning guidance (users)
 
+- (Since https://github.com/nanobpm/nano-bpm/issues/1781 the default is `off`
+  unless an archive directory is configured, and `adaptive` is an alias of the
+  opt-in `drop` mode — see `docs/history-retention.md`.)
 - `NANOBPMN_HISTORY_RETENTION=adaptive` + `NANOBPMN_HISTORY_RETENTION_MB=<n>`
   caps **live** read-model data per shard near `<n>` MB. Budget is per shard;
   a node owning K partitions uses up to `K × <n>` MB of live history.
