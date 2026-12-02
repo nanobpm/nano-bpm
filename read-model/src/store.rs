@@ -2402,6 +2402,30 @@ impl std::fmt::Display for PruneError {
 
 impl std::error::Error for PruneError {}
 
+/// A retention pass that failed part-way: `committed` is what earlier chunks
+/// of the same pass already evicted (and, in archive mode, archived) before
+/// `error` stopped it. Those chunks are committed, so the caller must still
+/// record them; only the failing chunk was rolled back.
+#[derive(Debug)]
+pub struct PrunePassError {
+    /// Evictions committed by this pass before the failure.
+    pub committed: EvictionSummary,
+    /// Why the pass stopped.
+    pub error: PruneError,
+}
+
+impl std::fmt::Display for PrunePassError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} (after {} committed evictions)",
+            self.error, self.committed.count
+        )
+    }
+}
+
+impl std::error::Error for PrunePassError {}
+
 impl From<rusqlite::Error> for PruneError {
     fn from(e: rusqlite::Error) -> Self {
         PruneError::Sql(e)
@@ -3467,7 +3491,8 @@ impl ReadStore {
     /// key range, completion-time span) so the caller can record the loss. With
     /// `archive` (archive-then-prune, #1781), each chunk is handed to the hook
     /// before it is deleted; a hook error rolls that chunk back and is returned,
-    /// so nothing unarchived is ever deleted.
+    /// so nothing unarchived is ever deleted. The error carries the chunks this
+    /// pass already committed ([`PrunePassError::committed`]).
     #[cfg(feature = "native")]
     pub fn adaptive_prune_once(
         &self,
@@ -3477,7 +3502,7 @@ impl ReadStore {
         batch: usize,
         max_deletes: usize,
         mut archive: Option<ArchiveHook<'_, '_>>,
-    ) -> Result<EvictionSummary, PruneError> {
+    ) -> Result<EvictionSummary, PrunePassError> {
         let mut total = EvictionSummary::default();
         let (_, live) = page_stats(conn);
         if live < high_bytes {
@@ -3495,7 +3520,17 @@ impl ReadStore {
             // so the exporter interleaves and is never starved for a whole wake.
             let evicted = {
                 let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-                prune_oldest_terminal(conn, want, archive.as_deref_mut())?
+                match prune_oldest_terminal(conn, want, archive.as_deref_mut()) {
+                    Ok(evicted) => evicted,
+                    // Earlier chunks of this pass are committed: report them
+                    // with the error so the caller still records them.
+                    Err(error) => {
+                        return Err(PrunePassError {
+                            committed: total,
+                            error,
+                        });
+                    }
+                }
             };
             if evicted.count == 0 {
                 break;
@@ -12697,6 +12732,48 @@ mod definition_xml_tests {
         assert!(store.process_instance(5).is_some());
         assert!(rows_left_for(&store, 5).contains(&"variables"));
         assert!(rows_left_for(&store, 5).contains(&"element_instances"));
+    }
+
+    #[test]
+    fn adaptive_prune_failure_reports_already_committed_chunks() {
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-pruner-partial-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ReadStore::open(Some(&path)).unwrap();
+        for k in 1..=4u64 {
+            let created = created_event(k);
+            let done = Event::ProcessInstanceCompleted { instance_key: k };
+            store.export(&[&created, &done]).unwrap();
+        }
+        let mut conn = store.prune_connection().unwrap().expect("file-backed");
+        // First chunk (2 instances) is acknowledged, the second fails.
+        let mut calls = 0;
+        let mut hook = |_: &[String]| -> std::io::Result<()> {
+            calls += 1;
+            if calls == 1 {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("archive unreachable"))
+            }
+        };
+        let err = store
+            .adaptive_prune_once(&mut conn, 1, 1, 2, 4096, Some(&mut hook))
+            .unwrap_err();
+        assert!(matches!(err.error, super::PruneError::Archive(_)), "{err}");
+        assert_eq!(err.committed.count, 2);
+        assert_eq!((err.committed.min_key, err.committed.max_key), (1, 2));
+        assert!(store.process_instance(1).is_none());
+        assert!(store.process_instance(3).is_some());
+        drop(conn);
+        drop(store);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
     }
 
     #[test]

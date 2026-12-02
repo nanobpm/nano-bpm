@@ -6004,7 +6004,11 @@ fn build_server(
     } else {
         0
     });
-    disk_pressure.observe(disk_inputs.free);
+    // Every volume holding durable state is protected, sampled the same way at
+    // startup and afterwards (journal-independent: also with the segmented
+    // journal off), so the rail never judges one volume and then another.
+    observe_disk_pressure(disk_pressure, protected_disk_free());
+    spawn_disk_pressure_sampler();
     let mut archive_dir: Option<std::path::PathBuf> = None;
     let shard_retention = match retention {
         RetentionCfg::Off => ShardRetention::Off,
@@ -6589,31 +6593,39 @@ fn spawn_adaptive_pruner(
                         None,
                     ),
                 };
-                match result {
-                    Ok(summary) => {
-                        if summary.count > 0 && archived {
-                            nano_server_storage::metrics::record_history_archive_success(
-                                unix_now_ms() / 1000,
-                            );
-                        }
-                        if archive_failing && summary.count > 0 {
-                            archive_failing = false;
-                            tracing::info!(partition, "history archive recovered");
-                        }
-                        record_history_eviction(partition, &summary, archived);
+                // A failed pass may still have committed earlier chunks: record
+                // them first so no committed eviction goes unreported.
+                let (summary, error) = match result {
+                    Ok(summary) => (summary, None),
+                    Err(e) => (e.committed, Some(e.error)),
+                };
+                if summary.count > 0 {
+                    if archived {
+                        nano_server_storage::metrics::record_history_archive_success(
+                            unix_now_ms() / 1000,
+                        );
                     }
-                    Err(nanobpmn_read_model::PruneError::Archive(e)) => {
+                    if archive_failing && error.is_none() {
+                        archive_failing = false;
+                        tracing::info!(partition, "history archive recovered");
+                    }
+                    record_history_eviction(partition, &summary, archived);
+                }
+                match error {
+                    None => {}
+                    Some(nanobpmn_read_model::PruneError::Archive(e)) => {
                         nano_server_storage::metrics::record_history_archive_failure();
                         if !archive_failing {
                             archive_failing = true;
                             tracing::error!(
                                 partition,
+                                committed = summary.count,
                                 "history archive did not acknowledge an eviction batch ({e}); \
-                                 nothing was deleted, retrying"
+                                 that batch was not deleted, retrying"
                             );
                         }
                     }
-                    Err(e) => tracing::warn!("adaptive retention prune failed: {e}"),
+                    Some(e) => tracing::warn!("adaptive retention prune failed: {e}"),
                 }
                 // Size-gated WAL checkpoint on the pruner thread, every wake and
                 // independent of whether we pruned: concentrates all checkpoint
@@ -8021,6 +8033,35 @@ mod disk_pressure_rail_tests {
         assert!(reason.contains("2048 MiB"), "{reason}");
         observe_disk_pressure(&p, Some(3 * 1024 * 1024 * 1024));
         assert_eq!(disk_pressure_shed_reason(&p), None);
+    }
+
+    #[test]
+    fn the_tightest_measurable_volume_decides() {
+        assert_eq!(super::min_known_free(&[Some(10), Some(3)]), Some(3));
+        assert_eq!(super::min_known_free(&[None, Some(7)]), Some(7));
+        assert_eq!(super::min_known_free(&[None, None]), None);
+        assert_eq!(super::min_known_free(&[]), None);
+    }
+
+    #[test]
+    fn forwarded_creates_obey_disk_pressure_without_placement_protection() {
+        let p = DiskPressure::new();
+        p.set_reserve(2 * 1024 * 1024 * 1024);
+        observe_disk_pressure(&p, Some(1024 * 1024 * 1024));
+        let (status, reason) = super::forwarded_create_admission(false, || None, &p)
+            .expect("degraded owner rejects forwarded creates");
+        assert_eq!(status, 503);
+        assert!(reason.starts_with("Disk pressure"), "{reason}");
+        // Placement protection on: the full gate (which includes the rail)
+        // decides and its shed is rerouteable.
+        let (_, rerouted) =
+            super::forwarded_create_admission(true, || Some("x".to_string()), &p).unwrap();
+        assert!(
+            rerouted.starts_with(super::PLACEMENT_SHED_MARKER),
+            "{rerouted}"
+        );
+        observe_disk_pressure(&p, Some(3 * 1024 * 1024 * 1024));
+        assert_eq!(super::forwarded_create_admission(false, || None, &p), None);
     }
 
     #[test]
@@ -16070,10 +16111,12 @@ impl ServerImpl {
         // marker) so ingress can reroute it to an owner with headroom, instead of
         // being overrun by work placed on it. This closes the gap where forwarded
         // creates bypassed the owner's own admission gates. Off by default.
-        if self.placement_mode.protects()
-            && let Some(reason) = self.create_should_shed()
-        {
-            return Err((503, format!("{PLACEMENT_SHED_MARKER} {reason}")));
+        if let Some(err) = forwarded_create_admission(
+            self.placement_mode.protects(),
+            || self.create_should_shed(),
+            nano_server_storage::disk_pressure::global(),
+        ) {
+            return Err(err);
         }
         // ADR-0020 Tier-1: a forwarded create is still subject to the owner node's
         // global engine-saturation guard (the shared write path is this node's).
@@ -32069,10 +32112,65 @@ fn sample_storage_usage(
     let disk = disk_space_bytes(&shared.dir);
     health.set_disk(disk);
     log_health_alert_transitions(health, thresholds);
-    observe_disk_pressure(
-        nano_server_storage::disk_pressure::global(),
-        disk.map(|(free, _)| free),
-    );
+}
+
+/// The directories whose volumes hold durable state: the journal's and the
+/// read model's (they may be separate filesystems via `NANOBPMN_READ_DB`).
+fn protected_data_dirs() -> Vec<PathBuf> {
+    let (journal, db) = resolve_data_paths();
+    let mut dirs: Vec<PathBuf> = [journal, db]
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p.parent().map(std::path::Path::to_path_buf))
+        .map(|d| {
+            if d.as_os_str().is_empty() {
+                PathBuf::from(".")
+            } else {
+                d
+            }
+        })
+        .collect();
+    dirs.dedup();
+    dirs
+}
+
+/// The smallest measurable free space across `samples` — the rail degrades
+/// when ANY protected volume is below the reserve. `None` only when no volume
+/// could be measured.
+fn min_known_free(samples: &[Option<u64>]) -> Option<u64> {
+    samples.iter().flatten().copied().min()
+}
+
+/// Free bytes on the tightest protected volume (see [`protected_data_dirs`]).
+fn protected_disk_free() -> Option<u64> {
+    let samples: Vec<Option<u64>> = protected_data_dirs()
+        .iter()
+        .map(|d| disk_space_bytes(d).map(|(free, _)| free))
+        .collect();
+    min_known_free(&samples)
+}
+
+/// Refreshes the disk-pressure rail (#1781) on its own thread for every
+/// persistent deployment, independent of the journal mode, so a node both
+/// enters degradation as the disk fills and leaves it once space is freed.
+fn spawn_disk_pressure_sampler() {
+    if protected_data_dirs().is_empty() {
+        return; // in-memory: nothing on disk to protect
+    }
+    let spawned = std::thread::Builder::new()
+        .name("disk-pressure".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(STORAGE_USAGE_SAMPLE_INTERVAL);
+                observe_disk_pressure(
+                    nano_server_storage::disk_pressure::global(),
+                    protected_disk_free(),
+                );
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::error!("could not start the disk-pressure sampler: {e}");
+    }
 }
 
 /// Feeds a free-space sample to the disk-pressure rail (#1781) and logs each
@@ -32095,6 +32193,25 @@ fn observe_disk_pressure(
         ),
         None => {}
     }
+}
+
+/// The owner-side admission decision for a forwarded create. With placement
+/// protection on, the full [`ServerImpl::create_should_shed`] gate applies and a
+/// shed carries [`PLACEMENT_SHED_MARKER`] so ingress reroutes. With it off, the
+/// disk-pressure rail (#1781) still applies: it is always on, so a forwarded
+/// create must never bypass it just because placement protection is disabled.
+fn forwarded_create_admission(
+    placement_protects: bool,
+    should_shed: impl FnOnce() -> Option<String>,
+    pressure: &nano_server_storage::disk_pressure::DiskPressure,
+) -> Option<(u16, String)> {
+    if placement_protects {
+        return should_shed().map(|reason| (503, format!("{PLACEMENT_SHED_MARKER} {reason}")));
+    }
+    disk_pressure_shed_reason(pressure).map(|reason| {
+        crate::metrics::record_admission_shed("disk_pressure");
+        (503, reason)
+    })
 }
 
 /// The create-admission rejection message while the node is in disk-pressure

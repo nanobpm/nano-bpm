@@ -49,6 +49,7 @@ impl DirArchive {
     /// target is caught at startup, not at the first eviction.
     pub fn open(dir: &Path, partition: u64, max_segment_bytes: u64) -> io::Result<Self> {
         std::fs::create_dir_all(dir)?;
+        repair_manifest_tail(&dir.join(format!("manifest-p{partition}.ndjson")))?;
         Ok(Self {
             dir: dir.to_path_buf(),
             partition,
@@ -76,12 +77,19 @@ impl DirArchive {
 
     /// Picks the segment for a batch written at `now_ms`: the current one
     /// unless the UTC day changed or it reached the size limit. On the first
-    /// call it resumes after the highest existing sequence for the day.
+    /// call after [`DirArchive::open`] it never reuses an existing segment: a
+    /// crash mid-append may have left a torn gzip member at its tail, and a
+    /// gzip reader stops there, hiding every member appended after it. So a
+    /// restarted writer starts a fresh segment after the highest existing
+    /// sequence for the day.
     fn segment_for(&mut self, now_ms: u64) -> PathBuf {
         let day = utc_day(now_ms);
         let (mut cur_day, mut seq) = match self.current.take() {
             Some(c) => c,
-            None => (day.clone(), self.last_seq(&day).unwrap_or(0)),
+            None => (
+                day.clone(),
+                self.last_seq(&day).map_or(0, |s| s.saturating_add(1)),
+            ),
         };
         if cur_day != day {
             cur_day = day;
@@ -162,6 +170,23 @@ impl DirArchive {
         }
         Ok(())
     }
+}
+
+/// Truncates a torn final line (a crash mid-append leaves no trailing `\n`)
+/// so the next manifest entry starts on its own line and every line parses.
+fn repair_manifest_tail(path: &Path) -> io::Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if bytes.is_empty() || bytes.ends_with(b"\n") {
+        return Ok(());
+    }
+    let keep = bytes.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1);
+    let file = OpenOptions::new().write(true).open(path)?;
+    file.set_len(keep as u64)?;
+    file.sync_all()
 }
 
 fn write_and_sync(file: &mut File, bytes: &[u8]) -> io::Result<()> {
@@ -308,7 +333,7 @@ mod tests {
         assert!(dir.join("history-p0-20261121-0000.ndjson.gz").exists());
         assert!(dir.join("history-p0-20261121-0001.ndjson.gz").exists());
         assert!(dir.join("history-p0-20261122-0000.ndjson.gz").exists());
-        // A restarted writer resumes after the last full segment of the day.
+        // A restarted writer starts a fresh segment after the last of the day.
         let mut b = DirArchive::open(&dir, 0, 1).unwrap();
         b.append(&line, t).unwrap();
         assert!(dir.join("history-p0-20261121-0002.ndjson.gz").exists());
@@ -353,6 +378,43 @@ mod tests {
         for l in std::fs::read_to_string(&manifest).unwrap().lines() {
             serde_json::from_str::<serde_json::Value>(l).unwrap();
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restart_after_a_torn_tail_keeps_new_batches_readable() {
+        let dir = tmp("torn");
+        let t = 1_795_262_400_000;
+        {
+            let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+            a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
+        }
+        // Simulate a crash mid-append: a torn gzip member and manifest line.
+        let seg0 = dir.join("history-p0-20261121-0000.ndjson.gz");
+        let manifest = dir.join("manifest-p0.ndjson");
+        let mut f = OpenOptions::new().append(true).open(&seg0).unwrap();
+        f.write_all(&[0x1f, 0x8b, 0x08, 0x00]).unwrap();
+        let mut m = OpenOptions::new().append(true).open(&manifest).unwrap();
+        m.write_all(br#"{"file":"hist"#).unwrap();
+        drop((f, m));
+
+        let mut b = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        b.append(&[r#"{"instanceKey":2}"#.to_string()], t).unwrap();
+        // The new batch went to a fresh, fully decodable segment.
+        let seg1 = dir.join("history-p0-20261121-0001.ndjson.gz");
+        let keys: Vec<u64> = gunzip_all(&seg1)
+            .lines()
+            .map(|l| instance_key_of(l).unwrap())
+            .collect();
+        assert_eq!(keys, vec![2]);
+        // The torn manifest line was dropped; every line parses.
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&manifest)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1]["file"], "history-p0-20261121-0001.ndjson.gz");
         std::fs::remove_dir_all(&dir).ok();
     }
 }
