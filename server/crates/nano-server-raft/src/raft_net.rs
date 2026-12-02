@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use openraft::BasicNode;
-use openraft::error::{NetworkError, RPCError, RaftError, Unreachable};
+use openraft::error::{NetworkError, PayloadTooLarge, RPCError, RaftError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
@@ -99,10 +99,224 @@ pub(crate) fn encode_rpc_payload(json: String) -> (String, bool) {
     }
 }
 
+/// Default cap (bytes) on a decoded Raft RPC payload: 256 MiB. Far above any
+/// legitimate AppendEntries batch or InstallSnapshot chunk, but finite so a
+/// peer cannot inflate a tiny deflate stream into unbounded memory (#2302).
+pub const DEFAULT_MAX_RPC_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+/// The configured cap on a decoded Raft RPC payload
+/// (`NANOBPMN_RAFT_MAX_RPC_BYTES`, default [`DEFAULT_MAX_RPC_PAYLOAD_BYTES`],
+/// floored at 64 KiB). Read once per process.
+pub fn max_rpc_payload_bytes() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NANOBPMN_RAFT_MAX_RPC_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MAX_RPC_PAYLOAD_BYTES)
+            .max(64 * 1024)
+    })
+}
+
+/// WebSocket message/frame size limit for the intra-cluster channels: room for
+/// a maximal base64-encoded payload (4/3 of the raw cap, rounded up generously
+/// to 2x) plus the JSON frame envelope. Both the `/cluster` acceptor and the
+/// peer dialer apply it so neither side buffers an unbounded frame (#2302).
+pub fn max_cluster_ws_message_bytes() -> usize {
+    max_rpc_payload_bytes()
+        .saturating_mul(2)
+        .saturating_add(64 * 1024)
+}
+
+/// Headroom reserved in a decoded InstallSnapshot RPC for everything other
+/// than the chunk bytes (vote, snapshot meta incl. membership, offset, enum
+/// tag), capped at half the RPC cap so tiny caps still leave chunk room.
+const SNAPSHOT_RPC_ENVELOPE_BYTES: usize = 64 * 1024;
+
+/// Worst-case JSON expansion of a snapshot chunk: `Vec<u8>` serializes as a
+/// JSON number array, at most `"255,"` = 4 bytes per raw byte.
+const SNAPSHOT_CHUNK_JSON_EXPANSION: usize = 4;
+
+/// openraft's default `snapshot_max_chunk_size` (3 MiB).
+const OPENRAFT_DEFAULT_SNAPSHOT_CHUNK_BYTES: u64 = 3 * 1024 * 1024;
+
+/// Largest snapshot chunk whose JSON-encoded InstallSnapshot RPC always
+/// decodes under `cap`, so a reduced `NANOBPMN_RAFT_MAX_RPC_BYTES` can never
+/// strand a follower that needs a snapshot (#2302 review). Never above
+/// openraft's default and never zero.
+pub fn snapshot_chunk_bytes_for_cap(cap: usize) -> u64 {
+    let envelope = SNAPSHOT_RPC_ENVELOPE_BYTES.min(cap / 2);
+    let chunk = cap.saturating_sub(envelope) / SNAPSHOT_CHUNK_JSON_EXPANSION;
+    u64::try_from(chunk)
+        .unwrap_or(u64::MAX)
+        .clamp(1, OPENRAFT_DEFAULT_SNAPSHOT_CHUNK_BYTES)
+}
+
+/// Largest serialized Raft entry an AppendEntries carrying it alone (the
+/// `payload_entries = 1` floor) still decodes under `cap`. Entries already on
+/// disk were admitted under whatever cap was configured when they were
+/// written, so a restart with a reduced cap must check them against this
+/// bound before starting Raft (#2302 review). Never zero.
+pub fn max_retained_entry_bytes_for_cap(cap: usize) -> u64 {
+    let envelope = SNAPSHOT_RPC_ENVELOPE_BYTES.min(cap / 2);
+    u64::try_from(cap.saturating_sub(envelope))
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Rejects a durable log whose largest retained entry (`largest_entry_bytes`,
+/// its exact serialized JSON length) cannot fit one AppendEntries under
+/// `cap`: such an entry can never replicate, and an uncommitted one cannot be
+/// bypassed by a snapshot, so it would block every later commit (#2302 review).
+pub fn check_retained_entries_fit_cap(largest_entry_bytes: u64, cap: usize) -> Result<(), String> {
+    let limit = max_retained_entry_bytes_for_cap(cap);
+    if largest_entry_bytes > limit {
+        return Err(format!(
+            "the durable Raft log retains an entry of {largest_entry_bytes} bytes, but \
+             NANOBPMN_RAFT_MAX_RPC_BYTES={cap} only lets entries of up to {limit} bytes \
+             replicate; restart with NANOBPMN_RAFT_MAX_RPC_BYTES of at least \
+             {largest_entry_bytes} plus envelope headroom (the previous value), and lower \
+             it only once the log has been compacted past that entry"
+        ));
+    }
+    Ok(())
+}
+
+/// Allowance for an entry's AppendEntries JSON size over the summed exact
+/// serialized sizes of its commands (the batcher measures each command's
+/// exact JSON length at admission): entry/log-id/batch framing.
+const ENTRY_JSON_EXPANSION: u64 = 2;
+
+/// Replication bounds derived from the decoded-RPC cap (#2302 review), so a
+/// reduced `NANOBPMN_RAFT_MAX_RPC_BYTES` can never produce an AppendEntries
+/// every follower rejects (which retries cannot shrink, stalling commits).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReplicationBounds {
+    /// The batcher stops coalescing once an entry reaches this many bytes (by
+    /// exact serialized command size).
+    pub fill_bytes: u64,
+    /// Largest single command admitted. The batcher overshoots `fill_bytes`
+    /// by at most one command, so an entry stays under
+    /// `fill_bytes + command_limit_bytes`.
+    pub command_limit_bytes: u64,
+    /// Entries per AppendEntries RPC.
+    pub payload_entries: u64,
+}
+
+impl ReplicationBounds {
+    /// Worst-case approx bytes of one coalesced entry.
+    pub fn max_entry_bytes(&self) -> u64 {
+        self.fill_bytes.saturating_add(self.command_limit_bytes)
+    }
+}
+
+/// Pure derivation of [`ReplicationBounds`] from the RPC cap and the
+/// configured entry budget / entries-per-RPC. Total: never zero, never panics.
+pub fn replication_bounds_for_cap(
+    cap: usize,
+    configured_fill_bytes: u64,
+    configured_payload_entries: u64,
+) -> ReplicationBounds {
+    let envelope = SNAPSHOT_RPC_ENVELOPE_BYTES.min(cap / 2);
+    let room =
+        u64::try_from(cap.saturating_sub(envelope)).unwrap_or(u64::MAX) / ENTRY_JSON_EXPANSION;
+    // Shrink entries-per-RPC first, so each entry keeps room for twice the
+    // configured fill (the fill plus one overshooting command).
+    let fill_room = configured_fill_bytes.max(1).saturating_mul(2);
+    let payload_entries = configured_payload_entries.min(room / fill_room).max(1);
+    let per_entry = room / payload_entries;
+    let fill_bytes = configured_fill_bytes.min(per_entry / 2).max(1);
+    let command_limit_bytes = per_entry.saturating_sub(fill_bytes).max(1);
+    ReplicationBounds {
+        fill_bytes,
+        command_limit_bytes,
+        payload_entries,
+    }
+}
+
+/// Pure sender-side bound (#2302 review): given an AppendEntries carrying
+/// `entries` entries whose serialized RPC JSON is `json_len` bytes, returns
+/// `Some(hint)` (a smaller entry count for openraft to retry with) when the
+/// RPC would exceed `cap` and can still be split, `None` when it may be sent.
+/// The count-based [`ReplicationBounds`] are an estimate; this is the exact
+/// byte check, so retained entries admitted under a larger cap, fixed entry
+/// framing and post-admission fields can never yield an AppendEntries every
+/// follower rejects. A single oversized entry cannot be split: it is sent
+/// (and rejected) as before, and the startup check
+/// [`check_retained_entries_fit_cap`] refuses to start over one. Total.
+pub fn append_entries_split_hint(json_len: u64, cap: usize, entries: u64) -> Option<u64> {
+    let cap = u64::try_from(cap).unwrap_or(u64::MAX);
+    if json_len <= cap || entries <= 1 {
+        return None;
+    }
+    // Scale the count by cap/len (rounded down), always strictly shrinking.
+    let scaled = u128::from(entries).saturating_mul(u128::from(cap)) / u128::from(json_len);
+    let scaled = u64::try_from(scaled).unwrap_or(u64::MAX);
+    Some(scaled.min(entries - 1).max(1))
+}
+
+/// Exact serialized JSON length of `req` (as the wire codec would produce it)
+/// without materializing the string.
+fn serialized_json_len(req: &RaftRpcRequest) -> Result<u64, String> {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    serde_json::to_writer(&mut c, req).map_err(|e| e.to_string())?;
+    Ok(c.0)
+}
+
+/// Checks a multi-entry AppendEntries against the decoded-RPC cap before it
+/// is sent; returns the request back when it fits, or the split hint.
+fn check_append_entries_size(req: RaftRpcRequest, cap: usize) -> Result<RaftRpcRequest, u64> {
+    let entries = match &req {
+        RaftRpcRequest::AppendEntries(r) => u64::try_from(r.entries.len()).unwrap_or(u64::MAX),
+        _ => return Ok(req),
+    };
+    if entries <= 1 {
+        return Ok(req);
+    }
+    match serialized_json_len(&req) {
+        Ok(len) => match append_entries_split_hint(len, cap, entries) {
+            Some(hint) => Err(hint),
+            None => Ok(req),
+        },
+        // Serialization failure surfaces from the real encode path.
+        Err(_) => Ok(req),
+    }
+}
+
 /// Reverses [`encode_rpc_payload`]: returns the raw JSON, decompressing iff
-/// `compressed`.
+/// `compressed`. Bounded by [`max_rpc_payload_bytes`].
 pub fn decode_rpc_payload(payload: &str, compressed: bool) -> Result<String, String> {
+    decode_rpc_payload_limited(payload, compressed, max_rpc_payload_bytes())
+}
+
+/// [`decode_rpc_payload`] with an explicit cap: rejects (never truncates) any
+/// payload whose decoded form exceeds `limit` bytes. The inflater reads
+/// through `take(limit + 1)`, so at most `limit + 1` bytes are ever
+/// materialized whatever the input (a deflate bomb included).
+pub fn decode_rpc_payload_limited(
+    payload: &str,
+    compressed: bool,
+    limit: usize,
+) -> Result<String, String> {
     if !compressed {
+        if payload.len() > limit {
+            return Err(format!(
+                "raft rpc payload of {} bytes exceeds the {limit}-byte cap",
+                payload.len()
+            ));
+        }
         return Ok(payload.to_string());
     }
     use std::io::Read;
@@ -112,11 +326,18 @@ pub fn decode_rpc_payload(payload: &str, compressed: bool) -> Result<String, Str
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload.as_bytes())
         .map_err(|e| format!("raft rpc base64 decode: {e}"))?;
-    let mut out = String::new();
+    let mut out = Vec::new();
+    let take = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
     DeflateDecoder::new(&bytes[..])
-        .read_to_string(&mut out)
+        .take(take)
+        .read_to_end(&mut out)
         .map_err(|e| format!("raft rpc inflate: {e}"))?;
-    Ok(out)
+    if out.len() > limit {
+        return Err(format!(
+            "raft rpc payload inflates past the {limit}-byte cap"
+        ));
+    }
+    String::from_utf8(out).map_err(|e| format!("raft rpc inflate: {e}"))
 }
 
 impl RaftRpcRequest {
@@ -389,10 +610,28 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
         req: AppendEntriesRequest<RaftConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
-        let resp = self
-            .send(RaftRpcRequest::AppendEntries(req))
-            .await
-            .map_err(|e| self.unreachable(e))?;
+        // Exact byte bound before sending (#2302 review): an AppendEntries
+        // over the decoded-RPC cap is rejected by every follower, so ask
+        // openraft to retry with fewer entries instead. Measured on the
+        // blocking pool (it walks the whole payload, like the codec, #1933).
+        let cap = max_rpc_payload_bytes();
+        let req = RaftRpcRequest::AppendEntries(req);
+        let req = if req.heavy_codec() {
+            tokio::task::spawn_blocking(move || check_append_entries_size(req, cap))
+                .await
+                .map_err(|e| self.unreachable(TransportError(format!("raft rpc size task: {e}"))))?
+        } else {
+            Ok(req)
+        };
+        let req = match req {
+            Ok(r) => r,
+            Err(hint) => {
+                return Err(RPCError::PayloadTooLarge(
+                    PayloadTooLarge::new_entries_hint(hint),
+                ));
+            }
+        };
+        let resp = self.send(req).await.map_err(|e| self.unreachable(e))?;
         match resp {
             RaftRpcResponse::AppendEntries(r) => Ok(r),
             _ => Err(self.mismatch()),
@@ -688,6 +927,67 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
 mod codec_tests {
     use super::*;
 
+    /// #2302 review: a full snapshot chunk of worst-case bytes, sized from the
+    /// RPC cap, must encode to a request that decodes under that cap — at the
+    /// floor, a reduced cap, and the default.
+    #[test]
+    fn snapshot_chunk_fits_rpc_cap() {
+        use openraft::{SnapshotMeta, Vote};
+        for cap in [
+            64 * 1024,
+            1024 * 1024,
+            4 * 1024 * 1024,
+            DEFAULT_MAX_RPC_PAYLOAD_BYTES,
+        ] {
+            let chunk = usize::try_from(snapshot_chunk_bytes_for_cap(cap)).unwrap();
+            assert!(chunk > 0);
+            let req = RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
+                vote: Vote::new(u64::MAX, u64::MAX),
+                meta: SnapshotMeta::default(),
+                offset: u64::MAX,
+                data: vec![255u8; chunk],
+                done: false,
+            });
+            let json = serde_json::to_string(&req).unwrap();
+            let (payload, compressed) = encode_rpc_payload(json.clone());
+            assert_eq!(
+                decode_rpc_payload_limited(&payload, compressed, cap).unwrap(),
+                json,
+                "cap {cap}"
+            );
+        }
+    }
+
+    /// #2302 review: an AppendEntries of `payload_entries` worst-case
+    /// entries (JSON expansion included) fits the cap at the floor, a reduced
+    /// cap and the default; default fill/entries are unchanged, and the floor
+    /// falls back to one entry per RPC.
+    #[test]
+    fn replication_bounds_fit_rpc_cap() {
+        for cap in [
+            64 * 1024,
+            1024 * 1024,
+            4 * 1024 * 1024,
+            DEFAULT_MAX_RPC_PAYLOAD_BYTES,
+        ] {
+            let b = replication_bounds_for_cap(cap, 1024 * 1024, 16);
+            assert!(b.fill_bytes > 0 && b.command_limit_bytes > 0 && b.payload_entries > 0);
+            let worst = b.payload_entries * b.max_entry_bytes() * ENTRY_JSON_EXPANSION;
+            assert!(worst <= cap as u64, "cap {cap}: {b:?}");
+        }
+        let d = replication_bounds_for_cap(DEFAULT_MAX_RPC_PAYLOAD_BYTES, 1024 * 1024, 16);
+        assert_eq!((d.fill_bytes, d.payload_entries), (1024 * 1024, 16));
+        assert!(d.command_limit_bytes >= 1024 * 1024);
+        let floor = replication_bounds_for_cap(64 * 1024, 1024 * 1024, 16);
+        assert_eq!(floor.payload_entries, 1);
+        // Degenerate configuration stays total.
+        let b = replication_bounds_for_cap(0, 0, 0);
+        assert_eq!(
+            (b.fill_bytes, b.command_limit_bytes, b.payload_entries),
+            (1, 1, 1)
+        );
+    }
+
     /// #1661: the outbound requirement is derived from the entries actually
     /// shipped, so recovery / snapshot paths that replicate a retained
     /// `SetLenientCompletion` before any tick still refuse legacy peers.
@@ -944,6 +1244,65 @@ mod codec_tests {
         assert_eq!(decode_rpc_payload(raw, false).unwrap(), raw);
     }
 
+    fn deflate(raw: &[u8]) -> String {
+        use std::io::Write;
+
+        use base64::Engine;
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        enc.write_all(raw).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap())
+    }
+
+    #[test]
+    fn decode_rejects_a_deflate_bomb_past_the_cap() {
+        // 64 MiB of zeros deflates to ~64 KiB; with a 1 MiB cap it must be
+        // rejected, not inflated (#2302).
+        let bomb = deflate(&vec![0u8; 64 * 1024 * 1024]);
+        let err = decode_rpc_payload_limited(&bomb, true, 1024 * 1024).unwrap_err();
+        assert!(err.contains("cap"), "{err}");
+    }
+
+    #[test]
+    fn decode_rejects_an_oversized_raw_payload() {
+        let raw = "x".repeat(2048);
+        assert!(decode_rpc_payload_limited(&raw, false, 2047).is_err());
+        assert_eq!(decode_rpc_payload_limited(&raw, false, 2048).unwrap(), raw);
+    }
+
+    #[test]
+    fn decode_accepts_exactly_the_cap() {
+        let raw = "y".repeat(4096);
+        assert_eq!(
+            decode_rpc_payload_limited(&deflate(raw.as_bytes()), true, 4096).unwrap(),
+            raw
+        );
+        assert!(decode_rpc_payload_limited(&deflate(raw.as_bytes()), true, 4095).is_err());
+    }
+
+    proptest::proptest! {
+        /// No input — raw or compressed, valid or not — decodes to more than
+        /// the cap (#2302).
+        #[test]
+        fn no_input_decodes_past_the_cap(
+            raw in proptest::collection::vec(proptest::num::u8::ANY, 0..8192),
+            repeat in 1usize..64,
+            limit in 0usize..16384,
+            compress in proptest::bool::ANY,
+        ) {
+            let body: Vec<u8> = raw.iter().copied().cycle().take(raw.len() * repeat).collect();
+            let text = String::from_utf8_lossy(&body).into_owned();
+            let payload = if compress { deflate(text.as_bytes()) } else { text.clone() };
+            if let Ok(out) = decode_rpc_payload_limited(&payload, compress, limit) {
+                proptest::prop_assert!(out.len() <= limit);
+                proptest::prop_assert_eq!(&out, &text);
+            }
+            // Arbitrary bytes posing as a compressed payload never exceed it either.
+            if let Ok(out) = decode_rpc_payload_limited(&text, true, limit) {
+                proptest::prop_assert!(out.len() <= limit);
+            }
+        }
+    }
+
     #[test]
     fn decode_rejects_corrupt_compressed_payload() {
         assert!(decode_rpc_payload("not-valid-base64!!!", true).is_err());
@@ -964,6 +1323,54 @@ mod codec_tests {
         }
         progress.record(1, 512);
         assert_eq!(progress.bytes_sent(1), Some(512));
+    }
+
+    /// #2302 review: retained entries that each fit alone but together
+    /// exceed a reduced cap (three ~6 MiB-class entries vs a cap that fits
+    /// two) must be split before sending, judged on the exact serialized
+    /// AppendEntries, not the count estimate.
+    #[test]
+    fn oversized_multi_entry_append_entries_is_split_before_send() {
+        let req = heavy_append_entries(3, 96 * 1024);
+        let len = serialized_json_len(&req).expect("len");
+        let cap = usize::try_from(len * 2 / 3 + 1024).expect("cap");
+        let hint = match check_append_entries_size(req, cap) {
+            Err(h) => h,
+            Ok(_) => panic!("an RPC over the cap must not be sent"),
+        };
+        assert!((1..3).contains(&hint), "hint {hint}");
+        let smaller = heavy_append_entries(hint, 96 * 1024);
+        let small_len = serialized_json_len(&smaller).expect("len");
+        assert!(small_len <= cap as u64, "{small_len} > {cap}");
+        assert!(check_append_entries_size(smaller, cap).is_ok());
+        // The exact length is what the follower's decoder measures.
+        let json = serde_json::to_string(&heavy_append_entries(3, 96 * 1024)).expect("ser");
+        assert_eq!(json.len() as u64, len);
+    }
+
+    /// Fixed per-entry framing and post-admission fields count too: many
+    /// tiny entries whose payload sum fits but whose framed JSON does not.
+    #[test]
+    fn many_small_entries_over_cap_by_framing_are_split() {
+        let req = heavy_append_entries(64, 8);
+        let len = serialized_json_len(&req).expect("len");
+        let cap = usize::try_from(len / 2).expect("cap");
+        assert!(check_append_entries_size(req, cap).is_err());
+    }
+
+    #[test]
+    fn split_hint_is_total_and_shrinking() {
+        assert_eq!(append_entries_split_hint(10, 10, 5), None);
+        assert_eq!(append_entries_split_hint(11, 10, 1), None);
+        assert_eq!(append_entries_split_hint(u64::MAX, 1, 2), Some(1));
+        assert_eq!(append_entries_split_hint(20, 10, 4), Some(2));
+        assert_eq!(append_entries_split_hint(11, 10, 4), Some(3));
+        for len in [11u64, 1000, u64::MAX] {
+            for n in [2u64, 3, 100, u64::MAX] {
+                let h = append_entries_split_hint(len, 10, n).expect("split");
+                assert!(h >= 1 && h < n);
+            }
+        }
     }
 
     /// A large AppendEntries (the batched journal payload #1933 saw time out)

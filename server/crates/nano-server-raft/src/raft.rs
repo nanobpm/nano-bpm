@@ -3400,7 +3400,8 @@ fn raft_config(partition_id: u64) -> Config {
         // replication collapses. Bounding entries-per-RPC (with the byte-bounded
         // entries from the propose batcher) keeps each AppendEntries shippable
         // within the timeout. Env-tunable (`NANOBPMN_RAFT_MAX_PAYLOAD_ENTRIES`).
-        max_payload_entries: raft_env_u64("NANOBPMN_RAFT_MAX_PAYLOAD_ENTRIES", 16),
+        // Further clamped to the decoded-RPC cap (#2302 review).
+        max_payload_entries: replication_bounds().payload_entries,
         // PER-CHUNK budget for an InstallSnapshot segment RPC. openraft's default
         // is a mere 200 ms, and because `send_snapshot_timeout` is 0 that same
         // value also bounds the FINAL segment — whose RPC only returns after the
@@ -3438,6 +3439,12 @@ fn raft_config(partition_id: u64) -> Config {
             "NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS",
             DEFAULT_APPEND_ENTRIES_TIMEOUT_MS,
         ),
+        // Derived from the decoded-RPC cap so every JSON-encoded chunk fits
+        // under it (#2302): a reduced `NANOBPMN_RAFT_MAX_RPC_BYTES` must never
+        // reject the snapshot install a lagging follower depends on.
+        snapshot_max_chunk_size: crate::raft_net::snapshot_chunk_bytes_for_cap(
+            crate::raft_net::max_rpc_payload_bytes(),
+        ),
         ..Default::default()
     }
 }
@@ -3474,11 +3481,60 @@ const MAX_PROPOSE_BATCH: usize = 1024;
 /// replication collapses and (sharing the stream transport) starves client
 /// traffic, wedging producers. Bounding the entry by bytes keeps each entry (and
 /// thus each AppendEntries, with `max_payload_entries`) shippable in time. The
-/// batch always contains at least its first command, so a lone oversized command
-/// still makes progress. Env-tunable (`NANOBPMN_RAFT_MAX_ENTRY_BYTES`, default
+/// batch always contains its first admitted command, so a lone command over the
+/// budget still makes progress; only a command over the cap-derived
+/// `command_limit_bytes` (which could never replicate) is rejected. Env-tunable (`NANOBPMN_RAFT_MAX_ENTRY_BYTES`, default
 /// 1 MiB).
-fn max_entry_bytes() -> u64 {
-    raft_env_u64("NANOBPMN_RAFT_MAX_ENTRY_BYTES", 1024 * 1024)
+///
+/// Clamped (with `NANOBPMN_RAFT_MAX_PAYLOAD_ENTRIES`) to the decoded-RPC cap
+/// (#2302 review) so every AppendEntries decodes on the follower.
+fn replication_bounds() -> crate::raft_net::ReplicationBounds {
+    crate::raft_net::replication_bounds_for_cap(
+        crate::raft_net::max_rpc_payload_bytes(),
+        raft_env_u64("NANOBPMN_RAFT_MAX_ENTRY_BYTES", 1024 * 1024),
+        raft_env_u64("NANOBPMN_RAFT_MAX_PAYLOAD_ENTRIES", 16),
+    )
+}
+
+/// Refuses to start Raft over a durable log retaining an entry too large to
+/// replicate under the configured RPC cap (e.g. after a restart with a
+/// reduced `NANOBPMN_RAFT_MAX_RPC_BYTES`), with an actionable error rather
+/// than a partition that silently cannot commit (#2302 review).
+fn refuse_unreplicable_retained_log(
+    log_store: &crate::raft_logstore::RaftLogStore,
+) -> anyhow::Result<()> {
+    crate::raft_net::check_retained_entries_fit_cap(
+        log_store.largest_retained_entry_bytes(),
+        crate::raft_net::max_rpc_payload_bytes(),
+    )
+    .map_err(anyhow::Error::msg)
+}
+
+/// Admits `s` into the batch unless it alone exceeds `limit`: such a
+/// command could never replicate under the RPC cap, so it is rejected to its
+/// caller rather than appended (#2302 review). Returns its size if admitted.
+///
+/// The size is the command's EXACT serialized JSON length (never less than
+/// `approx_bytes`): `approx_bytes` ignores some variants' payloads (deploys
+/// carry whole models) and undercounts JSON escaping, so an estimate-based
+/// guard would admit commands that make undecodable AppendEntries.
+fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u64 {
+    let bytes = submission_bytes(&s.item);
+    if bytes > limit {
+        let _ = s.resp.send(Err(ProposeError::Other(format!(
+            "command of ~{bytes} bytes exceeds the replicated command limit of {limit} bytes \
+             (derived from NANOBPMN_RAFT_MAX_RPC_BYTES)"
+        ))));
+        return 0;
+    }
+    subs.push(s);
+    bytes
+}
+
+/// Sound size of one replicated command for entry accounting: its exact
+/// serialized length, floored by the `approx_bytes` estimate.
+fn submission_bytes(item: &ReplicatedCommand) -> u64 {
+    serialized_len(item).max(item.approx_bytes())
 }
 
 /// One queued command awaiting placement into a batched Raft entry, plus the
@@ -3658,7 +3714,9 @@ impl Batcher {
     ) -> Self {
         let (hi_tx, mut hi_rx) = tokio::sync::mpsc::unbounded_channel::<Submission>();
         let (lo_tx, mut lo_rx) = tokio::sync::mpsc::unbounded_channel::<Submission>();
-        let max_bytes = max_entry_bytes();
+        let bounds = replication_bounds();
+        let max_bytes = bounds.fill_bytes;
+        let command_limit = bounds.command_limit_bytes;
         let gate_raft = raft.clone();
         let gate_transport = transport.clone();
         tokio::spawn(async move {
@@ -3692,10 +3750,13 @@ impl Batcher {
                 // Track the coalesced entry's payload size so a batch of large
                 // (e.g. 50 KB-variable) commands stays within `max_bytes` and the
                 // entry remains shippable in one AppendEntries within the RPC
-                // timeout. The first command is always included, so a lone command
-                // larger than the budget still makes progress.
-                let mut batch_bytes = first.item.approx_bytes();
-                let mut subs = vec![first];
+                // timeout. A lone command larger than the budget still makes
+                // progress; one over the cap-derived limit is rejected.
+                let mut subs = Vec::new();
+                let mut batch_bytes = admit_submission(first, command_limit, &mut subs);
+                if subs.is_empty() {
+                    continue;
+                }
                 // Drain ALL pending high-priority (drain) commands into this
                 // batch first, bounded by the count and byte caps — so a
                 // completion never queues behind a backlog of creates in a later
@@ -3703,8 +3764,7 @@ impl Batcher {
                 while subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
                     match hi_rx.try_recv() {
                         Ok(s) => {
-                            batch_bytes += s.item.approx_bytes();
-                            subs.push(s);
+                            batch_bytes += admit_submission(s, command_limit, &mut subs);
                         }
                         Err(_) => break,
                     }
@@ -3717,8 +3777,7 @@ impl Batcher {
                 while subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
                     match lo_rx.try_recv() {
                         Ok(s) => {
-                            batch_bytes += s.item.approx_bytes();
-                            subs.push(s);
+                            batch_bytes += admit_submission(s, command_limit, &mut subs);
                         }
                         Err(_) => break,
                     }
@@ -4437,6 +4496,7 @@ impl RaftPartition {
         // Config validation is fallible too, so it also runs after the gate.
         let config = Arc::new(raft_config(partition_id).validate()?);
         let log_store = crate::raft_logstore::RaftLogStore::open(&log_dir)?;
+        refuse_unreplicable_retained_log(&log_store)?;
         let log_bytes = log_store.bytes_handle();
         let stamp_engine = engine.clone();
         let engine_for_orphans = engine.clone();
@@ -4689,6 +4749,7 @@ impl RaftPartition {
         let (raft, log_bytes) = match log_dir {
             Some(dir) => {
                 let log_store = crate::raft_logstore::RaftLogStore::open(dir)?;
+                refuse_unreplicable_retained_log(&log_store)?;
                 let log_bytes = log_store.bytes_handle();
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
@@ -5553,6 +5614,98 @@ mod tests {
     use nanobpmn_engine_core::ProcessBuilder;
 
     use super::*;
+
+    /// #2302 review: a command over the cap-derived limit is rejected to its
+    /// caller instead of being appended into an entry no follower can decode;
+    /// one within the limit is admitted.
+    #[test]
+    fn admit_submission_rejects_commands_over_the_limit() {
+        let cmd = ReplicatedCommand::new(
+            Command::CancelInstance {
+                instance_key: 1,
+                terminate_suspended: false,
+            },
+            0,
+        );
+        let size = submission_bytes(&cmd);
+        let mut subs = Vec::new();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let added = admit_submission(
+            Submission {
+                item: cmd.clone(),
+                resp: tx,
+            },
+            size - 1,
+            &mut subs,
+        );
+        assert_eq!(added, 0);
+        assert!(subs.is_empty());
+        assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            admit_submission(
+                Submission {
+                    item: cmd,
+                    resp: tx
+                },
+                size,
+                &mut subs
+            ),
+            size
+        );
+        assert_eq!(subs.len(), 1);
+    }
+
+    /// #2302 adversarial review: admission measures the exact serialized size,
+    /// so commands whose `approx_bytes` undercounts the wire — a deploy (counted
+    /// as a flat base) and control-character strings (escaped 6x) — are
+    /// rejected under a limit their estimate would pass.
+    #[test]
+    fn admit_submission_uses_exact_serialized_size() {
+        let big_deploy = ReplicatedCommand::new(
+            Command::DeployProcess(
+                ProcessBuilder::new("p".repeat(100_000))
+                    .start_event("s")
+                    .end_event("e")
+                    .connect("s", "e")
+                    .build()
+                    .unwrap(),
+            ),
+            0,
+        );
+        let escaped = ReplicatedCommand::new(
+            Command::DeployProcess(
+                ProcessBuilder::new("\u{1}".repeat(10_000))
+                    .start_event("s")
+                    .end_event("e")
+                    .connect("s", "e")
+                    .build()
+                    .unwrap(),
+            ),
+            0,
+        );
+        for cmd in [big_deploy, escaped] {
+            let exact = serialized_len(&cmd);
+            assert!(exact > cmd.approx_bytes() * 2, "estimate undercounts");
+            assert_eq!(submission_bytes(&cmd), exact);
+            let mut subs = Vec::new();
+            let (tx, mut rx) = tokio::sync::oneshot::channel();
+            let limit = exact - 1;
+            assert_eq!(
+                admit_submission(
+                    Submission {
+                        item: cmd,
+                        resp: tx
+                    },
+                    limit,
+                    &mut subs
+                ),
+                0
+            );
+            assert!(subs.is_empty());
+            assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
+        }
+    }
 
     fn deploy_command() -> Command {
         let proc = ProcessBuilder::new("p")
