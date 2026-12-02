@@ -82,6 +82,9 @@ jobs:
           java-version: '17'
 
       - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+        with:
+          # On by default on hosted runners, keyed like CI's cache (#2286).
+          enable-cache: false
 
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:

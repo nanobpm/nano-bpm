@@ -73,7 +73,7 @@ test('every workflow declares a top-level permissions block', () => {
 /** Local composite actions that restore an Actions cache, directly or via a nested local action. */
 export function cacheBearingActions(actions) {
   const local = (text) => [...text.matchAll(/uses:\s*\.\/\.github\/actions\/([\w-]+)/g)].map((m) => m[1]);
-  const direct = (text) => /uses:\s*(actions\/cache(\/restore)?|Swatinem\/rust-cache)@/.test(text.replace(/(^|\s)#.*$/gm, ''));
+  const direct = (text) => /uses:\s*(actions\/cache(\/restore)?|Swatinem\/rust-cache|astral-sh\/setup-uv)@/.test(text.replace(/(^|\s)#.*$/gm, ''));
   const set = new Set(Object.keys(actions).filter((a) => direct(actions[a])));
   let grew = true;
   while (grew) {
@@ -95,6 +95,8 @@ function stepWith(lines, i) {
   return (end < 0 ? after : after.slice(0, end)).join('\n');
 }
 
+// setup-uv's own cache key has no scope prefix, so outside 'ci' it is off.
+const UV_CACHE_GATE = "${{ inputs.cache-scope == 'ci' }}";
 const SCOPE_PREFIX = "${{ inputs.cache-scope != 'ci' && format('{0}-', inputs.cache-scope) || '' }}";
 
 /**
@@ -113,6 +115,11 @@ export function releaseCacheUses(text, cacheBearing) {
     if (/uses:\s*actions\/cache(\/restore)?@/.test(l)) bad.push(`line ${i + 1}: actions/cache`);
     if (/^\s*cache:\s*\S/.test(l)) bad.push(`line ${i + 1}: ${l.trim()}`);
     if (/^\s*rust-cache:\s*['"]?true/.test(l)) bad.push(`line ${i + 1}: rust-cache: true`);
+    // setup-uv caches by default on hosted runners (enable-cache: auto), keyed
+    // without any scope, so a release job must switch it off explicitly.
+    if (/uses:\s*astral-sh\/setup-uv@/.test(l) && !/^\s*enable-cache:\s*['"]?false['"]?\s*$/m.test(stepWith(lines, i))) {
+      bad.push(`line ${i + 1}: setup-uv without enable-cache: false`);
+    }
     const m = l.match(/uses:\s*\.\/\.github\/actions\/([\w-]+)/);
     if (!m) return;
     const w = stepWith(lines, i);
@@ -137,6 +144,9 @@ export function unscopedActionCaches(name, text, cacheBearing) {
       for (let j = i + 1; j < lines.length && !/^\s*[\w-]+:/.test(lines[j]) && !/^\s*-\s/.test(lines[j]); j++) {
         if (lines[j].trim() && !lines[j].trim().startsWith(SCOPE_PREFIX)) bad.push(`${name}:${j + 1}: restore key not scope-prefixed`);
       }
+    }
+    if (/uses:\s*astral-sh\/setup-uv@/.test(line) && !stepWith(lines, i).includes(`enable-cache: ${UV_CACHE_GATE}`)) {
+      bad.push(`${name}:${i + 1}: setup-uv cache not gated on the ci scope`);
     }
     const m = line.match(/uses:\s*\.\/\.github\/actions\/([\w-]+)/);
     if (m && cacheBearing.has(m[1]) && !/cache-scope:\s*\$\{\{\s*inputs\.cache-scope\s*\}\}/.test(stepWith(lines, i))) {
@@ -203,6 +213,10 @@ test('the release-cache guard flags every CI-shared cache shape', () => {
     '        with:',
     '          cache-scope: release',
     '      - uses: ./.github/actions/assert-release-ref',
+    '      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7',
+    '      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7',
+    '        with:',
+    "          enable-cache: 'false'",
   ].join('\n');
   assert.deepEqual(releaseCacheUses(yml, bearing), [
     'line 1: Swatinem/rust-cache',
@@ -212,6 +226,7 @@ test('the release-cache guard flags every CI-shared cache shape', () => {
     'line 9: cache: npm',
     'line 10: actions/cache',
     'line 11: build-tools without cache-scope: release',
+    'line 18: setup-uv without enable-cache: false',
   ]);
 });
 
@@ -238,11 +253,16 @@ test('the action-scope guard flags unprefixed keys, restore keys and unforwarded
     '    - uses: ./.github/actions/leaf',
     '      with:',
     '        cache-scope: ${{ inputs.cache-scope }}',
+    '    - uses: astral-sh/setup-uv@x',
+    '    - uses: astral-sh/setup-uv@x',
+    '      with:',
+    `        enable-cache: ${UV_CACHE_GATE}`,
   ].join('\n');
   assert.deepEqual(unscopedActionCaches('a', text, new Set(['leaf'])), [
     'a:6: cache key not scope-prefixed',
     'a:9: restore key not scope-prefixed',
     'a:11: leaf does not forward cache-scope',
+    'a:15: setup-uv cache not gated on the ci scope',
   ]);
   assert.deepEqual(unscopedActionCaches('b', 'uses: actions/cache@x\n', new Set()), ["b: no cache-scope input defaulting to 'ci'"]);
 });
