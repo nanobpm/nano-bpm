@@ -10,7 +10,7 @@ import { readFileSync, readdirSync, existsSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { duckdbVersion, lockedCrateVersion } from './libduckdb-version.mjs';
+import { duckdbVersion, libduckdbAsset, lockedCrateVersion } from './libduckdb-version.mjs';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -161,4 +161,17 @@ test('overriding the generator version without a SHA-256 is rejected (#1684)', a
   const r = spawnSync('bash', ['-c', 'source "$1"', '_', lib], { encoding: 'utf8', env });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /set OPENAPI_GENERATOR_SHA256/);
+});
+
+test('libduckdb release asset matches the DuckDB major (2.x dropped the .zip)', () => {
+  assert.deepEqual(libduckdbAsset('1.5.4'), { asset: 'libduckdb-linux-amd64.zip', format: 'zip' });
+  assert.deepEqual(libduckdbAsset('2.0.1'), { asset: 'duckdb-shared-libs-linux-amd64.tar.gz', format: 'tar.gz' });
+  assert.deepEqual(libduckdbAsset('2.1.3'), { asset: 'duckdb-shared-libs-linux-amd64.tar.gz', format: 'tar.gz' });
+  assert.throws(() => libduckdbAsset('x.y.z'));
+  // The composite action must take the archive name and format from the
+  // derivation, never hard-code one (#2361: a hard-coded .zip 404'd on 2.x).
+  const action = code(readFileSync(join(root, '.github', 'actions', 'libduckdb', 'action.yml'), 'utf8'));
+  assert.match(action, /steps\.ver\.outputs\.asset/);
+  assert.match(action, /steps\.ver\.outputs\.format/);
+  assert.doesNotMatch(action, /libduckdb-linux-amd64\.zip|duckdb-shared-libs-linux-amd64\.tar\.gz/);
 });

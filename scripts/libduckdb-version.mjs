@@ -6,7 +6,7 @@
 // `duckdb_version_from_pkg_version` in libduckdb-sys' build.rs.
 //
 // Usage: node scripts/libduckdb-version.mjs [--github-output]
-//   prints `crate=<crate version>` and `duckdb=<duckdb version>` lines (to
+//   prints `crate=`, `duckdb=`, `asset=` (release archive) and `format=` (zip|tar.gz) lines (to
 //   $GITHUB_OUTPUT with --github-output).
 import { appendFileSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
@@ -28,9 +28,25 @@ export function duckdbVersion(crateVersion) {
   return `${Math.floor(encoded / 10000)}.${Math.floor(encoded / 100) % 100}.${encoded % 100}`;
 }
 
+/**
+ * The linux-amd64 prebuilt-library release asset for a DuckDB version. DuckDB
+ * 2.x stopped publishing `libduckdb-linux-amd64.zip` and ships
+ * `duckdb-shared-libs-linux-amd64.tar.gz` instead (same libduckdb.so +
+ * duckdb.h at the archive root), mirroring libduckdb-sys' build.rs.
+ */
+export function libduckdbAsset(duckdb) {
+  const major = Number.parseInt(duckdb.split('.')[0] ?? '', 10);
+  if (!Number.isInteger(major)) throw new Error(`unexpected DuckDB version ${duckdb}`);
+  return major >= 2
+    ? { asset: 'duckdb-shared-libs-linux-amd64.tar.gz', format: 'tar.gz' }
+    : { asset: 'libduckdb-linux-amd64.zip', format: 'zip' };
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const crate = lockedCrateVersion(readFileSync(join(root, 'processos', 'Cargo.lock'), 'utf8'));
-  const out = `crate=${crate}\nduckdb=${duckdbVersion(crate)}\n`;
+  const duckdb = duckdbVersion(crate);
+  const { asset, format } = libduckdbAsset(duckdb);
+  const out = `crate=${crate}\nduckdb=${duckdb}\nasset=${asset}\nformat=${format}\n`;
   if (process.argv.includes('--github-output')) appendFileSync(process.env.GITHUB_OUTPUT, out);
   else process.stdout.write(out);
 }

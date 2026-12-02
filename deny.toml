@@ -18,18 +18,6 @@ unsound = "all"
 # the workspaces that do not carry that crate.
 unused-ignored-advisory = "allow"
 ignore = [
-  # zip 6 reaches the graph ONLY as a build-dependency of libduckdb-sys
-  # 1.10504 (processos), which uses it to unpack the official DuckDB release
-  # archive (DUCKDB_DOWNLOAD_LIB); no attacker-controlled archive is extracted.
-  # processos' own zip dependency is >= 9.0.5 (patched). Clears when duckdb is
-  # bumped to a release whose libduckdb-sys drops zip 6 (#2293).
-  { id = "RUSTSEC-2026-0367", reason = "zip 6: libduckdb-sys build-dep only, trusted DuckDB archive" },
-  { id = "RUSTSEC-2026-0368", reason = "zip 6: libduckdb-sys build-dep only, trusted DuckDB archive" },
-  { id = "RUSTSEC-2026-0369", reason = "zip 6: libduckdb-sys build-dep only, trusted DuckDB archive" },
-  { id = "RUSTSEC-2026-0429", reason = "zip 6: libduckdb-sys build-dep only, trusted DuckDB archive" },
-  { id = "RUSTSEC-2026-0545", reason = "zip 6: libduckdb-sys build-dep only, trusted DuckDB archive" },
-  { id = "RUSTSEC-2026-0547", reason = "zip 6: libduckdb-sys build-dep only, trusted DuckDB archive" },
-  { id = "RUSTSEC-2026-0548", reason = "zip 6: libduckdb-sys build-dep only, trusted DuckDB archive" },
   # chrono marked unmaintained, no maintained drop-in; also pulled by openraft.
   { id = "RUSTSEC-2026-0543", reason = "unmaintained notice, no safe upgrade; transitive via openraft too" },
   # Transitive unmaintained notices surfaced once unmaintained = "all" (no

@@ -156,6 +156,8 @@ impl Node {
         let mut cmd = server_command();
         cmd.env("NANOBPMN_DATA_DIR", data_dir)
             .env("NANOBPMN_NODES", nodes)
+            // #2302: a multi-node topology refuses to start without a secret.
+            .env("NANOBPMN_CLUSTER_SECRET", "e2e-cluster-secret")
             .env("NANOBPMN_NODE_ID", node_id.to_string())
             .env("NANOBPMN_PARTITIONS", NUM_PARTITIONS.to_string())
             .env("PORT", port.to_string());

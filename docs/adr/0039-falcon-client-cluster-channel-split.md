@@ -82,9 +82,11 @@ enum type.
   changes it structurally from a unit variant to a tuple variant carrying `Option<LogId>` (the exact
   serialized shape is serializer-dependent). Such changes ship as plain format changes with no
   mixed-version decoding; upgrade the whole cluster together.
-- **Secret is optional but recommended.** With `NANOBPMN_CLUSTER_SECRET` unset the `/cluster` channel
-  is open (a single node has no peers, so nothing is exposed); a startup warning fires for a
-  multi-node deployment with no secret configured.
+- **Secret is required for multi-node (#2302).** A multi-node gateway with `NANOBPMN_CLUSTER_SECRET`
+  unset refuses to start (exit 2) rather than serve an unauthenticated `/cluster`. A single-node
+  gateway does not mount `/cluster` at all. Serving `/cluster` on the public listener logs a warning
+  that isolating it needs `NANOBPMN_INTERNAL_ADDR` **plus** routing of the advertised address's
+  `/cluster` path to that listener (see the deferral below).
 - **Deferred: peer-dial to the internal address.** `NANOBPMN_INTERNAL_ADDR` changes only *local*
   serving today; peers still dial the node's main advertised address. Dialing the internal address
   requires topology to carry a second per-node address — left for a follow-up.
