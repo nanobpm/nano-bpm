@@ -28220,24 +28220,8 @@ impl ServerImpl {
 /// attribute: Camunda rejects one that does not with `400 INVALID_ARGUMENT`
 /// before looking the task up (#2237, observed on 8.10.6).
 fn user_task_update_has_data(body: Option<&models::UserTaskUpdateRequest>) -> bool {
-    fn present<T>(v: &Option<types::Nullable<T>>) -> bool {
-        matches!(v, Some(types::Nullable::Present(_)))
-    }
-    let Some(body) = body else {
-        return false;
-    };
-    if present(&body.action) {
-        return true;
-    }
-    match &body.changeset {
-        // Derived from the serialized changeset, so a new attribute counts
-        // without touching this check.
-        Some(types::Nullable::Present(cs)) => serde_json::to_value(cs)
-            .ok()
-            .and_then(|v| v.as_object().map(|o| o.values().any(|v| !v.is_null())))
-            .unwrap_or(false),
-        _ => false,
-    }
+    body.and_then(|b| serde_json::to_value(b).ok())
+        .is_some_and(|v| nanobpmn_request_diagnostics::user_task_update_has_data(&v))
 }
 
 /// Parses a `batchOperationKey` path value into a numeric key. Camunda answers

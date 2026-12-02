@@ -916,3 +916,36 @@ fn shared_http_layer_titles_match_canonical_reasons() {
         assert!(CAMUNDA_TITLES.contains(&title), "{title}");
     }
 }
+
+/// A required body sent without an exact size hint (chunked, no
+/// `Content-Length`) and carrying no bytes is a missing body, exactly like a
+/// `Content-Length: 0` one; a chunked body with bytes is still forwarded.
+#[tokio::test]
+async fn chunked_empty_required_body_is_missing() {
+    let app = app();
+    let stream = |chunks: Vec<&'static str>| {
+        Body::from_stream(futures_util::stream::iter(
+            chunks
+                .into_iter()
+                .map(|c| Ok::<_, std::io::Error>(bytes::Bytes::from(c))),
+        ))
+    };
+    for chunks in [vec![], vec![""], vec!["", ""]] {
+        let a = send(&app, Method::PUT, "/v2/groups/g1", None, stream(chunks)).await;
+        assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+        assert_eq!(problem(&a)["detail"], "Required request body is missing");
+    }
+    let a = send(
+        &app,
+        Method::PUT,
+        "/v2/groups/g1",
+        None,
+        stream(vec!["", "{}"]),
+    )
+    .await;
+    assert_ne!(
+        problem(&a)["detail"],
+        "Required request body is missing",
+        "a non-empty chunked body is not missing"
+    );
+}

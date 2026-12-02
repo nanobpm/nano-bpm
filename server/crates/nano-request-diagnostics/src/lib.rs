@@ -43,6 +43,18 @@ mod long_key_routes;
 /// neither an `action` nor a non-null `changeset` attribute, answered before
 /// the task lookup (#2237, observed on 8.10.6). Both surfaces reject with it.
 pub const USER_TASK_UPDATE_NO_DATA: &str = "No update data provided. Provide at least an \"action\" or a non-null value for a supported attribute in the \"changeset\".";
+/// Whether a user-task update body (its serialized JSON) carries data: a
+/// non-null `action`, or a `changeset` object with at least one non-null
+/// attribute. The ONE implementation of the [`USER_TASK_UPDATE_NO_DATA`] rule,
+/// shared by the native gateway and engine-wasm so they cannot drift.
+pub fn user_task_update_has_data(body: &serde_json::Value) -> bool {
+    let action = body.get("action").is_some_and(|a| !a.is_null());
+    let changeset = body
+        .get("changeset")
+        .and_then(|c| c.as_object())
+        .is_some_and(|o| o.values().any(|v| !v.is_null()));
+    action || changeset
+}
 pub mod camunda_request;
 mod request_routes;
 
@@ -466,5 +478,24 @@ mod tests {
         ] {
             assert!(!leaks(&public_detail(raw)), "{raw}");
         }
+    }
+}
+
+#[cfg(test)]
+mod user_task_update_tests {
+    use serde_json::json;
+
+    use super::user_task_update_has_data as has;
+
+    #[test]
+    fn has_data_rule() {
+        assert!(!has(&json!(null)));
+        assert!(!has(&json!({})));
+        assert!(!has(&json!({"changeset": {}})));
+        assert!(!has(&json!({"changeset": null})));
+        assert!(!has(&json!({"changeset": {"a": null}})));
+        assert!(!has(&json!({"action": null})));
+        assert!(has(&json!({"action": "x"})));
+        assert!(has(&json!({"changeset": {"a": 1}})));
     }
 }

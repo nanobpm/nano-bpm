@@ -227,7 +227,23 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body_empty = axum::body::HttpBody::size_hint(req.body()).exact() == Some(0);
+    // An exact size hint decides emptiness; a body without one (chunked, no
+    // Content-Length) is peeked so an empty chunked body counts as missing.
+    let (req, body_empty) = match axum::body::HttpBody::size_hint(req.body()).exact() {
+        Some(n) => (req, n == 0),
+        None => {
+            let (parts, body) = req.into_parts();
+            let Ok((body, empty)) = peek_is_empty(body).await else {
+                return problem_response(
+                    StatusCode::BAD_REQUEST,
+                    "Failed to read the request body.",
+                    &path,
+                    None,
+                );
+            };
+            (Request::from_parts(parts, body), empty)
+        }
+    };
     if let Some(r) = nanobpmn_request_diagnostics::camunda_request::pre_handler_rejection(
         method.as_str(),
         &path,
@@ -353,6 +369,26 @@ fn rejection_response(
 /// Reads `body` until its first non-whitespace byte, returning a body that is
 /// byte-identical to the original (the read chunks chained with the unread
 /// rest) and that byte (empty when the body is all whitespace).
+/// Whether `body` carries no bytes, reading only up to its first non-empty
+/// chunk; the returned body is byte-identical to the original.
+async fn peek_is_empty(body: Body) -> Result<(Body, bool), axum::Error> {
+    use futures_util::StreamExt as _;
+    let mut stream = body.into_data_stream();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut empty = true;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let non_empty = !chunk.is_empty();
+        chunks.push(chunk);
+        if non_empty {
+            empty = false;
+            break;
+        }
+    }
+    let prefix = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, axum::Error>));
+    Ok((Body::from_stream(prefix.chain(stream)), empty))
+}
+
 async fn peek_first_non_ws(body: Body) -> Result<(Body, Vec<u8>), axum::Error> {
     use futures_util::StreamExt as _;
     let mut stream = body.into_data_stream();

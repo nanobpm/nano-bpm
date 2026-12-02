@@ -1075,13 +1075,10 @@ impl TestEngine {
                 let req = body::<models::UserTaskUpdateRequest>(raw)?;
                 // Camunda rejects an update with nothing to apply before the
                 // task lookup, as the native gateway does (#2237).
-                let has_data = req.as_ref().is_some_and(|r| {
-                    present(r.action.as_ref()).is_some()
-                        || present(r.changeset.as_ref())
-                            .and_then(|c| serde_json::to_value(c).ok())
-                            .and_then(|v| v.as_object().map(|o| o.values().any(|v| !v.is_null())))
-                            .unwrap_or(false)
-                });
+                let has_data = req
+                    .as_ref()
+                    .and_then(|r| serde_json::to_value(r).ok())
+                    .is_some_and(|v| nanobpmn_request_diagnostics::user_task_update_has_data(&v));
                 if !has_data {
                     return Err(Problem::invalid(
                         nanobpmn_request_diagnostics::USER_TASK_UPDATE_NO_DATA,
