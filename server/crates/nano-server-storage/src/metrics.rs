@@ -2172,7 +2172,7 @@ pub struct MetricsSnapshot {
 
 /// The shed rails (labels of `nanobpm_admission_shed_total`), summed into a
 /// single total for the dashboard's "shed since boot" counter.
-const SHED_REASONS: [&str; 8] = [
+const SHED_REASONS: [&str; 10] = [
     "create_queue",
     "active_backlog",
     "create_backlog",
@@ -2181,6 +2181,8 @@ const SHED_REASONS: [&str; 8] = [
     "mem_watermark",
     "disk_pressure",
     "drain_halt",
+    "tier1_global",
+    "tier2_process",
 ];
 
 /// Reads every metric handle once and returns a point-in-time snapshot.
@@ -2232,6 +2234,30 @@ pub fn snapshot() -> MetricsSnapshot {
 
 #[cfg(test)]
 mod tests {
+    /// Drift guard: every literal reason passed to `record_admission_shed`
+    /// in the server binary must be listed in `SHED_REASONS`, or it drops
+    /// out of the aggregate total (and trips the debug_assert at runtime).
+    #[test]
+    fn every_server_shed_call_site_reason_is_in_shed_reasons() {
+        let main_rs = include_str!("../../../src/main.rs");
+        let needle = "record_admission_shed(\"";
+        let mut found = 0;
+        for (i, _) in main_rs.match_indices(needle) {
+            let rest = &main_rs[i + needle.len()..];
+            let end = rest.find('"').expect("closing quote");
+            let reason = &rest[..end];
+            assert!(
+                super::SHED_REASONS.contains(&reason),
+                "shed reason {reason:?} emitted in server/src/main.rs is missing from SHED_REASONS"
+            );
+            found += 1;
+        }
+        assert!(found > 0, "no record_admission_shed call sites found");
+        for r in super::SHED_REASONS {
+            super::record_admission_shed(r);
+        }
+    }
+
     use super::*;
 
     #[test]
