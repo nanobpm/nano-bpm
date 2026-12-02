@@ -21192,6 +21192,17 @@ impl ServerImpl {
             // Detached like the deploy owner (#1855): a cancelled caller must not
             // leave partition 0 changed but the other partitions unreplicated.
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
+            // Sticky (#1954), latched BEFORE the command is proposed or
+            // applied: once committed, `ResourceDeleted` replicates through
+            // Raft and the tombstone rides every deployment seed, so no peer
+            // that cannot decode it may be admitted from the first moment it
+            // can exist (the periodic sync re-derives it from the persisted
+            // tombstones after a restart). A deletion that then fails leaves
+            // the requirement set, which is only conservative.
+            owner
+                .peers
+                .require_feature(nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION)
+                .await;
             let command = Command::DeleteResource { resource_key };
             let events: Vec<Event> = if owner.deploys_through_raft() {
                 let (evs, _commit) = owner
@@ -21219,15 +21230,6 @@ impl ServerImpl {
             });
             let events = Arc::new(events);
             if !events.is_empty() {
-                // Sticky (#1954): the tombstone now rides every deployment
-                // seed, so no peer that cannot decode `ResourceDeleted` may be
-                // admitted from here on — on the Raft and the direct-apply
-                // install paths alike (the periodic sync re-derives it from
-                // the persisted tombstones after a restart).
-                owner
-                    .peers
-                    .require_feature(nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION)
-                    .await;
                 owner.replicate_deployment(&events).await;
                 owner.install_into_raft_replicas(&events).await;
                 owner
