@@ -14915,6 +14915,17 @@ mod element_instance_tests {
             if reopen {
                 drop(shard_b);
                 shard_b = ReadStore::open(Some(&path)).unwrap();
+                // The open-time reconcile alone must restore the archive row,
+                // before any reseed (which also reconciles) runs.
+                let restored: i64 = rusqlite::Connection::open(&archive)
+                    .unwrap()
+                    .query_row(
+                        "SELECT COUNT(*) FROM correlated_message_subscriptions",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(restored, 1, "ReadStore::open reconciles the archive");
             }
             shard_b.reset_for_reseed().unwrap();
             shard_b.replay_terminal_archive().unwrap();
