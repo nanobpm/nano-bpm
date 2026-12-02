@@ -175,6 +175,22 @@ fn admit_submission(enforced: bool, before: i64) -> bool {
     !enforced || before > 0
 }
 
+/// Consumes one submission credit, atomically with the admission check (#2302).
+/// Returns the pre-consume count when admitted, or `None` when the enforced
+/// window refuses the create. A refused create leaves the counter untouched, so
+/// the top-up pass can never observe a transient negative balance and overgrant.
+fn consume_submission_credit(counter: &AtomicI64, enforced: bool) -> Option<i64> {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            if admit_submission(enforced, cur) {
+                Some(cur.saturating_sub(1))
+            } else {
+                None
+            }
+        })
+        .ok()
+}
+
 /// Whether a new connection may be admitted under the global cap.
 fn admit_connection(open: usize, cap: usize) -> bool {
     open < cap
@@ -1176,10 +1192,15 @@ async fn handle_client_frame(
                     conn.send(ServerFrame::CommandResult {
                         corr: 0,
                         status: 429,
-                        body: Some(Value::String(format!(
-                            "subscription limit of {} job types per connection reached",
-                            conn.limits.max_subscriptions
-                        ))),
+                        // Uncorrelated (corr 0): the body names the refused
+                        // job type so the client can surface and unrecord it.
+                        body: Some(serde_json::json!({
+                            "error": format!(
+                                "subscription limit of {} job types per connection reached",
+                                conn.limits.max_subscriptions
+                            ),
+                            "jobType": job_type,
+                        })),
                     });
                     return;
                 }
@@ -1211,11 +1232,13 @@ async fn handle_client_frame(
         } => {
             // Consume a submission credit (intake metering). The client is
             // expected to hold one; we still account so the top-up pass refills.
-            let before = saturating_credit_sub(&conn.submission_outstanding, 1);
             // Enforced window (#2302): a create sent without a held credit is
-            // refused rather than admitted, so the window is a real bound.
-            if !admit_submission(conn.limits.enforce_submission_window, before) {
-                saturating_credit_add(&conn.submission_outstanding, 1);
+            // refused rather than admitted, so the window is a real bound. The
+            // check and decrement are one atomic step (no rollback window).
+            let Some(before) = consume_submission_credit(
+                &conn.submission_outstanding,
+                conn.limits.enforce_submission_window,
+            ) else {
                 crate::metrics::record_stream_frame("rejected_submission_window");
                 conn.send(ServerFrame::CommandResult {
                     corr,
@@ -1225,7 +1248,7 @@ async fn handle_client_frame(
                     )),
                 });
                 return;
-            }
+            };
             // If we just consumed the last credit (or went negative), the client
             // is about to stall waiting for top-up.
             if before <= 1 {
@@ -5017,6 +5040,16 @@ mod limits_tests {
         assert!(admit_submission(true, 1));
         assert!(!admit_submission(true, 0));
         assert!(admit_submission(false, -5));
+        // A refused create never touches the counter (no transient negative
+        // the top-up pass could read and overgrant from).
+        let c = AtomicI64::new(0);
+        assert_eq!(consume_submission_credit(&c, true), None);
+        assert_eq!(c.load(Ordering::Relaxed), 0);
+        let c = AtomicI64::new(1);
+        assert_eq!(consume_submission_credit(&c, true), Some(1));
+        assert_eq!(c.load(Ordering::Relaxed), 0);
+        assert_eq!(consume_submission_credit(&c, false), Some(0));
+        assert_eq!(c.load(Ordering::Relaxed), -1);
     }
 
     #[test]
@@ -5061,7 +5094,14 @@ mod limits_tests {
             Channel::Client,
         )
         .await;
-        assert_eq!(status(rx.try_recv().ok()), 429);
+        let refused = rx.try_recv().ok();
+        if let Some(ServerFrame::CommandResult { body, .. }) = &refused {
+            assert_eq!(
+                body.as_ref().and_then(|b| b.get("jobType")),
+                Some(&Value::String("b".into()))
+            );
+        }
+        assert_eq!(status(refused), 429);
         assert_eq!(conn.subs.lock().unwrap().len(), 1);
     }
 
