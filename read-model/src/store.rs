@@ -5909,8 +5909,9 @@ fn project_engine_state(
             dep.decision_requirements_key,
         )?;
     }
-    // 4) Forms.
-    for dep in state.forms.values() {
+    // 4) Forms: every retained version (#1954), plus the latest-by-id map as
+    //    the fallback for legacy snapshots that predate `form_versions`.
+    for dep in state.form_versions.values().chain(state.forms.values()) {
         tx.cexecute(
             "INSERT INTO forms (form_key, form_id, version, schema, resource_name, tenant_id) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
@@ -5929,8 +5930,13 @@ fn project_engine_state(
         )?;
     }
 
-    // 4b) Generic resources.
-    for res in state.resources.values() {
+    // 4b) Generic resources: every retained version (#1954), plus the
+    //     latest-by-id fallback for legacy snapshots.
+    for res in state
+        .resource_versions
+        .values()
+        .chain(state.resources.values())
+    {
         tx.cexecute(
             "INSERT INTO resources (resource_key, resource_id, resource_name, version, \
              version_tag, content, tenant_id, deployment_key) \
@@ -11250,6 +11256,59 @@ mod definition_xml_tests {
         let row = store.process_instance(instance_key).expect("retained row");
         assert_eq!(row.process_definition_key, def_key.to_string());
         assert_eq!(row.version, 1);
+    }
+
+    /// #1954 review: a snapshot reseed must project every retained form and
+    /// generic-resource version, not just the latest, so deleting v2 after a
+    /// reseed leaves the surviving v1 resolvable (both kinds).
+    #[test]
+    fn reseed_then_delete_latest_keeps_older_form_and_resource_versions() {
+        use nanobpmn_engine_core::{Command, Engine, FormResource, GenericResource};
+
+        let form = |v: &str| FormResource {
+            id: "f".to_string(),
+            resource_name: "f.form".to_string(),
+            schema: format!(r#"{{"id":"f","v":"{v}"}}"#),
+            version_tag: None,
+        };
+        let res = |v: &str| GenericResource {
+            resource_id: "r.txt".to_string(),
+            resource_name: "r.txt".to_string(),
+            content: v.to_string(),
+            version_tag: None,
+        };
+        let mut engine = Engine::new();
+        for v in ["1", "2"] {
+            engine
+                .apply_command(Command::DeployForms(vec![form(v)]))
+                .unwrap();
+            engine
+                .apply_command(Command::DeployGenericResources(vec![res(v)]))
+                .unwrap();
+        }
+        let (f2, r2) = (
+            engine.state().forms["f"].key,
+            engine.state().resources["r.txt"].key,
+        );
+        let store = ReadStore::open(None).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        for k in [f2, r2] {
+            let evs = engine
+                .apply_command(Command::DeleteResource {
+                    resource_key: k,
+                    distributed: None,
+                })
+                .unwrap();
+            store.export(&evs.iter().collect::<Vec<_>>()).unwrap();
+        }
+        let f = store.form_by_id("f").expect("form v1 survives");
+        assert_eq!(f.version, 1);
+        let r = store
+            .resources_meta()
+            .into_iter()
+            .find(|r| r.resource_id == "r.txt")
+            .expect("resource v1 survives");
+        assert_eq!(r.version, 1);
     }
 
     #[test]
