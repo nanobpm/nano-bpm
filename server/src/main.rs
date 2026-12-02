@@ -27412,9 +27412,9 @@ impl ServerImpl {
     /// [`crate::drain_guard::DrainGuard::take_credits`], not by rejecting creates —
     /// so only the hard valve surfaces as an admission shed. Returns the
     /// client-facing retry reason.
-    fn drain_guard_shed(&self) -> Option<String> {
+    fn drain_guard_shed(&self, probe: ShedProbe) -> Option<String> {
         if self.drain_guard.is_halted() {
-            crate::metrics::record_admission_shed("drain_halt");
+            probe.record("drain_halt");
             return Some(
                 "Admission control: completion drain stalled (~0 completions/s while a \
                  large active backlog is held); halting new instance creation until the \
@@ -27593,6 +27593,13 @@ impl ServerImpl {
     ///   disk, so in admission mode these rails bite far later than the
     ///   latency gate would have.
     pub(crate) fn admission_shed(&self) -> Option<String> {
+        self.admission_shed_probe(ShedProbe::Enforce)
+    }
+
+    /// [`Self::admission_shed`] with an explicit [`ShedProbe`]: an
+    /// [`ShedProbe::Observe`] evaluation (placement load polling) decides
+    /// identically but never counts a shed, since nothing was rejected.
+    pub(crate) fn admission_shed_probe(&self, probe: ShedProbe) -> Option<String> {
         // Drain-stall guard hard valve (always on, both SLA modes): the liveness
         // rail. If the completion drain has fully stalled with a large backlog
         // held, shed new creates *first* — before any latency/memory rail — so
@@ -27600,7 +27607,7 @@ impl ServerImpl {
         // the drain can recover. (The soft servo does not shed here; it paces
         // intake at the submission-credit layer.) Cheapest possible check (a
         // relaxed atomic load on a flag the ~1 Hz monitor publishes).
-        if let Some(reason) = self.drain_guard_shed() {
+        if let Some(reason) = self.drain_guard_shed(probe) {
             return Some(reason);
         }
         // Disk-pressure rail (#1781, always on, both SLA modes): free disk is
@@ -27610,7 +27617,7 @@ impl ServerImpl {
         if let Some(reason) =
             disk_pressure_shed_reason(nano_server_storage::disk_pressure::global())
         {
-            crate::metrics::record_admission_shed("disk_pressure");
+            probe.record("disk_pressure");
             return Some(reason);
         }
         let cq_limit = self.admission_max_create_queue;
@@ -27639,7 +27646,7 @@ impl ServerImpl {
         // gathered in memory toward an OOM — the coarse resident-byte rails below
         // are the late backstop, this is the early one.
         if cq_limit > 0 && create_queue >= cq_limit {
-            crate::metrics::record_admission_shed("create_queue");
+            probe.record("create_queue");
             return Some(format!(
                 "Admission control: create queue depth {create_queue} at or above the \
                  configured limit of {cq_limit}. Retry after a backoff."
@@ -27660,7 +27667,7 @@ impl ServerImpl {
         if latency_mode && backlog_limit > 0 {
             let backlog = self.runnable_backlog.load(Ordering::Relaxed);
             if backlog >= backlog_limit {
-                crate::metrics::record_admission_shed("active_backlog");
+                probe.record("active_backlog");
                 return Some(format!(
                     "Admission control: {backlog} runnable jobs at or above the \
                      active-backlog cap of {backlog_limit}.{}",
@@ -27668,7 +27675,7 @@ impl ServerImpl {
                 ));
             }
             if create_queue >= backlog_limit {
-                crate::metrics::record_admission_shed("create_backlog");
+                probe.record("create_backlog");
                 return Some(format!(
                     "Admission control: create backlog {create_queue} at or above the \
                      active-backlog cap of {backlog_limit}.{}",
@@ -27695,7 +27702,7 @@ impl ServerImpl {
         if self.pipeline_bytes_watermark > 0 {
             let bytes = self.pipeline_bytes.load(Ordering::Relaxed);
             if bytes >= self.pipeline_bytes_watermark {
-                crate::metrics::record_admission_shed("pipeline_bytes");
+                probe.record("pipeline_bytes");
                 return Some(format!(
                     "Admission control: in-flight create payload {} MiB at or above the \
                      configured watermark of {} MiB. Retry after a backoff.",
@@ -27718,7 +27725,7 @@ impl ServerImpl {
         if self.mem_watermark_bytes > 0 {
             let resident = self.mem_pressure_bytes.load(Ordering::Relaxed);
             if resident >= self.mem_watermark_bytes {
-                crate::metrics::record_admission_shed("mem_watermark");
+                probe.record("mem_watermark");
                 return Some(format!(
                     "Admission control: resident memory {} MiB at or above the \
                      configured watermark of {} MiB. Retry after a backoff.",
@@ -27742,10 +27749,15 @@ impl ServerImpl {
     /// by the receiving-peer create path (to shed back to the ingress node for
     /// rerouting) and by [`create_load_index`](Self::create_load_index).
     pub(crate) fn create_should_shed(&self) -> Option<String> {
+        self.create_should_shed_probe(ShedProbe::Enforce)
+    }
+
+    /// [`Self::create_should_shed`] with an explicit [`ShedProbe`].
+    pub(crate) fn create_should_shed_probe(&self, probe: ShedProbe) -> Option<String> {
         if self.submission_pressure() {
             return Some("Backpressure: create-processing concurrency at capacity.".to_string());
         }
-        self.admission_shed()
+        self.admission_shed_probe(probe)
     }
 
     /// ADR-0020 **Tier-2** per-process-definition admission gate. Given a create's
@@ -27947,7 +27959,10 @@ impl ServerImpl {
     /// of relaxed atomic loads plus the admission-gate checks, no engine
     /// round-trip beyond the create-queue gauge.
     pub(crate) fn create_load_index(&self) -> i64 {
-        if self.create_should_shed().is_some() {
+        // Observe: polling the load index rejects nothing, so it must not
+        // count admission sheds (it would inflate nanobpm_admission_shed_total
+        // on every gossip/placement poll while a rail is tripped).
+        if self.create_should_shed_probe(ShedProbe::Observe).is_some() {
             crate::placement::SHED_LOAD
         } else {
             self.create_occupancy_index()
@@ -32232,9 +32247,28 @@ fn forwarded_create_admission(
         return should_shed().map(|reason| (503, format!("{PLACEMENT_SHED_MARKER} {reason}")));
     }
     disk_pressure_shed_reason(pressure).map(|reason| {
-        crate::metrics::record_admission_shed("disk_pressure");
+        ShedProbe::Enforce.record("disk_pressure");
         (503, reason)
     })
+}
+
+/// Whether an admission-gate evaluation is a real create rejection
+/// ([`Enforce`](ShedProbe::Enforce): counted in `nanobpm_admission_shed_total`)
+/// or an observational poll such as the placement load index
+/// ([`Observe`](ShedProbe::Observe): same decision, never counted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShedProbe {
+    Enforce,
+    Observe,
+}
+
+impl ShedProbe {
+    /// Counts a shed under `reason`, only for an enforcing evaluation.
+    fn record(self, reason: &str) {
+        if self == ShedProbe::Enforce {
+            crate::metrics::record_admission_shed(reason);
+        }
+    }
 }
 
 /// The create-admission rejection message while the node is in disk-pressure
@@ -38601,6 +38635,31 @@ mod clustered_startup_tests {
             node.create_load_index(),
             crate::placement::SHED_LOAD,
             "a node past its memory watermark must still hard-shed"
+        );
+    }
+
+    #[test]
+    fn create_load_index_polling_never_counts_admission_sheds() {
+        // Defect class: an observational evaluation of the admission rails
+        // (placement load polling) recorded `nanobpm_admission_shed_total` as if
+        // a create had been rejected, inflating the metric on every poll while
+        // a rail was tripped. Only an enforcing evaluation may count.
+        let mut node = clustered_node(0);
+        node.mem_watermark_bytes = 1;
+        node.mem_pressure_bytes.store(1 << 20, Ordering::Relaxed);
+        let before = crate::metrics::provisioning_signals().admission_shed_total;
+        for _ in 0..5 {
+            assert_eq!(node.create_load_index(), crate::placement::SHED_LOAD);
+        }
+        assert_eq!(
+            crate::metrics::provisioning_signals().admission_shed_total,
+            before,
+            "polling the load index must not count sheds"
+        );
+        assert!(node.admission_shed().is_some());
+        assert!(
+            crate::metrics::provisioning_signals().admission_shed_total > before,
+            "an enforcing evaluation still counts the shed"
         );
     }
 
