@@ -31667,13 +31667,12 @@ fn raft_enabled() -> bool {
 /// incumbent if it survives, yet fails fast — instead of pinning the producer
 /// for the 30s general peer timeout — when the leader is truly gone, so the
 /// write retries on the newly elected leader.
+///
+/// Single source of truth: the same deadline the peer layer applies to every
+/// fast forward ([`peer::fast_forward_timeout`], #2094), so the gateway's create
+/// budget and the job complete/fail/throw forward budget can never drift apart.
 fn write_forward_timeout() -> std::time::Duration {
-    let ms = std::env::var("NANOBPMN_WRITE_FORWARD_TIMEOUT_MS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(2500);
-    std::time::Duration::from_millis(ms)
+    peer::fast_forward_timeout()
 }
 
 /// Total budget for retrying a forwarded create across leader re-resolution,

@@ -3052,6 +3052,10 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
     }
 }
 
+/// Default per-RPC AppendEntries deadline (`NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS`).
+/// Single source for the peer fast-forward timeout invariant (#2094).
+pub const DEFAULT_APPEND_ENTRIES_TIMEOUT_MS: u64 = 1_000;
+
 fn raft_env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key)
         .ok()
@@ -3408,7 +3412,10 @@ fn raft_config(partition_id: u64) -> Config {
         // node is otherwise healthy. Keep fast heartbeats (quick failover) but
         // give each RPC a generous deadline so a loaded follower applies backlog
         // instead of thrashing. (`NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS`, 1s.)
-        append_entries_timeout: raft_env_u64("NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS", 1_000),
+        append_entries_timeout: raft_env_u64(
+            "NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS",
+            DEFAULT_APPEND_ENTRIES_TIMEOUT_MS,
+        ),
         ..Default::default()
     }
 }
