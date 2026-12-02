@@ -21553,10 +21553,13 @@ impl ServerImpl {
             // under RF>1), there is no owned actor, so we build a dedicated
             // replica engine actor here (seeded with the current deployments) for
             // the state machine to apply the replicated log into.
-            // #2241: set when the legacy partition-0 repair could not move the
-            // unmarked state aside, so the marker below is NOT stamped over it.
+            // #2241: set when this node owns partition 0 and its dir holds
+            // unmarked legacy state (hosted held, then compacted).
             let mut p0_owner_legacy = false;
-            let mut p0_compact_failed = false;
+            // #2241: set only when partition 0 was hosted through the repair
+            // (moved aside, already marked/fresh, or an owner's legacy log
+            // compacted) — the deploy-through-Raft-log marker is stamped iff set.
+            let mut p0_repaired = false;
             for p in topology.replica_partitions() {
                 // Phase E hand-off (NANOBPMN_RECLAIM_HANDOFF): defer hosting a
                 // partition this node OWNS until AFTER the incumbent probe below.
@@ -21624,7 +21627,10 @@ impl ServerImpl {
                 // folded deployments from the Raft log resyncs from the owner.
                 let log_dir = if p == 0 {
                     match repair_legacy_partition0_log_dir(log_dir, topology.is_local(0)) {
-                        P0Hosting::Host(dir) => dir,
+                        P0Hosting::Host(dir) => {
+                            p0_repaired = true;
+                            dir
+                        }
                         P0Hosting::OwnerLegacy(dir) => {
                             p0_owner_legacy = true;
                             Some(dir)
@@ -21642,42 +21648,33 @@ impl ServerImpl {
                 if server.raft_registry().get(p).is_some() {
                     continue;
                 }
-                match crate::raft::RaftPartition::bootstrap_member(
-                    topology.node_id as u64,
-                    p,
-                    engine,
-                    transport.clone(),
-                    log_dir,
-                    evict_terminal,
-                )
-                .await
-                {
+                let hosted = if p == 0 && p0_owner_legacy {
+                    // #2241: replication held until the legacy log is compacted.
+                    let Some(dir) = log_dir else {
+                        continue;
+                    };
+                    host_legacy_partition0_owner(
+                        topology.node_id as u64,
+                        engine,
+                        transport.clone(),
+                        dir,
+                        evict_terminal,
+                    )
+                    .await
+                    .inspect(|_| p0_repaired = true)
+                } else {
+                    crate::raft::RaftPartition::bootstrap_member(
+                        topology.node_id as u64,
+                        p,
+                        engine,
+                        transport.clone(),
+                        log_dir,
+                        evict_terminal,
+                    )
+                    .await
+                };
+                match hosted {
                     Ok(part) => {
-                        // #2241: the owner's legacy log lacks pre-#2229
-                        // deployments, so a resyncing replica must never replay
-                        // it. On an upgrade the group is already initialized on
-                        // disk and this member can start replicating as soon as
-                        // it runs, so compact it HERE, before any other
-                        // partition is hosted, not after the hosting loop. On
-                        // failure leave it unmarked so the next boot retries.
-                        if p == 0 && p0_owner_legacy {
-                            match part.compact_to_applied(30_000).await {
-                                Ok(index) => tracing::info!(
-                                    "raft: compacted partition 0's legacy log through index \
-                                     {index} so replicas resync from the owner's snapshot \
-                                     (#2241)"
-                                ),
-                                Err(e) => {
-                                    p0_compact_failed = true;
-                                    tracing::error!(
-                                        "raft: could not compact partition 0's legacy log \
-                                         ({e}); a resyncing replica may replay it without \
-                                         pre-#2229 deployments, retried on the next boot \
-                                         (#2241)"
-                                    );
-                                }
-                            }
-                        }
                         server.raft_registry().insert(Arc::new(part));
                         tracing::info!(
                             "raft: node {} hosting a member for partition {p}",
@@ -21769,6 +21766,31 @@ impl ServerImpl {
                             false,
                         )
                         .await
+                    } else if p == 0 {
+                        // #2241: resuming the owner's on-disk lineage takes the
+                        // same legacy repair as the non-deferred hosting loop.
+                        match repair_legacy_partition0_log_dir(raft_log_dir_for(0), true) {
+                            P0Hosting::Host(dir) => crate::raft::RaftPartition::bootstrap_member(
+                                me,
+                                p,
+                                engine,
+                                transport.clone(),
+                                dir,
+                                false,
+                            )
+                            .await
+                            .inspect(|_| p0_repaired = true),
+                            P0Hosting::OwnerLegacy(dir) => host_legacy_partition0_owner(
+                                me,
+                                engine,
+                                transport.clone(),
+                                dir,
+                                false,
+                            )
+                            .await
+                            .inspect(|_| p0_repaired = true),
+                            P0Hosting::Fenced => continue,
+                        }
                     } else {
                         crate::raft::RaftPartition::bootstrap_member(
                             me,
@@ -21814,7 +21836,7 @@ impl ServerImpl {
             // #2241: partition 0's member now folds every deployment from the
             // Raft log — stamp its durable dir so a later boot never takes it
             // for pre-#2229 legacy state.
-            if !p0_compact_failed
+            if p0_repaired
                 && server.raft_registry().get(0).is_some()
                 && let Some(dir) = raft_log_dir_for(0)
                 && let Err(e) = write_deploy_raft_log_marker(&dir)
@@ -35799,6 +35821,55 @@ enum P0Hosting {
     /// subscriptions, timer arming and allocator state must never become
     /// leader. The next boot retries the repair.
     Fenced,
+}
+
+/// Hosts this node's partition-0 member from its unmarked legacy (pre-#2229)
+/// directory (#2241) with outbound replication HELD, compacts its log to a
+/// freshly built snapshot, and only then releases replication. The legacy log
+/// lacks pre-#2229 deployments, so a resyncing replica must reach the owner's
+/// state through that snapshot, never by replaying the log — and a restored
+/// leader would start replaying it to peers the moment its core runs. Fails
+/// closed: if compaction fails the member is retired and NOT returned, so
+/// partition 0 is not hosted on this node this boot (the next boot retries)
+/// rather than replicating a log that rebuilds replicas without deployments.
+async fn host_legacy_partition0_owner(
+    node_id: u64,
+    engine: DeepthiHandle,
+    transport: Arc<dyn crate::raft_net::RaftTransport>,
+    dir: PathBuf,
+    evict_terminal: bool,
+) -> anyhow::Result<crate::raft::RaftPartition> {
+    let part = crate::raft::RaftPartition::bootstrap_member_held(
+        node_id,
+        0,
+        engine,
+        transport,
+        Some(dir),
+        evict_terminal,
+    )
+    .await?;
+    match part.compact_to_applied(30_000).await {
+        Ok(index) => {
+            tracing::info!(
+                "raft: compacted partition 0's legacy log through index {index} so replicas \
+                 resync from the owner's snapshot (#2241)"
+            );
+            if let Err(e) = part.release_outbound().await {
+                tracing::warn!("raft: releasing partition 0 replication: {e} (#2241)");
+            }
+            Ok(part)
+        }
+        Err(e) => {
+            if let Err(re) = part.retire().await {
+                tracing::error!("raft: retiring partition 0 after a failed compaction: {re}");
+            }
+            anyhow::bail!(
+                "could not compact partition 0's legacy log ({e}); not hosting it this boot \
+                 so no replica replays it without pre-#2229 deployments, retried on the next \
+                 boot (#2241)"
+            )
+        }
+    }
 }
 
 /// Applies the #2241 upgrade repair to partition 0's durable member directory
