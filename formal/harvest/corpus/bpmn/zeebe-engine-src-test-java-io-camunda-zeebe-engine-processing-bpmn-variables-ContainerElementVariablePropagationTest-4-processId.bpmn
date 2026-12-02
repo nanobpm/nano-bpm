@@ -7,7 +7,7 @@
     </startEvent>
     <serviceTask id="task" name="task">
       <extensionElements>
-        <ns0:taskDefinition type="boundaryStopJobType"/>
+        <ns0:taskDefinition type="miBodyIsolationJobType"/>
       </extensionElements>
       <incoming>sequenceFlow_1</incoming>
       <outgoing>sequenceFlow_2</outgoing>

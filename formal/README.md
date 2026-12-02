@@ -685,6 +685,16 @@ byte-reproducible. Anything else — a lambda that nests, a non-literal process
 id, an unsupported builder method — is recorded **out of scope** with its
 reason, never silently dropped.
 
+A `final` local binds only inside its own method, so a local in one test cannot
+leak into a chain in another. A JUnit4 `@RunWith(Parameterized.class)` test's
+**runtime-parameterised `Consumer` field** (e.g. MultiInstanceActivityTest's
+`@Parameterized.Parameter(1) Consumer<…> miBuilder`) is resolved from its
+`@Parameterized.Parameters` `Object[][]` rows: a chain that references the field,
+directly (`miBuilder.accept(m)` in a block lambda) or via a helper parameter
+its call sites pass the bare field to (`process(builder)` called as
+`process(miBuilder)`), is harvested **once per parameterisation**, with the row
+label as an id suffix (`…-0-process-parallel`, `…-0-process-sequential`).
+
 The normaliser derives the scenario script from the BPMN graph. Only genuinely
 job-producing elements — `serviceTask`, `sendTask`, `businessRuleTask`,
 `scriptTask` (the tags engine-core models as `NodeKind::Service`) — become

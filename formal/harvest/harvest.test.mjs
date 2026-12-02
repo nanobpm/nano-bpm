@@ -737,3 +737,141 @@ test('canonicaliseXml rewrites random-UUID ids deterministically', () => {
   // a non-UUID id is left untouched
   assert.equal(canonicaliseXml('<serviceTask id="task1"/>'), '<serviceTask id="task1"/>');
 });
+
+// --- runtime-parameterised Consumer fields (#1713) ---------------------------
+
+const PARAMETERISED_MI_SRC = `
+@RunWith(Parameterized.class)
+public class MultiInstanceActivityTest {
+  private static final String PROCESS_ID = "process";
+  private static final String ELEMENT_ID = "task";
+  private static final Consumer<MultiInstanceLoopCharacteristicsBuilder> INPUT_VARIABLE_BUILDER =
+      multiInstance(m -> m.zeebeInputCollectionExpression("items").zeebeInputElement("item"));
+
+  @Parameterized.Parameter(0)
+  public String loopCharacteristics;
+
+  @Parameterized.Parameter(1)
+  public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+
+  @Parameterized.Parameter(2)
+  public List<Tuple> expectedLifecycle;
+
+  private String jobType;
+
+  private BpmnModelInstance process(
+      final Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+    return Bpmn.createExecutableProcess(PROCESS_ID)
+        .startEvent()
+        .serviceTask(
+            ELEMENT_ID,
+            t -> t.zeebeJobType(jobType).multiInstance(INPUT_VARIABLE_BUILDER.andThen(builder)))
+        .endEvent()
+        .done();
+  }
+
+  @Parameterized.Parameters(name = "{0} multi-instance")
+  public static Object[][] parameters() {
+    return new Object[][] {
+      {"parallel", multiInstance(m -> m.parallel()), parallelLifecycle()},
+      {"sequential", multiInstance(m -> m.sequential()), sequentialLifecycle()},
+    };
+  }
+
+  private static Consumer<MultiInstanceLoopCharacteristicsBuilder> multiInstance(
+      final Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+    return builder;
+  }
+
+  @Test
+  public void shouldSetOutputElementVariable() {
+    ENGINE.deployment().withXmlResource(process(miBuilder)).deploy();
+  }
+
+  @Test
+  public void inline() {
+    final BpmnModelInstance process =
+        Bpmn.createExecutableProcess(PROCESS_ID)
+            .startEvent()
+            .serviceTask(
+                ELEMENT_ID,
+                t ->
+                    t.zeebeJobType(jobType)
+                        .multiInstance(
+                            m -> {
+                              m.zeebeInputCollectionExpression("items")
+                                  .zeebeInputElement("item");
+                              miBuilder.accept(m);
+                            }))
+            .endEvent()
+            .done();
+  }
+}
+`;
+
+test('collectParameterisedConsumers binds each @Parameters row to the Consumer field', async () => {
+  const { collectParameterisedConsumers } = await import('./harvest.mjs');
+  const p = collectParameterisedConsumers(stripComments(PARAMETERISED_MI_SRC));
+  assert.deepEqual(p, {
+    fields: ['miBuilder'],
+    rows: [
+      { label: 'parallel', consumers: { miBuilder: 'm -> m.parallel()' } },
+      { label: 'sequential', consumers: { miBuilder: 'm -> m.sequential()' } },
+    ],
+  });
+});
+
+test('a helper chain bound to a parameterised Consumer harvests one model per parameterisation', () => {
+  const chains = parseFile(PARAMETERISED_MI_SRC);
+  // 2 chains x 2 parameterisations
+  assert.equal(chains.length, 4);
+  for (const c of chains) assert.equal(c.reason, null, JSON.stringify(c));
+  assert.deepEqual(chains.map((c) => [c.index, c.variant]),
+    [[0, 'parallel'], [0, 'sequential'], [1, 'parallel'], [1, 'sequential']]);
+  const helperPar = chains[0].calls.map((c) => c.m);
+  assert.deepEqual(helperPar, [
+    'startEvent', 'serviceTask', 'zeebeJobType', 'multiInstance',
+    'zeebeInputCollectionExpression', 'zeebeInputElement', 'parallel', 'pop', 'endEvent',
+  ]);
+  assert.ok(chains[1].calls.some((c) => c.m === 'sequential'));
+  assert.ok(!chains[1].calls.some((c) => c.m === 'parallel'));
+  // the inline `m -> { …; miBuilder.accept(m); }` block form
+  assert.deepEqual(chains[2].calls.map((c) => c.m), helperPar);
+  assert.ok(chains[3].calls.some((c) => c.m === 'sequential'));
+});
+
+test('a chain that does not reference the parameterised Consumer is harvested once', () => {
+  const src = PARAMETERISED_MI_SRC.replace(
+    '@Test\n  public void inline',
+    '@Test public void plain() { Bpmn.createExecutableProcess("x").startEvent().endEvent().done(); }\n  @Test\n  public void inline');
+  const chains = parseFile(src);
+  const plain = chains.filter((c) => c.processId === 'x');
+  assert.equal(plain.length, 1);
+  assert.equal(plain[0].variant, null);
+});
+
+test('a helper Consumer parameter with no parameterised call site stays unparseable', () => {
+  const src = PARAMETERISED_MI_SRC.replace('process(miBuilder)', 'process(somethingElse)');
+  const chains = parseFile(src);
+  assert.match(chains[0].reason, /unresolved-arg/);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a final local only resolves inside its own method, not file-wide (#1713)', () => {
+  const src = `
+    class T {
+      private static final String P = "p";
+      private String jobType;
+      void a() {
+        Bpmn.createExecutableProcess(P).startEvent().serviceTask("t", t -> t.zeebeJobType(jobType)).endEvent().done();
+      }
+      void b() {
+        final var jobType = "nestedMiJobType";
+        Bpmn.createExecutableProcess(P).startEvent().serviceTask("t", t -> t.zeebeJobType(jobType)).endEvent().done();
+      }
+    }`;
+  const chains = parseFile(src);
+  const jt = (c) => c.calls.find((x) => x.m === 'zeebeJobType').args[0];
+  assert.equal(jt(chains[0]), 'jobType'); // the runtime field -> placeholder
+  assert.equal(jt(chains[1]), 'nestedMiJobType'); // the method's own local
+});

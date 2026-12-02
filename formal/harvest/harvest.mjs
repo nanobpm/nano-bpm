@@ -278,17 +278,47 @@ export function resolveArg(expr, constants = {}) {
  * builder chain — e.g. MultiInstanceActivityTest's nested-MI test). Only
  * single-literal initialisers are collected.
  */
-export function collectConstants(src) {
+export function collectConstants(src, scope = null) {
   const constants = {};
   // static final fields (class level) and plain final locals (method level).
   // The local form also covers `final var x = "..."`.
+  for (const d of constantDecls(src)) {
+    // A method-local `final` binds only within its own method (#1713): with a
+    // `scope` {from, to} only the locals declared inside it are kept, so a
+    // local in one test method cannot shadow a runtime field (`jobType`) in
+    // another. Without a scope every declaration is collected (legacy/test use).
+    if (scope && d.local && !(d.index >= scope.from && d.index < scope.to)) continue;
+    constants[d.name] = d.value;
+  }
+  return constants;
+}
+
+/** Every single-literal `final` declaration: { name, value, index, local }
+ * where `local` = declared inside a method body (brace depth >= 2). */
+function constantDecls(src) {
   const re = /\b(?:static\s+)?final\s+(?:String|int|long|boolean|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*("(?:[^"\\]|\\.)*"|-?\d+|true|false)\s*;/g;
+  const out = [];
   let m;
   while ((m = re.exec(src))) {
     const v = resolveArg(m[2]);
-    if (v !== UNRESOLVED) constants[m[1]] = v;
+    if (v !== UNRESOLVED) out.push({ name: m[1], value: v, index: m.index, local: braceDepth(src, m.index) >= 2 });
   }
-  return constants;
+  return out;
+}
+
+/** The `{` nesting depth at `at` (quote-aware). */
+function braceDepth(src, at) {
+  let depth = 0;
+  for (let i = 0; i < at; i++) {
+    const c = src[i];
+    if (c === '"' || c === "'") {
+      const q = c;
+      i++;
+      while (i < at && src[i] !== q) i += src[i] === '\\' ? 2 : 1;
+    } else if (c === '{') depth++;
+    else if (c === '}') depth--;
+  }
+  return depth;
 }
 
 /**
@@ -326,26 +356,100 @@ export function collectConsumers(src) {
       else if (c === ';' && depth === 0) { end = i; break; }
     }
     if (end < 0) continue;
-    let expr = src.slice(start, end).trim();
-    // The Zeebe MI tests route the field through an identity helper —
-    //   INPUT_VARIABLE_BUILDER = multiInstance(m -> m.zeebeInput…)
-    // where `private static Consumer<…> multiInstance(Consumer<…> b) { return b; }`.
-    // Unwrap that single-method wrapper to reach the lambda it returns.
-    const wrap = /^[A-Za-z_$][A-Za-z0-9_$]*\s*\(/.exec(expr);
-    if (wrap && !expr.includes('->', 0)) { /* no lambda at all */ }
-    if (wrap) {
-      const open = expr.indexOf('(');
-      const ca = callArgs(expr, open);
-      if (ca && ca.end === expr.length) {
-        const inner = ca.args.trim();
-        if (inner.includes('->')) expr = inner;
-      }
-    }
+    const expr = unwrapConsumerExpr(src.slice(start, end));
     // Only a bare lambda (contains `->`, no top-level `.andThen` composition).
     if (!expr.includes('->')) continue;
     consumers[m[1]] = expr;
   }
   return consumers;
+}
+
+/**
+ * Unwrap the identity helper the Zeebe MI tests route a Consumer through —
+ *   INPUT_VARIABLE_BUILDER = multiInstance(m -> m.zeebeInput…)
+ * where `private static Consumer<…> multiInstance(Consumer<…> b) { return b; }`
+ * — to reach the lambda it returns. Any other expression is returned trimmed.
+ * The single canonical unwrap for both named Consumer fields and the
+ * `@Parameterized.Parameters` rows (#1713).
+ */
+function unwrapConsumerExpr(raw) {
+  const expr = raw.trim();
+  if (/^[A-Za-z_$][A-Za-z0-9_$]*\s*\(/.test(expr)) {
+    const ca = callArgs(expr, expr.indexOf('('));
+    if (ca && ca.end === expr.length) {
+      const inner = ca.args.trim();
+      if (inner.includes('->')) return inner;
+    }
+  }
+  return expr;
+}
+
+/**
+ * Collect the RUNTIME-parameterised `Consumer<…>` fields of a JUnit4
+ * `@RunWith(Parameterized.class)` test (#1713) — e.g. MultiInstanceActivityTest's
+ *
+ *   @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+ *   @Parameterized.Parameters public static Object[][] parameters() {
+ *     return new Object[][] { {"parallel", multiInstance(m -> m.parallel()), …}, … };
+ *   }
+ *
+ * A field like `miBuilder` has no static value, but its value per run IS
+ * static: the `@Parameters` rows enumerate it. Returns
+ *   { fields: [name…], rows: [{ label, consumers: { name: <lambda> } }] }
+ * — one row per parameterisation, binding each Consumer field to that row's
+ * lambda (label = the row's leading string literal, else `p<i>`). A row value
+ * that is not a (helper-wrapped) lambda is left unbound, so a chain that needs
+ * it stays unparseable rather than inventing behaviour. Returns null when the
+ * file declares no parameterised Consumer field or no `Object[][]` rows.
+ */
+export function collectParameterisedConsumers(src) {
+  const fieldRe = /@(?:Parameterized\.)?Parameter(?:\s*\(\s*(?:value\s*=\s*)?(\d+)\s*\))?\s+(?:(?:public|protected|private|final)\s+)*Consumer\s*<[^;=(){}]*>\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*;/g;
+  const fieldIdx = [];
+  let m;
+  while ((m = fieldRe.exec(src))) fieldIdx.push({ name: m[2], index: m[1] === undefined ? 0 : Number(m[1]) });
+  if (fieldIdx.length === 0) return null;
+  const ann = /@(?:Parameterized\.)?Parameters\b/.exec(src);
+  if (!ann) return null;
+  const arr = /new\s+Object\s*\[\s*\]\s*\[\s*\]\s*\{/g;
+  arr.lastIndex = ann.index;
+  const am = arr.exec(src);
+  if (!am) return null;
+  const body = matchBrace(src, am.index + am[0].length - 1);
+  if (body === null) return null;
+  const rows = [];
+  splitArgs(body).forEach((rowText, i) => {
+    const r = rowText.trim();
+    if (!r.startsWith('{') || !r.endsWith('}')) return;
+    const cells = splitArgs(r.slice(1, -1));
+    const lead = cells.length ? resolveArg(cells[0]) : UNRESOLVED;
+    const label = typeof lead === 'string' && /^"/.test(cells[0].trim())
+      ? lead.replace(/[^A-Za-z0-9_-]+/g, '_') : `p${i}`;
+    const consumers = {};
+    for (const f of fieldIdx) {
+      const cell = cells[f.index];
+      if (cell === undefined) continue;
+      const expr = unwrapConsumerExpr(cell);
+      if (expr.includes('->')) consumers[f.name] = expr;
+    }
+    rows.push({ label, consumers });
+  });
+  if (rows.length === 0) return null;
+  return { fields: fieldIdx.map((f) => f.name), rows };
+}
+
+/** The text between the `{` at `open` and its matching `}` (quote-aware), or null. */
+function matchBrace(src, open) {
+  let depth = 0;
+  for (let i = open; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"' || c === "'") {
+      const q = c;
+      i++;
+      while (i < src.length && src[i] !== q) i += src[i] === '\\' ? 2 : 1;
+    } else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) return src.slice(open + 1, i);
+  }
+  return null;
 }
 
 // Sentinel marking that a lambda argument already pushed its calls (see parseChain).
@@ -376,7 +480,26 @@ export function resolveLambda(expr, constants = {}, depth = 0, consumers = {}) {
   if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(param)) return UNRESOLVED;
   let body = expr.slice(arrow + 2).trim();
   // Block body: strip braces; only a single `return`-less statement chain.
-  if (body.startsWith('{') && body.endsWith('}')) body = body.slice(1, -1).trim();
+  if (body.startsWith('{') && body.endsWith('}')) {
+    body = body.slice(1, -1).trim();
+    // A multi-statement block (#1713) — `m -> { m.zeebeInput…(…); miBuilder.accept(m); }`
+    // — applies each statement to the same parameter in order: a chain on the
+    // parameter resolves as its own lambda, and `X.accept(param)` applies the
+    // Consumer X (a named or parameterised Consumer) to it.
+    const stmts = splitStatements(body);
+    if (stmts.length > 1) {
+      const out = [];
+      for (const st of stmts) {
+        const acc = new RegExp(`^([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\.\\s*accept\\s*\\(\\s*${param.replace(/\$/g, '\\$')}\\s*\\)$`).exec(st);
+        const part = acc
+          ? resolveConsumerArg(acc[1], constants, consumers, depth)
+          : resolveLambda(`${param} -> ${st}`, constants, depth, consumers);
+        if (part === UNRESOLVED) return UNRESOLVED;
+        for (const c of part) out.push(c);
+      }
+      return out;
+    }
+  }
   // The body must be `param.method(...).method(...)` — i.e. every call is on the
   // parameter or on the value the previous call returned. Collapse whitespace
   // runs so a chain the source wraps (`sp ->\n  sp.zeebeInput…` or
@@ -481,6 +604,28 @@ export function resolveLambda(expr, constants = {}, depth = 0, consumers = {}) {
     if (args[0] !== LAMBDA_CONSUMED) calls.push({ m: name, args });
   }
   return calls;
+}
+
+/** Split a block body on top-level `;` (quote/nesting-aware), dropping empties. */
+function splitStatements(body) {
+  const out = [];
+  let depth = 0;
+  let cur = '';
+  for (let i = 0; i < body.length; i++) {
+    const c = body[i];
+    if (c === '"' || c === "'") {
+      const q = c;
+      let j = i + 1;
+      while (j < body.length && body[j] !== q) j += body[j] === '\\' ? 2 : 1;
+      cur += body.slice(i, j + 1);
+      i = j;
+    } else if (c === '(' || c === '{' || c === '[') { depth++; cur += c; }
+    else if (c === ')' || c === '}' || c === ']') { depth--; cur += c; }
+    else if (c === ';' && depth === 0) { if (cur.trim()) out.push(cur.trim()); cur = ''; }
+    else cur += c;
+  }
+  if (cur.trim()) out.push(cur.trim());
+  return out;
 }
 
 /**
@@ -704,19 +849,111 @@ function opensNestedScope(m) {
 }
 
 /** Find every createExecutableProcess chain in a source file. */
+//
+// Each returned chain carries `index` (its position among the file's
+// createExecutableProcess chains — stable, so harvest ids do not shift) and
+// `variant` (null, or the `@Parameterized.Parameters` row label when the chain
+// depends on a runtime-parameterised Consumer — see expandParameterised).
 export function parseFile(src) {
   const clean = stripComments(src);
-  const constants = collectConstants(clean);
   const consumers = collectConsumers(clean);
+  const params = collectParameterisedConsumers(clean);
   const chains = [];
   let idx = 0;
+  let index = 0;
   for (;;) {
     const at = clean.indexOf('Bpmn.createExecutableProcess', idx);
     if (at < 0) break;
-    chains.push(parseChain(clean, at, constants, consumers));
+    const method = enclosingMethod(clean, at);
+    const constants = collectConstants(clean, { from: method ? method.index : 0, to: at });
+    const bindings = params ? parameterisedBindings(clean, at, params) : null;
+    if (bindings) {
+      // One harvested model per parameterisation (#1713): bind the Consumer
+      // field (and any helper parameter its call sites pass it to) to each
+      // row's concrete lambda.
+      for (const row of params.rows) {
+        const bound = { ...consumers };
+        for (const [name, field] of bindings) {
+          if (Object.hasOwn(row.consumers, field)) bound[name] = row.consumers[field];
+        }
+        chains.push({ ...parseChain(clean, at, constants, bound), index, variant: row.label });
+      }
+    } else {
+      chains.push({ ...parseChain(clean, at, constants, consumers), index, variant: null });
+    }
     idx = at + 'Bpmn.createExecutableProcess'.length;
+    index++;
   }
   return chains;
+}
+
+/**
+ * The parameterised-Consumer bindings a chain at `at` depends on, as
+ * `[[name, field]…]` (bind `name` to the row value of parameter `field`), or
+ * null when it depends on none. A chain depends on a field when its statement
+ * references the field directly (`miBuilder.accept(m)`), or references a
+ * Consumer PARAMETER of its enclosing helper method that some call site in the
+ * file passes the bare field to (`process(builder)` called as
+ * `process(miBuilder)`). Call sites passing a composition
+ * (`process(miBuilder.andThen(m -> …))`) are not expanded: the helper's model is
+ * harvested once per parameterisation, from its plain `process(miBuilder)` use.
+ */
+function parameterisedBindings(src, at, params) {
+  const text = statementText(src, at);
+  const refs = (name) => new RegExp(`(?<![A-Za-z0-9_$.])${name.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`).test(text);
+  const out = [];
+  for (const f of params.fields) if (refs(f)) out.push([f, f]);
+  const method = enclosingMethod(src, at);
+  if (method) {
+    for (const p of method.consumerParams) {
+      if (!refs(p)) continue;
+      for (const f of params.fields) {
+        const call = new RegExp(`(?<![A-Za-z0-9_$.])${method.name}\\s*\\(\\s*${f}\\s*\\)`);
+        if (call.test(src)) { out.push([p, f]); break; }
+      }
+    }
+  }
+  return out.length ? out : null;
+}
+
+/** The statement text from `at` to its terminating top-level `;`. */
+function statementText(src, at) {
+  let depth = 0;
+  for (let i = at; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"' || c === "'") {
+      const q = c;
+      i++;
+      while (i < src.length && src[i] !== q) i += src[i] === '\\' ? 2 : 1;
+    } else if (c === '(' || c === '{' || c === '[') depth++;
+    else if (c === ')' || c === '}' || c === ']') { if (--depth < 0) return src.slice(at, i); }
+    else if (c === ';' && depth === 0) return src.slice(at, i);
+  }
+  return src.slice(at);
+}
+
+/** The nearest method declaration before `at`: its name and Consumer-typed parameter names. */
+function enclosingMethod(src, at) {
+  const re = /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^()]*)\)\s*(?:throws\s[^{;]*)?\{/g;
+  let last = null;
+  let m;
+  while ((m = re.exec(src)) && m.index < at) {
+    // a declaration has a return type (or modifiers) before its name — skip
+    // control-flow heads (`if (…) {`, `for (…) {`) and lambda-free calls.
+    const before = src.slice(Math.max(0, m.index - 80), m.index);
+    if (/\b(if|for|while|switch|catch|synchronized|new|return)\s*$/.test(before) ||
+        ['if', 'for', 'while', 'switch', 'catch', 'synchronized'].includes(m[1])) continue;
+    if (!/[A-Za-z0-9_$>\]]\s+$/.test(before)) continue;
+    last = m;
+  }
+  if (!last) return null;
+  const consumerParams = [];
+  for (const p of splitArgs(last[2])) {
+    if (!/\bConsumer\s*</.test(p)) continue;
+    const name = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
+    if (name) consumerParams.push(name[1]);
+  }
+  return { name: last[1], index: last.index, consumerParams };
 }
 
 // ---------------------------------------------------------------------------
@@ -759,10 +996,10 @@ function* walk(dir) {
 }
 
 /** Derive a stable, filesystem-safe harvest id from the test file + index. */
-function harvestId(file, index, processId) {
+function harvestId(file, index, processId, variant = null) {
   const base = file.replace(/\.java$/, '').replace(/[^A-Za-z0-9]+/g, '-');
   const pid = String(processId).replace(/[^A-Za-z0-9_-]+/g, '_');
-  return `${base}-${index}-${pid}`;
+  return variant ? `${base}-${index}-${pid}-${variant}` : `${base}-${index}-${pid}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -842,8 +1079,8 @@ export function harvest(checkoutRoot, { serialise = true, cacheRoot } = {}) {
       const src = readFileSync(file, 'utf8');
       const rel = relative(checkoutRoot, file);
       const chains = parseFile(src);
-      chains.forEach((chain, index) => {
-        const id = harvestId(rel, index, chain.processId ?? 'unknown');
+      chains.forEach((chain) => {
+        const id = harvestId(rel, chain.index, chain.processId ?? 'unknown', chain.variant);
         const entry = {
           id,
           source: rel,
