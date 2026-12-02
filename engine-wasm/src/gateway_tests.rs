@@ -404,8 +404,11 @@ fn request_rejections_are_problem_details() {
     let mut eng = TestEngine::new();
     let res = call(&mut eng, "GET", "/v2/nothing-here", &json!(null));
     assert_eq!(res.status, 404);
+    // HTTP-layer rejections carry Spring's reason phrase, as native does (#2102).
+    assert_eq!(json_body(&res)["title"], json!("Not Found"));
     let res = call(&mut eng, "GET", "/v2/jobs/activation", &json!(null));
     assert_eq!(res.status, 405);
+    assert_eq!(json_body(&res)["title"], json!("Method Not Allowed"));
     let res = call(
         &mut eng,
         "POST",
@@ -708,6 +711,8 @@ fn query_parameters_are_form_decoded() {
         &json!({}),
     );
     assert_eq!(res.status, 400, "{}", res.body);
+    // A query decode failure is unreadable input, titled as native (#2102).
+    assert_eq!(json_body(&res)["title"], json!("Bad Request"));
     for bad in [
         "truncateValues=%6",
         "truncateValues=%zz",
@@ -723,6 +728,7 @@ fn query_parameters_are_form_decoded() {
             &json!({}),
         );
         assert_eq!(res.status, 400, "{bad}: {}", res.body);
+        assert_eq!(json_body(&res)["title"], json!("Bad Request"), "{bad}");
     }
 }
 
@@ -842,6 +848,47 @@ fn activation_long_poll_returns_immediately_and_repolls_on_virtual_clock() {
     );
     assert!(res.status < 300, "{}", res.body);
     assert_eq!(poll(&mut eng), Some(1));
+}
+
+/// #2102: a non-numeric `LongKey` path parameter is the native gateway's
+/// conversion 400 on the WASM surface too, checked BEFORE the media type (so
+/// `text/plain` is not a 415), the body, routing to the handler, and for
+/// `HEAD` as `GET`. Same wire shape as `error_parity_tests` on the server.
+#[test]
+fn malformed_long_key_is_a_conversion_400_before_media_type() {
+    let mut eng = TestEngine::new();
+    let text = json!({ "Content-Type": "text/plain" }).to_string();
+    let jsonct = json!({ "Content-Type": "application/json" }).to_string();
+    for (method, target, headers, name) in [
+        ("POST", "/v2/jobs/not-a-key/completion", &text, "jobKey"),
+        ("POST", "/v2/jobs/not-a-key/completion", &jsonct, "jobKey"),
+        (
+            "GET",
+            "/v2/process-instances/not-a-key",
+            &jsonct,
+            "processInstanceKey",
+        ),
+        (
+            "HEAD",
+            "/v2/process-instances/not-a-key",
+            &jsonct,
+            "processInstanceKey",
+        ),
+    ] {
+        let res = eng.handle_request(method, target, headers, "{}");
+        assert_eq!(res.status, 400, "{method} {target}: {}", res.body);
+        let p = json_body(&res);
+        assert_eq!(p["title"], json!("Bad Request"));
+        assert_eq!(
+            p["detail"],
+            json!(format!(
+                "Failed to convert '{name}' with value: 'not-a-key'"
+            ))
+        );
+    }
+    // A numeric key still reaches the handler (here: the media-type 415).
+    let res = eng.handle_request("POST", "/v2/jobs/1/completion", &text, "{}");
+    assert_eq!(res.status, 415, "{}", res.body);
 }
 
 /// #2020: a JSON-bodied operation with an unsupported `Content-Type` is a 415
@@ -1126,6 +1173,12 @@ fn request_decoding_errors_use_the_shared_public_formatter() {
             json!({ "processDefinitionId": "p", "bogus": 1 }),
         ),
         ("wrong type", json!({ "processDefinitionId": true })),
+        // A non-selector field of the wrong type: the custom decoder's own
+        // error, never the missing-selector rewrite (#2102).
+        (
+            "non-selector wrong type",
+            json!({ "processDefinitionVersionTag": 42 }),
+        ),
     ] {
         let raw = body.to_string();
         let res = eng.handle_request("POST", "/v2/process-instances", &headers, &raw);
@@ -1143,7 +1196,21 @@ fn request_decoding_errors_use_the_shared_public_formatter() {
             models::ProcessInstanceCreationInstruction,
         >(raw.as_bytes())
         {
-            assert_eq!(detail, public_detail(&e), "{case}");
+            // Only a `oneOf` no-variant-matched failure with no selecting
+            // field gets Camunda's "at least one of" wording, as on the
+            // native middleware (#2102); every other decode error keeps its
+            // own detail.
+            let expected = nanobpmn_request_diagnostics::is_untagged_mismatch(&e)
+                .then(|| {
+                    nanobpmn_request_diagnostics::one_of_required_detail(
+                        "POST",
+                        "/v2/process-instances",
+                        |f| body.get(f).is_some_and(|v| !v.is_null()),
+                    )
+                })
+                .flatten()
+                .unwrap_or_else(|| public_detail(&e));
+            assert_eq!(detail, expected, "{case}");
         }
     }
 }

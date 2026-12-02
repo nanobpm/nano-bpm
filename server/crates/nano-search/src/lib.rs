@@ -63,19 +63,38 @@ impl<E: std::fmt::Display> std::fmt::Display for SearchError<E> {
 /// filter property at the top level instead of under `filter`) would otherwise
 /// run as an unfiltered search and return the wrong rows with no error — the
 /// silent-ignore defect class #1883 removes.
-pub fn parse_search_query<T>(json: &str) -> Result<Option<T>, String>
+pub fn parse_search_query<T>(json: &str) -> Result<Option<T>, SearchQueryError>
 where
     T: serde::de::DeserializeOwned + serde::Serialize + validator::Validate,
 {
     // The SAME strict decoder the gateway's `StrictOptionalJson` extractor
     // runs (generated `strict` module), so the two surfaces cannot drift.
     let query = nanobpm_gateway_rest::strict::decode_strict::<T>(json.as_bytes())
-        .map_err(|e| format!("invalid search query: {e}"))?;
+        .map_err(|e| SearchQueryError::Decode(e.to_string()))?;
     if let Some(q) = &query {
         q.validate()
-            .map_err(|e| format!("invalid search query: {e}"))?;
+            .map_err(|e| SearchQueryError::Invalid(e.to_string()))?;
     }
     Ok(query)
+}
+
+/// Why a search body was rejected: unreadable (decode — Camunda's
+/// `Bad Request`) or read but invalid (validation — `INVALID_ARGUMENT`), so
+/// each surface can title it as the native gateway does (#2102).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SearchQueryError {
+    /// The body did not decode (syntax, unknown property, wrong type, ...).
+    Decode(String),
+    /// The body decoded but failed the spec's validation rules.
+    Invalid(String),
+}
+
+impl std::fmt::Display for SearchQueryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Decode(e) | Self::Invalid(e) => write!(f, "invalid search query: {e}"),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -116,7 +135,11 @@ mod tests {
             r#"{"filter":{"creationDate":{"$between":"x"}}}"#,
         ] {
             let err = parse_search_query::<models::AgentInstanceSearchQuery>(body).unwrap_err();
-            assert!(err.contains("unknown property"), "{body}: {err}");
+            assert!(matches!(err, SearchQueryError::Decode(_)), "{body}: {err}");
+            assert!(
+                err.to_string().contains("unknown property"),
+                "{body}: {err}"
+            );
         }
     }
 }

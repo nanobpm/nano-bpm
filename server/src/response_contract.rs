@@ -134,6 +134,10 @@ struct Operation {
     responses: HashMap<u16, Value>,
 }
 
+/// `(method, path, [(segment index, LongKey name)])` as the bundle has it.
+#[cfg(test)]
+type OwnedKeyRoute = (String, String, Vec<(usize, String)>);
+
 /// The parsed, indexed response contract.
 struct Contract {
     /// Shared `$defs` pool referenced as `#/defs/<Name>`.
@@ -147,6 +151,10 @@ struct Contract {
     /// tests); the hot path uses `by_route`.
     #[allow(dead_code)]
     by_id: HashMap<String, usize>,
+    /// `(method, path, LongKey params)` per operation, in the bundle: only
+    /// read by the drift guard against the shared `LONG_KEY_ROUTES` table.
+    #[cfg(test)]
+    key_routes: Vec<OwnedKeyRoute>,
 }
 
 fn contract() -> &'static Contract {
@@ -174,6 +182,8 @@ fn load_contract() -> Contract {
     let mut ops: Vec<Operation> = Vec::new();
     let mut by_route: HashMap<String, usize> = HashMap::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
+    #[cfg(test)]
+    let mut key_routes = Vec::new();
 
     if let Some(list) = root.get("operations").and_then(Value::as_array) {
         for entry in list {
@@ -204,6 +214,24 @@ fn load_contract() -> Contract {
                 }
             }
 
+            #[cfg(test)]
+            key_routes.push((
+                method.to_string(),
+                path.to_string(),
+                entry
+                    .get("longKeyPathParams")
+                    .and_then(Value::as_array)
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|p| {
+                                let index = usize::try_from(p.get(0)?.as_u64()?).ok()?;
+                                Some((index, p.get(1)?.as_str()?.to_string()))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            ));
+
             let route_key = format!("{method} {}", normalize_path(path));
             let idx = ops.len();
             by_id.insert(operation_id.clone(), idx);
@@ -221,6 +249,8 @@ fn load_contract() -> Contract {
         ops,
         by_route,
         by_id,
+        #[cfg(test)]
+        key_routes,
     }
 }
 
@@ -896,6 +926,29 @@ mod tests {
         // Short values pass through untouched (no ellipsis).
         let short = compact(&Value::String("héllo".to_string()));
         assert_eq!(short, "\"héllo\"");
+    }
+
+    /// The checked-in shared `LONG_KEY_ROUTES` table (both surfaces' LongKey
+    /// guard) is exactly what the spec-derived contract bundle says (#2102).
+    #[test]
+    fn long_key_routes_match_contract() {
+        let mut bundle = contract().key_routes.clone();
+        bundle.sort();
+        let shared: Vec<_> = nanobpmn_request_diagnostics::long_key_routes()
+            .map(|(m, p, k)| {
+                (
+                    m.to_string(),
+                    p.to_string(),
+                    k.iter()
+                        .map(|(i, n)| (*i, n.to_string()))
+                        .collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shared, bundle,
+            "long_key_routes.rs drifted from the spec: run `make generate`"
+        );
     }
 
     #[test]

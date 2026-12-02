@@ -22,15 +22,12 @@ use nanobpmn_engine_core::{
     AgentHistoryToolCall, AgentHistoryTurn, AgentInstanceLimits, AgentInstanceStatus, AgentTool,
     Command, Event,
 };
-pub use nanobpmn_request_diagnostics::{json_syntax_detail, public_detail};
+pub use nanobpmn_request_diagnostics::{
+    BAD_REQUEST_TITLE, INVALID_ARGUMENT_TITLE, decode_title, json_syntax_detail, public_detail,
+};
 
 /// An engine key (`u64`, as in `engine-core`).
 pub type Key = u64;
-
-/// The Camunda ProblemDetail title of every [`Rejection`] (all are `400`s): the
-/// gRPC status name the gateway's error-parity layer normalizes a 400 to, so the
-/// WASM surface, which has no such layer, emits the identical title.
-pub const INVALID_ARGUMENT_TITLE: &str = "INVALID_ARGUMENT";
 
 /// A request rejected before any engine command was built: a REST `400` with
 /// this ProblemDetail `title` and `detail`.
@@ -44,6 +41,15 @@ impl Rejection {
     fn new(detail: impl Into<String>) -> Self {
         Self {
             title: INVALID_ARGUMENT_TITLE,
+            detail: detail.into(),
+        }
+    }
+
+    /// A request-decoding rejection, titled as the gateway's error-parity
+    /// layer titles it ([`decode_title`] of the raw diagnostic, #2102).
+    fn decode(raw: &str, detail: impl Into<String>) -> Self {
+        Self {
+            title: decode_title(raw),
             detail: detail.into(),
         }
     }
@@ -96,11 +102,11 @@ where
 {
     let syntax = serde_json::from_str::<serde_json::Value>(raw).err();
     if let Some(detail) = json_syntax_detail(raw, syntax.map(|e| e.to_string()).as_deref()) {
-        return Err(Rejection::new(detail));
+        return Err(Rejection::decode(&detail, detail.clone()));
     }
     let parsed = strict::decode_strict::<T>(raw.as_bytes())
-        .map_err(|e| Rejection::new(public_detail(&e)))?
-        .ok_or_else(|| Rejection::new("request body is required"))?;
+        .map_err(|e| Rejection::decode(&e, public_detail(&e)))?
+        .ok_or_else(|| Rejection::decode("request body is required", "request body is required"))?;
     parsed
         .validate()
         .map_err(|e| Rejection::new(format!("invalid request body: {e}")))?;

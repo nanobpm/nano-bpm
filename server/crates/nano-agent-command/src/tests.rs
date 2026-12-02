@@ -255,20 +255,35 @@ fn pre_epoch_produced_at_is_rejected_on_create_and_update() {
     );
 }
 
-/// Every rejection carries the gateway's normalized 400 title, so the WASM
-/// surface (no error-parity layer) and REST answer the same ProblemDetail title.
+/// Every rejection carries the title the gateway's error-parity layer gives
+/// it, so the WASM surface (no such layer) and REST answer the same
+/// ProblemDetail title: unreadable input is `Bad Request`, a validation
+/// failure `INVALID_ARGUMENT`, as on Camunda 8.10 (#2102).
+#[test]
+fn decode_rejections_are_bad_request_and_missing_fields_invalid_argument() {
+    let mut unknown =
+        serde_json::from_str::<serde_json::Value>(&create_body(serde_json::json!([turn("h")])))
+            .expect("json");
+    unknown["bogus"] = serde_json::json!(1);
+    for raw in ["", "{", "null", &unknown.to_string()] {
+        let r = decode_request::<models::AgentInstanceCreationRequest>(raw)
+            .map(|_| ())
+            .unwrap_err();
+        assert_eq!(r.title, BAD_REQUEST_TITLE, "{raw}: {r:?}");
+    }
+    let r = decode_request::<models::AgentInstanceCreationRequest>("{}")
+        .map(|_| ())
+        .unwrap_err();
+    assert_eq!(r.title, INVALID_ARGUMENT_TITLE, "{r:?}");
+}
+
+/// Every validation rejection carries `INVALID_ARGUMENT`.
 #[test]
 fn every_rejection_uses_the_invalid_argument_title() {
     let body: models::AgentInstanceCreationRequest =
         decode_request(&create_body(serde_json::json!([turn("h")]))).expect("decodes");
     let rejections = [
         create_agent_instance(&body, None).map(|_| ()).unwrap_err(),
-        decode_request::<models::AgentInstanceCreationRequest>("")
-            .map(|_| ())
-            .unwrap_err(),
-        decode_request::<models::AgentInstanceCreationRequest>("{\"bogus\":1}")
-            .map(|_| ())
-            .unwrap_err(),
         Rejection::from(ConflictingLeaseTokens),
     ];
     for r in rejections {

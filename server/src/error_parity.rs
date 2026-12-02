@@ -15,7 +15,9 @@
 //! is rewritten into one, with
 //!
 //! * the status Camunda uses (`422` decoding failures become `400`),
-//! * the Camunda `title` for that status ([`title_for_status`]),
+//! * the Camunda `title`: Spring's reason phrase (`Bad Request`, `Not Found`,
+//!   ...) for these HTTP-layer rejections, except that a missing required
+//!   field is `INVALID_ARGUMENT` ([`decode_title`]),
 //! * a `detail` stripped of extractor prefixes and Rust type names
 //!   ([`sanitize_detail`]), and with Camunda's validation wording for the
 //!   cases it is known ([`camunda_detail`]),
@@ -25,14 +27,20 @@
 //!
 //! ## Parity table (documented deviations)
 //!
+//! Observed on Camunda 8.10.6 by the live differential
+//! (`live_camunda_error_corpus_differential`, #2102). Status/title mismatches
+//! still open are listed in `error_parity_live_baseline.txt` (#2237).
+//!
 //! | Case | Camunda 8 | nano-bpm |
 //! |---|---|---|
-//! | `POST /v2/process-instances` `{}` | 400 `INVALID_ARGUMENT`, `At least one of [processDefinitionId, processDefinitionKey] is required.` | identical |
+//! | `oneOf` body with no selecting field (`POST /v2/process-instances` `{}`, decision evaluation, authorizations) | 400 `Bad Request`, `At least one of [processDefinitionId, processDefinitionKey] is required` | identical |
 //! | missing required field `f` | 400 `INVALID_ARGUMENT`, `No f provided.` | identical |
-//! | malformed JSON / wrong field type | 400 `INVALID_ARGUMENT`, Jackson parse message | 400 `INVALID_ARGUMENT`, serde message without type names (wording differs: different JSON parser) |
-//! | missing/wrong `Content-Type` | 415 `Unsupported Media Type` | identical status/title; detail wording differs |
-//! | unknown route | 404 `NOT_FOUND` | identical status/title |
-//! | wrong method | 405 `Method Not Allowed` | identical status/title |
+//! | malformed JSON | 400 `Bad Request`, `Failed to read request` | 400 `Bad Request`, serde syntax message without type names (different JSON parser) |
+//! | wrong field / body type | 400 `Bad Request`, `Request property [f] cannot be parsed` | 400 `Bad Request`, serde message without type names |
+//! | non-numeric `LongKey` path parameter | 400 `Bad Request`, `Failed to convert 'k' with value: 'v'` | identical (derived from the spec's `LongKey` path parameters) |
+//! | missing/wrong `Content-Type` | 415 `Unsupported Media Type`, `Content-Type 'text/plain' is not supported.` | identical status/title; detail wording differs |
+//! | unknown route | 404 `Not Found`, `No endpoint GET /v2/x.` | identical |
+//! | wrong method | 405 `Method Not Allowed`, `Method 'DELETE' is not supported.` | identical |
 //! | oversized body | 413 `Payload Too Large` | identical status/title |
 
 use axum::body::{Body, Bytes};
@@ -41,7 +49,7 @@ use axum::http::{HeaderValue, Method, StatusCode, header::CONTENT_TYPE};
 use axum::middleware::Next;
 use axum::response::Response;
 pub(crate) use nanobpmn_request_diagnostics::{
-    is_untagged_mismatch, leaks, public_detail, sanitize_detail,
+    BAD_REQUEST_TITLE, decode_title, is_untagged_mismatch, leaks, public_detail, sanitize_detail,
 };
 
 /// Upper bound on a response body this layer buffers to rewrite. Extractor
@@ -67,13 +75,19 @@ pub(crate) fn layer<S: Clone + Send + Sync + 'static>(router: axum::Router<S>) -
         .layer(axum::middleware::from_fn(guard))
 }
 
-/// `oneOf` request bodies whose "no variant matched" rejection Camunda answers
-/// with an "at least one of" validation message: `(method, path, fields)`.
-const ONE_OF_REQUIRED: &[(&str, &str, &[&str])] = &[(
-    "POST",
-    "/v2/process-instances",
-    &["processDefinitionId", "processDefinitionKey"],
-)];
+/// The `title` for an error this layer builds itself: those are HTTP-layer
+/// (Spring MVC) rejections in Camunda, titled with the reason phrase
+/// (`Bad Request`, `Not Found`, ...), not the gRPC status name a handler's
+/// domain rejection carries (#2102). Server errors keep the gRPC name.
+fn http_layer_title(status: StatusCode) -> &'static str {
+    if status.is_client_error() {
+        status
+            .canonical_reason()
+            .unwrap_or_else(|| title_for_status(status.as_u16()))
+    } else {
+        title_for_status(status.as_u16())
+    }
+}
 
 /// The Camunda `title` for an error status (the gRPC status name Zeebe maps
 /// to, or Spring's reason phrase for the HTTP-layer errors).
@@ -83,7 +97,7 @@ pub(crate) fn title_for_status(status: u16) -> &'static str {
         401 => "UNAUTHORIZED",
         403 => "FORBIDDEN",
         404 => "NOT_FOUND",
-        405 => "Method Not Allowed",
+        405 => nanobpmn_request_diagnostics::METHOD_NOT_ALLOWED_TITLE,
         406 => "Not Acceptable",
         409 => "INVALID_STATE",
         413 => "Payload Too Large",
@@ -112,7 +126,9 @@ const CAMUNDA_TITLES: &[&str] = &[
     "DEADLINE_EXCEEDED",
     "INTERNAL",
     "ABORTED",
-    "Method Not Allowed",
+    nanobpmn_request_diagnostics::BAD_REQUEST_TITLE,
+    nanobpmn_request_diagnostics::ROUTE_NOT_FOUND_TITLE,
+    nanobpmn_request_diagnostics::METHOD_NOT_ALLOWED_TITLE,
     "Not Acceptable",
     "Payload Too Large",
     "Unsupported Media Type",
@@ -131,21 +147,13 @@ fn parity_status(status: StatusCode) -> StatusCode {
 /// Camunda's validation wording for a `oneOf` body that matched no variant,
 /// when the request carried none of the variant-selecting fields.
 pub(crate) fn camunda_detail(method: &Method, path: &str, request_body: &[u8]) -> Option<String> {
-    let (_, _, fields) = ONE_OF_REQUIRED
-        .iter()
-        .find(|(m, p, _)| *m == method.as_str() && *p == path)?;
     let value: serde_json::Value = serde_json::from_slice(request_body).ok()?;
-    let object = value.as_object()?;
-    if fields
-        .iter()
-        .any(|f| object.get(*f).is_some_and(|v| !v.is_null()))
-    {
-        return None;
-    }
-    Some(format!(
-        "At least one of [{}] is required.",
-        fields.join(", ")
-    ))
+    // A JSON value that is not an object (`[1]`) carries none of the fields.
+    nanobpmn_request_diagnostics::one_of_required_detail(method.as_str(), path, |f| {
+        value
+            .as_object()
+            .is_some_and(|o| o.get(f).is_some_and(|v| !v.is_null()))
+    })
 }
 
 fn is_problem_json(res: &Response) -> bool {
@@ -162,9 +170,26 @@ pub(crate) fn problem_response(
     instance: &str,
     template: Option<&Response>,
 ) -> Response {
+    titled_problem_response(
+        status,
+        title_for_status(status.as_u16()),
+        detail,
+        instance,
+        template,
+    )
+}
+
+/// [`problem_response`] with an explicit `title`.
+fn titled_problem_response(
+    status: StatusCode,
+    title: &str,
+    detail: &str,
+    instance: &str,
+    template: Option<&Response>,
+) -> Response {
     let body = serde_json::json!({
         "type": "about:blank",
-        "title": title_for_status(status.as_u16()),
+        "title": title,
         "status": status.as_u16(),
         "detail": detail,
         "instance": instance,
@@ -194,10 +219,23 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     }
     let method = req.method().clone();
 
+    // Camunda converts `LongKey` path parameters before the handler (and the
+    // body decoding) runs: a non-numeric key is a 400, never a domain 404.
+    if let Some((name, value)) =
+        nanobpmn_request_diagnostics::invalid_long_key_param(method.as_str(), &path)
+    {
+        return titled_problem_response(
+            StatusCode::BAD_REQUEST,
+            http_layer_title(StatusCode::BAD_REQUEST),
+            &format!("Failed to convert '{name}' with value: '{value}'"),
+            &path,
+            None,
+        );
+    }
+
     // Only `oneOf` creation bodies need the request to tailor the detail.
-    let inspect = ONE_OF_REQUIRED
-        .iter()
-        .any(|(m, p, _)| *m == method.as_str() && *p == path);
+    let inspect =
+        nanobpmn_request_diagnostics::one_of_required_fields(method.as_str(), &path).is_some();
     // Read at most a bounded prefix of the body. A body that ends within the
     // cap (whatever its framing: Content-Length, chunked, streamed) is
     // inspected; a longer one is re-assembled from the prefix plus the rest of
@@ -243,9 +281,12 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     }
 
     let (parts, body) = res.into_parts();
+    let status = parity_status(status);
+    let title = http_layer_title(status);
     let Ok(bytes) = axum::body::to_bytes(body, MAX_REWRITE_BYTES).await else {
-        return problem_response(
-            parity_status(status),
+        return titled_problem_response(
+            status,
+            title,
             "The request could not be processed.",
             &path,
             None,
@@ -253,6 +294,11 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     };
     let template = Response::from_parts(parts, Body::empty());
     let raw = String::from_utf8_lossy(&bytes);
+    let title = if status == StatusCode::BAD_REQUEST {
+        decode_title(&raw)
+    } else {
+        title
+    };
     let detail = if is_untagged_mismatch(&raw) {
         camunda_detail(&method, &path, &request_bytes).unwrap_or_else(|| sanitize_detail(&raw))
     } else if raw.trim().is_empty() {
@@ -260,7 +306,7 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     } else {
         sanitize_detail(&raw)
     };
-    problem_response(parity_status(status), &detail, &path, Some(&template))
+    titled_problem_response(status, title, &detail, &path, Some(&template))
 }
 
 /// Result of [`read_prefix`].
@@ -380,6 +426,16 @@ async fn scrub_problem(res: Response, path: &str) -> Response {
         return Response::from_parts(parts, Body::from(bytes));
     };
     let mut changed = false;
+    // A decode rejection (the strict extractors title it `Bad Request`) is a
+    // validation failure when it names a missing field, as in Camunda.
+    if problem.get("title").and_then(|t| t.as_str()) == Some(BAD_REQUEST_TITLE) {
+        let raw = problem.get("detail").and_then(|d| d.as_str()).unwrap_or("");
+        let title = decode_title(raw);
+        if title != BAD_REQUEST_TITLE {
+            problem.insert("title".into(), title.into());
+            changed = true;
+        }
+    }
     if let Some(detail) = problem.get("detail").and_then(|d| d.as_str())
         && leaks(detail)
     {
@@ -429,7 +485,7 @@ fn default_detail(status: StatusCode, method: &Method, path: &str) -> String {
     match status {
         StatusCode::NOT_FOUND => format!("No endpoint {method} {path}."),
         StatusCode::METHOD_NOT_ALLOWED => {
-            format!("Request method '{method}' is not supported.")
+            format!("Method '{method}' is not supported.")
         }
         StatusCode::PAYLOAD_TOO_LARGE => {
             "The request body exceeds the maximum allowed size.".to_string()
