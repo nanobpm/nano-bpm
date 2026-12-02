@@ -34772,8 +34772,11 @@ async fn main() {
     };
     if cluster_mount == falcon::ClusterMount::Public {
         tracing::warn!(
-            "intra-cluster /cluster channel is served on the PUBLIC listener: set \
-             NANOBPMN_INTERNAL_ADDR to isolate peer traffic on a private interface (ADR 0039)"
+            "intra-cluster /cluster channel is served on the PUBLIC listener (secret-gated). \
+             To isolate it, NANOBPMN_INTERNAL_ADDR alone is NOT enough: peers still dial \
+             each node's NANOBPMN_NODES address + /cluster, so you must also route that \
+             path to the internal listener (e.g. a proxy); direct internal-address \
+             dialing is deferred (ADR 0039)"
         );
     }
     // The cluster router lives in at most one place: a dedicated internal

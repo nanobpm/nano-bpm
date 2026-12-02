@@ -85,7 +85,8 @@ enum type.
 - **Secret is required for multi-node (#2302).** A multi-node gateway with `NANOBPMN_CLUSTER_SECRET`
   unset refuses to start (exit 2) rather than serve an unauthenticated `/cluster`. A single-node
   gateway does not mount `/cluster` at all. Serving `/cluster` on the public listener logs a warning
-  recommending `NANOBPMN_INTERNAL_ADDR`.
+  that isolating it needs `NANOBPMN_INTERNAL_ADDR` **plus** routing of the advertised address's
+  `/cluster` path to that listener (see the deferral below).
 - **Deferred: peer-dial to the internal address.** `NANOBPMN_INTERNAL_ADDR` changes only *local*
   serving today; peers still dial the node's main advertised address. Dialing the internal address
   requires topology to carry a second per-node address — left for a follow-up.

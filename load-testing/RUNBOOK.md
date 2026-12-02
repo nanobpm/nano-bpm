@@ -124,7 +124,7 @@ rails on (`VAR_SPILL`/`COLD_SPILL`=700 MB, `HISTORY_RETENTION`=6000 MB,
 | `$3` | `LIVENESS` | `NANOBPMN_STREAM_LIVENESS_MS` (default 600000) |
 | `$4` | `EXP_MODE` | read-model exporter: `sqlite` (default) \| `tee` \| `remote` → `NANOBPMN_READ_EXPORTER` |
 | `$5` | `EXP_ENDPOINT` | central exporter batch URL → `NANOBPMN_EXPORTER_ENDPOINT` |
-| `$6` | `CLUSTER_SECRET` | Falcon `/cluster` handshake secret → `NANOBPMN_CLUSTER_SECRET` (omit → `/cluster` open, ADR 0039) |
+| `$6` | `CLUSTER_SECRET` | Falcon `/cluster` handshake secret → `NANOBPMN_CLUSTER_SECRET` (required, #2302; ADR 0039) |
 
 `deploy.sh` forwards `$4`/`$5`/`$6` from its own env `NANO_EXP_MODE` /
 `NANO_EXP_ENDPOINT` / `NANO_CLUSTER_SECRET`, so the remote-exporter A/B (see below)
@@ -154,13 +154,11 @@ routes and this changes how a cluster is deployed:**
   so this is satisfied by construction. **Never** roll one node at a time across
   the 0039 boundary (e.g. mixing a pre-0039 and post-0039 binary) — the cluster
   will not form.
-- **Secret is optional on the load-test VPC.** With `NANO_CLUSTER_SECRET` **unset**
-  (the default) `/cluster` is open and the launcher does not set the env — this is
-  **byte-identical to the pre-0039 launcher**, so it does not perturb a
-  baseline comparison. A multi-node cluster with no secret logs a one-time startup
-  warning (harmless in the isolated soak VPC). To exercise the authenticated
-  posture, set the **same** `NANO_CLUSTER_SECRET=<shared>` for every node (deploy.sh
-  forwards it to all three).
+- **Secret is required (#2302).** A multi-node gateway refuses to start without
+  `NANOBPMN_CLUSTER_SECRET`, so `deploy.sh` checks `NANO_CLUSTER_SECRET` **before**
+  it stops or wipes any node and exits 2 if it is unset, and the launcher rejects
+  an empty `$6`. Set the **same** `NANO_CLUSTER_SECRET=<shared>` for every node
+  (deploy.sh forwards it to all three).
 - **`NANOBPMN_INTERNAL_ADDR` is not used here.** The launcher leaves it unset, so
   `/cluster` is merged into the main app on port 8080 (same socket as before 0039).
   Binding `/cluster` on a dedicated internal socket is a separate, unused-in-soak
