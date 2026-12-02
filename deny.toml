@@ -10,6 +10,10 @@ all-features = true
 # the check. An exception must be listed below with a reason.
 version = 2
 yanked = "deny"
+# cargo-deny defaults these to "workspace" (direct deps only); cover the
+# whole graph so a transitive unmaintained/unsound crate also fails.
+unmaintained = "all"
+unsound = "all"
 # One policy serves five workspaces, so an ignore is legitimately unseen in
 # the workspaces that do not carry that crate.
 unused-ignored-advisory = "allow"
@@ -32,6 +36,12 @@ ignore = [
   { id = "RUSTSEC-2026-0459", reason = "local-only, server opens only its own SQLite files; rusqlite bump tracked in #2294" },
   # chrono marked unmaintained, no maintained drop-in; also pulled by openraft.
   { id = "RUSTSEC-2026-0543", reason = "unmaintained notice, no safe upgrade; transitive via openraft too" },
+  # Transitive unmaintained notices surfaced once unmaintained = "all" (no
+  # vulnerability; no maintained drop-in without a dependency swap).
+  # paste: proc-macro of tikv-jemalloc-ctl (server allocator stats).
+  { id = "RUSTSEC-2024-0436", reason = "unmaintained notice; compile-time macro via tikv-jemalloc-ctl" },
+  # unsafe-libyaml: via serde_yaml 0.9 in the server; swapping the YAML crate is a separate change.
+  { id = "RUSTSEC-2024-0449", reason = "unmaintained notice; via serde_yaml 0.9, YAML crate swap is a separate change" },
 ]
 
 [bans]
