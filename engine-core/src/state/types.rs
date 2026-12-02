@@ -4734,20 +4734,19 @@ impl State {
         &self,
         key: Key,
     ) -> Option<crate::engine::resource_deletion::DeletedResourceKind> {
-        use crate::engine::resource_deletion::DeletedResourceKind as K;
         if self.process_by_key(key).is_some() {
-            Some(K::Process)
+            Some(crate::engine::resource_deletion::DeletedResourceKind::Process)
         } else if self.decision_requirements_versions.contains_key(&key)
             || self.decision_requirements.values().any(|d| d.key == key)
         {
-            Some(K::DecisionRequirements)
+            Some(crate::engine::resource_deletion::DeletedResourceKind::DecisionRequirements)
         } else if self.form_versions.contains_key(&key) || self.forms.values().any(|f| f.key == key)
         {
-            Some(K::Form)
+            Some(crate::engine::resource_deletion::DeletedResourceKind::Form)
         } else if self.resource_versions.contains_key(&key)
             || self.resources.values().any(|r| r.key == key)
         {
-            Some(K::Resource)
+            Some(crate::engine::resource_deletion::DeletedResourceKind::Resource)
         } else {
             None
         }

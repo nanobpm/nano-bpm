@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 
-use crate::engine::resource_deletion::{successor_latest, DeletedResourceKind};
 use crate::event::Event;
 use crate::state::types::*;
 
@@ -230,7 +229,7 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
     let key = *resource_key;
     state.deleted_resources.insert(key, *kind);
     match kind {
-        DeletedResourceKind::Process => {
+        crate::engine::resource_deletion::DeletedResourceKind::Process => {
             remove_version(
                 &mut state.process_versions,
                 &mut state.processes,
@@ -248,7 +247,7 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
                 .message_start_subscriptions
                 .retain(|_, s| s.process_definition_key != key);
         }
-        DeletedResourceKind::DecisionRequirements => {
+        crate::engine::resource_deletion::DeletedResourceKind::DecisionRequirements => {
             remove_version(
                 &mut state.decision_requirements_versions,
                 &mut state.decision_requirements,
@@ -281,7 +280,7 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
                 );
             }
         }
-        DeletedResourceKind::Form => remove_version(
+        crate::engine::resource_deletion::DeletedResourceKind::Form => remove_version(
             &mut state.form_versions,
             &mut state.forms,
             key,
@@ -289,7 +288,7 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
             |f| f.version,
             |f| f.form_id.clone(),
         ),
-        DeletedResourceKind::Resource => remove_version(
+        crate::engine::resource_deletion::DeletedResourceKind::Resource => remove_version(
             &mut state.resource_versions,
             &mut state.resources,
             key,
@@ -302,7 +301,7 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
 
 /// Removes version `key` from a `(versions-by-key, latest-by-id)` index pair
 /// and, when it was the latest of its id, re-points the latest entry at the
-/// highest remaining version (the pure [`successor_latest`] kernel) or drops
+/// highest remaining version (the pure [`crate::engine::resource_deletion::successor_latest`] kernel) or drops
 /// it when none remains.
 fn remove_version<T: Clone>(
     versions: &mut BTreeMap<Key, T>,
@@ -329,7 +328,9 @@ fn remove_version<T: Clone>(
     // gone from `versions`, so no index is excluded) and let the kernel pick.
     let candidates: Vec<&T> = versions.values().filter(|v| id_of(v) == id).collect();
     let numbers: Vec<i32> = candidates.iter().map(|v| version_of(v)).collect();
-    match successor_latest(&numbers, usize::MAX).and_then(|i| candidates.get(i)) {
+    match crate::engine::resource_deletion::successor_latest(&numbers, usize::MAX)
+        .and_then(|i| candidates.get(i))
+    {
         Some(next) => {
             let next = (*next).clone();
             latest.insert(id, next);

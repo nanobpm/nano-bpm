@@ -21037,7 +21037,16 @@ impl ServerImpl {
         };
         let batch_operation =
             if delete_history && kind == nanobpmn_engine_core::DeletedResourceKind::Process {
-                let key = self.delete_definition_history_batch(resource_key, operation_reference);
+                let items = self.definition_history_batch_items(resource_key);
+                let key = self.drive_process_instance_batch(
+                    models::BatchOperationTypeEnum::DeleteProcessInstance,
+                    items,
+                    move |server, instance| async move {
+                        server
+                            .delete_history_batch_item(instance, operation_reference)
+                            .await
+                    },
+                );
                 types::Nullable::Present(models::BatchOperationCreatedResult::new(
                     key.to_string(),
                     models::BatchOperationTypeEnum::DeleteProcessInstance,
@@ -21053,16 +21062,12 @@ impl ServerImpl {
         ))
     }
 
-    /// Mints the `DELETE_PROCESS_INSTANCE` batch of a `deleteHistory` resource
-    /// deletion (#1954): every ENDED (COMPLETED or TERMINATED) instance of the
+    /// The items of the `DELETE_PROCESS_INSTANCE` batch of a `deleteHistory`
+    /// resource deletion (#1954): every ENDED (COMPLETED or TERMINATED) instance of the
     /// deleted process definition, live store and terminal archive alike, with
     /// descendants covered by a selected ancestor dropped — the same selection
-    /// and per-item core as `POST /v2/process-instances/deletion` (#1948).
-    fn delete_definition_history_batch(
-        &self,
-        process_definition_key: u64,
-        operation_reference: Option<i64>,
-    ) -> u64 {
+    /// as `POST /v2/process-instances/deletion` (#1948).
+    fn definition_history_batch_items(&self, process_definition_key: u64) -> Vec<BatchItem> {
         let def_key = process_definition_key.to_string();
         let selected: Vec<u64> = self
             .store
@@ -21078,7 +21083,7 @@ impl ServerImpl {
             })
             .map(|i| i.key)
             .collect();
-        let items = dedupe_selected_descendants(selected, |key| {
+        dedupe_selected_descendants(selected, |key| {
             self.store
                 .try_parent_process_instance_key_any(key)
                 .ok()
@@ -21086,23 +21091,27 @@ impl ServerImpl {
         })
         .into_iter()
         .map(BatchItem::process_instance)
-        .collect();
-        self.drive_process_instance_batch(
-            models::BatchOperationTypeEnum::DeleteProcessInstance,
-            items,
-            move |server, instance| async move {
-                match server
-                    .delete_process_instance_history_core(instance, operation_reference)
-                    .await
-                {
-                    TransitionInstanceOutcome::Ok => Ok(()),
-                    TransitionInstanceOutcome::Conflict(d)
-                    | TransitionInstanceOutcome::NotFound(d)
-                    | TransitionInstanceOutcome::Unavailable(d)
-                    | TransitionInstanceOutcome::Internal(d) => Err(d),
-                }
-            },
-        )
+        .collect()
+    }
+
+    /// The per-item step of every `DELETE_PROCESS_INSTANCE` batch (#1948,
+    /// #1954): delete one ended instance's history through
+    /// [`Self::delete_process_instance_history_core`].
+    async fn delete_history_batch_item(
+        &self,
+        instance: u64,
+        operation_reference: Option<i64>,
+    ) -> Result<(), String> {
+        match self
+            .delete_process_instance_history_core(instance, operation_reference)
+            .await
+        {
+            TransitionInstanceOutcome::Ok => Ok(()),
+            TransitionInstanceOutcome::Conflict(d)
+            | TransitionInstanceOutcome::NotFound(d)
+            | TransitionInstanceOutcome::Unavailable(d)
+            | TransitionInstanceOutcome::Internal(d) => Err(d),
+        }
     }
 
     /// Deletes `resource_key` on the deploy-partition owner (#1954),
@@ -29251,16 +29260,9 @@ impl ServerImpl {
         let operation_reference = body.operation_reference;
         let key =
             self.drive_process_instance_batch(op_type, items, move |server, instance| async move {
-                match server
-                    .delete_process_instance_history_core(instance, operation_reference)
+                server
+                    .delete_history_batch_item(instance, operation_reference)
                     .await
-                {
-                    TransitionInstanceOutcome::Ok => Ok(()),
-                    TransitionInstanceOutcome::Conflict(d)
-                    | TransitionInstanceOutcome::NotFound(d)
-                    | TransitionInstanceOutcome::Unavailable(d)
-                    | TransitionInstanceOutcome::Internal(d) => Err(d),
-                }
             });
         Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
             models::BatchOperationCreatedResult::new(key.to_string(), op_type),
@@ -71302,6 +71304,11 @@ mod no_direct_engine_apply_guard {
         // (`replicate_deployment` / `install_into_raft_replicas` /
         // `broadcast_deployment`).
         "ServerImpl::apply_definition_suspension_local",
+        // Resource deletion (#1954): the same deployment-class partition-0
+        // owner path as a definition suspension — owner-guarded, serialized
+        // through `deploy_pipeline`, proposed through Raft when deploys go
+        // through Raft, and fanned out like a deployment.
+        "ServerImpl::delete_resource_local",
         // The partition-indexed Raft-aware funnel the cross-partition routing
         // pump (`correlate_message_everywhere`, `drive_subscription_routing`)
         // applies through: proposes via the target's Raft leader, applies
