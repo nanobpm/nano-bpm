@@ -54,6 +54,11 @@ struct ColdFacets {
     /// The calling parent instance (call-activity child), for instance-wide
     /// teardown commands that must page in cold descendants.
     parent: Option<Key>,
+    /// The process-definition version the instance runs, for
+    /// `DeleteResource` (#1954): its live-instance gate must see cold
+    /// instances, or replicas with different spill residency would accept
+    /// versus reject the same deletion.
+    definition: Key,
     /// `true` when the instance holds known pending work the stranded repair
     /// rejects: a failed (incident-parked) job or an active incident (#2145).
     pending_work: bool,
@@ -79,6 +84,7 @@ pub struct ColdIndex {
     by_incident: BTreeMap<Key, Key>,
     by_scope: BTreeMap<Key, Key>,
     by_parent: BTreeMap<Key, BTreeSet<Key>>,
+    by_definition: BTreeMap<Key, BTreeSet<Key>>,
 }
 
 impl ColdIndex {
@@ -170,6 +176,13 @@ impl ColdIndex {
             facets.parent = Some(parent);
         }
 
+        let definition = snapshot.instance.process_definition_key;
+        self.by_definition
+            .entry(definition)
+            .or_default()
+            .insert(key);
+        facets.definition = definition;
+
         self.instances.insert(key, facets);
     }
 
@@ -228,6 +241,12 @@ impl ColdIndex {
             set.remove(&key);
             if set.is_empty() {
                 self.by_parent.remove(&parent);
+            }
+        }
+        if let Some(set) = self.by_definition.get_mut(&facets.definition) {
+            set.remove(&key);
+            if set.is_empty() {
+                self.by_definition.remove(&facets.definition);
             }
         }
     }
@@ -379,6 +398,13 @@ impl ColdIndex {
             Command::BroadcastSignal { signal_name, .. } => {
                 targets.extend(self.instances_for_signal(signal_name));
             }
+            // Resource deletion (#1954) is gated on the definition's live
+            // instances; a cold-spilled instance is live but not resident, so
+            // page every one of them in, or a replica holding them cold would
+            // accept a deletion a replica holding them resident rejects.
+            Command::DeleteResource { resource_key } => {
+                targets.extend(self.instances_of_definition(*resource_key));
+            }
             _ => {}
         }
         targets
@@ -393,6 +419,14 @@ impl ColdIndex {
     /// The calling parent of the cold instance `key`, if any.
     pub fn parent_of(&self, key: Key) -> Option<Key> {
         self.instances.get(&key).and_then(|facets| facets.parent)
+    }
+
+    /// The cold instances running process-definition version `definition`.
+    pub fn instances_of_definition(&self, definition: Key) -> Vec<Key> {
+        self.by_definition
+            .get(&definition)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Whether `key` is a cold instance.
@@ -1078,5 +1112,28 @@ mod tests {
             idx.command_targets(&Command::DeleteProcessInstanceHistory { instance_key: 999 })
                 .is_empty()
         );
+    }
+
+    /// #1954 review: `DeleteResource` is gated on the definition's live
+    /// instances, so it must page in every cold instance of that definition —
+    /// and only those — or replicas with different spill residency decide the
+    /// same deletion differently.
+    #[test]
+    fn routes_resource_deletion_to_cold_instances_of_the_definition() {
+        let mut idx = ColdIndex::default();
+        for (key, definition) in [(800, 50), (810, 50), (820, 60)] {
+            let mut snap = snapshot_with_job(key, key + 1, "work");
+            snap.instance.process_definition_key = definition;
+            idx.insert(&snap);
+        }
+        let delete = |resource_key| Command::DeleteResource { resource_key };
+        assert_eq!(idx.command_targets(&delete(50)), vec![800, 810]);
+        assert_eq!(idx.command_targets(&delete(60)), vec![820]);
+        assert!(idx.command_targets(&delete(70)).is_empty());
+
+        idx.remove(800);
+        assert_eq!(idx.command_targets(&delete(50)), vec![810]);
+        idx.remove(810);
+        assert!(idx.command_targets(&delete(50)).is_empty());
     }
 }

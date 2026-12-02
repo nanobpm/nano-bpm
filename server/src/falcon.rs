@@ -1592,11 +1592,18 @@ async fn handle_client_frame(
                 body: Some(Value::from(keys)),
             });
         }
-        ClientFrame::DeleteResource { corr, resource_key } => {
+        ClientFrame::DeleteResource {
+            corr,
+            resource_key,
+            operation_reference,
+        } => {
             // A non-owner gateway forwarded this to the deploy-partition owner
             // (#1954). Apply it locally only: a node that no longer owns
             // partition 0 answers 503 and never forwards again.
-            let frame = match server.delete_resource_local(resource_key).await {
+            let frame = match server
+                .delete_resource_local(resource_key, operation_reference)
+                .await
+            {
                 Ok(kind) => ServerFrame::CommandResult {
                     corr,
                     status: 200,

@@ -21034,7 +21034,10 @@ impl ServerImpl {
                 ),
             )));
         }
-        let kind = match self.apply_resource_deletion(resource_key).await {
+        let kind = match self
+            .apply_resource_deletion(resource_key, operation_reference)
+            .await
+        {
             Ok(kind) => kind,
             Err(e) => return Ok(fail(e)),
         };
@@ -21122,10 +21125,13 @@ impl ServerImpl {
     pub(crate) async fn apply_resource_deletion(
         &self,
         resource_key: u64,
+        operation_reference: Option<i64>,
     ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
         let owner = self.deploy_target_node();
         if owner == self.engine.topology().node_id {
-            return self.delete_resource_local(resource_key).await;
+            return self
+                .delete_resource_local(resource_key, operation_reference)
+                .await;
         }
         let link = self.peers.link(owner).await.map_err(|e| {
             (
@@ -21133,11 +21139,14 @@ impl ServerImpl {
                 format!("deploy-partition owner (node {owner}) unreachable: {e}"),
             )
         })?;
-        let res = link.delete_resource(resource_key).await.map_err(|e| {
-            // An unknown outcome is safe to retry: a repeated deletion is a
-            // deterministic 404.
-            (503, format!("resource deletion forward failed: {e}"))
-        })?;
+        let res = link
+            .delete_resource(resource_key, operation_reference)
+            .await
+            .map_err(|e| {
+                // An unknown outcome is safe to retry: a repeated deletion is a
+                // deterministic 404.
+                (503, format!("resource deletion forward failed: {e}"))
+            })?;
         if res.status != 200 {
             let detail = res
                 .body
@@ -21162,6 +21171,7 @@ impl ServerImpl {
     pub(crate) async fn delete_resource_local(
         &self,
         resource_key: u64,
+        operation_reference: Option<i64>,
     ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
         let owner = self.deploy_target_node();
         if owner != self.engine.topology().node_id {
@@ -21184,7 +21194,9 @@ impl ServerImpl {
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
             let command = Command::DeleteResource { resource_key };
             let events: Vec<Event> = if owner.deploys_through_raft() {
-                let (evs, _commit) = owner.propose_partition_command(0, command, false).await?;
+                let (evs, _commit) = owner
+                    .propose_partition_command_ref(0, command, false, operation_reference)
+                    .await?;
                 evs.iter().cloned().collect()
             } else {
                 let applied = owner
@@ -21192,7 +21204,7 @@ impl ServerImpl {
                     .deploy_partition()
                     .with(move |journal: &mut Journal| {
                         journal
-                            .apply_command(command)
+                            .apply_command_ref_at(command, now_millis(), operation_reference)
                             .map(|(evs, commit)| (evs.iter().cloned().collect::<Vec<_>>(), commit))
                             .map_err(|e| (e.problem_kind().status(), e.to_string()))
                     })
@@ -21207,9 +21219,20 @@ impl ServerImpl {
             });
             let events = Arc::new(events);
             if !events.is_empty() {
+                // Sticky (#1954): the tombstone now rides every deployment
+                // seed, so no peer that cannot decode `ResourceDeleted` may be
+                // admitted from here on — on the Raft and the direct-apply
+                // install paths alike (the periodic sync re-derives it from
+                // the persisted tombstones after a restart).
+                owner
+                    .peers
+                    .require_feature(nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION)
+                    .await;
                 owner.replicate_deployment(&events).await;
                 owner.install_into_raft_replicas(&events).await;
-                owner.broadcast_deployment(&events, None).await;
+                owner
+                    .broadcast_deployment(&events, operation_reference)
+                    .await;
             }
             kind.ok_or((
                 500,
@@ -25393,7 +25416,7 @@ impl ServerImpl {
             FEATURE_CLUSTER_VARIABLES as CV, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
             FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
-            FEATURE_REPLICATED_LENIENT_COMPLETION as LC,
+            FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
@@ -25402,7 +25425,7 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 6] = [LC, CV, MB, MCA, EGR, MCA2];
+        const FEATURES: [&str; 7] = [LC, CV, MB, MCA, EGR, MCA2, RD];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
@@ -25430,6 +25453,7 @@ impl ServerImpl {
                         engine.message_correlation_ack_required(),
                         engine.event_gateway_runtime_latched(),
                         engine.message_correlation_ack_v2_required(),
+                        engine.resource_deletion_ever_used(),
                     ]
                 }),
             )
@@ -38620,6 +38644,40 @@ mod clustered_startup_tests {
         );
         assert!(
             journal.engine().message_correlation_ack_v2_required(),
+            "precondition"
+        );
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![journal], topology);
+        assert!(!server.peers.requires_feature(F), "precondition");
+        let _transport = server.raft_transport_for_start().await;
+        assert!(server.peers.requires_feature(F));
+        assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+    }
+
+    /// #1954 review: a node recovering persisted resource-deletion tombstones
+    /// re-establishes the sticky `resource-deletion-v1` requirement before
+    /// Raft start / peer admission, so an older peer is never admitted and
+    /// handed a seed carrying `ResourceDeleted` it cannot decode.
+    #[tokio::test]
+    async fn raft_start_requires_resource_deletion_from_recovered_tombstones() {
+        use nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION as F;
+        let journal = Journal::in_memory_from_events(
+            0,
+            vec![Event::ResourceDeleted {
+                resource_key: 7,
+                kind: nanobpmn_engine_core::DeletedResourceKind::Form,
+            }],
+        );
+        assert!(
+            journal.engine().resource_deletion_ever_used(),
             "precondition"
         );
         let topology = cluster::Topology {
@@ -72648,15 +72706,20 @@ mod resource_deletion_tests {
         b.build().expect("valid process")
     }
 
-    /// The key of the (only) deployed version `version` of `id`.
-    fn definition_key(server: &ServerImpl, id: &str, version: i32) -> u64 {
-        server
-            .store
-            .process_definitions()
-            .into_iter()
-            .find(|d| d.process_id == id && d.version == version)
-            .map(|d| d.key)
-            .expect("definition projected")
+    /// The key of the (only) deployed version `version` of `id`, once the
+    /// asynchronous read-model projection has caught up with the deploy (a
+    /// bare read right after the deploy races the exporter).
+    async fn definition_key(server: &ServerImpl, id: &str, version: i32) -> u64 {
+        let find = || {
+            server
+                .store
+                .process_definitions()
+                .into_iter()
+                .find(|d| d.process_id == id && d.version == version)
+                .map(|d| d.key)
+        };
+        eventually("definition projects", || find().is_some()).await;
+        find().expect("definition projected")
     }
 
     async fn delete(server: &ServerImpl, key: &str, delete_history: bool) -> Resp {
@@ -72673,6 +72736,89 @@ mod resource_deletion_tests {
             .expect("handler returns a response")
     }
 
+    /// #1954 review: the request's `operationReference` is stamped on the
+    /// journaled `ResourceDeleted` record (spec/keys.yaml: every record a
+    /// request produces carries it). Disk-backed: asserts the persisted
+    /// envelope, so a regression back to `None` turns this red.
+    #[tokio::test]
+    async fn resource_deletion_stamps_operation_reference() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-1954-delete-resource-ref-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://n0".into()],
+            num_partitions: 4,
+            replication_factor: 1,
+        };
+        let owned = topology.local_partitions();
+        let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+        let (writer, recovery) =
+            SharedWriter::open_segmented(&dir, &owned, 4, Some(&varstore)).unwrap();
+        let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+            recovery.engines.into_iter().collect();
+        let journals: Vec<Journal> = owned
+            .iter()
+            .map(|&p| {
+                let engine = engines
+                    .remove(&p)
+                    .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+                Journal::from_engine_shared(p, engine, true, &writer)
+            })
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        deploy(&server, model("refd", false, "e")).await;
+        let def = definition_key(&server, "refd", 1).await;
+
+        const DELETE_REF: i64 = 0x0019_5401;
+        let mut body = models::DeleteResourceRequest::new();
+        body.operation_reference = Some(DELETE_REF);
+        let resp = server
+            .delete_resource_impl(
+                &models::DeleteResourcePathParams {
+                    resource_key: def.to_string(),
+                },
+                &Some(body),
+            )
+            .await
+            .expect("handler returns a response");
+        assert!(
+            matches!(resp, Resp::Status200_TheResourceIsDeleted(_)),
+            "delete must succeed: {resp:?}"
+        );
+
+        drop(server);
+        let records: Vec<nanobpmn_engine_core::Record> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("journal") && n.ends_with(".jsonl"))
+            })
+            .flat_map(|p| seglog::read_segment_records(&p).unwrap())
+            .collect();
+        let refs: Vec<Option<i64>> = records
+            .iter()
+            .filter(|r| {
+                matches!(&r.event, Event::ResourceDeleted { resource_key, .. } if *resource_key == def)
+            })
+            .map(|r| r.operation_reference)
+            .collect();
+        assert!(
+            !refs.is_empty(),
+            "no ResourceDeleted journaled: {records:?}"
+        );
+        assert!(
+            refs.iter().all(|r| *r == Some(DELETE_REF)),
+            "the deletion record carries the request's reference: {refs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A definition with a live instance is rejected 409 and stays deployed;
     /// once the instance ended it is deleted (200, no batch), the read model
     /// drops it, no new instance can be created from it, and a second
@@ -72681,7 +72827,7 @@ mod resource_deletion_tests {
     async fn rejects_live_definition_then_deletes_it() {
         let server = ServerImpl::default();
         deploy(&server, model("waiting", true, "e")).await;
-        let def = definition_key(&server, "waiting", 1);
+        let def = definition_key(&server, "waiting", 1).await;
         let key = create(&server, "waiting").await;
         eventually("instance projects", || {
             server.store.process_instance(key).is_some()
@@ -72747,8 +72893,8 @@ mod resource_deletion_tests {
         let server = ServerImpl::default();
         deploy(&server, model("versioned", false, "e1")).await;
         deploy(&server, model("versioned", false, "e2")).await;
-        let v1 = definition_key(&server, "versioned", 1);
-        let v2 = definition_key(&server, "versioned", 2);
+        let v1 = definition_key(&server, "versioned", 1).await;
+        let v2 = definition_key(&server, "versioned", 2).await;
         assert!(matches!(
             delete(&server, &v2.to_string(), false).await,
             Resp::Status200_TheResourceIsDeleted(_)
@@ -72771,7 +72917,7 @@ mod resource_deletion_tests {
         use apis::batch_operation::GetBatchOperationResponse as GetResp;
         let server = ServerImpl::default();
         deploy(&server, model("straight", false, "e")).await;
-        let def = definition_key(&server, "straight", 1);
+        let def = definition_key(&server, "straight", 1).await;
         let a = create(&server, "straight").await;
         let b = create(&server, "straight").await;
         eventually("both instances complete", || {

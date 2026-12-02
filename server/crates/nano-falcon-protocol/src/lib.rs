@@ -227,11 +227,30 @@ mod lease_contract_tests {
     fn delete_resource_wire_shape() {
         let wire = serde_json::json!({"type": "deleteResource", "corr": 5, "resourceKey": 42});
         let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
-        let ClientFrame::DeleteResource { corr, resource_key } = &frame else {
+        let ClientFrame::DeleteResource {
+            corr,
+            resource_key,
+            operation_reference,
+        } = &frame
+        else {
             panic!("decodes as a resource-deletion forward");
         };
-        assert_eq!((*corr, *resource_key), (5, 42));
+        assert_eq!((*corr, *resource_key, *operation_reference), (5, 42, None));
         assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // The operationReference rides additively on the wire.
+        let wire = serde_json::json!({
+            "type": "deleteResource", "corr": 5, "resourceKey": 42, "operationReference": 77
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::DeleteResource {
+            operation_reference,
+            ..
+        } = &frame
+        else {
+            panic!("decodes as a resource-deletion forward");
+        };
+        assert_eq!(*operation_reference, Some(77));
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -883,6 +902,11 @@ pub enum ClientFrame {
     DeleteResource {
         corr: u64,
         resource_key: u64,
+        /// The REST request's `operationReference`, stamped on every record
+        /// the owner journals and on the `ResourceDeleted` fan-out. Additive
+        /// and serde-defaulted so a frame from an older peer still decodes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_reference: Option<i64>,
     },
     /// **Intra-cluster only.** A gateway forwards a by-key process-instance
     /// resumption to the peer that owns the instance's partition. Answered by a

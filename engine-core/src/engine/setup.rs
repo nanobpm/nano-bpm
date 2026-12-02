@@ -296,6 +296,14 @@ impl Engine {
         !self.state.cluster_variables.is_unused()
     }
 
+    /// Whether this partition has EVER applied a resource deletion (#1954).
+    /// One-way: tombstones are never dropped and survive snapshot recovery,
+    /// and a deployment seed then carries `ResourceDeleted` records, so the
+    /// retained state still depends on `resource-deletion-v1`.
+    pub fn resource_deletion_ever_used(&self) -> bool {
+        !self.state.deleted_resources.is_empty()
+    }
+
     /// Whether this partition has EVER buffered a message (#1874). One-way:
     /// the buffer sequence cursor is never reset (an expired message leaves
     /// its slot behind) and survives snapshot recovery, so the retained

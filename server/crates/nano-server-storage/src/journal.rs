@@ -8537,6 +8537,34 @@ mod tests {
             .any(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == key)));
     }
 
+    /// #1954 review: `DeleteResource`'s live-instance gate is residency
+    /// independent. A replica holding the definition's only live instance
+    /// cold-spilled must reject the deletion exactly as one holding it
+    /// resident does, not accept it against replica-local spill state.
+    #[test]
+    fn resource_deletion_rejects_a_cold_spilled_live_instance_like_a_resident_one() {
+        let mut hot = cold_journal();
+        let mut cold = cold_journal();
+        let mut definition = 0;
+        for journal in [&mut hot, &mut cold] {
+            let key = deploy_and_create(journal);
+            definition = journal.instance(key).unwrap().process_definition_key;
+        }
+        assert_eq!(cold.force_cold_spill_all(), 1);
+        assert_eq!(cold.cold_count(), 1);
+
+        let delete = || Command::DeleteResource {
+            resource_key: definition,
+        };
+        let hot_err = hot.apply_synced(delete()).unwrap_err();
+        let cold_err = cold.apply_synced(delete()).unwrap_err();
+        assert!(
+            matches!(hot_err, EngineError::ResourceHasLiveInstances { .. }),
+            "{hot_err:?}"
+        );
+        assert_eq!(format!("{cold_err:?}"), format!("{hot_err:?}"));
+    }
+
     /// #933 (review) — cold candidate selection must not let a deferred
     /// (`retryBackOff`) job consume the rehydration limit ahead of an instance
     /// with ready work. With `max_jobs = 1`, restoring a deferred-only cold

@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 27;
+const SCHEMA_VERSION: i64 = 28;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -85,6 +85,10 @@ const MESSAGE_START_POSITION_SCHEMA_VERSION: i64 = 16;
 /// database migrated across it receives `0`; every existing row already
 /// reflects every event below the warm cursor, so the migration stamps it.
 const MESSAGE_SUBSCRIPTION_POSITION_SCHEMA_VERSION: i64 = 21;
+/// The schema version that added the per-key `decision_requirements_versions`
+/// / `decision_definition_versions` tables (#1954). Older stores are
+/// backfilled from their latest-by-id rows (the only versions they retained).
+const DECISION_VERSIONS_SCHEMA_VERSION: i64 = 28;
 /// `meta` key flagging that `message_start_subscriptions` awaits an
 /// engine-state backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
@@ -98,7 +102,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 7527967617966208583;
+const SCHEMA_FINGERPRINT: i64 = 6757879666355103266;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -355,6 +359,24 @@ CREATE TABLE decision_definitions (
     decision_requirements_id      TEXT NOT NULL,
     decision_requirements_name    TEXT NOT NULL DEFAULT '',
     decision_requirements_version INTEGER NOT NULL DEFAULT 0
+);
+-- Every deployed DRG / decision version, keyed by its unique key (#1954):
+-- the latest-by-id tables above hold one row per id, so deleting the latest
+-- version restores the highest remaining one from here.
+CREATE TABLE decision_requirements_versions (
+    drg_key       INTEGER PRIMARY KEY,
+    drg_id        TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    version       INTEGER NOT NULL,
+    resource_name TEXT NOT NULL DEFAULT '',
+    xml           TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE decision_definition_versions (
+    decision_key              INTEGER PRIMARY KEY,
+    decision_id               TEXT NOT NULL,
+    name                      TEXT NOT NULL,
+    version                   INTEGER NOT NULL,
+    decision_requirements_key INTEGER NOT NULL
 );
 CREATE TABLE decision_instances (
     business_id            TEXT,
@@ -3044,6 +3066,9 @@ impl ReadStore {
         }
         if stored_version.is_none_or(|v| v < VARIABLE_KEY_SCHEMA_VERSION) {
             rekey_variables(conn)?;
+        }
+        if stored_version.is_none_or(|v| v < DECISION_VERSIONS_SCHEMA_VERSION) {
+            backfill_decision_versions(conn)?;
         }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
@@ -5742,53 +5767,41 @@ fn project_engine_state(
 
     // 2) Decision requirements graphs (before decisions: the decision row's
     //    denormalized DRG identity is resolved from this table).
-    for dep in state.decision_requirements.values() {
-        tx.cexecute(
-            "INSERT INTO decision_requirements (drg_id, drg_key, name, version, resource_name, xml) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT(drg_id) DO UPDATE SET drg_key = excluded.drg_key, \
-             name = excluded.name, version = excluded.version, \
-             resource_name = excluded.resource_name, xml = excluded.xml",
-            // `resource_name` is not retained in engine state; default to '' as
-            // the column does (it only backs a display field).
-            params![dep.drg.id, dep.key as i64, dep.drg.name, dep.version, "", dep.drg.xml],
+    // Every retained version plus the latest-by-id entries (pre-retention
+    // snapshots carry those without a `*_versions` copy); the upsert keeps the
+    // highest version per id as the latest row.
+    for dep in state
+        .decision_requirements_versions
+        .values()
+        .chain(state.decision_requirements.values())
+    {
+        // `resource_name` is not retained in engine state; default to '' as
+        // the column does (it only backs a display field).
+        upsert_decision_requirements(
+            tx,
+            dep.key,
+            &dep.drg.id,
+            &dep.drg.name,
+            dep.version,
+            "",
+            &dep.drg.xml,
         )?;
     }
-
     // 3) Decision definitions.
-    for dep in state.decisions.values() {
-        let (drg_id, drg_name, drg_version): (String, String, i32) = tx
-            .cquery_row(
-                "SELECT drg_id, name, version FROM decision_requirements WHERE drg_key = ?1",
-                params![dep.decision_requirements_key as i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-            .unwrap_or_default();
-        tx.cexecute(
-            "INSERT INTO decision_definitions \
-             (decision_id, decision_key, name, version, decision_requirements_key, \
-              decision_requirements_id, decision_requirements_name, decision_requirements_version) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-             ON CONFLICT(decision_id) DO UPDATE SET decision_key = excluded.decision_key, \
-             name = excluded.name, version = excluded.version, \
-             decision_requirements_key = excluded.decision_requirements_key, \
-             decision_requirements_id = excluded.decision_requirements_id, \
-             decision_requirements_name = excluded.decision_requirements_name, \
-             decision_requirements_version = excluded.decision_requirements_version",
-            params![
-                dep.decision_id,
-                dep.key as i64,
-                dep.decision_name,
-                dep.version,
-                dep.decision_requirements_key as i64,
-                drg_id,
-                drg_name,
-                drg_version,
-            ],
+    for dep in state
+        .decision_versions
+        .values()
+        .chain(state.decisions.values())
+    {
+        upsert_decision_definition(
+            tx,
+            dep.key,
+            &dep.decision_id,
+            &dep.decision_name,
+            dep.version,
+            dep.decision_requirements_key,
         )?;
     }
-
     // 4) Forms.
     for dep in state.forms.values() {
         tx.cexecute(
@@ -6751,16 +6764,7 @@ fn project_resource_deleted(
                 params![key],
             )?;
         }
-        K::DecisionRequirements => {
-            tx.cexecute(
-                "DELETE FROM decision_definitions WHERE decision_requirements_key = ?1",
-                params![key],
-            )?;
-            tx.cexecute(
-                "DELETE FROM decision_requirements WHERE drg_key = ?1",
-                params![key],
-            )?;
-        }
+        K::DecisionRequirements => delete_decision_requirements(tx, key)?,
         K::Form => {
             tx.cexecute("DELETE FROM forms WHERE form_key = ?1", params![key])?;
         }
@@ -6769,6 +6773,222 @@ fn project_resource_deleted(
                 "DELETE FROM resources WHERE resource_key = ?1",
                 params![key],
             )?;
+        }
+    }
+    Ok(())
+}
+
+/// Seeds the per-key DRG/decision version tables from the latest-by-id rows
+/// of a pre-[`DECISION_VERSIONS_SCHEMA_VERSION`] store (#1954), so deleting
+/// such a latest version finds it in the version tables. Idempotent.
+fn backfill_decision_versions(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO decision_requirements_versions \
+         (drg_key, drg_id, name, version, resource_name, xml) \
+         SELECT drg_key, drg_id, name, version, resource_name, xml FROM decision_requirements",
+        [],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO decision_definition_versions \
+         (decision_key, decision_id, name, version, decision_requirements_key) \
+         SELECT decision_key, decision_id, name, version, decision_requirements_key \
+         FROM decision_definitions",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Upserts one deployed DRG version (#1954): always into the per-key
+/// `decision_requirements_versions`, and into the latest-by-id
+/// `decision_requirements` only when it is not older than the row there, so
+/// the latest table mirrors the engine's `state.decision_requirements`
+/// regardless of projection order. The single writer of both tables.
+fn upsert_decision_requirements(
+    tx: &rusqlite::Transaction<'_>,
+    drg_key: Key,
+    drg_id: &str,
+    name: &str,
+    version: i32,
+    resource_name: &str,
+    xml: &str,
+) -> rusqlite::Result<()> {
+    let key = drg_key as i64;
+    tx.cexecute(
+        "INSERT INTO decision_requirements_versions (drg_key, drg_id, name, version, resource_name, xml) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(drg_key) DO UPDATE SET drg_id = excluded.drg_id, name = excluded.name, \
+         version = excluded.version, resource_name = excluded.resource_name, xml = excluded.xml",
+        params![key, drg_id, name, version, resource_name, xml],
+    )?;
+    tx.cexecute(
+        "INSERT INTO decision_requirements (drg_id, drg_key, name, version, resource_name, xml) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(drg_id) DO UPDATE SET drg_key = excluded.drg_key, \
+         name = excluded.name, version = excluded.version, \
+         resource_name = excluded.resource_name, xml = excluded.xml \
+         WHERE excluded.version >= decision_requirements.version",
+        params![drg_id, key, name, version, resource_name, xml],
+    )?;
+    Ok(())
+}
+
+/// Upserts one deployed decision version (#1954), the decision counterpart of
+/// [`upsert_decision_requirements`]: per key into
+/// `decision_definition_versions`, and into the latest-by-id
+/// `decision_definitions` unless an equal-or-newer version is already there.
+/// The denormalized DRG identity is resolved from the exact DRG version the
+/// decision belongs to (projected first, in emission order).
+fn upsert_decision_definition(
+    tx: &rusqlite::Transaction<'_>,
+    decision_key: Key,
+    decision_id: &str,
+    name: &str,
+    version: i32,
+    drg_key: Key,
+) -> rusqlite::Result<()> {
+    tx.cexecute(
+        "INSERT INTO decision_definition_versions \
+         (decision_key, decision_id, name, version, decision_requirements_key) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(decision_key) DO UPDATE SET decision_id = excluded.decision_id, \
+         name = excluded.name, version = excluded.version, \
+         decision_requirements_key = excluded.decision_requirements_key",
+        params![
+            decision_key as i64,
+            decision_id,
+            name,
+            version,
+            drg_key as i64
+        ],
+    )?;
+    let (drg_id, drg_name, drg_version): (String, String, i32) = tx
+        .cquery_row(
+            "SELECT drg_id, name, version FROM decision_requirements_versions WHERE drg_key = ?1",
+            params![drg_key as i64],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?
+        .unwrap_or_default();
+    tx.cexecute(
+        "INSERT INTO decision_definitions \
+         (decision_id, decision_key, name, version, decision_requirements_key, \
+          decision_requirements_id, decision_requirements_name, decision_requirements_version) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(decision_id) DO UPDATE SET decision_key = excluded.decision_key, \
+         name = excluded.name, version = excluded.version, \
+         decision_requirements_key = excluded.decision_requirements_key, \
+         decision_requirements_id = excluded.decision_requirements_id, \
+         decision_requirements_name = excluded.decision_requirements_name, \
+         decision_requirements_version = excluded.decision_requirements_version \
+         WHERE excluded.version >= decision_definitions.version",
+        params![
+            decision_id,
+            decision_key as i64,
+            name,
+            version,
+            drg_key as i64,
+            drg_id,
+            drg_name,
+            drg_version,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Projects the deletion of DRG version `drg_key` (#1954), mirroring the
+/// engine's `apply_resource_deleted`: drops the version and every decision
+/// version it contains, and wherever it was the latest of its id re-points the
+/// latest-by-id row at the highest remaining version (or drops it when none
+/// remains).
+fn delete_decision_requirements(
+    tx: &rusqlite::Transaction<'_>,
+    drg_key: i64,
+) -> rusqlite::Result<()> {
+    let decision_ids: Vec<String> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT decision_id FROM decision_definition_versions WHERE decision_requirements_key = ?1 \
+             UNION SELECT decision_id FROM decision_definitions WHERE decision_requirements_key = ?1",
+        )?;
+        let rows = stmt.query_map(params![drg_key], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let drg_ids: Vec<String> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT drg_id FROM decision_requirements_versions WHERE drg_key = ?1 \
+             UNION SELECT drg_id FROM decision_requirements WHERE drg_key = ?1",
+        )?;
+        let rows = stmt.query_map(params![drg_key], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    tx.cexecute(
+        "DELETE FROM decision_definition_versions WHERE decision_requirements_key = ?1",
+        params![drg_key],
+    )?;
+    tx.cexecute(
+        "DELETE FROM decision_requirements_versions WHERE drg_key = ?1",
+        params![drg_key],
+    )?;
+    tx.cexecute(
+        "DELETE FROM decision_definitions WHERE decision_requirements_key = ?1",
+        params![drg_key],
+    )?;
+    tx.cexecute(
+        "DELETE FROM decision_requirements WHERE drg_key = ?1",
+        params![drg_key],
+    )?;
+    // Restore DRGs first: a restored decision resolves its DRG identity from
+    // the versions table, which is already final.
+    for drg_id in drg_ids {
+        let survivor: Option<(i64, String, i32, String, String)> = tx
+            .cquery_row(
+                "SELECT drg_key, name, version, resource_name, xml FROM decision_requirements_versions \
+                 WHERE drg_id = ?1 ORDER BY version DESC, drg_key DESC LIMIT 1",
+                params![drg_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        if let Some((key, name, version, resource_name, xml)) = survivor
+            && tx
+                .cquery_row(
+                    "SELECT 1 FROM decision_requirements WHERE drg_id = ?1",
+                    params![drg_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_none()
+        {
+            upsert_decision_requirements(
+                tx,
+                key as Key,
+                &drg_id,
+                &name,
+                version,
+                &resource_name,
+                &xml,
+            )?;
+        }
+    }
+    for decision_id in decision_ids {
+        let survivor: Option<(i64, String, i32, i64)> = tx
+            .cquery_row(
+                "SELECT decision_key, name, version, decision_requirements_key \
+                 FROM decision_definition_versions WHERE decision_id = ?1 \
+                 ORDER BY version DESC, decision_key DESC LIMIT 1",
+                params![decision_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((key, name, version, drg)) = survivor
+            && tx
+                .cquery_row(
+                    "SELECT 1 FROM decision_definitions WHERE decision_id = ?1",
+                    params![decision_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_none()
+        {
+            upsert_decision_definition(tx, key as Key, &decision_id, &name, version, drg as Key)?;
         }
     }
     Ok(())
@@ -8508,20 +8728,14 @@ fn project_event(
             // retained by the engine, so it is synthesized from the DRG id (as the
             // process read model does for BPMN); the raw XML is carried on the DRG.
             let resource_name = format!("{}.dmn", drg.id);
-            tx.cexecute(
-                "INSERT INTO decision_requirements (drg_id, drg_key, name, version, resource_name, xml) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-                 ON CONFLICT(drg_id) DO UPDATE SET drg_key = excluded.drg_key, \
-                 name = excluded.name, version = excluded.version, \
-                 resource_name = excluded.resource_name, xml = excluded.xml",
-                params![
-                    drg.id,
-                    *decision_requirements_key as i64,
-                    drg.name,
-                    version,
-                    resource_name,
-                    drg.xml,
-                ],
+            upsert_decision_requirements(
+                tx,
+                *decision_requirements_key,
+                &drg.id,
+                &drg.name,
+                *version,
+                &resource_name,
+                &drg.xml,
             )?;
         }
 
@@ -8533,39 +8747,13 @@ fn project_event(
             version,
             ..
         } => {
-            // Resolve the owning DRG's id/name/version (its
-            // DecisionRequirementsDeployed was projected first, in emission order).
-            let (drg_id, drg_name, drg_version): (String, String, i32) = tx
-                .cquery_row(
-                    "SELECT drg_id, name, version FROM decision_requirements WHERE drg_key = ?1",
-                    params![*decision_requirements_key as i64],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            tx.cexecute(
-                "INSERT INTO decision_definitions \
-                 (decision_id, decision_key, name, version, decision_requirements_key, \
-                  decision_requirements_id, decision_requirements_name, decision_requirements_version) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-                 ON CONFLICT(decision_id) DO UPDATE SET decision_key = excluded.decision_key, \
-                 name = excluded.name, version = excluded.version, \
-                 decision_requirements_key = excluded.decision_requirements_key, \
-                 decision_requirements_id = excluded.decision_requirements_id, \
-                 decision_requirements_name = excluded.decision_requirements_name, \
-                 decision_requirements_version = excluded.decision_requirements_version",
-                params![
-                    decision_id,
-                    *decision_key as i64,
-                    decision_name,
-                    version,
-                    *decision_requirements_key as i64,
-                    drg_id,
-                    drg_name,
-                    drg_version,
-                ],
+            upsert_decision_definition(
+                tx,
+                *decision_key,
+                decision_id,
+                decision_name,
+                *version,
+                *decision_requirements_key,
             )?;
         }
 
@@ -10515,6 +10703,115 @@ mod definition_xml_tests {
                 &deleted(7, K::DecisionRequirements),
             ])
             .unwrap();
+    }
+
+    /// #1954 review: deleting the latest DRG version restores the previous
+    /// one (and its decisions) as the latest rows, exactly as the engine's
+    /// `apply_resource_deleted` does; deleting the last version leaves none.
+    #[test]
+    fn deleting_the_latest_drg_restores_the_previous_version() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let store = ReadStore::open(None).unwrap();
+        let drg = |key, version| Event::DecisionRequirementsDeployed {
+            deployment_key: 1,
+            decision_requirements_key: key,
+            version,
+            drg: nanobpmn_engine_core::dmn::DecisionRequirementsGraph {
+                id: "drg".into(),
+                name: format!("DRG v{version}"),
+                namespace: String::new(),
+                decisions: Vec::new(),
+                xml: format!("<v{version}/>"),
+            },
+        };
+        let decision = |drg_key, key, version| Event::DecisionDeployed {
+            deployment_key: 1,
+            decision_requirements_key: drg_key,
+            decision_key: key,
+            decision_id: "d".into(),
+            decision_name: format!("D v{version}"),
+            version,
+        };
+        store
+            .export(&[
+                &drg(10, 1),
+                &decision(10, 11, 1),
+                &drg(20, 2),
+                &decision(20, 21, 2),
+            ])
+            .unwrap();
+        assert_eq!(store.decision_requirements()[0].drg_key, 20);
+        assert_eq!(store.decision_definitions()[0].decision_key, 21);
+
+        let deleted = |key| Event::ResourceDeleted {
+            resource_key: key,
+            kind: K::DecisionRequirements,
+        };
+        store.export(&[&deleted(20)]).unwrap();
+        let drgs = store.decision_requirements();
+        assert_eq!(drgs.len(), 1);
+        assert_eq!((drgs[0].drg_key, drgs[0].version), (10, 1));
+        assert_eq!(drgs[0].xml, "<v1/>");
+        let decisions = store.decision_definitions();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!((decisions[0].decision_key, decisions[0].version), (11, 1));
+        assert_eq!(decisions[0].decision_requirements_key, 10);
+        assert_eq!(decisions[0].decision_requirements_version, 1);
+        assert!(store.decision_requirements_by_key(20).is_none());
+        assert!(store.decision_definition_by_key(21).is_none());
+
+        // Deleting a non-latest version never disturbs the latest row.
+        store
+            .export(&[&drg(30, 3), &decision(30, 31, 3), &deleted(10)])
+            .unwrap();
+        assert_eq!(store.decision_requirements()[0].drg_key, 30);
+        assert_eq!(store.decision_definitions()[0].decision_key, 31);
+
+        store.export(&[&deleted(30)]).unwrap();
+        assert!(store.decision_requirements().is_empty());
+        assert!(store.decision_definitions().is_empty());
+    }
+
+    /// A pre-v28 store held only latest-by-id DRG rows; the migration backfills
+    /// them into the version tables, so a v2 deployed after the upgrade and
+    /// then deleted restores that legacy v1 rather than leaving no DRG.
+    #[test]
+    fn backfilled_legacy_drg_is_restored_after_deleting_its_successor() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let store = ReadStore::open(None).unwrap();
+        let drg = |key, version| Event::DecisionRequirementsDeployed {
+            deployment_key: 1,
+            decision_requirements_key: key,
+            version,
+            drg: nanobpmn_engine_core::dmn::DecisionRequirementsGraph {
+                id: "drg".into(),
+                name: "DRG".into(),
+                namespace: String::new(),
+                decisions: Vec::new(),
+                xml: String::new(),
+            },
+        };
+        store.export(&[&drg(10, 1)]).unwrap();
+        {
+            // Simulate the legacy store: no version rows yet.
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM decision_requirements_versions", [])
+                .unwrap();
+            super::backfill_decision_versions(&conn).unwrap();
+            super::backfill_decision_versions(&conn).unwrap();
+        }
+        store
+            .export(&[
+                &drg(20, 2),
+                &Event::ResourceDeleted {
+                    resource_key: 20,
+                    kind: K::DecisionRequirements,
+                },
+            ])
+            .unwrap();
+        let drgs = store.decision_requirements();
+        assert_eq!(drgs.len(), 1);
+        assert_eq!(drgs[0].drg_key, 10);
     }
 
     #[test]
