@@ -69,8 +69,10 @@ native = ["rusqlite/bundled"]
 # In-memory SQLite for wasm32 via `sqlite-wasm-rs` (MemoryVFS). Declared here as a
 # fixed contract; the backend body is a compiling stub (`src/backend/wasm.rs`) a
 # sibling task fills in. `rusqlite` stays the shared query surface (no `bundled`;
-# SQLite is provided by `sqlite-wasm-rs`).
-wasm = ["dep:sqlite-wasm-rs"]
+# SQLite is provided by `sqlite-wasm-rs`). rusqlite >= 0.41 binds its FFI to
+# `sqlite-wasm-rs` on wasm32-unknown-unknown only via `ffi-sqlite-wasm-rs`;
+# without it rusqlite falls back to `libsqlite3-sys`, which is not a wasm32 dep.
+wasm = ["dep:sqlite-wasm-rs", "rusqlite/ffi-sqlite-wasm-rs"]
 
 [dev-dependencies]
 serde_json = "1"
