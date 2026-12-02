@@ -41178,7 +41178,9 @@ mod clustered_startup_tests {
             .expect("suspend on partition 0");
         assert!(!suspended.is_empty(), "the suspension changed state");
 
-        server.replicate_deployment(&Arc::new(deployed.to_vec())).await;
+        server
+            .replicate_deployment(&Arc::new(deployed.to_vec()))
+            .await;
         server
             .replicate_deployment(&Arc::new(suspended.to_vec()))
             .await;
