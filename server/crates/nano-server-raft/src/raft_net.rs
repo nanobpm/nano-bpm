@@ -1007,7 +1007,7 @@ mod codec_tests {
                     event_gateway_runtime: false,
                     message_correlation_ack_v2: false,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
-                    pinned_definitions: Vec::new(),
+                    deployment_set: None,
                 },
             ])),
         };
@@ -1402,7 +1402,7 @@ mod codec_tests {
                         event_gateway_runtime: false,
                         message_correlation_ack_v2: false,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
-                        pinned_definitions: Vec::new(),
+                        deployment_set: None,
                     },
                 ])),
             })

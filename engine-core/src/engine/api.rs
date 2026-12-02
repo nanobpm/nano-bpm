@@ -1,5 +1,6 @@
 //! `impl Engine` methods: api concern (extracted from the monolithic engine module).
 
+use super::deployment_set::{self, DeploymentSetStamp};
 use super::*;
 use crate::json::write_json_string;
 
@@ -122,127 +123,56 @@ impl Engine {
         });
     }
 
-    /// Resolves and PINS the deployed process definition(s) `command` will
-    /// run against, on the proposing Raft leader before the command enters
-    /// the log (#2284). Definitions reach partitions outside their Raft log,
-    /// so a replica can lack one the leader holds; the pins let every replica
-    /// verify it holds exactly what the leader resolved before applying.
-    ///
-    /// Returns `None` for a command that resolves no deployed definition.
-    /// Otherwise returns the pinned keys and rewrites `command` so its
-    /// application no longer depends on which versions happen to be deployed
-    /// when it applies: an unpinned or by-version `CreateInstance` becomes a
-    /// creation by the resolved definition key. An empty pin list for a
-    /// command where [`Self::requires_pinned_definition`] holds means the
-    /// leader could not resolve it: every replica then records
-    /// [`Self::unresolved_definition_error`] without executing it.
-    pub fn pin_deployed_definitions(&self, command: &mut Command) -> Option<Vec<Key>> {
-        match command {
-            Command::CreateInstance {
-                process_id,
-                process_definition_key,
-                version,
-                ..
-            } => {
-                let resolved = self
-                    .state
-                    .resolve_creation_target(process_id, *process_definition_key, *version)
-                    .map(|p| p.key);
-                Some(match resolved {
-                    Some(key) => {
-                        *process_definition_key = Some(key);
-                        vec![key]
-                    }
-                    None => Vec::new(),
-                })
-            }
-            Command::EvaluateConditionalStartEvents {
-                process_definition_key: Some(key),
-                ..
-            }
-            | Command::SetProcessDefinitionSuspension {
-                process_definition_key: key,
-                ..
-            }
-            | Command::MigrateInstance {
-                target_process_definition_key: key,
-                ..
-            } => Some(
+    /// Binds an unpinned or by-version `CreateInstance` to the definition key
+    /// it resolves to on the proposing Raft leader (#2284), so applying it no
+    /// longer depends on which later versions a replica happens to hold. A
+    /// create the leader cannot resolve, and every other command, is left
+    /// unchanged. Agreement on everything else a command resolves (callees,
+    /// migration targets, routed starts) comes from the whole-deployment-set
+    /// pin ([`Self::deployment_set_stamp`]).
+    pub fn bind_creation_target(&self, command: &mut Command) {
+        if let Command::CreateInstance {
+            process_id,
+            process_definition_key,
+            version,
+            ..
+        } = command
+        {
+            if let Some(p) =
                 self.state
-                    .process_by_key(*key)
-                    .map(|p| vec![p.key])
-                    .unwrap_or_default(),
-            ),
-            // An unkeyed evaluation pins every candidate, so a replica missing
-            // any of them fails closed. It still evaluates the candidates it
-            // holds at apply time: a definition deployed after pinning is not
-            // excluded (the command names no version to rewrite to).
-            Command::EvaluateConditionalStartEvents {
-                process_definition_key: None,
-                ..
-            } => Some(
-                self.unkeyed_conditional_start_candidates()
-                    .map(|p| p.key)
-                    .collect(),
-            ),
-            _ => None,
-        }
-    }
-
-    /// Whether applying `command` resolves deployed process definitions, so
-    /// the proposing leader pins them (#2284): exactly the commands for which
-    /// [`Self::pin_deployed_definitions`] returns `Some`.
-    pub fn resolves_deployed_definition(command: &Command) -> bool {
-        Self::requires_pinned_definition(command)
-            || matches!(command, Command::EvaluateConditionalStartEvents { .. })
-    }
-
-    /// Whether `command` names exactly one deployed definition, so an empty
-    /// pin list from [`Self::pin_deployed_definitions`] means the leader
-    /// could not resolve it (#2284). An unkeyed conditional-start evaluation
-    /// legitimately pins zero definitions.
-    pub fn requires_pinned_definition(command: &Command) -> bool {
-        matches!(
-            command,
-            Command::CreateInstance { .. }
-                | Command::EvaluateConditionalStartEvents {
-                    process_definition_key: Some(_),
-                    ..
-                }
-                | Command::SetProcessDefinitionSuspension { .. }
-                | Command::MigrateInstance { .. }
-        )
-    }
-
-    /// The rejection every replica records for a command whose definition the
-    /// proposing leader could not resolve (#2284): the same error the engine
-    /// returns when that definition is absent, derived from the command alone
-    /// so it is identical on every replica.
-    pub fn unresolved_definition_error(command: &Command) -> EngineError {
-        match command {
-            Command::CreateInstance { process_id, .. } => EngineError::ProcessNotFound {
-                process_id: process_id.clone(),
-            },
-            Command::MigrateInstance {
-                target_process_definition_key,
-                ..
-            } => EngineError::TargetProcessDefinitionNotFound {
-                process_definition_key: *target_process_definition_key,
-            },
-            Command::EvaluateConditionalStartEvents {
-                process_definition_key: Some(key),
-                ..
+                    .resolve_creation_target(process_id, *process_definition_key, *version)
+            {
+                *process_definition_key = Some(p.key);
             }
-            | Command::SetProcessDefinitionSuspension {
-                process_definition_key: key,
-                ..
-            } => EngineError::ProcessNotFound {
-                process_id: key.to_string(),
-            },
-            other => EngineError::ProcessNotFound {
-                process_id: other.kind().to_string(),
-            },
         }
+    }
+
+    /// Every deployed definition key this engine holds, ascending and without
+    /// duplicates: the retained versions plus any key only present in the
+    /// latest-by-id index (pre-retention snapshots).
+    fn deployed_definition_keys(&self) -> Vec<Key> {
+        let mut keys: Vec<Key> = self.state.process_versions.keys().copied().collect();
+        for p in self.state.processes.values() {
+            if !self.state.process_versions.contains_key(&p.key) {
+                keys.push(p.key);
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// This engine's whole deployment set, as the proposing Raft leader
+    /// stamps it on every replicated entry (#2284).
+    pub fn deployment_set_stamp(&self) -> DeploymentSetStamp {
+        deployment_set::stamp_of(&self.deployed_definition_keys())
+    }
+
+    /// Whether this replica holds exactly the leader's deployment set up to
+    /// the stamp's watermark (#2284). A replica that does not must fail the
+    /// entry closed rather than resolve definitions the leader did not.
+    pub fn deployment_set_matches(&self, stamp: DeploymentSetStamp) -> bool {
+        deployment_set::matches(stamp, &self.deployed_definition_keys())
     }
 
     /// Whether `command` can terminate a soft-activated job on this partition

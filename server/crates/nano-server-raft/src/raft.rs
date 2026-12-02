@@ -144,8 +144,8 @@ pub struct ReplicatedCommand {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub message_correlation_ack_v2: bool,
     /// Replicated entry format version (#2284). `1` (absent on the wire) is
-    /// the legacy format; [`ENTRY_VERSION_PINNED_DEFINITIONS`] adds
-    /// [`Self::pinned_definitions`]. A version this build does not know is
+    /// the legacy format; [`ENTRY_VERSION_DEPLOYMENT_SET`] adds
+    /// [`Self::deployment_set`]. A version this build does not know is
     /// rejected at decode time (fail closed), never applied with its
     /// semantics guessed. The version is the upgrade boundary: an old entry
     /// still decodes and applies with the legacy behaviour.
@@ -154,23 +154,49 @@ pub struct ReplicatedCommand {
         skip_serializing_if = "is_legacy_entry_version"
     )]
     pub entry_version: u32,
-    /// The exact deployed definition keys the proposing leader resolved this
-    /// command against (#2284), from
-    /// [`Engine::pin_deployed_definitions`](nanobpmn_engine_core::Engine::pin_deployed_definitions).
-    /// Definitions reach partitions other than 0 outside their Raft log, so a
-    /// replica can lack one the leader holds. On apply every replica checks it
-    /// holds every pinned key first and fails the entry closed (rebuild +
-    /// retry) if any is missing, instead of recording an outcome the leader
-    /// did not. Only meaningful from [`ENTRY_VERSION_PINNED_DEFINITIONS`];
-    /// omitted when empty.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pinned_definitions: Vec<nanobpmn_engine_core::Key>,
+    /// The proposing leader's whole deployment set (#2284), from
+    /// [`Engine::deployment_set_stamp`](nanobpmn_engine_core::Engine::deployment_set_stamp):
+    /// its deployment watermark and a digest of every deployed definition key
+    /// up to it. Definitions reach partitions other than 0 outside their Raft
+    /// log, so a replica can hold a different set than the leader, and ANY
+    /// command can resolve a definition (a create, a routed start, a migration
+    /// target, a call-activity callee reached by completing a job). On apply
+    /// every replica compares its own set first and fails the entry closed
+    /// (rebuild + retry) on a mismatch, instead of recording an outcome the
+    /// leader did not. Present exactly from [`ENTRY_VERSION_DEPLOYMENT_SET`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_set: Option<DeploymentSetPin>,
+}
+
+/// The wire form of a leader's deployment-set stamp (#2284).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeploymentSetPin {
+    pub watermark: u64,
+    pub digest: u64,
+}
+
+impl From<nanobpmn_engine_core::DeploymentSetStamp> for DeploymentSetPin {
+    fn from(stamp: nanobpmn_engine_core::DeploymentSetStamp) -> Self {
+        Self {
+            watermark: stamp.watermark,
+            digest: stamp.digest,
+        }
+    }
+}
+
+impl From<DeploymentSetPin> for nanobpmn_engine_core::DeploymentSetStamp {
+    fn from(pin: DeploymentSetPin) -> Self {
+        Self {
+            watermark: pin.watermark,
+            digest: pin.digest,
+        }
+    }
 }
 
 /// The legacy replicated entry format: no definition pins.
 pub const ENTRY_VERSION_LEGACY: u32 = 1;
-/// The entry format carrying leader-resolved definition pins (#2284).
-pub const ENTRY_VERSION_PINNED_DEFINITIONS: u32 = 2;
+/// The entry format carrying the leader's deployment-set pin (#2284).
+pub const ENTRY_VERSION_DEPLOYMENT_SET: u32 = 2;
 
 fn legacy_entry_version() -> u32 {
     ENTRY_VERSION_LEGACY
@@ -180,43 +206,19 @@ fn is_legacy_entry_version(version: &u32) -> bool {
     *version == ENTRY_VERSION_LEGACY
 }
 
-/// What the apply path does with a replicated command before executing it
-/// (#2284), decided by [`definition_pin_verdict`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PinVerdict {
-    /// Execute the command (legacy entry, or every pinned definition held).
-    Apply,
-    /// The leader could not resolve the command's definition: every replica
-    /// records the same command-derived rejection without executing it.
-    RejectUnresolved,
-    /// This replica lacks a definition the leader pinned: abort the entry
-    /// (nothing journaled) and rebuild + retry.
-    FailClosed,
-}
-
-/// The pure pin decision (#2284). `held[i]` is whether this replica holds the
-/// i-th pinned definition; `requires_pin` is whether the command names exactly
-/// one definition, so an empty pin list means the leader could not resolve
-/// it. Legacy entries carry no pins and apply as before. Total, no I/O.
-pub fn definition_pin_verdict(entry_version: u32, requires_pin: bool, held: &[bool]) -> PinVerdict {
-    if entry_version < ENTRY_VERSION_PINNED_DEFINITIONS {
-        return PinVerdict::Apply;
+/// Whether a replica may apply an entry (#2284): a legacy entry carries no
+/// pin and applies as before; a pinned entry applies only when the replica's
+/// deployment set matches the leader's (`set_matches`, computed by
+/// [`Engine::deployment_set_matches`](nanobpmn_engine_core::Engine::deployment_set_matches)).
+/// Total, no I/O.
+pub fn deployment_set_admits(
+    pin: Option<DeploymentSetPin>,
+    set_matches: impl FnOnce(DeploymentSetPin) -> bool,
+) -> bool {
+    match pin {
+        None => true,
+        Some(pin) => set_matches(pin),
     }
-    if held.is_empty() {
-        return if requires_pin {
-            PinVerdict::RejectUnresolved
-        } else {
-            PinVerdict::Apply
-        };
-    }
-    let mut i = 0;
-    while i < held.len() {
-        if let Some(false) = held.get(i) {
-            return PinVerdict::FailClosed;
-        }
-        i += 1;
-    }
-    PinVerdict::Apply
 }
 
 /// Serialized-size estimate of one `terminal_deadlines` entry: a JSON
@@ -236,10 +238,9 @@ const EVENT_GATEWAY_RUNTIME_FIELD_BYTES: u64 = 29;
 const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
 /// Serialized size of `,"entry_version":2` (#2284).
 const ENTRY_VERSION_FIELD_BYTES: u64 = 18;
-/// Serialized size of `,"pinned_definitions":[]` (#2284), excluding keys.
-const PINNED_DEFINITIONS_FIELD_BYTES: u64 = 24;
-/// Upper bound of one pinned key: 20 digits plus a separating comma.
-const PINNED_DEFINITION_KEY_BYTES: u64 = 21;
+/// Upper bound of `,"deployment_set":{"watermark":<u64>,"digest":<u64>}`
+/// (#2284): two 20-digit integers plus the field syntax.
+const DEPLOYMENT_SET_FIELD_BYTES: u64 = 87;
 
 impl ReplicatedCommand {
     /// Approximate serialized size of the whole replicated item — the command
@@ -271,11 +272,10 @@ impl ReplicatedCommand {
         } else {
             ENTRY_VERSION_FIELD_BYTES
         };
-        let pins = if self.pinned_definitions.is_empty() {
-            0
+        let pins = if self.deployment_set.is_some() {
+            DEPLOYMENT_SET_FIELD_BYTES
         } else {
-            PINNED_DEFINITIONS_FIELD_BYTES
-                + PINNED_DEFINITION_KEY_BYTES.saturating_mul(self.pinned_definitions.len() as u64)
+            0
         };
         self.command.approx_bytes() + stamps + remote + gateway + ack_v2 + version + pins
     }
@@ -358,7 +358,7 @@ struct ReplicatedCommandWire {
     #[serde(default = "legacy_entry_version")]
     entry_version: u32,
     #[serde(default)]
-    pinned_definitions: Vec<nanobpmn_engine_core::Key>,
+    deployment_set: Option<DeploymentSetPin>,
 }
 
 /// A [`Command`] plus any legacy (pre-#1556) `operation_reference` that was
@@ -394,17 +394,25 @@ impl<'de> Deserialize<'de> for LegacyCommand {
 impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
     type Error = String;
 
-    /// Fails closed on an entry format this build does not know, or a legacy
-    /// entry that claims pins it cannot carry (#2284).
+    /// Fails closed on an entry format this build does not know, or an entry
+    /// whose deployment-set pin does not match its version (#2284).
     fn try_from(wire: ReplicatedCommandWire) -> Result<Self, String> {
-        if wire.entry_version == 0 || wire.entry_version > ENTRY_VERSION_PINNED_DEFINITIONS {
+        if wire.entry_version == 0 || wire.entry_version > ENTRY_VERSION_DEPLOYMENT_SET {
             return Err(format!(
                 "unsupported replicated entry version {} (this build supports up to {})",
-                wire.entry_version, ENTRY_VERSION_PINNED_DEFINITIONS
+                wire.entry_version, ENTRY_VERSION_DEPLOYMENT_SET
             ));
         }
-        if wire.entry_version == ENTRY_VERSION_LEGACY && !wire.pinned_definitions.is_empty() {
-            return Err("legacy replicated entry carries definition pins".to_owned());
+        if (wire.entry_version == ENTRY_VERSION_DEPLOYMENT_SET) != wire.deployment_set.is_some() {
+            return Err(format!(
+                "replicated entry version {} {} a deployment-set pin",
+                wire.entry_version,
+                if wire.deployment_set.is_some() {
+                    "must not carry"
+                } else {
+                    "requires"
+                }
+            ));
         }
         Ok(Self {
             command: wire.command.command,
@@ -415,7 +423,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             event_gateway_runtime: wire.event_gateway_runtime,
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
             entry_version: wire.entry_version,
-            pinned_definitions: wire.pinned_definitions,
+            deployment_set: wire.deployment_set,
         })
     }
 }
@@ -432,18 +440,15 @@ impl ReplicatedCommand {
             event_gateway_runtime: false,
             message_correlation_ack_v2: false,
             entry_version: ENTRY_VERSION_LEGACY,
-            pinned_definitions: Vec::new(),
+            deployment_set: None,
         }
     }
 
-    /// Records the leader's definition pins (#2284) and moves the entry to
-    /// [`ENTRY_VERSION_PINNED_DEFINITIONS`]; `None` (the command resolves no
-    /// definition) keeps the legacy format byte-identical.
-    fn pin_definitions(&mut self, pins: Option<Vec<nanobpmn_engine_core::Key>>) {
-        if let Some(pins) = pins {
-            self.entry_version = ENTRY_VERSION_PINNED_DEFINITIONS;
-            self.pinned_definitions = pins;
-        }
+    /// Records the leader's deployment-set pin (#2284) and moves the entry to
+    /// [`ENTRY_VERSION_DEPLOYMENT_SET`].
+    fn pin_deployment_set(&mut self, pin: DeploymentSetPin) {
+        self.entry_version = ENTRY_VERSION_DEPLOYMENT_SET;
+        self.deployment_set = Some(pin);
     }
 }
 
@@ -2891,8 +2896,8 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 remote_buffered_delivery,
                                 event_gateway_runtime,
                                 message_correlation_ack_v2,
-                                entry_version,
-                                pinned_definitions,
+                                entry_version: _,
+                                deployment_set,
                             } in batch.items
                             {
                                 // The leader's replicated rolling-upgrade
@@ -2909,43 +2914,24 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // delta by command kind, on the engine thread.
                                 let timer = crate::cmd_profile::start();
                                 let kind = command.kind();
-                                // #2284: verify the leader's definition pins
-                                // BEFORE executing, so a lagging replica
-                                // changes nothing.
-                                let held: Vec<bool> = pinned_definitions
-                                    .iter()
-                                    .map(|key| {
-                                        journal.engine().state().process_by_key(*key).is_some()
-                                    })
-                                    .collect();
-                                let verdict = definition_pin_verdict(
-                                    entry_version,
-                                    nanobpmn_engine_core::Engine::requires_pinned_definition(
-                                        &command,
-                                    ),
-                                    &held,
+                                // #2284: verify the leader's deployment set
+                                // BEFORE executing, so a replica holding a
+                                // different set changes nothing.
+                                if !deployment_set_admits(deployment_set, |pin| {
+                                    journal.engine().deployment_set_matches(pin.into())
+                                }) {
+                                    journal.abort_raft_entry();
+                                    return Err(std::io::Error::other(format!(
+                                        "replica deployment set differs from the leader's \
+                                         ({deployment_set:?}) applying committed batch (#2284)"
+                                    )));
+                                }
+                                let outcome = journal.apply_command_stamped_at(
+                                    command,
+                                    now,
+                                    operation_reference,
+                                    &terminal_deadlines,
                                 );
-                                let outcome = match verdict {
-                                    PinVerdict::Apply => journal.apply_command_stamped_at(
-                                        command,
-                                        now,
-                                        operation_reference,
-                                        &terminal_deadlines,
-                                    ),
-                                    PinVerdict::RejectUnresolved => Err(
-                                        nanobpmn_engine_core::Engine::unresolved_definition_error(
-                                            &command,
-                                        ),
-                                    ),
-                                    PinVerdict::FailClosed => {
-                                        journal.abort_raft_entry();
-                                        return Err(std::io::Error::other(format!(
-                                            "replica lacks a definition the leader pinned \
-                                             ({pinned_definitions:?}) applying committed \
-                                             batch (#2284)"
-                                        )));
-                                    }
-                                };
                                 crate::cmd_profile::finish(timer, kind);
                                 match outcome {
                                     Err(e) if e.is_environmental() => {
@@ -4132,7 +4118,7 @@ impl Batcher {
         operation_reference: Option<i64>,
     ) -> Result<ReplicatedItem, ProposeError> {
         let (command, terminal_deadlines) = stamp_for_proposal(&self.engine, command).await;
-        let (command, pins) = pin_for_proposal(&self.engine, command).await;
+        let (command, pin) = pin_for_proposal(&self.engine, command).await;
         let (resp, rx) = tokio::sync::oneshot::channel();
         // Route fresh creation intake to the low-priority lane; the drain path
         // (completes, fails, ticks, admin) takes the high lane so it
@@ -4153,10 +4139,10 @@ impl Batcher {
             event_gateway_runtime: false,
             message_correlation_ack_v2: false,
             entry_version: ENTRY_VERSION_LEGACY,
-            pinned_definitions: Vec::new(),
+            deployment_set: None,
         };
-        // The leader's resolved definition pins (#2284).
-        item.pin_definitions(pins);
+        // The leader's whole deployment set (#2284).
+        item.pin_deployment_set(pin);
         tx.send(Submission { item, resp })
             .map_err(|_| ProposeError::Other("raft propose batcher stopped".to_string()))?;
         rx.await.map_err(|_| {
@@ -4165,22 +4151,16 @@ impl Batcher {
     }
 }
 
-/// Resolves and pins the deployed definition(s) a command runs against on the
-/// PROPOSING leader, before it enters the Raft log (#2284): rewrites an
-/// unpinned create to the resolved key and returns the pins (`None` for a
-/// command that resolves no definition).
-async fn pin_for_proposal(
-    engine: &DeepthiHandle,
-    command: Command,
-) -> (Command, Option<Vec<nanobpmn_engine_core::Key>>) {
-    if !nanobpmn_engine_core::Engine::resolves_deployed_definition(&command) {
-        return (command, None);
-    }
+/// Stamps a command with the PROPOSING leader's whole deployment set before
+/// it enters the Raft log (#2284), and binds an unpinned create to the version
+/// the leader resolves, in one engine read so both see the same set.
+async fn pin_for_proposal(engine: &DeepthiHandle, command: Command) -> (Command, DeploymentSetPin) {
     engine
         .with(move |journal| {
             let mut command = command;
-            let pins = journal.engine().pin_deployed_definitions(&mut command);
-            (command, pins)
+            let engine = journal.engine();
+            engine.bind_creation_target(&mut command);
+            (command, engine.deployment_set_stamp().into())
         })
         .await
 }
@@ -6003,178 +5983,99 @@ mod tests {
         );
     }
 
-    /// #2284: definition pins are a versioned wire format. A command that
-    /// resolves no definition stays the legacy format byte-for-byte; a pinned
-    /// entry carries version 2 and its pins, round-trips, and the size
-    /// estimate never undercounts it. An old (versionless) entry still decodes
-    /// as legacy, while an unknown version or a legacy entry claiming pins is
-    /// rejected (fail closed).
+    /// #2284: the deployment-set pin is a versioned wire format. An unpinned
+    /// entry stays the legacy format byte-for-byte; a pinned entry carries
+    /// version 2 and its stamp, round-trips, and the size estimate never
+    /// undercounts it. An old (versionless) entry still decodes as legacy,
+    /// while an unknown version, a v2 entry without a pin, or a legacy entry
+    /// claiming one is rejected (fail closed).
     #[test]
-    fn definition_pins_are_a_versioned_wire_format() {
+    fn the_deployment_set_pin_is_a_versioned_wire_format() {
         let plain = ReplicatedCommand::new(Command::cancel_instance(42), 10);
         let plain_json = serde_json::to_string(&plain).unwrap();
         assert!(!plain_json.contains("entry_version"), "{plain_json}");
-        assert!(!plain_json.contains("pinned_definitions"), "{plain_json}");
+        assert!(!plain_json.contains("deployment_set"), "{plain_json}");
         let decoded_plain: ReplicatedCommand = serde_json::from_str(&plain_json).unwrap();
         assert_eq!(decoded_plain.entry_version, ENTRY_VERSION_LEGACY);
-        assert!(decoded_plain.pinned_definitions.is_empty());
-
-        let mut unpinned = plain.clone();
-        unpinned.pin_definitions(None);
-        assert_eq!(serde_json::to_string(&unpinned).unwrap(), plain_json);
+        assert!(decoded_plain.deployment_set.is_none());
 
         let mut pinned = plain.clone();
-        pinned.pin_definitions(Some(vec![u64::MAX, u64::MAX - 1]));
+        let pin = DeploymentSetPin {
+            watermark: u64::MAX,
+            digest: u64::MAX,
+        };
+        pinned.pin_deployment_set(pin);
         let pinned_json = serde_json::to_string(&pinned).unwrap();
         let decoded: ReplicatedCommand = serde_json::from_str(&pinned_json).unwrap();
-        assert_eq!(decoded.entry_version, ENTRY_VERSION_PINNED_DEFINITIONS);
-        assert_eq!(decoded.pinned_definitions, pinned.pinned_definitions);
+        assert_eq!(decoded.entry_version, ENTRY_VERSION_DEPLOYMENT_SET);
+        assert_eq!(decoded.deployment_set, Some(pin));
         let extra = (pinned_json.len() - plain_json.len()) as u64;
         assert!(
             pinned.approx_bytes() - plain.approx_bytes() >= extra,
-            "estimate undercounts the pins ({extra} bytes)"
+            "estimate undercounts the pin ({extra} bytes)"
         );
-
-        // A version-2 entry that pins nothing (an unresolved create) still
-        // carries its version.
-        let mut unresolved = plain.clone();
-        unresolved.pin_definitions(Some(Vec::new()));
-        let unresolved_json = serde_json::to_string(&unresolved).unwrap();
-        let decoded: ReplicatedCommand = serde_json::from_str(&unresolved_json).unwrap();
-        assert_eq!(decoded.entry_version, ENTRY_VERSION_PINNED_DEFINITIONS);
 
         let future = plain_json.replacen('{', "{\"entry_version\":3,", 1);
         assert!(serde_json::from_str::<ReplicatedCommand>(&future).is_err());
         let zero = plain_json.replacen('{', "{\"entry_version\":0,", 1);
         assert!(serde_json::from_str::<ReplicatedCommand>(&zero).is_err());
-        let forged = plain_json.replacen('{', "{\"pinned_definitions\":[1],", 1);
+        let unpinned_v2 = plain_json.replacen('{', "{\"entry_version\":2,", 1);
+        assert!(serde_json::from_str::<ReplicatedCommand>(&unpinned_v2).is_err());
+        let forged = plain_json.replacen(
+            '{',
+            "{\"deployment_set\":{\"watermark\":1,\"digest\":1},",
+            1,
+        );
         assert!(serde_json::from_str::<ReplicatedCommand>(&forged).is_err());
     }
 
-    /// #2284: the pure pin verdict. Legacy entries apply as before; a
-    /// version-2 entry fails closed if ANY pin is missing (not just the
-    /// highest), rejects deterministically when a single-definition command
-    /// was unresolved, and applies when every pin is held.
-    #[test]
-    fn definition_pin_verdict_truth_table() {
-        let v1 = ENTRY_VERSION_LEGACY;
-        let v2 = ENTRY_VERSION_PINNED_DEFINITIONS;
-        assert_eq!(definition_pin_verdict(v1, true, &[]), PinVerdict::Apply);
-        assert_eq!(
-            definition_pin_verdict(v2, true, &[]),
-            PinVerdict::RejectUnresolved
-        );
-        assert_eq!(definition_pin_verdict(v2, false, &[]), PinVerdict::Apply);
-        assert_eq!(definition_pin_verdict(v2, true, &[true]), PinVerdict::Apply);
-        assert_eq!(
-            definition_pin_verdict(v2, true, &[false]),
-            PinVerdict::FailClosed
-        );
-        // A gap: a later definition is held, an earlier one is not.
-        assert_eq!(
-            definition_pin_verdict(v2, false, &[false, true]),
-            PinVerdict::FailClosed
-        );
-        assert_eq!(
-            definition_pin_verdict(v2, false, &[true, false]),
-            PinVerdict::FailClosed
-        );
-        assert_eq!(
-            definition_pin_verdict(v2, false, &[true, true]),
-            PinVerdict::Apply
-        );
-    }
-
-    fn pinned(
-        command: Command,
-        now: u64,
-        pins: Vec<nanobpmn_engine_core::Key>,
-    ) -> ReplicatedCommand {
-        let mut item = ReplicatedCommand::new(command, now);
-        item.pin_definitions(Some(pins));
-        item
-    }
-
-    /// #2284 apply path, end to end on a state machine: a replica missing a
-    /// pinned definition (a create pinned by the leader, or a migration
-    /// target) fails the entry closed and journals nothing; an unresolved
-    /// create records the same rejection on every replica even after the
-    /// definition arrives; a held pin applies normally.
+    /// #2284 apply path, end to end on a state machine: a replica whose
+    /// deployment set differs from the leader's stamp fails the entry closed
+    /// and journals nothing, whatever the command (here a cancel, which names
+    /// no definition); a matching stamp, a legacy entry, and a stamp taken
+    /// before a later deployment all apply.
     #[tokio::test]
-    async fn the_apply_path_enforces_definition_pins() {
+    async fn the_apply_path_enforces_the_deployment_set_pin() {
+        let leader = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        leader
+            .with(|j| j.apply_command_at(deploy_command(), 1).map(|_| ()))
+            .await
+            .expect("leader deploy");
+        let (_, leader_pin) = pin_for_proposal(&leader, Command::cancel_instance(1)).await;
+        shutdown_engine(leader).await;
+
+        // Lagging replica: it lacks the leader's deployment.
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
         let sm = Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
-
-        // Lagging replica: the leader pinned a definition this one lacks.
-        let mut create = Command::create_instance("p");
-        if let Command::CreateInstance {
-            process_definition_key,
-            ..
-        } = &mut create
-        {
-            *process_definition_key = Some(987_654);
-        }
-        let r = apply_entry(&sm, 1, vec![pinned(create, 1, vec![987_654])]).await;
-        assert!(r.is_err(), "a missing pinned definition must fail closed");
-        let migrate = Command::MigrateInstance {
-            instance_key: 1,
-            target_process_definition_key: 987_654,
-            mapping_instructions: Vec::new(),
-        };
-        let r = apply_entry(&sm, 1, vec![pinned(migrate, 1, vec![987_654])]).await;
-        assert!(
-            r.is_err(),
-            "a missing pinned migration target must fail closed"
-        );
+        let mut item = ReplicatedCommand::new(Command::cancel_instance(1), 1);
+        item.pin_deployment_set(leader_pin);
+        let r = apply_entry(&sm, 1, vec![item.clone()]).await;
+        assert!(r.is_err(), "a differing deployment set must fail closed");
         assert!(sm.inner.lock().expect("meta").last_applied.is_none());
+
         drop(sm);
         shutdown_engine(engine).await;
 
-        // A healthy replica. The definition is held, but the leader's create
-        // was unresolved when it was pinned, so this replica records
-        // ProcessNotFound regardless.
+        // A replica holding the same set applies the same entries (a real
+        // lagging replica gets here by rebuilding).
         let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
         let sm = Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
         apply_entry(&sm, 1, vec![ReplicatedCommand::new(deploy_command(), 1)])
             .await
-            .expect("deploy applies");
-        let out = apply_entry(
-            &sm,
-            2,
-            vec![pinned(Command::create_instance("p"), 2, Vec::new())],
-        )
-        .await
-        .expect("an unresolved create is a deterministic rejection");
-        let item = &out[0].items[0];
-        assert!(item.events.is_empty());
-        assert_eq!(
-            item.error,
-            Some(engine_error_status(
-                &nanobpmn_engine_core::EngineError::ProcessNotFound {
-                    process_id: "p".into(),
-                }
-            ))
-        );
-        assert!(engine.with(|j| j.state().instances.is_empty()).await);
-
-        // A held pin applies.
-        let key = engine
-            .with(|j| j.state().processes.get("p").map(|p| p.key))
+            .expect("legacy deploy applies");
+        let (create, pin) = pin_for_proposal(&engine, Command::create_instance("p")).await;
+        assert_eq!(pin, leader_pin);
+        let mut create = ReplicatedCommand::new(create, 2);
+        create.pin_deployment_set(pin);
+        let out = apply_entry(&sm, 2, vec![create])
             .await
-            .expect("deployed");
-        let mut create = Command::create_instance("p");
-        let pins = engine
-            .with(move |j| {
-                let pins = j.engine().pin_deployed_definitions(&mut create);
-                (create, pins)
-            })
-            .await;
-        assert_eq!(pins.1, Some(vec![key]));
-        let out = apply_entry(&sm, 3, vec![pinned(pins.0, 3, vec![key])])
-            .await
-            .expect("pinned create applies");
+            .expect("matching pin applies");
         assert!(out[0].items[0].error.is_none());
         assert_eq!(engine.with(|j| j.state().instances.len()).await, 1);
+        let out = apply_entry(&sm, 3, vec![item])
+            .await
+            .expect("pinned cancel applies");
+        assert_eq!(out[0].items.len(), 1);
         drop(sm);
         shutdown_engine(engine).await;
     }

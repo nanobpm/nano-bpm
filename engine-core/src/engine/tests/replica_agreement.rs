@@ -475,7 +475,7 @@ fn deploy_version(engine: &mut Engine, id: &str, job_type: &str) -> (Vec<Event>,
     (events, key)
 }
 
-fn pinned_create_key(command: &Command) -> Option<Key> {
+fn bound_create_key(command: &Command) -> Option<Key> {
     match command {
         Command::CreateInstance {
             process_definition_key,
@@ -485,142 +485,159 @@ fn pinned_create_key(command: &Command) -> Option<Key> {
     }
 }
 
+/// A parent that waits on job `work`, then calls process `c`.
+const PARENT_XML: &str = r#"
+  <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                    xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+    <bpmn:process id="parent">
+      <bpmn:startEvent id="s" />
+      <bpmn:serviceTask id="w">
+        <bpmn:extensionElements><zeebe:taskDefinition type="work" /></bpmn:extensionElements>
+      </bpmn:serviceTask>
+      <bpmn:callActivity id="call">
+        <bpmn:extensionElements><zeebe:calledElement processId="c" /></bpmn:extensionElements>
+      </bpmn:callActivity>
+      <bpmn:endEvent id="e" />
+      <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="w" />
+      <bpmn:sequenceFlow id="f2" sourceRef="w" targetRef="call" />
+      <bpmn:sequenceFlow id="f3" sourceRef="call" targetRef="e" />
+    </bpmn:process>
+  </bpmn:definitions>"#;
+
+fn deploy_xml(engine: &mut Engine, xml: &str) -> Vec<Event> {
+    let def = crate::bpmn::parse_bpmn(xml).unwrap().remove(0);
+    engine
+        .apply_command_at(Command::DeployProcess(def), T0)
+        .unwrap()
+}
+
 /// #2284 (deployment-history gap): a follower that missed deployment A but
-/// received the later deployment B holds a definition with a key at least as
-/// high as any the leader holds, yet still lacks A. The leader pins A's exact
-/// key, so the follower sees the pin is missing instead of comparing maxima.
+/// received the later deployment B holds a key at least as high as any the
+/// leader holds, yet its deployment set differs, so the leader's stamp does
+/// not match it.
 #[test]
-fn pinning_detects_a_gap_in_deployment_history() {
+fn the_set_pin_detects_a_gap_in_deployment_history() {
     let mut leader = Engine::new();
     let mut follower = Engine::new();
-    let (_a_events, a_key) = deploy_version(&mut leader, "a", "b");
+    let (a_events, a_key) = deploy_version(&mut leader, "a", "b");
     let (b_events, b_key) = deploy_version(&mut leader, "b", "b");
     follower.install_deployment(&b_events);
     assert!(b_key > a_key);
-
-    let mut create = Command::create_instance("a");
-    let pins = leader.pin_deployed_definitions(&mut create).unwrap();
-    assert_eq!(pins, vec![a_key]);
-    assert_eq!(pinned_create_key(&create), Some(a_key));
-    assert!(follower.state().process_by_key(a_key).is_none());
-    assert!(follower.state().process_by_key(b_key).is_some());
+    let stamp = leader.deployment_set_stamp();
+    assert_eq!(stamp.watermark, b_key);
+    assert!(leader.deployment_set_matches(stamp));
+    assert!(!follower.deployment_set_matches(stamp));
+    follower.install_deployment(&a_events);
+    assert!(follower.deployment_set_matches(stamp));
 }
 
-/// #2284 (unpinned create): a follower holding v1 but missing v2 would create
-/// an unpinned instance of v1 while the leader creates v2. Pinning rewrites
-/// the create to the leader's resolved v2 key, so the follower cannot silently
-/// pick v1, and the pinned create on the leader still yields v2.
+/// #2284 (unpinned create): binding rewrites an unpinned create to the
+/// leader's resolved version, so a replica that also holds a version deployed
+/// after stamping still creates the leader's version.
 #[test]
-fn pinning_rewrites_an_unpinned_create_to_the_leaders_version() {
-    let mut leader = Engine::new();
-    let mut follower = Engine::new();
-    let (v1_events, v1) = deploy_version(&mut leader, "p", "b");
-    follower.install_deployment(&v1_events);
-    let (_v2_events, v2) = deploy_version(&mut leader, "p", "b2");
-    assert_ne!(v1, v2);
-
-    let mut create = Command::create_instance("p");
-    assert!(Engine::requires_pinned_definition(&create));
-    assert_eq!(leader.pin_deployed_definitions(&mut create), Some(vec![v2]));
-    assert_eq!(pinned_create_key(&create), Some(v2));
-    assert!(follower.state().process_by_key(v2).is_none());
-    let instance = leader.apply_command_at(create, T0).unwrap();
-    assert!(instance.iter().any(|e| matches!(
-        e,
-        Event::ProcessInstanceCreated { process_definition_key, .. } if *process_definition_key == v2
-    )));
-}
-
-/// #2284 (race between stamping and apply): a deployment that reaches the
-/// leader after the create was pinned does not change what the create runs.
-/// A create the leader could not resolve pins nothing, and every replica
-/// records the same command-derived rejection, even if the leader holds the
-/// definition by the time the entry applies.
-#[test]
-fn pinning_is_immune_to_a_deployment_between_stamping_and_apply() {
+fn binding_rewrites_an_unpinned_create_to_the_leaders_version() {
     let mut leader = Engine::new();
     let (_e, v1) = deploy_version(&mut leader, "p", "b");
     let mut create = Command::create_instance("p");
-    assert_eq!(leader.pin_deployed_definitions(&mut create), Some(vec![v1]));
+    leader.bind_creation_target(&mut create);
+    assert_eq!(bound_create_key(&create), Some(v1));
+    let stamp = leader.deployment_set_stamp();
     let (_e2, v2) = deploy_version(&mut leader, "p", "b2");
     assert_ne!(v1, v2);
+    // A definition deployed after stamping is above the watermark.
+    assert!(leader.deployment_set_matches(stamp));
     let events = leader.apply_command_at(create, T0).unwrap();
     assert!(events.iter().any(|e| matches!(
         e,
         Event::ProcessInstanceCreated { process_definition_key, .. } if *process_definition_key == v1
     )));
-
+    // A create the leader cannot resolve is left unchanged.
     let mut unresolved = Command::create_instance("late");
-    assert_eq!(
-        leader.pin_deployed_definitions(&mut unresolved),
-        Some(Vec::new())
-    );
-    assert_eq!(pinned_create_key(&unresolved), None);
-    deploy_version(&mut leader, "late", "b");
-    assert!(matches!(
-        Engine::unresolved_definition_error(&unresolved),
-        EngineError::ProcessNotFound { ref process_id } if process_id == "late"
-    ));
+    leader.bind_creation_target(&mut unresolved);
+    assert_eq!(bound_create_key(&unresolved), None);
+    let mut cancel = Command::cancel_instance(1);
+    leader.bind_creation_target(&mut cancel);
+    assert_eq!(cancel, Command::cancel_instance(1));
 }
 
-/// #2284 (migration target): `MigrateInstance` pins its target definition,
-/// so a follower missing the target fails closed rather than recording
-/// `TargetProcessDefinitionNotFound`; an unresolved target derives exactly
-/// that rejection. Commands that resolve no definition pin nothing.
+/// #2284 (call-activity callee reached through job completion): both replicas
+/// hold the parent but only the leader holds the callee. The `CompleteJob`
+/// entry names no definition, yet completing the job activates the call
+/// activity. The set pin catches it: the follower does not match the leader's
+/// stamp, so it fails closed instead of recording a `CalledElementError`
+/// incident the leader never raised. Once it holds the callee, both replicas
+/// journal identical events.
 #[test]
-fn pinning_covers_migration_targets_and_skips_unrelated_commands() {
+fn the_set_pin_covers_a_callee_reached_through_job_completion() {
     let mut leader = Engine::new();
-    let (_e, target) = deploy_version(&mut leader, "p", "b");
-    let mut migrate = Command::MigrateInstance {
-        instance_key: 1,
-        target_process_definition_key: target,
-        mapping_instructions: Vec::new(),
-    };
-    assert_eq!(
-        leader.pin_deployed_definitions(&mut migrate),
-        Some(vec![target])
-    );
-    let mut missing = Command::MigrateInstance {
-        instance_key: 1,
-        target_process_definition_key: target + 1_000,
-        mapping_instructions: Vec::new(),
-    };
-    assert_eq!(
-        leader.pin_deployed_definitions(&mut missing),
-        Some(Vec::new())
-    );
-    assert!(matches!(
-        Engine::unresolved_definition_error(&missing),
-        EngineError::TargetProcessDefinitionNotFound { process_definition_key }
-            if process_definition_key == target + 1_000
-    ));
-    let mut cancel = Command::cancel_instance(1);
-    assert_eq!(leader.pin_deployed_definitions(&mut cancel), None);
-    assert!(!Engine::requires_pinned_definition(&cancel));
-    // The classifier is exactly "pinning returns Some" over every
-    // definition-resolving shape and a non-resolving one.
-    let mut samples = vec![
-        Command::create_instance("p"),
-        Command::EvaluateConditionalStartEvents {
-            variables: BTreeMap::new(),
-            process_definition_key: None,
-        },
-        Command::EvaluateConditionalStartEvents {
-            variables: BTreeMap::new(),
-            process_definition_key: Some(target),
-        },
-        Command::SetProcessDefinitionSuspension {
-            process_definition_key: target,
-            suspended: true,
-        },
-        Command::cancel_instance(1),
-    ];
-    for command in &mut samples {
-        let classified = Engine::resolves_deployed_definition(command);
-        assert_eq!(
-            classified,
-            leader.pin_deployed_definitions(command).is_some(),
-            "{command:?}"
+    let mut follower = Engine::new();
+    let parent_events = deploy_xml(&mut leader, PARENT_XML);
+    follower.install_deployment(&parent_events);
+    let (callee_events, _c) = deploy_version(&mut leader, "c", "callee");
+
+    let complete_stamp = leader.deployment_set_stamp();
+    assert!(!follower.deployment_set_matches(complete_stamp));
+
+    follower.install_deployment(&callee_events);
+    assert!(follower.deployment_set_matches(complete_stamp));
+    let mut leader_events = Vec::new();
+    let mut follower_events = Vec::new();
+    for (engine, out) in [
+        (&mut leader, &mut leader_events),
+        (&mut follower, &mut follower_events),
+    ] {
+        out.extend(
+            engine
+                .apply_command_at(Command::create_instance("parent"), T0)
+                .unwrap(),
+        );
+        out.extend(
+            engine
+                .apply_command_at(Command::activate_jobs("work", "w", 1, 60_000, T0), T0)
+                .unwrap(),
+        );
+        let job = engine.state().jobs.keys().next().copied().unwrap();
+        out.extend(
+            engine
+                .apply_command_at(Command::complete_job(job), T0)
+                .unwrap(),
         );
     }
+    assert_eq!(leader_events, follower_events);
+    assert!(leader_events.iter().any(
+        |e| matches!(e, Event::ProcessInstanceCreated { process_id, .. } if process_id == "c")
+    ));
+    assert!(!leader_events
+        .iter()
+        .any(|e| matches!(e, Event::IncidentRaised { .. })));
+}
+
+/// #2284 (migration target): both replicas hold target v1, only the leader
+/// holds v2. The migration's resolution would differ, and the set pin does not
+/// match on the follower.
+#[test]
+fn the_set_pin_covers_migration_against_unequal_histories() {
+    let mut leader = Engine::new();
+    let mut follower = Engine::new();
+    let (v1_events, v1) = deploy_version(&mut leader, "p", "b");
+    follower.install_deployment(&v1_events);
+    let (_v2_events, v2) = deploy_version(&mut leader, "p", "b2");
+    assert!(v2 > v1);
+    let stamp = leader.deployment_set_stamp();
+    assert_eq!(stamp.watermark, v2);
+    assert!(!follower.deployment_set_matches(stamp));
+}
+
+/// #2284 (routed start): a `DispatchStartInstance` resolves the latest
+/// deployed version locally. A follower missing that deployment does not match
+/// the leader's stamp, so it cannot start an older (or no) version.
+#[test]
+fn the_set_pin_covers_a_routed_start_on_a_lagging_replica() {
+    let mut leader = Engine::new();
+    let follower = Engine::new();
+    deploy_version(&mut leader, "p", "b");
+    let stamp = leader.deployment_set_stamp();
+    assert!(!follower.deployment_set_matches(stamp));
+    // An empty leader stamps an empty set, which every replica matches.
+    assert!(follower.deployment_set_matches(Engine::new().deployment_set_stamp()));
 }
