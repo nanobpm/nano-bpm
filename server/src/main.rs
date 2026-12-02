@@ -5369,10 +5369,14 @@ impl ServerImpl {
     ) -> Result<serde_json::Value, (u16, String)> {
         // Decompress (large payloads ride deflate+base64) before parsing the RPC
         // straight from JSON — no intermediate `serde_json::Value` DOM.
-        let rpc = crate::raft_net::decode_rpc_payload(rpc, zip)
+        // #1933: inflate + parse runs on the blocking pool for large payloads so
+        // the codec CPU never stalls the async workers other partitions'
+        // replication needs; the stage timings attribute deadline misses.
+        let decode_start = std::time::Instant::now();
+        let req = crate::raft_net::decode_request_offloaded(rpc.to_owned(), zip)
+            .await
             .map_err(|e| (400u16, format!("malformed raft rpc: {e}")))?;
-        let req: crate::raft_net::RaftRpcRequest =
-            serde_json::from_str(&rpc).map_err(|e| (400u16, format!("malformed raft rpc: {e}")))?;
+        crate::metrics::observe_raft_rpc_stage("follower", "decode", decode_start.elapsed());
         let part = self.raft.get(partition).ok_or_else(|| {
             (
                 404u16,
@@ -5389,9 +5393,11 @@ impl ServerImpl {
         for feature in inbound_requirements {
             self.peers.require_feature(feature).await;
         }
+        let dispatch_start = std::time::Instant::now();
         let resp = crate::raft_net::dispatch(&part.raft, req)
             .await
             .map_err(|e| (500u16, format!("raft dispatch failed: {e}")))?;
+        crate::metrics::observe_raft_rpc_stage("follower", "dispatch", dispatch_start.elapsed());
         if is_snapshot {
             let _required = self.required_cluster_features().await;
         }

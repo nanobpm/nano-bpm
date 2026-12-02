@@ -118,6 +118,61 @@ pub fn decode_rpc_payload(payload: &str, compressed: bool) -> Result<String, Str
     Ok(out)
 }
 
+impl RaftRpcRequest {
+    /// Stable metric label for this RPC's kind (#1933).
+    pub fn kind(&self) -> &'static str {
+        match self {
+            RaftRpcRequest::AppendEntries(_) => "append_entries",
+            RaftRpcRequest::Vote(_) => "vote",
+            RaftRpcRequest::InstallSnapshot(_) => "install_snapshot",
+        }
+    }
+
+    /// Whether this RPC's codec work is heavy enough to run off the async
+    /// workers (#1933): AppendEntries / InstallSnapshot carry journal payloads,
+    /// a Vote is a few bytes.
+    fn heavy_codec(&self) -> bool {
+        !matches!(self, RaftRpcRequest::Vote(_))
+    }
+}
+
+/// Serializes and (when large) compresses `req` for the wire. Heavy RPCs run
+/// on the blocking pool so the codec CPU never occupies an async worker that
+/// other partitions' replication tasks need (#1933); a Vote stays inline.
+pub async fn encode_request_offloaded(
+    req: RaftRpcRequest,
+) -> Result<(String, bool), TransportError> {
+    fn encode(req: &RaftRpcRequest) -> Result<(String, bool), TransportError> {
+        let json = serde_json::to_string(req).map_err(|e| TransportError(e.to_string()))?;
+        Ok(encode_rpc_payload(json))
+    }
+    if !req.heavy_codec() {
+        return encode(&req);
+    }
+    tokio::task::spawn_blocking(move || encode(&req))
+        .await
+        .map_err(|e| TransportError(format!("raft rpc encode task: {e}")))?
+}
+
+/// Inverse of [`encode_request_offloaded`] for the receiving side: inflates
+/// (iff `compressed`) and parses the RPC, on the blocking pool when the wire
+/// payload is large enough to be compressed-sized (#1933).
+pub async fn decode_request_offloaded(
+    payload: String,
+    compressed: bool,
+) -> Result<RaftRpcRequest, String> {
+    fn decode(payload: &str, compressed: bool) -> Result<RaftRpcRequest, String> {
+        let json = decode_rpc_payload(payload, compressed)?;
+        serde_json::from_str(&json).map_err(|e| e.to_string())
+    }
+    if !compressed && payload.len() < RAFT_RPC_COMPRESS_THRESHOLD {
+        return decode(&payload, compressed);
+    }
+    tokio::task::spawn_blocking(move || decode(&payload, compressed))
+        .await
+        .map_err(|e| format!("raft rpc decode task: {e}"))?
+}
+
 /// A transport failure — the peer could not be reached or did not answer. Raft
 /// treats this as retryable (it backs off and retries), so a transient peer
 /// outage degrades to slower commit, never lost data.
@@ -449,17 +504,27 @@ impl RaftTransport for PeerTransport {
             for feature in required_features_for(&req) {
                 self.peers.require_feature(feature).await;
             }
-            let json = serde_json::to_string(&req).map_err(|e| TransportError(e.to_string()))?;
-            let (rpc, compressed) = encode_rpc_payload(json);
+            // #1933: serializing + deflating a batched AppendEntries (up to
+            // `max_payload_entries` byte-bounded entries) is pure CPU that
+            // counts against the AppendEntries deadline. Run it off the async
+            // workers so it neither stalls the other partitions' replication
+            // tasks sharing the worker nor is itself delayed by them.
+            let kind = req.kind();
+            let encode_start = std::time::Instant::now();
+            let (rpc, compressed) = encode_request_offloaded(req).await?;
+            crate::metrics::observe_raft_rpc_stage("leader", "encode", encode_start.elapsed());
+            crate::metrics::observe_raft_rpc_wire_bytes(kind, rpc.len());
             let link = self
                 .peers
                 .raft_link(target as u32)
                 .await
                 .map_err(|e| TransportError(e.to_string()))?;
+            let rtt_start = std::time::Instant::now();
             let result = link
                 .raft_rpc(partition, rpc, compressed)
                 .await
                 .map_err(|e| TransportError(e.to_string()))?;
+            crate::metrics::observe_raft_rpc_stage("leader", "round_trip", rtt_start.elapsed());
             if result.status != 200 {
                 return Err(TransportError(format!(
                     "peer raft rpc returned status {} (partition {partition}, target {target})",
@@ -856,5 +921,102 @@ mod codec_tests {
         }
         progress.record(1, 512);
         assert_eq!(progress.bytes_sent(1), Some(512));
+    }
+
+    /// A large AppendEntries (the batched journal payload #1933 saw time out)
+    /// with `n` entries carrying a `bytes`-sized string variable each.
+    fn heavy_append_entries(n: u64, bytes: usize) -> RaftRpcRequest {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let entries = (1..=n)
+            .map(|i| Entry::<RaftConfig> {
+                log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), i),
+                payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![
+                    crate::raft::ReplicatedCommand {
+                        command: Command::UpdateClusterVariable {
+                            tenant_id: None,
+                            name: format!("v{i}"),
+                            value: nanobpmn_engine_core::Value::Str(
+                                (0..bytes)
+                                    .map(|j| char::from(b'a' + ((j * 7 + i as usize) % 26) as u8))
+                                    .collect(),
+                            ),
+                            metadata: Default::default(),
+                        },
+                        now: 0,
+                        operation_reference: None,
+                        terminal_deadlines: std::collections::BTreeMap::new(),
+                        remote_buffered_delivery: false,
+                        event_gateway_runtime: false,
+                        message_correlation_ack_v2: false,
+                    },
+                ])),
+            })
+            .collect();
+        RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+            vote: Vote::new_committed(1, 0),
+            prev_log_id: None,
+            entries,
+            leader_commit: None,
+        })
+    }
+
+    /// #1933 regression guard: the codec of a heavy Raft RPC must run OFF the
+    /// async worker. On a current-thread runtime a task spawned before the
+    /// encode can only run if the encode yields the worker; an inline
+    /// serialize+deflate completes in one poll without yielding, so the flag
+    /// would still be unset — the head-of-line stall that starves co-hosted
+    /// partitions' replication tasks under load.
+    #[tokio::test(flavor = "current_thread")]
+    async fn heavy_rpc_codec_yields_the_async_worker() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let req = heavy_append_entries(16, 256 * 1024);
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let other = tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
+        let (wire, compressed) = encode_request_offloaded(req).await.expect("encode");
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "heavy AppendEntries encode ran inline on the async worker"
+        );
+        other.await.expect("other task");
+        assert!(
+            compressed,
+            "a multi-MB AppendEntries is compressed for the wire"
+        );
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let flag = ran.clone();
+        let other = tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
+        let back = decode_request_offloaded(wire, compressed)
+            .await
+            .expect("decode");
+        assert!(
+            ran.load(Ordering::SeqCst),
+            "heavy AppendEntries decode ran inline on the async worker"
+        );
+        other.await.expect("other task");
+        assert_eq!(
+            serde_json::to_string(&back).expect("ser"),
+            serde_json::to_string(&heavy_append_entries(16, 256 * 1024)).expect("ser"),
+            "offloaded codec round-trips the RPC unchanged"
+        );
+    }
+
+    /// Small control RPCs keep the inline codec (no blocking-pool hop) and
+    /// still round-trip.
+    #[tokio::test(flavor = "current_thread")]
+    async fn vote_codec_round_trips_inline() {
+        let req = RaftRpcRequest::Vote(openraft::raft::VoteRequest::new(
+            openraft::Vote::new(2, 1),
+            None,
+        ));
+        assert_eq!(req.kind(), "vote");
+        let (wire, compressed) = encode_request_offloaded(req).await.expect("encode");
+        assert!(!compressed);
+        let back = decode_request_offloaded(wire, compressed)
+            .await
+            .expect("decode");
+        assert_eq!(back.kind(), "vote");
     }
 }

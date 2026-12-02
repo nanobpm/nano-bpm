@@ -119,6 +119,16 @@ struct Metrics {
     /// acquisition — this histogram surfaces that stall (tail inflates when a peer
     /// is down).
     peer_link_seconds: Histogram,
+    /// Per-stage latency of one Raft RPC over the peer transport (#1933), by
+    /// `side` (leader|follower) and `stage`: leader `encode` (serialize +
+    /// deflate) and `round_trip` (raft-lane send → reply), follower `decode`
+    /// (inflate + parse) and `dispatch` (openraft append/vote/install). Splits an
+    /// AppendEntries that hits its deadline into codec CPU, wire/queue time and
+    /// follower apply time, so a `timeout after 1s when AppendEntries` is
+    /// attributable instead of guessed.
+    raft_rpc_seconds: prometheus::HistogramVec,
+    /// Wire size (after optional compression) of an outbound Raft RPC, by kind.
+    raft_rpc_wire_bytes: prometheus::HistogramVec,
 
     /// Process instance creates, split by protocol (rest vs stream).
     creates_total: prometheus::IntCounterVec,
@@ -623,6 +633,30 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     )
     .expect("valid histogram");
 
+    let raft_rpc_seconds = prometheus::HistogramVec::new(
+        HistogramOpts::new(
+            "nanobpm_raft_rpc_seconds",
+            "Per-stage latency of a peer Raft RPC (#1933): side=leader stage=encode|round_trip, \
+             side=follower stage=decode|dispatch. Attributes AppendEntries deadline misses.",
+        )
+        .buckets(vec![
+            0.00005, 0.0001, 0.0005, 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5,
+            10.0,
+        ]),
+        &["side", "stage"],
+    )
+    .expect("valid histogram vec");
+    let raft_rpc_wire_bytes = prometheus::HistogramVec::new(
+        HistogramOpts::new(
+            "nanobpm_raft_rpc_wire_bytes",
+            "Wire size (after optional deflate+base64) of an outbound peer Raft RPC, by kind \
+             (append_entries|vote|install_snapshot) (#1933).",
+        )
+        .buckets(prometheus::exponential_buckets(256.0, 4.0, 12).expect("valid buckets")),
+        &["kind"],
+    )
+    .expect("valid histogram vec");
+
     let job_completions_total = IntCounterVec::new(
         Opts::new(
             "nanobpm_job_completions_total",
@@ -996,6 +1030,8 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(stream_frame_processing_seconds.clone())))
         .and(registry.register(Box::new(peer_connect_attempts_total.clone())))
         .and(registry.register(Box::new(peer_link_seconds.clone())))
+        .and(registry.register(Box::new(raft_rpc_seconds.clone())))
+        .and(registry.register(Box::new(raft_rpc_wire_bytes.clone())))
         .and(registry.register(Box::new(creates_total.clone())))
         .and(registry.register(Box::new(job_completions_total.clone())))
         .and(registry.register(Box::new(adhoc_events_total.clone())))
@@ -1074,6 +1110,8 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         stream_frame_processing_seconds,
         peer_connect_attempts_total,
         peer_link_seconds,
+        raft_rpc_seconds,
+        raft_rpc_wire_bytes,
         creates_total,
         job_completions_total,
         adhoc_events_total,
@@ -1850,6 +1888,24 @@ pub fn record_peer_link(elapsed: Duration) {
     METRICS.peer_link_seconds.observe(elapsed.as_secs_f64());
 }
 
+/// Records one stage of a peer Raft RPC (#1933). `side` is `leader` or
+/// `follower`; `stage` is `encode`/`round_trip` (leader) or `decode`/`dispatch`
+/// (follower).
+pub fn observe_raft_rpc_stage(side: &str, stage: &str, elapsed: Duration) {
+    METRICS
+        .raft_rpc_seconds
+        .with_label_values(&[side, stage])
+        .observe(elapsed.as_secs_f64());
+}
+
+/// Records the wire size of an outbound peer Raft RPC of `kind` (#1933).
+pub fn observe_raft_rpc_wire_bytes(kind: &str, bytes: usize) {
+    METRICS
+        .raft_rpc_wire_bytes
+        .with_label_values(&[kind])
+        .observe(bytes as f64);
+}
+
 /// Records a job completion (by protocol: "rest" or "stream").
 pub fn record_job_completion(protocol: &str) {
     METRICS
@@ -1994,6 +2050,25 @@ pub fn snapshot() -> MetricsSnapshot {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn raft_rpc_stage_and_wire_series_are_exposed() {
+        // #1933: the AppendEntries attribution series must reach the exposition.
+        observe_raft_rpc_stage("leader", "encode", Duration::from_millis(3));
+        observe_raft_rpc_stage("follower", "dispatch", Duration::from_millis(7));
+        observe_raft_rpc_wire_bytes("append_entries", 4096);
+        let out = gather();
+        for needle in [
+            "nanobpm_raft_rpc_seconds_count{side=\"leader\",stage=\"encode\"}",
+            "nanobpm_raft_rpc_seconds_count{side=\"follower\",stage=\"dispatch\"}",
+            "nanobpm_raft_rpc_wire_bytes_count{kind=\"append_entries\"}",
+        ] {
+            assert!(
+                out.contains(needle),
+                "{needle} missing from exposition:\n{out}"
+            );
+        }
+    }
 
     #[test]
     fn raft_snapshot_file_bytes_is_labelled_per_partition_and_node() {
