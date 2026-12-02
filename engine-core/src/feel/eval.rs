@@ -532,11 +532,12 @@ fn eval_index(obj: &Node, idx: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelErro
     // A boolean filter, evaluated per element.
     let mut out = Vec::new();
     for item in list {
-        // The filter frame copies the item (and its entries): charge it.
-        ctx.budget.charge_copy(&item)?;
+        // The filter frame copies the item as `item`; a context item also has
+        // its entries copied into the frame, which is a second copy to charge.
         ctx.budget.charge_copy(&item)?;
         let mut frame = BTreeMap::new();
         if let FeelVal::Context(entries) = &item {
+            ctx.budget.charge_copy(&item)?;
             for (k, v) in entries {
                 frame.insert(k.clone(), v.clone());
             }
