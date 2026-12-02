@@ -3,11 +3,12 @@
 #
 #   verify-cached-tools.sh <manifest> <scope> <path>...
 #
-# Exits 0 only when every regular file under each existing <path> has a
-# sha256 listed for <scope> in <manifest> under the same file name (symlinks
-# are rejected outright). Missing paths are fine (nothing restored, nothing to
-# run). On any mismatch it removes ALL given paths and exits 1, so the caller
-# reinstalls from upstream instead of running an unverified executable.
+# Exits 0 only when every <path> exists and every regular file under it has a
+# sha256 listed for <scope> in <manifest> under the same file name. It fails
+# CLOSED: a missing path, a missing/unreadable manifest, a symlink or other
+# non-regular file, an unpinned digest, or ANY error (find, hashing, awk) makes
+# it remove ALL given paths and exit non-zero, so the caller reinstalls from
+# upstream instead of running an unverified executable.
 set -euo pipefail
 
 if [ "$#" -lt 3 ]; then
@@ -17,6 +18,24 @@ fi
 manifest=$1
 scope=$2
 shift 2
+
+listing=$(mktemp)
+# Any non-zero exit (explicit or via `set -e`) discards every given path.
+cleanup() {
+  rc=$?
+  rm -f -- "$listing"
+  if [ "$rc" -ne 0 ]; then
+    for p in "$@"; do { [ -L "$p" ] || chmod -R u+rwx -- "$p" 2>/dev/null; } || true; rm -rf -- "$p" || true; done
+    echo "cached-tool verify: discarded unverified cache for $scope; reinstalling from upstream" >&2
+  fi
+  exit "$rc"
+}
+# shellcheck disable=SC2064 # expand the path list now
+trap "cleanup $(printf '%q ' "$@")" EXIT
+
+fail() { echo "::warning::cached-tool verify: $*" >&2; exit 1; }
+
+[ -f "$manifest" ] && [ -r "$manifest" ] || fail "manifest $manifest is missing or unreadable"
 
 sha256() {
   if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | cut -d' ' -f1
@@ -28,26 +47,16 @@ allowed() { # <digest> <basename>
     '$1 !~ /^#/ && NF == 3 && $1 == s && $2 == d && $3 == n { found = 1 } END { exit !found }' "$manifest"
 }
 
-bad=0
 for p in "$@"; do
-  [ -e "$p" ] || [ -L "$p" ] || continue
+  [ -e "$p" ] || [ -L "$p" ] || fail "$p is missing"
+  # Not a process substitution: find's exit status must be checked.
+  find "$p" \( -type f -o -type l \) -print0 > "$listing" || fail "cannot list $p"
+  [ -s "$listing" ] || fail "$p contains no files"
   while IFS= read -r -d '' f; do
-    if [ -L "$f" ] || [ ! -f "$f" ]; then
-      echo "::warning::cached-tool verify: $f is not a regular file" >&2
-      bad=1
-      continue
-    fi
+    if [ -L "$f" ] || [ ! -f "$f" ]; then fail "$f is not a regular file"; fi
     d=$(sha256 "$f")
-    if ! allowed "$d" "$(basename "$f")"; then
-      echo "::warning::cached-tool verify: $f sha256 $d is not pinned for $scope" >&2
-      bad=1
-    fi
-  done < <(find "$p" \( -type f -o -type l \) -print0)
+    [ "${#d}" -eq 64 ] || fail "cannot hash $f"
+    allowed "$d" "$(basename "$f")" || fail "$f sha256 $d is not pinned for $scope"
+  done < "$listing"
 done
-
-if [ "$bad" -ne 0 ]; then
-  for p in "$@"; do rm -rf -- "$p"; done
-  echo "cached-tool verify: discarded unverified cache for $scope; reinstalling from upstream" >&2
-  exit 1
-fi
 echo "cached-tool verify: $scope OK"

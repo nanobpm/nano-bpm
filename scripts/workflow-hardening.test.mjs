@@ -10,7 +10,7 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -570,28 +570,54 @@ test('every cargo-tool pinned in a release workflow has a digest for each runner
   assert.ok(digests.includes(`cargo-tool:${m[1]}@${m[2]}:Linux-X64 `), `no pinned digest for ${m[1]}@${m[2]}`);
 });
 
-function runVerifier(files) {
+function runVerifier(files, { manifest = true, chmodSub = false } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'verify-cached-tools-'));
   try {
     const tools = join(dir, 'tools');
     mkdirSync(join(tools, 'sub'), { recursive: true });
     for (const [name, body] of Object.entries(files)) writeFileSync(join(tools, name), body);
     const ok = createHash('sha256').update('good').digest('hex');
-    writeFileSync(join(dir, 'm.txt'), `# c\nscope ${ok} tool\nother ${createHash('sha256').update('evil').digest('hex')} tool\n`);
+    if (manifest) writeFileSync(join(dir, 'm.txt'), `# c\nscope ${ok} tool\nother ${createHash('sha256').update('evil').digest('hex')} tool\n`);
+    if (chmodSub) chmodSync(join(tools, 'sub'), 0o000);
     const r = spawnSync('bash', [verifier, join(dir, 'm.txt'), 'scope', tools], { encoding: 'utf8' });
     return { status: r.status, kept: existsSync(tools) };
   } finally {
+    if (chmodSub && existsSync(join(dir, 'tools', 'sub'))) chmodSync(join(dir, 'tools', 'sub'), 0o755);
     rmSync(dir, { recursive: true, force: true });
   }
 }
 
 test('verify-cached-tools accepts only pinned digests and wipes anything else', () => {
   assert.deepEqual(runVerifier({ tool: 'good' }), { status: 0, kept: true });
-  assert.deepEqual(runVerifier({}), { status: 0, kept: true });
+  // fail closed: nothing restored means nothing verified -> reinstall
+  assert.deepEqual(runVerifier({}), { status: 1, kept: false });
+  // fail closed: missing manifest
+  assert.deepEqual(runVerifier({ tool: 'good' }, { manifest: false }), { status: 1, kept: false });
   // tampered binary
   assert.deepEqual(runVerifier({ tool: 'evil' }), { status: 1, kept: false });
   // pinned digest, but only for a different scope
   assert.deepEqual(runVerifier({ 'sub/tool': 'evil' }), { status: 1, kept: false });
   // pinned digest under a different file name
   assert.deepEqual(runVerifier({ tool: 'good', other: 'good' }), { status: 1, kept: false });
+});
+
+test('verify-cached-tools fails closed on a missing path and on find errors', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'verify-cached-tools-'));
+  try {
+    const ok = createHash('sha256').update('good').digest('hex');
+    writeFileSync(join(dir, 'm.txt'), `scope ${ok} tool\n`);
+    const r = spawnSync('bash', [verifier, join(dir, 'm.txt'), 'scope', join(dir, 'absent')], { encoding: 'utf8' });
+    assert.equal(r.status, 1);
+    const ln = join(dir, 'link');
+    symlinkSync(join(dir, 'm.txt'), ln);
+    const s = spawnSync('bash', [verifier, join(dir, 'm.txt'), 'scope', ln], { encoding: 'utf8' });
+    assert.equal(s.status, 1);
+    assert.ok(!existsSync(ln));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+  if (process.getuid && process.getuid() !== 0) {
+    // unreadable subdir -> find exits non-zero -> must not pass
+    assert.deepEqual(runVerifier({ tool: 'good' }, { chmodSub: true }), { status: 1, kept: false });
+  }
 });
