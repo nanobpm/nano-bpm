@@ -42,8 +42,8 @@ jobs:
       matrix:
         workspace: [engine-core, read-model, processos, engine-wasm, server]
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@92e73e19cbfb3981e63ef478a16f95f415e634d3 # 1.99.0
       - uses: ./.github/actions/cargo-tool
         with:
           tool: cargo-deny
@@ -53,12 +53,12 @@ jobs:
       # REAL generated manifests: parse-only stubs would prune their
       # dependencies from the resolved graph and hide their advisories.
       - if: matrix.workspace == 'server' || matrix.workspace == 'engine-wasm'
-        uses: actions/setup-java@v5
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '17'
       - if: matrix.workspace == 'server' || matrix.workspace == 'engine-wasm'
-        uses: astral-sh/setup-uv@v7
+        uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
       - if: matrix.workspace == 'server' || matrix.workspace == 'engine-wasm'
         name: Restore the cached openapi-generator JAR (#1684)
         uses: ./.github/actions/openapi-generator-cache
@@ -86,8 +86,8 @@ jobs:
         # tooling is excluded by --omit=dev.
         package: [console, clients/node-stream]
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: npm audit (runtime deps, high+)
@@ -98,6 +98,6 @@ jobs:
     name: vendored openraft == crates.io + patch
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Verify third_party/openraft-0.9.24
         run: ./scripts/check-vendored-openraft.sh
