@@ -134,8 +134,7 @@ impl DirArchive {
         }
         let member = gz.finish()?;
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        file.write_all(&member)?;
-        file.sync_all()?;
+        append_or_rollback(&mut file, &member, write_and_sync)?;
         if created {
             sync_dir(&self.dir)?;
         }
@@ -157,12 +156,38 @@ impl DirArchive {
             .create(true)
             .append(true)
             .open(&manifest)?;
-        mf.write_all(format!("{entry}\n").as_bytes())?;
-        mf.sync_all()?;
+        append_or_rollback(&mut mf, format!("{entry}\n").as_bytes(), write_and_sync)?;
         if manifest_created {
             sync_dir(&self.dir)?;
         }
         Ok(())
+    }
+}
+
+fn write_and_sync(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Appends `bytes` via `write`, and on any error truncates the file back to
+/// its prior length (best effort) so a partial write (ENOSPC, EIO, a dropped
+/// mount) never leaves a torn gzip member or manifest line in front of every
+/// later, successful append. Callers retry the same batch, so the archive
+/// stays decodable end to end.
+fn append_or_rollback(
+    file: &mut File,
+    bytes: &[u8],
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let prev_len = file.metadata()?.len();
+    match write(file, bytes) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if file.set_len(prev_len).is_ok() {
+                let _ = file.sync_all();
+            }
+            Err(e)
+        }
     }
 }
 
@@ -296,5 +321,38 @@ mod tests {
         let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()], 0).is_err());
+    }
+
+    #[test]
+    fn partial_write_is_rolled_back_so_later_members_stay_decodable() {
+        let dir = tmp("partial");
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        let t = 1_795_262_400_000;
+        a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
+        let seg = dir.join("history-p0-20261121-0000.ndjson.gz");
+        let manifest = dir.join("manifest-p0.ndjson");
+        // A torn write into the segment and into the manifest: half the
+        // bytes land, then the device errors.
+        for path in [&seg, &manifest] {
+            let mut f = OpenOptions::new().append(true).open(path).unwrap();
+            let before = f.metadata().unwrap().len();
+            let err = append_or_rollback(&mut f, b"0123456789", |f, b| {
+                f.write_all(&b[..5])?;
+                Err(io::Error::other("ENOSPC"))
+            });
+            assert!(err.is_err());
+            assert_eq!(f.metadata().unwrap().len(), before);
+        }
+        // The retry succeeds and the whole segment and manifest still decode.
+        a.append(&[r#"{"instanceKey":2}"#.to_string()], t).unwrap();
+        let keys: Vec<u64> = gunzip_all(&seg)
+            .lines()
+            .map(|l| instance_key_of(l).unwrap())
+            .collect();
+        assert_eq!(keys, vec![1, 2]);
+        for l in std::fs::read_to_string(&manifest).unwrap().lines() {
+            serde_json::from_str::<serde_json::Value>(l).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
