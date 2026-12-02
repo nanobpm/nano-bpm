@@ -2067,29 +2067,52 @@ pub fn await_pending_opens_budget(deadline: Duration) -> Duration {
 /// that keeps the long timeout is an `await_completion` create, which legitimately
 /// blocks until the instance finishes.
 pub fn fast_forward_timeout() -> Duration {
-    let ms = std::env::var("NANOBPMN_WRITE_FORWARD_TIMEOUT_MS")
-        .ok()
+    parse_forward_timeout(
+        std::env::var("NANOBPMN_WRITE_FORWARD_TIMEOUT_MS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+/// Default for [`fast_forward_timeout`] (`NANOBPMN_WRITE_FORWARD_TIMEOUT_MS`).
+pub const DEFAULT_WRITE_FORWARD_TIMEOUT_MS: u64 = 2500;
+
+/// Pure parse of the fast-forward timeout override: unset, unparseable or zero
+/// falls back to [`DEFAULT_WRITE_FORWARD_TIMEOUT_MS`].
+pub fn parse_forward_timeout(raw: Option<&str>) -> Duration {
+    let ms = raw
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(2500);
+        .unwrap_or(DEFAULT_WRITE_FORWARD_TIMEOUT_MS);
     Duration::from_millis(ms)
 }
 
 #[cfg(test)]
 mod fast_forward_timeout_tests {
-    /// #2094: job complete/fail/throw forwards are bounded by this 2.5 s default,
-    /// NOT the 30 s `NANOBPMN_PEER_TIMEOUT_MS`. Pins the documented default the
-    /// timeout-chain analysis in `docs/peer-forward-timeouts.md` relies on.
+    use std::time::Duration;
+
+    use super::{DEFAULT_WRITE_FORWARD_TIMEOUT_MS, parse_forward_timeout};
+    use crate::raft::DEFAULT_APPEND_ENTRIES_TIMEOUT_MS;
+
+    /// #2094: job complete/fail/throw forwards are bounded by this default, NOT the
+    /// 30 s `NANOBPMN_PEER_TIMEOUT_MS`; it must stay above the AppendEntries RPC
+    /// timeout so one aborted replication round does not by itself fail a forward.
     #[test]
-    fn default_is_2500ms_and_exceeds_append_entries_timeout() {
-        if std::env::var_os("NANOBPMN_WRITE_FORWARD_TIMEOUT_MS").is_some() {
-            return;
-        }
-        let t = super::fast_forward_timeout();
-        assert_eq!(t.as_millis(), 2500);
-        // Must stay above the 1 s AppendEntries RPC timeout so one aborted
-        // replication round does not by itself fail a forward.
-        assert!(t.as_millis() > 1000);
+    fn default_exceeds_append_entries_timeout() {
+        const _: () = assert!(DEFAULT_WRITE_FORWARD_TIMEOUT_MS > DEFAULT_APPEND_ENTRIES_TIMEOUT_MS);
+        let d = Duration::from_millis(DEFAULT_WRITE_FORWARD_TIMEOUT_MS);
+        assert_eq!(parse_forward_timeout(None), d);
+    }
+
+    #[test]
+    fn invalid_or_zero_falls_back_and_valid_overrides() {
+        let d = Duration::from_millis(DEFAULT_WRITE_FORWARD_TIMEOUT_MS);
+        assert_eq!(parse_forward_timeout(Some("0")), d);
+        assert_eq!(parse_forward_timeout(Some("abc")), d);
+        assert_eq!(
+            parse_forward_timeout(Some("4000")),
+            Duration::from_millis(4000)
+        );
     }
 }
 
