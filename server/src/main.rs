@@ -24372,15 +24372,17 @@ impl ServerImpl {
             // This builder inserted the actor (above), so it is the only one
             // that may unregister it — and only while it is still the
             // registered actor, so the next attempt builds (and seeds) a fresh
-            // one. Retire the epoch consumers bound to while it was gated, so
-            // none of them ever applies against the un-seeded actor.
+            // one. Poison its lifecycle permanently, so no consumer that
+            // resolved the handle while it was gated ever applies against the
+            // un-seeded actor — whether it binds its epoch before or after
+            // this point (an epoch bump alone admits a late binder).
             {
                 let mut map = self.raft_replicas.lock().unwrap_or_else(|e| e.into_inner());
                 if map.get(&p).is_some_and(|h| h.same_lifecycle(&handle)) {
                     map.remove(&p);
                 }
             }
-            handle.retire_epoch_held(&init_guard);
+            handle.poison_held(&init_guard);
             drop(init_guard);
             return None;
         };
@@ -55765,6 +55767,15 @@ mod clustered_startup_tests {
             node0.engine_handle_for(1).is_none(),
             "the failed actor is unregistered"
         );
+        // A consumer that resolved the handle while it was gated but binds its
+        // epoch only AFTER the failure (e.g. bootstrap waiting on a rebuild's
+        // partition lock) must be refused too — an epoch bump alone admits it.
+        let late_epoch = published.lifecycle_epoch();
+        assert!(
+            published.lifecycle_enter(late_epoch).await.is_none(),
+            "a consumer binding after a failed re-seed must be refused"
+        );
+        assert!(published.is_poisoned());
     }
 
     /// Regression: the recovery supervisor must NOT promote a partition that has

@@ -291,6 +291,11 @@ impl Mailbox {
 pub struct EngineLifecycle {
     lock: Arc<tokio::sync::RwLock<()>>,
     epoch: AtomicU64,
+    /// Set (never cleared) when the actor's initialization failed (#2275
+    /// review): every [`DeepthiHandle::lifecycle_enter`] is refused from then
+    /// on, whatever epoch the member bound — including one that read the epoch
+    /// AFTER the failure, which an epoch bump alone cannot reject.
+    poisoned: std::sync::atomic::AtomicBool,
     /// Serializes snapshot PUBLICATION with snapshot reaping across the local
     /// build path and the follower install path (#1488 review): both paths
     /// publish (the durable `current-snapshot.json` pointer + the
@@ -678,7 +683,7 @@ impl DeepthiHandle {
     /// lock, so it cannot change while the returned guard is held.
     pub async fn lifecycle_enter(&self, epoch: u64) -> Option<LifecycleShared> {
         let guard = Arc::clone(&self.mb.lifecycle.lock).read_owned().await;
-        (self.lifecycle_epoch() == epoch).then_some(guard)
+        (!self.is_poisoned() && self.lifecycle_epoch() == epoch).then_some(guard)
     }
 
     /// Enters the lifecycle lock SHARED for epoch-agnostic engine work
@@ -697,20 +702,29 @@ impl DeepthiHandle {
         guard
     }
 
-    /// Retires the current epoch again while `held` — THIS engine's exclusive
-    /// lifecycle guard — is still held, so every member bound to the epoch
-    /// `held` opened is refused once the guard drops (none can enter before
-    /// the bump). Returns `false`, changing nothing, when `held` guards a
-    /// different engine's lifecycle.
-    pub fn retire_epoch_held(&self, held: &LifecycleExclusive) -> bool {
+    /// Permanently poisons this engine's lifecycle while `held` — THIS
+    /// engine's exclusive lifecycle guard — is still held (#2275 review): no
+    /// member, whether bound before or after this call, is ever admitted by
+    /// [`lifecycle_enter`](Self::lifecycle_enter) again. Used when the actor's
+    /// initialization failed, so a consumer that resolved the handle while it
+    /// was gated can never apply against the un-initialized actor. Also
+    /// retires the current epoch. Returns `false`, changing nothing, when
+    /// `held` guards a different engine's lifecycle.
+    pub fn poison_held(&self, held: &LifecycleExclusive) -> bool {
         if !Arc::ptr_eq(
             tokio::sync::OwnedRwLockWriteGuard::rwlock(held),
             &self.mb.lifecycle.lock,
         ) {
             return false;
         }
+        self.mb.lifecycle.poisoned.store(true, Ordering::SeqCst);
         self.mb.lifecycle.epoch.fetch_add(1, Ordering::SeqCst);
         true
+    }
+
+    /// Whether [`poison_held`](Self::poison_held) poisoned this lifecycle.
+    pub fn is_poisoned(&self) -> bool {
+        self.mb.lifecycle.poisoned.load(Ordering::SeqCst)
     }
 
     /// Acquires the engine's snapshot publication lock (#1488 review). A
@@ -760,6 +774,39 @@ mod tests {
 
     use super::*;
     use crate::journal::Journal;
+
+    /// #2275 review: a poisoned lifecycle refuses members bound BEFORE and
+    /// AFTER the poisoning; a foreign guard poisons nothing.
+    #[test]
+    fn poisoned_lifecycle_refuses_early_and_late_binders() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        rt.block_on(poisoned_lifecycle_refuses_early_and_late_binders_body());
+    }
+
+    async fn poisoned_lifecycle_refuses_early_and_late_binders_body() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(1), 1, None);
+        let other = DeepthiHandle::spawn(Journal::in_memory_partition(2), 2, None);
+        let foreign = other.lifecycle_exclusive().await;
+        assert!(!h.poison_held(&foreign));
+        drop(foreign);
+        assert!(!h.is_poisoned());
+        let guard = h.lifecycle_exclusive().await;
+        let early = h.lifecycle_epoch();
+        assert!(h.poison_held(&guard));
+        drop(guard);
+        assert!(h.lifecycle_enter(early).await.is_none());
+        let late = h.lifecycle_epoch();
+        assert!(h.lifecycle_enter(late).await.is_none());
+        assert!(
+            other
+                .lifecycle_enter(other.lifecycle_epoch())
+                .await
+                .is_some()
+        );
+    }
 
     fn wait_until(mut cond: impl FnMut() -> bool) {
         for _ in 0..300 {
