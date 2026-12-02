@@ -1599,3 +1599,24 @@ test('an anonymous-class field shadowing a @Parameter field yields no parameter 
     assert.deepEqual(miKinds(mine[0]), ['sequential']);
   }
 });
+
+test('a local declared in an anonymous-class method shadows that class\'s field (#2305 review)', () => {
+  const [c] = parseFile(`class T { void outer() { new Runnable() {
+    final Consumer<MultiInstanceLoopCharacteristicsBuilder> MI = m -> m.parallel();
+    public void run() {
+      final var MI = (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential();
+      Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(MI)).endEvent().done(); } }; } }`);
+  assert.notDeepEqual(miKinds(c), ['parallel'], JSON.stringify(c));
+});
+
+test('a sibling method parameter in an anonymous class is not a field and hides nothing (#2305 review)', () => {
+  const run = 'public void run() { Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done(); } void helper(String miBuilder, int n) {}';
+  const chains = parseFile(`class T {${SHADOW_HDR}
+    void outer() { new Runnable() { ${run} }; } }`);
+  const mine = chains.filter((c) => c.end > chains[0].end);
+  assert.deepEqual(mine.map((c) => miKinds(c)).sort(), [['parallel'], ['sequential']], JSON.stringify(mine));
+  const [o] = parseFile(`class T { void outer() {
+    final Consumer<MultiInstanceLoopCharacteristicsBuilder> MI = m -> m.parallel();
+    new Runnable() { ${run.replace('(miBuilder))', '(MI))').replace('String miBuilder', 'String MI')} }; } }`);
+  assert.deepEqual(miKinds(o), ['parallel'], JSON.stringify(o));
+});

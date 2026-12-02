@@ -1428,7 +1428,17 @@ function resolvesToField(code, pos, f) {
   for (const m of enclosingMethods(code, pos)) if (m.params.includes(f)) return false;
   const outer = enclosingMethod(code, pos);
   if (!outer) return true;
-  const scope = code.slice(outer.outerIndex, pos);
+  return !shadowedByLocal(code, outer.outerIndex, pos, f);
+}
+
+/**
+ * Whether a local (any form) or lambda parameter named `f` declared in
+ * `code[from, pos)` is still in scope at `pos`. Fields of local/anonymous
+ * classes in that range are not locals (#2305 review).
+ */
+function shadowedByLocal(code, from, pos, f) {
+  const n = esc(f);
+  const scope = code.slice(from, pos);
   const local = new RegExp(`(?:\\bvar|(?<!\\b(?:return|throw|else|case|new|yield))[A-Za-z0-9_$>\\]])\\s+${n}\\s*[=;:]`, 'g');
   const lambda = new RegExp(`(?:(?<![A-Za-z0-9_$.])${n}\\s*->|\\([^()]*(?<![A-Za-z0-9_$.])${n}\\s*\\)\\s*->)`, 'g');
   // A binding shadows only while its lexical scope is still open at `pos`:
@@ -1436,13 +1446,13 @@ function resolvesToField(code, pos, f) {
   for (const re of [local, lambda]) {
     let d;
     while ((d = re.exec(scope))) {
-      const start = outer.outerIndex + d.index + d[0].length;
+      const start = from + d.index + d[0].length;
       // A field of a local/anonymous class is not a method local (#2305 review).
-      if (re === local && inClassBody(code, outer.outerIndex + d.index)) continue;
-      if (scopeOpen(code, start, pos, re === lambda)) return false;
+      if (re === local && inClassBody(code, from + d.index)) continue;
+      if (scopeOpen(code, start, pos, re === lambda)) return true;
     }
   }
-  return true;
+  return false;
 }
 
 /**
@@ -1451,7 +1461,10 @@ function resolvesToField(code, pos, f) {
  * shadows it (#2305 review).
  */
 function resolvesToFieldOf(code, pos, f, inner) {
-  return !enclosingMethods(code, pos).some((m) => m.index > inner && m.params.includes(f));
+  if (enclosingMethods(code, pos).some((m) => m.index > inner && m.params.includes(f))) return false;
+  // A local or lambda parameter declared inside that class (in one of its
+  // methods) before `pos` shadows the field too, whatever its initializer.
+  return !shadowedByLocal(code, inner + 1, pos, f);
 }
 
 /**
@@ -1655,6 +1668,9 @@ function nestedClassFieldBrace(code, pos, f) {
           let d;
           decl.lastIndex = 0;
           while ((d = decl.exec(body))) {
+            // A method parameter (`void h(String f, int n)`) sits inside
+            // parens; only a paren-depth-0 declaration is a field.
+            if (parenDepth(body, d.index) !== 0) continue;
             if (classBodyBrace(code, i + 1 + d.index + 1) === i) return i;
           }
         }
@@ -1662,6 +1678,16 @@ function nestedClassFieldBrace(code, pos, f) {
     }
   }
   return -1;
+}
+
+/** Unclosed `(` count in `s[0, end)`. */
+function parenDepth(s, end) {
+  let p = 0;
+  for (let k = 0; k < end; k++) {
+    if (s[k] === '(') p++;
+    else if (s[k] === ')' && p > 0) p--;
+  }
+  return p;
 }
 
 function paramNames(list) {
