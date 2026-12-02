@@ -727,6 +727,14 @@ impl Engine {
         element_vars: Arc<BTreeMap<String, Value>>,
         scope_pre_registered: bool,
     ) -> (Vec<Event>, Vec<Step>) {
+        // The drain loop spent this instance's activation budget (#2301): park
+        // the activation before it does anything; resolution re-runs it.
+        if self.budget_parked_instance == Some(instance_key) {
+            return (
+                vec![self.step_budget_incident(instance_key, element_instance_key, element_id)],
+                Vec::new(),
+            );
+        }
         // Input mappings (zeebe:input): evaluate against the variables visible to
         // the activating element and create the mapped values LOCAL to the
         // element's own scope (Zeebe semantics) — visible to the element's job or

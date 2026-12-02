@@ -53,6 +53,7 @@ mod publication_decision;
 mod resolve;
 mod setup;
 mod start_message_guard;
+mod step_budget;
 mod step_guard;
 pub(crate) mod stranded_completion;
 mod stranded_repair;
@@ -88,6 +89,7 @@ pub use limits::{
 pub use memory::EngineSnapshot;
 pub use memory::SNAPSHOT_FORMAT_VERSION;
 use resolve::rearm_repetitions;
+pub use step_budget::MAX_ACTIVATIONS_PER_COMMAND;
 pub(crate) use timers_catch::{event_gateway_race_index, is_intermediate_catch};
 
 /// Whether the fixpoint loop should keep draining after a processed step, or pause
@@ -351,6 +353,16 @@ pub struct Engine {
     /// capability. Drives the one-time [`Event::EventGatewayRuntimeActivated`]
     /// latch; the RUNTIME decision reads only the durable latch.
     event_gateway_runtime_envelope: bool,
+    /// The instance whose activation budget for the current command is spent
+    /// (#2301, [`step_budget`]): set by the drain loop around exactly the
+    /// [`Step::Activate`] it parks, so the activation raises a
+    /// `STEP_BUDGET_EXCEEDED` incident instead of running. Transient, never
+    /// persisted: derived from the step sequence, so replicas agree.
+    budget_parked_instance: Option<Key>,
+    /// The per-instance activation budget (#2301). Always
+    /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
+    /// setting would let replicas of one partition diverge.
+    activation_budget: u32,
     /// The CURRENT replicated envelope's `message-correlation-ack-v2` bit
     /// (#2037), as last passed to [`Engine::set_message_correlation_ack_v2`].
     /// Drives the one-time [`Event::MessageCorrelationAckV2Activated`]

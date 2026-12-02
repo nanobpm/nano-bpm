@@ -67,6 +67,8 @@ impl Engine {
             remote_backlog_scan_pending: false,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
+            budget_parked_instance: None,
+            activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
@@ -163,6 +165,14 @@ impl Engine {
     /// knowledge, so all replicas agree. It only ENABLES recording the
     /// one-way latch ([`Event::EventGatewayRuntimeActivated`]); once latched,
     /// a later `false` is ignored — the durable latch decides the runtime.
+    /// Lowers the per-instance activation budget (#2301) so tests can drive a
+    /// wait-free cycle into it quickly. Test-only: production always uses
+    /// [`super::step_budget::MAX_ACTIVATIONS_PER_COMMAND`].
+    #[cfg(test)]
+    pub(crate) fn set_activation_budget_for_test(&mut self, budget: u32) {
+        self.activation_budget = budget;
+    }
+
     pub fn set_event_gateway_runtime(&mut self, enabled: bool) {
         self.event_gateway_runtime_envelope = enabled;
     }
@@ -407,6 +417,8 @@ impl Engine {
             remote_backlog_scan_pending: false,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
+            budget_parked_instance: None,
+            activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,

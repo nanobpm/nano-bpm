@@ -53,6 +53,7 @@ mod replica_agreement;
 mod retry_phases;
 mod scoped_conditions;
 mod secret_provenance;
+mod step_budget;
 mod terminal_timing;
 mod timer_cycle_bounds;
 mod timer_cycle_parity;
