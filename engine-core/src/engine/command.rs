@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::{
     adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
     limit_error_message, message_start_lock, migration, opens_start_chain, publication_decision,
-    resource_deletion, start_message_guard, step_guard, Drive, Engine, EngineError, Paused, RunToCompletion, Step,
-    StepDriver,
+    resource_deletion, start_message_guard, step_guard, Drive, Engine, EngineError, Paused,
+    RunToCompletion, Step, StepDriver,
 };
 use crate::command::Command;
 use crate::event::{Event, MessageStartCorrelation};
