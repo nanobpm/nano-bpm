@@ -2335,11 +2335,12 @@ async fn peer_http_get(
 }
 
 /// Probes `GET {base_url}/console/api/metrics`. `Ok(Some(_))` on success,
-/// `Ok(None)` when the peer has no console (404 — caller falls back to
-/// Prometheus), `Err` on any transport/parse failure.
+/// `Ok(None)` when the peer's console API is unavailable to us (see
+/// [`console_metrics_unavailable`] — caller falls back to Prometheus), `Err`
+/// on any transport/parse failure.
 async fn probe_peer_console_metrics(base_url: &str) -> Result<Option<MetricsDto>, String> {
     let (status, body) = peer_http_get(base_url, "/console/api/metrics").await?;
-    if status.as_u16() == 404 {
+    if console_metrics_unavailable(status.as_u16()) {
         return Ok(None);
     }
     if !status.is_success() {
@@ -2348,6 +2349,14 @@ async fn probe_peer_console_metrics(base_url: &str) -> Result<Option<MetricsDto>
     serde_json::from_slice::<MetricsDto>(&body)
         .map(Some)
         .map_err(|e| format!("parse: {e}"))
+}
+
+/// Whether a peer's `/console/api/metrics` status means "no console API for
+/// this caller" rather than a failure: 404 (console feature off) or 403 (the
+/// local-operator boundary, #2299, refuses non-loopback callers). Both fall
+/// back to the always-on Prometheus `/metrics` scrape.
+fn console_metrics_unavailable(status: u16) -> bool {
+    matches!(status, 403 | 404)
 }
 
 /// Scrapes a console-less peer's always-on `GET {base_url}/metrics` Prometheus
@@ -6967,5 +6976,19 @@ mod standalone_worker_scaffold_tests {
             ts.contains(r#"from "@nanobpm/worker""#),
             "the scaffold must import the bare specifier the import map defines"
         );
+    }
+}
+
+#[cfg(test)]
+mod console_metrics_fallback_tests {
+    use super::console_metrics_unavailable;
+
+    #[test]
+    fn guarded_and_console_less_peers_fall_back_to_prometheus() {
+        assert!(console_metrics_unavailable(403));
+        assert!(console_metrics_unavailable(404));
+        for s in [200u16, 401, 500, 502, 503] {
+            assert!(!console_metrics_unavailable(s), "{s}");
+        }
     }
 }

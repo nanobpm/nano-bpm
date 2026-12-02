@@ -1150,6 +1150,8 @@ pub(crate) async fn triggers_overview(project: &str) -> Result<Json, TriggerErro
     let known = super::trigger_sources::known_kinds();
     let (_, errors) = super::trigger_sources::parse_sources(&manifest);
 
+    // Read the secret store once per overview, not once per webhook.
+    let secrets = read_local_secrets(project).unwrap_or_default();
     let triggers: Vec<Json> = manifest
         .get("triggers")
         .and_then(Json::as_array)
@@ -1172,7 +1174,7 @@ pub(crate) async fn triggers_overview(project: &str) -> Result<Json, TriggerErro
                 // The generated ingress secret (issue #2299), shown to the
                 // local operator so they can configure the producer.
                 "webhookSecret": (t.get("auth").and_then(Json::as_str) == Some(LOCAL_SECRET_AUTH))
-                    .then(|| local_webhook_secret(project, &id))
+                    .then(|| secrets.get(&id).and_then(Json::as_str).map(str::to_string))
                     .flatten(),
             }))
         })
