@@ -291,7 +291,8 @@ struct Metrics {
     /// Cumulative count of admission sheds — one per `createProcessInstance`
     /// rejected by [`admission_shed`](crate::AppServer::admission_shed), labelled
     /// by `reason` (which rail tripped: `create_queue`, `active_backlog`,
-    /// `create_backlog`, `exporter`, `pipeline_bytes`, `mem_watermark`). Lets a
+    /// `create_backlog`, `exporter`, `pipeline_bytes`, `mem_watermark`,
+    /// `disk_pressure`, `drain_halt`). Lets a
     /// dashboard confirm that overload is being *shed* rather than silently
     /// accumulated in memory, and which rail is doing the shedding.
     admission_shed_total: prometheus::IntCounterVec,
@@ -1730,6 +1731,12 @@ pub fn set_engine_cardinality(partition: u64, instances: usize, jobs: usize, act
 /// counter shows shed rate and which rail is active — the observability that
 /// makes "is the cluster shedding or silently gathering?" answerable.
 pub fn record_admission_shed(reason: &str) {
+    // Every shed label must feed the aggregate `admission_shed_total`
+    // (dashboard + provisioning); an unlisted reason silently drops out.
+    debug_assert!(
+        SHED_REASONS.contains(&reason),
+        "admission shed reason {reason:?} missing from SHED_REASONS"
+    );
     METRICS
         .admission_shed_total
         .with_label_values(&[reason])
@@ -2165,13 +2172,15 @@ pub struct MetricsSnapshot {
 
 /// The shed rails (labels of `nanobpm_admission_shed_total`), summed into a
 /// single total for the dashboard's "shed since boot" counter.
-const SHED_REASONS: [&str; 6] = [
+const SHED_REASONS: [&str; 8] = [
     "create_queue",
     "active_backlog",
     "create_backlog",
     "exporter",
     "pipeline_bytes",
     "mem_watermark",
+    "disk_pressure",
+    "drain_halt",
 ];
 
 /// Reads every metric handle once and returns a point-in-time snapshot.

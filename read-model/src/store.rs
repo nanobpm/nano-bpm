@@ -2498,7 +2498,9 @@ fn archive_lines_for_evict_set(tx: &rusqlite::Transaction<'_>) -> rusqlite::Resu
         .map(|(key, tables)| {
             serde_json::json!({
                 "format": ARCHIVE_RECORD_FORMAT,
-                "instanceKey": key,
+                // SQLite stores keys as i64; a high-partition key (bit 63 set)
+                // reads back negative. Restore the public u64 identity.
+                "instanceKey": key as Key,
                 "tables": tables,
             })
             .to_string()
@@ -2541,13 +2543,16 @@ fn evict_marked_instances(
             [],
         )?;
     }
-    let as_u64 = |v: Option<i64>| v.map(|x| x.max(0) as u64);
+    // Timestamps clamp at zero; keys are a bit-pattern round trip (a
+    // high-partition key is stored as a negative i64) and must not be clamped.
+    let clamp_ms = |v: Option<i64>| v.map(|x| x.max(0) as u64);
+    let key_of = |v: Option<i64>| v.map(|x| x as Key).unwrap_or(0);
     Ok(EvictionSummary {
         count: count.max(0) as usize,
-        min_key: as_u64(min_key).unwrap_or(0),
-        max_key: as_u64(max_key).unwrap_or(0),
-        min_start_ms: as_u64(min_start),
-        max_start_ms: as_u64(max_start),
+        min_key: key_of(min_key),
+        max_key: key_of(max_key),
+        min_start_ms: clamp_ms(min_start),
+        max_start_ms: clamp_ms(max_start),
     })
 }
 
@@ -12635,7 +12640,7 @@ mod definition_xml_tests {
                 "INSERT INTO element_instances(element_instance_key, instance_key, \
                  process_definition_id, process_definition_key, element_id, element_type, \
                  state, start_date_ms) VALUES (?1, ?2, 'p', '0', 'start', 'START_EVENT', 1, 0)",
-                rusqlite::params![(key * 1000) as i64, key as i64],
+                rusqlite::params![key.wrapping_mul(1000) as i64, key as i64],
             )
             .unwrap();
     }
@@ -12715,6 +12720,29 @@ mod definition_xml_tests {
         assert_eq!(tables["element_instances"][0]["element_id"], "start");
         assert!(store.process_instance(7).is_none());
         assert!(store.process_instance(8).is_none());
+    }
+
+    #[test]
+    fn high_partition_keys_keep_their_identity_in_archive_and_summary() {
+        // Keys from partitions 4096-8191 have bit 63 set and are stored as
+        // negative i64s. Neither the archive record nor the eviction audit
+        // range may clamp or sign-flip them.
+        let key: super::Key = (1u64 << 63) | 42;
+        let store = ReadStore::open(None).unwrap();
+        seed_terminal_with_children(&store, key);
+        let mut archived: Vec<String> = Vec::new();
+        let summary = {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(&mut conn, 10, Some(&mut hook)).unwrap()
+        };
+        assert_eq!(summary.count, 1);
+        assert_eq!((summary.min_key, summary.max_key), (key, key));
+        let rec: serde_json::Value = serde_json::from_str(&archived[0]).unwrap();
+        assert_eq!(rec["instanceKey"].as_u64(), Some(key));
     }
 
     #[test]
