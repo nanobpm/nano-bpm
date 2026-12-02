@@ -11,7 +11,9 @@
 //!   token (`Authorization: Bearer <t>`, `X-ProcessOS-Token: <t>`, or a
 //!   `processos_token=<t>` cookie).
 //! - Every request's `Host` must name a loopback host (DNS-rebinding defence) when bound
-//!   to loopback, or be in `PROCESSOS_ALLOWED_HOSTS` (comma-separated). A request carrying
+//!   to loopback, or be in `PROCESSOS_ALLOWED_HOSTS` (comma-separated; when set it is
+//!   enforced for remote peers too — only with it unset does a token-authenticated remote
+//!   peer of a non-loopback bind get any `Host`). A request carrying
 //!   an `Origin` must be strictly same-origin with its `Host` (scheme aside): a foreign web
 //!   page can never drive the API from the operator's browser.
 //! - Some surfaces are **local-operator-only** even with a valid token: custom tool
@@ -136,12 +138,15 @@ pub struct RequestFacts<'a> {
 pub fn decide(policy: &AccessPolicy, req: &RequestFacts<'_>) -> Result<(), (StatusCode, String)> {
     let forbidden = |m: &str| Err((StatusCode::FORBIDDEN, m.to_string()));
 
-    // 1. Host validation (DNS rebinding). When bound to a non-loopback address, any Host
-    //    is acceptable from a token-authenticated peer; otherwise it must be allowed.
+    // 1. Host validation (DNS rebinding). When bound to a non-loopback address with no
+    //    `PROCESSOS_ALLOWED_HOSTS` configured, any Host is acceptable from a
+    //    token-authenticated remote peer (the operator has not named the box). Once an
+    //    allow-list is configured it is enforced for every peer, remote ones included.
     let host_raw = req.host.unwrap_or("");
     let host = host_name(host_raw);
     let host_ok = !host.is_empty() && policy.host_allowed(&host);
-    let any_host = !policy.bind.is_loopback() && !req.peer_loopback;
+    let any_host =
+        !policy.bind.is_loopback() && !req.peer_loopback && policy.allowed_hosts.is_empty();
     if !host_ok && !any_host {
         return forbidden("Host header is not an allowed (loopback) host");
     }
@@ -401,6 +406,38 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn configured_allow_list_is_enforced_for_remote_peers() {
+        let p =
+            AccessPolicy::resolve(Some("0.0.0.0"), Some("tok".into()), Some("box.lan")).unwrap();
+        let get = Method::GET;
+        let ok = |h| {
+            decide(
+                &p,
+                &facts(&get, "/api/x", Some(h), None, Some("tok"), false),
+            )
+        };
+        assert!(ok("box.lan:8090").is_ok());
+        assert!(
+            ok("other.example:8090").is_err(),
+            "remote Host outside the allow-list"
+        );
+        // Unset allow-list: an authenticated remote peer may use any Host.
+        let open = AccessPolicy::resolve(Some("0.0.0.0"), Some("tok".into()), None).unwrap();
+        assert!(decide(
+            &open,
+            &facts(
+                &get,
+                "/api/x",
+                Some("other.example:8090"),
+                None,
+                Some("tok"),
+                false
+            )
+        )
+        .is_ok());
     }
 
     #[test]

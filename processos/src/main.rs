@@ -2737,23 +2737,11 @@ async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
 async fn put_settings(
     State(state): State<AppState>,
     peer: Option<axum::Extension<access::Peer>>,
-    Json(patch): Json<settings::GlobalsPatch>,
+    Json(mut patch): Json<settings::GlobalsPatch>,
 ) -> impl IntoResponse {
-    // Binary paths are executed by the server: local-operator-only (#2300). Clients
-    // resend every field, so only an actual change to a binary is refused.
-    let local = peer.is_some_and(|p| p.0.loopback);
     let snap = state.settings.snapshot();
-    let changes_bin =
-        settings::patch_changes(snap.python_bin.as_deref(), patch.python_bin.as_ref())
-            || settings::patch_changes(snap.llama_bin.as_deref(), patch.llama_bin.as_ref());
-    if !local && changes_bin {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "error": "pythonBin/llamaBin can only be changed by a local (loopback) operator"
-            })),
-        )
-            .into_response();
+    if let Some(denied) = deny_remote_bins(peer.as_ref(), &mut patch, &snap) {
+        return denied;
     }
     match state.settings.update_globals(patch) {
         Ok(view) => Json(view).into_response(),
@@ -2761,18 +2749,55 @@ async fn put_settings(
     }
 }
 
+/// Binary paths are executed by the server: local-operator-only (#2300). Clients resend
+/// every field, so only an actual change (against `snap`) is refused for a remote peer;
+/// an accepted remote patch has both binaries stripped, so a stale resend racing a
+/// concurrent local edit can never write an old value back.
+fn deny_remote_bins(
+    peer: Option<&axum::Extension<access::Peer>>,
+    patch: &mut settings::GlobalsPatch,
+    snap: &settings::Settings,
+) -> Option<axum::response::Response> {
+    if peer.is_some_and(|p| p.0.loopback) {
+        return None;
+    }
+    if settings::patch_changes(snap.python_bin.as_deref(), patch.python_bin.as_ref())
+        || settings::patch_changes(snap.llama_bin.as_deref(), patch.llama_bin.as_ref())
+    {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "pythonBin/llamaBin can only be changed by a local (loopback) operator"
+                })),
+            )
+                .into_response(),
+        );
+    }
+    patch.python_bin = None;
+    patch.llama_bin = None;
+    None
+}
+
 /// `sidecarArgs` is appended verbatim to the spawned `llama-server` command line (e.g.
 /// `--host 0.0.0.0`, `--log-file <path>`), so — like `pythonBin`/`llamaBin` — only a local
 /// (loopback) operator may set it (#2300). Returns the 403 response for a remote peer.
 /// `current` is the profile's existing value (`None` for a new profile): resending it
-/// unchanged is not a change, so ordinary remote edits of other fields still save.
+/// unchanged is not a change, so ordinary remote edits of other fields still save; the
+/// accepted remote patch has `sidecarArgs` stripped so it can never write that field.
 fn deny_remote_sidecar_args(
     peer: Option<&axum::Extension<access::Peer>>,
-    patch: &settings::ProfilePatch,
+    patch: &mut settings::ProfilePatch,
     current: Option<&str>,
 ) -> Option<axum::response::Response> {
     let local = peer.is_some_and(|p| p.0.loopback);
-    if local || !settings::patch_changes(current, patch.sidecar_args.as_ref()) {
+    if local {
+        return None;
+    }
+    if !settings::patch_changes(current, patch.sidecar_args.as_ref()) {
+        // Validated as unchanged against a snapshot; drop it so a concurrent local edit
+        // landing before the write is never overwritten by this stale resend.
+        patch.sidecar_args = None;
         return None;
     }
     Some(
@@ -2791,9 +2816,9 @@ fn deny_remote_sidecar_args(
 async fn post_profile(
     State(state): State<AppState>,
     peer: Option<axum::Extension<access::Peer>>,
-    Json(patch): Json<settings::ProfilePatch>,
+    Json(mut patch): Json<settings::ProfilePatch>,
 ) -> impl IntoResponse {
-    if let Some(denied) = deny_remote_sidecar_args(peer.as_ref(), &patch, None) {
+    if let Some(denied) = deny_remote_sidecar_args(peer.as_ref(), &mut patch, None) {
         return denied;
     }
     match state.settings.add_profile(patch) {
@@ -2808,7 +2833,7 @@ async fn put_profile(
     State(state): State<AppState>,
     Path(id): Path<String>,
     peer: Option<axum::Extension<access::Peer>>,
-    Json(patch): Json<settings::ProfilePatch>,
+    Json(mut patch): Json<settings::ProfilePatch>,
 ) -> impl IntoResponse {
     let current = state
         .settings
@@ -2817,7 +2842,7 @@ async fn put_profile(
         .into_iter()
         .find(|p| p.id == id)
         .and_then(|p| p.sidecar_args);
-    if let Some(denied) = deny_remote_sidecar_args(peer.as_ref(), &patch, current.as_deref()) {
+    if let Some(denied) = deny_remote_sidecar_args(peer.as_ref(), &mut patch, current.as_deref()) {
         return denied;
     }
     match state.settings.update_profile(&id, patch) {
@@ -7500,6 +7525,44 @@ mod access_router_tests {
     use tower::ServiceExt;
 
     use super::*;
+
+    #[test]
+    fn accepted_remote_patches_never_write_protected_fields() {
+        let remote = axum::Extension(access::Peer { loopback: false });
+        let local = axum::Extension(access::Peer { loopback: true });
+        let snap = settings::Settings {
+            python_bin: Some("/usr/bin/python3".into()),
+            ..Default::default()
+        };
+        // Unchanged resend from a remote peer is accepted but stripped, so a concurrent
+        // local edit cannot be overwritten by the stale value.
+        let mut g = settings::GlobalsPatch {
+            python_bin: Some("/usr/bin/python3".into()),
+            llama_bin: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(deny_remote_bins(Some(&remote), &mut g, &snap).is_none());
+        assert!(g.python_bin.is_none() && g.llama_bin.is_none());
+        let mut p = settings::ProfilePatch {
+            sidecar_args: Some("-ngl 99".into()),
+            ..Default::default()
+        };
+        assert!(deny_remote_sidecar_args(Some(&remote), &mut p, Some("-ngl 99")).is_none());
+        assert!(p.sidecar_args.is_none());
+        // A local operator's patch is applied as sent.
+        let mut g = settings::GlobalsPatch {
+            python_bin: Some("/opt/py".into()),
+            ..Default::default()
+        };
+        assert!(deny_remote_bins(Some(&local), &mut g, &snap).is_none());
+        assert_eq!(g.python_bin.as_deref(), Some("/opt/py"));
+        let mut p = settings::ProfilePatch {
+            sidecar_args: Some("-c 1".into()),
+            ..Default::default()
+        };
+        assert!(deny_remote_sidecar_args(Some(&local), &mut p, None).is_none());
+        assert_eq!(p.sidecar_args.as_deref(), Some("-c 1"));
+    }
 
     /// Every `(method, path)` registered in [`build_router`], derived from its source so a
     /// newly added mutating route is covered automatically.
