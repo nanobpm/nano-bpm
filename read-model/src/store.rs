@@ -2472,7 +2472,7 @@ fn archive_line_for_instance(conn: &Connection, key: i64) -> rusqlite::Result<St
     for (table, column) in PROCESS_INSTANCE_HISTORY_TABLES {
         let mut stmt =
             conn.prepare_cached(&format!("SELECT * FROM {table} WHERE {column} = ?1"))?;
-        let names: Vec<String> = stmt.column_names().iter().map(|c| c.to_string()).collect();
+        let names: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
         let mut rows = stmt.query(params![key])?;
         let mut out = Vec::new();
         while let Some(row) = rows.next()? {
