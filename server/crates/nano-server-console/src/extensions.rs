@@ -1298,6 +1298,11 @@ pub fn copy_tree(src: &PathBuf, dst: &PathBuf) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        // Issue #2299: a pack template must not smuggle a symlink (to a host
+        // file, or out of the project) into the scaffolded project.
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if from.is_dir() {
@@ -2833,6 +2838,26 @@ mod tests {
         crate::projects::env_lock()
     }
 
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_skips_symlinks() {
+        let root = std::env::temp_dir().join(format!("nano-ext-copytree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.txt"), "a").unwrap();
+        std::fs::write(src.join("sub/b.txt"), "b").unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", src.join("hosts")).unwrap();
+        std::os::unix::fs::symlink("/etc", src.join("etc")).unwrap();
+        copy_tree(&src, &dst).unwrap();
+        assert!(dst.join("a.txt").is_file());
+        assert!(dst.join("sub/b.txt").is_file());
+        assert!(std::fs::symlink_metadata(dst.join("hosts")).is_err());
+        assert!(std::fs::symlink_metadata(dst.join("etc")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn install_deps_defaults_false_and_round_trips() {
         // A manifest written before `installDeps` existed must keep parsing and

@@ -6436,6 +6436,9 @@ pub fn project_compile(name: &str, targets: Vec<String>) -> ApiResult {
 struct ExportQuery {
     #[serde(default)]
     dist: bool,
+    /// Include dotfiles (issue #2299: excluded by default).
+    #[serde(default)]
+    dotfiles: bool,
 }
 
 /// `GET /console/api/projects/{name}/derived-models` — derive the executable
@@ -6460,7 +6463,13 @@ async fn project_export(Path(name): Path<String>, Query(q): Query<ExportQuery>) 
     // ships source that types against the current schema + manifest `types`
     // registry (ADR 0029 §6). Best-effort — a failure never blocks the export.
     regenerate_domain_types(&name).await;
-    match projects::export_zip(&name, q.dist) {
+    match projects::export_zip(
+        &name,
+        projects::ExportOptions {
+            include_dist: q.dist,
+            include_dotfiles: q.dotfiles,
+        },
+    ) {
         Ok(zip) => (
             StatusCode::OK,
             [
