@@ -199,9 +199,11 @@ fn single_node_never_upgrades_cluster_channel() {
     let _gw = boot(&scratch, port, &[("NANOBPMN_CLUSTER_SECRET", SECRET)]);
     for secret in [None, Some(SECRET)] {
         let status = cluster_upgrade(port, secret).expect("request /cluster");
-        assert_ne!(
-            status, 101,
-            "single node upgraded /cluster (secret {secret:?})"
+        // 404, not merely "not 101": a mounted route would answer 401 (no
+        // secret) or 409 (join check) and still pass a weaker assertion.
+        assert_eq!(
+            status, 404,
+            "single node must not mount /cluster (secret {secret:?})"
         );
     }
 }
@@ -253,12 +255,8 @@ fn internal_listener_rejects_missing_or_wrong_secret_and_public_omits_cluster() 
     assert_eq!(internal_status, Some(401));
     assert_eq!(cluster_upgrade(internal, Some("wrong")), Some(401));
     let public = cluster_upgrade(port, Some(SECRET)).expect("request public /cluster");
-    assert_ne!(
-        public, 101,
-        "public listener served /cluster despite an internal listener"
-    );
-    assert_ne!(
-        public, 401,
-        "public listener still mounts the cluster router"
+    assert_eq!(
+        public, 404,
+        "public listener must not mount /cluster when an internal listener is configured"
     );
 }
