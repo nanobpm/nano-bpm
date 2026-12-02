@@ -1028,37 +1028,13 @@ pub async fn cluster_health(server: &dyn ConsoleServer) -> ClusterHealthDto {
 /// TLS-less, like the falcon uplink). Any transport error, non-2xx
 /// status, or timeout is mapped to a short human-readable string.
 async fn probe_peer(base_url: &str) -> Result<(Option<String>, Duration), String> {
-    use http_body_util::BodyExt;
-    use hyper_util::client::legacy::Client;
-    use hyper_util::rt::TokioExecutor;
-
     if base_url.is_empty() {
         return Err("no address configured".to_string());
     }
 
-    let uri: hyper::Uri = format!("{}/v2/topology", base_url.trim_end_matches('/'))
-        .parse()
-        .map_err(|e| format!("bad peer url: {e}"))?;
-
-    let client: Client<_, http_body_util::Empty<hyper::body::Bytes>> =
-        Client::builder(TokioExecutor::new()).build_http();
-
+    // One peer GET path (with the shared bearer, issue #2299) for every probe.
     let started = std::time::Instant::now();
-    let fut = async {
-        let resp = client.get(uri).await.map_err(|e| format!("connect: {e}"))?;
-        let status = resp.status();
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| format!("read: {e}"))?
-            .to_bytes();
-        Ok::<_, String>((status, body))
-    };
-
-    let (status, body) = tokio::time::timeout(HEALTH_PROBE_TIMEOUT, fut)
-        .await
-        .map_err(|_| "timeout".to_string())??;
+    let (status, body) = peer_http_get(base_url, "/v2/topology").await?;
 
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
@@ -2366,7 +2342,18 @@ async fn peer_http_get(
         Client::builder(TokioExecutor::new()).build_http();
 
     let fut = async {
-        let resp = client.get(uri).await.map_err(|e| format!("connect: {e}"))?;
+        let mut req = hyper::Request::get(uri);
+        // Peers exposed beyond loopback require the shared bearer (issue #2299).
+        if let Some(authz) = nano_server_net::remote_auth::outbound_authorization() {
+            req = req.header(hyper::header::AUTHORIZATION, authz);
+        }
+        let req = req
+            .body(http_body_util::Empty::new())
+            .map_err(|e| format!("bad peer request: {e}"))?;
+        let resp = client
+            .request(req)
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
         let status = resp.status();
         let body = resp
             .into_body()

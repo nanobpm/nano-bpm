@@ -431,6 +431,28 @@ pub async fn run(peers: Vec<String>) {
             std::process::exit(2);
         }
     };
+    // Non-loopback exposure needs NANOBPM_API_TOKEN, and remote peers must
+    // present it (issue #2299) — the same layer as the gateway.
+    let token = match nano_server_net::remote_auth::resolve_api_token(
+        listen_ip,
+        std::env::var(nano_server_net::remote_auth::API_TOKEN_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let app = nano_server_net::remote_auth::apply_remote_auth(
+        app,
+        nano_server_net::remote_auth::RemoteAuth {
+            token: token.map(Arc::from),
+            cluster_secret: None,
+            exempt: crate::local_operator::is_webhook_ingress_path,
+        },
+    );
     let addr = std::net::SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await

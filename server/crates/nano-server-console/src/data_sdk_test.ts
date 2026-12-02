@@ -112,6 +112,101 @@ test("databases created by the previous release open and migrate unchanged", asy
   }
 });
 
+// Issue #2299 review (SQL compatibility, end to end): a project database
+// written by the previous release (plain connection, WAL, FKs, a trigger, a
+// view, columns whose names contain the locked-down keywords, and a populated
+// `_nano_migrations` ledger) opens through the real `data-cli.ts` `migrate`
+// op and applies only its pending migration, unchanged. Run twice: once with
+// the SQLite authorizer (Node >= 24.10) and once with `setAuthorizer` removed,
+// which forces the lexical fallback guard older supported Nodes use.
+test("previous-release project database migrates unchanged through data-cli (both guard paths)", async () => {
+  type R = Record<string, unknown>;
+  const { execFileSync } = await import("node:child_process");
+  const { copyFileSync } = await import("node:fs");
+  const { fileURLToPath } = await import("node:url");
+  const { DatabaseSync } = await import("node:sqlite");
+  const src = (f: string) => fileURLToPath(new URL(`./${f}`, import.meta.url));
+  const noAuthorizer = "data:text/javascript," + encodeURIComponent(
+    'import { DatabaseSync } from "node:sqlite"; delete DatabaseSync.prototype.setAuthorizer;',
+  );
+  for (const extraArgs of [[], ["--import", noAuthorizer]]) {
+    const label = extraArgs.length ? "lexical guard" : "authorizer";
+    const root = await makeTempDir();
+    try {
+      // The project layout the console materialises (`nano-generated/`).
+      await mkdir(`${root}/nano-generated`);
+      copyFileSync(src("data_cli.ts"), `${root}/nano-generated/data-cli.ts`);
+      copyFileSync(src("data_sdk.ts"), `${root}/nano-generated/data-sdk.ts`);
+      copyFileSync(src("domain_types.ts"), `${root}/nano-generated/domain-types.ts`);
+      await writeTextFile(
+        `${root}/nano.app.json`,
+        JSON.stringify({ data: { default: "app", sources: { app: { driver: "sqlite", url: "file:./app.db" } } } }),
+      );
+      await mkdir(`${root}/db/migrations`, { recursive: true });
+      // Already applied by the previous release; NOT idempotent, so a re-run
+      // (an ignored ledger) fails the test.
+      const init = [
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT NOT NULL, attached_at TEXT, detached INTEGER DEFAULT 0)",
+        "CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INTEGER NOT NULL REFERENCES customers(id) ON DELETE CASCADE, total REAL CHECK (total >= 0), note TEXT)",
+        "CREATE TABLE audit (id INTEGER PRIMARY KEY, msg TEXT)",
+        "CREATE VIEW order_totals AS SELECT customer_id, SUM(total) AS sum_total FROM orders GROUP BY customer_id",
+      ];
+      await writeTextFile(`${root}/db/migrations/001_init.sql`, init.join(";\n") + ";\n");
+      await writeTextFile(
+        `${root}/db/migrations/002_status.sql`,
+        [
+          "-- pending in the new release",
+          "ALTER TABLE orders ADD COLUMN status TEXT DEFAULT 'new'",
+          "CREATE INDEX orders_status ON orders (status)",
+          "UPDATE orders SET note = 'attach the receipt, vacuum into the archive later'",
+          "UPDATE customers SET detached = 1, attached_at = '2026-01-01' WHERE id = 1",
+          "INSERT INTO orders (customer_id, total) VALUES (1, 2.5)",
+        ].join(";\n") + ";\n",
+      );
+
+      // The previous release's database, written with a plain connection.
+      const old = new DatabaseSync(`${root}/app.db`);
+      old.exec("PRAGMA journal_mode = WAL");
+      for (const s of init) old.exec(s);
+      old.exec(
+        "CREATE TRIGGER orders_ai AFTER INSERT ON orders BEGIN INSERT INTO audit (msg) VALUES ('order ' || NEW.id); END",
+      );
+      old.exec("INSERT INTO customers (name) VALUES ('ada')");
+      old.exec("INSERT INTO orders (customer_id, total) VALUES (1, 9.5)");
+      old.exec("CREATE TABLE _nano_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)");
+      old.exec("INSERT INTO _nano_migrations VALUES ('001_init.sql', '2026-01-01T00:00:00.000Z')");
+      old.close();
+
+      const out = execFileSync(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", ...extraArgs, "nano-generated/data-cli.ts"],
+        { cwd: root, input: JSON.stringify({ op: "migrate" }), encoding: "utf8" },
+      );
+      const res = JSON.parse(out.trim().split("\n").pop() ?? "{}");
+      assertEquals(res.ok, true, `${label}: ${out}`);
+      assertEquals(res.applied, ["002_status.sql"], label);
+
+      const db = new DatabaseSync(`${root}/app.db`);
+      try {
+        const orders = db.prepare("SELECT total, status, note FROM orders ORDER BY id").all() as R[];
+        assertEquals(orders.map((o) => o.total), [9.5, 2.5], label);
+        assertEquals(orders.map((o) => o.status), ["new", "new"], label);
+        assertEquals(orders[0].note, "attach the receipt, vacuum into the archive later", label);
+        // The previous release's trigger still fires and its view still reads.
+        assertEquals((db.prepare("SELECT msg FROM audit ORDER BY id").all() as R[]).map((r) => r.msg), ["order 1", "order 2"], label);
+        assertEquals((db.prepare("SELECT sum_total FROM order_totals").get() as R).sum_total, 12, label);
+        assertEquals((db.prepare("SELECT detached FROM customers").get() as R).detached, 1, label);
+        assertEquals(db.prepare("PRAGMA foreign_key_check").all().length, 0, label);
+        assertEquals((db.prepare("SELECT COUNT(*) AS n FROM _nano_migrations").get() as R).n, 2, label);
+      } finally {
+        db.close();
+      }
+    } finally {
+      await remove(root);
+    }
+  }
+});
+
 // Issue #2299: the lexical fallback guard (Node without setAuthorizer) must
 // ignore keywords inside literals and comments, but still see real ones.
 test("sqlCodeOnly blanks literals and comments only", () => {

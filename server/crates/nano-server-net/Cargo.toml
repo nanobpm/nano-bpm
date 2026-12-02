@@ -10,6 +10,12 @@ description = "Low-level serve/listener primitives shared by the nanobpm gateway
 axum = { version = "0.8" }
 # The wrapped `TcpListener`/`TcpStream` the listener accepts on.
 tokio = { version = "1", features = ["net", "time"] }
+# The `401` JSON body of the remote-auth layer (issue #2299).
+serde_json = "1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
+tower = { version = "0.5", features = ["util"] }
 
 [lints.clippy]
 # Epic #1357 ratchet: this crate has no production `.unwrap()`/`.expect()`

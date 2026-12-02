@@ -297,13 +297,14 @@ function TriggerRow({ name, trigger }: { name: string; trigger: TriggerInfo }) {
         <tr className="border-b border-edge/50 bg-bg-subtle/40">
           <td colSpan={4} className="px-2 py-2">
             <div className="flex flex-col gap-2">
-              {trigger.webhookSecret && (
+              {trigger.webhookSecretFile && (
                 <p className="text-xs text-fg-faint">
-                  Webhook secret — send it as an{" "}
-                  <code className="text-fg-muted">X-Webhook-Token</code> header:{" "}
+                  Webhook secret — stored under this trigger’s id in{" "}
                   <code className="select-all break-all text-fg-muted">
-                    {trigger.webhookSecret}
-                  </code>
+                    {trigger.webhookSecretFile}
+                  </code>{" "}
+                  in the project; send it as an{" "}
+                  <code className="text-fg-muted">X-Webhook-Token</code> header.
                 </p>
               )}
               <label className="text-xs text-fg-faint">

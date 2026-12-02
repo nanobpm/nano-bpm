@@ -450,6 +450,16 @@ impl PeerLink {
                 value,
             );
         }
+        // A peer exposed beyond loopback admits only the shared bearer token
+        // or the cluster secret (issue #2299); present the token when set.
+        if let Some(authz) = nano_server_net::remote_auth::outbound_authorization() {
+            let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&authz)
+                .map_err(|_| PeerError::Connect("invalid NANOBPM_API_TOKEN value".to_string()))?;
+            request.headers_mut().insert(
+                tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
+                value,
+            );
+        }
         // Join handshake (#1661): advertise our replicated-command features,
         // our release version (#1702), and (when known) our partition count,
         // so the peer can refuse a mismatch.

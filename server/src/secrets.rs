@@ -47,13 +47,12 @@ use nanobpmn_engine_core::{SecretProvenance, Value};
 /// expression endpoint's `referencedSecrets` reports).
 pub(crate) const DEFAULT_SECRET_STORE_ID: &str = "default";
 
-/// The env var that overrides the secret env-var prefix.
-pub(crate) const SECRET_ENV_PREFIX_ENV: &str = "NANOBPMN_SECRET_ENV_PREFIX";
-
 /// The default prefix: secret `TOKEN` is read from `NANOBPMN_SECRET_TOKEN`. A
 /// prefix keeps a trusted reference from reading arbitrary process
 /// environment (e.g. cloud credentials) that was never meant as a secret.
-pub(crate) const DEFAULT_SECRET_ENV_PREFIX: &str = "NANOBPMN_SECRET_";
+pub(crate) use nano_server_runtime::secret_env::DEFAULT_SECRET_ENV_PREFIX;
+/// The env var that overrides the secret env-var prefix.
+pub(crate) use nano_server_runtime::secret_env::SECRET_ENV_PREFIX_ENV;
 
 /// A secret provider consulted at job activation.
 pub(crate) trait SecretStore: Send + Sync {

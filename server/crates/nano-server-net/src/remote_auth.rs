@@ -1,0 +1,403 @@
+//! Remote-peer authentication for the gateway's public listener (issue #2299).
+//!
+//! Secure by default: with no configuration the gateway listens on loopback
+//! only. Exposing it beyond this host (`--listen-all`, `--listen <ip>`,
+//! `NANOBPM_LISTEN`) is refused at startup unless an API token is configured
+//! ([`API_TOKEN_ENV`]); every request that does not come straight from a
+//! loopback peer must then present `Authorization: Bearer <token>`.
+//!
+//! The decision is pure ([`decide`]) so it is unit-tested without a socket;
+//! [`apply_remote_auth`] is the one axum layer every serving entry point (the
+//! gateway, the standalone console) installs, so they cannot drift.
+
+use std::net::IpAddr;
+use std::sync::Arc;
+
+use axum::extract::ConnectInfo;
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+
+use crate::PeerAddr;
+
+/// Env var holding the bearer token remote peers must present.
+pub const API_TOKEN_ENV: &str = "NANOBPM_API_TOKEN";
+
+/// Shortest accepted token: 32 characters (e.g. `openssl rand -hex 16` or
+/// longer). A short token is a guessable token, so it is refused, not warned.
+pub const MIN_API_TOKEN_LEN: usize = 32;
+
+/// Headers a reverse proxy adds. A request carrying one came through a proxy,
+/// so its loopback TCP peer says nothing about the real client: it must
+/// authenticate like any remote peer.
+const FORWARDING_HEADERS: [&str; 3] = ["forwarded", "x-forwarded-for", "x-real-ip"];
+
+/// The startup decision: which token (if any) guards remote peers.
+///
+/// - a configured token shorter than [`MIN_API_TOKEN_LEN`] → error;
+/// - a non-loopback bind without a token → error (the gateway would be
+///   reachable from the network with no authentication);
+/// - otherwise the (possibly absent) token. With no token, remote peers (e.g.
+///   a same-host reverse proxy) are refused, never let through.
+///
+/// The error text names the env var but never echoes the token.
+pub fn resolve_api_token(listen_ip: IpAddr, env: Option<&str>) -> Result<Option<String>, String> {
+    let token = env.map(str::trim).filter(|t| !t.is_empty());
+    if let Some(t) = token
+        && t.chars().count() < MIN_API_TOKEN_LEN
+    {
+        return Err(format!(
+            "{API_TOKEN_ENV} is too short: use at least {MIN_API_TOKEN_LEN} characters"
+        ));
+    }
+    if token.is_none() && !listen_ip.is_loopback() {
+        return Err(format!(
+            "listening on {listen_ip} exposes the gateway beyond this host; set \
+             {API_TOKEN_ENV} (at least {MIN_API_TOKEN_LEN} characters) so remote peers must \
+             authenticate with `Authorization: Bearer <token>`, or listen on 127.0.0.1"
+        ));
+    }
+    Ok(token.map(str::to_string))
+}
+
+/// The `Authorization` value this node's own outbound calls to peer nodes
+/// (cluster dial, console peer probes) send, so a cluster whose members are
+/// exposed beyond loopback keeps working: members share the token.
+pub fn outbound_authorization() -> Option<String> {
+    std::env::var(API_TOKEN_ENV)
+        .ok()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .map(|t| format!("Bearer {t}"))
+}
+
+/// Runtime configuration of the [`apply_remote_auth`] layer.
+#[derive(Clone)]
+pub struct RemoteAuth {
+    /// The bearer token; `None` refuses every remote peer.
+    pub token: Option<Arc<str>>,
+    /// `(header name, value)` of the intra-cluster secret: a peer node that
+    /// presents it is authenticated (it dials `/cluster` without a bearer).
+    pub cluster_secret: Option<(&'static str, Arc<str>)>,
+    /// Paths that authenticate themselves and stay reachable without the
+    /// bearer (the webhook ingresses, which carry their own secret, and the
+    /// liveness probe).
+    pub exempt: fn(&str) -> bool,
+}
+
+/// What [`decide`] concluded about one request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Decision {
+    /// Serve it.
+    Allow,
+    /// Refuse with `401`.
+    Unauthorized,
+}
+
+/// The pure per-request decision. `peer` is the TCP peer (`None` when unknown:
+/// fail closed).
+pub fn decide(
+    auth: &RemoteAuth,
+    peer: Option<IpAddr>,
+    path: &str,
+    headers: &HeaderMap,
+) -> Decision {
+    let proxied = FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h));
+    if peer.is_some_and(|ip| ip.is_loopback()) && !proxied {
+        return Decision::Allow;
+    }
+    if (auth.exempt)(path) {
+        return Decision::Allow;
+    }
+    if let Some(token) = auth.token.as_deref()
+        && let Some(presented) = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(bearer)
+        && ct_eq(presented.as_bytes(), token.as_bytes())
+    {
+        return Decision::Allow;
+    }
+    if let Some((name, secret)) = auth.cluster_secret.as_ref()
+        && let Some(presented) = headers.get(*name).and_then(|v| v.to_str().ok())
+        && ct_eq(presented.as_bytes(), secret.as_bytes())
+    {
+        return Decision::Allow;
+    }
+    Decision::Unauthorized
+}
+
+/// The token of an `Authorization: Bearer <token>` value (scheme
+/// case-insensitive).
+fn bearer(value: &str) -> Option<&str> {
+    let (scheme, rest) = value.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
+}
+
+/// Constant-time byte comparison (length is not secret).
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// The `401` body. Fixed text: it never echoes what was presented.
+pub const UNAUTHORIZED_DETAIL: &str = "requests from beyond this host must send \
+     `Authorization: Bearer <token>` with the token configured in NANOBPM_API_TOKEN";
+
+async fn remote_auth_guard(
+    axum::extract::State(auth): axum::extract::State<Arc<RemoteAuth>>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let peer = req
+        .extensions()
+        .get::<ConnectInfo<PeerAddr>>()
+        .map(|ConnectInfo(p)| p.0.ip());
+    match decide(&auth, peer, req.uri().path(), req.headers()) {
+        Decision::Allow => next.run(req).await,
+        Decision::Unauthorized => (
+            StatusCode::UNAUTHORIZED,
+            [(header::WWW_AUTHENTICATE, "Bearer")],
+            axum::Json(serde_json::json!({
+                "error": "unauthorized",
+                "detail": UNAUTHORIZED_DETAIL,
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// Installs the remote-peer authentication layer. The router must be served
+/// with `ConnectInfo<PeerAddr>`; without it every request is treated as remote.
+pub fn apply_remote_auth<S>(router: axum::Router<S>, auth: RemoteAuth) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    router.layer(axum::middleware::from_fn_with_state(
+        Arc::new(auth),
+        remote_auth_guard,
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::SocketAddr;
+
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    fn no_exempt(_: &str) -> bool {
+        false
+    }
+
+    fn hooks_exempt(p: &str) -> bool {
+        p.starts_with("/hooks/")
+    }
+
+    fn auth(token: Option<&str>) -> RemoteAuth {
+        RemoteAuth {
+            token: token.map(Arc::from),
+            cluster_secret: Some(("x-nano-cluster-secret", Arc::from("cluster-s3cret"))),
+            exempt: hooks_exempt,
+        }
+    }
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(*k, v.parse().unwrap());
+        }
+        h
+    }
+
+    #[test]
+    fn default_loopback_needs_no_token_and_non_loopback_requires_one() {
+        assert_eq!(
+            resolve_api_token("127.0.0.1".parse().unwrap(), None),
+            Ok(None)
+        );
+        assert_eq!(
+            resolve_api_token("::1".parse().unwrap(), Some(" ")),
+            Ok(None)
+        );
+        for ip in ["0.0.0.0", "::", "10.0.0.5", "192.168.1.2"] {
+            let err = resolve_api_token(ip.parse().unwrap(), None).unwrap_err();
+            assert!(err.contains(API_TOKEN_ENV), "{ip}: {err}");
+            assert_eq!(
+                resolve_api_token(ip.parse().unwrap(), Some(TOKEN)),
+                Ok(Some(TOKEN.to_string()))
+            );
+        }
+    }
+
+    #[test]
+    fn short_token_is_refused_without_echoing_it() {
+        let short = "hunter2-short-token";
+        let err = resolve_api_token("0.0.0.0".parse().unwrap(), Some(short)).unwrap_err();
+        assert!(!err.contains(short), "{err}");
+        assert!(resolve_api_token("127.0.0.1".parse().unwrap(), Some(short)).is_err());
+    }
+
+    #[test]
+    fn loopback_peer_is_allowed_without_token() {
+        let a = auth(None);
+        for ip in ["127.0.0.1", "::1"] {
+            assert_eq!(
+                decide(
+                    &a,
+                    Some(ip.parse().unwrap()),
+                    "/v2/topology",
+                    &HeaderMap::new()
+                ),
+                Decision::Allow
+            );
+        }
+    }
+
+    #[test]
+    fn remote_peer_needs_the_bearer() {
+        let peer = Some("10.0.0.9".parse().unwrap());
+        let a = auth(Some(TOKEN));
+        let ok = format!("Bearer {TOKEN}");
+        let lower = format!("bearer {TOKEN}");
+        assert_eq!(
+            decide(
+                &a,
+                peer,
+                "/v2/topology",
+                &headers(&[("authorization", &ok)])
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(
+                &a,
+                peer,
+                "/v2/topology",
+                &headers(&[("authorization", &lower)])
+            ),
+            Decision::Allow
+        );
+        for bad in [
+            HeaderMap::new(),
+            headers(&[("authorization", "Bearer wrong")]),
+            headers(&[("authorization", &format!("Basic {TOKEN}"))]),
+            headers(&[("authorization", &format!("Bearer {TOKEN}x"))]),
+        ] {
+            assert_eq!(
+                decide(&a, peer, "/v2/topology", &bad),
+                Decision::Unauthorized
+            );
+        }
+        // No token configured: remote peers are refused, never let through.
+        assert_eq!(
+            decide(
+                &auth(None),
+                peer,
+                "/v2/topology",
+                &headers(&[("authorization", &ok)])
+            ),
+            Decision::Unauthorized
+        );
+        // Unknown peer fails closed.
+        assert_eq!(
+            decide(&a, None, "/v2/topology", &HeaderMap::new()),
+            Decision::Unauthorized
+        );
+    }
+
+    #[test]
+    fn proxied_loopback_request_must_authenticate() {
+        let lo = Some("127.0.0.1".parse().unwrap());
+        let a = auth(Some(TOKEN));
+        for h in ["forwarded", "x-forwarded-for", "x-real-ip"] {
+            assert_eq!(
+                decide(&a, lo, "/v2/topology", &headers(&[(h, "203.0.113.7")])),
+                Decision::Unauthorized,
+                "{h}"
+            );
+        }
+    }
+
+    #[test]
+    fn exempt_paths_and_cluster_secret() {
+        let peer = Some("10.0.0.9".parse().unwrap());
+        let a = auth(Some(TOKEN));
+        assert_eq!(
+            decide(&a, peer, "/hooks/x", &HeaderMap::new()),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(
+                &a,
+                peer,
+                "/cluster",
+                &headers(&[("x-nano-cluster-secret", "cluster-s3cret")])
+            ),
+            Decision::Allow
+        );
+        assert_eq!(
+            decide(
+                &a,
+                peer,
+                "/cluster",
+                &headers(&[("x-nano-cluster-secret", "nope")])
+            ),
+            Decision::Unauthorized
+        );
+        let none = RemoteAuth {
+            exempt: no_exempt,
+            ..auth(Some(TOKEN))
+        };
+        assert_eq!(
+            decide(&none, peer, "/hooks/x", &HeaderMap::new()),
+            Decision::Unauthorized
+        );
+    }
+
+    /// End to end through the layer: a remote peer gets a fixed 401 body that
+    /// never echoes the presented or configured token.
+    #[tokio::test]
+    async fn layer_refuses_remote_peer_without_leaking_tokens() {
+        let app = apply_remote_auth(
+            axum::Router::new().route("/v2/x", axum::routing::get(|| async { "ok" })),
+            auth(Some(TOKEN)),
+        );
+        let call = |peer: &str, authz: Option<String>| {
+            let mut req = Request::builder().uri("/v2/x");
+            if let Some(v) = authz {
+                req = req.header("authorization", v);
+            }
+            let mut req = req.body(Body::empty()).unwrap();
+            let addr: SocketAddr = peer.parse().unwrap();
+            req.extensions_mut().insert(ConnectInfo(PeerAddr(addr)));
+            app.clone().oneshot(req)
+        };
+        let r = call("10.0.0.9:1234", Some("Bearer guess-guess-guess".into()))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let body = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+        let body = String::from_utf8_lossy(&body);
+        assert!(
+            !body.contains(TOKEN) && !body.contains("guess-guess"),
+            "{body}"
+        );
+        let r = call("10.0.0.9:1234", Some(format!("Bearer {TOKEN}")))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let r = call("127.0.0.1:1234", None).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+}

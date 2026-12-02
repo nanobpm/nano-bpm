@@ -56,6 +56,13 @@ pub fn requires_local_operator(path: &str) -> bool {
     under && !is_webhook_ingress(path) && !is_app_view_webhook_ingress(path)
 }
 
+/// True for the external webhook ingresses (the console's and an app's): they
+/// authenticate producers with their own per-trigger secret, so the gateway's
+/// remote-peer bearer layer (`nano_server_net::remote_auth`) exempts them.
+pub fn is_webhook_ingress_path(path: &str) -> bool {
+    is_webhook_ingress(path) || is_app_view_webhook_ingress(path)
+}
+
 /// An app's own webhook ingress reached through the app-view proxy:
 /// `/console/app-view/{name}/…/api/hooks/{hookId}…` — any path under an app
 /// whose segments contain `api`, `hooks`, then a non-empty hook id. External

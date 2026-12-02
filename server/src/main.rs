@@ -33330,6 +33330,20 @@ fn listen_ip_or_exit() -> std::net::IpAddr {
     }
 }
 
+/// Paths the remote-peer bearer layer exempts (issue #2299): the liveness
+/// probe, and the webhook ingresses, which authenticate producers with their
+/// own per-trigger secret.
+fn remote_auth_exempt(path: &str) -> bool {
+    if path == "/health" {
+        return true;
+    }
+    #[cfg(feature = "console")]
+    if nano_server_console::local_operator::is_webhook_ingress_path(path) {
+        return true;
+    }
+    false
+}
+
 /// Help text. The gateway is a long-running server configured entirely through
 /// environment variables; this lists the most common ones and points at the
 /// docs for the full set.
@@ -33357,6 +33371,8 @@ fn gateway_usage() -> String {
          COMMON ENVIRONMENT VARIABLES:\n  \
          PORT                  TCP port to listen on (default 8080)\n  \
          NANOBPM_LISTEN        IP address to listen on (default 127.0.0.1, loopback)\n  \
+         NANOBPM_API_TOKEN     Bearer token remote peers must send (>= 32 chars);\n                        \
+         required to listen on a non-loopback address\n  \
          NANOBPM_CORS_ORIGINS  Comma-separated browser origins allowed cross-origin\n                        \
          (default: CORS off; `*` = any origin)\n  \
          NANOBPM_CONSOLE_REMOTE  on — let non-local peers use the console API\n                        \
@@ -34681,6 +34697,34 @@ async fn main() {
         tracing::info!("DEBUG_REST enabled: logging every REST request and response");
     }
 
+    // Remote-peer authentication (issue #2299): loopback is the default bind;
+    // a non-loopback bind refuses to start without NANOBPM_API_TOKEN, and any
+    // request not straight from a loopback peer must send that bearer token.
+    // Inside CORS (added below, so outer) so a browser preflight still gets
+    // its CORS answer; outside every route, so no current or future route is
+    // reachable from the network unauthenticated.
+    let listen_ip = listen_ip_or_exit();
+    {
+        use nano_server_net::remote_auth::{API_TOKEN_ENV, RemoteAuth, resolve_api_token};
+        let token = match resolve_api_token(listen_ip, std::env::var(API_TOKEN_ENV).ok().as_deref())
+        {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        };
+        app = nano_server_net::remote_auth::apply_remote_auth(
+            app,
+            RemoteAuth {
+                token: token.map(std::sync::Arc::from),
+                cluster_secret: falcon::cluster_secret_from_env()
+                    .map(|s| (falcon::CLUSTER_SECRET_HEADER, std::sync::Arc::from(s))),
+                exempt: remote_auth_exempt,
+            },
+        );
+    }
+
     // CORS (issue #2299): OFF by default — browsers apply the same-origin
     // policy, so a page on another origin cannot drive this gateway from a
     // victim's browser. Allow specific origins (the Nano IDE GUI on its own
@@ -35452,7 +35496,6 @@ async fn main() {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(8080);
-    let listen_ip = listen_ip_or_exit();
     let addr = SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
@@ -35539,20 +35582,19 @@ async fn main() {
     // wildcard bind may be IPv6-only, so probe it: the bound socket already
     // accepts into its backlog, so a dual-stack `::` answers the connect.
     let loopback = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), local_port);
-    let companion_needed = match nano_server_runtime::net_exposure::needs_loopback_companion(
-        listen_ip,
-    ) {
-        nano_server_runtime::net_exposure::LoopbackCompanion::No => false,
-        nano_server_runtime::net_exposure::LoopbackCompanion::Yes => true,
-        nano_server_runtime::net_exposure::LoopbackCompanion::IfUnreachable => !matches!(
-            tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                tokio::net::TcpStream::connect(loopback),
-            )
-            .await,
-            Ok(Ok(_))
-        ),
-    };
+    let companion_needed =
+        match nano_server_runtime::net_exposure::needs_loopback_companion(listen_ip) {
+            nano_server_runtime::net_exposure::LoopbackCompanion::No => false,
+            nano_server_runtime::net_exposure::LoopbackCompanion::Yes => true,
+            nano_server_runtime::net_exposure::LoopbackCompanion::IfUnreachable => !matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    tokio::net::TcpStream::connect(loopback),
+                )
+                .await,
+                Ok(Ok(_))
+            ),
+        };
     if companion_needed {
         match tokio::net::TcpListener::bind(loopback).await {
             Ok(companion) => {

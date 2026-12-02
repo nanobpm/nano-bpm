@@ -1188,11 +1188,12 @@ pub(crate) async fn triggers_overview(project: &str) -> Result<Json, TriggerErro
                 "builtin": super::trigger_sources::is_builtin(&kind),
                 "recognized": known.contains(&kind),
                 "action": t.get("action").cloned(),
-                // The generated ingress secret (issue #2299), shown to the
-                // local operator so they can configure the producer.
-                "webhookSecret": (t.get("auth").and_then(Json::as_str) == Some(LOCAL_SECRET_AUTH))
-                    .then(|| secrets.get(&id).and_then(Json::as_str).map(str::to_string))
-                    .flatten(),
+                // Where the generated ingress secret is stored (issue #2299).
+                // Never the secret itself: no secret reaches a console
+                // response; the operator reads it from the owner-only file.
+                "webhookSecretFile": (t.get("auth").and_then(Json::as_str) == Some(LOCAL_SECRET_AUTH)
+                    && secrets.get(&id).and_then(Json::as_str).is_some())
+                    .then_some(LOCAL_SECRETS_FILE),
             }))
         })
         .collect();
@@ -2970,7 +2971,12 @@ for (let i = 0; i < 100; i++) {
         }
         assert!(check_enqueue_target(&name, "hook").is_ok());
         let overview = triggers_overview(&name).await.unwrap();
-        assert_eq!(overview["triggers"][0]["webhookSecret"], json!(secret));
+        // Issue #2299: the overview names the store but never carries the secret.
+        assert_eq!(
+            overview["triggers"][0]["webhookSecretFile"],
+            json!(LOCAL_SECRETS_FILE)
+        );
+        assert!(!serde_json::to_string(&overview).unwrap().contains(&secret));
         // Issue #2299: the store is git-ignored and owner-only.
         let ignore = projects::safe_project_path(&name, LOCAL_SECRETS_GITIGNORE).unwrap();
         let ignore = std::fs::read_to_string(ignore).unwrap();

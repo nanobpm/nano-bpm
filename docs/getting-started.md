@@ -56,6 +56,15 @@ This starts a single-node cluster on port `8080`. Open the web console at
 > proxy** (`tailscale serve`, nginx) in front of the console, list its address
 > in `NANOBPM_TRUSTED_PROXIES` (comma-separated IPs, e.g. `127.0.0.1,::1`).
 > To open the console to remote peers entirely, set `NANOBPM_CONSOLE_REMOTE=on`.
+>
+> **Network exposure.** The gateway listens on loopback (`127.0.0.1`) by
+> default. To listen on another address (`--listen-all`, `--listen <ip>` or
+> `NANOBPM_LISTEN`) you must also set `NANOBPM_API_TOKEN` (at least 32
+> characters, e.g. `openssl rand -hex 32`); the gateway refuses to start
+> otherwise. Every request that does not come straight from a loopback peer
+> must then send `Authorization: Bearer <token>`, except `/health` and the
+> webhook ingresses (they carry their own secret). Cluster members share the
+> token and send it to each other.
 
 ### 3. Install the Nano Workforce extension
 

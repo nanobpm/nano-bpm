@@ -39,3 +39,4 @@ pub mod partition;
 pub mod placement;
 pub mod recovery_throttle;
 pub mod runtime_config;
+pub mod secret_env;

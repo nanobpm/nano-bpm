@@ -279,6 +279,18 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
 ///
 /// `current` is the live, possibly runtime-switched mode (the server passes its
 /// `SharedSlaMode` value in); the env var is reported only as the seed source.
+/// A startup parameter's value as `config/server` reports it (issue #2299):
+/// a credential-named parameter is fully masked, any other value has embedded
+/// URL credentials redacted.
+fn redact_param_value(key: &str, value: &str) -> String {
+    use nano_server_runtime::secret_env::{REDACTED, name_looks_secret, redact_value};
+    if name_looks_secret(key) {
+        REDACTED.to_string()
+    } else {
+        redact_value(value)
+    }
+}
+
 pub fn server_config_json(current: SlaMode) -> serde_json::Value {
     let raw = std::env::var("NANOBPMN_SLA_MODE").ok();
     let params: Vec<EnvParam> = PARAMS
@@ -289,7 +301,10 @@ pub fn server_config_json(current: SlaMode) -> serde_json::Value {
             label,
             description,
             default,
-            value: std::env::var(key).ok().filter(|v| !v.trim().is_empty()),
+            value: std::env::var(key)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| redact_param_value(key, &v)),
         })
         .collect();
 
@@ -478,12 +493,17 @@ pub const IDE_ENV_PREFIX: &str = "NANOBPMN_";
 /// Whether `config/ide` may read env var `name`: it must carry
 /// [`IDE_ENV_PREFIX`] and must not look like one of the server's own
 /// credentials (e.g. `NANOBPMN_CLUSTER_SECRET`).
+///
+/// The credential test is the shared classifier
+/// ([`nano_server_runtime::secret_env::env_name_is_secret`]), which also
+/// refuses anything inside the job secret store's prefix, so a store moved to
+/// a neutral prefix (`NANOBPMN_SECRET_ENV_PREFIX=NANOBPMN_APP_`) cannot leak.
 pub fn ide_env_readable(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    name.starts_with(IDE_ENV_PREFIX)
-        && !["SECRET", "TOKEN", "PASSWORD", "PASSWD", "CREDENTIAL", "KEY"]
-            .iter()
-            .any(|w| upper.contains(w))
+    use nano_server_runtime::secret_env::{
+        SECRET_ENV_PREFIX_ENV, env_name_is_secret, secret_env_prefix,
+    };
+    let prefix = secret_env_prefix(std::env::var(SECRET_ENV_PREFIX_ENV).ok().as_deref());
+    name.starts_with(IDE_ENV_PREFIX) && !env_name_is_secret(name, &prefix)
 }
 
 /// `GET /console/api/config/ide` — toolchain dependencies + language packs.
@@ -557,6 +577,42 @@ mod tests {
         ] {
             assert!(!ide_env_readable(bad), "{bad} must not be readable");
         }
+    }
+
+    /// Issue #2299: a job secret store moved to a neutral prefix is still
+    /// unreadable through `config/ide`.
+    #[test]
+    fn ide_env_never_reads_the_secret_store() {
+        use nano_server_runtime::secret_env::env_name_is_secret;
+        assert!(env_name_is_secret("NANOBPMN_APP_DB", "NANOBPMN_APP_"));
+        assert!(!ide_env_readable("NANOBPMN_SECRET_DB"));
+    }
+
+    /// Issue #2299: `config/server` never echoes a credential — a
+    /// credential-named parameter is masked and URL credentials in any other
+    /// value are redacted. Grep the output for the planted secrets.
+    #[test]
+    fn server_config_values_never_carry_credentials() {
+        for (key, value) in [
+            (
+                "NANOBPMN_NODES",
+                "http://admin:hunter2@n1:8080,http://n2:8080",
+            ),
+            (
+                "NANOBPMN_READ_DB",
+                "postgres://app:hunter2@db/read?password=hunter2",
+            ),
+            ("NANOBPMN_CLUSTER_SECRET", "hunter2"),
+            ("NANOBPMN_SOME_API_KEY", "hunter2"),
+        ] {
+            let out = redact_param_value(key, value);
+            assert!(!out.contains("hunter2"), "{key}: {out}");
+        }
+        assert_eq!(redact_param_value("NANOBPMN_RF", "3"), "3");
+        assert_eq!(
+            redact_param_value("NANOBPMN_NODES", "http://n1:8080,http://n2:8080"),
+            "http://n1:8080,http://n2:8080"
+        );
     }
 
     #[test]
