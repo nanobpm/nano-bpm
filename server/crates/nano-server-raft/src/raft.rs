@@ -175,6 +175,22 @@ pub fn definition_lag_is_environmental(
     leader_watermark > local_watermark
 }
 
+/// The apply path's fail-closed decision (#2284): an apply error aborts the
+/// Raft entry (instead of being recorded as a deterministic rejection) when it
+/// is environmental, or when it is a `ProcessNotFound` on a replica that lags
+/// the leader's stamped deployment watermark.
+pub fn apply_error_aborts_entry(
+    error: &nanobpmn_engine_core::EngineError,
+    leader_watermark: nanobpmn_engine_core::Key,
+    local_watermark: nanobpmn_engine_core::Key,
+) -> bool {
+    error.is_environmental()
+        || (matches!(
+            error,
+            nanobpmn_engine_core::EngineError::ProcessNotFound { .. }
+        ) && definition_lag_is_environmental(leader_watermark, local_watermark))
+}
+
 /// Serialized-size estimate of one `terminal_deadlines` entry: a JSON
 /// `"<key>":<deadline>,` pair with both numbers at full `u64` width (#1856
 /// review). Deliberately an upper bound so batch accounting never undercounts.
@@ -2836,17 +2852,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 crate::cmd_profile::finish(timer, kind);
                                 match outcome {
                                     Err(e)
-                                        if e.is_environmental()
-                                            || (matches!(
-                                                e,
-                                                nanobpmn_engine_core::EngineError::ProcessNotFound { .. }
-                                            ) && definition_lag_is_environmental(
-                                                definition_watermark,
-                                                journal
-                                                    .engine()
-                                                    .state()
-                                                    .process_definition_watermark(),
-                                            )) =>
+                                        if apply_error_aborts_entry(
+                                            &e,
+                                            definition_watermark,
+                                            journal.engine().state().process_definition_watermark(),
+                                        ) =>
                                     {
                                         journal.abort_raft_entry();
                                         return Err(std::io::Error::other(format!(
@@ -4064,6 +4074,20 @@ impl Batcher {
     }
 }
 
+/// The proposing engine's deployment watermark for a command that resolves a
+/// deployed definition (#2284), `0` (no claim) for every other command.
+async fn definition_watermark_for_proposal(
+    engine: &DeepthiHandle,
+    command: &Command,
+) -> nanobpmn_engine_core::Key {
+    if !nanobpmn_engine_core::Engine::command_resolves_deployed_definition(command) {
+        return 0;
+    }
+    engine
+        .with(|journal| journal.engine().state().process_definition_watermark())
+        .await
+}
+
 /// Stamps a command with the authoritative soft-job metadata resolved from the
 /// PROPOSING node's engine, before it enters the Raft log (#963, #1494, #1570):
 ///
@@ -4082,20 +4106,6 @@ impl Batcher {
 /// [`Batcher`] (the sole `client_write` caller), so stamping here covers every
 /// write path by construction: replicas apply the identical stamped command
 /// and persist identical terminal events.
-/// The proposing engine's deployment watermark for a command that resolves a
-/// deployed definition (#2284), `0` (no claim) for every other command.
-async fn definition_watermark_for_proposal(
-    engine: &DeepthiHandle,
-    command: &Command,
-) -> nanobpmn_engine_core::Key {
-    if !nanobpmn_engine_core::Engine::command_resolves_deployed_definition(command) {
-        return 0;
-    }
-    engine
-        .with(|journal| journal.engine().state().process_definition_watermark())
-        .await
-}
-
 async fn stamp_for_proposal(
     engine: &DeepthiHandle,
     command: Command,
@@ -5896,10 +5906,6 @@ mod tests {
         );
     }
 
-    /// #2004: the event-gateway-runtime stamp is additive on the wire — an
-    /// unstamped (or pre-#2004) entry carries no field and decodes as the
-    /// legacy `false`; a stamped one round-trips, and the size estimate never
-    /// undercounts it.
     #[test]
     fn replicated_command_definition_watermark_is_additive_on_the_wire() {
         // #2284: an unstamped entry omits the field and decodes as 0 (no claim).
@@ -5934,6 +5940,24 @@ mod tests {
         assert!(!definition_lag_is_environmental(0, 0));
     }
 
+    /// #2284: the apply path aborts the entry for a `ProcessNotFound` only on
+    /// a replica lagging the leader's stamped watermark; an unstamped (0)
+    /// entry or a caught-up replica records the deterministic rejection.
+    #[test]
+    fn apply_guard_fails_closed_only_on_definition_lag() {
+        let not_found = nanobpmn_engine_core::EngineError::ProcessNotFound {
+            process_id: "p".into(),
+        };
+        assert!(apply_error_aborts_entry(&not_found, 5, 4));
+        assert!(!apply_error_aborts_entry(&not_found, 0, 4));
+        assert!(!apply_error_aborts_entry(&not_found, 0, 0));
+        assert!(!apply_error_aborts_entry(&not_found, 5, 5));
+    }
+
+    /// #2004: the event-gateway-runtime stamp is additive on the wire — an
+    /// unstamped (or pre-#2004) entry carries no field and decodes as the
+    /// legacy `false`; a stamped one round-trips, and the size estimate never
+    /// undercounts it.
     #[test]
     fn replicated_command_event_gateway_runtime_is_additive_on_the_wire() {
         let plain = ReplicatedCommand::new(Command::cancel_instance(42), 10);
