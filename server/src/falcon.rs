@@ -248,6 +248,9 @@ struct Connection {
     /// Channel limits this connection was admitted under (#2302).
     limits: FalconLimits,
     closed: AtomicBool,
+    /// Flipped to `true` on teardown (unregister); cancels the connection's
+    /// detached completion waits (#2302).
+    disconnected: tokio::sync::watch::Sender<bool>,
     /// Set by the dispatcher when it had credited demand but the outbound socket
     /// buffer was full; the writer task clears it and wakes the dispatcher once a
     /// frame drains, so re-dispatch is push-driven instead of waiting for the
@@ -374,6 +377,7 @@ impl Registry {
             return false;
         };
         conn.closed.store(true, Ordering::Relaxed);
+        conn.disconnected.send_replace(true);
         crate::metrics::stream_connection_dec();
         let mut by_type = self.by_type.lock().unwrap_or_else(|e| e.into_inner());
         for ids in by_type.values_mut() {
@@ -919,6 +923,7 @@ async fn handle_socket(socket: WebSocket, state: CsState, default_worker: String
         )),
         limits,
         closed: AtomicBool::new(false),
+        disconnected: tokio::sync::watch::channel(false).0,
         wants_redispatch: Arc::new(AtomicBool::new(false)),
         last_seen_ms: AtomicU64::new(now_millis()),
         shutdown: Notify::new(),
@@ -1238,6 +1243,22 @@ async fn handle_client_frame(
             // create below. The forwarded create is counted on the owner (its
             // `create_forwarded`), so per-node metrics reflect the real placement.
             let awaiting = await_completion.unwrap_or(false);
+            // Reserve the completion-wait permit BEFORE creating or acknowledging
+            // the instance (#2302): rejecting after a 200 would send a second,
+            // ignored result and leave the client's await pending forever.
+            let await_permit = if awaiting {
+                match reserve_await_slot(conn, corr) {
+                    Some(permit) => Some(permit),
+                    None => {
+                        // The consumed submission credit produced no create: hand
+                        // it back so the window does not shrink.
+                        grant_submission_credit_if_clear(server, conn, 1);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let raft_active = server.raft_replicated();
             // Acquire an in-flight-create slot if this create is eligible for the
             // spawn path (non-await, under Raft). The permit is moved into the
@@ -1432,10 +1453,11 @@ async fn handle_client_frame(
                             "processCompleted": sync_completed,
                         })),
                     });
-                    if await_completion.unwrap_or(false) {
+                    if let Some(permit) = await_permit {
                         // Emit completion asynchronously (the task returns
                         // immediately if the instance is already terminal).
                         spawn_await_completion(
+                            permit,
                             server.clone(),
                             conn.clone(),
                             corr,
@@ -1684,7 +1706,11 @@ async fn handle_client_frame(
                 // Reuse the same async await path as `CreateInstance{awaitCompletion}`:
                 // it resolves immediately for an already-terminal (possibly evicted)
                 // instance, since the read model is durable history.
+                let Some(permit) = reserve_await_slot(conn, corr) else {
+                    return;
+                };
                 spawn_await_completion(
+                    permit,
                     server.clone(),
                     conn.clone(),
                     corr,
@@ -2744,6 +2770,7 @@ pub(crate) fn to_engine_vars(
 /// and emits an `InstanceCompleted` frame correlated by `corr`. Far cheaper than
 /// holding an HTTP request: just a `Notify` await plus a read-model lookup.
 fn spawn_await_completion(
+    permit: tokio::sync::OwnedSemaphorePermit,
     server: ServerImpl,
     conn: Arc<Connection>,
     corr: u64,
@@ -2751,23 +2778,21 @@ fn spawn_await_completion(
     fetch_variables: Option<Vec<String>>,
     request_timeout: Option<i64>,
 ) {
-    // Per-connection in-flight wait cap (#2302).
-    let Ok(permit) = conn.await_slots.clone().try_acquire_owned() else {
-        crate::metrics::record_stream_frame("rejected_await_cap");
-        conn.send(ServerFrame::CommandResult {
-            corr,
-            status: 429,
-            body: Some(Value::String(
-                "in-flight await limit per connection reached".to_string(),
-            )),
-        });
-        return;
-    };
+    let mut disconnected = conn.disconnected.subscribe();
     tokio::spawn(async move {
         let _permit = permit;
-        let (variables, completed) = server
-            .await_completion_for_stream(instance_key, fetch_variables.as_ref(), request_timeout)
-            .await;
+        // Connection-owned (#2302): a disconnect cancels the wait, so a client
+        // cannot park waits past its own lifetime and accumulate tasks by
+        // reconnecting.
+        let wait = server.await_completion_for_stream(
+            instance_key,
+            fetch_variables.as_ref(),
+            request_timeout,
+        );
+        let (variables, completed) = tokio::select! {
+            out = wait => out,
+            _ = disconnected.wait_for(|gone| *gone) => return,
+        };
         let variables = serde_json::to_value(&variables).unwrap_or(Value::Null);
         conn.send(ServerFrame::InstanceCompleted {
             corr,
@@ -2776,6 +2801,25 @@ fn spawn_await_completion(
             variables,
         });
     });
+}
+
+/// Reserves one per-connection in-flight wait slot (#2302), or sends the single
+/// 429 result for `corr` and returns `None` when the cap is reached.
+fn reserve_await_slot(conn: &Connection, corr: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    match conn.await_slots.clone().try_acquire_owned() {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            crate::metrics::record_stream_frame("rejected_await_cap");
+            conn.send(ServerFrame::CommandResult {
+                corr,
+                status: 429,
+                body: Some(Value::String(
+                    "in-flight await limit per connection reached".to_string(),
+                )),
+            });
+            None
+        }
+    }
 }
 
 /// Grants `n` submission credits to a connection unless intake is hard-blocked,
@@ -3570,6 +3614,7 @@ mod registry_tests {
             await_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             limits: FalconLimits::client_from_env(),
             closed: AtomicBool::new(false),
+            disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             shutdown: Notify::new(),
@@ -3597,6 +3642,7 @@ mod registry_tests {
             await_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             limits: FalconLimits::client_from_env(),
             closed: AtomicBool::new(false),
+            disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             shutdown: Notify::new(),
@@ -3891,6 +3937,7 @@ mod registry_tests {
             await_slots: Arc::new(tokio::sync::Semaphore::new(8)),
             limits: FalconLimits::client_from_env(),
             closed: AtomicBool::new(false),
+            disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             shutdown: Notify::new(),
@@ -4915,6 +4962,7 @@ mod limits_tests {
             await_slots: Arc::new(tokio::sync::Semaphore::new(awaits)),
             limits,
             closed: AtomicBool::new(false),
+            disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             shutdown: Notify::new(),
@@ -5101,5 +5149,79 @@ mod limits_tests {
         )
         .await;
         assert_eq!(status(rx.try_recv().ok()), 429);
+    }
+
+    #[tokio::test]
+    async fn an_awaiting_create_at_the_await_cap_is_refused_once_before_creating() {
+        // Review on #2379: the cap was checked after the 200, so the client got
+        // a second (ignored) result and its await hung. Now exactly one 429.
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, mut rx) = conn_with(limits(4), 0);
+        conn.submission_outstanding.store(1, Ordering::Relaxed);
+        handle_client_frame(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            ClientFrame::CreateInstance {
+                corr: 5,
+                process_definition_id: Some("nope".into()),
+                process_definition_key: None,
+                variables: None,
+                await_completion: Some(true),
+                fetch_variables: None,
+                request_timeout: None,
+            },
+            Channel::Client,
+        )
+        .await;
+        match rx.try_recv().ok() {
+            Some(ServerFrame::CommandResult {
+                corr: 5,
+                status: 429,
+                body: Some(Value::String(msg)),
+            }) => assert!(msg.contains("await"), "{msg}"),
+            other => panic!("expected one await-cap 429, got {other:?}"),
+        }
+        assert!(
+            !matches!(rx.try_recv().ok(), Some(ServerFrame::CommandResult { .. })),
+            "no second result for the same corr"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_connection_owned_waits() {
+        // Review on #2379: detached waits outlived their connection, so
+        // connect/await/disconnect cycles accumulated tasks without bound.
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        for _ in 0..3 {
+            let (conn, _rx) = conn_with(limits(4), 1);
+            registry.register(conn.clone());
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                ClientFrame::AwaitInstance {
+                    corr: 1,
+                    process_instance_key: "123".into(),
+                    fetch_variables: None,
+                    request_timeout: Some(600_000),
+                },
+                Channel::Client,
+            )
+            .await;
+            assert_eq!(conn.await_slots.available_permits(), 0, "wait in flight");
+            assert!(registry.unregister(conn.id));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while conn.await_slots.available_permits() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("disconnect must cancel the wait and free its permit");
+        }
     }
 }
