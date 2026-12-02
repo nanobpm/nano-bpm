@@ -15966,7 +15966,15 @@ mod element_instance_tests {
             assert_eq!(store.correlated_message_subscriptions().len(), 1);
             let evicted = if adaptive {
                 let mut conn = store.conn.lock().unwrap();
-                super::prune_oldest_terminal(&mut conn, 10).unwrap()
+                super::prune_oldest_terminal(
+                    &mut conn,
+                    10,
+                    None,
+                    &store.write_lock,
+                    super::ARCHIVE_HOOK_MAX_BYTES,
+                )
+                .unwrap()
+                .count
             } else {
                 let newer = Event::ProcessInstanceCreated {
                     instance_key: INST + 1_000,
@@ -15984,7 +15992,7 @@ mod element_instance_tests {
                     instance_key: INST + 1_000,
                 };
                 store.export(&[&newer, &done]).unwrap();
-                store.prune_terminal_instances(1, 0).unwrap()
+                store.prune_terminal_instances(1, 0).unwrap().count
             };
             assert!(evicted >= 1);
             assert!(store.process_instance(INST).is_none());
