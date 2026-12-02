@@ -4,6 +4,7 @@ import {
   decideAppViewMessage,
   DEFINITION_PREVIEW_MAX_XML,
   DEFINITION_PREVIEW_STASH_KEY,
+  isOnAppRoute,
 } from "./appViewMessage.ts";
 import {
   INSTANCE_DEEP_LINK_PARAM,
@@ -166,4 +167,12 @@ test("definitionPreview rejects non-XML, non-string, oversized, or missing paylo
     }),
     null,
   );
+});
+
+test("isOnAppRoute is true only on the named app's route", () => {
+  assert.equal(isOnAppRoute("/console/apps/urban", "urban"), true);
+  assert.equal(isOnAppRoute("/console/apps/urban/", "urban"), true);
+  assert.equal(isOnAppRoute("/console/topology", "urban"), false);
+  assert.equal(isOnAppRoute("/console/apps/other", "urban"), false);
+  assert.equal(isOnAppRoute("/console/apps/my-urban", "urban"), false);
 });

@@ -18,10 +18,6 @@ unsound = "all"
 # the workspaces that do not carry that crate.
 unused-ignored-advisory = "allow"
 ignore = [
-  # Bundled SQLite < 3.54 (rusqlite 0.32). Exposure needs a crafted db + -wal
-  # pair written by a less-trusted local party; the read model only opens
-  # files the server itself created. Fix = rusqlite 0.41 (#2294).
-  { id = "RUSTSEC-2026-0459", reason = "local-only, server opens only its own SQLite files; rusqlite bump tracked in #2294" },
   # chrono marked unmaintained, no maintained drop-in; also pulled by openraft.
   { id = "RUSTSEC-2026-0543", reason = "unmaintained notice, no safe upgrade; transitive via openraft too" },
   # Transitive unmaintained notices surfaced once unmaintained = "all" (no
