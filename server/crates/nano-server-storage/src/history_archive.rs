@@ -336,9 +336,6 @@ fn repair_manifest_tail(path: &Path) -> io::Result<()> {
     file.sync_all()
 }
 
-/// `create_dir_all` that also fsyncs the parent of every directory it
-/// created, so a power loss cannot drop the new directory entries (and with
-/// them the acknowledged archive files beneath) after eviction committed.
 /// The sequence after `last` (0 when there is none). Errors instead of
 /// wrapping or saturating, either of which would reuse an existing segment.
 fn next_seq(last: Option<u32>) -> io::Result<u32> {
@@ -350,6 +347,9 @@ fn next_seq(last: Option<u32>) -> io::Result<u32> {
     }
 }
 
+/// `create_dir_all` that also fsyncs the parent of every directory it
+/// created, so a power loss cannot drop the new directory entries (and with
+/// them the acknowledged archive files beneath) after eviction committed.
 fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
     let mut missing = Vec::new();
     let mut cur = Some(dir);
@@ -671,6 +671,13 @@ mod tests {
         a.current = None;
         let perms = std::fs::metadata(&dir).unwrap().permissions();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        // Root (e.g. CI containers) bypasses the mode bits; then the scan
+        // cannot be made to fail this way, so there is nothing to test.
+        if std::fs::read_dir(&dir).is_ok() {
+            std::fs::set_permissions(&dir, perms).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
         let r = a.append(&["{\"instanceKey\":2}".to_string()], 0);
         std::fs::set_permissions(&dir, perms).unwrap();
         assert!(
