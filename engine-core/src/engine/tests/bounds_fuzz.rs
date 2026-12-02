@@ -14,6 +14,10 @@ use super::*;
 /// The stack a production worker thread gets.
 const WORKER_STACK: usize = 2 * 1024 * 1024;
 
+#[allow(
+    clippy::disallowed_methods,
+    reason = "test-only knob for the fuzz case count; never on the apply path"
+)]
 fn cases() -> u64 {
     std::env::var("BOUNDS_FUZZ_CASES")
         .ok()
@@ -55,15 +59,77 @@ fn on_worker_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) ->
 /// extreme numbers, regex back-tracking, string growth and every builtin
 /// family.
 const FEEL_TOKENS: &[&str] = &[
-    "(", ")", "[", "]", "{", "}", ",", ":", "..", "+", "-", "*", "/", "**", "=", "!=", "<",
-    ">", "and", "or", "not(", "if", "then", "else", "for", "x", "in", "return", "some",
-    "every", "satisfies", "1", "0", "-1", "9223372036854775807", "-9223372036854775808",
-    "1e308", "\"a\"", "\"(a+)+$\"", "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\"", "null", "true",
-    "count(", "sum(", "product(", "string length(", "substring(", "matches(", "replace(",
-    "split(", "string join(", "sublist(", "insert before(", "repeat(", "decimal(",
-    "floor(", "modulo(", "abs(", "date(", "duration(", "\"P999999999Y\"", "now()",
-    "range(", "sort(", "distinct values(", "flatten(", "concatenate(", "list contains(",
-    "x.y", "function(", "@\"2026-01-01\"",
+    "(",
+    ")",
+    "[",
+    "]",
+    "{",
+    "}",
+    ",",
+    ":",
+    "..",
+    "+",
+    "-",
+    "*",
+    "/",
+    "**",
+    "=",
+    "!=",
+    "<",
+    ">",
+    "and",
+    "or",
+    "not(",
+    "if",
+    "then",
+    "else",
+    "for",
+    "x",
+    "in",
+    "return",
+    "some",
+    "every",
+    "satisfies",
+    "1",
+    "0",
+    "-1",
+    "9223372036854775807",
+    "-9223372036854775808",
+    "1e308",
+    "\"a\"",
+    "\"(a+)+$\"",
+    "\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaab\"",
+    "null",
+    "true",
+    "count(",
+    "sum(",
+    "product(",
+    "string length(",
+    "substring(",
+    "matches(",
+    "replace(",
+    "split(",
+    "string join(",
+    "sublist(",
+    "insert before(",
+    "repeat(",
+    "decimal(",
+    "floor(",
+    "modulo(",
+    "abs(",
+    "date(",
+    "duration(",
+    "\"P999999999Y\"",
+    "now()",
+    "range(",
+    "sort(",
+    "distinct values(",
+    "flatten(",
+    "concatenate(",
+    "list contains(",
+    "x.y",
+    "function(",
+    "@\"2026-01-01\"",
 ];
 
 fn feel_soup(rng: &mut Rng) -> String {
@@ -95,7 +161,12 @@ fn random_bounded_feel_never_aborts() {
 /// cyclic. Gateway conditions read `go`, so some graphs terminate and some
 /// spin without a wait state.
 fn random_process(rng: &mut Rng) -> String {
-    const KINDS: &[&str] = &["exclusiveGateway", "parallelGateway", "inclusiveGateway", "manualTask"];
+    const KINDS: &[&str] = &[
+        "exclusiveGateway",
+        "parallelGateway",
+        "inclusiveGateway",
+        "manualTask",
+    ];
     let n = 2 + rng.below(5);
     let kinds: Vec<&str> = (0..n).map(|_| rng.pick(KINDS)).collect();
     let mut nodes = String::new();
@@ -189,4 +260,3 @@ fn random_bounded_models_never_abort_and_stay_in_budget() {
         });
     }
 }
-

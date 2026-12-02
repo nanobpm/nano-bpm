@@ -3233,8 +3233,7 @@ impl Engine {
         // spent, the join does not fire: the arrival waits on the parked join
         // like a rejected one (no token is lost) under a
         // `STEP_BUDGET_EXCEEDED` incident whose resolution re-evaluates it.
-        if accepted && self.charge_activation(instance_key) == super::step_budget::Admission::Park
-        {
+        if accepted && self.charge_activation(instance_key) == super::step_budget::Admission::Park {
             let eik = match open {
                 Some(eik) => eik,
                 None => self.open_join(instance_key, &element_id, scope, &mut events),

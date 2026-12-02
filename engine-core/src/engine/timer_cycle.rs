@@ -85,7 +85,13 @@ impl TimerCycle {
     fn is_repeating_zero_period(&self) -> bool {
         let zero = matches!(
             self.schedule,
-            Schedule::Interval { period: Period { months: 0, millis: 0 }, .. }
+            Schedule::Interval {
+                period: Period {
+                    months: 0,
+                    millis: 0
+                },
+                ..
+            }
         );
         zero && !matches!(self.repetitions, Some(0 | 1))
     }
