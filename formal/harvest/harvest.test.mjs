@@ -1352,3 +1352,65 @@ test('a row lambda naming an unshadowed class constant resolves it (#2264 review
   assert.equal(chains[0].reason, null, JSON.stringify(chains[0]));
   assert.ok(JSON.stringify(chains[0].calls).includes('rowItem'));
 });
+
+// --- ambiguous ownership / indirect Consumer shadowing (#2305) ---------------
+
+const MI_PARAMS = `@Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+  @Parameterized.Parameters public static Object[][] p() {
+    return new Object[][] { {"parallel", m -> m.parallel()}, {"sequential", m -> m.sequential()} };
+  }`;
+const miKinds = (c) => c.calls.filter((x) => x.m === 'parallel' || x.m === 'sequential').map((x) => x.m);
+
+test('a local Consumer binds only inside its own method, not file-wide (#2305)', () => {
+  const chains = parseFile(`class T {
+      void a() { final Consumer<MultiInstanceLoopCharacteristicsBuilder> mi = m -> m.parallel();
+        Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(mi)).endEvent().done(); }
+      void b() { final Consumer<MultiInstanceLoopCharacteristicsBuilder> mi = m -> m.sequential();
+        Bpmn.createExecutableProcess("q").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(mi)).endEvent().done(); }
+    }`);
+  assert.deepEqual(chains.map(miKinds), [['parallel'], ['sequential']]);
+  for (const c of chains) assert.equal(c.reason, null);
+});
+
+test("another method's local Consumer does not resolve a same-named parameter (#2305)", () => {
+  const [c] = parseFile(`class T {
+      void a() { final Consumer<MultiInstanceLoopCharacteristicsBuilder> mi = m -> m.sequential(); }
+      void b(Consumer<MultiInstanceLoopCharacteristicsBuilder> mi) {
+        Bpmn.createExecutableProcess("q").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(mi)).endEvent().done(); }
+    }`);
+  assert.deepEqual(miKinds(c), []);
+});
+
+test('same-named Consumer fields of two nested classes are an ambiguous owner diagnostic (#2305)', () => {
+  const [c] = parseFile(`class T {
+      static class A { static final Consumer<MultiInstanceLoopCharacteristicsBuilder> MI = m -> m.parallel(); }
+      static class B { static final Consumer<MultiInstanceLoopCharacteristicsBuilder> MI = m -> m.sequential(); }
+      void t() { Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(MI)).endEvent().done(); }
+    }`);
+  assert.match(c.reason ?? '', /^ambiguous-consumer-owner: MI/);
+});
+
+test('a named Consumer that reads the parameterised field indirectly is a diagnostic, not a model (#2305)', () => {
+  const chains = parseFile(`class T { ${MI_PARAMS}
+      private final Consumer<MultiInstanceLoopCharacteristicsBuilder> composed = m -> { miBuilder.accept(m); };
+      void a() { Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(composed)).endEvent().done(); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].reason, 'indirect-parameterised-consumer: composed reads miBuilder');
+});
+
+test('a call site whose helper name has several one-parameter declarations is an ambiguous owner (#2305)', () => {
+  for (const other of [
+    'static class B { BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) { return null; } }',
+    'BpmnModelInstance process(String s) { return null; }',
+  ]) {
+    const chains = parseFile(`class T { ${MI_PARAMS}
+        static class A { BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+          return Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(builder)).endEvent().done(); } }
+        ${other}
+        void t() { process(miBuilder); }
+      }`);
+    assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
+    for (const c of chains) assert.match(c.reason ?? '', /ambiguous method owner: 2 one-parameter process/);
+  }
+});

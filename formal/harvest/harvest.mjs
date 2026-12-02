@@ -343,6 +343,18 @@ function insideCode(src, at) {
  */
 export function collectConsumers(src) {
   const consumers = {};
+  for (const d of collectConsumerDecls(src)) consumers[d.name] = d.expr;
+  return consumers;
+}
+
+/**
+ * Every `Consumer<…> NAME = <lambda>;` declaration in `src`, with its offset
+ * (`at`, the start of the match) and the end of its declarator (`end`, just
+ * after `=`) — the single declaration scan behind collectConsumers and the
+ * scope-aware visibleConsumers (#2305).
+ */
+export function collectConsumerDecls(src) {
+  const decls = [];
   // `Consumer<...> NAME = <lambda>;` — the lambda runs to the terminating `;`
   // at depth 0 (the field initializer). Capture the raw lambda expression.
   const re = /\bConsumer\s*<[^>]*>\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*/g;
@@ -368,9 +380,63 @@ export function collectConsumers(src) {
     const expr = unwrapConsumerExpr(src.slice(start, end), src);
     // Only a bare lambda (contains `->`, no top-level `.andThen` composition).
     if (!expr.includes('->')) continue;
-    consumers[m[1]] = expr;
+    decls.push({ name: m[1], expr, at: m.index, end: start });
   }
-  return consumers;
+  return decls;
+}
+
+/**
+ * The named Consumers visible at offset `at` of `src` (comment-stripped), as
+ * `{ consumers, ambiguous }` (#2305). A Consumer declared as a local only binds
+ * inside its own method, while its block is still open — never file-wide,
+ * where a same-named local of another method would silently replace it. A
+ * class-level Consumer binds unless a parameter or local of the enclosing
+ * method shadows it. When the owner of a name cannot be decided (two
+ * candidate declarations in scope, e.g. same-named fields of two nested
+ * classes), or the lambda indirectly reads a runtime-parameterised Consumer
+ * field (whose value differs per `@Parameters` row), the name is not bound
+ * and `ambiguous[name]` carries the diagnostic instead of guessing.
+ */
+export function visibleConsumers(src, decls, at, paramFields = []) {
+  const code = maskLiterals(src);
+  const byName = new Map();
+  for (const d of decls) {
+    if (!byName.has(d.name)) byName.set(d.name, []);
+    byName.get(d.name).push(d);
+  }
+  const consumers = {};
+  const ambiguous = {};
+  const chainOwner = enclosingMethod(src, at);
+  for (const [name, ds] of byName) {
+    const locals = [];
+    const fields = [];
+    for (const d of ds) {
+      const owner = enclosingMethod(src, d.at);
+      if (owner === null) fields.push(d);
+      else if (d.at < at && chainOwner !== null && chainOwner.outerIndex === owner.outerIndex &&
+        scopeOpen(code, d.end, at, false)) locals.push(d);
+    }
+    let chosen;
+    if (locals.length === 1) chosen = locals[0];
+    else if (locals.length > 1) {
+      ambiguous[name] = `ambiguous-consumer-owner: ${name} (${locals.length} locals in scope)`;
+      continue;
+    } else if (fields.length === 0) continue;
+    else if (!resolvesToField(code, at, name)) continue; // shadowed: a parameter/local of the chain's method
+    else if (fields.length > 1) {
+      ambiguous[name] = `ambiguous-consumer-owner: ${name} (${fields.length} class-level declarations)`;
+      continue;
+    } else chosen = fields[0];
+    const masked = maskLiterals(chosen.expr);
+    const indirect = paramFields.find((f) =>
+      new RegExp(`(?<![A-Za-z0-9_$.])${esc(f)}(?![A-Za-z0-9_$])`).test(masked));
+    if (indirect !== undefined) {
+      ambiguous[name] = `indirect-parameterised-consumer: ${name} reads ${indirect}`;
+      continue;
+    }
+    consumers[name] = chosen.expr;
+  }
+  return { consumers, ambiguous };
 }
 
 /**
@@ -1028,7 +1094,7 @@ function opensNestedScope(m) {
 // depends on a runtime-parameterised Consumer — see expandParameterised).
 export function parseFile(src) {
   const clean = stripComments(src);
-  const consumers = collectConsumers(clean);
+  const consumerDecls = collectConsumerDecls(clean);
   const params = collectParameterisedConsumers(clean);
   const chains = [];
   let idx = 0;
@@ -1041,6 +1107,20 @@ export function parseFile(src) {
     // collect from the OUTERMOST one (#2264 review).
     const constants = collectConstants(clean, { from: method ? method.outerIndex : 0, to: at });
     const bindings = params ? parameterisedBindings(clean, at, params) : null;
+    const { consumers, ambiguous } = visibleConsumers(clean, consumerDecls, at, params ? params.fields : []);
+    // A chain that references a Consumer whose owner could not be decided gets
+    // that diagnostic as its reason, never a guessed model (#2305).
+    const chainText = maskLiterals(statementText(clean, at));
+    const diagnose = (parsed, bound) => {
+      for (const [name, diag] of Object.entries(ambiguous)) {
+        if (Object.hasOwn(bound, name)) continue;
+        if (new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}(?![A-Za-z0-9_$])`).test(chainText)) {
+          parsed.reason = diag;
+          break;
+        }
+      }
+      return parsed;
+    };
     if (bindings) {
       // Row lambdas are declared at class scope (the provider), so they never
       // see the chain method's `final` locals: a row lambda naming one would be
@@ -1065,7 +1145,7 @@ export function parseFile(src) {
           if (shadow !== undefined) { unbound = `${field} (row lambda names method-local ${shadow})`; continue; }
           bound[name] = expr;
         }
-        const parsed = parseChain(clean, at, constants, bound);
+        const parsed = diagnose(parseChain(clean, at, constants, bound), bound);
         // A field the row could not bind (non-identity helper, reassigned
         // field, non-lambda cell) must not be replayed as an opaque argument:
         // the chain is unresolved for that row (#2264 review).
@@ -1073,7 +1153,7 @@ export function parseFile(src) {
         chains.push({ ...parsed, index, variant: row.label });
       }
     } else {
-      chains.push({ ...parseChain(clean, at, constants, consumers), index, variant: null });
+      chains.push({ ...diagnose(parseChain(clean, at, constants, consumers), consumers), index, variant: null });
     }
     idx = at + 'Bpmn.createExecutableProcess'.length;
     index++;
@@ -1118,8 +1198,17 @@ function parameterisedBindings(src, at, params) {
   // site: an overload of another arity would bind the wrong parameter (#2264
   // review). Arguments are not resolved positionally.
   if (method && method.params.length === 1) {
+    // A bare `name(field)` call site names its helper only by method name: if
+    // the file declares several one-parameter methods of that name (in nested
+    // classes, or overloads by type), which one the call reaches is not
+    // decided here, so every row is left unresolved with a diagnostic (#2305).
+    const owners = oneParamDeclarations(code, method.name);
     for (const p of method.consumerParams) {
       if (!refs(p)) continue;
+      if (owners > 1) {
+        out.push([p, `${p} (ambiguous method owner: ${owners} one-parameter ${method.name}(…) declarations)`]);
+        continue;
+      }
       // A helper parameter written before the chain no longer holds the
       // caller's value: bind it to a non-row key so every row is unresolved.
       if (isFieldReassigned(code.slice(method.index, at), p)) {
@@ -1145,6 +1234,19 @@ function parameterisedBindings(src, at, params) {
     }
   }
   return out.length ? out : null;
+}
+
+/** How many one-parameter method declarations named `name` the literal-masked `code` has. */
+function oneParamDeclarations(code, name) {
+  const decl = new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}\\s*\\(([^()]*)\\)\\s*(?:throws\\s[^{;]*)?\\{`, 'g');
+  let n = 0;
+  let m;
+  while ((m = decl.exec(code))) {
+    const before = code.slice(0, m.index).trimEnd();
+    if (!/[A-Za-z0-9_$>\]]$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
+    if (paramNames(m[1]).length === 1) n++;
+  }
+  return n;
 }
 
 function esc(name) {
