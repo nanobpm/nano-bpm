@@ -331,6 +331,52 @@ function insideCode(src, at) {
 }
 
 /**
+ * True when `text` (literal-masked Java) contains a FREE reference to the
+ * identifier `name`: an occurrence not preceded by `.` and not bound by an
+ * enclosing lambda parameter of the same name (#2305 review). A lambda's
+ * parameters bind from its parameter list to the end of its body — the first
+ * unmatched closer, or a top-level `,`/`;` of an expression body.
+ */
+export function freeRefs(text, name) {
+  const occ = new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}(?![A-Za-z0-9_$])`, 'g');
+  const bound = [];
+  const arrow = /->/g;
+  let a;
+  while ((a = arrow.exec(text))) {
+    const before = text.slice(0, a.index);
+    let params;
+    let pstart;
+    const single = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(before);
+    const list = /\(([^()]*)\)\s*$/.exec(before);
+    if (list) { params = list[1].split(',').map((p) => p.trim().split(/\s+/).pop()); pstart = list.index; }
+    else if (single) { params = [single[1]]; pstart = single.index; }
+    else continue;
+    if (!params.includes(name)) continue;
+    let depth = 0;
+    let end = text.length;
+    let i = a.index + 2;
+    while (i < text.length && /\s/.test(text[i])) i++;
+    const block = text[i] === '{';
+    for (; i < text.length; i++) {
+      const c = text[i];
+      if (c === '(' || c === '{' || c === '[') depth++;
+      else if (c === ')' || c === '}' || c === ']') {
+        if (depth === 0) { end = i; break; }
+        depth--;
+        if (block && depth === 0) { end = i + 1; break; }
+      } else if (!block && depth === 0 && (c === ',' || c === ';')) { end = i; break; }
+    }
+    bound.push([pstart, end]);
+  }
+  let m;
+  while ((m = occ.exec(text))) {
+    const p = m.index;
+    if (!bound.some(([s0, e]) => p >= s0 && p < e)) return true;
+  }
+  return false;
+}
+
+/**
  * Collect the named `Consumer<…>` fields a test file declares as a single
  * config lambda — the Zeebe MI tests bind the shared multi-instance config to a
  * `private static final Consumer<MultiInstanceLoopCharacteristicsBuilder>
@@ -406,6 +452,7 @@ export function visibleConsumers(src, decls, at, paramFields = []) {
   }
   const consumers = {};
   const ambiguous = {};
+  const chosenDecl = new Map();
   const chainOwner = enclosingMethod(src, at);
   for (const [name, ds] of byName) {
     const locals = [];
@@ -428,13 +475,32 @@ export function visibleConsumers(src, decls, at, paramFields = []) {
       continue;
     } else chosen = fields[0];
     const masked = maskLiterals(chosen.expr);
-    const indirect = paramFields.find((f) =>
-      new RegExp(`(?<![A-Za-z0-9_$.])${esc(f)}(?![A-Za-z0-9_$])`).test(masked));
+    const indirect = paramFields.find((f) => freeRefs(masked, f));
     if (indirect !== undefined) {
       ambiguous[name] = `indirect-parameterised-consumer: ${name} reads ${indirect}`;
       continue;
     }
     consumers[name] = chosen.expr;
+    chosenDecl.set(name, chosen);
+  }
+  // A class-level Consumer's captured Consumer names resolve at its
+  // declaration (class scope), but the chain substitutes them from the
+  // chain's bindings. When those differ (a chain-method local shadows the
+  // captured field, or its owner is ambiguous), diagnose rather than rebind
+  // the capture to the wrong declaration (#2305 review).
+  for (const [name, d] of chosenDecl) {
+    if (enclosingMethod(src, d.at) !== null) continue;
+    const masked = maskLiterals(d.expr);
+    for (const [other, ods] of byName) {
+      if (other === name || !freeRefs(masked, other)) continue;
+      const fieldDecls = ods.filter((o) => enclosingMethod(src, o.at) === null);
+      const atChain = chosenDecl.get(other);
+      if (fieldDecls.length !== 1 || atChain !== fieldDecls[0]) {
+        delete consumers[name];
+        ambiguous[name] = `consumer-capture-mismatch: ${name} captures ${other}`;
+        break;
+      }
+    }
   }
   return { consumers, ambiguous };
 }
@@ -1114,7 +1180,7 @@ export function parseFile(src) {
     const diagnose = (parsed, bound) => {
       for (const [name, diag] of Object.entries(ambiguous)) {
         if (Object.hasOwn(bound, name)) continue;
-        if (new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}(?![A-Za-z0-9_$])`).test(chainText)) {
+        if (freeRefs(chainText, name)) {
           parsed.reason = diag;
           break;
         }

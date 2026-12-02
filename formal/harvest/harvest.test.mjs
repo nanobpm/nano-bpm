@@ -5,6 +5,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import {
+  freeRefs,
   stripComments, splitArgs, resolveArg, collectConstants, resolveLambda,
   parseChain, parseFile, canonicaliseXml,
 } from './harvest.mjs';
@@ -1413,4 +1414,55 @@ test('a call site whose helper name has several one-parameter declarations is an
     assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
     for (const c of chains) assert.match(c.reason ?? '', /ambiguous method owner: 2 one-parameter process/);
   }
+});
+
+// --- lexical bindings: lambda parameters shadow Consumer names (#2305 review) ---
+
+test('a field Consumer capturing a name the chain method shadows is diagnosed, not rebound (#2305 review)', () => {
+  const [c] = parseFile(`class T {
+      void t() { final Consumer<MultiInstanceLoopCharacteristicsBuilder> BASE = m -> m.sequential();
+        Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(APPLY)).endEvent().done(); }
+      static final Consumer<MultiInstanceLoopCharacteristicsBuilder> BASE = m -> m.parallel();
+      static final Consumer<MultiInstanceLoopCharacteristicsBuilder> APPLY = m -> { m.zeebeInputCollectionExpression("x"); BASE.accept(m); };
+    }`);
+  assert.equal(c.reason, 'consumer-capture-mismatch: APPLY captures BASE');
+});
+
+test('a field Consumer capturing an unshadowed field still resolves (#2305 review)', () => {
+  const [c] = parseFile(`class T {
+      static final Consumer<MultiInstanceLoopCharacteristicsBuilder> BASE = m -> m.parallel();
+      static final Consumer<MultiInstanceLoopCharacteristicsBuilder> APPLY = m -> { BASE.accept(m); };
+      void t() { Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(APPLY)).endEvent().done(); }
+    }`);
+  // `.accept` composition itself is outside the replayable subset; what matters
+  // here is that an unshadowed capture raises no capture-mismatch diagnostic.
+  assert.doesNotMatch(c.reason ?? '', /consumer-capture-mismatch/);
+});
+
+test('a lambda parameter shadowing the parameterised field is not an indirect read (#2305 review)', () => {
+  const chains = parseFile(`class T { ${MI_PARAMS}
+      static final Consumer<MultiInstanceLoopCharacteristicsBuilder> FIXED = miBuilder -> miBuilder.sequential();
+      void a() { Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(FIXED)).endEvent().done(); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].reason, null, JSON.stringify(chains[0]));
+  assert.deepEqual(miKinds(chains[0]), ['sequential']);
+});
+
+test('an inline lambda parameter named like an ambiguous field is not an ambiguous owner (#2305 review)', () => {
+  const [c] = parseFile(`class T {
+      static class A { static final Consumer<MultiInstanceLoopCharacteristicsBuilder> MI = m -> m.parallel(); }
+      static class B { static final Consumer<MultiInstanceLoopCharacteristicsBuilder> MI = m -> m.sequential(); }
+      void t() { Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(MI -> MI.sequential())).endEvent().done(); }
+    }`);
+  assert.equal(c.reason, null, JSON.stringify(c));
+  assert.deepEqual(miKinds(c), ['sequential']);
+});
+
+test('freeRefs ignores lambda-bound occurrences only within the lambda body (#2305 review)', () => {
+  assert.equal(freeRefs('x -> x.a()', 'x'), false);
+  assert.equal(freeRefs('(a, x) -> { x.a(); }', 'x'), false);
+  assert.equal(freeRefs('f(x -> x.a(), x)', 'x'), true);
+  assert.equal(freeRefs('m -> { x.accept(m); }', 'x'), true);
+  assert.equal(freeRefs('m -> m.y.x()', 'x'), false);
 });

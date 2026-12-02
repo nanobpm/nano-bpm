@@ -699,8 +699,12 @@ harvester cannot decide which declaration a name refers to, it records a
 diagnostic as the chain's unparseable reason instead of guessing a model:
 `ambiguous-consumer-owner` (two same-named candidate declarations in scope),
 `indirect-parameterised-consumer` (a named Consumer whose lambda reads the
-parameterised field), or `ambiguous method owner` (a `process(miBuilder)` call
-site whose helper name has several one-parameter declarations).
+parameterised field), `consumer-capture-mismatch` (a class-level Consumer
+that captures another Consumer name the chain's method shadows), or
+`ambiguous method owner` (a `process(miBuilder)` call
+site whose helper name has several one-parameter declarations). Name
+references are checked lexically: an occurrence bound by a lambda parameter of
+the same name (`miBuilder -> miBuilder.sequential()`) is not a reference.
 
 The normaliser derives the scenario script from the BPMN graph. Only genuinely
 job-producing elements — `serviceTask`, `sendTask`, `businessRuleTask`,
