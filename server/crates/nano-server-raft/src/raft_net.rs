@@ -152,6 +152,36 @@ pub fn snapshot_chunk_bytes_for_cap(cap: usize) -> u64 {
         .clamp(1, OPENRAFT_DEFAULT_SNAPSHOT_CHUNK_BYTES)
 }
 
+/// Largest serialized Raft entry an AppendEntries carrying it alone (the
+/// `payload_entries = 1` floor) still decodes under `cap`. Entries already on
+/// disk were admitted under whatever cap was configured when they were
+/// written, so a restart with a reduced cap must check them against this
+/// bound before starting Raft (#2302 review). Never zero.
+pub fn max_retained_entry_bytes_for_cap(cap: usize) -> u64 {
+    let envelope = SNAPSHOT_RPC_ENVELOPE_BYTES.min(cap / 2);
+    u64::try_from(cap.saturating_sub(envelope))
+        .unwrap_or(u64::MAX)
+        .max(1)
+}
+
+/// Rejects a durable log whose largest retained entry (`largest_entry_bytes`,
+/// its exact serialized JSON length) cannot fit one AppendEntries under
+/// `cap`: such an entry can never replicate, and an uncommitted one cannot be
+/// bypassed by a snapshot, so it would block every later commit (#2302 review).
+pub fn check_retained_entries_fit_cap(largest_entry_bytes: u64, cap: usize) -> Result<(), String> {
+    let limit = max_retained_entry_bytes_for_cap(cap);
+    if largest_entry_bytes > limit {
+        return Err(format!(
+            "the durable Raft log retains an entry of {largest_entry_bytes} bytes, but \
+             NANOBPMN_RAFT_MAX_RPC_BYTES={cap} only lets entries of up to {limit} bytes \
+             replicate; restart with NANOBPMN_RAFT_MAX_RPC_BYTES of at least \
+             {largest_entry_bytes} plus envelope headroom (the previous value), and lower \
+             it only once the log has been compacted past that entry"
+        ));
+    }
+    Ok(())
+}
+
 /// Allowance for an entry's AppendEntries JSON size over the summed exact
 /// serialized sizes of its commands (the batcher measures each command's
 /// exact JSON length at admission): entry/log-id/batch framing.

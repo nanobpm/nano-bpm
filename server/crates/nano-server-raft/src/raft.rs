@@ -3496,6 +3496,20 @@ fn replication_bounds() -> crate::raft_net::ReplicationBounds {
     )
 }
 
+/// Refuses to start Raft over a durable log retaining an entry too large to
+/// replicate under the configured RPC cap (e.g. after a restart with a
+/// reduced `NANOBPMN_RAFT_MAX_RPC_BYTES`), with an actionable error rather
+/// than a partition that silently cannot commit (#2302 review).
+fn refuse_unreplicable_retained_log(
+    log_store: &crate::raft_logstore::RaftLogStore,
+) -> anyhow::Result<()> {
+    crate::raft_net::check_retained_entries_fit_cap(
+        log_store.largest_retained_entry_bytes(),
+        crate::raft_net::max_rpc_payload_bytes(),
+    )
+    .map_err(anyhow::Error::msg)
+}
+
 /// Admits `s` into the batch unless it alone exceeds `limit`: such a
 /// command could never replicate under the RPC cap, so it is rejected to its
 /// caller rather than appended (#2302 review). Returns its size if admitted.
@@ -4482,6 +4496,7 @@ impl RaftPartition {
         // Config validation is fallible too, so it also runs after the gate.
         let config = Arc::new(raft_config(partition_id).validate()?);
         let log_store = crate::raft_logstore::RaftLogStore::open(&log_dir)?;
+        refuse_unreplicable_retained_log(&log_store)?;
         let log_bytes = log_store.bytes_handle();
         let stamp_engine = engine.clone();
         let engine_for_orphans = engine.clone();
@@ -4734,6 +4749,7 @@ impl RaftPartition {
         let (raft, log_bytes) = match log_dir {
             Some(dir) => {
                 let log_store = crate::raft_logstore::RaftLogStore::open(dir)?;
+                refuse_unreplicable_retained_log(&log_store)?;
                 let log_bytes = log_store.bytes_handle();
                 let raft =
                     openraft::Raft::new(node_id, config, network, log_store, state_machine).await?;
