@@ -4094,6 +4094,14 @@ pub struct ServerImpl {
     /// that used to strand the new replica without the definition.
     #[cfg(test)]
     replica_seed_gate_for_test: ReplicaSeedGate,
+    /// Test-only pause point inside [`ServerImpl::replica_engine_for`] (#2275):
+    /// AFTER the replica is registered (its init lock held) and BEFORE its
+    /// re-seed, so a test can observe that consumers are gated.
+    #[cfg(test)]
+    replica_reseed_gate_for_test: ReplicaSeedGate,
+    /// Test-only: make the post-registration re-seed read fail (#2275).
+    #[cfg(test)]
+    fail_replica_reseed_for_test: Arc<std::sync::atomic::AtomicBool>,
     /// Per-partition lock serializing a core REBUILD (promote / rebuild-as-receiver /
     /// shutdown auto-recovery): the old core is fully shut down and awaited, then the
     /// new core is constructed and registered, all under the partition's lock. Without
@@ -4780,6 +4788,10 @@ impl ServerImpl {
             broadcast_routing_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
             #[cfg(test)]
             replica_seed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            replica_reseed_gate_for_test: Arc::new(std::sync::Mutex::new(None)),
+            #[cfg(test)]
+            fail_replica_reseed_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             partition_rebuild_locks: Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
@@ -24281,47 +24293,105 @@ impl ServerImpl {
             journal.install_deployment(&seed);
         }
         let handle = DeepthiHandle::spawn(journal, p, None);
-        let handle = self
+        if p == 0 {
+            // Partition 0's replica takes no fan-in and no re-seed (#2224), so
+            // it is fully initialized at construction.
+            return Some(
+                self.raft_replicas
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .entry(p)
+                    .or_insert(handle)
+                    .clone(),
+            );
+        }
+        // Close the seed/registration window (#2275). A deployment whose
+        // `install_into_raft_replicas` snapshotted the replica map BEFORE the
+        // insert below reached neither this replica (absent from the snapshot)
+        // nor, possibly, the seed read above — leaving a replica that rejects
+        // the leader's first create of that process and diverges from it. So
+        // the replica is registered (visible to fan-in) and then re-seeded.
+        //
+        // Until the re-seed lands the actor is NOT initialized, so it is
+        // published with its lifecycle lock held EXCLUSIVE: every Raft
+        // consumer (a member's `lifecycle_enter`, a rebuild's exclusive
+        // engine resolution) and every fan-in waits until initialization
+        // finishes. Taken BEFORE the insert, on an actor nobody else can see
+        // yet, so it is uncontended and no consumer can slip in first.
+        let init_guard = handle.lifecycle_exclusive().await;
+        match self
             .raft_replicas
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entry(p)
-            .or_insert(handle)
-            .clone();
-        // Close the seed/registration window (#2275). A deployment whose
-        // `install_into_raft_replicas` snapshotted the replica map BEFORE the
-        // insert above reached neither this replica (absent from the
-        // snapshot) nor, possibly, the seed read earlier — leaving a replica
-        // that rejects the leader's first create of that process and diverges
-        // from it. Every fan-in installs into the owned engines BEFORE it
-        // snapshots the replica map, so re-reading the seed AFTER registering
-        // catches any deploy the snapshot missed: either the snapshot saw this
-        // replica, or the owned engine already holds the definition. The
-        // version-guarded install keeps a concurrently fanned-in newer version.
-        if p != 0 {
-            let Some(reseed) = self.current_deployment_events().await else {
-                tracing::error!(
-                    partition = p,
-                    "raft: cannot re-seed the replica engine for partition {p} after \
-                     registering it (#2275): the deployment seed could not be read within \
-                     {ENGINE_HEALTH_PROBE_BOUND:?}; failing retryably (#1473)"
-                );
-                // Unregister it only if it is still the registered actor, so
-                // the next attempt builds (and seeds) a fresh one.
+        {
+            // A concurrent builder won the insert: it owns that actor's
+            // initialization (its consumers are gated on its lock), so this
+            // builder must neither re-seed nor ever unregister it.
+            std::collections::hash_map::Entry::Occupied(existing) => {
+                return Some(existing.get().clone());
+            }
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(handle.clone());
+            }
+        }
+        #[cfg(test)]
+        {
+            let gate = self
+                .replica_reseed_gate_for_test
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(gate) = gate {
+                gate.0.notify_one();
+                gate.1.notified().await;
+            }
+        }
+        // Every fan-in installs into the owned engines BEFORE it snapshots the
+        // replica map, so re-reading the seed AFTER registering catches any
+        // deploy the snapshot missed: either the snapshot saw this replica, or
+        // the owned engine already holds the definition. The version-guarded
+        // install keeps a concurrently fanned-in newer version.
+        let reseed = self.current_deployment_events().await;
+        #[cfg(test)]
+        let reseed = if self
+            .fail_replica_reseed_for_test
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            None
+        } else {
+            reseed
+        };
+        let Some(reseed) = reseed else {
+            tracing::error!(
+                partition = p,
+                "raft: cannot re-seed the replica engine for partition {p} after \
+                 registering it (#2275): the deployment seed could not be read within \
+                 {ENGINE_HEALTH_PROBE_BOUND:?}; failing retryably (#1473)"
+            );
+            // This builder inserted the actor (above), so it is the only one
+            // that may unregister it — and only while it is still the
+            // registered actor, so the next attempt builds (and seeds) a fresh
+            // one. Retire the epoch consumers bound to while it was gated, so
+            // none of them ever applies against the un-seeded actor.
+            {
                 let mut map = self.raft_replicas.lock().unwrap_or_else(|e| e.into_inner());
                 if map.get(&p).is_some_and(|h| h.same_lifecycle(&handle)) {
                     map.remove(&p);
                 }
-                return None;
-            };
-            if !reseed.is_empty() {
-                // Lifecycle SHARED like every other fan-in (#1473).
-                let _lifecycle = handle.lifecycle_shared().await;
-                handle
-                    .with(move |journal| journal.install_deployment_if_newer(&reseed))
-                    .await;
             }
+            handle.retire_epoch_held(&init_guard);
+            drop(init_guard);
+            return None;
+        };
+        if !reseed.is_empty() {
+            // The exclusive init guard already excludes every concurrent
+            // fan-in and rebuild (#1473).
+            handle
+                .with(move |journal| journal.install_deployment_if_newer(&reseed))
+                .await;
         }
+        drop(init_guard);
         Some(handle)
     }
 
@@ -55503,16 +55573,8 @@ mod clustered_startup_tests {
         }
     }
 
-    /// Regression (#2275): a replica engine built CONCURRENTLY with a
-    /// deployment fan-in must still end up holding the definition. Definitions
-    /// reach partitions other than 0 out of the Raft log (in-memory fan-in), so
-    /// a replica that read its deployment seed BEFORE the deploy landed but
-    /// registered itself AFTER `install_into_raft_replicas` snapshotted the
-    /// replica map got neither — and its first replicated `CreateInstance`
-    /// for that process was rejected locally while the leader applied it: a
-    /// replica divergence at the partition's first client entry.
-    #[tokio::test]
-    async fn replica_built_during_a_deploy_fan_in_still_gets_the_definition() {
+    /// Node 0 of an in-memory 3-node RF3 cluster over 3 partitions.
+    fn three_node_rf3_node0() -> ServerImpl {
         let topology = cluster::Topology {
             node_id: 0,
             peers: vec![
@@ -55528,7 +55590,20 @@ mod clustered_startup_tests {
             .iter()
             .map(|p| Journal::in_memory_partition(*p))
             .collect();
-        let node0 = build_server_in_memory(journals, topology);
+        build_server_in_memory(journals, topology)
+    }
+
+    /// Regression (#2275): a replica engine built CONCURRENTLY with a
+    /// deployment fan-in must still end up holding the definition. Definitions
+    /// reach partitions other than 0 out of the Raft log (in-memory fan-in), so
+    /// a replica that read its deployment seed BEFORE the deploy landed but
+    /// registered itself AFTER `install_into_raft_replicas` snapshotted the
+    /// replica map got neither — and its first replicated `CreateInstance`
+    /// for that process was rejected locally while the leader applied it: a
+    /// replica divergence at the partition's first client entry.
+    #[tokio::test]
+    async fn replica_built_during_a_deploy_fan_in_still_gets_the_definition() {
+        let node0 = three_node_rf3_node0();
         let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
         *node0
             .replica_seed_gate_for_test
@@ -55579,6 +55654,116 @@ mod clustered_startup_tests {
                 Event::ProcessDeployed { process, .. } if process.id == "race"
             )),
             "the replica must hold a definition deployed while it was being built"
+        );
+    }
+
+    /// Regression (#2275 review): a replica registered but not yet re-seeded
+    /// must not be usable by a Raft consumer. Every Raft member, rebuild and
+    /// fan-in enters the engine's lifecycle lock, so the builder holds it
+    /// exclusive until the re-seed has landed.
+    #[tokio::test]
+    async fn registered_replica_gates_consumers_until_reseeded() {
+        let node0 = three_node_rf3_node0();
+        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        *node0
+            .replica_reseed_gate_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+        let builder = {
+            let node0 = node0.clone();
+            tokio::spawn(async move { node0.replica_engine_for(1).await })
+        };
+        gate.0.notified().await;
+        let published = node0
+            .engine_handle_for(1)
+            .expect("the replica is visible to fan-in once registered");
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(100),
+                published.lifecycle_shared()
+            )
+            .await
+            .is_err(),
+            "a consumer must not enter the replica's lifecycle before it is re-seeded"
+        );
+        let epoch = published.lifecycle_epoch();
+        gate.1.notify_one();
+        let built = builder.await.expect("builder").expect("replica");
+        assert!(built.same_lifecycle(&published));
+        assert!(
+            published.lifecycle_enter(epoch).await.is_some(),
+            "a member bound while gated may enter once initialization succeeded"
+        );
+    }
+
+    /// Regression (#2275 review): a builder that LOSES the registration race
+    /// must not re-seed or unregister the winner's actor — even when its own
+    /// re-seed read would fail.
+    #[tokio::test]
+    async fn losing_replica_builder_never_unregisters_the_winner() {
+        let node0 = three_node_rf3_node0();
+        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        *node0
+            .replica_seed_gate_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+        let loser = {
+            let node0 = node0.clone();
+            tokio::spawn(async move { node0.replica_engine_for(1).await })
+        };
+        gate.0.notified().await;
+        *node0
+            .replica_seed_gate_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        let winner = node0.replica_engine_for(1).await.expect("winner");
+        node0
+            .fail_replica_reseed_for_test
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        gate.1.notify_one();
+        let lost = loser
+            .await
+            .expect("loser task")
+            .expect("the loser returns the registered actor");
+        assert!(lost.same_lifecycle(&winner));
+        let registered = node0.engine_handle_for(1).expect("winner still registered");
+        assert!(registered.same_lifecycle(&winner));
+    }
+
+    /// Regression (#2275 review): when the inserting builder's re-seed fails,
+    /// it unregisters its actor AND retires the epoch any gated consumer bound
+    /// to, so no consumer ever applies against the un-seeded actor.
+    #[tokio::test]
+    async fn failed_replica_reseed_retires_gated_consumers() {
+        let node0 = three_node_rf3_node0();
+        let gate = Arc::new((tokio::sync::Notify::new(), tokio::sync::Notify::new()));
+        *node0
+            .replica_reseed_gate_for_test
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(gate.clone());
+        node0
+            .fail_replica_reseed_for_test
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let builder = {
+            let node0 = node0.clone();
+            tokio::spawn(async move { node0.replica_engine_for(1).await })
+        };
+        gate.0.notified().await;
+        let published = node0.engine_handle_for(1).expect("registered");
+        let epoch = published.lifecycle_epoch();
+        let consumer = {
+            let published = published.clone();
+            tokio::spawn(async move { published.lifecycle_enter(epoch).await.is_some() })
+        };
+        gate.1.notify_one();
+        assert!(builder.await.expect("builder").is_none());
+        assert!(
+            !consumer.await.expect("consumer"),
+            "a consumer bound while gated must be refused after a failed re-seed"
+        );
+        assert!(
+            node0.engine_handle_for(1).is_none(),
+            "the failed actor is unregistered"
         );
     }
 

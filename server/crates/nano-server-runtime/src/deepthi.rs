@@ -697,6 +697,22 @@ impl DeepthiHandle {
         guard
     }
 
+    /// Retires the current epoch again while `held` — THIS engine's exclusive
+    /// lifecycle guard — is still held, so every member bound to the epoch
+    /// `held` opened is refused once the guard drops (none can enter before
+    /// the bump). Returns `false`, changing nothing, when `held` guards a
+    /// different engine's lifecycle.
+    pub fn retire_epoch_held(&self, held: &LifecycleExclusive) -> bool {
+        if !Arc::ptr_eq(
+            tokio::sync::OwnedRwLockWriteGuard::rwlock(held),
+            &self.mb.lifecycle.lock,
+        ) {
+            return false;
+        }
+        self.mb.lifecycle.epoch.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
     /// Acquires the engine's snapshot publication lock (#1488 review). A
     /// snapshot build/install holds it across its publish (durable pointer +
     /// current-snapshot cache) AND its superseded-artifact reap, so a reap
