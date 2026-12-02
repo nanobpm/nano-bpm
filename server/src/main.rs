@@ -2994,6 +2994,13 @@ mod cluster_variable_tests {
             super::legacy_owner_snapshot_check(7, Some(9), dir).unwrap(),
             7
         );
+        // Adversarial review: nothing compacted (applied 0) needs no snapshot,
+        // otherwise such a legacy owner would stay fenced on every boot.
+        assert_eq!(super::legacy_owner_snapshot_check(0, None, dir).unwrap(), 0);
+        assert_eq!(
+            super::legacy_owner_snapshot_check(0, Some(0), dir).unwrap(),
+            0
+        );
         // The real probe: no pointer in an empty dir means "missing".
         let empty =
             std::env::temp_dir().join(format!("nanobpmn-2241-nosnap-{}", std::process::id()));
@@ -36192,6 +36199,10 @@ fn legacy_owner_snapshot_check(
     dir: &Path,
 ) -> anyhow::Result<u64> {
     match snapshot_index {
+        // Nothing compacted (applied index 0, e.g. a dir holding only a vote
+        // or an uncommitted suffix): there is no compacted prefix a replica
+        // could miss, so no snapshot is required.
+        _ if compacted_index == 0 => Ok(0),
         Some(index) if index >= compacted_index => Ok(compacted_index),
         Some(index) => anyhow::bail!(
             "partition 0's legacy deployment snapshot in {} covers index {index}, short of the \
