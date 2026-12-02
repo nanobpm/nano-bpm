@@ -319,7 +319,20 @@ export function expressions(line) {
  * where step `<id>` itself derives from `github.event.inputs` (laundering an
  * input through a step output does not make it safe).
  */
-export function runInjections(name, text) {
+/**
+ * Canonical dotted form of an expression so the guard sees one spelling:
+ * GitHub accepts bracket indexing (`inputs['tag']`, `github['event'].inputs`,
+ * `steps['id'].outputs`) and whitespace around `.`, all of which would
+ * otherwise slip past the dotted-path regexes.
+ */
+export function canonicalExpr(text) {
+  return text
+    .replace(/[ \t]*\[[ \t]*(['"])([\w-]+)\1[ \t]*\]/g, '.$2')
+    .replace(/[ \t]*\.[ \t]*/g, '.');
+}
+
+export function runInjections(name, rawText) {
+  const text = canonicalExpr(rawText);
   const lines = text.split('\n');
   // Steps (by id) whose own block references a dispatch input.
   // Iterated to a fixpoint: a step reading a tainted step's outputs is itself
@@ -426,9 +439,15 @@ test('the injection guard flags inputs, laundered outputs, and accepts env-passe
     '  - run: |',
     '      echo "${{',
     '        inputs.multi }}"',
+    "  - run: go \"${{ inputs['brk'] }}\" \"${{ github['event']['inputs'][\"seed\"] }}\"",
+    "  - run: go \"${{ steps['old'].outputs['tag'] }}\" \"${{ inputs . sp }}\"",
   ].join('\n');
   const bad = runInjections('w', wf);
-  assert.equal(bad.length, 8, bad.join('\n'));
+  assert.equal(bad.length, 12, bad.join('\n'));
+  assert.match(bad[8], /inputs\.brk/);
+  assert.match(bad[9], /github\.event\.inputs\.seed/);
+  assert.match(bad[10], /steps\.old\.outputs\.tag/);
+  assert.match(bad[11], /inputs\.sp/);
   assert.match(bad[0], /w:9: .*steps\.old/);
   assert.match(bad[1], /inputs\.tool/);
   assert.match(bad[2], /github\.event\.inputs\.seeds/);
