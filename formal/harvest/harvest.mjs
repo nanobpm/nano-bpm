@@ -529,7 +529,8 @@ export function resolveLambda(expr, constants = {}, depth = 0, consumers = {}) {
     const stmts = splitStatements(body);
     if (stmts.length > 1) {
       const out = [];
-      for (const st of stmts) {
+      for (let k = 0; k < stmts.length; k++) {
+        const st = stmts[k];
         const acc = new RegExp(`^([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\.\\s*accept\\s*\\(\\s*${param.replace(/\$/g, '\\$')}\\s*\\)$`).exec(st);
         const part = acc
           ? resolveConsumerArg(acc[1], constants, consumers, depth)
@@ -541,7 +542,7 @@ export function resolveLambda(expr, constants = {}, depth = 0, consumers = {}) {
         // receiver-advancing call (`sp.embeddedSubProcess().startEvent()…`)
         // or an unbalanced nested scope is rejected rather than replaying the
         // next statement onto the wrong builder (#2264 review).
-        if (st !== stmts[stmts.length - 1] && changesReceiver(part)) return UNRESOLVED;
+        if (k < stmts.length - 1 && changesReceiver(part)) return UNRESOLVED;
         for (const c of part) out.push(c);
       }
       return out;

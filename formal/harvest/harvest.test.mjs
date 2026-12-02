@@ -902,6 +902,11 @@ test('a multi-statement lambda whose earlier statement advances the receiver is 
   // receiver-preserving statements (incl. a balanced nested scope) still resolve
   const ok = resolveLambda('t -> { t.zeebeJobType("j"); t.multiInstance(m -> m.parallel()); t.name("n"); }');
   assert.ok(Array.isArray(ok), String(ok));
+  // a receiver-advancing statement textually identical to the last one is
+  // still guarded (the check is positional, not by statement text)
+  assert.equal(typeof
+    resolveLambda('sp -> { sp.embeddedSubProcess().startEvent().endEvent(); sp.embeddedSubProcess().startEvent().endEvent(); }'),
+    'symbol');
 });
 
 test('a nested class constant is class-level, not a method local (#2264 review)', () => {
