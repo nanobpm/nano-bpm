@@ -70,8 +70,17 @@ test('every workflow declares a top-level permissions block', () => {
   assert.deepEqual(bad, []);
 });
 
+/**
+ * Strip YAML quotes from every `uses:` value so the cache checks see quoted
+ * and plain references alike (`uses: 'actions/cache@x'` == `uses: actions/cache@x`).
+ */
+export function unquoteUses(text) {
+  return text.replace(/(uses:\s*)(['"])([^'"\n]*)\2/g, '$1$3');
+}
+
 /** Local composite actions that restore an Actions cache, directly or via a nested local action. */
 export function cacheBearingActions(actions) {
+  actions = Object.fromEntries(Object.entries(actions).map(([k, v]) => [k, unquoteUses(v)]));
   const local = (text) => [...text.matchAll(/uses:\s*\.\/\.github\/actions\/([\w-]+)/g)].map((m) => m[1]);
   const direct = (text) => /uses:\s*(actions\/cache(\/restore)?|Swatinem\/rust-cache|astral-sh\/setup-uv)@/.test(text.replace(/(^|\s)#.*$/gm, ''));
   const set = new Set(Object.keys(actions).filter((a) => direct(actions[a])));
@@ -122,7 +131,7 @@ export const ALWAYS_CACHE_ACTIONS = [['setup-zig', /uses:\s*mlugg\/setup-zig@/]]
 
 export function releaseCacheUses(text, cacheBearing) {
   const bad = [];
-  const lines = text.split('\n');
+  const lines = unquoteUses(text).split('\n');
   lines.forEach((line, i) => {
     const l = line.replace(/(^|\s)#.*$/, '');
     if (/uses:\s*Swatinem\/rust-cache@/.test(l)) bad.push(`line ${i + 1}: Swatinem/rust-cache`);
@@ -156,7 +165,7 @@ export function releaseCacheUses(text, cacheBearing) {
 export function unscopedActionCaches(name, text, cacheBearing) {
   const bad = [];
   if (!/^\s{2}cache-scope:\s*$/m.test(text) || !/default:\s*'ci'/.test(text)) bad.push(`${name}: no cache-scope input defaulting to 'ci'`);
-  const lines = text.split('\n');
+  const lines = unquoteUses(text).split('\n');
   lines.forEach((line, i) => {
     if (/^\s*key:\s*/.test(line) && !line.includes(`key: ${SCOPE_PREFIX}`)) bad.push(`${name}:${i + 1}: cache key not scope-prefixed`);
     if (/^\s*restore-keys:/.test(line)) {
@@ -292,6 +301,16 @@ test('the action-scope guard flags unprefixed keys, restore keys and unforwarded
     'a:15: setup-uv cache not gated on the ci scope',
   ]);
   assert.deepEqual(unscopedActionCaches('b', 'uses: actions/cache@x\n', new Set()), ["b: no cache-scope input defaulting to 'ci'"]);
+});
+
+test('quoted uses: references are caught by every cache check', () => {
+  for (const q of ["'", '"']) {
+    assert.deepEqual([...cacheBearingActions({ leaf: `uses: ${q}actions/cache@x${q}\n`, top: `uses: ${q}./.github/actions/leaf${q}\n` })].sort(), ['leaf', 'top']);
+    assert.deepEqual(releaseCacheUses(`      - uses: ${q}actions/cache@x${q} # v4\n`, new Set()), ['line 1: actions/cache']);
+    assert.deepEqual(releaseCacheUses(`      - uses: ${q}./.github/actions/leaf${q}\n`, new Set(['leaf'])), ['line 1: leaf without cache-scope: release']);
+    const comp = "inputs:\n  cache-scope:\n    default: 'ci'\nruns:\n  steps:\n" + `    - uses: ${q}./.github/actions/leaf${q}\n`;
+    assert.deepEqual(unscopedActionCaches('c', comp, new Set(['leaf'])), ['c:6: leaf does not forward cache-scope']);
+  }
 });
 
 test('the guard rejects tag, branch and comment-less refs and accepts pins', () => {
