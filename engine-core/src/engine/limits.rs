@@ -1,6 +1,6 @@
 //! Engine input limits: business-id, error-message and job-type bounds.
 
-use super::*;
+use super::EngineError;
 
 /// The spec's `BusinessId` maximum length (`spec/identifiers.yaml`,
 /// `maxLength: 256`), counted in characters as JSON Schema does.
@@ -15,7 +15,7 @@ pub const MAX_ERROR_MESSAGE_LEN: usize = 10_000;
 /// 32 * 1024`), enforced by `BpmnJobBehavior.evalTypeExp`. A `taskDefinition`
 /// `type` expression whose resolved value exceeds this raises an
 /// `EXTRACT_VALUE_ERROR` incident instead of creating the job (#1390). The single
-/// source of truth — [`expression`] re-uses it.
+/// source of truth — [`super::expression`] re-uses it.
 pub const MAX_JOB_TYPE_LENGTH: usize = 32 * 1024;
 
 /// Limits a worker-reported job error message like Zeebe's
