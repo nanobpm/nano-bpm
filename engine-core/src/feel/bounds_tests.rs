@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::eval::{MAX_EVAL_DEPTH, MAX_EVAL_ELEMENTS, MAX_EVAL_STEPS};
+use super::eval::{MAX_EVAL_DEPTH, MAX_EVAL_ELEMENTS, MAX_EVAL_STACK_BYTES, MAX_EVAL_STEPS};
 use super::parser::MAX_NESTING_DEPTH;
 use super::{eval, FeelError};
 use crate::model::Value;
@@ -351,4 +351,37 @@ fn string_join_separator_amplification_is_preflighted() {
         "string join(for i in 1..100000 return \"\", \"{sep}\")"
     ));
     assert!(e.contains("allocated elements"), "{e}");
+}
+
+/// Red before the native-stack guard: in an unoptimised build each recursion
+/// level of a user function spans ~45 KiB of frames, so unbounded recursion
+/// overflowed the 2 MiB worker stack (SIGABRT) long before the level-counting
+/// [`MAX_EVAL_DEPTH`] fired. Every adversarial recursion/nesting shape must end
+/// in a typed error on a stack only twice the guard's allowance (1 MiB in an
+/// optimised build — the wasm32 default stack).
+#[test]
+fn adversarial_recursion_is_a_typed_error_on_a_small_stack() {
+    let shapes = [
+        "{f: function(g, n) g(g, n + 1), r: f(f, 0)}.r".to_string(),
+        "{f: function(g, n) 1 + g(g, n + 1), r: f(f, 0)}.r".to_string(),
+        "{f: function(g, n) [g(g, n + 1)], r: f(f, 0)}.r".to_string(),
+        "{f: function(g, n) {a: g(g, n + 1)}, r: f(f, 0)}.r".to_string(),
+        "{f: function(g, n) for i in [1] return g(g, n + 1), r: f(f, 0)}.r".to_string(),
+        "{f: function(g, n) string length(string(g(g, n + 1))), r: f(f, 0)}.r".to_string(),
+        "{f: function(g, s) g(g, s + s), r: f(f, \"ab\")}.r".to_string(),
+    ];
+    for expr in shapes {
+        let shown = expr.clone();
+        let r = std::thread::Builder::new()
+            .stack_size(MAX_EVAL_STACK_BYTES * 2)
+            .spawn(move || eval(&expr, &BTreeMap::new()))
+            .unwrap()
+            .join()
+            .unwrap();
+        let e = r.unwrap_err().0;
+        assert!(
+            e.contains("maximum depth") || e.contains("budget"),
+            "{shown}: {e}"
+        );
+    }
 }

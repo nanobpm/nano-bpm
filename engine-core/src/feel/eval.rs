@@ -24,6 +24,32 @@ pub const MAX_EVAL_STEPS: u64 = 5_000_000;
 /// concatenation and builtins.
 pub const MAX_EVAL_ELEMENTS: u64 = 10_000_000;
 
+/// Native stack bytes one evaluation may consume below its entry point
+/// (#2301). [`MAX_EVAL_DEPTH`] counts nesting levels, but the stack a level
+/// costs depends on the build (an unoptimised frame of the evaluator is many
+/// times an optimised one) and the path (a user-function call spans several
+/// frames), so a level count alone cannot guarantee the native stack never
+/// overflows. This guard measures the stack actually used and turns
+/// exhaustion into a typed [`FeelError`]. It sits well inside the smallest
+/// stack an evaluation runs on (1 MiB on wasm32, 2 MiB on a worker thread),
+/// leaving room for the caller's frames and a builtin's leaf work. An
+/// unoptimised (test) build's frames are several times larger, so it gets a
+/// larger allowance (1.5 MiB); tests run on a 2 MiB worker stack
+/// (`bounds_tests::WORKER_STACK`), leaving 512 KiB for the harness and leaves.
+pub const MAX_EVAL_STACK_BYTES: usize = if cfg!(debug_assertions) {
+    1536 * 1024
+} else {
+    512 * 1024
+};
+
+/// The address of a local in the caller's frame: a proxy for the current
+/// native stack position.
+#[inline(never)]
+fn stack_position() -> usize {
+    let marker = 0u8;
+    std::hint::black_box(&marker) as *const u8 as usize
+}
+
 /// The per-evaluation resource budget. It travels with the evaluation across
 /// user-function calls (which build a fresh [`Ctx`]), so recursion through
 /// lambdas cannot reset it.
@@ -32,6 +58,9 @@ pub struct Budget {
     depth: usize,
     steps: u64,
     elements: u64,
+    /// Stack position at the evaluation's first [`Budget::enter`]; `0` until
+    /// then. Travels with the budget across user-function calls.
+    stack_base: usize,
 }
 
 impl Budget {
@@ -41,6 +70,17 @@ impl Budget {
             return Err(FeelError(format!(
                 "evaluation exceeded the maximum depth of {MAX_EVAL_DEPTH} \
                  (nesting or recursive function calls)"
+            )));
+        }
+        let here = stack_position();
+        if self.stack_base == 0 {
+            self.stack_base = here;
+        }
+        // The stack may grow either way; measure the distance.
+        if self.stack_base.abs_diff(here) > MAX_EVAL_STACK_BYTES {
+            return Err(FeelError(format!(
+                "evaluation exceeded the maximum depth: its native stack use passed \
+                 {MAX_EVAL_STACK_BYTES} bytes (nesting or recursive function calls)"
             )));
         }
         self.step()
@@ -321,10 +361,12 @@ fn eval_node_inner(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
         Node::Bin(op, lhs, rhs) => eval_binary(*op, lhs, rhs, ctx),
         Node::List(items) => {
             ctx.budget.charge(items.len())?;
-            let values = items
-                .iter()
-                .map(|n| eval_node(n, ctx))
-                .collect::<Result<Vec<_>, _>>()?;
+            // A plain loop, not an iterator chain: nested list literals recurse
+            // through here, and every adaptor frame adds native stack per level.
+            let mut values = Vec::with_capacity(items.len());
+            for n in items {
+                values.push(eval_node(n, ctx)?);
+            }
             Ok(FeelVal::List(values))
         }
         Node::Context(entries) => {
