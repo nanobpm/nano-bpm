@@ -246,8 +246,6 @@ impl DirArchive {
     }
 }
 
-/// Truncates a torn final line (a crash mid-append leaves no trailing `\n`)
-/// so the next manifest entry starts on its own line and every line parses.
 /// Takes the exclusive, non-blocking writer lock for `partition` in `dir` and
 /// records this process's pid in it. Fails fast (naming the holder's pid, if
 /// it recorded one) when another process already archives this shard there.
@@ -285,6 +283,8 @@ fn acquire_writer_lock(dir: &Path, partition: u64) -> io::Result<File> {
     Ok(file)
 }
 
+/// Truncates a torn final line (a crash mid-append leaves no trailing `\n`)
+/// so the next manifest entry starts on its own line and every line parses.
 fn repair_manifest_tail(path: &Path) -> io::Result<()> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
