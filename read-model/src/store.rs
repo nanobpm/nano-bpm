@@ -6870,7 +6870,7 @@ fn project_message_correlation(
 
 /// Projects [`Event::ResourceDeleted`] (#1954): removes the deleted
 /// resource's definition rows. A process version takes its element metadata
-/// and any parked suspension with it (search derives `is_latest` from the
+/// any parked suspension and its message start subscriptions with it (search derives `is_latest` from the
 /// remaining rows, so the previous version becomes the latest); a DRG takes
 /// every decision definition it contains. Idempotent: a replay, or a shard
 /// that never held the resource, deletes nothing.
@@ -6893,6 +6893,12 @@ fn project_resource_deleted(
             )?;
             tx.cexecute(
                 "DELETE FROM pending_definition_suspensions WHERE key = ?1",
+                params![key],
+            )?;
+            // Mirrors the engine, which drops the version's start
+            // subscriptions: no orphaned START_EVENT row survives it.
+            tx.cexecute(
+                "DELETE FROM message_start_subscriptions WHERE process_definition_key = ?1",
                 params![key],
             )?;
         }
@@ -12751,6 +12757,36 @@ mod definition_xml_tests {
         // A genuine later deployment replaces it.
         replay_at(&store, &start_created(30, "newer"), 2, 7_000);
         assert_eq!(row(&store), (30, Some("newer".into()), 7_000));
+    }
+
+    /// Regression (#1954 review): deleting a process version drops its
+    /// message start subscriptions in the engine, so the read model must drop
+    /// the projected rows too (no orphaned START_EVENT subscription), while a
+    /// subscription owned by another definition survives.
+    #[test]
+    fn deleting_a_process_drops_its_message_start_subscriptions() {
+        let store = ReadStore::open(None).unwrap();
+        replay_at(&store, &start_created(20, "t"), 1, 1_000);
+        let mut other = start_created(30, "u");
+        if let Event::MessageStartSubscriptionCreated { message_name, .. } = &mut other {
+            *message_name = "other".into();
+        }
+        replay_at(&store, &other, 2, 1_000);
+        replay_at(
+            &store,
+            &Event::ResourceDeleted {
+                resource_key: 20,
+                kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+            },
+            3,
+            2_000,
+        );
+        let keys: Vec<_> = store
+            .message_start_subscriptions()
+            .into_iter()
+            .map(|r| r.process_definition_key)
+            .collect();
+        assert_eq!(keys, vec![30]);
     }
 
     /// Regression (#1586 review): an older journal can hold two starts in ONE
