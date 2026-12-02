@@ -507,3 +507,22 @@ fn oversized_zone_id_is_rejected_at_parse() {
     assert!(Time::parse(&long).is_none());
     assert!(Time::parse("10:00:00@").is_none());
 }
+
+#[test]
+fn member_projection_allocations_are_charged() {
+    // `L.<name>` over a list of secret sentinels builds one fresh reference
+    // string per element; each must be charged, not just the list copy.
+    let name = "n".repeat(200);
+    let err = err_of(format!(
+        "{{L: for i in 1..100000 return camunda.secrets, r: for j in 1..50 return count(L.{name})}}.r"
+    ));
+    assert!(err.contains("allocated elements"), "{err}");
+}
+
+#[test]
+fn member_access_on_a_context_stays_within_budget() {
+    // Moving an entry out of a context is not a copy: a single access of a
+    // large entry still evaluates.
+    let r = run("{a: for i in 1..100000 return i}.a[1]".to_string());
+    assert_eq!(r.unwrap(), Value::Int(1));
+}

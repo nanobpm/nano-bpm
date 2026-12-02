@@ -383,7 +383,7 @@ fn eval_node_inner(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
         })),
         Node::Member(obj, name) => {
             let v = eval_node(obj, ctx)?;
-            Ok(member(&v, name))
+            member(v, name, &mut ctx.budget)
         }
         Node::Index(obj, idx) => eval_index(obj, idx, ctx),
         Node::Neg(inner) => {
@@ -765,26 +765,39 @@ pub fn apply(func: &Func, args: Vec<FeelVal>, ctx: &mut Ctx) -> Result<FeelVal, 
 
 // --- Member access ----------------------------------------------------------
 
-fn member(v: &FeelVal, name: &str) -> FeelVal {
-    match v {
-        FeelVal::Context(entries) => entries.get(name).cloned().unwrap_or(FeelVal::Null),
+/// Member access. It consumes the base so a context entry is *moved* out,
+/// never deep-copied, and charges everything it newly allocates — a projected
+/// list's slots and each secret-reference string — so member access cannot
+/// grow memory past the evaluation budget (#2301).
+fn member(v: FeelVal, name: &str, budget: &mut Budget) -> Result<FeelVal, FeelError> {
+    Ok(match v {
+        FeelVal::Context(mut entries) => entries.remove(name).unwrap_or(FeelVal::Null),
         // #1296: `camunda.secrets.<name>` — the sentinel builtin marker the
         // `camunda` variable's `secrets` member carries — evaluates to its own
         // reference text (never resolved here; see the `Node::Var` arm). This
         // arm fires both for a direct access and for each element of a list
         // projection (`[camunda.secrets].NAME`).
         FeelVal::Function(Func::Builtin("camunda.secrets")) => {
-            FeelVal::Str(format!("camunda.secrets.{name}"))
+            let text = format!("camunda.secrets.{name}");
+            budget.charge(text.len())?;
+            FeelVal::Str(text)
         }
         // Projection: `list.field` maps the access over each element.
-        FeelVal::List(items) => FeelVal::List(items.iter().map(|i| member(i, name)).collect()),
-        FeelVal::Date(d) => date_member(d, name),
-        FeelVal::DateTime(dt) => datetime_member(dt, name),
-        FeelVal::Time(t) => time_member(t, name),
-        FeelVal::YmDur(d) => ym_member(d, name),
-        FeelVal::DtDur(d) => dt_member(d, name),
+        FeelVal::List(items) => {
+            budget.charge(items.len())?;
+            let mut out = Vec::with_capacity(items.len());
+            for i in items {
+                out.push(member(i, name, budget)?);
+            }
+            FeelVal::List(out)
+        }
+        FeelVal::Date(d) => date_member(&d, name),
+        FeelVal::DateTime(dt) => datetime_member(&dt, name),
+        FeelVal::Time(t) => time_member(&t, name),
+        FeelVal::YmDur(d) => ym_member(&d, name),
+        FeelVal::DtDur(d) => dt_member(&d, name),
         _ => FeelVal::Null,
-    }
+    })
 }
 
 fn date_member(d: &Date, name: &str) -> FeelVal {
