@@ -353,12 +353,11 @@ pub struct Engine {
     /// capability. Drives the one-time [`Event::EventGatewayRuntimeActivated`]
     /// latch; the RUNTIME decision reads only the durable latch.
     event_gateway_runtime_envelope: bool,
-    /// The instance whose activation budget for the current command is spent
-    /// (#2301, [`step_budget`]): set by the drain loop around exactly the
-    /// [`Step::Activate`] it parks, so the activation raises a
-    /// `STEP_BUDGET_EXCEEDED` incident instead of running. Transient, never
+    /// Element activations each instance has run in the current drain
+    /// (#2301): the collector half of the [`step_budget`] kernel, charged by
+    /// every activation body and reset by each `run_with`. Transient, never
     /// persisted: derived from the step sequence, so replicas agree.
-    budget_parked_instance: Option<Key>,
+    activations_this_run: BTreeMap<Key, u32>,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.

@@ -13,8 +13,13 @@
 //! activation with a fresh budget, so the instance keeps making progress one
 //! command (one budget) at a time and every other instance is unaffected.
 //!
-//! This module is the *decision* half; the engine loop is the collector that
-//! keeps the per-instance counts. Keep it dependency-free and in the subset
+//! A join's firing is charged as well (`Engine::activate_join`), since a
+//! cycle made only of joins never reaches an activation body; a refused join
+//! keeps its arrival on the parked join under the same incident, and
+//! resolution re-evaluates the join without adding a token.
+//!
+//! This module is the *decision* half; `Engine::charge_activation` is the
+//! collector that keeps the per-instance counts (reset by every drain). Keep it dependency-free and in the subset
 //! Aeneas extracts (see AGENTS.md, "Write Provable Code").
 
 /// Element activations one process instance may run in a single command.

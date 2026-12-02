@@ -727,9 +727,10 @@ impl Engine {
         element_vars: Arc<BTreeMap<String, Value>>,
         scope_pre_registered: bool,
     ) -> (Vec<Event>, Vec<Step>) {
-        // The drain loop spent this instance's activation budget (#2301): park
-        // the activation before it does anything; resolution re-runs it.
-        if self.budget_parked_instance == Some(instance_key) {
+        // Every element activation is charged to its instance's per-drain
+        // budget (#2301); once spent, park the activation before it does
+        // anything — resolution re-runs it with a fresh budget.
+        if self.charge_activation(instance_key) == super::step_budget::Admission::Park {
             return (
                 vec![self.step_budget_incident(instance_key, element_instance_key, element_id)],
                 Vec::new(),
@@ -3227,6 +3228,31 @@ impl Engine {
         };
 
         let open = self.join_eik(instance_key, scope, &element_id);
+        // A join firing is an activation too, charged to the per-drain budget
+        // (#2301) — a cycle of joins never reaches an activation body. Once
+        // spent, the join does not fire: the arrival waits on the parked join
+        // like a rejected one (no token is lost) under a
+        // `STEP_BUDGET_EXCEEDED` incident whose resolution re-evaluates it.
+        if accepted && self.charge_activation(instance_key) == super::step_budget::Admission::Park
+        {
+            let eik = match open {
+                Some(eik) => eik,
+                None => self.open_join(instance_key, &element_id, scope, &mut events),
+            };
+            let already_parked = self.state.incidents.values().any(|i| {
+                i.element_instance_key == eik
+                    && i.kind == state::IncidentKind::StepBudgetExceeded
+                    && i.state == state::IncidentState::Active
+            });
+            if !already_parked {
+                let mut incident = self.step_budget_incident(instance_key, eik, element_id);
+                if let Event::IncidentRaised { redrive, .. } = &mut incident {
+                    *redrive = None;
+                }
+                events.push(incident);
+            }
+            return (events, Vec::new());
+        }
         if !accepted {
             if taken > 0 && open.is_none() {
                 self.open_join(instance_key, &element_id, scope, &mut events);

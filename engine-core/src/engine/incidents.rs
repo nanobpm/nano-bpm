@@ -89,6 +89,15 @@ impl Engine {
         }
     }
 
+    /// Charges one element activation of `instance_key` to the per-drain
+    /// budget (#2301) through the pure [`super::step_budget::admit`] kernel.
+    pub(super) fn charge_activation(&mut self, instance_key: Key) -> super::step_budget::Admission {
+        let used = self.activations_this_run.entry(instance_key).or_insert(0);
+        let (admission, next) = super::step_budget::admit(*used, self.activation_budget);
+        *used = next;
+        admission
+    }
+
     /// The `STEP_BUDGET_EXCEEDED` incident (#2301) parking an activation the
     /// per-command budget refused, with an activation redrive (re-tagged
     /// `ActivationPending` by `gate_activated`, so the element rests in

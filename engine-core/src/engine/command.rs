@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use super::{
     adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
     limit_error_message, message_start_lock, migration, opens_start_chain, publication_decision,
-    start_message_guard, step_budget, step_guard, Drive, Engine, EngineError, Paused,
+    start_message_guard, step_guard, Drive, Engine, EngineError, Paused,
     RunToCompletion, Step, StepDriver,
 };
 use crate::command::Command;
@@ -185,6 +185,8 @@ impl Engine {
             ^ self.peek_next_key();
         self.feel_env = crate::feel::EvalEnv::new(now, seed);
         let mut env = self.feel_env;
+        // Each drain starts a fresh activation budget (#2301).
+        self.activations_this_run.clear();
         let result = crate::feel::with_env(&mut env, || self.plan_command_inner(command));
         self.feel_env = env;
         result
@@ -2100,6 +2102,28 @@ impl Engine {
                     // its correct context-preserving step (Zeebe parity: ioMapping
                     // failures re-drive uniformly by lifecycle phase — `ACTIVATING`
                     // re-applies inputs, `COMPLETING` re-applies outputs).
+                    // A join the activation budget refused to fire (#2301):
+                    // its arrivals wait on the parked join; re-evaluate it
+                    // without adding a token (a flow-borne activation).
+                    state::IncidentKind::StepBudgetExceeded if redrive.is_none() => {
+                        let scope = self.state.instances.get(&instance_key).and_then(|i| {
+                            i.join_instances
+                                .iter()
+                                .find(|(_, eik)| **eik == element_instance_key)
+                                .map(|(key, _)| key.scope)
+                        });
+                        if let Some(scope) = scope {
+                            queue.push_back(Step::Activate {
+                                instance_key,
+                                element_id,
+                                scope,
+                                via: Some(IncomingFlow {
+                                    from: String::new(),
+                                    ordinal: 0,
+                                }),
+                            });
+                        }
+                    }
                     state::IncidentKind::IoMapping
                     | state::IncidentKind::ExtractValueError
                     | state::IncidentKind::StepBudgetExceeded => {
@@ -5005,9 +5029,6 @@ impl Engine {
         mut cursor: usize,
         driver: &mut D,
     ) -> Option<Paused> {
-        // Per-instance activation counts for this drain (#2301): the collector
-        // half of the `step_budget` kernel.
-        let mut activations: BTreeMap<Key, u32> = BTreeMap::new();
         loop {
             while let Some(step) = queue.pop_front() {
                 // A seeded join interleaves state-dependent writes with its
@@ -5056,16 +5077,7 @@ impl Engine {
                     }
                     continue;
                 }
-                if let Step::Activate { instance_key, .. } = step {
-                    let used = activations.entry(instance_key).or_insert(0);
-                    let (admission, next) = step_budget::admit(*used, self.activation_budget);
-                    *used = next;
-                    if admission == step_budget::Admission::Park {
-                        self.budget_parked_instance = Some(instance_key);
-                    }
-                }
                 let (events, followups) = self.process_step(step, &queue);
-                self.budget_parked_instance = None;
                 let emitted_from = log.len();
                 for event in events {
                     self.emit(log, event);

@@ -54,6 +54,7 @@ mod retry_phases;
 mod scoped_conditions;
 mod secret_provenance;
 mod step_budget;
+mod bounds_fuzz;
 mod terminal_timing;
 mod timer_cycle_bounds;
 mod timer_cycle_parity;

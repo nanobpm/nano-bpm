@@ -104,3 +104,50 @@ fn the_budget_is_per_instance_and_terminating_models_are_untouched() {
     assert!(engine.is_completed(done));
     assert_eq!(budget_incident(&engine).instance_key, looping);
 }
+
+/// A cycle made only of joins never reaches an activation body: the join
+/// firing itself is charged. `s -> j`; the inclusive join `j` loops back to
+/// itself by default and exits when `stop`. Found by the bounds fuzz guard.
+#[test]
+fn a_cycle_of_joins_parks_on_a_budget_incident_and_resolution_continues() {
+    let xml = format!(
+        r#"<bpmn:definitions {NS}><bpmn:process id="joins" isExecutable="true">
+          <bpmn:startEvent id="s" />
+          <bpmn:inclusiveGateway id="j" default="back" />
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="j" />
+          <bpmn:sequenceFlow id="back" sourceRef="j" targetRef="j" />
+          <bpmn:sequenceFlow id="out" sourceRef="j" targetRef="e">
+            <bpmn:conditionExpression>=stop</bpmn:conditionExpression>
+          </bpmn:sequenceFlow>
+        </bpmn:process></bpmn:definitions>"#
+    );
+    let mut engine = Engine::new();
+    engine.set_activation_budget_for_test(50);
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(&xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    let events = engine
+        .apply_command(Command::create_instance_with(
+            "joins",
+            vars(&[("stop", Value::Bool(false))]),
+        ))
+        .unwrap();
+    let inst = events.iter().find_map(|e| e.instance_key()).unwrap();
+    assert!(!engine.is_completed(inst));
+    let incident = budget_incident(&engine);
+
+    engine
+        .apply_command(Command::set_variables(
+            inst,
+            vars(&[("stop", Value::Bool(true))]),
+        ))
+        .unwrap();
+    engine
+        .apply_command(Command::resolve_incident(incident.key))
+        .unwrap();
+    assert!(engine.active_incidents().is_empty());
+    assert!(engine.is_completed(inst), "the re-evaluated join exits");
+}
