@@ -923,3 +923,54 @@ test('a nested class constant is class-level, not a method local (#2264 review)'
   assert.equal(chains[0].reason, null, JSON.stringify(chains[0]));
   assert.equal(chains[0].processId, 'process');
 });
+
+test('@Parameters rows come only from the provider\'s returned initializer (#2264 review)', async () => {
+  const { collectParameterisedConsumers } = await import('./harvest.mjs');
+  const field = '@Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;';
+  const later = 'static Object[][] other() { return new Object[][] { {"x", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()} }; }';
+  // provider returns a helper result: a later unrelated array must not supply rows
+  assert.equal(collectParameterisedConsumers(stripComments(`class T { ${field}
+    @Parameterized.Parameters public static Object[][] p() { return build(); } ${later} }`)), null);
+  // an unused array before the real return must not win
+  const viaLocal = collectParameterisedConsumers(stripComments(`class T { ${field}
+    @Parameterized.Parameters public static Object[][] p() {
+      Object[][] unused = new Object[][] { {"u", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()} };
+      Object[][] rows = new Object[][] { {"r", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      return rows;
+    } }`));
+  assert.deepEqual(viaLocal.rows.map((r) => r.label), ['r']);
+  assert.match(viaLocal.rows[0].consumers.miBuilder, /m -> m\.sequential\(\)$/);
+});
+
+test('X.accept(param) keeps the scope restoration of a named Consumer (#2264 review)', () => {
+  const calls = resolveLambda('t -> { t.zeebeJobType("j"); CONFIG.accept(t); }', {},
+    0, { CONFIG: 't -> t.multiInstance(m -> m.parallel())' });
+  assert.deepEqual(calls.map((c) => c.m), ['zeebeJobType', 'multiInstance', 'parallel', 'pop']);
+});
+
+test('a string literal naming the parameterised field is not a dependency (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+                                {"b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      }
+      void t() { Bpmn.createExecutableProcess("miBuilder").startEvent().endEvent().done(); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a finished local-class method does not become the enclosing method (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      void outer() {
+        final String PID = "proc";
+        Runnable r = new Runnable() { public void run() { int x = 1; } };
+        Bpmn.createExecutableProcess(PID).startEvent().endEvent().done();
+      }
+    }`);
+  assert.equal(chains[0].reason, null, JSON.stringify(chains[0]));
+  assert.equal(chains[0].processId, 'proc');
+});

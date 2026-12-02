@@ -419,11 +419,7 @@ export function collectParameterisedConsumers(src) {
   if (fieldIdx.length === 0) return null;
   const ann = /@(?:Parameterized\.)?Parameters\b/.exec(src);
   if (!ann) return null;
-  const arr = /new\s+Object\s*\[\s*\]\s*\[\s*\]\s*\{/g;
-  arr.lastIndex = ann.index;
-  const am = arr.exec(src);
-  if (!am) return null;
-  const body = matchBrace(src, am.index + am[0].length - 1);
+  const body = providerRows(src, ann.index);
   if (body === null) return null;
   const rows = [];
   const seen = new Set();
@@ -452,6 +448,59 @@ export function collectParameterisedConsumers(src) {
   });
   if (rows.length === 0) return null;
   return { fields: fieldIdx.map((f) => f.name), rows };
+}
+
+/**
+ * The `Object[][]` initializer body the `@Parameters` provider annotated at
+ * `annAt` actually RETURNS, or null when that cannot be established statically.
+ * Only the provider's own body is searched, and only its `return` expression
+ * counts: `return new Object[][] {…};`, or `return X;` where `X` is a local
+ * `Object[][] X = new Object[][] {…};` declared in that body. An unrelated
+ * array elsewhere in the file (or an unused one inside the provider) never
+ * supplies rows (#2264 review).
+ */
+function providerRows(src, annAt) {
+  const head = /\b[A-Za-z_$][A-Za-z0-9_$]*\s*\([^()]*\)\s*(?:throws\s[^{;]*)?\{/g;
+  head.lastIndex = annAt;
+  const hm = head.exec(src);
+  if (!hm) return null;
+  const open = hm.index + hm[0].length - 1;
+  const mbody = matchBrace(src, open);
+  if (mbody === null) return null;
+  const masked = maskLiterals(mbody);
+  const rets = [...masked.matchAll(/\breturn\b/g)];
+  if (rets.length !== 1) return null;
+  const expr = statementText(mbody, rets[0].index + 'return'.length).trim();
+  const arrRe = /^new\s+Object\s*\[\s*\]\s*\[\s*\]\s*\{/;
+  const initOf = (e) => {
+    const am = arrRe.exec(e);
+    if (!am) return null;
+    const b = matchBrace(e, am[0].length - 1);
+    return b !== null && e.slice(am[0].length + b.length).trim() === '}' ? b : null;
+  };
+  if (arrRe.test(expr)) return initOf(expr);
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(expr)) return null;
+  const decl = new RegExp(`\\bObject\\s*\\[\\s*\\]\\s*\\[\\s*\\]\\s+${expr.replace(/\$/g, '\\$')}\\s*=`, 'g');
+  const decls = [...masked.matchAll(decl)];
+  if (decls.length !== 1) return null;
+  const d = decls[0];
+  return initOf(statementText(mbody, d.index + d[0].length).trim());
+}
+
+/** `src` with the contents of string/char literals blanked to spaces (offsets preserved). */
+export function maskLiterals(src) {
+  let out = '';
+  for (let i = 0; i < src.length; i++) {
+    const c = src[i];
+    if (c === '"' || c === "'") {
+      let j = i + 1;
+      while (j < src.length && src[j] !== c) j += src[j] === '\\' ? 2 : 1;
+      j = Math.min(j, src.length - 1);
+      out += c + ' '.repeat(Math.max(0, j - i - 1)) + (j > i ? src[j] : '');
+      i = j;
+    } else out += c;
+  }
+  return out;
 }
 
 /** The text between the `{` at `open` and its matching `}` (quote-aware), or null. */
@@ -533,7 +582,7 @@ export function resolveLambda(expr, constants = {}, depth = 0, consumers = {}) {
         const st = stmts[k];
         const acc = new RegExp(`^([A-Za-z_$][A-Za-z0-9_$]*)\\s*\\.\\s*accept\\s*\\(\\s*${param.replace(/\$/g, '\\$')}\\s*\\)$`).exec(st);
         const part = acc
-          ? resolveConsumerArg(acc[1], constants, consumers, depth)
+          ? resolveConsumerArg(acc[1], constants, consumers, depth, true)
           : resolveLambda(`${param} -> ${st}`, constants, depth, consumers);
         if (part === UNRESOLVED) return UNRESOLVED;
         // Every statement runs on the lambda's ORIGINAL receiver, but the flat
@@ -684,9 +733,11 @@ function splitStatements(body) {
  * the reference is not a collected consumer or the composition is not statically
  * replayable. `pop` markers are stripped: the caller flattens these calls into
  * the ENCLOSING scope (the scope `multiInstance` opened), so they must not close
- * it themselves.
+ * it themselves. `keepPops` keeps them instead: a `X.accept(param)` statement
+ * applies X directly to the lambda's receiver, so any scope X opens must still
+ * be closed before the next statement (#2264 review).
  */
-function resolveConsumerArg(expr, constants, consumers, depth) {
+function resolveConsumerArg(expr, constants, consumers, depth, keepPops = false) {
   const t = expr.trim();
   // Split a top-level `.andThen(` composition: `BASE.andThen(X).andThen(Y)`.
   // Each part is either a collected consumer name or an inline lambda.
@@ -719,7 +770,7 @@ function resolveConsumerArg(expr, constants, consumers, depth) {
     }
     const resolved = resolveLambda(lam, constants, depth, consumers);
     if (resolved === UNRESOLVED) return UNRESOLVED;
-    for (const c of resolved) if (c.m !== 'pop') calls.push(c);
+    for (const c of resolved) if (keepPops || c.m !== 'pop') calls.push(c);
   }
   return calls;
 }
@@ -947,7 +998,9 @@ export function parseFile(src) {
  * harvested once per parameterisation, from its plain `process(miBuilder)` use.
  */
 function parameterisedBindings(src, at, params) {
-  const text = statementText(src, at);
+  // String/char literals are masked so `"miBuilder"` is not a field use (#2264 review).
+  const text = maskLiterals(statementText(src, at));
+  const code = maskLiterals(src);
   const refs = (name) => new RegExp(`(?<![A-Za-z0-9_$.])${name.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`).test(text);
   const out = [];
   for (const f of params.fields) if (refs(f)) out.push([f, f]);
@@ -957,7 +1010,7 @@ function parameterisedBindings(src, at, params) {
       if (!refs(p)) continue;
       for (const f of params.fields) {
         const call = new RegExp(`(?<![A-Za-z0-9_$.])${method.name}\\s*\\(\\s*${f}\\s*\\)`);
-        if (call.test(src)) { out.push([p, f]); break; }
+        if (call.test(code)) { out.push([p, f]); break; }
       }
     }
   }
@@ -992,6 +1045,11 @@ function enclosingMethod(src, at) {
     if (/\b(if|for|while|switch|catch|synchronized|new|return)\s*$/.test(before) ||
         ['if', 'for', 'while', 'switch', 'catch', 'synchronized'].includes(m[1])) continue;
     if (!/[A-Za-z0-9_$>\]]\s+$/.test(before)) continue;
+    // Only a method whose brace-matched body CONTAINS `at` encloses it — a
+    // local/anonymous-class method that already ended does not (#2264 review).
+    const open = m.index + m[0].length - 1;
+    const body = matchBrace(src, open);
+    if (body === null || open + 1 + body.length < at) continue;
     last = m;
   }
   if (!last) return null;
