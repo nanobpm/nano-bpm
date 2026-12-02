@@ -168,3 +168,22 @@ fn large_class_scans_are_charged_per_entry() {
         .unwrap_or_default();
     assert!(err.contains("step budget"), "{err}");
 }
+
+/// A zero-width match found ahead of the cursor must be replaced exactly once
+/// (#2301): `replace("ab", "$", "X")` is `"abX"`, not `"abXX"`.
+#[test]
+fn replace_zero_width_match_ahead_of_cursor_once() {
+    let cases = [
+        ("$", "ab", "abX"),
+        ("^", "ab", "Xab"),
+        ("x*", "ab", "XaXbX"),
+        ("b|$", "ab", "aXX"),
+    ];
+    for (pat, input, want) in cases {
+        let got = Regex::new(pat, "")
+            .unwrap()
+            .replace_all(input, "X", &mut steps())
+            .unwrap();
+        assert_eq!(got, want, "pattern {pat:?}");
+    }
+}

@@ -385,7 +385,7 @@ impl Regex {
                     // Template processing is work too: charge it (#2301).
                     budget.charge(replacement.len())?;
                     expand(replacement, &caps, chars, &mut out)?;
-                    if e > pos {
+                    if e > s {
                         pos = e;
                     } else {
                         // Zero-width match: emit one char and advance.
