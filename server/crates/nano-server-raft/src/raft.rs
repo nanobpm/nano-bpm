@@ -3674,13 +3674,16 @@ pub fn oversized_install_record(
     limit: u64,
     headroom: u64,
 ) -> Option<u64> {
-    let (env_exact, env_approx) = install_envelope_bytes();
     events.iter().filter(|e| e.is_deployment()).find_map(|e| {
-        let (exact, approx) = install_record_bytes(e);
-        let need = env_exact
-            .saturating_add(exact)
-            .max(env_approx.saturating_add(approx))
-            .saturating_add(headroom);
+        // Measure the singleton exactly as admission does (no array
+        // separator); the chunker keeps its conservative per-record accounting.
+        let item = ReplicatedCommand::new(
+            Command::InstallDeployment {
+                events: vec![e.clone()],
+            },
+            u64::MAX,
+        );
+        let need = submission_bytes(&item).saturating_add(headroom);
         (need > limit).then_some(need)
     })
 }

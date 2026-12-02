@@ -8487,7 +8487,11 @@ fn project_event(
         } => {
             // Resolve the owning DRG's id/name/version (its
             // DecisionRequirementsDeployed was projected first, in emission order).
-            let (drg_id, drg_name, drg_version): (String, String, i32) = tx
+            // A miss (`None`) happens when a reconciled OLDER DRG version is
+            // re-installed after a newer one replaced the latest-only DRG row
+            // (#2284): the decision's existing DRG metadata for this same DRG
+            // key is then preserved rather than blanked.
+            let owner: Option<(String, String, i32)> = tx
                 .cquery_row(
                     "SELECT drg_id, name, version FROM decision_requirements WHERE drg_key = ?1",
                     params![*decision_requirements_key as i64],
@@ -8495,8 +8499,9 @@ fn project_event(
                 )
                 .optional()
                 .ok()
-                .flatten()
-                .unwrap_or_default();
+                .flatten();
+            let found = owner.is_some();
+            let (drg_id, drg_name, drg_version) = owner.unwrap_or_default();
             tx.cexecute(
                 "INSERT INTO decision_definitions \
                  (decision_id, decision_key, name, version, decision_requirements_key, \
@@ -8504,10 +8509,16 @@ fn project_event(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
                  ON CONFLICT(decision_id) DO UPDATE SET decision_key = excluded.decision_key, \
                  name = excluded.name, version = excluded.version, \
-                 decision_requirements_key = excluded.decision_requirements_key, \
-                 decision_requirements_id = excluded.decision_requirements_id, \
-                 decision_requirements_name = excluded.decision_requirements_name, \
-                 decision_requirements_version = excluded.decision_requirements_version \
+                 decision_requirements_id = CASE WHEN ?9 OR decision_definitions.decision_requirements_key \
+                   != excluded.decision_requirements_key THEN excluded.decision_requirements_id \
+                   ELSE decision_definitions.decision_requirements_id END, \
+                 decision_requirements_name = CASE WHEN ?9 OR decision_definitions.decision_requirements_key \
+                   != excluded.decision_requirements_key THEN excluded.decision_requirements_name \
+                   ELSE decision_definitions.decision_requirements_name END, \
+                 decision_requirements_version = CASE WHEN ?9 OR decision_definitions.decision_requirements_key \
+                   != excluded.decision_requirements_key THEN excluded.decision_requirements_version \
+                   ELSE decision_definitions.decision_requirements_version END, \
+                 decision_requirements_key = excluded.decision_requirements_key \
                  WHERE excluded.version >= decision_definitions.version",
                 params![
                     decision_id,
@@ -8518,6 +8529,7 @@ fn project_event(
                     drg_id,
                     drg_name,
                     drg_version,
+                    found,
                 ],
             )?;
         }
@@ -21682,9 +21694,10 @@ mod no_duplicate_filter_layer {
     /// newer one. The latest-by-id DRG and decision rows must not regress.
     #[test]
     fn late_older_dmn_install_never_regresses_latest_rows() {
-        use crate::ReadStore;
         use nanobpmn_engine_core::Event as E;
         use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+
+        use crate::ReadStore;
         let store = ReadStore::open(None).unwrap();
         let drg = |name: &str| DecisionRequirementsGraph {
             id: "drg".to_string(),
@@ -21726,5 +21739,49 @@ mod no_duplicate_filter_layer {
         // A same-version re-install (idempotent) still lands.
         store.export(&v2.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(store.decision_definitions()[0].version, 2);
+    }
+
+    /// #2284: re-installing (reconciling) an older DRG version that holds a
+    /// decision the newer DRG removed must keep that decision's DRG metadata,
+    /// not blank it because the latest-only DRG row no longer has that key.
+    #[test]
+    fn reconciled_removed_decision_keeps_its_drg_metadata() {
+        use nanobpmn_engine_core::Event as E;
+        use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+
+        use crate::ReadStore;
+        let store = ReadStore::open(None).unwrap();
+        let drg_v = |key: u64, version: i32, name: &str| E::DecisionRequirementsDeployed {
+            deployment_key: key,
+            decision_requirements_key: key,
+            version,
+            drg: DecisionRequirementsGraph {
+                id: "drg".to_string(),
+                name: name.to_string(),
+                namespace: String::new(),
+                decisions: Vec::new(),
+                xml: String::new(),
+            },
+        };
+        let dec_a = E::DecisionDeployed {
+            deployment_key: 10,
+            decision_requirements_key: 10,
+            decision_key: 11,
+            decision_id: "a".to_string(),
+            decision_name: "A".to_string(),
+            version: 1,
+        };
+        let v1 = [drg_v(10, 1, "v1"), dec_a];
+        let v2 = [drg_v(20, 2, "v2")];
+        store.export(&v1.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&v2.iter().collect::<Vec<_>>()).unwrap();
+        // Reconciliation re-installs v1 after v2.
+        store.export(&v1.iter().collect::<Vec<_>>()).unwrap();
+        let decs = store.decision_definitions();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].decision_requirements_key, 10);
+        assert_eq!(decs[0].decision_requirements_id, "drg");
+        assert_eq!(decs[0].decision_requirements_name, "v1");
+        assert_eq!(decs[0].decision_requirements_version, 1);
     }
 }
