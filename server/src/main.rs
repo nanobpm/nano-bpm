@@ -5395,10 +5395,15 @@ impl ServerImpl {
     ) -> Result<serde_json::Value, (u16, String)> {
         // Decompress (large payloads ride deflate+base64) before parsing the RPC
         // straight from JSON — no intermediate `serde_json::Value` DOM.
-        let rpc = crate::raft_net::decode_rpc_payload(rpc, zip)
-            .map_err(|e| (400u16, format!("malformed raft rpc: {e}")))?;
-        let req: crate::raft_net::RaftRpcRequest =
-            serde_json::from_str(&rpc).map_err(|e| (400u16, format!("malformed raft rpc: {e}")))?;
+        // #1933: inflate + parse runs on the blocking pool for large payloads so
+        // the codec CPU never stalls the async workers other partitions'
+        // replication needs; the stage timings attribute deadline misses.
+        let decode_timer = crate::metrics::RaftRpcStageTimer::start("follower", "decode");
+        let req = decode_timer.finish(
+            crate::raft_net::decode_request_offloaded(rpc.to_owned(), zip)
+                .await
+                .map_err(|e| (400u16, format!("malformed raft rpc: {e}"))),
+        )?;
         let part = self.raft.get(partition).ok_or_else(|| {
             (
                 404u16,
@@ -5415,9 +5420,12 @@ impl ServerImpl {
         for feature in inbound_requirements {
             self.peers.require_feature(feature).await;
         }
-        let resp = crate::raft_net::dispatch(&part.raft, req)
-            .await
-            .map_err(|e| (500u16, format!("raft dispatch failed: {e}")))?;
+        let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
+        let resp = dispatch_timer.finish(
+            crate::raft_net::dispatch(&part.raft, req)
+                .await
+                .map_err(|e| (500u16, format!("raft dispatch failed: {e}"))),
+        )?;
         if is_snapshot {
             let _required = self.required_cluster_features().await;
         }
@@ -19485,6 +19493,14 @@ impl ServerImpl {
             }
         };
 
+        // Camunda validates the request before resolving the task (#2237).
+        if !user_task_update_has_data(body.as_ref()) {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                nanobpmn_request_diagnostics::USER_TASK_UPDATE_NO_DATA.to_string(),
+            )));
+        }
+
         if let Some(node) = self.route_by_leader(user_task_key) {
             let payload = serde_json::to_value(body).ok();
             let (status, detail) = self
@@ -28110,14 +28126,15 @@ impl ServerImpl {
         path_params: &models::GetBatchOperationPathParams,
     ) -> Result<apis::batch_operation::GetBatchOperationResponse, ()> {
         use apis::batch_operation::GetBatchOperationResponse as Resp;
-        let key = match parse_batch_operation_key(&path_params.batch_operation_key) {
-            Ok(k) => k,
-            Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
-                    detail,
-                )));
-            }
+        // Camunda looks a non-numeric id up as a (legacy) string id: 404.
+        let Ok(key) = parse_batch_operation_key(&path_params.batch_operation_key) else {
+            return Ok(Resp::Status404_TheBatchOperationIsNotFound(rejection(
+                ProblemKind::NotFound,
+                format!(
+                    "Batch Operation with id '{}' not found",
+                    path_params.batch_operation_key
+                ),
+            )));
         };
         match self.batch_operations.get(key) {
             Some(rec) => Ok(Resp::Status200_TheBatchOperationWasFound(
@@ -28287,8 +28304,9 @@ impl ServerImpl {
         let key = match parse_batch_operation_key(&path_params.batch_operation_key) {
             Ok(k) => k,
             Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    nanobpmn_request_diagnostics::BAD_REQUEST_TITLE,
+                    400,
                     detail,
                 )));
             }
@@ -28321,8 +28339,9 @@ impl ServerImpl {
         let key = match parse_batch_operation_key(&path_params.batch_operation_key) {
             Ok(k) => k,
             Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    nanobpmn_request_diagnostics::BAD_REQUEST_TITLE,
+                    400,
                     detail,
                 )));
             }
@@ -28355,8 +28374,9 @@ impl ServerImpl {
         let key = match parse_batch_operation_key(&path_params.batch_operation_key) {
             Ok(k) => k,
             Err(detail) => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                    ProblemKind::InvalidArgument,
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
+                    nanobpmn_request_diagnostics::BAD_REQUEST_TITLE,
+                    400,
                     detail,
                 )));
             }
@@ -28381,12 +28401,23 @@ impl ServerImpl {
     }
 }
 
-/// Parses a `batchOperationKey` path/filter value into a numeric key. A
-/// non-numeric key is invalid input (`400`), reserving `404` for well-formed
-/// keys that don't resolve.
+/// Whether a user-task update carries an `action` or a non-null `changeset`
+/// attribute: Camunda rejects one that does not with `400 INVALID_ARGUMENT`
+/// before looking the task up (#2237, observed on 8.10.6).
+fn user_task_update_has_data(body: Option<&models::UserTaskUpdateRequest>) -> bool {
+    body.and_then(|b| serde_json::to_value(b).ok())
+        .is_some_and(|v| nanobpmn_request_diagnostics::user_task_update_has_data(&v))
+}
+
+/// Parses a `batchOperationKey` path value into a numeric key. Camunda answers
+/// a non-numeric key on the lifecycle endpoints with `400 Bad Request` and this
+/// wording, and on `GET` with a `404` (#2237, observed on 8.10.6).
 fn parse_batch_operation_key(raw: &str) -> Result<u64, String> {
-    raw.parse::<u64>()
-        .map_err(|_| format!("Batch operation key '{raw}' is not a valid key."))
+    raw.parse::<u64>().map_err(|_| {
+        format!(
+            "Batch operation id '{raw}' is not a valid number. Legacy Batch Operation IDs are not supported!"
+        )
+    })
 }
 
 /// Converts an epoch-millis instant into a nullable REST date-time.
@@ -47018,7 +47049,11 @@ mod clustered_startup_tests {
                 Some(serde_json::json!({ "assignee": "a" })),
             ),
             (crate::falcon::UserTaskOp::Unassign, None),
-            (crate::falcon::UserTaskOp::Update, None),
+            // An update needs data to pass Camunda's pre-lookup check (#2237).
+            (
+                crate::falcon::UserTaskOp::Update,
+                Some(serde_json::json!({ "action": "a" })),
+            ),
         ] {
             let (status, detail) = node1.apply_user_task_forwarded(op, &key, payload).await;
             assert_eq!(status, 504, "{op:?}: {detail:?}");
@@ -47646,7 +47681,12 @@ mod clustered_startup_tests {
                     &models::UpdateUserTaskPathParams {
                         user_task_key: key.clone(),
                     },
-                    &None,
+                    // Data to apply: an empty update is rejected before the
+                    // owner lookup (#2237).
+                    &Some(models::UserTaskUpdateRequest {
+                        action: Some(types::Nullable::Present("a".to_string())),
+                        changeset: None,
+                    }),
                 )
                 .await
                 .expect("update handler");
@@ -64651,13 +64691,14 @@ mod batch_operation_tests {
 
         let server = ServerImpl::default();
 
-        // Non-numeric key → 400 (invalid), not 500.
+        // Non-numeric key on GET → 404, as Camunda looks it up as a legacy
+        // string id (#2237); the lifecycle endpoints below answer 400.
         let bad = models::GetBatchOperationPathParams {
             batch_operation_key: "not-a-key".to_string(),
         };
         assert!(matches!(
             server.get_batch_operation_impl(&bad).await.unwrap(),
-            GetResp::Status400_TheProvidedDataIsNotValid(_)
+            GetResp::Status404_TheBatchOperationIsNotFound(_)
         ));
 
         // Well-formed but unknown key → 404.

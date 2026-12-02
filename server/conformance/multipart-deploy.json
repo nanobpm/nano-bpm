@@ -98,7 +98,7 @@
       "name": "not-multipart",
       "contentType": "application/json",
       "body": "--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"order.bpmn\"\r\n\r\n{{BPMN}}\r\n--b--\r\n",
-      "status": 400,
+      "status": 415,
       "resources": []
     },
     {

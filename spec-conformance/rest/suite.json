@@ -343,7 +343,7 @@
           }
         },
         {
-          "name": "complete-malformed-job-key-before-media-type",
+          "name": "complete-malformed-job-key-media-type-first",
           "request": {
             "method": "POST",
             "path": "/v2/jobs/not-a-key/completion",
@@ -351,12 +351,12 @@
             "body": "{}"
           },
           "expect": {
-            "status": 400,
+            "status": 415,
             "headers": { "content-type": "application/problem+json" },
             "body": {
-              "status": 400,
-              "title": "Bad Request",
-              "detail": "Failed to convert 'jobKey' with value: 'not-a-key'"
+              "status": 415,
+              "title": "Unsupported Media Type",
+              "detail": "Content-Type 'text/plain' is not supported."
             }
           }
         },

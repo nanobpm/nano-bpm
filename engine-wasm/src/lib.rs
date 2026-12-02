@@ -4601,7 +4601,7 @@ mod read_channel_tests {
 
     #[test]
     fn get_operations_map_the_shared_lookup_onto_null_and_errors() {
-        // 404 ⇒ JSON `null` (absent form/resource key, malformed resource key,
+        // 404 ⇒ JSON `null` (absent form/resource key,
         // absent agent instance); 400 ⇒ an error (a malformed `LongKey`: form
         // or agent instance key, as native's conversion 400 — #2102, #2243).
         let mut eng = TestEngine::new();
@@ -4609,7 +4609,8 @@ mod read_channel_tests {
         assert!(eng.get_form_by_key_json("not-a-key").is_err());
         assert!(eng.get_form_by_key_json("9223372036854775808").is_err());
         assert_eq!(eng.get_resource_by_key_json("999999").unwrap(), "null");
-        assert_eq!(eng.get_resource_by_key_json("x").unwrap(), "null");
+        // Camunda converts `resourceKey` too (#2237): a malformed one is a 400.
+        assert!(eng.get_resource_by_key_json("x").is_err());
         assert_eq!(eng.get_agent_instance_json("999999").unwrap(), "null");
         assert!(eng.get_agent_instance_json("x").is_err());
         assert!(eng.get_agent_instance_json("0").is_err());

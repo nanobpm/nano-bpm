@@ -6,9 +6,7 @@ use nanobpmn_engine_core::EngineError;
 use nanobpmn_search::models;
 use serde_json::{json, Value as J};
 
-use super::gateway::{
-    BodyKind, HttpResponse, INJECTED_FAULT, ROUTES, UNSUPPORTED_MEDIA_TYPE_DETAIL,
-};
+use super::gateway::{BodyKind, HttpResponse, INJECTED_FAULT, ROUTES};
 use super::TestEngine;
 
 /// Every vendored spec document, read from disk so a newly vendored file is
@@ -851,16 +849,17 @@ fn activation_long_poll_returns_immediately_and_repolls_on_virtual_clock() {
 }
 
 /// #2102: a non-numeric `LongKey` path parameter is the native gateway's
-/// conversion 400 on the WASM surface too, checked BEFORE query decoding, the media type (so
-/// `text/plain` is not a 415), the body, routing to the handler, and for
-/// `HEAD` as `GET`. Same wire shape as `error_parity_tests` on the server.
+/// conversion 400 on the WASM surface too, checked BEFORE query decoding, the
+/// body, routing to the handler, and for `HEAD` as `GET`. On `POST` Camunda
+/// checks the media type first, so `text/plain` there is a 415 (#2237,
+/// observed on Camunda 8.10.6). Same wire shape as `error_parity_tests` on
+/// the server.
 #[test]
 fn malformed_long_key_is_a_conversion_400_before_media_type() {
     let mut eng = TestEngine::new();
     let text = json!({ "Content-Type": "text/plain" }).to_string();
     let jsonct = json!({ "Content-Type": "application/json" }).to_string();
     for (method, target, headers, name) in [
-        ("POST", "/v2/jobs/not-a-key/completion", &text, "jobKey"),
         ("POST", "/v2/jobs/not-a-key/completion", &jsonct, "jobKey"),
         (
             "GET",
@@ -900,9 +899,12 @@ fn malformed_long_key_is_a_conversion_400_before_media_type() {
             ))
         );
     }
-    // A numeric key still reaches the handler (here: the media-type 415).
-    let res = eng.handle_request("POST", "/v2/jobs/1/completion", &text, "{}");
-    assert_eq!(res.status, 415, "{}", res.body);
+    // On `POST` the media type is checked before the key: a 415 for a
+    // malformed and a numeric key alike.
+    for target in ["/v2/jobs/not-a-key/completion", "/v2/jobs/1/completion"] {
+        let res = eng.handle_request("POST", target, &text, "{}");
+        assert_eq!(res.status, 415, "{target}: {}", res.body);
+    }
 }
 
 /// #2020: a JSON-bodied operation with an unsupported `Content-Type` is a 415
@@ -931,10 +933,12 @@ fn unsupported_media_type_is_rejected_before_any_mutation() {
         );
         let p = json_body(&res);
         assert_eq!(p["status"], json!(415));
+        // Camunda names the offending type (`null` when absent), #2237.
         assert_eq!(
             p["detail"],
-            json!(nanobpmn_request_diagnostics::sanitize_detail(
-                UNSUPPORTED_MEDIA_TYPE_DETAIL
+            json!(format!(
+                "Content-Type '{}' is not supported.",
+                ct.unwrap_or("null")
             ))
         );
     }
@@ -945,15 +949,14 @@ fn unsupported_media_type_is_rejected_before_any_mutation() {
         "nothing ran"
     );
 
-    // `application/*+json` and parameters are accepted, as by axum.
-    for ct in [
-        "application/vnd.nano+json",
-        "application/json; charset=utf-8",
-    ] {
-        let headers = json!({ "content-type": ct }).to_string();
-        let res = eng.handle_request("POST", "/v2/process-instances", &headers, &body);
-        assert_eq!(res.status, 200, "{ct}: {}", res.body);
-    }
+    // Parameters are accepted; only the operation's own media types are
+    // (Camunda rejects `application/*+json` aliases with a 415, #2237).
+    let headers = json!({ "content-type": "application/vnd.nano+json" }).to_string();
+    let res = eng.handle_request("POST", "/v2/process-instances", &headers, &body);
+    assert_eq!(res.status, 415, "{}", res.body);
+    let headers = json!({ "content-type": "application/json; charset=utf-8" }).to_string();
+    let res = eng.handle_request("POST", "/v2/process-instances", &headers, &body);
+    assert_eq!(res.status, 200, "{}", res.body);
 }
 
 /// #2020: an OPTIONAL body that is empty needs no `Content-Type`; a non-empty

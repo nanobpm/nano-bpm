@@ -27,12 +27,9 @@
       "path": "/v2/process-instances",
       "contentType": "application/vnd.nano+json",
       "body": "{\"processDefinitionId\":\"conformance-service\"}",
-      "status": 200,
-      "instancesAfter": 1,
-      "compare": [
-        "/tenantId",
-        "/processDefinitionId"
-      ]
+      "status": 415,
+      "instancesAfter": 0,
+      "compare": []
     },
     {
       "name": "create-instance-json-charset",
@@ -209,7 +206,7 @@
       "path": "/v2/deployments",
       "contentType": "application/json",
       "body": "{}",
-      "status": 400,
+      "status": 415,
       "instancesAfter": 0,
       "compare": []
     },
