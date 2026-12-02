@@ -352,6 +352,10 @@ export class CamundaBackend {
       byMessage: true,
       abort: new AbortController(),
       instanceKeys: new Set(),
+      // Readiness witness for `#observeByQuery` (#2366): the start
+      // publication's variables are always set in the message-started root's
+      // scope, so the root's variables are not fully exported until they are.
+      startVariableNames: Object.keys(start.variables ?? {}),
     };
     // Until `observe` confirms the end state, the instance may be live:
     // `reset()` cancels every key it learned (#1246 review).
@@ -365,6 +369,28 @@ export class CamundaBackend {
     if (start.messageId != null) body.messageId = start.messageId;
     await this.#json("POST", "/messages/publication", body, "publish start message");
     return handle;
+  }
+
+  // Every root-scope variable of process instance `key`, across all pages.
+  async #searchRootVariables(key) {
+    const items = [];
+    let after;
+    for (;;) {
+      const page = { limit: 1000 };
+      if (after !== undefined) page.after = after;
+      const res = await this.#json(
+        "POST",
+        "/variables/search",
+        { filter: { processInstanceKey: key, scopeKey: key }, page },
+        "search variables",
+      );
+      const got = res?.items ?? [];
+      items.push(...got);
+      const next = res?.page?.endCursor;
+      if (got.length === 0 || next == null || next === after) break;
+      after = next;
+    }
+    return items;
   }
 
   // The end state of a message-start instance (#1971), read from the query
@@ -438,22 +464,25 @@ export class CamundaBackend {
       );
     }
     obs.completed = true;
-    const items = [];
-    let after;
+    // The query side exports the instance state and its variable rows
+    // independently (#2366): a COMPLETED root can be visible while its
+    // variables are not yet, which read as `{}`. Wait — bounded, on the same
+    // exporter deadline — until every start-publication variable is visible;
+    // a timeout fails loudly rather than reporting a lagging read.
+    let items;
     for (;;) {
-      const page = { limit: 1000 };
-      if (after !== undefined) page.after = after;
-      const res = await this.#json(
-        "POST",
-        "/variables/search",
-        { filter: { processInstanceKey: key, scopeKey: key }, page },
-        "search variables",
-      );
-      const got = res?.items ?? [];
-      items.push(...got);
-      const next = res?.page?.endCursor;
-      if (got.length === 0 || next == null || next === after) break;
-      after = next;
+      items = await this.#searchRootVariables(key);
+      const names = new Set(items.map((i) => i.name));
+      const missing = (handle.startVariableNames ?? []).filter((n) => !names.has(n));
+      if (missing.length === 0) break;
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `message-start instance ${key}: COMPLETED but its start variables ` +
+            `${JSON.stringify(missing)} were not exported within ` +
+            `${QUERY_SETTLE_TIMEOUT_MS} ms — refusing to report an unverifiable run`,
+        );
+      }
+      await new Promise((r) => setTimeout(r, QUERY_SETTLE_POLL_MS));
     }
     for (const item of items) {
       if (item.isTruncated) {
