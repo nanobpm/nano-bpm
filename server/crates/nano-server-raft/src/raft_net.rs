@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use openraft::BasicNode;
-use openraft::error::{NetworkError, RPCError, RaftError, Unreachable};
+use openraft::error::{NetworkError, PayloadTooLarge, RPCError, RaftError, Unreachable};
 use openraft::network::{RPCOption, RaftNetwork, RaftNetworkFactory};
 use openraft::raft::{
     AppendEntriesRequest, AppendEntriesResponse, InstallSnapshotRequest, InstallSnapshotResponse,
@@ -231,6 +231,67 @@ pub fn replication_bounds_for_cap(
         fill_bytes,
         command_limit_bytes,
         payload_entries,
+    }
+}
+
+/// Pure sender-side bound (#2302 review): given an AppendEntries carrying
+/// `entries` entries whose serialized RPC JSON is `json_len` bytes, returns
+/// `Some(hint)` (a smaller entry count for openraft to retry with) when the
+/// RPC would exceed `cap` and can still be split, `None` when it may be sent.
+/// The count-based [`ReplicationBounds`] are an estimate; this is the exact
+/// byte check, so retained entries admitted under a larger cap, fixed entry
+/// framing and post-admission fields can never yield an AppendEntries every
+/// follower rejects. A single oversized entry cannot be split: it is sent
+/// (and rejected) as before, and the startup check
+/// [`check_retained_entries_fit_cap`] refuses to start over one. Total.
+pub fn append_entries_split_hint(json_len: u64, cap: usize, entries: u64) -> Option<u64> {
+    let cap = u64::try_from(cap).unwrap_or(u64::MAX);
+    if json_len <= cap || entries <= 1 {
+        return None;
+    }
+    // Scale the count by cap/len (rounded down), always strictly shrinking.
+    let scaled = u128::from(entries).saturating_mul(u128::from(cap)) / u128::from(json_len);
+    let scaled = u64::try_from(scaled).unwrap_or(u64::MAX);
+    Some(scaled.min(entries - 1).max(1))
+}
+
+/// Exact serialized JSON length of `req` (as the wire codec would produce it)
+/// without materializing the string.
+fn serialized_json_len(req: &RaftRpcRequest) -> Result<u64, String> {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self
+                .0
+                .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut c = Count(0);
+    serde_json::to_writer(&mut c, req).map_err(|e| e.to_string())?;
+    Ok(c.0)
+}
+
+/// Checks a multi-entry AppendEntries against the decoded-RPC cap before it
+/// is sent; returns the request back when it fits, or the split hint.
+fn check_append_entries_size(req: RaftRpcRequest, cap: usize) -> Result<RaftRpcRequest, u64> {
+    let entries = match &req {
+        RaftRpcRequest::AppendEntries(r) => u64::try_from(r.entries.len()).unwrap_or(u64::MAX),
+        _ => return Ok(req),
+    };
+    if entries <= 1 {
+        return Ok(req);
+    }
+    match serialized_json_len(&req) {
+        Ok(len) => match append_entries_split_hint(len, cap, entries) {
+            Some(hint) => Err(hint),
+            None => Ok(req),
+        },
+        // Serialization failure surfaces from the real encode path.
+        Err(_) => Ok(req),
     }
 }
 
@@ -549,8 +610,29 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
         req: AppendEntriesRequest<RaftConfig>,
         _option: RPCOption,
     ) -> Result<AppendEntriesResponse<NodeId>, RPCError<NodeId, BasicNode, RaftError<NodeId>>> {
+        // Exact byte bound before sending (#2302 review): an AppendEntries
+        // over the decoded-RPC cap is rejected by every follower, so ask
+        // openraft to retry with fewer entries instead. Measured on the
+        // blocking pool (it walks the whole payload, like the codec, #1933).
+        let cap = max_rpc_payload_bytes();
+        let req = RaftRpcRequest::AppendEntries(req);
+        let req = if req.heavy_codec() {
+            tokio::task::spawn_blocking(move || check_append_entries_size(req, cap))
+                .await
+                .map_err(|e| self.unreachable(TransportError(format!("raft rpc size task: {e}"))))?
+        } else {
+            Ok(req)
+        };
+        let req = match req {
+            Ok(r) => r,
+            Err(hint) => {
+                return Err(RPCError::PayloadTooLarge(
+                    PayloadTooLarge::new_entries_hint(hint),
+                ));
+            }
+        };
         let resp = self
-            .send(RaftRpcRequest::AppendEntries(req))
+            .send(req)
             .await
             .map_err(|e| self.unreachable(e))?;
         match resp {
@@ -1248,6 +1330,54 @@ mod codec_tests {
 
     /// A large AppendEntries (the batched journal payload #1933 saw time out)
     /// with `n` entries carrying a `bytes`-sized string variable each.
+    /// #2302 review: retained entries that each fit alone but together
+    /// exceed a reduced cap (three ~6 MiB-class entries vs a cap that fits
+    /// two) must be split before sending, judged on the exact serialized
+    /// AppendEntries, not the count estimate.
+    #[test]
+    fn oversized_multi_entry_append_entries_is_split_before_send() {
+        let req = heavy_append_entries(3, 96 * 1024);
+        let len = serialized_json_len(&req).expect("len");
+        let cap = usize::try_from(len * 2 / 3 + 1024).expect("cap");
+        let hint = match check_append_entries_size(req, cap) {
+            Err(h) => h,
+            Ok(_) => panic!("an RPC over the cap must not be sent"),
+        };
+        assert!((1..3).contains(&hint), "hint {hint}");
+        let smaller = heavy_append_entries(hint, 96 * 1024);
+        let small_len = serialized_json_len(&smaller).expect("len");
+        assert!(small_len <= cap as u64, "{small_len} > {cap}");
+        assert!(check_append_entries_size(smaller, cap).is_ok());
+        // The exact length is what the follower's decoder measures.
+        let json = serde_json::to_string(&heavy_append_entries(3, 96 * 1024)).expect("ser");
+        assert_eq!(json.len() as u64, len);
+    }
+
+    /// Fixed per-entry framing and post-admission fields count too: many
+    /// tiny entries whose payload sum fits but whose framed JSON does not.
+    #[test]
+    fn many_small_entries_over_cap_by_framing_are_split() {
+        let req = heavy_append_entries(64, 8);
+        let len = serialized_json_len(&req).expect("len");
+        let cap = usize::try_from(len / 2).expect("cap");
+        assert!(check_append_entries_size(req, cap).is_err());
+    }
+
+    #[test]
+    fn split_hint_is_total_and_shrinking() {
+        assert_eq!(append_entries_split_hint(10, 10, 5), None);
+        assert_eq!(append_entries_split_hint(11, 10, 1), None);
+        assert_eq!(append_entries_split_hint(u64::MAX, 1, 2), Some(1));
+        assert_eq!(append_entries_split_hint(20, 10, 4), Some(2));
+        assert_eq!(append_entries_split_hint(11, 10, 4), Some(3));
+        for len in [11u64, 1000, u64::MAX] {
+            for n in [2u64, 3, 100, u64::MAX] {
+                let h = append_entries_split_hint(len, 10, n).expect("split");
+                assert!(h >= 1 && h < n);
+            }
+        }
+    }
+
     fn heavy_append_entries(n: u64, bytes: usize) -> RaftRpcRequest {
         use nanobpmn_engine_core::Command;
         use openraft::{Entry, EntryPayload, LogId, Vote};
