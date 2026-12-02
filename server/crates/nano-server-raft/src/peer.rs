@@ -1112,7 +1112,6 @@ impl PeerLink {
             corr,
             events,
             operation_reference,
-            partition: None,
         })
         .await
     }
@@ -1120,16 +1119,19 @@ impl PeerLink {
     /// Asks this peer, the leader of `partition`, to propose `events` into
     /// that partition's OWN Raft log as a `Command::InstallDeployment`
     /// (#2284). Answers 200 once the install is committed and applied there.
+    /// Sent as the distinct, versioned `InstallDeploymentIntoPartition` frame,
+    /// which a peer predating #2284 rejects rather than acknowledging as a
+    /// legacy broadcast.
     pub async fn install_deployment_into_partition(
         &self,
         events: Vec<nanobpmn_engine_core::Event>,
         partition: u64,
     ) -> Result<PeerResult, PeerError> {
-        self.request(|corr| ClientFrame::InstallDeployment {
+        self.request(|corr| ClientFrame::InstallDeploymentIntoPartition {
             corr,
+            version: nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION,
+            partition,
             events,
-            operation_reference: None,
-            partition: Some(partition),
         })
         .await
     }

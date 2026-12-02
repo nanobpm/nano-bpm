@@ -3603,6 +3603,52 @@ fn submission_bytes(item: &ReplicatedCommand) -> u64 {
     serialized_len(item).max(item.approx_bytes())
 }
 
+/// The largest replicated command this node's batcher admits (#2284): the
+/// same `command_limit_bytes` [`admit_submission`] enforces.
+pub fn replicated_command_limit_bytes() -> u64 {
+    replication_bounds().command_limit_bytes
+}
+
+/// Splits ordered deployment records into consecutive
+/// [`Command::InstallDeployment`] batches whose replicated entry each fits
+/// `limit` as [`admit_submission`] measures it (#2284), preserving order so a
+/// DRG still precedes its decisions across batch boundaries. A record that
+/// alone exceeds the limit is its own batch (it cannot be split; deploy
+/// admission bounds every record). The bound is computed per record from the
+/// same two measures admission takes the max of — the exact serialized length
+/// and the `approx_bytes` estimate — plus the empty envelope, so a batch built
+/// here is never rejected for size.
+pub fn chunk_install_deployment(
+    events: Vec<nanobpmn_engine_core::Event>,
+    limit: u64,
+) -> Vec<Vec<nanobpmn_engine_core::Event>> {
+    let empty = ReplicatedCommand::new(Command::InstallDeployment { events: Vec::new() }, u64::MAX);
+    let (env_exact, env_approx) = (serialized_len(&empty), empty.approx_bytes());
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let (mut exact, mut approx) = (env_exact, env_approx);
+    for event in events {
+        // `+ 1` for the array separator.
+        let e_exact = serde_json::to_vec(&event).map_or(u64::MAX, |v| v.len() as u64 + 1);
+        let e_approx = Command::InstallDeployment {
+            events: vec![event.clone()],
+        }
+        .approx_bytes();
+        let over = exact.saturating_add(e_exact) > limit || approx.saturating_add(e_approx) > limit;
+        if !current.is_empty() && over {
+            batches.push(std::mem::take(&mut current));
+            (exact, approx) = (env_exact, env_approx);
+        }
+        exact = exact.saturating_add(e_exact);
+        approx = approx.saturating_add(e_approx);
+        current.push(event);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
 /// One queued command awaiting placement into a batched Raft entry, plus the
 /// one-shot the batcher fulfils with that command's [`ReplicatedItem`] (or a
 /// propose error) once the entry commits and applies.
@@ -5819,6 +5865,53 @@ mod tests {
                 .unwrap();
         assert_eq!(plain.operation_reference, None);
         assert!(plain.terminal_deadlines.is_empty());
+    }
+
+    /// #2284: a reconciliation set larger than the replicated command limit
+    /// is split into ordered install batches that EACH pass admission, so a
+    /// deployment missed during fan-out can always be repaired.
+    #[test]
+    fn install_deployment_batches_each_fit_the_admission_limit() {
+        let def = |id: &str, pad: usize| nanobpmn_engine_core::Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 2,
+            version: 1,
+            process: ProcessBuilder::new(format!("{id}{}", "x".repeat(pad)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let events: Vec<_> = (0..6).map(|i| def(&format!("p{i}"), 4_000)).collect();
+        let whole = ReplicatedCommand::new(
+            Command::InstallDeployment {
+                events: events.clone(),
+            },
+            0,
+        );
+        let limit = submission_bytes(&whole) / 3;
+        let batches = chunk_install_deployment(events.clone(), limit);
+        assert!(batches.len() >= 3, "{} batches", batches.len());
+        for batch in &batches {
+            let item = ReplicatedCommand::new(
+                Command::InstallDeployment {
+                    events: batch.clone(),
+                },
+                u64::MAX,
+            );
+            let mut subs = Vec::new();
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            assert!(
+                admit_submission(Submission { item, resp: tx }, limit, &mut subs) > 0,
+                "every batch passes admission"
+            );
+        }
+        // Order is preserved exactly.
+        assert_eq!(batches.concat(), events);
+        // Under a generous limit it stays one batch; empty input yields none.
+        assert_eq!(chunk_install_deployment(events.clone(), u64::MAX).len(), 1);
+        assert!(chunk_install_deployment(Vec::new(), limit).is_empty());
     }
 
     /// #2284: the entry format version is derived from the command. A legacy

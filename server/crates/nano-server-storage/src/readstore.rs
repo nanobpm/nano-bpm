@@ -318,17 +318,16 @@ impl ReadModel {
     }
 
     // --- definitions: replicated to every owned partition under the same key ---
+    //
+    // Every partition's log delivers every deployment (#2284), so each owned
+    // shard projects the same definition rows under the same key. A listing
+    // is the key-deduplicated UNION across shards: concatenating repeats each
+    // row once per owned partition (inflated totals), and reading only the
+    // first non-empty shard misses a definition a lagging shard has not
+    // applied yet.
 
     pub fn process_definitions(&self) -> Vec<ProcessDefinitionRow> {
-        // Every shard holds every definition (replicated on deploy); read from
-        // the first shard, falling back if it has none yet (mid-catch-up).
-        for s in &self.shards {
-            let defs = s.process_definitions();
-            if !defs.is_empty() {
-                return defs;
-            }
-        }
-        Vec::new()
+        union_by_key(&self.shards, |s| s.process_definitions(), |r| r.key)
     }
 
     /// Fetches a single process definition by key across shards (every shard
@@ -361,13 +360,7 @@ impl ReadModel {
     }
 
     pub fn decision_requirements(&self) -> Vec<DecisionRequirementsRow> {
-        for s in &self.shards {
-            let defs = s.decision_requirements();
-            if !defs.is_empty() {
-                return defs;
-            }
-        }
-        Vec::new()
+        union_by_key(&self.shards, |s| s.decision_requirements(), |r| r.drg_key)
     }
 
     pub fn decision_requirements_by_key(&self, key: Key) -> Option<DecisionRequirementsRow> {
@@ -389,13 +382,11 @@ impl ReadModel {
     }
 
     pub fn decision_definitions(&self) -> Vec<DecisionDefinitionRow> {
-        for s in &self.shards {
-            let defs = s.decision_definitions();
-            if !defs.is_empty() {
-                return defs;
-            }
-        }
-        Vec::new()
+        union_by_key(
+            &self.shards,
+            |s| s.decision_definitions(),
+            |r| r.decision_key,
+        )
     }
 
     pub fn decision_definition_by_key(&self, key: Key) -> Option<DecisionDefinitionRow> {
@@ -453,10 +444,7 @@ impl ReadModel {
     }
 
     pub fn resources_meta(&self) -> Vec<ResourceMetaRow> {
-        self.shards
-            .iter()
-            .flat_map(|s| s.resources_meta())
-            .collect()
+        union_by_key(&self.shards, |s| s.resources_meta(), |r| r.resource_key)
     }
 
     pub fn process_instances(&self) -> Vec<ProcessInstanceRow> {
@@ -787,6 +775,26 @@ impl ReadModel {
     }
 }
 
+/// The rows `rows` yields from each shard, deduplicated by `key` and kept in
+/// first-seen order (#2284): the single merge every replicated-definition
+/// listing takes, so no listing can repeat a row per owned shard.
+fn union_by_key<S, T, K: Ord>(
+    shards: &[S],
+    rows: impl Fn(&S) -> Vec<T>,
+    key: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for shard in shards {
+        for row in rows(shard) {
+            if seen.insert(key(&row)) {
+                out.push(row);
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -866,6 +874,53 @@ mod tests {
         drop(model);
         drop(connection);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #2284: every partition's log delivers every deployment, so each owned
+    /// shard projects the same resource / definition rows. A multi-partition
+    /// listing must return each once (no inflated totals), and must still
+    /// surface a row only a lagging shard's sibling has applied.
+    #[test]
+    fn replicated_definition_listings_dedupe_across_owned_shards() {
+        let resource = |key: Key, id: &str| Event::GenericResourceDeployed {
+            deployment_key: 10,
+            resource_key: key,
+            version: 1,
+            resource_id: id.to_string(),
+            resource_name: id.to_string(),
+            content: String::new(),
+            version_tag: None,
+        };
+        let process = |key: Key, id: &str| Event::ProcessDeployed {
+            deployment_key: 10,
+            process_definition_key: key,
+            version: 1,
+            process: nanobpmn_engine_core::ProcessBuilder::new(id)
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let (s0, s1, s2) = (shard(), shard(), shard());
+        for s in [&s0, &s1, &s2] {
+            s.export(&[&resource(11, "a.txt"), &process(21, "p")])
+                .unwrap();
+        }
+        // Only partition 2 has applied the newest deployment so far.
+        s2.export(&[&resource(12, "b.txt"), &process(22, "q")])
+            .unwrap();
+        let model = ReadModel::from_shards(vec![(0, s0), (1, s1), (2, s2)]);
+        let mut resources: Vec<Key> = model
+            .resources_meta()
+            .iter()
+            .map(|r| r.resource_key)
+            .collect();
+        resources.sort_unstable();
+        assert_eq!(resources, vec![11, 12]);
+        let mut defs: Vec<Key> = model.process_definitions().iter().map(|r| r.key).collect();
+        defs.sort_unstable();
+        assert_eq!(defs, vec![21, 22]);
     }
 
     #[test]
