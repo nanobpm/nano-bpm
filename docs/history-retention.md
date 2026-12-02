@@ -51,7 +51,9 @@ degradation**:
 
 - It rejects new process instances with the same retryable admission
   rejection as the other admission-control rails. The rail label is
-  `disk_pressure` in `nanobpm_admission_shed_total`.
+  `disk_pressure` in `nanobpm_admission_shed_total`. That counter holds only
+  rejected creates: placement load probes that see a tripped rail are counted
+  separately in `nanobpm_admission_shed_probe_total{reason}`.
 - In-flight instances keep completing.
 - It logs `DISK PRESSURE` at ERROR when it enters degradation and logs at INFO
   when it leaves.
@@ -92,6 +94,23 @@ The node deletes a batch only after the segment and the manifest line are
 `fsync`ed. A crash between the archive write and the delete can archive a
 batch twice. Deduplicate on `instanceKey`.
 
+### A blocked archive target
+
+An archive write that hangs (for example on a stalled NFS mount) must not stop
+the read model from reclaiming its SQLite WAL, which the same pruner thread
+does. Each append therefore runs on its own thread and is bounded by
+`NANOBPMN_HISTORY_ARCHIVE_TIMEOUT_SECS` (default `30`, minimum `1`):
+
+- When an append times out, its batch is rolled back, so nothing is deleted,
+  and the failure is counted in `nanobpm_history_archive_failures_total`.
+- While the timed-out append is still blocked, no further batch is sent to the
+  archive (backpressure: at most one append is in flight), eviction pauses, and
+  `nanobpm_history_archive_stalled` is `1`. Alert on it.
+- WAL checkpointing continues throughout. If the disk keeps filling,
+  disk-pressure degradation takes over.
+- When the blocked append returns, eviction resumes. Its batch was rolled back
+  already and is archived again, so the archive may hold a duplicate.
+
 ## Observability (Prometheus)
 
 | Metric | Meaning |
@@ -100,6 +119,7 @@ batch twice. Deduplicate on `instanceKey`.
 | `nanobpm_history_storage_bytes{kind}` | `read_model` (at startup), `budget`, `disk_free`, `reserve` |
 | `nanobpm_history_evicted_instances_total{mode}` | Evicted instances: `archive` (archived first) or `drop` (deleted without an archive) |
 | `nanobpm_history_archive_failures_total` | Batches the archive did not acknowledge. These were rolled back, so nothing was deleted. |
+| `nanobpm_history_archive_stalled` | `1` while an archive append has outlived its timeout and is still blocked |
 | `nanobpm_history_archive_last_success_timestamp_seconds` | Time of the last acknowledged archive batch. Archive lag is now minus this value. |
 | `nanobpm_disk_pressure_degraded` | `1` while new process instances are rejected for disk pressure |
 | `nanobpm_disk_pressure_unmeasurable` | `1` while no protected volume can be measured, so the rail fails open |

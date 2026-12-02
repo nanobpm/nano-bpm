@@ -100,6 +100,7 @@ struct Metrics {
     /// Read-model history retention (#1781) — see `record_history_eviction`.
     history_evicted_instances_total: prometheus::IntCounterVec,
     history_archive_failures_total: IntCounter,
+    history_archive_stalled: IntGauge,
     history_archive_last_success_seconds: IntGauge,
     history_storage_bytes: prometheus::IntGaugeVec,
     history_retention_mode: prometheus::IntGaugeVec,
@@ -296,6 +297,7 @@ struct Metrics {
     /// dashboard confirm that overload is being *shed* rather than silently
     /// accumulated in memory, and which rail is doing the shedding.
     admission_shed_total: prometheus::IntCounterVec,
+    admission_shed_probe_total: prometheus::IntCounterVec,
 
     // ---- Admission-ceiling input signals (the numbers behind the LED) ----
     /// Live depth of the submitted-but-not-yet-applied create queue — the
@@ -609,6 +611,13 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
          eviction was rolled back, so nothing was deleted (#1781).",
     )
     .expect("valid counter");
+    let history_archive_stalled = IntGauge::new(
+        "nanobpm_history_archive_stalled",
+        "1 while a history archive append has outlived its timeout and is still blocked \
+         (e.g. a hung mount); eviction pauses (nothing unarchived is deleted) while WAL \
+         checkpointing continues. Alert on it (#2304).",
+    )
+    .expect("valid gauge");
     let history_archive_last_success_seconds = IntGauge::new(
         "nanobpm_history_archive_last_success_timestamp_seconds",
         "Unix time of the last history batch durably acknowledged by the archive \
@@ -954,6 +963,16 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         &["reason"],
     )
     .expect("valid counter vec");
+    let admission_shed_probe_total = prometheus::IntCounterVec::new(
+        Opts::new(
+            "nanobpm_admission_shed_probe_total",
+            "Observational admission-gate evaluations (placement load polling) that found a rail \
+             tripped, labelled by rail. Nothing was rejected, so these never count toward \
+             nanobpm_admission_shed_total (#2304).",
+        ),
+        &["reason"],
+    )
+    .expect("valid counter vec");
 
     let pending_create_queue = IntGauge::new(
         "nanobpm_pending_create_queue",
@@ -1091,6 +1110,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(read_model_export_drops_total.clone())))
         .and(registry.register(Box::new(history_evicted_instances_total.clone())))
         .and(registry.register(Box::new(history_archive_failures_total.clone())))
+        .and(registry.register(Box::new(history_archive_stalled.clone())))
         .and(registry.register(Box::new(history_archive_last_success_seconds.clone())))
         .and(registry.register(Box::new(history_storage_bytes.clone())))
         .and(registry.register(Box::new(history_retention_mode.clone())))
@@ -1134,6 +1154,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(actor_hi_depth.clone())))
         .and(registry.register(Box::new(actor_lo_depth.clone())))
         .and(registry.register(Box::new(admission_shed_total.clone())))
+        .and(registry.register(Box::new(admission_shed_probe_total.clone())))
         .and(registry.register(Box::new(pending_create_queue.clone())))
         .and(registry.register(Box::new(active_backlog.clone())))
         .and(registry.register(Box::new(mem_pressure_bytes.clone())))
@@ -1178,6 +1199,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         read_model_export_drops_total,
         history_evicted_instances_total,
         history_archive_failures_total,
+        history_archive_stalled,
         history_archive_last_success_seconds,
         history_storage_bytes,
         history_retention_mode,
@@ -1221,6 +1243,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         actor_hi_depth,
         actor_lo_depth,
         admission_shed_total,
+        admission_shed_probe_total,
         pending_create_queue,
         active_backlog,
         mem_pressure_bytes,
@@ -1729,6 +1752,27 @@ pub fn set_engine_cardinality(partition: u64, instances: usize, jobs: usize, act
 /// Records one admission shed (a `createProcessInstance` rejected to protect
 /// latency or memory), labelled by the rail that tripped. Delta-scraping this
 /// counter shows shed rate and which rail is active — the observability that
+/// Counts one observational admission-gate evaluation (a placement load poll)
+/// that found rail `reason` tripped. Kept apart from the rejected-create count
+/// so polling never inflates it (#2304).
+pub fn record_admission_shed_probe(reason: &str) {
+    METRICS
+        .admission_shed_probe_total
+        .with_label_values(&[reason])
+        .inc();
+}
+
+/// The `nanobpm_admission_shed_probe_total` count for `reason` (#2304).
+pub fn admission_shed_probe_count(reason: &str) -> u64 {
+    METRICS
+        .admission_shed_probe_total
+        .with_label_values(&[reason])
+        .get()
+}
+
+/// Records one admission shed (a `createProcessInstance` rejected to protect
+/// latency or memory), labelled by the rail that tripped. Delta-scraping this
+/// counter shows shed rate and which rail is active — the observability that
 /// makes "is the cluster shedding or silently gathering?" answerable.
 pub fn record_admission_shed(reason: &str) {
     // Every shed label must feed the aggregate `admission_shed_total`
@@ -1932,6 +1976,11 @@ pub fn record_history_eviction(archived: bool, count: u64) {
 /// Records one history archive batch the target failed to acknowledge (#1781).
 pub fn record_history_archive_failure() {
     METRICS.history_archive_failures_total.inc();
+}
+
+/// Sets whether a history archive append is stalled past its timeout (#2304).
+pub fn set_history_archive_stalled(stalled: bool) {
+    METRICS.history_archive_stalled.set(i64::from(stalled));
 }
 
 /// Records a history archive batch durably acknowledged at `unix_secs`.

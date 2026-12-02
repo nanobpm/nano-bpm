@@ -264,6 +264,118 @@ impl DirArchive {
 /// Takes the exclusive, non-blocking writer lock for `partition` in `dir` and
 /// records this process's pid in it. Fails fast (naming the holder's pid, if
 /// it recorded one) when another process already archives this shard there.
+/// Default bound on one archive append (#2304). A healthy local or mounted
+/// target acknowledges a batch in well under a second; a hung mount never does.
+pub const DEFAULT_APPEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// A boxed blocking append, run on the [`BoundedArchive`] worker thread.
+type AppendFn = Box<dyn FnMut(&[String]) -> io::Result<()> + Send>;
+
+/// Runs a blocking archive append on its own thread with a timeout and
+/// backpressure (#2304).
+///
+/// The pruner thread that calls the archive hook also checkpoints the
+/// read-model WAL. If the hook blocked (a hung NFS mount, a stuck disk), that
+/// thread would stop and the WAL could no longer be reclaimed, so the disk
+/// fills. Here the append runs on a worker thread; [`Self::append`] waits at
+/// most `timeout` and returns [`io::ErrorKind::TimedOut`] instead, so the
+/// caller rolls the eviction back (nothing unarchived is deleted) and keeps
+/// checkpointing. While the timed-out append is still blocked, further calls
+/// fail at once without queueing more work (backpressure: at most one append
+/// is ever in flight). If the stalled append later completes, its batch was
+/// already rolled back and is archived again on the next eviction: a
+/// duplicate, never a loss (consumers dedupe on `instanceKey`).
+pub struct BoundedArchive {
+    requests: std::sync::mpsc::SyncSender<Vec<String>>,
+    results: std::sync::mpsc::Receiver<io::Result<()>>,
+    timeout: std::time::Duration,
+    stalled: bool,
+}
+
+impl BoundedArchive {
+    /// Wraps a [`DirArchive`]; each batch is stamped with `now_ms()` when the
+    /// worker appends it.
+    pub fn new(
+        mut archive: DirArchive,
+        timeout: std::time::Duration,
+        now_ms: fn() -> u64,
+    ) -> io::Result<Self> {
+        Self::spawn(
+            Box::new(move |lines: &[String]| archive.append(lines, now_ms())),
+            timeout,
+        )
+    }
+
+    /// Wraps any append function (the seam the tests use to simulate a hang).
+    pub fn spawn(mut append: AppendFn, timeout: std::time::Duration) -> io::Result<Self> {
+        let (requests, worker_requests) = std::sync::mpsc::sync_channel::<Vec<String>>(1);
+        let (worker_results, results) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("nanobpmn-archive".into())
+            .spawn(move || {
+                // Ends when the BoundedArchive (the sender) is dropped.
+                while let Ok(lines) = worker_requests.recv() {
+                    if worker_results.send(append(&lines)).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            requests,
+            results,
+            timeout,
+            stalled: false,
+        })
+    }
+
+    /// Whether an append has outlived its timeout and is still blocked.
+    pub fn stalled(&self) -> bool {
+        self.stalled
+    }
+
+    /// Appends `lines`, waiting at most the configured timeout. `Ok` means the
+    /// target durably acknowledged the batch.
+    pub fn append(&mut self, lines: &[String]) -> io::Result<()> {
+        if self.stalled {
+            match self.results.try_recv() {
+                // The stalled append finished; its batch was rolled back already,
+                // so its result is moot. The target is responsive again.
+                Ok(_) => self.stalled = false,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "history archive still blocked on an earlier append",
+                    ));
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(worker_gone());
+                }
+            }
+        }
+        self.requests
+            .send(lines.to_vec())
+            .map_err(|_| worker_gone())?;
+        match self.results.recv_timeout(self.timeout) {
+            Ok(result) => result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                self.stalled = true;
+                Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "history archive append did not complete within {:?}",
+                        self.timeout
+                    ),
+                ))
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(worker_gone()),
+        }
+    }
+}
+
+fn worker_gone() -> io::Error {
+    io::Error::other("history archive worker thread exited")
+}
+
 fn acquire_writer_lock(dir: &Path, partition: u64) -> io::Result<File> {
     let path = dir.join(format!(".lock-p{partition}"));
     let mut file = OpenOptions::new()
@@ -685,6 +797,74 @@ mod tests {
             "scan error must fail the append, not restart at seq 0"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bounded_archive_times_out_a_blocked_append_and_applies_backpressure() {
+        // #2304: a hung archive target must not block the caller (the pruner
+        // thread that also reclaims the WAL). The append times out, later calls
+        // fail fast without queueing while it is still blocked, and the archive
+        // recovers once the blocked append returns.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let gate = Arc::new(Mutex::new(()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let held = gate.lock().unwrap();
+        let (g, c) = (gate.clone(), calls.clone());
+        let mut archive = BoundedArchive::spawn(
+            Box::new(move |_: &[String]| {
+                c.fetch_add(1, Ordering::SeqCst);
+                drop(g.lock().unwrap());
+                Ok(())
+            }),
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap();
+        let line = vec!["{}".to_string()];
+        let start = std::time::Instant::now();
+        let err = archive.append(&line).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(archive.stalled());
+        let err = archive.append(&line).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "no work queued while stalled"
+        );
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            match archive.append(&line) {
+                Ok(()) => break,
+                Err(e) => {
+                    assert_eq!(e.kind(), io::ErrorKind::TimedOut);
+                    assert!(std::time::Instant::now() < deadline, "never recovered");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        assert!(!archive.stalled());
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn bounded_archive_passes_through_results() {
+        let mut archive = BoundedArchive::spawn(
+            Box::new(|lines: &[String]| {
+                if lines.is_empty() {
+                    Err(io::Error::other("empty"))
+                } else {
+                    Ok(())
+                }
+            }),
+            DEFAULT_APPEND_TIMEOUT,
+        )
+        .unwrap();
+        assert!(archive.append(&["x".to_string()]).is_ok());
+        assert_eq!(archive.append(&[]).unwrap_err().to_string(), "empty");
+        assert!(!archive.stalled());
     }
 
     #[test]
