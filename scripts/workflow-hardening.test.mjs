@@ -572,6 +572,17 @@ test('a tolerated verifier failure is always followed by a fail-hard cache remov
   }
 });
 
+test('no workflow or action uses malformed ${{{{ expressions or shell eval', () => {
+  const bad = yamlFiles().flatMap(({ name, path }) => {
+    const text = readFileSync(path, 'utf8');
+    const hits = [];
+    if (text.includes('{{{{')) hits.push(`${name}: malformed \${{{{ expression`);
+    if (/(^|[\s;&|(`$])eval\s/m.test(text)) hits.push(`${name}: shell eval`);
+    return hits;
+  });
+  assert.deepEqual(bad, []);
+});
+
 test('verify-cached-tools discards paths even when mktemp fails', () => {
   const dir = mkdtempSync(join(tmpdir(), 'verify-cached-tools-'));
   try {
