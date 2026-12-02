@@ -2669,6 +2669,56 @@ mod cluster_variable_tests {
         }
     }
 
+    /// #2241 adversarial finding: a [`super::P0Hosting::Fenced`] partition 0 is
+    /// unhosted after recovery, so both hosting loops (which share
+    /// `repair_partition0_or_bar_gc`) must latch `gc_recovery_incomplete` —
+    /// otherwise the node-wide GC sweep reaps the legacy partition's rows.
+    /// Non-fenced outcomes must leave the latch clear.
+    #[cfg(unix)]
+    #[test]
+    fn fenced_partition0_bars_the_gc_sweep() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let root = std::env::temp_dir().join(format!(
+            "nano-p0-fenced-gc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let raft = root.join("raft");
+        let dir = raft.join("p0");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log.bin"), b"legacy").unwrap();
+
+        // Owner with legacy state is hosted (OwnerLegacy): latch stays clear.
+        let latch = AtomicBool::new(false);
+        assert_eq!(
+            super::repair_partition0_or_bar_gc(Some(dir.clone()), true, &latch),
+            super::P0Hosting::OwnerLegacy(dir.clone())
+        );
+        assert!(!latch.load(Ordering::Relaxed));
+
+        std::fs::set_permissions(&raft, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let moved_ok = std::fs::rename(&dir, raft.join("probe")).is_ok();
+        if moved_ok {
+            // Running as root: permissions do not bar the rename.
+            std::fs::rename(raft.join("probe"), &dir).unwrap();
+        } else {
+            assert_eq!(
+                super::repair_partition0_or_bar_gc(Some(dir.clone()), false, &latch),
+                super::P0Hosting::Fenced
+            );
+            assert!(
+                latch.load(Ordering::Relaxed),
+                "a fenced partition 0 must bar the GC sweep"
+            );
+        }
+        std::fs::set_permissions(&raft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// #2241 legacy-state regression: a pre-#2229 partition-0 replica
     /// directory on a non-owner is moved aside (kept, never deleted) so the
     /// member boots empty and installs the owner's state; the owner, a marked
@@ -21629,7 +21679,11 @@ impl ServerImpl {
                 // #2241 upgrade repair: a legacy partition-0 replica that never
                 // folded deployments from the Raft log resyncs from the owner.
                 let log_dir = if p == 0 {
-                    match repair_legacy_partition0_log_dir(log_dir, topology.is_local(0)) {
+                    match repair_partition0_or_bar_gc(
+                        log_dir,
+                        topology.is_local(0),
+                        &server.gc_recovery_incomplete,
+                    ) {
                         P0Hosting::Host(dir) => {
                             p0_repaired_dir = dir.clone();
                             dir
@@ -21638,13 +21692,8 @@ impl ServerImpl {
                             p0_owner_legacy = true;
                             Some(dir)
                         }
-                        P0Hosting::Fenced => {
-                            // Unhosted after recovery: bar the GC sweep, as the
-                            // hosting-error path does, so it cannot reap the
-                            // legacy partition's cold/spill rows (#2241).
-                            server.gc_recovery_incomplete.store(true, Ordering::Relaxed);
-                            continue;
-                        }
+                        // The helper already barred the GC sweep (#2241).
+                        P0Hosting::Fenced => continue,
                     }
                 } else {
                     log_dir
@@ -21778,7 +21827,11 @@ impl ServerImpl {
                     } else if p == 0 {
                         // #2241: resuming the owner's on-disk lineage takes the
                         // same legacy repair as the non-deferred hosting loop.
-                        match repair_legacy_partition0_log_dir(raft_log_dir_for(0), true) {
+                        match repair_partition0_or_bar_gc(
+                            raft_log_dir_for(0),
+                            true,
+                            &server.gc_recovery_incomplete,
+                        ) {
                             P0Hosting::Host(dir) => crate::raft::RaftPartition::bootstrap_member(
                                 me,
                                 p,
@@ -21798,13 +21851,8 @@ impl ServerImpl {
                             )
                             .await
                             .inspect(|_| p0_repaired_dir = Some(dir)),
-                            P0Hosting::Fenced => {
-                                // Unhosted after recovery: bar the GC sweep, as the
-                                // hosting-error path does, so it cannot reap the
-                                // legacy partition's cold/spill rows (#2241).
-                                server.gc_recovery_incomplete.store(true, Ordering::Relaxed);
-                                continue;
-                            }
+                            // The helper already barred the GC sweep (#2241).
+                            P0Hosting::Fenced => continue,
                         }
                     } else {
                         crate::raft::RaftPartition::bootstrap_member(
@@ -35884,6 +35932,23 @@ async fn host_legacy_partition0_owner(
             )
         }
     }
+}
+
+/// The single entry point both hosting loops use for the #2241 repair: a
+/// [`P0Hosting::Fenced`] partition 0 stays unhosted after recovery, so its
+/// live set is not authoritative — latch `gc_recovery_incomplete` (as the
+/// hosting-error path does) so the node-wide GC sweep cannot reap its
+/// cold/spill rows.
+fn repair_partition0_or_bar_gc(
+    dir: Option<PathBuf>,
+    owns_p0: bool,
+    gc_recovery_incomplete: &AtomicBool,
+) -> P0Hosting {
+    let hosting = repair_legacy_partition0_log_dir(dir, owns_p0);
+    if hosting == P0Hosting::Fenced {
+        gc_recovery_incomplete.store(true, Ordering::Relaxed);
+    }
+    hosting
 }
 
 /// Applies the #2241 upgrade repair to partition 0's durable member directory
