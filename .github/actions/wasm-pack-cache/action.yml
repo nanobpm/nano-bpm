@@ -60,6 +60,9 @@ runs:
       continue-on-error: true
       shell: bash
       env:
+        # binary-install leaves empty top-level `.<tool>-<hash>.lock` files
+        # in a warm cache; they are not executables and carry no digest.
+        DROP_EMPTY_TOPLEVEL_LOCKS: '1'
         TOOL_SCOPE: wasm-pack-tools:${{ runner.os }}-${{ runner.arch }}
       run: bash "$GITHUB_WORKSPACE/scripts/verify-cached-tools.sh" "$GITHUB_WORKSPACE/.github/cached-tool-digests.txt" "$TOOL_SCOPE" "$HOME/.cache/nanobpm-wasm-pack"
     # A failed verification is only survivable once the rejected cache is

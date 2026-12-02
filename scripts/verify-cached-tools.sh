@@ -9,6 +9,11 @@
 # non-regular file, an unpinned digest, or ANY error (find, hashing, awk) makes
 # it remove ALL given paths and exit non-zero, so the caller reinstalls from
 # upstream instead of running an unverified executable.
+#
+# With DROP_EMPTY_TOPLEVEL_LOCKS=1, empty regular `.*.lock` files directly
+# under each <path> (binary-install's lock metadata in a warm wasm-pack cache)
+# are deleted before verification; they are never executed. Anything else,
+# including a non-empty or nested lock file, must still be pinned.
 set -euo pipefail
 
 if [ "$#" -lt 3 ]; then
@@ -52,8 +57,13 @@ allowed() { # <digest> <basename>
 
 for p in "$@"; do
   [ -e "$p" ] || [ -L "$p" ] || fail "$p is missing"
+  if [ "${DROP_EMPTY_TOPLEVEL_LOCKS:-}" = 1 ] && [ -d "$p" ] && [ ! -L "$p" ]; then
+    find "$p" -mindepth 1 -maxdepth 1 -type f -name '.*.lock' -empty -delete || fail "cannot drop lock files in $p"
+  fi
+  # Every non-directory entry (files, symlinks, FIFOs, sockets, devices) is
+  # listed so anything but a regular file fails closed below.
   # Not a process substitution: find's exit status must be checked.
-  find "$p" \( -type f -o -type l \) -print0 > "$listing" || fail "cannot list $p"
+  find "$p" ! -type d -print0 > "$listing" || fail "cannot list $p"
   [ -s "$listing" ] || fail "$p contains no files"
   while IFS= read -r -d '' f; do
     if [ -L "$f" ] || [ ! -f "$f" ]; then fail "$f is not a regular file"; fi

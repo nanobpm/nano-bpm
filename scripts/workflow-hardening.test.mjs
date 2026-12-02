@@ -610,7 +610,7 @@ test('every cargo-tool pinned in a release workflow has a digest for each runner
   assert.ok(digests.includes(`cargo-tool:${m[1]}@${m[2]}:Linux-X64 `), `no pinned digest for ${m[1]}@${m[2]}`);
 });
 
-function runVerifier(files, { manifest = true, chmodSub = false } = {}) {
+function runVerifier(files, { manifest = true, chmodSub = false, fifo = null, env = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'verify-cached-tools-'));
   try {
     const tools = join(dir, 'tools');
@@ -618,8 +618,9 @@ function runVerifier(files, { manifest = true, chmodSub = false } = {}) {
     for (const [name, body] of Object.entries(files)) writeFileSync(join(tools, name), body);
     const ok = createHash('sha256').update('good').digest('hex');
     if (manifest) writeFileSync(join(dir, 'm.txt'), `# c\nscope ${ok} tool\nother ${createHash('sha256').update('evil').digest('hex')} tool\n`);
+    if (fifo) spawnSync('mkfifo', [join(tools, fifo)]);
     if (chmodSub) chmodSync(join(tools, 'sub'), 0o000);
-    const r = spawnSync('bash', [verifier, join(dir, 'm.txt'), 'scope', tools], { encoding: 'utf8' });
+    const r = spawnSync('bash', [verifier, join(dir, 'm.txt'), 'scope', tools], { encoding: 'utf8', env: { ...process.env, ...env } });
     return { status: r.status, kept: existsSync(tools) };
   } finally {
     if (chmodSub && existsSync(join(dir, 'tools', 'sub'))) chmodSync(join(dir, 'tools', 'sub'), 0o755);
@@ -639,6 +640,20 @@ test('verify-cached-tools accepts only pinned digests and wipes anything else', 
   assert.deepEqual(runVerifier({ 'sub/tool': 'evil' }), { status: 1, kept: false });
   // pinned digest under a different file name
   assert.deepEqual(runVerifier({ tool: 'good', other: 'good' }), { status: 1, kept: false });
+});
+
+test('verify-cached-tools rejects FIFOs and other non-regular entries', () => {
+  assert.deepEqual(runVerifier({ tool: 'good' }, { fifo: 'wasm-bindgen' }), { status: 1, kept: false });
+});
+
+test('verify-cached-tools drops only empty top-level lock metadata when asked (warm wasm-pack cache)', () => {
+  const drop = { env: { DROP_EMPTY_TOPLEVEL_LOCKS: '1' } };
+  assert.deepEqual(runVerifier({ tool: 'good', '.tool-abc.lock': '' }, drop), { status: 0, kept: true });
+  assert.deepEqual(runVerifier({ tool: 'good', '.tool-abc.lock': '' }), { status: 1, kept: false });
+  assert.deepEqual(runVerifier({ tool: 'good', '.tool-abc.lock': 'x' }, drop), { status: 1, kept: false });
+  assert.deepEqual(runVerifier({ tool: 'good', 'sub/.tool-abc.lock': '' }, drop), { status: 1, kept: false });
+  const wasmPack = readFileSync(join(actionsDir, 'wasm-pack-cache', 'action.yml'), 'utf8');
+  assert.match(wasmPack, /DROP_EMPTY_TOPLEVEL_LOCKS: '1'/);
 });
 
 test('verify-cached-tools fails closed on a missing path and on find errors', () => {
