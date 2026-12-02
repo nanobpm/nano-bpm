@@ -1301,3 +1301,54 @@ test('a helper parameter reassigned before the chain leaves every row unresolved
   assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
   for (const c of chains) assert.match(c.reason ?? '', /parameterised-consumer-unresolved/);
 });
+
+test('two parameterised fields passed to the same helper leave every row unresolved (#2264 review)', () => {
+  const chains = parseFile(`class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> first;
+      @Parameterized.Parameter(2) public Consumer<MultiInstanceLoopCharacteristicsBuilder> second;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", m -> m.parallel(), m -> m.sequential()} };
+      }
+      BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+        return Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(builder)).endEvent().done();
+      }
+      void t() { process(first); process(second); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.match(chains[0].reason ?? '', /parameterised-consumer-unresolved.*ambiguous/);
+});
+
+test('a row lambda naming a constant shadowed by a chain-method local is unresolved (#2264 review)', () => {
+  const chains = parseFile(`class T {
+      static final String ITEM = "rowItem";
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"parallel", m -> m.parallel().zeebeInputElement(ITEM)} };
+      }
+      void t() {
+        final String ITEM = "testItem";
+        Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+      }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.match(chains[0].reason ?? '', /method-local ITEM/);
+  assert.ok(!JSON.stringify(chains[0].calls).includes('testItem'));
+});
+
+test('a row lambda naming an unshadowed class constant resolves it (#2264 review)', () => {
+  const chains = parseFile(`class T {
+      static final String ITEM = "rowItem";
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"parallel", m -> m.parallel().zeebeInputElement(ITEM)} };
+      }
+      void t() {
+        Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+      }
+    }`);
+  assert.equal(chains[0].reason, null, JSON.stringify(chains[0]));
+  assert.ok(JSON.stringify(chains[0].calls).includes('rowItem'));
+});

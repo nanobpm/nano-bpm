@@ -1042,6 +1042,14 @@ export function parseFile(src) {
     const constants = collectConstants(clean, { from: method ? method.outerIndex : 0, to: at });
     const bindings = params ? parameterisedBindings(clean, at, params) : null;
     if (bindings) {
+      // Row lambdas are declared at class scope (the provider), so they never
+      // see the chain method's `final` locals: a row lambda naming one would be
+      // resolved against the wrong binding (a local shadowing a class
+      // constant), so such a row is left unresolved (#2264 review).
+      const classConstants = collectConstants(clean, { from: 0, to: 0 });
+      const methodLocals = Object.keys(constants).filter((k) =>
+        !Object.hasOwn(classConstants, k) || classConstants[k] !== constants[k]);
+
       // One harvested model per parameterisation (#1713): bind the Consumer
       // field (and any helper parameter its call sites pass it to) to each
       // row's concrete lambda.
@@ -1049,8 +1057,13 @@ export function parseFile(src) {
         const bound = { ...consumers };
         let unbound = null;
         for (const [name, field] of bindings) {
-          if (Object.hasOwn(row.consumers, field)) bound[name] = row.consumers[field];
-          else unbound = field;
+          if (!Object.hasOwn(row.consumers, field)) { unbound = field; continue; }
+          const expr = row.consumers[field];
+          const masked = maskLiterals(expr);
+          const shadow = methodLocals.find((k) =>
+            new RegExp(`(?<![A-Za-z0-9_$.])${esc(k)}(?![A-Za-z0-9_$])`).test(masked));
+          if (shadow !== undefined) { unbound = `${field} (row lambda names method-local ${shadow})`; continue; }
+          bound[name] = expr;
         }
         const parsed = parseChain(clean, at, constants, bound);
         // A field the row could not bind (non-identity helper, reassigned
@@ -1116,16 +1129,19 @@ function parameterisedBindings(src, at, params) {
       // A call site binds the helper parameter to field `f` only when its
       // argument `f` resolves (lexically, at THAT call site) to the field — a
       // caller's shadowing local/parameter is a different binding (#2264 review).
-      let bound = null;
+      // Several distinct fields passed to the same helper make the binding
+      // ambiguous (one model per call site): leave every row unresolved rather
+      // than silently harvest only the first (#2264 review).
+      const bound = new Set();
       for (const f of params.fields) {
         const call = new RegExp(`(?<![A-Za-z0-9_$.])${esc(method.name)}\\s*\\(\\s*${esc(f)}\\s*\\)`, 'g');
         let c;
         while ((c = call.exec(code))) {
-          if (resolvesToField(code, c.index, f)) { bound = f; break; }
+          if (resolvesToField(code, c.index, f)) { bound.add(f); break; }
         }
-        if (bound) break;
       }
-      if (bound) out.push([p, bound]);
+      if (bound.size === 1) out.push([p, [...bound][0]]);
+      else if (bound.size > 1) out.push([p, `${p} (ambiguous: ${[...bound].join(', ')})`]);
     }
   }
   return out.length ? out : null;
