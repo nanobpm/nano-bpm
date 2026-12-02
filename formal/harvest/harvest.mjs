@@ -301,24 +301,33 @@ function constantDecls(src) {
   let m;
   while ((m = re.exec(src))) {
     const v = resolveArg(m[2]);
-    if (v !== UNRESOLVED) out.push({ name: m[1], value: v, index: m.index, local: braceDepth(src, m.index) >= 2 });
+    if (v !== UNRESOLVED) out.push({ name: m[1], value: v, index: m.index, local: insideCode(src, m.index) });
   }
   return out;
 }
 
-/** The `{` nesting depth at `at` (quote-aware). */
-function braceDepth(src, at) {
-  let depth = 0;
+/**
+ * True when `at` sits inside a method/block body (quote-aware), as opposed to
+ * directly in a class body — a nested class's fields are class-level, not
+ * method locals, however deep the class nests.
+ */
+function insideCode(src, at) {
+  const stack = []; // per open `{`: true = class-like body, false = code block
+  let headerStart = 0;
   for (let i = 0; i < at; i++) {
     const c = src[i];
     if (c === '"' || c === "'") {
       const q = c;
       i++;
       while (i < at && src[i] !== q) i += src[i] === '\\' ? 2 : 1;
-    } else if (c === '{') depth++;
-    else if (c === '}') depth--;
+    } else if (c === '{') {
+      const header = src.slice(headerStart, i);
+      stack.push(/\b(?:class|interface|enum|record)\b/.test(header) && !/[)]\s*$/.test(header));
+      headerStart = i + 1;
+    } else if (c === '}') { stack.pop(); headerStart = i + 1; }
+    else if (c === ';') headerStart = i + 1;
   }
-  return depth;
+  return stack.some((cls) => !cls);
 }
 
 /**
@@ -417,13 +426,21 @@ export function collectParameterisedConsumers(src) {
   const body = matchBrace(src, am.index + am[0].length - 1);
   if (body === null) return null;
   const rows = [];
+  const seen = new Set();
   splitArgs(body).forEach((rowText, i) => {
     const r = rowText.trim();
     if (!r.startsWith('{') || !r.endsWith('}')) return;
     const cells = splitArgs(r.slice(1, -1));
     const lead = cells.length ? resolveArg(cells[0]) : UNRESOLVED;
-    const label = typeof lead === 'string' && /^"/.test(cells[0].trim())
-      ? lead.replace(/[^A-Za-z0-9_-]+/g, '_') : `p${i}`;
+    const sane = typeof lead === 'string' && /^"/.test(cells[0].trim())
+      ? lead.replace(/[^A-Za-z0-9_-]+/g, '_') : '';
+    // Labels become harvest ids, so they must be nonempty and unique: a
+    // repeated or sanitize-colliding label gets its row index appended
+    // (deterministic) instead of overwriting another parameterisation.
+    let label = /[A-Za-z0-9]/.test(sane) ? sane : `p${i}`;
+    if (seen.has(label)) label = `${label}-p${i}`;
+    while (seen.has(label)) label = `${label}_`;
+    seen.add(label);
     const consumers = {};
     for (const f of fieldIdx) {
       const cell = cells[f.index];
@@ -450,6 +467,29 @@ function matchBrace(src, open) {
     else if (c === '}' && --depth === 0) return src.slice(open + 1, i);
   }
   return null;
+}
+
+// Calls that move the replay onto a different builder than their receiver.
+const RECEIVER_ADVANCING = new Set([
+  'startEvent', 'endEvent', 'serviceTask', 'sendTask', 'receiveTask',
+  'userTask', 'businessRuleTask', 'scriptTask', 'manualTask', 'task',
+  'callActivity', 'subProcess', 'adHocSubProcess',
+  'exclusiveGateway', 'parallelGateway', 'inclusiveGateway', 'eventBasedGateway',
+  'intermediateCatchEvent', 'intermediateThrowEvent', 'boundaryEvent',
+  'moveToNode', 'moveToActivity', 'moveToLastGateway',
+  'moveToLastExclusiveGateway', 'moveToLastParallelGateway',
+  'moveToLastInclusiveGateway', 'connectTo', 'embeddedSubProcess', 'subProcessDone',
+]);
+
+/** True when replaying `calls` leaves the replay on a different builder than it started on. */
+function changesReceiver(calls) {
+  let open = 0;
+  for (const c of calls) {
+    if (c.m === 'pop') { open--; continue; }
+    if (open === 0 && RECEIVER_ADVANCING.has(c.m)) return true;
+    if (opensNestedScope(c.m)) open++;
+  }
+  return open !== 0;
 }
 
 // Sentinel marking that a lambda argument already pushed its calls (see parseChain).
@@ -495,6 +535,13 @@ export function resolveLambda(expr, constants = {}, depth = 0, consumers = {}) {
           ? resolveConsumerArg(acc[1], constants, consumers, depth)
           : resolveLambda(`${param} -> ${st}`, constants, depth, consumers);
         if (part === UNRESOLVED) return UNRESOLVED;
+        // Every statement runs on the lambda's ORIGINAL receiver, but the flat
+        // replay keeps the builder the previous call returned. So a statement
+        // that is followed by another must leave the receiver unchanged: a
+        // receiver-advancing call (`sp.embeddedSubProcess().startEvent()…`)
+        // or an unbalanced nested scope is rejected rather than replaying the
+        // next statement onto the wrong builder (#2264 review).
+        if (st !== stmts[stmts.length - 1] && changesReceiver(part)) return UNRESOLVED;
         for (const c of part) out.push(c);
       }
       return out;

@@ -875,3 +875,46 @@ test('a final local only resolves inside its own method, not file-wide (#1713)',
   assert.equal(jt(chains[0]), 'jobType'); // the runtime field -> placeholder
   assert.equal(jt(chains[1]), 'nestedMiJobType'); // the method's own local
 });
+
+test('colliding or empty @Parameters row labels yield unique nonempty variants (#2264 review)', async () => {
+  const { collectParameterisedConsumers } = await import('./harvest.mjs');
+  const src = `
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters(name = "{0}")
+      public static Object[][] p() {
+        return new Object[][] {
+          {"a b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+          {"a.b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()},
+          {"a b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+          {"..", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+        };
+      }
+    }`;
+  const labels = collectParameterisedConsumers(stripComments(src)).rows.map((r) => r.label);
+  assert.deepEqual(labels, ['a_b', 'a_b-p1', 'a_b-p2', 'p3']);
+});
+
+test('a multi-statement lambda whose earlier statement advances the receiver is rejected (#2264 review)', () => {
+  assert.equal(typeof
+    resolveLambda('sp -> { sp.embeddedSubProcess().startEvent().endEvent(); sp.name("Subprocess"); }'),
+    'symbol');
+  // receiver-preserving statements (incl. a balanced nested scope) still resolve
+  const ok = resolveLambda('t -> { t.zeebeJobType("j"); t.multiInstance(m -> m.parallel()); t.name("n"); }');
+  assert.ok(Array.isArray(ok), String(ok));
+});
+
+test('a nested class constant is class-level, not a method local (#2264 review)', () => {
+  const src = `
+    class T {
+      static class Inner {
+        private static final String PROCESS_ID = "process";
+        void a() {
+          Bpmn.createExecutableProcess(PROCESS_ID).startEvent().endEvent().done();
+        }
+      }
+    }`;
+  const chains = parseFile(src);
+  assert.equal(chains[0].reason, null, JSON.stringify(chains[0]));
+  assert.equal(chains[0].processId, 'process');
+});
