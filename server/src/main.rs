@@ -2760,6 +2760,11 @@ mod cluster_variable_tests {
             super::P0Hosting::Host(Some(dir.clone()))
         );
         assert!(asides(&root).is_empty());
+        assert!(
+            super::deploy_raft_log_marker(&dir).exists(),
+            "a hosted dir is stamped BEFORE hosting, so a voter is never unmarked"
+        );
+        std::fs::remove_file(super::deploy_raft_log_marker(&dir)).unwrap();
 
         // The owner keeps its legacy state: it is the authoritative copy.
         legacy(&dir);
@@ -2775,6 +2780,10 @@ mod cluster_variable_tests {
             super::P0Hosting::Host(Some(dir.clone()))
         );
         assert!(!dir.exists(), "the member boots from an empty dir");
+        assert!(
+            super::deploy_raft_log_marker(&dir).exists(),
+            "the moved-aside member is stamped before it is hosted"
+        );
         let moved = asides(&root);
         assert_eq!(moved.len(), 1, "moved aside exactly once: {moved:?}");
         assert!(
@@ -2822,6 +2831,37 @@ mod cluster_variable_tests {
                 "left unmarked"
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #2241 review: a marker that cannot be stamped before hosting fences
+    /// partition 0 instead of hosting an unmarked voter that a later boot
+    /// would move aside (losing acknowledged writes / its vote).
+    #[cfg(unix)]
+    #[test]
+    fn partition0_marker_write_failure_fences_instead_of_hosting_unmarked() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "nanobpmn-2241-marker-fail-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let raft = root.join("raft");
+        std::fs::create_dir_all(&raft).unwrap();
+        let dir = raft.join("p0");
+        std::fs::set_permissions(&raft, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = std::fs::File::create(raft.join("probe")).is_ok();
+        if !writable {
+            for owns in [false, true] {
+                assert_eq!(
+                    super::repair_legacy_partition0_log_dir(Some(dir.clone()), owns),
+                    super::P0Hosting::Fenced,
+                    "owns_p0={owns}"
+                );
+            }
+        }
+        std::fs::set_permissions(&raft, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -21606,13 +21646,6 @@ impl ServerImpl {
             // #2241: set when this node owns partition 0 and its dir holds
             // unmarked legacy state (hosted held, then compacted).
             let mut p0_owner_legacy = false;
-            // #2241: set only when partition 0 was hosted through the repair
-            // (moved aside, already marked/fresh, or an owner's legacy log
-            // compacted). Holds the DURABLE dir that repair selected and the
-            // member was hosted from: the deploy-through-Raft-log marker is
-            // stamped on exactly that dir, never on a dir the member did not
-            // use (a volatile `Host(None)` leaves an old dir untouched).
-            let mut p0_repaired_dir: Option<PathBuf> = None;
             for p in topology.replica_partitions() {
                 // Phase E hand-off (NANOBPMN_RECLAIM_HANDOFF): defer hosting a
                 // partition this node OWNS until AFTER the incumbent probe below.
@@ -21684,10 +21717,7 @@ impl ServerImpl {
                         topology.is_local(0),
                         &server.gc_recovery_incomplete,
                     ) {
-                        P0Hosting::Host(dir) => {
-                            p0_repaired_dir = dir.clone();
-                            dir
-                        }
+                        P0Hosting::Host(dir) => dir,
                         P0Hosting::OwnerLegacy(dir) => {
                             p0_owner_legacy = true;
                             Some(dir)
@@ -21719,7 +21749,6 @@ impl ServerImpl {
                         evict_terminal,
                     )
                     .await
-                    .inspect(|_| p0_repaired_dir = Some(dir))
                 } else {
                     crate::raft::RaftPartition::bootstrap_member(
                         topology.node_id as u64,
@@ -21832,25 +21861,27 @@ impl ServerImpl {
                             true,
                             &server.gc_recovery_incomplete,
                         ) {
-                            P0Hosting::Host(dir) => crate::raft::RaftPartition::bootstrap_member(
-                                me,
-                                p,
-                                engine,
-                                transport.clone(),
-                                dir.clone(),
-                                false,
-                            )
-                            .await
-                            .inspect(|_| p0_repaired_dir = dir),
-                            P0Hosting::OwnerLegacy(dir) => host_legacy_partition0_owner(
-                                me,
-                                engine,
-                                transport.clone(),
-                                dir.clone(),
-                                false,
-                            )
-                            .await
-                            .inspect(|_| p0_repaired_dir = Some(dir)),
+                            P0Hosting::Host(dir) => {
+                                crate::raft::RaftPartition::bootstrap_member(
+                                    me,
+                                    p,
+                                    engine,
+                                    transport.clone(),
+                                    dir,
+                                    false,
+                                )
+                                .await
+                            }
+                            P0Hosting::OwnerLegacy(dir) => {
+                                host_legacy_partition0_owner(
+                                    me,
+                                    engine,
+                                    transport.clone(),
+                                    dir,
+                                    false,
+                                )
+                                .await
+                            }
                             // The helper already barred the GC sweep (#2241).
                             P0Hosting::Fenced => continue,
                         }
@@ -21894,21 +21925,6 @@ impl ServerImpl {
                         }
                     }
                 }
-            }
-
-            // #2241: partition 0's member now folds every deployment from the
-            // Raft log — stamp its durable dir so a later boot never takes it
-            // for pre-#2229 legacy state.
-            if let Some(dir) = p0_repaired_dir.as_deref()
-                && server.raft_registry().get(0).is_some()
-                && let Err(e) = write_deploy_raft_log_marker(dir)
-            {
-                tracing::warn!(
-                    "raft: could not stamp partition 0's deploy-through-Raft-log marker next \
-                     to {}: {e}; the next boot resyncs it as legacy state if this node does \
-                     not own partition 0 (#2241)",
-                    dir.display()
-                );
             }
 
             // Form each group this node leads from its replica set. `initialize`
@@ -35906,11 +35922,20 @@ async fn host_legacy_partition0_owner(
         0,
         engine,
         transport,
-        Some(dir),
+        Some(dir.clone()),
         evict_terminal,
     )
     .await?;
-    match part.compact_to_applied(30_000).await {
+    // Stamp the marker BEFORE replication is released (fail closed): once the
+    // member votes or acks, an unmarked dir would be moved aside on a later
+    // non-owner boot, discarding acknowledged entries and its vote.
+    let compacted = match part.compact_to_applied(30_000).await {
+        Ok(index) => write_deploy_raft_log_marker(&dir)
+            .map(|()| index)
+            .map_err(|e| anyhow::anyhow!("stamping the deploy-through-Raft-log marker: {e}")),
+        Err(e) => Err(anyhow::anyhow!(e)),
+    };
+    match compacted {
         Ok(index) => {
             tracing::info!(
                 "raft: compacted partition 0's legacy log through index {index} so replicas \
@@ -35951,6 +35976,25 @@ fn repair_partition0_or_bar_gc(
     hosting
 }
 
+/// Stamps the deploy-through-Raft-log marker for `dir` BEFORE partition 0 is
+/// hosted from it, failing closed. The member may vote or acknowledge writes
+/// as soon as it is hosted, so an unmarked dir that a later non-owner boot
+/// moved aside would discard acknowledged entries and its vote (#2241). A
+/// marker that cannot be written therefore yields [`P0Hosting::Fenced`].
+fn host_marked(dir: PathBuf) -> P0Hosting {
+    match write_deploy_raft_log_marker(&dir) {
+        Ok(()) => P0Hosting::Host(Some(dir)),
+        Err(e) => {
+            tracing::error!(
+                "raft: could not stamp partition 0's deploy-through-Raft-log marker next to \
+                 {} ({e}); NOT hosting partition 0 on this node until it can be stamped (#2241)",
+                dir.display()
+            );
+            P0Hosting::Fenced
+        }
+    }
+}
+
 /// Applies the #2241 upgrade repair to partition 0's durable member directory
 /// before it is hosted. A legacy (pre-#2229, unmarked) replica directory on a
 /// node that does not own partition 0 is moved aside (`p0.legacy-<unix-secs>`,
@@ -35976,7 +36020,7 @@ fn repair_legacy_partition0_log_dir(dir: Option<PathBuf>, owns_p0: bool) -> P0Ho
         return P0Hosting::OwnerLegacy(dir);
     }
     if !partition0_needs_legacy_resync(owns_p0, has_local_state, marked) {
-        return P0Hosting::Host(Some(dir));
+        return host_marked(dir);
     }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -35996,7 +36040,7 @@ fn repair_legacy_partition0_log_dir(dir: Option<PathBuf>, owns_p0: bool) -> P0Ho
                 dir.display(),
                 aside.display()
             );
-            P0Hosting::Host(Some(dir))
+            host_marked(dir)
         }
         Err(e) => {
             tracing::error!(
