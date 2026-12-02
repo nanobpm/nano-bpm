@@ -128,19 +128,23 @@ wait "$SAMPLER" 2>/dev/null || true; SAMPLER=""
 # timeout is capped by the remaining budget, so hung endpoints cannot stretch
 # it); keep only the final sample. At least one sample is always taken.
 settle_end=$((SECONDS + RAFT_SETTLE_S))
+# Per-scrape timeout for one 3-replica sample, capped by the remaining budget
+# (single source for every settle-phase scrape).
+settle_per() {
+  local left=$((settle_end - SECONDS)); [ "$left" -ge 1 ] || left=1
+  local p=$(( (left + 2) / 3 )); [ "$p" -le 5 ] || p=5; echo "$p"
+}
 # The target must cover every replica (a missed leader scrape would lower it),
 # so retry an incomplete one within the same deadline; raft-progress.awk fails
 # the run if it is still incomplete.
 while :; do
-  raft_sample target 0 5 >"$OUT/raft-progress-target.txt"
+  raft_sample target 0 "$(settle_per)" >"$OUT/raft-progress-target.txt"
   [ -z "$(raft_check 1 "$OUT/raft-progress-target.txt")" ] && break
   [ "$SECONDS" -lt "$settle_end" ] || break
   sleep 1
 done
 while :; do
-  left=$((settle_end - SECONDS)); [ "$left" -ge 1 ] || left=1
-  per=$(( (left + 2) / 3 )); [ "$per" -le 5 ] || per=5
-  { cat "$OUT/raft-progress-target.txt"; raft_sample after 999999 "$per"; } >"$OUT/raft-progress-after.txt"
+  { cat "$OUT/raft-progress-target.txt"; raft_sample after 999999 "$(settle_per)"; } >"$OUT/raft-progress-after.txt"
   [ -z "$(raft_check 1 "$OUT/raft-progress-after.txt")" ] && break
   [ "$SECONDS" -lt "$settle_end" ] || break
   sleep 1
