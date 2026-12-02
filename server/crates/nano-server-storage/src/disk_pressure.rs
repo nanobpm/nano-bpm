@@ -29,7 +29,13 @@ pub struct DiskPressure {
     degraded: AtomicBool,
     reserve: AtomicU64,
     free: AtomicU64,
+    /// Consecutive samples in which no protected volume could be measured.
+    unmeasurable_streak: AtomicU64,
 }
+
+/// While unmeasurable, warn on the first sample and then once per this many
+/// samples (rate limit: ~5 min at the 5 s sampler cadence).
+pub const UNMEASURABLE_WARN_EVERY: u64 = 60;
 
 impl DiskPressure {
     /// An unarmed tracker (reserve 0: never degraded).
@@ -38,6 +44,7 @@ impl DiskPressure {
             degraded: AtomicBool::new(false),
             reserve: AtomicU64::new(0),
             free: AtomicU64::new(0),
+            unmeasurable_streak: AtomicU64::new(0),
         }
     }
 
@@ -60,6 +67,29 @@ impl DiskPressure {
     /// Whether creates are currently rejected for disk pressure.
     pub fn degraded(&self) -> bool {
         self.degraded.load(Ordering::Relaxed)
+    }
+
+    /// Whether the last sample could measure no protected volume (the rail
+    /// then fails open and cannot protect the node).
+    pub fn unmeasurable(&self) -> bool {
+        self.unmeasurable_streak.load(Ordering::Relaxed) > 0
+    }
+
+    /// Records whether the last sample was measurable, updates the
+    /// `nanobpm_disk_pressure_unmeasurable` gauge, and returns `true` when an
+    /// operator warning is due (first unmeasurable sample, then every
+    /// [`UNMEASURABLE_WARN_EVERY`] samples).
+    pub fn note_measurability(&self, free_bytes: Option<u64>) -> bool {
+        let streak = if free_bytes.is_some() {
+            self.unmeasurable_streak.store(0, Ordering::Relaxed);
+            0
+        } else {
+            self.unmeasurable_streak
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1)
+        };
+        crate::metrics::set_disk_pressure_unmeasurable(streak > 0);
+        streak > 0 && (streak - 1) % UNMEASURABLE_WARN_EVERY == 0
     }
 
     /// Feeds one free-space sample. Returns `Some(true)` on entering
@@ -114,5 +144,24 @@ mod tests {
         assert_eq!(p.observe(Some(1000)), None);
         assert!(!p.degraded());
         assert_eq!(p.free(), 1000);
+    }
+
+    #[test]
+    fn unmeasurable_warns_rate_limited_and_clears() {
+        let p = DiskPressure::new();
+        assert!(!p.unmeasurable());
+        assert!(!p.note_measurability(Some(1)));
+        assert!(
+            p.note_measurability(None),
+            "first unmeasurable sample warns"
+        );
+        assert!(p.unmeasurable());
+        for _ in 1..UNMEASURABLE_WARN_EVERY {
+            assert!(!p.note_measurability(None), "rate limited");
+        }
+        assert!(p.note_measurability(None), "warns again after the window");
+        assert!(!p.note_measurability(Some(1)));
+        assert!(!p.unmeasurable());
+        assert!(p.note_measurability(None), "a new outage warns at once");
     }
 }

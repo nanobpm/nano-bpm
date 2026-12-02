@@ -104,6 +104,7 @@ struct Metrics {
     history_storage_bytes: prometheus::IntGaugeVec,
     history_retention_mode: prometheus::IntGaugeVec,
     disk_pressure_degraded: IntGauge,
+    disk_pressure_unmeasurable: IntGauge,
     /// Off-heap orphans quarantined inside replicated (Raft) state-machine
     /// application, where the durable `VariablesLost` incident is deliberately
     /// NOT raised (it would mint a replica-local key and wall-clock timestamp,
@@ -638,6 +639,12 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
          are rejected (disk-pressure degradation, #1781); 0 otherwise.",
     )
     .expect("valid gauge");
+    let disk_pressure_unmeasurable = IntGauge::new(
+        "nanobpm_disk_pressure_unmeasurable",
+        "1 while no protected data volume's free space can be measured, so the \
+         disk-pressure rail fails open and cannot protect the node (#1781); 0 otherwise.",
+    )
+    .expect("valid gauge");
 
     let stream_connections_active = IntGauge::new(
         "nanobpm_stream_connections_active",
@@ -1087,6 +1094,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(history_storage_bytes.clone())))
         .and(registry.register(Box::new(history_retention_mode.clone())))
         .and(registry.register(Box::new(disk_pressure_degraded.clone())))
+        .and(registry.register(Box::new(disk_pressure_unmeasurable.clone())))
         .and(registry.register(Box::new(offheap_orphans_unreported_total.clone())))
         .and(registry.register(Box::new(stream_connections_active.clone())))
         .and(registry.register(Box::new(stream_frame_processing_seconds.clone())))
@@ -1173,6 +1181,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         history_storage_bytes,
         history_retention_mode,
         disk_pressure_degraded,
+        disk_pressure_unmeasurable,
         offheap_orphans_unreported_total,
         stream_connections_active,
         stream_frame_processing_seconds,
@@ -1947,6 +1956,13 @@ pub fn set_history_retention_mode(mode: &str) {
 /// Sets the disk-pressure degradation flag gauge (#1781).
 pub fn set_disk_pressure_degraded(degraded: bool) {
     METRICS.disk_pressure_degraded.set(i64::from(degraded));
+}
+
+/// Sets the disk-pressure "cannot measure any protected volume" gauge (#1781).
+pub fn set_disk_pressure_unmeasurable(unmeasurable: bool) {
+    METRICS
+        .disk_pressure_unmeasurable
+        .set(i64::from(unmeasurable));
 }
 
 /// Records one off-heap-orphan quarantine detected inside replicated (Raft)

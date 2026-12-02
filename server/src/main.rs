@@ -32179,6 +32179,13 @@ fn observe_disk_pressure(
     pressure: &nano_server_storage::disk_pressure::DiskPressure,
     free: Option<u64>,
 ) {
+    if pressure.note_measurability(free) {
+        tracing::warn!(
+            "DISK PRESSURE UNMEASURABLE: free space of no protected data volume could be \
+             read — the disk-pressure rail fails open and cannot reject creates before \
+             the disk fills (gauge nanobpm_disk_pressure_unmeasurable=1)"
+        );
+    }
     match pressure.observe(free) {
         Some(true) => tracing::error!(
             free_mib = pressure.free() / 1024 / 1024,

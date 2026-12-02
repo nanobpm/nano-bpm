@@ -48,6 +48,10 @@ pub struct DirArchive {
     /// succeeded. Kept across failed appends so a retry (which sees the file
     /// already present) still syncs the directory before acknowledging.
     dir_sync_pending: bool,
+    /// Exclusive `flock` on `.lock-p<partition>`, held for the writer's
+    /// lifetime so a second process cannot interleave appends to the same
+    /// segments and manifest (released when the file is dropped/closed).
+    _lock: File,
     io: IoHooks,
 }
 
@@ -76,6 +80,7 @@ impl DirArchive {
     /// target is caught at startup, not at the first eviction.
     pub fn open(dir: &Path, partition: u64, max_segment_bytes: u64) -> io::Result<Self> {
         create_dir_all_synced(dir)?;
+        let lock = acquire_writer_lock(dir, partition)?;
         repair_manifest_tail(&dir.join(format!("manifest-p{partition}.ndjson")))?;
         Ok(Self {
             dir: dir.to_path_buf(),
@@ -84,6 +89,7 @@ impl DirArchive {
             current: None,
             manifest_tainted: false,
             dir_sync_pending: false,
+            _lock: lock,
             io: IoHooks::default(),
         })
     }
@@ -242,6 +248,43 @@ impl DirArchive {
 
 /// Truncates a torn final line (a crash mid-append leaves no trailing `\n`)
 /// so the next manifest entry starts on its own line and every line parses.
+/// Takes the exclusive, non-blocking writer lock for `partition` in `dir` and
+/// records this process's pid in it. Fails fast (naming the holder's pid, if
+/// it recorded one) when another process already archives this shard there.
+fn acquire_writer_lock(dir: &Path, partition: u64) -> io::Result<File> {
+    let path = dir.join(format!(".lock-p{partition}"));
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut holder = String::new();
+            let _ = io::Read::read_to_string(&mut file, &mut holder);
+            let holder = holder.trim();
+            let holder = if holder.is_empty() { "unknown" } else { holder };
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "history archive {} is already in use for partition {partition} by \
+                     another process (pid {holder}, lock {}); two writers would corrupt \
+                     its segments — give each node its own archive directory",
+                    dir.display(),
+                    path.display()
+                ),
+            ));
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    file.set_len(0)?;
+    file.write_all(std::process::id().to_string().as_bytes())?;
+    file.sync_all()?;
+    Ok(file)
+}
+
 fn repair_manifest_tail(path: &Path) -> io::Result<()> {
     let bytes = match std::fs::read(path) {
         Ok(b) => b,
@@ -636,6 +679,57 @@ mod tests {
         DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
         assert!(dir.is_dir());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_second_writer_on_the_same_shard_fails_fast_naming_the_holder() {
+        let dir = tmp("lock");
+        let held = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        // flock is per open file description, so a second open in this
+        // process conflicts exactly as a second process would.
+        let err = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES)
+            .err()
+            .expect("second writer must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("pid {}", std::process::id())),
+            "{msg}"
+        );
+        // Another partition's shard is independent.
+        DirArchive::open(&dir, 1, DEFAULT_SEGMENT_BYTES).unwrap();
+        drop(held);
+        DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Child half of the cross-process test: opens the shard and reports.
+    #[test]
+    fn lock_child_probe() {
+        let Ok(dir) = std::env::var("NANO_ARCHIVE_LOCK_PROBE_DIR") else {
+            return;
+        };
+        let res = DirArchive::open(Path::new(&dir), 0, DEFAULT_SEGMENT_BYTES);
+        assert!(res.is_err(), "second process must be refused");
+    }
+
+    #[test]
+    fn a_second_process_on_the_same_shard_fails_fast() {
+        let dir = tmp("lock-proc");
+        let _held = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "history_archive::tests::lock_child_probe",
+                "--nocapture",
+            ])
+            .env("NANO_ARCHIVE_LOCK_PROBE_DIR", &dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

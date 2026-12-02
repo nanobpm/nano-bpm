@@ -60,6 +60,13 @@ degradation**:
 To recover, add disk, set an archive directory, or opt in to `drop`. To report
 the reserve without enforcing it, set `NANOBPMN_DISK_PRESSURE_SHED=off`.
 
+If the free space of no protected data volume can be read, the rail **fails
+open**: creates are still accepted, because the node cannot tell whether the
+disk is full. It then sets `nanobpm_disk_pressure_unmeasurable` to `1` and logs
+`DISK PRESSURE UNMEASURABLE` at WARN on the first such sample and about every
+five minutes after. Alert on that gauge: while it is `1`, nothing stops the
+disk from filling.
+
 ## Archive format (local or mounted directory)
 
 Set `NANOBPMN_HISTORY_ARCHIVE_DIR` to a local or mounted (for example NAS)
@@ -71,6 +78,10 @@ directory. Each shard writes the following files:
   Read it with `zcat … | jq`.
 - `manifest-p<partition>.ndjson`: one line per acknowledged batch:
   `{"file","instances","minKey","maxKey","bytes","archivedAtMs"}`.
+- `.lock-p<partition>`: an exclusive `flock` held by the writing process,
+  which records its pid there. A second process that opens the same shard's
+  archive fails at startup with an error naming the holder's pid, and retention
+  stays disabled for that shard. Give every node its own archive directory.
 
 Each record has the form
 `{"format":1,"instanceKey":<key>,"tables":{"process_instances":[…],"variables":[…],"jobs":[…],…}}`.
@@ -91,3 +102,4 @@ batch twice. Deduplicate on `instanceKey`.
 | `nanobpm_history_archive_failures_total` | Batches the archive did not acknowledge. These were rolled back, so nothing was deleted. |
 | `nanobpm_history_archive_last_success_timestamp_seconds` | Time of the last acknowledged archive batch. Archive lag is now minus this value. |
 | `nanobpm_disk_pressure_degraded` | `1` while new process instances are rejected for disk pressure |
+| `nanobpm_disk_pressure_unmeasurable` | `1` while no protected volume can be measured, so the rail fails open |
