@@ -1091,3 +1091,71 @@ test('a declared-then-assigned local shadowing the parameterised field is not ex
   assert.equal(chains.length, 1);
   assert.equal(chains[0].variant, null);
 });
+
+// Helper-call argument resolution respects lexical scoping: a call site's
+// argument binds the helper parameter to the field only when, at THAT call
+// site, the name resolves to the field rather than a shadowing binding.
+const SHADOW_HDR = `
+      private static final Consumer<MultiInstanceLoopCharacteristicsBuilder> INPUT = m -> m.zeebeInputCollectionExpression("=[1]");
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"parallel", multiInstance(m -> m.parallel())},
+                                {"sequential", multiInstance(m -> m.sequential())} };
+      }
+      private static Consumer<MultiInstanceLoopCharacteristicsBuilder> multiInstance(
+          final Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+        return builder;
+      }
+      BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> b) {
+        return Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(INPUT.andThen(b))).endEvent().done();
+      }`;
+
+for (const [form, decl] of [
+  ['typed local', 'final Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder = m -> m.sequential();'],
+  ['var local', 'var miBuilder = (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential();'],
+]) {
+  test(`a helper called with a ${form} shadowing the field is not expanded per row (#2264 review)`, () => {
+    const chains = parseFile(`class T {${SHADOW_HDR}
+      void t() { ${decl} process(miBuilder); }
+    }`);
+    assert.equal(chains.length, 1);
+    assert.equal(chains[0].variant, null);
+  });
+}
+
+test('a helper called with a shadowing method parameter is not expanded per row (#2264 review)', () => {
+  const chains = parseFile(`class T {${SHADOW_HDR}
+      void run(Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder) { process(miBuilder); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a helper called with a shadowing lambda parameter is not expanded per row (#2264 review)', () => {
+  const chains = parseFile(`class T {${SHADOW_HDR}
+      void t() { list.forEach(miBuilder -> process(miBuilder)); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a helper called with the field AND with a shadowed name yields correct parallel and sequential variants (#2264 review)', () => {
+  const chains = parseFile(`class T {${SHADOW_HDR}
+      void shadowed() { final Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder = m -> m.sequential(); process(miBuilder); }
+      void field() { process(miBuilder); }
+    }`);
+  assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
+  for (const c of chains) assert.equal(c.reason, null, JSON.stringify(c));
+  const ms = chains.map((c) => c.calls.map((x) => x.m));
+  assert.ok(ms[0].includes('parallel') && !ms[0].includes('sequential'));
+  assert.ok(ms[1].includes('sequential') && !ms[1].includes('parallel'));
+});
+
+test('`return miBuilder;` is not a shadowing declaration (#2264 review)', () => {
+  const chains = parseFile(`class T {${SHADOW_HDR}
+      Object g() { return miBuilder; }
+      void field() { process(miBuilder); }
+    }`);
+  assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
+});

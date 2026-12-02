@@ -1016,32 +1016,50 @@ function parameterisedBindings(src, at, params) {
   const refs = (name) => new RegExp(`(?<![A-Za-z0-9_$.])${name.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`).test(text);
   const out = [];
   const method = enclosingMethod(src, at);
-  // A helper parameter with a field's name shadows that field: it is resolved
-  // through the helper-call bindings below, never as the field (#2264 review).
-  const shadowed = new Set(method ? method.consumerParams : []);
-  // So does a local `Consumer<…> name = …` declared in the enclosing method
-  // before the chain: Java resolves the local, never the field (#2264 review).
-  if (method) {
-    // Any declaration form counts: typed (`Consumer<X> name =`), `var`/`final var`,
-    // and declare-then-assign (`Consumer<X> name;`) (#2264 review).
-    const scope = code.slice(method.index, at);
-    for (const f of params.fields) {
-      const n = f.replace(/\$/g, '\\$');
-      const decl = new RegExp(`(?:\\bvar|>|\\bConsumer)\\s+${n}\\s*[=;]`);
-      if (decl.test(scope)) shadowed.add(f);
-    }
-  }
-  for (const f of params.fields) if (!shadowed.has(f) && refs(f)) out.push([f, f]);
+  // A bare field name resolves to the field only when no binding in the
+  // enclosing scope shadows it (#2264 review).
+  for (const f of params.fields) if (refs(f) && resolvesToField(code, at, f)) out.push([f, f]);
   if (method) {
     for (const p of method.consumerParams) {
       if (!refs(p)) continue;
+      // A call site binds the helper parameter to field `f` only when its
+      // argument `f` resolves (lexically, at THAT call site) to the field — a
+      // caller's shadowing local/parameter is a different binding (#2264 review).
+      let bound = null;
       for (const f of params.fields) {
-        const call = new RegExp(`(?<![A-Za-z0-9_$.])${method.name}\\s*\\(\\s*${f}\\s*\\)`);
-        if (call.test(code)) { out.push([p, f]); break; }
+        const call = new RegExp(`(?<![A-Za-z0-9_$.])${esc(method.name)}\\s*\\(\\s*${esc(f)}\\s*\\)`, 'g');
+        let c;
+        while ((c = call.exec(code))) {
+          if (resolvesToField(code, c.index, f)) { bound = f; break; }
+        }
+        if (bound) break;
       }
+      if (bound) out.push([p, bound]);
     }
   }
   return out.length ? out : null;
+}
+
+function esc(name) {
+  return name.replace(/\$/g, '\\$');
+}
+
+/**
+ * Whether the bare name `f` at `pos` (in literal-masked `code`) resolves to the
+ * class field `f`, i.e. no innermost binding shadows it: a parameter of the
+ * enclosing method (any type), a local declared before `pos` in that method in
+ * any form (typed `Consumer<X> f =`, `var f =`, declare-then-assign `X f;`), or
+ * a lambda parameter named `f` (#2264 review).
+ */
+function resolvesToField(code, pos, f) {
+  const method = enclosingMethod(code, pos);
+  if (!method) return true;
+  if (method.params.includes(f)) return false;
+  const n = esc(f);
+  const scope = code.slice(method.index, pos);
+  const local = new RegExp(`(?:\\bvar|(?<!\\b(?:return|throw|else|case|new|yield))[A-Za-z0-9_$>\\]])\\s+${n}\\s*[=;:]`);
+  const lambda = new RegExp(`(?:(?<![A-Za-z0-9_$.])${n}\\s*->|\\([^()]*(?<![A-Za-z0-9_$.])${n}\\s*\\)\\s*->)`);
+  return !local.test(scope) && !lambda.test(scope);
 }
 
 /** The statement text from `at` to its terminating top-level `;`. */
@@ -1083,12 +1101,15 @@ function enclosingMethod(src, at) {
   }
   if (!last) return null;
   const consumerParams = [];
+  const params = [];
   for (const p of splitArgs(last[2])) {
+    const pn = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
+    if (pn) params.push(pn[1]);
     if (!/\bConsumer\s*</.test(p)) continue;
     const name = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
     if (name) consumerParams.push(name[1]);
   }
-  return { name: last[1], index: last.index, outerIndex: first.index, consumerParams };
+  return { name: last[1], index: last.index, outerIndex: first.index, consumerParams, params };
 }
 
 // ---------------------------------------------------------------------------
