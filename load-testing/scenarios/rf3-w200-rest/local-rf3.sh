@@ -40,8 +40,11 @@ RAFT_SAMPLE_S=${RAFT_SAMPLE_S:-5}; RAFT_SETTLE_S=${RAFT_SETTLE_S:-30}
 RAFT_LAG_DURING=${RAFT_LAG_DURING:-5000}; RAFT_LAG_AFTER=${RAFT_LAG_AFTER:-0}
 # Appends one Raft progress sample (`<phase> <sample> <node> <partition>
 # <applied>` per replica) to stdout; a failed scrape contributes no lines for
-# that node, which raft-progress.awk reports as a missing node.
+# that node, which raft-progress.awk reports as a missing node. A leading
+# `<phase> <sample> mark` line registers the sample even when every scrape
+# fails, so a cluster-wide scrape failure cannot vanish from the record.
 raft_sample() { # <phase> <sample>
+  echo "$1 $2 mark"
   for i in 0 1 2; do
     curl -fsS --max-time 5 "http://127.0.0.1:$((18080+i))/metrics" 2>/dev/null |
       sed -n 's/^nanobpm_raft_last_applied_index{partition="\([0-9]*\)"} \([0-9]*\)$/\1 \2/p' |
@@ -49,7 +52,7 @@ raft_sample() { # <phase> <sample>
   done
 }
 raft_check() { # <after_only> <samples file>
-  awk -v after_only="$1" -v nodes=3 -v lag_during="$RAFT_LAG_DURING" \
+  awk -v after_only="$1" -v nodes=3 -v partitions=12 -v lag_during="$RAFT_LAG_DURING" \
     -v lag_after="$RAFT_LAG_AFTER" -f "$HERE/raft-progress.awk" "$2"; }
 trap cleanup EXIT
 # The timeout count below matches OpenRaft's ERROR line for a 1 s deadline, so

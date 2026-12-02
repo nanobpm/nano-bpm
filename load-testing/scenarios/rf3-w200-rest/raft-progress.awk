@@ -9,15 +9,20 @@
 #   phase  = during (sampled inside the load measurement window) | after
 #            (sampled once the load stopped and the cluster settled)
 #   sample = sample number, increasing over time
-# Variables: after_only (1 = check only post-run convergence, used while
+# A line "<phase> <sample> mark" registers a sample with no replica rows, so a
+# sampling round in which every scrape failed is still checked (and fails).
+# Variables: partitions (expected partition count; every id 0..partitions-1 must
+# be reported by every node, even if no node ever reported it), after_only (1 = check only post-run convergence, used while
 # waiting for the cluster to settle), nodes (node count), lag_during, lag_after (max entries a replica
 # may trail the most advanced replica of the same partition).
 # Prints one "node N: FAILED (...)" line per violation; prints nothing when
 # every replica kept up.
+BEGIN { for (p = 0; p < partitions + 0; p++) parts[p] = 1 }
 {
   ph = $1; s = $2; n = $3; p = $4; a = $5 + 0
   key = ph SUBSEP s
   if (!(key in seen)) { seen[key] = 1; order[++ns] = key; sph[ns] = ph; snum[ns] = s }
+  if (n == "mark") next
   v[key, n, p] = a; has[key, n, p] = 1
   reported[key, n] = 1
   parts[p] = 1
@@ -44,6 +49,21 @@ END {
   if (after_only) exit
   if (have_during < 2) print "cluster: FAILED (fewer than 2 Raft progress samples inside the load window; cannot prove progress)"
   if (have_after < 1) print "cluster: FAILED (no post-run Raft progress sample)"
+  # Per replica: whenever a partition's most advanced replica moved between
+  # consecutive in-window samples, every replica of it must have moved too
+  # (progress on other partitions must not mask one stalled replica; an idle
+  # partition, whose maximum did not move, is not required to advance).
+  for (n = 0; n < nodes; n++) for (p in parts) {
+    prev = ""
+    for (i = 1; i <= ns; i++) {
+      if (sph[i] != "during") continue
+      key = order[i]
+      if (!((key, n, p) in has)) { prev = ""; continue }
+      if (prev != "" && ((prev, p) in mx) && mx[key, p] > mx[prev, p] && v[key, n, p] <= v[prev, n, p])
+        printf "node %d: FAILED (partition %s replica stalled at %d between samples %s and %s)\n", n, p, v[key, n, p], psnum, snum[i]
+      prev = key; psnum = snum[i]
+    }
+  }
   # Every replica must keep applying while load runs: its applied total must
   # strictly grow between consecutive in-window samples.
   for (n = 0; n < nodes; n++) {
