@@ -365,7 +365,7 @@ export function collectConsumers(src) {
       else if (c === ';' && depth === 0) { end = i; break; }
     }
     if (end < 0) continue;
-    const expr = unwrapConsumerExpr(src.slice(start, end));
+    const expr = unwrapConsumerExpr(src.slice(start, end), src);
     // Only a bare lambda (contains `->`, no top-level `.andThen` composition).
     if (!expr.includes('->')) continue;
     consumers[m[1]] = expr;
@@ -381,16 +381,54 @@ export function collectConsumers(src) {
  * The single canonical unwrap for both named Consumer fields and the
  * `@Parameterized.Parameters` rows (#1713).
  */
-function unwrapConsumerExpr(raw) {
+function unwrapConsumerExpr(raw, src) {
   const expr = raw.trim();
   if (/^[A-Za-z_$][A-Za-z0-9_$]*\s*\(/.test(expr)) {
     const ca = callArgs(expr, expr.indexOf('('));
     if (ca && ca.end === expr.length) {
       const inner = ca.args.trim();
-      if (inner.includes('->')) return inner;
+      // Unwrap only a helper PROVEN to be the identity; any other
+      // lambda-taking helper may transform its Consumer, so the expression
+      // stays unresolved rather than being harvested as its argument (#2264 review).
+      if (inner.includes('->')) {
+        return isIdentityHelper(src, expr.slice(0, expr.indexOf('(')).trim()) ? inner : '';
+      }
     }
   }
   return expr;
+}
+
+/**
+ * True when EVERY declaration of method `name` in `src` is a one-parameter
+ * method whose body is exactly `return <thatParam>;` (and there is at least
+ * one). An overload or any other body makes the helper non-identity.
+ */
+export function isIdentityHelper(src, name) {
+  if (typeof src !== 'string') return false;
+  const code = maskLiterals(src);
+  const decl = new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}\\s*\\(([^()]*)\\)\\s*(?:throws\\s[^{;]*)?\\{`, 'g');
+  let found = 0;
+  let m;
+  while ((m = decl.exec(code))) {
+    // Skip call sites: a declaration is preceded by a return type.
+    const before = code.slice(0, m.index).trimEnd();
+    if (!/[A-Za-z0-9_$>\]]$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
+    const params = m[1].trim();
+    const pm = /^(?:final\s+)?[A-Za-z_$][A-Za-z0-9_$.]*\s*(?:<[^()]*>)?\s+([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(params);
+    if (!pm) return false;
+    const open = m.index + m[0].length - 1;
+    let depth = 0;
+    let close = -1;
+    for (let i = open; i < code.length; i++) {
+      if (code[i] === '{') depth++;
+      else if (code[i] === '}' && --depth === 0) { close = i; break; }
+    }
+    if (close < 0) return false;
+    const body = code.slice(open + 1, close).trim();
+    if (!new RegExp(`^return\\s+${esc(pm[1])}\\s*;$`).test(body)) return false;
+    found++;
+  }
+  return found > 0;
 }
 
 /**
@@ -423,6 +461,8 @@ export function collectParameterisedConsumers(src) {
   if (body === null) return null;
   const rows = [];
   const seen = new Set();
+  const masked = maskLiterals(src);
+  const reassigned = new Set(fieldIdx.map((f) => f.name).filter((n) => isFieldReassigned(masked, n)));
   const rowTexts = splitArgs(body).map((t) => t.trim()).filter((t) => t !== '');
   // A row that is not a `{…}` shorthand initializer (an explicit
   // `new Object[] {…}` or a row reference) cannot be decoded: reject the whole
@@ -444,13 +484,36 @@ export function collectParameterisedConsumers(src) {
     for (const f of fieldIdx) {
       const cell = cells[f.index];
       if (cell === undefined) continue;
-      const expr = unwrapConsumerExpr(cell);
+      // A field written anywhere besides its injection no longer holds the
+      // row's value at every use, so it stays unbound (chain unresolved)
+      // rather than substituting the original row lambda (#2264 review).
+      if (reassigned.has(f.name)) continue;
+      const expr = unwrapConsumerExpr(cell, src);
       if (expr.includes('->')) consumers[f.name] = expr;
     }
     rows.push({ label, consumers });
   });
   if (rows.length === 0) return null;
   return { fields: fieldIdx.map((f) => f.name), rows };
+}
+
+/**
+ * True when `name` is the target of an assignment (`name = …`, `this.name = …`,
+ * compound `name += …`) that is not a declaration initialiser. Conservative: a
+ * shadowing local's assignment also counts, which only leaves chains unresolved.
+ */
+export function isFieldReassigned(code, name) {
+  const re = new RegExp(`(?<![A-Za-z0-9_$])(this\\s*\\.\\s*)?${esc(name)}\\s*(?:[-+*/%&|^]|<<|>>>?)?=(?!=)`, 'g');
+  let m;
+  while ((m = re.exec(code))) {
+    if (m[1]) return true;
+    const before = code.slice(0, m.index).trimEnd();
+    if (before.endsWith('.')) continue; // some other object's member
+    // A declaration initialiser is preceded by its type (`Consumer<…> x =`, `var x =`).
+    if (/[A-Za-z0-9_$>\]]$/.test(before) && !/(?:^|[^A-Za-z0-9_$])(?:return|else|case)$/.test(before)) continue;
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -984,10 +1047,17 @@ export function parseFile(src) {
       // row's concrete lambda.
       for (const row of params.rows) {
         const bound = { ...consumers };
+        let unbound = null;
         for (const [name, field] of bindings) {
           if (Object.hasOwn(row.consumers, field)) bound[name] = row.consumers[field];
+          else unbound = field;
         }
-        chains.push({ ...parseChain(clean, at, constants, bound), index, variant: row.label });
+        const parsed = parseChain(clean, at, constants, bound);
+        // A field the row could not bind (non-identity helper, reassigned
+        // field, non-lambda cell) must not be replayed as an opaque argument:
+        // the chain is unresolved for that row (#2264 review).
+        if (unbound !== null && parsed.reason === null) parsed.reason = `parameterised-consumer-unresolved: ${unbound}`;
+        chains.push({ ...parsed, index, variant: row.label });
       }
     } else {
       chains.push({ ...parseChain(clean, at, constants, consumers), index, variant: null });

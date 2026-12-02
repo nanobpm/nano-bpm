@@ -1228,3 +1228,40 @@ test('a for-header local goes out of scope after its loop (#2264 review)', () =>
     }`);
   assert.equal(chains.length, 2);
 });
+
+test('a non-identity lambda helper in a @Parameters row is not unwrapped (#2264 review)', async () => {
+  const { collectParameterisedConsumers, isIdentityHelper } = await import('./harvest.mjs');
+  const mk = (helper) => `class T {
+  @Parameterized.Parameter(0) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+  @Parameterized.Parameters public static Object[][] parameters() {
+    return new Object[][] { {forceSequential(m -> m.parallel())} };
+  }
+  ${helper}
+}`;
+  const transform = 'private static Consumer<MultiInstanceLoopCharacteristicsBuilder> forceSequential(final Consumer<MultiInstanceLoopCharacteristicsBuilder> b) { return m -> m.sequential(); }';
+  const identity = 'private static Consumer<MultiInstanceLoopCharacteristicsBuilder> forceSequential(final Consumer<MultiInstanceLoopCharacteristicsBuilder> b) { return b; }';
+  assert.deepEqual(collectParameterisedConsumers(stripComments(mk(transform))).rows[0].consumers, {});
+  assert.deepEqual(collectParameterisedConsumers(stripComments(mk(identity))).rows[0].consumers,
+    { miBuilder: 'm -> m.parallel()' });
+  // Undeclared helper (unknown body) is not identity either.
+  assert.equal(isIdentityHelper(mk(''), 'forceSequential'), false);
+});
+
+test('a reassigned parameterised Consumer field is not bound to its row value (#2264 review)', () => {
+  for (const write of ['miBuilder = m -> m.sequential();', 'this.miBuilder = m -> m.sequential();']) {
+    const src = `class T {
+  @Parameterized.Parameter(0) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+  @Parameterized.Parameters public static Object[][] parameters() {
+    return new Object[][] { {m -> m.parallel()}, {m -> m.sequential()} };
+  }
+  @Test public void t() {
+    ${write}
+    Bpmn.createExecutableProcess("p").startEvent()
+      .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+  }
+}`;
+    const chains = parseFile(src);
+    assert.ok(chains.length > 0);
+    for (const c of chains) assert.notEqual(c.reason, null, `${write}: ${JSON.stringify(c)}`);
+  }
+});
