@@ -122,6 +122,21 @@ impl Engine {
         });
     }
 
+    /// Whether applying `command` resolves a deployed process definition and
+    /// can therefore be rejected with [`EngineError::ProcessNotFound`] — the
+    /// commands the proposing Raft leader stamps with its deployment watermark
+    /// (#2284), so a replica that lacks a definition the leader held fails
+    /// closed instead of recording a rejection the leader did not.
+    pub fn command_resolves_deployed_definition(command: &Command) -> bool {
+        matches!(
+            command,
+            Command::CreateInstance { .. }
+                | Command::EvaluateConditionalStartEvents { .. }
+                | Command::SetProcessDefinitionSuspension { .. }
+                | Command::MigrateInstance { .. }
+        )
+    }
+
     /// Whether `command` can terminate a soft-activated job on this partition
     /// (directly or by cascade) — the single source of truth for which
     /// commands need the leader-side proposal stamp (#1570). Exhaustive with

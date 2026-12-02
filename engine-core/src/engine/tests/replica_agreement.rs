@@ -459,3 +459,35 @@ fn exclusive_routing_does_not_evaluate_conditions_past_the_first_match() {
         "a condition after the first holding one advanced the random stream"
     );
 }
+
+/// #2284: the deployment watermark is monotonic over deploys, so a replica
+/// that lacks a definition the leader holds has a strictly lower watermark,
+/// and a `CreateInstance` against an unknown definition is one of the
+/// commands the leader stamps with it.
+#[test]
+fn definition_watermark_tracks_deploys_and_detects_a_lagging_replica() {
+    let def = crate::bpmn::parse_bpmn(XML).unwrap().remove(0);
+    let mut leader = Engine::new();
+    let lagging = Engine::new();
+    assert_eq!(leader.state().process_definition_watermark(), 0);
+    leader
+        .apply_command_at(Command::DeployProcess(def.clone()), T0)
+        .unwrap();
+    let first = leader.state().process_definition_watermark();
+    assert!(first > 0);
+    let changed = crate::bpmn::parse_bpmn(&XML.replace("type=\"b\"", "type=\"b2\""))
+        .unwrap()
+        .remove(0);
+    leader
+        .apply_command_at(Command::DeployProcess(changed), T0)
+        .unwrap();
+    let second = leader.state().process_definition_watermark();
+    assert!(second > first, "watermark must advance on a new version");
+    assert!(lagging.state().process_definition_watermark() < second);
+
+    let create = Command::create_instance("p");
+    assert!(Engine::command_resolves_deployed_definition(&create));
+    assert!(!Engine::command_resolves_deployed_definition(
+        &Command::cancel_instance(1)
+    ));
+}

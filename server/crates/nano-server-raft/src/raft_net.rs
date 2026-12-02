@@ -1006,6 +1006,7 @@ mod codec_tests {
                     remote_buffered_delivery: false,
                     event_gateway_runtime: false,
                     message_correlation_ack_v2: false,
+                    definition_watermark: 0,
                 },
             ])),
         };
@@ -1399,6 +1400,7 @@ mod codec_tests {
                         remote_buffered_delivery: false,
                         event_gateway_runtime: false,
                         message_correlation_ack_v2: false,
+                        definition_watermark: 0,
                     },
                 ])),
             })

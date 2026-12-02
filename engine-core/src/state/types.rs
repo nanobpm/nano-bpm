@@ -4679,6 +4679,22 @@ impl State {
         self.processes.values().find(|d| d.key == key)
     }
 
+    /// The highest process-definition key this engine holds (`0` = none): a
+    /// monotonic deployment watermark (#2284). Definition keys are minted in
+    /// increasing order by the deployment partition and definitions are never
+    /// removed, so an engine whose watermark is below another's is missing at
+    /// least one definition the other holds. Checks the version-retention map
+    /// first, then the latest-by-id index (pre-retention snapshots, where
+    /// `process_versions` is empty).
+    pub fn process_definition_watermark(&self) -> Key {
+        let retained = self
+            .process_versions
+            .last_key_value()
+            .map_or(0, |(key, _)| *key);
+        let latest = self.processes.values().map(|d| d.key).max().unwrap_or(0);
+        retained.max(latest)
+    }
+
     /// The current suspension revision of a definition version (`0` = none).
     pub fn definition_suspension_revision(&self, key: Key) -> u64 {
         self.process_definition_suspension_revisions

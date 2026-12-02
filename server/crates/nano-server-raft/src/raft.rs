@@ -143,6 +143,36 @@ pub struct ReplicatedCommand {
     /// as `false`, omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub message_correlation_ack_v2: bool,
+    /// The proposing leader's deployment watermark
+    /// ([`State::process_definition_watermark`](nanobpmn_engine_core::State::process_definition_watermark))
+    /// for a command that resolves a deployed definition (#2284). Definitions
+    /// reach partitions other than 0 outside their Raft log, so a replica can
+    /// apply a create before the definition arrives. A replica whose own
+    /// watermark is BELOW this stamp and that rejects the command with
+    /// `ProcessNotFound` is lagging, not deciding: it fails the entry closed
+    /// (environmental, rebuild + retry) instead of recording a rejection the
+    /// leader did not record. Additive: absent decodes as `0` (no claim, the
+    /// legacy deterministic rejection), omitted when `0`; a pre-#2284 replica
+    /// ignores it and keeps the legacy behaviour.
+    #[serde(default, skip_serializing_if = "is_zero_watermark")]
+    pub definition_watermark: nanobpmn_engine_core::Key,
+}
+
+fn is_zero_watermark(watermark: &nanobpmn_engine_core::Key) -> bool {
+    *watermark == 0
+}
+
+/// Whether a `ProcessNotFound` rejection on this replica is ENVIRONMENTAL
+/// (#2284): the leader stamped a deployment watermark above this replica's
+/// own, so this replica is missing a definition the leader held when it
+/// proposed the command. The rejection then reflects this replica's lag in the
+/// out-of-log definition fan-in, not the replicated state, and must fail
+/// closed rather than diverge from the leader. Pure and total.
+pub fn definition_lag_is_environmental(
+    leader_watermark: nanobpmn_engine_core::Key,
+    local_watermark: nanobpmn_engine_core::Key,
+) -> bool {
+    leader_watermark > local_watermark
 }
 
 /// Serialized-size estimate of one `terminal_deadlines` entry: a JSON
@@ -160,6 +190,8 @@ const REMOTE_BUFFERED_DELIVERY_FIELD_BYTES: u64 = 32;
 const EVENT_GATEWAY_RUNTIME_FIELD_BYTES: u64 = 29;
 /// Serialized size of `,"message_correlation_ack_v2":true` (#2037).
 const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
+/// Upper bound of `,"definition_watermark":<u64>` (#2284): 24 + 20 digits.
+const DEFINITION_WATERMARK_FIELD_BYTES: u64 = 44;
 
 impl ReplicatedCommand {
     /// Approximate serialized size of the whole replicated item — the command
@@ -186,7 +218,12 @@ impl ReplicatedCommand {
         } else {
             0
         };
-        self.command.approx_bytes() + stamps + remote + gateway + ack_v2
+        let watermark = if self.definition_watermark == 0 {
+            0
+        } else {
+            DEFINITION_WATERMARK_FIELD_BYTES
+        };
+        self.command.approx_bytes() + stamps + remote + gateway + ack_v2 + watermark
     }
 
     /// Drops the envelope deadline stamps (#1856 review): emitted only while
@@ -264,6 +301,8 @@ struct ReplicatedCommandWire {
     event_gateway_runtime: bool,
     #[serde(default)]
     message_correlation_ack_v2: bool,
+    #[serde(default)]
+    definition_watermark: nanobpmn_engine_core::Key,
 }
 
 /// A [`Command`] plus any legacy (pre-#1556) `operation_reference` that was
@@ -306,6 +345,7 @@ impl From<ReplicatedCommandWire> for ReplicatedCommand {
             remote_buffered_delivery: wire.remote_buffered_delivery,
             event_gateway_runtime: wire.event_gateway_runtime,
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
+            definition_watermark: wire.definition_watermark,
         }
     }
 }
@@ -321,6 +361,7 @@ impl ReplicatedCommand {
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
             message_correlation_ack_v2: false,
+            definition_watermark: 0,
         }
     }
 }
@@ -2769,6 +2810,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 remote_buffered_delivery,
                                 event_gateway_runtime,
                                 message_correlation_ack_v2,
+                                definition_watermark,
                             } in batch.items
                             {
                                 // The leader's replicated rolling-upgrade
@@ -2793,7 +2835,19 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 );
                                 crate::cmd_profile::finish(timer, kind);
                                 match outcome {
-                                    Err(e) if e.is_environmental() => {
+                                    Err(e)
+                                        if e.is_environmental()
+                                            || (matches!(
+                                                e,
+                                                nanobpmn_engine_core::EngineError::ProcessNotFound { .. }
+                                            ) && definition_lag_is_environmental(
+                                                definition_watermark,
+                                                journal
+                                                    .engine()
+                                                    .state()
+                                                    .process_definition_watermark(),
+                                            )) =>
+                                    {
                                         journal.abort_raft_entry();
                                         return Err(std::io::Error::other(format!(
                                             "environmental failure applying committed \
@@ -3977,6 +4031,7 @@ impl Batcher {
         operation_reference: Option<i64>,
     ) -> Result<ReplicatedItem, ProposeError> {
         let (command, terminal_deadlines) = stamp_for_proposal(&self.engine, command).await;
+        let definition_watermark = definition_watermark_for_proposal(&self.engine, &command).await;
         let (resp, rx) = tokio::sync::oneshot::channel();
         // Route fresh creation intake to the low-priority lane; the drain path
         // (completes, fails, ticks, admin) takes the high lane so it
@@ -3997,6 +4052,8 @@ impl Batcher {
                 // Decided by the batcher at proposal time (#2004).
                 event_gateway_runtime: false,
                 message_correlation_ack_v2: false,
+                // The proposer's deployment watermark (#2284).
+                definition_watermark,
             },
             resp,
         })
@@ -4025,6 +4082,20 @@ impl Batcher {
 /// [`Batcher`] (the sole `client_write` caller), so stamping here covers every
 /// write path by construction: replicas apply the identical stamped command
 /// and persist identical terminal events.
+/// The proposing engine's deployment watermark for a command that resolves a
+/// deployed definition (#2284), `0` (no claim) for every other command.
+async fn definition_watermark_for_proposal(
+    engine: &DeepthiHandle,
+    command: &Command,
+) -> nanobpmn_engine_core::Key {
+    if !nanobpmn_engine_core::Engine::command_resolves_deployed_definition(command) {
+        return 0;
+    }
+    engine
+        .with(|journal| journal.engine().state().process_definition_watermark())
+        .await
+}
+
 async fn stamp_for_proposal(
     engine: &DeepthiHandle,
     command: Command,
@@ -5829,6 +5900,40 @@ mod tests {
     /// unstamped (or pre-#2004) entry carries no field and decodes as the
     /// legacy `false`; a stamped one round-trips, and the size estimate never
     /// undercounts it.
+    #[test]
+    fn replicated_command_definition_watermark_is_additive_on_the_wire() {
+        // #2284: an unstamped entry omits the field and decodes as 0 (no claim).
+        let plain = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(!plain_json.contains("definition_watermark"), "{plain_json}");
+        let decoded_plain: ReplicatedCommand = serde_json::from_str(&plain_json).unwrap();
+        assert_eq!(decoded_plain.definition_watermark, 0);
+
+        let mut stamped = plain.clone();
+        stamped.definition_watermark = u64::MAX;
+        let stamped_json = serde_json::to_string(&stamped).unwrap();
+        let decoded: ReplicatedCommand = serde_json::from_str(&stamped_json).unwrap();
+        assert_eq!(decoded.definition_watermark, stamped.definition_watermark);
+        let extra = (stamped_json.len() - plain_json.len()) as u64;
+        assert!(
+            stamped.approx_bytes() - plain.approx_bytes() >= extra,
+            "estimate undercounts the stamp ({extra} bytes)"
+        );
+    }
+
+    /// #2284: a `ProcessNotFound` on a replica that lags the leader's
+    /// deployment watermark is environmental (fail closed); at or above the
+    /// leader's watermark — or with no claim — it is the deterministic
+    /// rejection every replica records.
+    #[test]
+    fn definition_lag_classification() {
+        assert!(definition_lag_is_environmental(5, 4));
+        assert!(definition_lag_is_environmental(5, 0));
+        assert!(!definition_lag_is_environmental(5, 5));
+        assert!(!definition_lag_is_environmental(5, 6));
+        assert!(!definition_lag_is_environmental(0, 0));
+    }
+
     #[test]
     fn replicated_command_event_gateway_runtime_is_additive_on_the_wire() {
         let plain = ReplicatedCommand::new(Command::cancel_instance(42), 10);
