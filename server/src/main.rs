@@ -2704,6 +2704,7 @@ mod cluster_variable_tests {
         let moved_ok = std::fs::rename(&dir, raft.join("probe")).is_ok();
         if moved_ok {
             // Running as root: permissions do not bar the rename.
+            eprintln!("skipped fenced-path check: running as root");
             std::fs::rename(raft.join("probe"), &dir).unwrap();
         } else {
             assert_eq!(
@@ -2716,6 +2717,43 @@ mod cluster_variable_tests {
             );
         }
         std::fs::set_permissions(&raft, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #2241: an UNREADABLE partition-0 dir is fenced, never treated as fresh
+    /// and stamped — a stamped unreadable legacy dir would later resume without
+    /// the replica resync or owner compaction.
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_partition0_dir_is_fenced_not_stamped() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!(
+            "nanobpmn-2241-unreadable-p0-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("raft").join("p0");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("log.bin"), b"legacy").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&dir).is_ok() {
+            // Running as root: permissions do not bar reading, nothing to prove.
+            eprintln!("skipped: running as root, read_dir ignores permissions");
+        } else {
+            for owns_p0 in [false, true] {
+                assert_eq!(
+                    super::repair_legacy_partition0_log_dir(Some(dir.clone()), owns_p0),
+                    super::P0Hosting::Fenced,
+                    "owns_p0={owns_p0}"
+                );
+                assert!(
+                    !super::deploy_raft_log_marker(&dir).exists(),
+                    "an unreadable dir must never be stamped (owns_p0={owns_p0})"
+                );
+            }
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2814,6 +2852,7 @@ mod cluster_variable_tests {
             let moved_ok = std::fs::rename(&dir, raft.join("probe")).is_ok();
             if moved_ok {
                 // Running as root: permissions do not bar the rename.
+                eprintln!("skipped fenced-path check: running as root");
                 std::fs::rename(raft.join("probe"), &dir).unwrap();
             } else {
                 assert_eq!(
@@ -36012,9 +36051,22 @@ fn repair_legacy_partition0_log_dir(dir: Option<PathBuf>, owns_p0: bool) -> P0Ho
     let Some(dir) = dir else {
         return P0Hosting::Host(None);
     };
-    let has_local_state = std::fs::read_dir(&dir)
-        .map(|mut entries| entries.next().is_some())
-        .unwrap_or(false);
+    // An unreadable dir must NOT be taken for a fresh one: hosting it would
+    // stamp the marker, and a later boot (once readable) would resume its
+    // unmarked legacy state as if it were new-format, skipping the replica
+    // resync or the owner compaction. Only a dir that does not exist is fresh.
+    let has_local_state = match std::fs::read_dir(&dir) {
+        Ok(mut entries) => entries.next().is_some(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            tracing::error!(
+                "raft: could not read partition 0's member state at {} ({e}); NOT hosting \
+                 partition 0 on this node until it is readable (#2241)",
+                dir.display()
+            );
+            return P0Hosting::Fenced;
+        }
+    };
     let marked = deploy_raft_log_marker(&dir).exists();
     if owns_p0 && has_local_state && !marked {
         return P0Hosting::OwnerLegacy(dir);
