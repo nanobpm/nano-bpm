@@ -4635,12 +4635,12 @@ export type DeleteResourceRequest = {
      * Indicates if the historic data associated with the resource should also be deleted
      * asynchronously.
      *
-     * This flag is effective for process definitions: a `DELETE_PROCESS_INSTANCE` batch
-     * operation deletes the history of the definition's ended instances and is returned in the
-     * `batchOperation` field of the response. On a decision requirements definition it is not
-     * supported yet and the request is rejected with `400` without deleting anything
-     * (follow-up: https://github.com/nanobpm/nano-bpm/issues/2306). For other resource types
-     * (forms, generic resources) it is ignored and no history is deleted.
+     * This flag is effective for process definitions and decision requirements definitions.
+     * For other resource types (forms, generic resources) it is ignored and no history is
+     * deleted. For a decision requirements definition the `batchOperation` field in the
+     * response carries the created batch operation. For a process definition the history is
+     * deleted as part of the definition's draining/deletion lifecycle and no batch operation is
+     * returned.
      *
      */
     deleteHistory?: boolean;
@@ -4654,8 +4654,14 @@ export type DeleteResourceResponse = {
     /**
      * The batch operation created for asynchronously deleting the historic data.
      *
-     * Populated when `deleteHistory` is `true` and the resource is a process definition.
-     * It is `null` otherwise.
+     * Populated when `deleteHistory` is `true` and either the resource is a decision
+     * requirements definition, or the resource is a process definition that is already fully
+     * deleted from the runtime state (its history is purged directly by a batch operation).
+     *
+     * For a process definition that still exists in the runtime state, deletion first drains
+     * the definition and its history is removed asynchronously as part of that lifecycle, so no
+     * batch operation is returned and this field is `null`. It is also `null` for forms and
+     * generic resources.
      *
      */
     batchOperation: BatchOperationCreatedResult | null;
@@ -19962,7 +19968,7 @@ export type DeleteResourceErrors = {
      */
     404: ProblemDetail;
     /**
-     * The process definition still has running instances, so it cannot be deleted. Retry once every instance of it has completed or been terminated.
+     * The process definition is still draining, so its history cannot be deleted yet. Retry with `deleteHistory` set to `true` once the definition is fully deleted; the batch operation is then created immediately.
      */
     409: ProblemDetail;
     /**
@@ -19980,7 +19986,7 @@ export type DeleteResourceError = DeleteResourceErrors[keyof DeleteResourceError
 
 export type DeleteResourceResponses = {
     /**
-     * The resource is deleted.
+     * The resource is deleted. For a process definition that is already draining, the repeated deletion is accepted without effect and the definition stays `DRAINING`.
      */
     200: DeleteResourceResponse;
 };
