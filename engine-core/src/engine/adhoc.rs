@@ -1,0 +1,2690 @@
+//! Ad-hoc sub-processes: tool activation and completion, container completion and inner-flow handling.
+//!
+//! Extracted verbatim from `engine/mod.rs` (issue #1206, epic #1201 slice 5):
+//! a private `impl Engine` block. Pure movement of whole methods; no logic
+//! change.
+
+use std::collections::{BTreeMap, VecDeque};
+
+use super::resolve::{JobProps, ResolvedUserTask};
+use super::{
+    adhoc_inner_instance_id, boundary, expression, AdHocPostTool, Engine, EngineError,
+    IoMappingFailure, Step,
+};
+use crate::event::Event;
+use crate::model::{ElementKind, Value};
+use crate::state::{self, Key};
+
+impl Engine {
+    /// Tear down one active ad-hoc tool child during a cancel-remaining-instances
+    /// completion of its container, including the dedicated inner instance the
+    /// tool hangs off. A plain (leaf) tool is cancelled via
+    /// [`Self::cancel_mi_child_events`]; a NESTED ad-hoc container tool
+    /// (agent-of-agents, #631) also owns its OWN active descendants (second-level
+    /// tools/jobs), an agent job, and an `adhoc_instances` runtime entry — none of
+    /// which `cancel_mi_child_events` knows about. Cancelling such a child with
+    /// the leaf path alone would orphan the nested container's element
+    /// instances/jobs and leave its ad-hoc state behind (no `AdHocCompleted`). So
+    /// a nested container is torn down RECURSIVELY: its descendants are cancelled
+    /// (each via this same routine), its own agent job / timers / subscriptions
+    /// are disarmed, the container element instance is completed, and its ad-hoc
+    /// runtime state is dropped via `AdHocCompleted { cancelled: true }`. Returns
+    /// events (does not emit) so it composes inside a `process_step` result.
+    pub(super) fn cancel_adhoc_active_child(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        child: Key,
+        teardown_idx: Option<&boundary::TeardownIndex<'_>>,
+    ) -> Vec<Event> {
+        let mut events = Vec::new();
+        // Is this active child itself a nested ad-hoc container (#631)? If so it
+        // has its own runtime scope + active descendants to tear down first.
+        let nested = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&child))
+            .map(|a| {
+                (
+                    a.element_id.clone(),
+                    a.active.iter().copied().collect::<Vec<Key>>(),
+                )
+            });
+        if let Some((nested_element_id, nested_active)) = nested {
+            // Recursively cancel the nested container's own active tools (which
+            // may themselves be nested containers), then disarm the nested
+            // container's own agent job and any boundary state, complete its
+            // element instance, and drop its ad-hoc runtime state.
+            // TERMINATING first: the grandchildren's teardown nests inside the
+            // container's TERMINATING/TERMINATED pair (#1535 depth-first order).
+            let [terminating, terminated] =
+                boundary::termination_events(instance_key, child, nested_element_id);
+            events.push(terminating);
+            for grandchild in &nested_active {
+                events.extend(self.cancel_adhoc_active_child(
+                    instance_key,
+                    child,
+                    *grandchild,
+                    teardown_idx,
+                ));
+            }
+            if let Some(job_key) = self.active_job_with(child, teardown_idx) {
+                events.push(Event::JobCanceled {
+                    job_key,
+                    instance_key,
+                    canceled_at: self.now,
+                    deadline: None, // stamped centrally in `emit` (#1440)
+                });
+            }
+            events.extend(self.cancel_all_timers_with(child, teardown_idx));
+            events.extend(self.cancel_all_subscriptions_with(child, teardown_idx));
+            // Resolve any incident parked on the nested container ROOT itself
+            // (a failed agent job's `JobNoRetries`, an ioMapping failure) before
+            // completing it — same root-incident gap as `cancel_mi_child_events`:
+            // `ElementCompleted` touches no incident state and
+            // `ProcessInstanceCompleted` retains incidents, so an early MI
+            // completion would otherwise leave a stale active incident on the
+            // removed container that a later resolve could re-drive against a dead
+            // token (#1170). The `JobCanceled` above makes the parked agent job
+            // terminal first, so the reducer's `Failed`-only resurrection guard
+            // keeps it cancelled. Yields nothing when the container has no
+            // incident, so the behaviour is byte-identical in the common case.
+            events.extend(self.resolve_incidents_with(instance_key, child, teardown_idx));
+            // The nested container is CANCELLED with its MI body, not completed:
+            // terminate its element instance (#1535) rather than report it as
+            // completed (#1528 review — same class as `cancel_mi_child_events`).
+            events.push(terminated);
+            events.push(Event::AdHocCompleted {
+                instance_key,
+                container_key: child,
+                cancelled: true,
+            });
+        } else {
+            // A leaf tool (service/user task) has no body scope, so
+            // `cancel_mi_child_events` alone tears it down. An embedded-subProcess
+            // tool (#872) additionally owns its own body scope: cancel every
+            // active body descendant (open user tasks, jobs, armed timers,
+            // subscriptions, nested scopes) before completing the subProcess
+            // element instance itself, so cancelling the container leaves nothing
+            // dangling. `scope_descendants` is empty for a leaf tool, so this is a
+            // no-op there and the leaf behaviour is byte-identical.
+            // The body descendants are torn down INSIDE the subProcess tool's
+            // TERMINATING/TERMINATED pair (#1535 depth-first order).
+            // Each nested scope level's teardown is itself nested inside its own
+            // parent's pair (recursively), so a multi-level tool stays
+            // depth-first (#1528 review).
+            events.extend(self.cancel_scope_tree_events(instance_key, child, teardown_idx));
+        }
+        // A `callActivity` tool (issue #1159) is a leaf in the ad-hoc scope tree
+        // but drives a distinct CHILD PROCESS INSTANCE hanging off this tool
+        // element (`parentElementInstanceKey == child`). Cancelling the tool
+        // (a completion condition or `cancelRemainingInstances`) leaves the parent
+        // process instance alive, so the generic post-command `cascade_cancel_children`
+        // sweep — which only reaps children of a *terminated* instance — never
+        // reaps it. Terminate the linked child here so the callee and its jobs do
+        // not outlive the ad-hoc token; emitting `ProcessInstanceTerminated` also
+        // seeds `cascade_cancel_children` to reap any of the callee's own
+        // grandchildren transitively.
+        if let Some(call_child) = self.call_activity_child_with(child, teardown_idx) {
+            events.extend(self.discard_instance_events_with(call_child, teardown_idx));
+        }
+        // Each tool child hangs off a dedicated inner instance; tear it down too
+        // so the read-model element-instance tree does not leak an orphan. Only
+        // when the inner instance is still active does its element id resolve —
+        // if it is already gone there is nothing to tear down, and emitting a
+        // completion with an empty element_id would corrupt downstream element
+        // aggregates (mirrors the defensive skip in ModifyInstance termination).
+        let inner = self.scope_of(instance_key, child);
+        if inner != 0 && inner != container_key {
+            if let Some(inner_element_id) = self.element_id_of_instance(instance_key, inner) {
+                events.push(Event::ElementCompleting {
+                    instance_key,
+                    element_instance_key: inner,
+                    element_id: inner_element_id.clone(),
+                });
+                events.push(Event::ElementCompleted {
+                    instance_key,
+                    element_instance_key: inner,
+                    element_id: inner_element_id,
+                });
+            }
+        }
+        events
+    }
+
+    /// The ad-hoc catalog entry for `element_id` in `instance_key`'s definition,
+    /// if that element is an ad-hoc sub-process container. Cloned so callers can
+    /// hold it across the `&mut self` event emission that follows. This is the
+    /// marker that gates all ad-hoc runtime behaviour (ADR 0023 seam 2), so the
+    /// container needs no bespoke `ElementKind` variant.
+    pub(super) fn adhoc_def_of(
+        &self,
+        instance_key: Key,
+        element_id: &str,
+    ) -> Option<crate::model::AdHocSubProcessDef> {
+        self.process_of_instance(instance_key)?
+            .adhoc
+            .iter()
+            .find(|d| d.container_id == element_id)
+            .cloned()
+    }
+
+    /// Teardown events for a tool's dedicated inner-instance wrapper (gap #9).
+    /// Emits `ElementCompleting` + `ElementCompleted` for the wrapper ONLY when its
+    /// element id still resolves. An inner instance that has already left `active`
+    /// (but lingers via `scopes`) would otherwise complete with an empty
+    /// `element_id`, which corrupts downstream element aggregates — the same
+    /// failure mode guarded in `cancel_adhoc_active_child` and ModifyInstance
+    /// termination (regression `nested_adhoc_cancel_child_skips_already_completed_inner_instance`).
+    /// Returns an empty vec when the id is unresolvable — there is nothing to tear
+    /// down. Single source of truth for both the leaf and mid-chain tool paths.
+    pub(super) fn adhoc_inner_instance_teardown(
+        &self,
+        instance_key: Key,
+        inner_key: Key,
+    ) -> Vec<Event> {
+        match self.element_id_of_instance(instance_key, inner_key) {
+            Some(inner_element_id) => vec![
+                Event::ElementCompleting {
+                    instance_key,
+                    element_instance_key: inner_key,
+                    element_id: inner_element_id.clone(),
+                },
+                Event::ElementCompleted {
+                    instance_key,
+                    element_instance_key: inner_key,
+                    element_id: inner_element_id,
+                },
+            ],
+            None => Vec::new(),
+        }
+    }
+
+    /// The follow-up sibling elements a just-completed ad-hoc tool chains into
+    /// (issue #1154): the target of each of its outgoing `inner_flows` whose
+    /// guard condition is absent or evaluates true in the tool's completed
+    /// scope. Camunda drives these "structured sequence" flows out-of-band — the
+    /// inner elements are pruned from the executable graph — so the container's
+    /// catalog is the source of truth, not the flat flow graph. Returns the
+    /// targets in document order; an empty result means the tool is a leaf of its
+    /// execution path (the container's agent job re-emits once the path drains).
+    pub(super) fn adhoc_inner_flow_targets(
+        &self,
+        instance_key: Key,
+        container_element_id: &str,
+        tool_element_id: &str,
+        child_eik: Key,
+    ) -> Vec<String> {
+        // Borrow the container's catalog by reference (no clone of the def or its
+        // tool catalog) and stream-filter its `inner_flows` — this runs on every
+        // tool completion, so it stays off the hot path's allocator.
+        let Some(def) = self.process_of_instance(instance_key).and_then(|p| {
+            p.adhoc
+                .iter()
+                .find(|d| d.container_id == container_element_id)
+        }) else {
+            return Vec::new();
+        };
+        // Conditions are evaluated against the source tool's completed scope
+        // (`variables_for_element`), deliberately *not* the instance-level
+        // variables an exclusive-gateway guard routes on: a structured-sequence
+        // flow is guarded by what the emitting tool produced. A condition that
+        // fails to evaluate (or is non-boolean) is treated as not taken,
+        // mirroring the conservative "don't route on a broken guard" stance.
+        let vars = self.variables_for_element(instance_key, child_eik);
+        def.inner_flows
+            .iter()
+            .filter(|fl| fl.from == tool_element_id)
+            .filter(|fl| match &fl.condition {
+                None => true,
+                Some(cond) => matches!(cond.eval(&vars), Ok(true)),
+            })
+            .map(|fl| fl.to.clone())
+            .collect()
+    }
+
+    /// The advertised tool catalog an ad-hoc container writes to its local
+    /// `adHocSubProcessElements` variable on activation (Camunda
+    /// `AdHocSubProcessProcessor.onActivate`): one `{ elementId, elementName }`
+    /// map per activatable tool in document order, excluding known
+    /// non-activatable inner nodes (`AdHocToolKind::Other`, e.g. gateways) so the
+    /// agent never sees an entry it cannot activate. Shared by the token-flow
+    /// container activation (`run_activation_body`) and the nested-container tool
+    /// activation (`activate_adhoc_tool`, #631) so both stand up an identical
+    /// catalog.
+    pub(crate) fn advertised_adhoc_catalog(def: &crate::model::AdHocSubProcessDef) -> Vec<Value> {
+        def.tools
+            .iter()
+            .filter(|t| !matches!(t.kind, crate::model::AdHocToolKind::Other))
+            .map(|t| {
+                Value::Map(
+                    [
+                        ("elementId".to_string(), Value::Str(t.element_id.clone())),
+                        ("elementName".to_string(), Value::Str(t.name.clone())),
+                    ]
+                    .into_iter()
+                    .collect(),
+                )
+            })
+            .collect()
+    }
+
+    /// Validate that every activate-element instruction names one of the
+    /// container's tools (Zeebe NOT_FOUND parity — see
+    /// `AdHocSubProcessInstructionActivateProcessor` /
+    /// `JobCompleteProcessor.checkAdHocSubprocessActivationTargetsAreValid`).
+    /// Shared by the agent-job completion path (#614 gap 4) and the external
+    /// activate-activities command (#614 gap 3) so an unknown id is rejected
+    /// identically on both seams — otherwise the loop would mint a phantom child
+    /// that immediately completes. Atomic: the first unknown id fails the whole
+    /// batch, before any activation applies.
+    pub(super) fn validate_adhoc_activation_targets(
+        def: &crate::model::AdHocSubProcessDef,
+        instance_key: Key,
+        activate_elements: &[crate::model::AdHocActivateElement],
+    ) -> Result<(), EngineError> {
+        for instr in activate_elements {
+            if !def.tools.iter().any(|t| t.element_id == instr.element_id) {
+                return Err(EngineError::AdHocUnknownElement {
+                    instance_key,
+                    element_id: instr.element_id.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Enqueue the steps for one ad-hoc activation "turn" — shared by the
+    /// agent-job completion path (#614 gap 4) and the external
+    /// activate-activities command (#614 gap 3). Targets must already be
+    /// validated (see [`Self::validate_adhoc_activation_targets`]). With
+    /// `cancel_remaining`, cancels any in-flight tools and completes the
+    /// container; otherwise activates each requested tool, and — when neither a
+    /// tool is already active nor one is requested this turn — completes the
+    /// container (nothing more to run).
+    pub(super) fn enqueue_adhoc_turn(
+        &self,
+        queue: &mut VecDeque<Step>,
+        instance_key: Key,
+        container_key: Key,
+        activate_elements: Vec<crate::model::AdHocActivateElement>,
+        cancel_remaining: bool,
+    ) {
+        if cancel_remaining {
+            queue.push_back(Step::CompleteAdHoc {
+                instance_key,
+                container_key,
+                cancel: true,
+            });
+            return;
+        }
+        let already_active = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .map(|a| a.active.len())
+            .unwrap_or(0);
+        let requested = activate_elements.len();
+        for instr in activate_elements {
+            queue.push_back(Step::ActivateAdHocTool {
+                instance_key,
+                container_key,
+                element_id: instr.element_id,
+                variables: instr.variables,
+            });
+        }
+        // With no tool active and none requested, the agent has nothing more to
+        // run this turn (it signals completion, or simply returns no
+        // activations) — complete the container. Otherwise the container parks
+        // until its tools drain, then its agent job is re-emitted for the next
+        // turn.
+        if already_active + requested == 0 {
+            queue.push_back(Step::CompleteAdHoc {
+                instance_key,
+                container_key,
+                cancel: false,
+            });
+        }
+    }
+
+    /// The `zeebe:ioMapping` of one tool inside an ad-hoc container, read from the
+    /// container's catalog (the tool element is pruned from the executable graph,
+    /// so `io_inputs`/`io_outputs` — which look it up by element id — return
+    /// nothing for it). Empty when the tool declares no mappings (ADR 0023 seam 4).
+    pub(super) fn adhoc_tool_io(
+        &self,
+        instance_key: Key,
+        container_element_id: &str,
+        tool_element_id: &str,
+    ) -> crate::model::IoMapping {
+        // Borrow the container def rather than `adhoc_def_of`, which `.cloned()`s
+        // the whole `AdHocSubProcessDef` (all `tools` + `inner_flows`). This runs
+        // on every tool activation AND completion (including mid-chain), so clone
+        // only the matched tool's `io`, never the entire catalog.
+        self.process_of_instance(instance_key)
+            .and_then(|p| {
+                p.adhoc
+                    .iter()
+                    .find(|d| d.container_id == container_element_id)
+            })
+            .and_then(|def| def.tools.iter().find(|t| t.element_id == tool_element_id))
+            .map(|t| t.io.clone())
+            .unwrap_or_default()
+    }
+
+    /// Evaluates an ad-hoc tool's own `zeebe:ioMapping` INPUT mappings (sourced
+    /// from the container catalog — the tool element is pruned from the flat
+    /// graph) against `view`, the activating variable view. Returns the projected
+    /// input updates (empty when the tool declares no inputs), or the evaluation
+    /// failure so the caller can park the correct incident. Single source of truth
+    /// for the tool-input projection shared by the tool's first activation
+    /// (`activate_adhoc_tool`) and a call-activity tool's spawn retry
+    /// (`respawn_adhoc_call_activity_tool`, issue #1159), so the two cannot drift.
+    pub(super) fn adhoc_tool_input_updates(
+        &self,
+        instance_key: Key,
+        container_element_id: &str,
+        tool_element_id: &str,
+        view: &BTreeMap<String, Value>,
+    ) -> Result<BTreeMap<String, Value>, IoMappingFailure> {
+        let inputs = self
+            .adhoc_tool_io(instance_key, container_element_id, tool_element_id)
+            .inputs;
+        if inputs.is_empty() {
+            Ok(BTreeMap::new())
+        } else {
+            self.eval_io_mappings_in(view, &inputs)
+        }
+    }
+
+    /// Evaluates a declarative ad-hoc container's `activeElementsCollection` FEEL
+    /// expression to the ordered inner element ids to activate (Camunda BPMN_TASK
+    /// variant; `AdHocSubProcessProcessor.readActivateElementsCollection`
+    /// evaluates it as an array of strings). Only ids that exist in the
+    /// container's tool catalog are kept: nano prunes inner tools from the
+    /// executable graph, so an id absent from the catalog is not an activatable
+    /// element — activating it would mint a phantom child. A non-list result, a
+    /// non-string entry, or an unknown id is dropped here (v1.1 does not yet raise
+    /// the Camunda `EXTRACT_VALUE_ERROR`/`NOT_FOUND` incident — tracked as the
+    /// validation/rejection gaps).
+    pub(super) fn eval_adhoc_active_elements(
+        &self,
+        expr: &str,
+        vars: &BTreeMap<String, Value>,
+        def: &crate::model::AdHocSubProcessDef,
+        container_key: Key,
+    ) -> Result<Vec<String>, expression::Failure> {
+        // Zeebe `AdHocSubProcessProcessor.readActivateElementsCollection`: an
+        // ARRAY of STRINGs naming ad-hoc activities of this sub-process; any
+        // failure or unknown id is an EXTRACT_VALUE_ERROR on the container
+        // (#1398), never "no elements".
+        let ids = expression::evaluate_array_of_strings(expr, vars).map_err(|f| {
+            expression::Failure::extract_value(format!(
+                "Failed to activate ad-hoc elements. {}",
+                f.message
+            ))
+        })?;
+        let names: std::collections::BTreeSet<&str> =
+            def.tools.iter().map(|t| t.element_id.as_str()).collect();
+        let missing: Vec<&str> = ids
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !names.contains(id))
+            .collect();
+        if !missing.is_empty() {
+            return Err(expression::Failure::extract_value(format!(
+                "Expected to activate activities for ad-hoc sub-process with key '{container_key}', but the given elements [{}] do not exist.",
+                missing.join(", ")
+            )));
+        }
+        Ok(ids)
+    }
+
+    /// Parks an ad-hoc CONTAINER on the `EXTRACT_VALUE_ERROR` of a tool
+    /// activation expression, discarding everything the activation planned
+    /// (keys rewound to `key_mark`). Resolution re-activates the tool from
+    /// scratch with its original seed (`AdHocToolJobType`, #1390 / #1398).
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the incident's full addressing + redrive payload"
+    )]
+    pub(super) fn adhoc_tool_incident(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        container_element_id: Option<String>,
+        element_id: String,
+        redrive_seed: BTreeMap<String, Value>,
+        failure: expression::Failure,
+        key_mark: u64,
+    ) -> (Vec<Event>, Vec<Step>) {
+        self.next_local = key_mark;
+        let event = self.expression_incident(
+            instance_key,
+            container_key,
+            container_element_id.unwrap_or_default(),
+            failure,
+            Some(state::IoMappingRedrive::AdHocToolJobType {
+                element_id,
+                variables: redrive_seed,
+            }),
+        );
+        (vec![event], Vec::new())
+    }
+
+    /// The task-creation step of a user-task ad-hoc tool, shared by the first
+    /// activation and the incident retry so they cannot drift (#1193): the
+    /// form linkage dispatches on the declared binding exactly like an
+    /// ordinary user-task activation. Returns the event and whether it is the
+    /// `UserTaskCreated` (`true`) or the resolvable form-miss incident (redrive `ActivationBody`: the tool
+    /// child is already ACTIVATED, so resolution re-runs only this step).
+    pub(super) fn adhoc_user_task_event(
+        &mut self,
+        instance_key: Key,
+        child_key: Key,
+        element_id: String,
+        props: &crate::model::UserTaskProps,
+        resolved: ResolvedUserTask,
+    ) -> (Event, bool) {
+        let (form_key, external_form_reference) = match self
+            .resolve_user_task_form_linkage(instance_key, props)
+        {
+            crate::engine::resolve::FormLinkage::Unbound {
+                external_form_reference,
+            } => (None, external_form_reference),
+            crate::engine::resolve::FormLinkage::Resolved { form_key } => (Some(form_key), None),
+            crate::engine::resolve::FormLinkage::Miss { reason } => {
+                return (
+                    Event::IncidentRaised {
+                        incident_key: self.mint_key(),
+                        instance_key,
+                        element_instance_key: child_key,
+                        element_id,
+                        kind: state::IncidentKind::CalledElementError,
+                        redrive: Some(state::IoMappingRedrive::ActivationBody),
+                        reason,
+                        job_key: None,
+                        created_at: self.now,
+                    },
+                    false,
+                );
+            }
+        };
+        let ResolvedUserTask {
+            assignee,
+            candidate_groups,
+            candidate_users,
+            due_date,
+            follow_up_date,
+            priority,
+        } = resolved;
+        (
+            Event::UserTaskCreated {
+                user_task_key: self.mint_key(),
+                instance_key,
+                element_instance_key: child_key,
+                element_id,
+                created_at: self.now,
+                assignee,
+                candidate_groups,
+                candidate_users,
+                due_date,
+                follow_up_date,
+                priority,
+                form_key,
+                external_form_reference,
+            },
+            true,
+        )
+    }
+
+    /// The incident retry of a parked user-task ad-hoc TOOL child, or `None`
+    /// when `child_key` is not one. Leaf tools exist only in their container's
+    /// ad-hoc catalog (pruned from the executable graph), so the generic
+    /// activation-body rerun cannot see them; this resumes the existing child
+    /// by re-running only its task-creation step (#1193 review).
+    pub(super) fn adhoc_user_task_tool_retry(
+        &mut self,
+        instance_key: Key,
+        child_key: Key,
+        element_id: &str,
+    ) -> Option<Vec<Event>> {
+        let container_element_id = self
+            .state
+            .instances
+            .get(&instance_key)?
+            .adhoc_instances
+            .values()
+            .find(|a| a.active.contains(&child_key))?
+            .element_id
+            .clone();
+        let props = self
+            .adhoc_def_of(instance_key, &container_element_id)?
+            .tools
+            .iter()
+            .find(|t| t.element_id == element_id)
+            .and_then(|t| match &t.kind {
+                crate::model::AdHocToolKind::UserTask(props) => Some(props.clone()),
+                _ => None,
+            })?;
+        // A nested ad-hoc container shares the user-task shape only by id;
+        // it never parks on a form, so it is not this retry's concern.
+        if self.adhoc_def_of(instance_key, element_id).is_some() {
+            return None;
+        }
+        let vars = self.variables_for_element(instance_key, child_key);
+        let event = match self.resolve_user_task_props(&vars, &props) {
+            Ok(resolved) => {
+                self.adhoc_user_task_event(
+                    instance_key,
+                    child_key,
+                    element_id.to_string(),
+                    &props,
+                    resolved,
+                )
+                .0
+            }
+            Err(failure) => self.expression_incident(
+                instance_key,
+                child_key,
+                element_id.to_string(),
+                failure,
+                Some(state::IoMappingRedrive::ActivationBody),
+            ),
+        };
+        Some(vec![event])
+    }
+
+    /// Activates one ad-hoc "tool" child (ADR 0023 seam 2): instantiates
+    /// `element_id` inside the container scope, seeding the agent's
+    /// activate-element `variables` as the child's local overlay, and marks it
+    /// active in the container. A service-task tool creates a job; a user-task
+    /// tool parks a human task; an embedded-`subProcess` tool injects a token at
+    /// its body's start event and runs the body by token flow (#872); any other
+    /// kind passes straight through to completion (which feeds the loop).
+    pub(super) fn activate_adhoc_tool(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        element_id: String,
+        variables: BTreeMap<String, Value>,
+    ) -> (Vec<Event>, Vec<Step>) {
+        let key_mark = self.next_local;
+        let child_key = self.mint_key();
+        // The scoped view the child evaluates its own FEEL attributes (job type,
+        // retries, priority) against: the container scope overlaid with the
+        // instruction's seed variables (applied via `AdHocToolActivated` below).
+        let mut child_vars = (*self.variables_for_element(instance_key, container_key)).clone();
+        child_vars.extend(variables.clone());
+
+        // The container element id anchors both the tool's catalog lookups (job
+        // type below, ioMapping here) and its scope.
+        let container_element_id = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .map(|a| a.element_id.clone());
+
+        // Tool input mappings (ADR 0023 seam 4): a tool's own `zeebe:ioMapping`
+        // inputs are evaluated against the activating view (container scope +
+        // agent seed variables) and folded into the child's local scope, exactly
+        // like a leaf activity's inputs — but sourced from the container catalog
+        // because the tool element is pruned from the executable graph.
+        let mut local_variables = variables;
+        // The incoming seed BEFORE this tool's input mappings run: a redrive
+        // must re-apply mappings to the original seed, never to their own
+        // output (a self-referential `counter := counter + 1` would otherwise
+        // double-apply on resolve).
+        let redrive_seed = local_variables.clone();
+        // The tool's own input-mapping results, kept aside so a `callActivity`
+        // tool can seed its spawned child with exactly them when
+        // `propagateAllParentVariables=false` (issue #1159).
+        let mut applied_inputs: BTreeMap<String, Value> = BTreeMap::new();
+        if let Some(cid) = container_element_id.as_deref() {
+            match self.adhoc_tool_input_updates(instance_key, cid, &element_id, &child_vars) {
+                Ok(input_updates) => {
+                    child_vars.extend(input_updates.clone());
+                    local_variables.extend(input_updates.clone());
+                    applied_inputs = input_updates;
+                }
+                Err(failure) => {
+                    // A tool input mapping that fails to evaluate halts the
+                    // ad-hoc container with an `IO_MAPPING_ERROR` incident
+                    // rather than running the tool against a silently-unset
+                    // variable (#939/#946). The tool child is not created; the
+                    // container parks on the incident, and resolution re-drives
+                    // the tool's *activation* (`AdHocToolActivation`) with its
+                    // original seed variables — a clean retry, since nothing was
+                    // created on this pass.
+                    let event = self.io_mapping_incident(
+                        instance_key,
+                        container_key,
+                        cid.to_string(),
+                        failure,
+                        state::IoMappingRedrive::AdHocToolActivation {
+                            element_id: element_id.clone(),
+                            variables: local_variables.clone(),
+                        },
+                    );
+                    return (vec![event], Vec::new());
+                }
+            }
+        }
+
+        // Each tool runs beneath a dedicated `AD_HOC_SUB_PROCESS_INNER_INSTANCE`
+        // element (Zeebe `BpmnAdHocSubProcessBehavior.createInnerInstance`): the
+        // container's direct child in the element-instance tree is this inner
+        // instance, and the tool child hangs off it. This is a read-model
+        // (element-instance tree) nesting only — the inner instance opens no
+        // variable scope, so the child's variable scope stays parented straight to
+        // the container (`AdHocToolActivated` below), keeping variable resolution
+        // and the activate-element loop byte-identical. The inner instance's id is
+        // the container id with the `#innerInstance` postfix Zeebe uses.
+        let inner_key = self.mint_key();
+        let inner_element_id = container_element_id
+            .as_deref()
+            .map(adhoc_inner_instance_id)
+            .unwrap_or_else(|| adhoc_inner_instance_id(&element_id));
+        // The tool's kind (and its job type / user-task props) comes from the
+        // container's ad-hoc catalog, not the flat element graph: the parser
+        // flattens an ad-hoc container to a single job activity and prunes its
+        // inner tools, keeping each tool's id + kind in `ProcessDefinition.adhoc`
+        // (so the executable element map — and the processos model round-trip —
+        // stays identical to a plain container). A JOB_WORKER-style service-task
+        // tool emits a job; a user-task tool creates a real user task and parks
+        // the child until it is completed (ADR 0023 v1 scopes tools =
+        // service/user tasks). Any other kind passes straight through to
+        // completion (feeding the loop). v1 targets single-activity tools; the
+        // catalog does not carry per-tool retries/priority for service tasks, so
+        // those default (a later refinement).
+        let tool_kind = container_element_id
+            .as_deref()
+            .and_then(|cid| self.adhoc_def_of(instance_key, cid))
+            .and_then(|def| {
+                def.tools
+                    .iter()
+                    .find(|t| t.element_id == element_id)
+                    .map(|t| t.kind.clone())
+            });
+
+        // Validate the tool's job-type expression BEFORE any child-creation side
+        // effect (#1390): a failing type parks the CONTAINER on an
+        // EXTRACT_VALUE_ERROR incident with no inner instance, no tool child and
+        // no nested-container state created, so resolving re-activates the tool
+        // from scratch (`AdHocToolJobType`, the same clean-retry shape as an
+        // input-mapping failure) instead of clearing the incident without
+        // recreating the job. A nested agentic container's job type lives on its
+        // catalog entry's `ServiceTask { job_type }` kind, so it is covered here
+        // too — before its `AdHocActivated`/`outputCollection` seed.
+        // A nested DECLARATIVE (BPMN_TASK) container creates no agent job, so
+        // its catalog job type (falling back to its element id) is never used
+        // and must not be validated.
+        //
+        // The expression is resolved ONCE here and the resolved value threaded
+        // into the job-minting branches below: re-evaluating it after the
+        // child-creation events are queued would let a non-deterministic
+        // expression pass this gate and fail the second evaluation, stranding a
+        // created child with `redrive: None`.
+        let nested_is_declarative = self
+            .adhoc_def_of(instance_key, &element_id)
+            .is_some_and(|d| d.impl_type == crate::model::AdHocImplementationType::BpmnTask);
+        let raw_tool_job_type = if nested_is_declarative {
+            None
+        } else {
+            // A nested AGENTIC container whose catalog entry is missing (or not
+            // a service-task kind) falls back to the element id as its job type
+            // (see the nested branch below); a non-service-task leaf tool (user
+            // task, subProcess, callActivity, pass-through) mints no job and
+            // resolves no type.
+            match &tool_kind {
+                Some(crate::model::AdHocToolKind::ServiceTask { job_type }) => {
+                    Some(job_type.clone())
+                }
+                _ if self.adhoc_def_of(instance_key, &element_id).is_some() => {
+                    Some(element_id.clone())
+                }
+                _ => None,
+            }
+        };
+        // Every other tool expression is resolved here too, before any
+        // child-creation side effect (#1398): a user-task tool's properties and
+        // a nested declarative container's active-elements collection. Any
+        // failure parks the CONTAINER with the clean re-activation redrive.
+        let nested_def = self.adhoc_def_of(instance_key, &element_id);
+        let prep = (|| -> Result<_, expression::Failure> {
+            let job_type = match &raw_tool_job_type {
+                Some(raw_type) => Some(self.resolve_job_type(&child_vars, raw_type)?),
+                None => None,
+            };
+            let user_task = match &tool_kind {
+                Some(crate::model::AdHocToolKind::UserTask(props)) if nested_def.is_none() => {
+                    Some(self.resolve_user_task_props(&child_vars, props)?)
+                }
+                _ => None,
+            };
+            let nested_ids = match &nested_def {
+                Some(def) if def.impl_type == crate::model::AdHocImplementationType::BpmnTask => {
+                    match def.active_elements_collection.as_deref() {
+                        Some(expr) => {
+                            self.eval_adhoc_active_elements(expr, &child_vars, def, child_key)?
+                        }
+                        None => Vec::new(),
+                    }
+                }
+                _ => Vec::new(),
+            };
+            Ok((job_type, user_task, nested_ids))
+        })();
+        let (resolved_tool_job_type, resolved_user_task, nested_ids) = match prep {
+            Ok(prep) => prep,
+            Err(failure) => {
+                return self.adhoc_tool_incident(
+                    instance_key,
+                    container_key,
+                    container_element_id,
+                    element_id,
+                    redrive_seed,
+                    failure,
+                    key_mark,
+                );
+            }
+        };
+
+        let mut events = vec![
+            Event::ElementActivating {
+                instance_key,
+                element_instance_key: inner_key,
+                element_id: inner_element_id.clone(),
+                scope: container_key,
+                race: None,
+            },
+            Event::ElementActivated {
+                instance_key,
+                element_instance_key: inner_key,
+                element_id: inner_element_id,
+                scope: container_key,
+            },
+            Event::ElementActivating {
+                instance_key,
+                element_instance_key: child_key,
+                element_id: element_id.clone(),
+                scope: inner_key,
+                race: None,
+            },
+            Event::ElementActivated {
+                instance_key,
+                element_instance_key: child_key,
+                element_id: element_id.clone(),
+                scope: inner_key,
+            },
+            Event::AdHocToolActivated {
+                instance_key,
+                container_key,
+                child_key,
+                local_variables,
+            },
+        ];
+        let mut followups = Vec::new();
+
+        // Nested ad-hoc sub-process tool (agent-of-agents, #631): the tool is
+        // itself an `adHocSubProcess` — Zeebe's `isAdHocActivity` admits a nested
+        // `AD_HOC_SUB_PROCESS` as an activatable tool. Instead of the opaque-job
+        // fall-through below (which would run it as one leaf activity), stand it
+        // up as a REAL second-level container: register its own ad-hoc runtime
+        // scope, seed its own `outputCollection`, and either mint its own agent
+        // job (JOB_WORKER) or run its declarative `activeElementsCollection`
+        // (BPMN_TASK). The child element instance created above is the nested
+        // container's scope; its own tools hang off it, so the read-model
+        // element-instance tree nests container → inner instance → nested
+        // container → its tools. Its completion propagates back through
+        // `complete_adhoc_tool` of THIS container (see `complete_adhoc_container`),
+        // feeding this container's `outputElement`/loop across the nesting
+        // boundary.
+        if let Some(nested_def) = nested_def {
+            events.push(Event::AdHocActivated {
+                instance_key,
+                container_key: child_key,
+                element_id: element_id.clone(),
+                output_collection: nested_def.output_collection.clone(),
+                output_element: nested_def.output_element.clone(),
+            });
+            // Seed the nested container's `outputCollection` to an empty array as
+            // a local variable, exactly as a top-level container does on
+            // activation, so its agent can read the growing collection mid-run.
+            if let Some(name) = nested_def.output_collection.clone() {
+                events.push(Event::ScopedVariablesUpdated {
+                    instance_key,
+                    scope_key: child_key,
+                    variables: BTreeMap::from([(name, Value::List(Vec::new()))]),
+                });
+            }
+            if nested_def.impl_type == crate::model::AdHocImplementationType::BpmnTask {
+                // Declarative nested container: activate the ids named by its
+                // `activeElementsCollection` directly (no agent job), completing
+                // once they drain.
+                let ids = nested_ids;
+                for id in &ids {
+                    followups.push(Step::ActivateAdHocTool {
+                        instance_key,
+                        container_key: child_key,
+                        element_id: id.clone(),
+                        variables: BTreeMap::new(),
+                    });
+                }
+                if ids.is_empty() {
+                    followups.push(Step::CompleteAdHoc {
+                        instance_key,
+                        container_key: child_key,
+                        cancel: false,
+                    });
+                }
+            } else {
+                // Agentic JOB_WORKER nested container: advertise its own tool
+                // catalog and mint its own agent job on the nested container
+                // instance. Its job type is the nested container's resolved
+                // `taskDefinition`, carried on this container's catalog as the
+                // tool's `ServiceTask { job_type }` kind.
+                events.push(Event::ScopedVariablesUpdated {
+                    instance_key,
+                    scope_key: child_key,
+                    variables: BTreeMap::from([(
+                        "adHocSubProcessElements".to_string(),
+                        Value::List(Self::advertised_adhoc_catalog(&nested_def)),
+                    )]),
+                });
+                // Resolved once, before any child-creation side effect (above) —
+                // a nested agentic container always carries `Some` here, so the
+                // type is never re-evaluated against a possibly-changed view.
+                let Some(job_type) = resolved_tool_job_type.clone() else {
+                    unreachable!("nested agentic container resolved its job type above");
+                };
+                let job_key = self.mint_key();
+                // The catalog carries no per-tool retries / priority: the
+                // engine defaults (no expression, nothing to fail).
+                let JobProps {
+                    retries, priority, ..
+                } = JobProps::defaults(job_type.clone());
+                events.push(Event::JobCreated {
+                    job_key,
+                    instance_key,
+                    element_instance_key: child_key,
+                    element_id,
+                    job_type,
+                    created_at: self.now,
+                    priority,
+                    retries,
+                    secret_provenance: Vec::new(),
+                });
+            }
+            return (events, followups);
+        }
+
+        match tool_kind {
+            Some(crate::model::AdHocToolKind::ServiceTask { .. }) => {
+                // Resolved once, before any child-creation side effect (above) —
+                // a service-task tool always carries `Some` here, so the type is
+                // never re-evaluated against a possibly-changed view.
+                let Some(job_type) = resolved_tool_job_type else {
+                    unreachable!("service-task tool resolved its job type above");
+                };
+                let job_key = self.mint_key();
+                // The catalog carries no per-tool retries / priority: the
+                // engine defaults (no expression, nothing to fail).
+                let JobProps {
+                    retries, priority, ..
+                } = JobProps::defaults(job_type.clone());
+                events.push(Event::JobCreated {
+                    job_key,
+                    instance_key,
+                    element_instance_key: child_key,
+                    element_id,
+                    job_type,
+                    created_at: self.now,
+                    priority,
+                    retries,
+                    secret_provenance: Vec::new(),
+                });
+            }
+            // A user-task tool parks the child on a real user task, resolving its
+            // assignment/scheduling/priority expressions against the activating
+            // view (container scope + seed vars + ioMapping inputs) exactly like
+            // an ordinary user-task activation. It stays active until
+            // `CompleteUserTask`, whose completion then routes through
+            // `complete_adhoc_tool` (the child is in the container's active set),
+            // feeding the container's `outputElement`/loop like any other tool.
+            // Task listeners declared on the tool are pruned with it, so v1 emits
+            // the plain CREATED record without a listener chain.
+            Some(crate::model::AdHocToolKind::UserTask(props)) => {
+                let Some(resolved) = resolved_user_task else {
+                    unreachable!("user-task tool resolved its properties above");
+                };
+                // A `deployment`/`versionTag` form miss raises a resolvable
+                // incident and creates no task; the tool child stays parked
+                // (its activation events are already emitted) and resolving
+                // the incident re-creates only the task
+                // (`adhoc_user_task_tool_retry`, #1193).
+                match self.adhoc_user_task_event(
+                    instance_key,
+                    child_key,
+                    element_id,
+                    &props,
+                    resolved,
+                ) {
+                    (created, true) => events.push(created),
+                    (incident, false) => {
+                        events.push(incident);
+                        return (events, followups);
+                    }
+                }
+            }
+            // An embedded `subProcess` tool (#872): run its multi-element body by
+            // ordinary token flow within the tool's scope. The tool child (the
+            // subProcess element instance created above) is the body's variable
+            // scope — already parented to the container by `AdHocToolActivated`,
+            // so body elements resolve container + seed variables — and its token
+            // scope for the inner flow. Inject a token at the body's start event
+            // and park: the tool stays in the container's active set until the
+            // body drains to its end event, at which point
+            // `complete_drained_subprocesses` routes the drained tool through
+            // `complete` → `complete_adhoc_tool` (append `outputElement`, tear
+            // down the inner instance, re-emit the agent job). Boundary events on
+            // the subProcess tool arm exactly like a normal embedded sub-process.
+            Some(crate::model::AdHocToolKind::SubProcess { start_event }) => {
+                match self.arm_boundary_events(instance_key, child_key, inner_key, &element_id) {
+                    Ok(armed) => events.extend(armed),
+                    Err(failure) => {
+                        return self.adhoc_tool_incident(
+                            instance_key,
+                            container_key,
+                            container_element_id,
+                            element_id,
+                            redrive_seed,
+                            failure,
+                            key_mark,
+                        );
+                    }
+                }
+                // The tool's scope opens here — bypassing the activation body —
+                // so arm the event sub-processes its body contains (#1555)
+                // against the tool's post-input view, exactly like a normally
+                // activated sub-process. A trigger expression failure is the
+                // same clean-retry incident as a boundary's above.
+                match self.arm_event_subprocesses(
+                    instance_key,
+                    child_key,
+                    Some(&element_id),
+                    &child_vars,
+                ) {
+                    Ok(armed) => events.extend(armed),
+                    Err(failure) => {
+                        return self.adhoc_tool_incident(
+                            instance_key,
+                            container_key,
+                            container_element_id,
+                            element_id,
+                            redrive_seed,
+                            failure,
+                            key_mark,
+                        );
+                    }
+                }
+                followups.push(Step::Activate {
+                    instance_key,
+                    element_id: start_event,
+                    scope: child_key,
+                    via: None,
+                });
+            }
+            // A `callActivity` tool (issue #1159): spawn a distinct CHILD PROCESS
+            // INSTANCE of its `calledElement`, exactly like a call activity on an
+            // ordinary sequence flow — instead of the pass-through arm below,
+            // which silently completed the tool child without ever instantiating
+            // the callee (its output mapping then ran against variables the child
+            // never set, manufacturing an all-null result). The tool child
+            // element instance (`child_key`) is the call-activity token: it stays
+            // ACTIVATED in the container's active set while the child runs, and
+            // the child links back to it via `parentElementInstanceKey` so its
+            // completion routes through `complete_call_activity` →
+            // `complete_adhoc_call_activity_tool` (feeding the container's
+            // `outputElement`/loop). The tool's input mappings were already
+            // applied above (`applied_inputs`); `propagateAllParentVariables`
+            // selects the child's seed — the full activating view, or only the
+            // input results when suppressed.
+            //
+            // Only a BOUND callee (`process_id: Some`) spawns: the ad-hoc catalog
+            // deliberately supports an UNBOUND call-activity tool (`processId`
+            // absent → `process_id: None`, round-tripped as `UnboundCall` by
+            // `processos`), which names no callee to instantiate. An unbound tool
+            // falls through to the pass-through completion arm below (its
+            // pre-#1159 behaviour) rather than being handed an empty callee that
+            // would raise a spurious `CalledElementError`. A FEEL-expression
+            // callee is `Some("=expr")`, so it still spawns and resolves at
+            // dispatch — only a genuinely absent `calledElement` is `None`.
+            Some(crate::model::AdHocToolKind::CallActivity {
+                process_id: Some(called),
+                propagate_all_parent_variables,
+                ..
+            }) => {
+                // The actual first-pass child seed: the full activating view under
+                // `propagateAllParentVariables` (Zeebe
+                // `copyAllVariablesToProcessInstance`), or just the tool's
+                // input-mapping results when suppressed
+                // (`copyLocalVariablesToProcessInstance`).
+                let child_seed = if propagate_all_parent_variables {
+                    child_vars.clone()
+                } else {
+                    applied_inputs.clone()
+                };
+                // The redrive-preserved projection is ALWAYS only the single-pass
+                // input-mapping results (#1176), never the frozen full view: on a
+                // spawn-incident respawn we overlay it onto a FRESH all-parent view
+                // (Zeebe re-reads the call activity's current scope in
+                // `finalizeActivation`), so container variables that became visible
+                // after the incident still propagate under
+                // `propagateAllParentVariables=true`.
+                let (spawn_events, spawn_followups) = self.spawn_call_activity_instance(
+                    instance_key,
+                    child_key,
+                    &element_id,
+                    &called,
+                    &child_vars,
+                    child_seed,
+                    Some(applied_inputs),
+                );
+                events.extend(spawn_events);
+                followups.extend(spawn_followups);
+            }
+            // Other / an unlisted id (including an UNBOUND `callActivity` tool with
+            // no `calledElement`): no job, task, or callee to run, so the child
+            // passes straight through to completion, feeding the loop.
+            _ => {
+                followups.push(Step::Complete {
+                    instance_key,
+                    element_instance_key: child_key,
+                    element_id,
+                });
+            }
+        }
+        (events, followups)
+    }
+
+    /// Completes one ad-hoc tool child: records its output (the container's
+    /// `outputElement` evaluated in the child's scope) into the container's
+    /// accumulated results, drops it from the active set, and — once the last
+    /// active tool of the turn completes — re-emits the container's agent job for
+    /// the next activate-element turn (ADR 0023 seam 2).
+    /// Evaluate an ad-hoc container's `<completionCondition>` (ADR 0023 seam 4)
+    /// after one tool's output mappings have been projected into the container
+    /// scope, and decide what the container does next. Shared by the leaf path
+    /// (`complete_adhoc_tool`) and the mid-chain hand-off
+    /// (`continue_adhoc_inner_flow`) so the completion semantics cannot drift
+    /// between them.
+    ///
+    /// `output_updates` is the tool's just-applied output projection (overlaid on
+    /// the container scope for the FEEL evaluation); `others` is the number of
+    /// OTHER children still active (i.e. the active count excluding the tool that
+    /// just completed). Zeebe latches a satisfied condition (`ElementInstance
+    /// #isCompletionConditionFulfilled`), so a container that already deferred
+    /// keeps completing on drain even if a later tool no longer satisfies it.
+    pub(super) fn adhoc_completion_after_tool(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        container_element_id: &str,
+        output_updates: &BTreeMap<String, Value>,
+        others: usize,
+    ) -> Result<AdHocPostTool, expression::Failure> {
+        // Borrow the container's catalog entry once by reference (no clone of the
+        // def or its `tools` / `inner_flows`) and reuse it for BOTH the
+        // completion-condition evaluation and the `cancelRemainingInstances` read
+        // — this runs on every tool completion, so it stays off the hot path's
+        // allocator (mirrors `adhoc_inner_flow_targets`). A missing container has
+        // no completion condition to honour, so the chain simply continues.
+        let Some(def) = self.process_of_instance(instance_key).and_then(|p| {
+            p.adhoc
+                .iter()
+                .find(|d| d.container_id == container_element_id)
+        }) else {
+            return Ok(AdHocPostTool::Continue);
+        };
+        // Zeebe `AdHocSubProcessProcessor.beforeExecutionPathCompleted`: a
+        // failed condition (or a non-boolean / null result) is an
+        // EXTRACT_VALUE_ERROR "Failed to evaluate completion condition. …" on
+        // the completing child — never a silent "not yet" (#1398).
+        let completion_now = match def.completion_condition.as_ref() {
+            None => false,
+            Some(cond) => {
+                let mut ctx = (*self.variables_for_element(instance_key, container_key)).clone();
+                ctx.extend(output_updates.iter().map(|(k, v)| (k.clone(), v.clone())));
+                match expression::evaluate_bool(cond, &ctx) {
+                    Ok(b) => b,
+                    Err(failure) => {
+                        return Err(expression::Failure {
+                            message: format!(
+                                "Failed to evaluate completion condition. {}",
+                                failure.message
+                            ),
+                            ..failure
+                        })
+                    }
+                }
+            }
+        };
+        let already_fulfilled = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .map(|a| a.completion_condition_fulfilled)
+            .unwrap_or(false);
+        if !(completion_now || already_fulfilled) {
+            return Ok(AdHocPostTool::Continue);
+        }
+        let cancel_remaining = def.cancel_remaining_instances;
+        if cancel_remaining {
+            // `cancelRemainingInstances=true` (the BPMN default): complete now,
+            // cancelling any tools still running this turn — exactly like a
+            // multi-instance body's early completion.
+            return Ok(AdHocPostTool::Complete { cancel: true });
+        }
+        // `cancelRemainingInstances=false`: defer container completion until no
+        // active children/flows remain (Zeebe
+        // `BpmnAdHocSubProcessBehavior#completionConditionFulfilled`). When the
+        // last outstanding tool drains, complete without cancelling; otherwise
+        // latch the fulfilment and park — no new agent turn, no further
+        // activation — so the container completes as its children drain.
+        //
+        // "Last outstanding tool" must ALSO require that no failed pre-creation
+        // tool's incident parks on the container (#1390): such a tool is
+        // outstanding work that never entered the active set, so `others == 0`
+        // can hold while its retry is still parked. Completing now would tear
+        // down the container state the retry needs — and, worse, the park in
+        // `complete_adhoc_container` would then DROP this completion request:
+        // the fulfilment is not yet latched, so if the recovered tool's output
+        // later makes the condition false, the container re-emits the agent job
+        // instead of completing. Take the latch-and-defer path instead: the
+        // fulfilment is recorded now, and the incident's resolution re-drives
+        // the tool whose completion then completes the container on the latched
+        // condition.
+        if others == 0 && !self.adhoc_container_blocked_by_incident(instance_key, container_key) {
+            return Ok(AdHocPostTool::Complete { cancel: false });
+        }
+        let fulfilled_event = (!already_fulfilled).then(|| {
+            Box::new(Event::AdHocCompletionConditionFulfilled {
+                instance_key,
+                container_key,
+            })
+        });
+        Ok(AdHocPostTool::Defer { fulfilled_event })
+    }
+
+    pub(super) fn complete_adhoc_tool(
+        &mut self,
+        instance_key: Key,
+        child_eik: Key,
+        element_id: String,
+        container_key: Key,
+        inner_key: Key,
+        // The tool's output projection, ALREADY evaluated once against the real
+        // completion scope (issue #1159): the call-activity tool bridge
+        // (`complete_adhoc_call_activity_tool`) projects the output mapping against
+        // the child process's produced variables and passes the result here so
+        // this leaf does NOT re-evaluate it. Re-evaluating against the seeded child
+        // scope would double-apply chained mappings (`status -> intermediate` then
+        // `intermediate -> toolCallResult`), breaking `eval_io_mappings_in`'s
+        // single-pass semantics where every mapping reads the original view. An
+        // ordinary (single-activity) tool passes `None` and the mapping is
+        // evaluated here as before.
+        precomputed_output: Option<BTreeMap<String, Value>>,
+    ) -> (Vec<Event>, Vec<Step>) {
+        let tool_element_id = element_id;
+        let (output_element, output_collection, active_now, container_element_id) = match self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+        {
+            Some(a) => (
+                a.output_element.clone(),
+                a.output_collection.clone(),
+                a.active.len(),
+                a.element_id.clone(),
+            ),
+            None => return (Vec::new(), Vec::new()),
+        };
+        // Issue #1154: an ad-hoc tool connected to a follow-up sibling by a
+        // `bpmn:sequenceFlow` is NOT a leaf of its execution path — Camunda takes
+        // that flow and runs the follow-up, re-emitting the container's agent job
+        // only once the whole chain drains. So before treating this tool as a
+        // path-completing leaf (append `outputElement`, evaluate the completion
+        // condition, re-emit the agent job below), check for outgoing inner flows
+        // and, when any are taken, continue the path instead.
+        let chain_targets = self.adhoc_inner_flow_targets(
+            instance_key,
+            &container_element_id,
+            &tool_element_id,
+            child_eik,
+        );
+        if !chain_targets.is_empty() {
+            return self.continue_adhoc_inner_flow(
+                instance_key,
+                child_eik,
+                tool_element_id,
+                container_key,
+                inner_key,
+                chain_targets,
+                precomputed_output,
+            );
+        }
+        // Collect this tool's output (evaluated in its local scope, which is still
+        // resident — its `ElementCompleted` is deferred until the append is known
+        // to be safe below) — an entry in the agent's accumulated
+        // `outputCollection` memory.
+        //
+        // Zeebe `AdHocSubProcessOutputCollectionBehavior`: a failed
+        // `outputElement` is an EXTRACT_VALUE_ERROR on the COMPLETING tool child
+        // — never a silent `null` entry (#1398). Like the type guard below,
+        // nothing is emitted but the incident, and resolution re-drives the
+        // tool's completion (reusing a call-activity tool's single-pass output
+        // projection, #1176).
+        let output = match output_element.as_deref() {
+            None => None,
+            Some(expr) => {
+                let vars = self.variables_for_element(instance_key, child_eik);
+                match expression::evaluate_feel(expr, &vars) {
+                    Ok(evaluated) => Some(evaluated.value),
+                    Err(failure) => {
+                        return self.adhoc_tool_completion_incident(
+                            instance_key,
+                            child_eik,
+                            tool_element_id,
+                            precomputed_output.as_ref(),
+                            failure,
+                        );
+                    }
+                }
+            }
+        };
+        // Type guard (Zeebe `AdHocSubProcessOutputCollectionBehavior`): the
+        // `outputCollection` target must be an array to append to. It is seeded to
+        // `[]` on activation, so a non-array here means an input mapping (or the
+        // agent) overwrote it with the wrong type. Read the container's *local*
+        // binding directly (it is seeded/appended local to the container scope) —
+        // no need to merge the whole visible variable chain.
+        //
+        // A MISSING binding is guarded too: a migration that renamed the
+        // container's `outputCollection` re-points `AdHocState.output_collection`
+        // at the target name while the accumulated list stays under its source
+        // name, so the target binding is absent until repaired. Appending anyway
+        // would silently discard the tool's output and let the container publish
+        // an empty list — so an absent binding is treated exactly like a
+        // wrong-typed one (#1630 review).
+        //
+        // On a type mismatch or a missing binding, DEFER the tool's completion
+        // for full Zeebe parity (retry-on-resolve): park an EXTRACT_VALUE_ERROR
+        // incident on the TOOL child and return WITHOUT emitting any completion
+        // event. The child stays in the container's `active` set with its local
+        // scope intact, so resolving the incident re-drives `Step::Complete` for
+        // this child (see `ResolveIncident` → `ExpressionEvaluation`) and
+        // re-attempts the append once the target has been corrected — nothing is
+        // discarded.
+        if output.is_some() {
+            if let Some(name) = &output_collection {
+                let current = self
+                    .state
+                    .instances
+                    .get(&instance_key)
+                    .and_then(|i| i.scope_variables.get(&container_key))
+                    .and_then(|m| m.get(name))
+                    .cloned();
+                let unappendable = match &current {
+                    // Absent binding (e.g. a renamed collection not yet repaired).
+                    None => true,
+                    // Present but not an array.
+                    Some(v) => !matches!(v, Value::List(_)),
+                };
+                if unappendable {
+                    let incident_key = self.mint_key();
+                    let reason = match &current {
+                        None => format!(
+                            "the output collection '{name}' of ad-hoc sub-process \
+                             '{container_element_id}' is not defined: expected an array"
+                        ),
+                        Some(_) => format!(
+                            "the output collection '{name}' of ad-hoc sub-process \
+                             '{container_element_id}' has the wrong type: expected an array"
+                        ),
+                    };
+                    // Preserve the tool's single-pass output projection on the
+                    // redrive when it is a call-activity tool (#1176): the projection
+                    // was already evaluated once by `complete_adhoc_call_activity_tool`
+                    // against the child process's produced variables. A plain
+                    // `Step::Complete` redrive would re-enter `complete_adhoc_tool`
+                    // with `precomputed_output = None` and re-evaluate the tool's
+                    // (possibly chained) output mappings against the seeded child
+                    // scope — the double-eval PR #1171 fixed on the clean path.
+                    // Carrying the projection lets the resolve reuse it verbatim. An
+                    // ordinary (single-activity) tool has `None` here: its output
+                    // re-evaluates idempotently against its own unmutated child scope,
+                    // so it keeps the plain `redrive: None` → `Step::Complete` path.
+                    let redrive = precomputed_output.clone().map(|precomputed_output| {
+                        state::IoMappingRedrive::AdHocToolOutputCollection { precomputed_output }
+                    });
+                    return (
+                        vec![Event::IncidentRaised {
+                            incident_key,
+                            instance_key,
+                            element_instance_key: child_eik,
+                            element_id: tool_element_id,
+                            kind: state::IncidentKind::ExpressionEvaluation,
+                            redrive,
+                            reason,
+                            job_key: None,
+                            created_at: self.now,
+                        }],
+                        Vec::new(),
+                    );
+                }
+            }
+        }
+        // The append is safe — complete the child now. `ElementCompleted` tears
+        // its scope down when the caller applies these events, so any read of the
+        // child scope (output mappings / completion condition below) must precede
+        // that application (it does — events are batched, state is read live).
+        //
+        // The tool's dedicated inner instance (gap #9) completes WITH the child
+        // (Zeebe `AdHocSubProcessInnerInstanceProcessor.afterExecutionPath
+        // Completed`) so the read-model element-instance tree leaves nothing
+        // dangling once the tool drains. This teardown is emitted here — after the
+        // type guard — not at the top, so a deferred (incident-parked) tool keeps
+        // its inner wrapper alive for the retry-on-resolve re-drive.
+        let mut events = vec![
+            Event::ElementCompleting {
+                instance_key,
+                element_instance_key: child_eik,
+                element_id: tool_element_id.clone(),
+            },
+            Event::ElementCompleted {
+                instance_key,
+                element_instance_key: child_eik,
+                element_id: tool_element_id.clone(),
+            },
+        ];
+        // An embedded-subProcess tool's scope opened on activation (arming its
+        // event sub-processes, #1555); completing the tool disarms them, exactly
+        // like a drained sub-process's sweep does. Emitted before the scope's
+        // `ElementCompleted` applies (events are batched, state read live).
+        events.extend(self.disarm_event_subprocess_events(instance_key, child_eik));
+        events.extend(self.adhoc_inner_instance_teardown(instance_key, inner_key));
+        events.push(Event::AdHocToolCompleted {
+            instance_key,
+            container_key,
+            child_key: child_eik,
+            output,
+        });
+        // Tool output mappings (ADR 0023 seam 4): project the tool's result into
+        // the container scope, sourced from the container catalog (the pruned tool
+        // has no element entry, so `io_outputs` cannot see it). Evaluated in the
+        // child's local scope while it is still resident — its `ElementCompleted`
+        // above tears the scope down only when the caller applies the events.
+        // Kept for a completion-condition incident's redrive (#1398).
+        let precomputed_ref = precomputed_output.clone();
+        let output_updates = match precomputed_output {
+            // Call-activity tool bridge (#1159): the output mapping was already
+            // projected ONCE against the child's real produced variables. Use it
+            // verbatim — re-evaluating it here against the seeded child scope would
+            // double-apply chained mappings.
+            Some(updates) => updates,
+            None => {
+                let outputs = self
+                    .adhoc_tool_io(instance_key, &container_element_id, &tool_element_id)
+                    .outputs;
+                if outputs.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    let vars = self.variables_for_element(instance_key, child_eik);
+                    match self.eval_io_mappings_in(&vars, &outputs) {
+                        Ok(updates) => updates,
+                        Err(failure) => {
+                            // A tool output mapping that fails to evaluate halts the
+                            // tool with an incident instead of completing it with a
+                            // silently-unset output (#939). The tool does not complete;
+                            // resolution re-drives its completion.
+                            let event = self.io_mapping_incident(
+                                instance_key,
+                                child_eik,
+                                tool_element_id,
+                                failure,
+                                state::IoMappingRedrive::Completion,
+                            );
+                            return (vec![event], Vec::new());
+                        }
+                    }
+                }
+            }
+        };
+        if !output_updates.is_empty() {
+            events.extend(self.propagated_updates(
+                instance_key,
+                container_key,
+                output_updates.clone(),
+                false,
+                &events,
+            ));
+        }
+        // Completion condition (ADR 0023 seam 4): a declared `<completionCondition>`
+        // is evaluated after each tool completes, against the container scope
+        // overlaid with the output mappings just projected into it. `active_now`
+        // still counts this child (its removal above is not yet applied), so the
+        // last tool of the turn is the one leaving one active.
+        let others = active_now.saturating_sub(1);
+        match self.adhoc_completion_after_tool(
+            instance_key,
+            container_key,
+            &container_element_id,
+            &output_updates,
+            others,
+        ) {
+            Err(failure) => {
+                return self.adhoc_tool_completion_incident(
+                    instance_key,
+                    child_eik,
+                    tool_element_id,
+                    precomputed_ref.as_ref(),
+                    failure,
+                );
+            }
+            Ok(AdHocPostTool::Complete { cancel }) => {
+                return (
+                    events,
+                    vec![Step::CompleteAdHoc {
+                        instance_key,
+                        container_key,
+                        cancel,
+                    }],
+                );
+            }
+            Ok(AdHocPostTool::Defer { fulfilled_event }) => {
+                if let Some(event) = fulfilled_event {
+                    events.push(*event);
+                }
+                return (events, Vec::new());
+            }
+            Ok(AdHocPostTool::Continue) => {}
+        }
+        if others == 0 {
+            // A sibling tool whose activation failed before its child was created
+            // (#1390) never entered the active set, so the set can drain while
+            // its incident parks on the container. Do NOT treat that as "the
+            // turn drained": re-emitting the agent job (or completing a
+            // declarative container) would let the agent complete the container
+            // — or complete it directly — out from under the parked retry,
+            // destroying the state its `AdHocToolJobType` redrive needs. Park
+            // until the incident is resolved; resolution re-drives the tool.
+            if self.adhoc_container_blocked_by_incident(instance_key, container_key) {
+                return (events, Vec::new());
+            }
+            // The declarative (BPMN_TASK) variant activates its collection once
+            // and completes when those elements drain — there is no agent to
+            // re-emit a job for (ADR 0023 v1.1). The agentic (JOB_WORKER) variant
+            // re-emits its job so the agent decides the next turn.
+            let declarative = self
+                .adhoc_def_of(instance_key, &container_element_id)
+                .map(|d| d.impl_type == crate::model::AdHocImplementationType::BpmnTask)
+                .unwrap_or(false);
+            if declarative {
+                return (
+                    events,
+                    vec![Step::CompleteAdHoc {
+                        instance_key,
+                        container_key,
+                        cancel: false,
+                    }],
+                );
+            }
+            // Every tool this turn has drained: re-emit the agent job so the agent
+            // inspects the accumulated results and decides the next turn (activate
+            // more tools, or signal completion).
+            events.push(Event::AdHocIterated {
+                instance_key,
+                container_key,
+            });
+            events.extend(self.adhoc_agent_job_events(
+                instance_key,
+                container_key,
+                container_element_id,
+            ));
+        }
+        (events, Vec::new())
+    }
+
+    /// Continues an ad-hoc "structured sequence" (issue #1154): a completing tool
+    /// that has one or more taken outgoing inner flows is not a leaf of its
+    /// execution path, so instead of completing the path (append `outputElement`,
+    /// re-emit the agent job) this completes the tool + its inner instance,
+    /// projects the tool's output mappings into the container scope so the
+    /// follow-up can read them, drops the tool from the active set WITHOUT
+    /// appending to `outputCollection` (the leaf appends the path's result), and
+    /// activates each follow-up sibling as a fresh tool child of the container.
+    /// The container's `<completionCondition>` is still evaluated on this
+    /// hand-off (via [`Self::adhoc_completion_after_tool`], shared with the leaf
+    /// path): if it triggers completion the sub-process ends now and the
+    /// follow-up sibling(s) are NOT activated. Otherwise the container's agent
+    /// job is NOT re-emitted mid-chain — the just-completed tool is dropped from
+    /// the active set and its follow-up sibling(s) activated in its place, so the
+    /// chain simply keeps draining. The agent job is re-emitted only once the
+    /// whole chain drains to a leaf (a tool with no taken outgoing inner flow).
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn continue_adhoc_inner_flow(
+        &mut self,
+        instance_key: Key,
+        child_eik: Key,
+        tool_element_id: String,
+        container_key: Key,
+        inner_key: Key,
+        targets: Vec<String>,
+        // The tool's output projection, ALREADY evaluated once against the real
+        // completion scope (issue #1159) — carried through from
+        // `complete_adhoc_tool` for a `callActivity` tool whose result was
+        // projected by the bridge (`complete_adhoc_call_activity_tool`). A tool
+        // that chains into a follow-up sibling is not a leaf, but its output
+        // mappings must STILL project single-pass: re-evaluating them here against
+        // the seeded child scope would double-apply chained mappings
+        // (`summary -> summaryCopy` then `summaryCopy -> toolCallResult`), exactly
+        // the divergence the leaf path guards against. `Some` ⇒ use verbatim;
+        // an ordinary tool passes `None` and the mapping is evaluated here.
+        precomputed_output: Option<BTreeMap<String, Value>>,
+    ) -> (Vec<Event>, Vec<Step>) {
+        // Resolve the container's identity and its active count from live state.
+        // The caller already early-returns when this lookup is absent, but resolve
+        // it safely here too: an empty `element_id` fallback would make
+        // `adhoc_tool_io` / the completion condition read IO mappings under the
+        // wrong container id and continue the chain with missing projections, so a
+        // genuinely missing container returns early (no events) instead. `active`
+        // still counts this completing tool (its removal is not yet applied).
+        let (container_element_id, active_now) = match self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+        {
+            Some(a) => (a.element_id.clone(), a.active.len()),
+            None => return (Vec::new(), Vec::new()),
+        };
+        let mut events = vec![
+            Event::ElementCompleting {
+                instance_key,
+                element_instance_key: child_eik,
+                element_id: tool_element_id.clone(),
+            },
+            Event::ElementCompleted {
+                instance_key,
+                element_instance_key: child_eik,
+                element_id: tool_element_id.clone(),
+            },
+        ];
+        // An embedded-subProcess tool's event sub-processes (#1555) disarm as
+        // its scope completes, exactly like the leaf path in
+        // `complete_adhoc_tool`.
+        events.extend(self.disarm_event_subprocess_events(instance_key, child_eik));
+        // Tear down the tool's dedicated inner-instance wrapper (only when its id
+        // resolves — see `adhoc_inner_instance_teardown`).
+        events.extend(self.adhoc_inner_instance_teardown(instance_key, inner_key));
+        events.push(
+            // An intermediate node of a chained path is not a path completion, so
+            // `output` is `None`: nothing is appended to `outputCollection` (the
+            // leaf appends the path's result). This event drops the tool from the
+            // container's active set.
+            Event::AdHocToolCompleted {
+                instance_key,
+                container_key,
+                child_key: child_eik,
+                output: None,
+            },
+        );
+        // Tool output mappings (ADR 0023 seam 4) still project the tool's result
+        // into the container scope so the follow-up can read it — evaluated in the
+        // child's local scope while it is still resident (its `ElementCompleted`
+        // above tears the scope down only when the caller applies these events).
+        // Kept for a completion-condition incident's redrive (#1398).
+        let precomputed_ref = precomputed_output.clone();
+        let output_updates = match precomputed_output {
+            // Call-activity tool bridge (#1159): the output mapping was already
+            // projected ONCE against the child's real produced variables. Use it
+            // verbatim — re-evaluating it here against the seeded child scope would
+            // double-apply chained mappings, so a chained-flow hand-off must
+            // preserve single-pass semantics exactly like the leaf path.
+            Some(updates) => updates,
+            None => {
+                let outputs = self
+                    .adhoc_tool_io(instance_key, &container_element_id, &tool_element_id)
+                    .outputs;
+                if outputs.is_empty() {
+                    BTreeMap::new()
+                } else {
+                    let vars = self.variables_for_element(instance_key, child_eik);
+                    match self.eval_io_mappings_in(&vars, &outputs) {
+                        Ok(updates) => updates,
+                        Err(failure) => {
+                            // A failing tool output mapping halts the tool with an incident
+                            // rather than continuing the chain with a silently-unset output
+                            // (#939); resolution re-drives its completion, re-evaluating the
+                            // chain.
+                            let event = self.io_mapping_incident(
+                                instance_key,
+                                child_eik,
+                                tool_element_id,
+                                failure,
+                                state::IoMappingRedrive::Completion,
+                            );
+                            return (vec![event], Vec::new());
+                        }
+                    }
+                }
+            }
+        };
+        if !output_updates.is_empty() {
+            events.extend(self.propagated_updates(
+                instance_key,
+                container_key,
+                output_updates.clone(),
+                false,
+                &events,
+            ));
+        }
+        // Completion condition (ADR 0023 seam 4) is evaluated after EVERY tool
+        // completes — the mid-chain hand-off is no exception. If the container's
+        // `<completionCondition>` (or a previously latched fulfilment) triggers
+        // completion now, the sub-process is ending: short-circuit and complete it
+        // rather than activating the follow-up sibling(s), which would spawn fresh
+        // tools into a container that is already completing.
+        let others = active_now.saturating_sub(1);
+        match self.adhoc_completion_after_tool(
+            instance_key,
+            container_key,
+            &container_element_id,
+            &output_updates,
+            others,
+        ) {
+            Err(failure) => {
+                return self.adhoc_tool_completion_incident(
+                    instance_key,
+                    child_eik,
+                    tool_element_id,
+                    precomputed_ref.as_ref(),
+                    failure,
+                );
+            }
+            Ok(AdHocPostTool::Complete { cancel }) => {
+                return (
+                    events,
+                    vec![Step::CompleteAdHoc {
+                        instance_key,
+                        container_key,
+                        cancel,
+                    }],
+                );
+            }
+            Ok(AdHocPostTool::Defer { fulfilled_event }) => {
+                if let Some(event) = fulfilled_event {
+                    events.push(*event);
+                }
+                return (events, Vec::new());
+            }
+            Ok(AdHocPostTool::Continue) => {}
+        }
+        // Take each outgoing inner flow and activate its target as a fresh tool
+        // child of the container, continuing the execution path.
+        let mut followups = Vec::new();
+        for target in targets {
+            events.push(Event::SequenceFlowTaken {
+                instance_key,
+                from: tool_element_id.clone(),
+                to: target.clone(),
+            });
+            followups.push(Step::ActivateAdHocTool {
+                instance_key,
+                container_key,
+                element_id: target,
+                variables: BTreeMap::new(),
+            });
+        }
+        (events, followups)
+    }
+
+    /// Parks a COMPLETING ad-hoc tool child on the `EXTRACT_VALUE_ERROR` of
+    /// its container's `outputElement` / `completionCondition` (#1398),
+    /// emitting nothing else: resolution re-drives the tool's completion —
+    /// reusing a call-activity tool's single-pass output projection (#1176),
+    /// else a plain re-completion against its still-resident scope.
+    pub(super) fn adhoc_tool_completion_incident(
+        &mut self,
+        instance_key: Key,
+        child_eik: Key,
+        tool_element_id: String,
+        precomputed_output: Option<&BTreeMap<String, Value>>,
+        failure: expression::Failure,
+    ) -> (Vec<Event>, Vec<Step>) {
+        let redrive = match precomputed_output {
+            Some(precomputed_output) => state::IoMappingRedrive::AdHocToolOutputCollection {
+                precomputed_output: precomputed_output.clone(),
+            },
+            None => state::IoMappingRedrive::Completion,
+        };
+        let event = self.expression_incident(
+            instance_key,
+            child_eik,
+            tool_element_id,
+            failure,
+            Some(redrive),
+        );
+        (vec![event], Vec::new())
+    }
+
+    /// Builds the `JobCreated` event that (re-)emits an ad-hoc container's agent
+    /// job on the container element instance, so the agent worker activates it to
+    /// inspect accumulated tool results and drive the next turn.
+    pub(super) fn adhoc_agent_job_events(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        container_element_id: String,
+    ) -> Vec<Event> {
+        let job_type =
+            match self.adhoc_container_job_type(instance_key, container_key, &container_element_id)
+            {
+                Some(job_type) => job_type,
+                None => return Vec::new(),
+            };
+        let container_vars = self.variables_for_element(instance_key, container_key);
+        let retries_raw = self.retries_of(instance_key, &container_element_id);
+        let props =
+            self.resolve_job_props(&container_vars, &job_type, retries_raw.as_deref(), None);
+        let JobProps {
+            job_type,
+            retries,
+            priority,
+        } = match props {
+            Ok(props) => props,
+            Err(reason) => {
+                // #1390 / #1398: a failed container job-type / retries expression parks the
+                // container on an EXTRACT_VALUE_ERROR incident — no agent job.
+                // The `AdHocAgentJob` redrive re-mints ONLY the agent job on
+                // resolution, preserving the container's collected results and
+                // ad-hoc state (re-running its activation would reset them).
+                return vec![self.expression_incident(
+                    instance_key,
+                    container_key,
+                    container_element_id,
+                    reason,
+                    Some(state::IoMappingRedrive::AdHocAgentJob),
+                )];
+            }
+        };
+        let job_key = self.mint_key();
+        vec![Event::JobCreated {
+            job_key,
+            instance_key,
+            element_instance_key: container_key,
+            element_id: container_element_id,
+            job_type,
+            created_at: self.now,
+            priority,
+            retries,
+            secret_provenance: Vec::new(),
+        }]
+    }
+
+    /// Resolves the agent-job type of an ad-hoc container. A top-level container
+    /// carries it on its executable `ServiceTask` element. A NESTED container
+    /// (agent-of-agents, #631) is pruned from the executable graph, so its
+    /// `taskDefinition` is not readable by element id; it is instead carried on
+    /// the PARENT container's tool catalog as this tool's
+    /// `AdHocToolKind::ServiceTask { job_type }`. Falls back to the catalog when
+    /// the element graph has no entry.
+    pub(super) fn adhoc_container_job_type(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        container_element_id: &str,
+    ) -> Option<String> {
+        if let Some(ElementKind::ServiceTask { job_type, .. }) =
+            self.element_kind(instance_key, container_element_id)
+        {
+            return Some(job_type);
+        }
+        // Nested container: walk the element-instance tree (inner instance →
+        // parent container) and read this tool's job type off the parent catalog.
+        // Ancestors innermost-first: [inner instance, parent container, …].
+        let parent = self
+            .ancestor_element_instances(instance_key, container_key)
+            .get(1)
+            .copied()
+            .unwrap_or(0);
+        let parent_element_id = self.element_id_of_instance(instance_key, parent)?;
+        self.adhoc_def_of(instance_key, &parent_element_id)?
+            .tools
+            .iter()
+            .find(|t| t.element_id == container_element_id)
+            .and_then(|t| match &t.kind {
+                crate::model::AdHocToolKind::ServiceTask { job_type } => Some(job_type.clone()),
+                _ => None,
+            })
+    }
+
+    /// The redrive seed for a failed ad-hoc tool activation
+    /// ([`state::IoMappingRedrive::AdHocToolJobType`]) corrected by the
+    /// operator's post-incident writes — the `SetVariables` written since the
+    /// incident was raised, which Zeebe propagation lands in the nearest scope
+    /// defining each name (the container scope, an ancestor, or the root).
+    /// Without the correction a seed value that IS the failure (`=toolType`
+    /// seeded `toolType = 42` by the agent) shadows the corrected variable
+    /// forever: the retry re-applies the seed and fails again with no scope the
+    /// operator could ever edit.
+    ///
+    /// The retry resolves against the container's CURRENT scope view, with the
+    /// scope chain's binding of a name winning over the frozen seed. The
+    /// activation view resolved a seed name to the seed (it shadowed every
+    /// scope), so any current chain binding of a seed name post-dates the seed
+    /// — it is the operator's correction channel, and it wins. A name the seed
+    /// does not carry is left inherited (never copied into the tool's local
+    /// scope), exactly as the original activation's view resolved it. This mirrors Zeebe, where resolving an
+    /// incident re-evaluates the element against the current variables.
+    pub(super) fn adhoc_tool_redrive_seed(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        seed: BTreeMap<String, Value>,
+    ) -> BTreeMap<String, Value> {
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return seed;
+        };
+        // Collect the scope chain's bindings NEAREST scope first (the same
+        // resolution order the original activation's evaluation view used).
+        let mut chain: Vec<&BTreeMap<String, Value>> = Vec::new();
+        let mut cur = self.variable_scope_of(instance, container_key);
+        loop {
+            let scope_vars = if cur == 0 || cur == instance.key {
+                Some(instance.variables.as_ref())
+            } else {
+                instance.scope_variables.get(&cur)
+            };
+            if let Some(vars) = scope_vars {
+                chain.push(vars);
+            }
+            if cur == 0 || cur == instance.key {
+                break;
+            }
+            // `scope_parents` records `0` for a scope hanging straight off the
+            // root (the root is implicit); any unregistered key also ends the
+            // walk at the root, which the next iteration visits.
+            cur = instance.scope_parents.get(&cur).copied().unwrap_or(0);
+        }
+        // Merge, per name. The retry resolves against the container's CURRENT
+        // scope view overlaid with the frozen seed — except that a seed value
+        // which IS the failure (`=toolType` seeded `toolType = 42`) would
+        // shadow the operator's correction forever, so the overlay inverts that
+        // one precedence: the scope chain's current binding of a name wins over
+        // the seed. The activation view resolved a seed name to the seed (it
+        // shadowed every scope), so any current chain binding of a seed name
+        // post-dates the seed — it is the operator's correction channel, and it
+        // wins. Nearest scope wins when several scopes hold the name.
+        // Only names the seed carries are overridden; names it does not carry
+        // stay INHERITED (not copied into the tool's local scope), otherwise a
+        // persisted local copy would shadow later writes to the enclosing scope
+        // and an `outputElement` would read the stale local value.
+        let mut merged = seed;
+        for (name, value) in merged.iter_mut() {
+            if let Some(current) = chain.iter().find_map(|vars| vars.get(name)) {
+                *value = current.clone();
+            }
+        }
+        merged
+    }
+
+    /// `JobCanceled` for the container's own agent job when it sits `Failed`
+    /// (retries exhausted, a `JobNoRetries` incident parked on the container).
+    /// Emitted before [`Self::resolve_incidents_on`] on a cancel-remaining
+    /// teardown: resolving that incident would otherwise resurrect the failed
+    /// job to `Created` while the container is removed, leaving an orphaned,
+    /// activatable agent job. Only a `Failed` job is touched — a job completing
+    /// in this same step (the agent's own cancel-remaining turn) is not yet
+    /// reduced and must not be double-terminated.
+    pub(super) fn cancel_failed_container_job(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+    ) -> Vec<Event> {
+        let mut failed: Vec<Key> = self
+            .state
+            .jobs
+            .values()
+            .filter(|j| {
+                j.element_instance_key == container_key && j.state == state::JobState::Failed
+            })
+            .map(|j| j.key)
+            .collect();
+        failed.sort_unstable();
+        failed
+            .into_iter()
+            .map(|job_key| Event::JobCanceled {
+                job_key,
+                instance_key,
+                canceled_at: self.now,
+                deadline: None, // stamped centrally in `emit` (#1440)
+            })
+            .collect()
+    }
+
+    /// `true` while an ACTIVE incident parks on this ad-hoc container element
+    /// instance (e.g. a tool whose job-type expression failed before its child
+    /// was created — #1390). Such a tool is outstanding work that never entered
+    /// the container's `active` set, so natural advancement (re-emitting the
+    /// agent job when the active set drains, or completing a declarative
+    /// container) must not proceed while its incident is unresolved: a re-minted
+    /// agent could complete the container out from under the parked retry, and
+    /// completing the container destroys the state the retry needs.
+    pub(super) fn adhoc_container_blocked_by_incident(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+    ) -> bool {
+        self.state
+            .instances
+            .get(&instance_key)
+            .map(|i| {
+                i.incidents.iter().any(|k| {
+                    self.state
+                        .incidents
+                        .get(k)
+                        .map(|inc| {
+                            inc.state == state::IncidentState::Active
+                                && inc.element_instance_key == container_key
+                        })
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Completes an ad-hoc container (ADR 0023 seam 2): when `cancel`, cancels any
+    /// tool children still running; writes the aggregated `outputCollection` into
+    /// the enclosing (flow) scope; drops the container's runtime state; and takes
+    /// the container's outgoing flow so the parent token continues.
+    pub(super) fn complete_adhoc_container(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        cancel: bool,
+    ) -> (Vec<Event>, Vec<Step>) {
+        let (element_id, output_collection, active) = match self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+        {
+            Some(a) => (
+                a.element_id.clone(),
+                a.output_collection.clone(),
+                a.active.iter().copied().collect::<Vec<Key>>(),
+            ),
+            None => return (Vec::new(), Vec::new()),
+        };
+        let scope = self.scope_of(instance_key, container_key);
+
+        // A NATURAL completion must not advance the container while an active
+        // incident parks on it: a tool whose activation failed before its child
+        // was created (#1390, e.g. a bad job-type expression) is outstanding
+        // work that never entered the `active` set, so the set can drain (or an
+        // agent can signal completion) while the failure is unresolved.
+        // Completing here would tear down the container state the incident's
+        // `AdHocToolJobType` redrive needs to retry the tool. Park instead; the
+        // incident's resolution re-drives the container. An explicit `cancel`
+        // (agent `cancelRemainingInstances`, MI cancel-remaining, terminate)
+        // still proceeds — it is the sanctioned way out of a parked container.
+        if !cancel && self.adhoc_container_blocked_by_incident(instance_key, container_key) {
+            return (Vec::new(), Vec::new());
+        }
+
+        // A MISSING `outputCollection` binding (a migration renamed the
+        // collection while the accumulated list stays under its source name,
+        // #1630 review) must not complete: substituting `[]` would silently
+        // discard every collected output. Defer — before any teardown or
+        // propagation — with a recoverable incident on the container whose
+        // resolution re-drives this completion (same `cancel` flag) once the
+        // operator has repaired the binding. Mirrors the per-tool append guard
+        // in `complete_adhoc_tool`.
+        if let Some(name) = &output_collection {
+            let bound = self
+                .state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| i.scope_variables.get(&container_key))
+                .is_some_and(|m| m.contains_key(name));
+            if !bound {
+                let incident_key = self.mint_key();
+                return (
+                    vec![Event::IncidentRaised {
+                        incident_key,
+                        instance_key,
+                        element_instance_key: container_key,
+                        element_id: element_id.clone(),
+                        kind: state::IncidentKind::ExpressionEvaluation,
+                        redrive: Some(state::IoMappingRedrive::AdHocContainerCompletion { cancel }),
+                        reason: format!(
+                            "the output collection '{name}' of ad-hoc sub-process \
+                             '{element_id}' is not defined: expected an array"
+                        ),
+                        job_key: None,
+                        created_at: self.now,
+                    }],
+                    Vec::new(),
+                );
+            }
+        }
+
+        // A JOB_WORKER ad-hoc container that is a MULTI-INSTANCE child (its token
+        // parks in an MI body whose loop element is this container): its
+        // completion must feed the loop's output collection / completion condition
+        // and advance the loop, NOT take the activity's outgoing flow. This path
+        // is reached directly when the container's agent turn completes, bypassing
+        // the MI-child detection in `complete`, so without this route a
+        // normally-completing MI ad-hoc loop leaves the container's key in the
+        // body's `active` set and hangs forever (#1170). The container's own
+        // `outputCollection` variable (seeded on activation, appended per tool)
+        // lives in the container/child scope, so `complete_mi_child` reads it via
+        // the child scope view for the MI `output_element`.
+        let is_mi_child = scope != 0
+            && self
+                .state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| i.multi_instances.get(&scope))
+                .map(|mi| mi.element_id == element_id)
+                .unwrap_or(false);
+        if is_mi_child {
+            let mut events = Vec::new();
+            // A `cancel`-remaining-instances completion still tears the container's
+            // own live tools down (each hangs off a dedicated inner instance)
+            // before the child completes; a natural completion has none active.
+            if cancel {
+                let teardown_idx = (!active.is_empty()).then(|| self.teardown_index(instance_key));
+                for child in &active {
+                    events.extend(self.cancel_adhoc_active_child(
+                        instance_key,
+                        container_key,
+                        *child,
+                        teardown_idx.as_ref(),
+                    ));
+                }
+                // Resolve any incident parked on the CONTAINER itself (a failed
+                // pre-creation tool activation, #1390) before its state is torn
+                // down: the sweep above only covers CREATED children, and
+                // `AdHocCompleted` touches no incident state, so the incident
+                // would otherwise stay active against the removed container —
+                // a later external resolve would re-drive a retry whose state
+                // is gone. No-op when the container carries no incident.
+                events.extend(self.cancel_failed_container_job(instance_key, container_key));
+                events.extend(self.resolve_incidents_on(instance_key, container_key));
+            }
+            // Drop the container's ad-hoc runtime record; its `outputCollection`
+            // stays resident in the child scope for the MI `output_element` below.
+            events.push(Event::AdHocCompleted {
+                instance_key,
+                container_key,
+                cancelled: cancel,
+            });
+            let (mi_events, mi_followups) =
+                self.complete_mi_child(instance_key, container_key, element_id, scope, None);
+            events.extend(mi_events);
+            return (events, mi_followups);
+        }
+
+        // Detect up front whether this container is itself an active tool of a
+        // PARENT ad-hoc container (nested agent-of-agents, #631). Detected exactly
+        // like the tool-completion routing in `complete`: walk the
+        // element-instance tree (inner instance → parent container) and confirm
+        // the parent still lists this container active. `scope` is this
+        // container's inner-instance wrapper, so it doubles as `inner_key`.
+        let inner_key = scope;
+        let parent_container = if inner_key != 0 {
+            self.scope_of(instance_key, inner_key)
+        } else {
+            0
+        };
+        let is_nested_tool = parent_container != 0
+            && self
+                .state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| i.adhoc_instances.get(&parent_container))
+                .map(|a| a.active.contains(&container_key))
+                .unwrap_or(false);
+
+        let mut events = Vec::new();
+        // Cancel any tools still running (a cancel-remaining-instances request).
+        // Each active tool child hangs off a dedicated inner instance, so tearing
+        // the child down also tears down its inner instance — otherwise the
+        // read-model element-instance tree would leak an orphaned inner instance.
+        // A nested ad-hoc container tool (#631) is torn down recursively (its own
+        // descendants + agent job + ad-hoc state), which `cancel_adhoc_active_child`
+        // handles — cancelling it as a leaf would orphan its internals.
+        if cancel {
+            let teardown_idx = (!active.is_empty()).then(|| self.teardown_index(instance_key));
+            for child in &active {
+                events.extend(self.cancel_adhoc_active_child(
+                    instance_key,
+                    container_key,
+                    *child,
+                    teardown_idx.as_ref(),
+                ));
+            }
+            // Resolve any incident parked on the CONTAINER itself (a failed
+            // pre-creation tool activation, #1390) before its state is torn
+            // down: the sweep above only covers CREATED children, and
+            // `AdHocCompleted` touches no incident state, so the incident would
+            // otherwise stay active against the removed container — a later
+            // external resolve would re-drive a retry whose state is gone.
+            // No-op when the container carries no incident.
+            events.extend(self.cancel_failed_container_job(instance_key, container_key));
+            events.extend(self.resolve_incidents_on(instance_key, container_key));
+        }
+        // The output collection propagates OUT of the container to its enclosing
+        // (flow) scope — for a top-level container that is the root, collapsing to
+        // the flat `VariablesUpdated`. Its value is read from the container-scope
+        // variable directly (the single source of truth, seeded on activation and
+        // appended to as each tool completed), and propagated AS-IS: with the
+        // retry-on-resolve type guard in `complete_adhoc_tool`, a non-array here
+        // can only be a value the guard deliberately preserved, so coercing it to
+        // `[]` would silently corrupt it. A never-seeded collection defaults to an
+        // empty array.
+        //
+        // A NESTED container (agent-of-agents, #631) is the exception: its result
+        // must cross the nesting boundary ONLY via the parent's tool-completion
+        // path below (projected through the PARENT's `outputElement`). Propagating
+        // its own `outputCollection` (e.g. `subResults`) into the enclosing parent
+        // scope here would both leak the nested container's internal collection
+        // into the parent's variables and apply that update even when the boundary
+        // crossing is later DEFERRED (incident) by `complete_adhoc_tool`. So skip
+        // this propagation entirely when nested.
+        let collection_map = output_collection.map(|name| {
+            let value = self
+                .state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| i.scope_variables.get(&container_key))
+                .and_then(|m| m.get(&name))
+                .cloned()
+                .unwrap_or_else(|| Value::List(Vec::new()));
+            BTreeMap::from([(name, value)])
+        });
+        if let Some(map) = &collection_map {
+            if !is_nested_tool {
+                events.extend(self.propagated_updates(
+                    instance_key,
+                    scope,
+                    map.clone(),
+                    false,
+                    &events,
+                ));
+            }
+        }
+
+        // Nested ad-hoc container completing (agent-of-agents, #631): this
+        // container is itself an active tool of a parent ad-hoc container. Rather
+        // than take a (pruned, non-existent) outgoing flow, its completion crosses
+        // the nesting boundary through the parent's `complete_adhoc_tool` — the
+        // same path an ordinary tool completion takes — which projects this
+        // container's result via the PARENT's `outputElement`, drops it from the
+        // parent's active set (tearing down its wrapping inner instance), and
+        // re-emits the parent's agent job once the parent's tools drain. The
+        // `is_nested_tool` detection was computed up front (above), so its own
+        // `outputCollection` was already withheld from the enclosing scope. The
+        // end-listener gate below is intentionally skipped for a nested container
+        // — its completion is a tool completion, not a token-flow container
+        // completion.
+        if is_nested_tool {
+            let (tool_events, tool_followups) = self.complete_adhoc_tool(
+                instance_key,
+                container_key,
+                element_id.clone(),
+                parent_container,
+                inner_key,
+                None,
+            );
+            // `complete_adhoc_tool` DEFERS (raising an incident, no
+            // `AdHocToolCompleted`) if the parent's outputCollection is
+            // mis-typed; in that case leave this container's runtime state intact
+            // so resolving the incident re-drives the completion — mirroring the
+            // tool-level retry-on-resolve. Only tear the nested container's
+            // ad-hoc state down once the boundary crossing actually completed.
+            let completed = tool_events
+                .iter()
+                .any(|e| matches!(e, Event::AdHocToolCompleted { .. }));
+            events.extend(tool_events);
+            if completed {
+                events.push(Event::AdHocCompleted {
+                    instance_key,
+                    container_key,
+                    cancelled: cancel,
+                });
+            }
+            return (events, tool_followups);
+        }
+
+        events.push(Event::ElementCompleting {
+            instance_key,
+            element_instance_key: container_key,
+            element_id: element_id.clone(),
+        });
+
+        // End-listener gate (ADR 0037): fires the container's `end` listeners at
+        // the container boundary once its tools have drained.
+        // `finalize_adhoc_container` emits the parked `ElementCompleted` +
+        // `AdHocCompleted` + outgoing flows. Only the natural completion is gated;
+        // a cancel-remaining-instances completion (`cancel`) stays inline — its
+        // `cancelled` flag cannot be re-derived at drain time, and running end
+        // listeners on an aborted container is not meaningful.
+        if !cancel
+            && !self
+                .listeners_of(
+                    instance_key,
+                    &element_id,
+                    crate::model::ListenerEventType::End,
+                )
+                .is_empty()
+        {
+            let mut listener_vars =
+                (*self.variables_for_element(instance_key, container_key)).clone();
+            if let Some(map) = &collection_map {
+                listener_vars.extend(map.clone());
+            }
+            if let Some(job) = self.begin_end_listener_chain(
+                instance_key,
+                container_key,
+                &element_id,
+                scope,
+                &listener_vars,
+            ) {
+                // Disarm any boundary events so none can fire during the
+                // COMPLETING window the end chain opens (defensive/symmetric with
+                // the sub-process path; a no-op when the container carries none).
+                events.extend(self.cancel_boundary_timers_on(container_key));
+                events.extend(self.cancel_boundary_message_subscriptions_on(container_key));
+                events.extend(self.cancel_boundary_signal_subscriptions_on(container_key));
+                events.extend(self.cancel_boundary_conditional_subscriptions_on(container_key));
+                events.push(job);
+                return (events, Vec::new());
+            }
+        }
+
+        events.push(Event::ElementCompleted {
+            instance_key,
+            element_instance_key: container_key,
+            element_id: element_id.clone(),
+        });
+        events.push(Event::AdHocCompleted {
+            instance_key,
+            container_key,
+            cancelled: cancel,
+        });
+        let mut followups = Vec::new();
+        for (taken, step) in self.take_all_flows(instance_key, &element_id, scope) {
+            events.extend(taken);
+            followups.push(step);
+        }
+        (events, followups)
+    }
+
+    /// Deferred completion of an ad-hoc sub-process container whose `end`
+    /// execution-listener chain has drained (ADR 0037). Its output collection
+    /// already propagated when the container parked; this emits the parked
+    /// `ElementCompleted` + `AdHocCompleted` and takes the outgoing flow.
+    pub(super) fn finalize_adhoc_container(
+        &mut self,
+        instance_key: Key,
+        container_key: Key,
+        cancelled: bool,
+    ) -> (Vec<Event>, Vec<Step>) {
+        let element_id = match self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+        {
+            Some(a) => a.element_id.clone(),
+            None => return (Vec::new(), Vec::new()),
+        };
+        let scope = self.scope_of(instance_key, container_key);
+        let mut events = vec![
+            Event::ElementCompleted {
+                instance_key,
+                element_instance_key: container_key,
+                element_id: element_id.clone(),
+            },
+            Event::AdHocCompleted {
+                instance_key,
+                container_key,
+                cancelled,
+            },
+        ];
+        let mut followups = Vec::new();
+        for (taken, step) in self.take_all_flows(instance_key, &element_id, scope) {
+            events.extend(taken);
+            followups.push(step);
+        }
+        (events, followups)
+    }
+
+    /// Re-attempts the child-process spawn for a `callActivity` ad-hoc tool
+    /// (issue #1159) whose first spawn parked a recoverable incident (bad
+    /// `=calledElement` expression, unknown callee, or depth overflow). The tool
+    /// child element instance is still ACTIVATED in the container's active set and
+    /// its local scope already carries the agent seed + the tool's applied input
+    /// mappings from the first pass, so this re-derives the callee id and
+    /// `propagateAllParentVariables` from the container catalog and re-runs the
+    /// shared spawn. Creating the child on success routes its completion back
+    /// through `complete_adhoc_call_activity_tool` exactly as a first-pass spawn
+    /// would.
+    ///
+    /// `preserved_seed` (#1176) is the tool's single-pass input projection
+    /// captured on the failed first spawn: the tool child's local scope already
+    /// carries the first pass's applied input targets, so re-projecting the
+    /// (single-pass, possibly chained) input mappings here would read a mutated
+    /// view and silently alter them (`x -> y`, `y -> z`: the retry would resolve
+    /// `z` non-null). It seeds the child by Zeebe parity
+    /// (`CallActivityProcessor.finalizeActivation`): under
+    /// `propagateAllParentVariables=true` the preserved projection is overlaid
+    /// onto a FRESHLY re-read all-parent view (Zeebe's
+    /// `copyAllVariablesToProcessInstance` re-reads the call activity's current
+    /// scope on redrive), so container variables that became visible after the
+    /// incident still propagate into the child; with it off, only the preserved
+    /// projection crosses (`copyLocalVariablesToProcessInstance`). The activating
+    /// `view` is re-read fresh regardless so the `=calledElement` expression
+    /// re-evaluates against the operator's fix. `preserved_seed` is `None` only
+    /// for a legacy incident predating #1176 (a plain `CallActivitySpawn` redrive
+    /// on an ad-hoc tool), which re-projects the input mappings instead.
+    pub(super) fn respawn_adhoc_call_activity_tool(
+        &mut self,
+        instance_key: Key,
+        child_eik: Key,
+        container_key: Key,
+        element_id: String,
+        preserved_seed: Option<BTreeMap<String, Value>>,
+    ) -> (Vec<Event>, Vec<Step>) {
+        let container_element_id = match self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+        {
+            Some(a) => a.element_id.clone(),
+            None => return (Vec::new(), Vec::new()),
+        };
+        let (process_id, propagate_all_parent) = match self
+            .adhoc_def_of(instance_key, &container_element_id)
+            .and_then(|def| {
+                def.tools
+                    .iter()
+                    .find(|t| t.element_id == element_id)
+                    .map(|t| t.kind.clone())
+            }) {
+            Some(crate::model::AdHocToolKind::CallActivity {
+                process_id: Some(process_id),
+                propagate_all_parent_variables,
+                ..
+            }) => (process_id, propagate_all_parent_variables),
+            // An unbound call-activity tool (`process_id: None`) never spawns (it
+            // passes straight through on activation), so no spawn incident can
+            // exist to re-drive here — return a no-op rather than re-attempting a
+            // spawn with an empty callee.
+            _ => return (Vec::new(), Vec::new()),
+        };
+        // Re-read the activating view fresh so the `=calledElement` expression
+        // re-evaluates against the operator's fix. The child *seed* does NOT come
+        // from re-projecting inputs against this (already-mutated) view — see
+        // `preserved_seed` below.
+        let view = (*self.variables_for_element(instance_key, child_eik)).clone();
+        // The single-pass input-mapping projection: preserved verbatim from the
+        // failed first spawn (#1176) so a chained input mapping is not re-applied
+        // against the already-mutated child scope. For a legacy pre-#1176 incident
+        // (plain `CallActivitySpawn` redrive on an ad-hoc tool) it is re-projected
+        // — idempotent for non-chained inputs; the preservation path is what fixes
+        // the chained case.
+        let projection = match preserved_seed {
+            Some(seed) => seed,
+            None => match self.adhoc_tool_input_updates(
+                instance_key,
+                &container_element_id,
+                &element_id,
+                &view,
+            ) {
+                Ok(updates) => updates,
+                Err(failure) => {
+                    let event = self.io_mapping_incident(
+                        instance_key,
+                        child_eik,
+                        element_id,
+                        failure,
+                        state::IoMappingRedrive::CallActivitySpawn,
+                    );
+                    return (vec![event], Vec::new());
+                }
+            },
+        };
+        // Zeebe parity (`CallActivityProcessor.finalizeActivation`): when the spawn
+        // incident resolves, `copyAllVariablesToProcessInstance` re-reads the call
+        // activity's CURRENT scope, so `propagateAllParentVariables=true` seeds the
+        // child from a FRESH all-parent view with the preserved input projection
+        // layered on top (child-local wins) — picking up container variables that
+        // became visible after the incident. With it off, only the preserved input
+        // projection crosses (`copyLocalVariablesToProcessInstance`).
+        let child_seed = if propagate_all_parent {
+            let mut merged = view.clone();
+            merged.extend(projection.clone());
+            merged
+        } else {
+            projection.clone()
+        };
+        self.spawn_call_activity_instance(
+            instance_key,
+            child_eik,
+            &element_id,
+            &process_id,
+            &view,
+            child_seed,
+            Some(projection),
+        )
+    }
+
+    /// Resolves the ad-hoc container (and the tool's inner-instance wrapper) that
+    /// owns `element_instance_key` when it is an ad-hoc tool child, or `None`
+    /// otherwise (issue #1159). An ad-hoc tool child hangs off an
+    /// `AD_HOC_SUB_PROCESS_INNER_INSTANCE` whose own scope is the container that
+    /// still lists the tool child in its `active` set — the exact scope-chain
+    /// check `complete` uses to route a completing tool child to
+    /// `complete_adhoc_tool`. Used by `complete_call_activity` to recognise a
+    /// call-activity tool whose spawned child has just finished.
+    pub(super) fn adhoc_tool_container_of(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+    ) -> Option<(Key, Key)> {
+        let inner_key = self.scope_of(instance_key, element_instance_key);
+        if inner_key == 0 {
+            return None;
+        }
+        let container_key = self.scope_of(instance_key, inner_key);
+        if container_key == 0 {
+            return None;
+        }
+        let is_tool = self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+            .map(|a| a.active.contains(&element_instance_key))
+            .unwrap_or(false);
+        is_tool.then_some((container_key, inner_key))
+    }
+
+    /// Completes a `callActivity` ad-hoc tool (issue #1159) once its spawned
+    /// child process instance finished. Unlike a service-task tool — whose result
+    /// variables are written into the tool child's own scope by the agent's job
+    /// completion — a call-activity tool's results live in a *separate* child
+    /// instance and cross back through the tool's output mapping (and, with
+    /// `propagateAllChildVariables`, the whole child scope). This bridges the
+    /// gap: it evaluates the tool's `zeebe:output` mappings against what the child
+    /// actually produced (`child_variables`) and writes both those projected
+    /// results and — when propagation is on — the raw child variables into the
+    /// tool child's LOCAL scope, then hands off to the shared
+    /// `complete_adhoc_tool` leaf path (via `Step::Complete`). That way the
+    /// container's `outputElement` sees the real projected result before it is
+    /// collected, and the tool's output mapping projects into the container scope
+    /// exactly as for any other tool — no more all-null manufactured answer. The
+    /// tool child's local scope is torn down on completion, so the raw child
+    /// variables never leak past the intended projections when propagation is
+    /// off.
+    pub(super) fn complete_adhoc_call_activity_tool(
+        &mut self,
+        instance_key: Key,
+        child_eik: Key,
+        element_id: String,
+        container_key: Key,
+        inner_key: Key,
+        child_variables: BTreeMap<String, Value>,
+    ) -> (Vec<Event>, Vec<Step>) {
+        let container_element_id = match self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| i.adhoc_instances.get(&container_key))
+        {
+            Some(a) => a.element_id.clone(),
+            None => return (Vec::new(), Vec::new()),
+        };
+        // Honour `propagateAllChildVariables` (Zeebe default `true`) as declared
+        // on the tool's catalog entry.
+        let propagate_all_child = self
+            .adhoc_def_of(instance_key, &container_element_id)
+            .and_then(|def| {
+                def.tools
+                    .iter()
+                    .find(|t| t.element_id == element_id)
+                    .map(|t| match &t.kind {
+                        crate::model::AdHocToolKind::CallActivity {
+                            propagate_all_child_variables,
+                            ..
+                        } => *propagate_all_child_variables,
+                        _ => true,
+                    })
+            })
+            .unwrap_or(true);
+        // Project the tool's output mapping against the child's produced
+        // variables (NOT the tool child's scope, which the child never wrote) —
+        // the fix for the all-null result. A failing mapping halts the tool with
+        // an incident, mirroring `complete_adhoc_tool`; resolution re-drives the
+        // completion (the child that produced these variables is already gone, so
+        // they are captured on the incident's redrive).
+        let outputs = self
+            .adhoc_tool_io(instance_key, &container_element_id, &element_id)
+            .outputs;
+        let output_updates = if outputs.is_empty() {
+            BTreeMap::new()
+        } else {
+            match self.eval_io_mappings_in(
+                &self.call_activity_output_context(instance_key, child_eik, &child_variables),
+                &outputs,
+            ) {
+                Ok(updates) => updates,
+                Err(failure) => {
+                    // Preserve the child's produced variables on the incident's
+                    // redrive (issue #1159): the child process instance that
+                    // produced them has already completed and is gone by
+                    // resolution time, so a generic `Completion` redrive (which
+                    // re-drives `Step::Complete` into `complete_adhoc_tool`
+                    // against the pre-child tool scope) could never re-project
+                    // them. `CallActivityCompletion` re-drives
+                    // `Step::CompleteCallActivity`, which re-enters
+                    // `complete_call_activity` → this same bridge with the
+                    // captured `child_variables`, so the now-fixed output mapping
+                    // re-projects the real result.
+                    let event = self.io_mapping_incident(
+                        instance_key,
+                        child_eik,
+                        element_id,
+                        failure,
+                        state::IoMappingRedrive::CallActivityCompletion {
+                            child_variables: child_variables.clone(),
+                        },
+                    );
+                    return (vec![event], Vec::new());
+                }
+            }
+        };
+        // Seed the tool child's LOCAL scope with the raw child variables AND the
+        // projected output. The shared leaf path (`complete_adhoc_tool`) evaluates
+        // the container's `outputElement` against this scope, so it must resolve
+        // the output target (e.g. `outputElement="=toolCallResult"`) and every
+        // field it references (e.g. `status`/`summary`). This scope is torn down
+        // when the tool child completes, so the raw child variables never leak
+        // past the intended projections regardless of `propagateAllChildVariables`.
+        let mut seed = child_variables.clone();
+        seed.extend(output_updates.clone());
+        let mut events = Vec::new();
+        // #2118: mark the retained release as in progress before the seed, so
+        // a journal cut past this point fails closed (see
+        // `Event::CallReleaseStarted`).
+        if self
+            .state
+            .pending_call_releases
+            .get(&child_eik)
+            .is_some_and(|r| r.parent_instance_key == instance_key)
+        {
+            events.push(Event::CallReleaseStarted {
+                instance_key,
+                call_element_instance_key: child_eik,
+            });
+        }
+        if !seed.is_empty() {
+            events.push(Event::ScopedVariablesUpdated {
+                instance_key,
+                scope_key: child_eik,
+                variables: seed,
+            });
+        }
+        // `propagateAllChildVariables` (Zeebe default `true`): when on, merge the
+        // child's raw variables into the CONTAINER scope — the tool's parent —
+        // mirroring the sequence-flow call-activity path. The leaf projects the
+        // tool's output mapping into the container AFTER this, so an explicit
+        // output mapping still overrides a propagated value. When off, only the
+        // output mapping crosses back.
+        if propagate_all_child && !child_variables.is_empty() {
+            events.extend(self.propagated_updates(
+                instance_key,
+                container_key,
+                child_variables,
+                false,
+                &events,
+            ));
+        }
+        // Hand off to the shared ad-hoc tool completion leaf path, passing the
+        // output projection computed ABOVE so it is applied verbatim rather than
+        // re-evaluated against the seeded scope (avoiding the double-projection of
+        // chained mappings — issue #1159). The seed events above are applied
+        // before this step runs, so the leaf's `outputElement` evaluation sees the
+        // real result.
+        let followups = vec![Step::CompleteAdHocCallActivityTool {
+            instance_key,
+            element_instance_key: child_eik,
+            element_id,
+            container_key,
+            inner_key,
+            output_updates,
+        }];
+        (events, followups)
+    }
+}
