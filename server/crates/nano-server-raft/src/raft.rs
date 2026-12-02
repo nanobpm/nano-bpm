@@ -5267,20 +5267,29 @@ impl RaftPartition {
         // member as compacted (fail-open). The metrics watch is only populated
         // once the core has loaded its log state; a round-trip through the core
         // (which flushes metrics at the top of every loop, after startup)
-        // guarantees `last_log_index` below reflects the persisted log.
-        self.raft
-            .with_raft_state(|_| ())
+        // guarantees the committed index read below reflects the persisted log.
+        //
+        // The target is the COMMITTED index, not `last_log_index`: a durable
+        // multi-voter log can retain an uncommitted suffix that startup replay
+        // never applies, and with this member's outbound RPCs held it cannot
+        // commit, so waiting for `last_log_index` would time out and retire the
+        // owner on every boot. Entries past the snapshot are applied on top of
+        // it, so a replica that installs the snapshot never replays the legacy
+        // prefix that lacked deployments.
+        let committed = self
+            .raft
+            .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0))
             .await
             .map_err(|e| format!("read raft state: {e}"))?;
         let mut applied = self.compaction_indices().0;
         loop {
-            let last_log = self.raft.metrics().borrow().last_log_index.unwrap_or(0);
-            if applied >= last_log {
+            if applied >= committed {
                 break;
             }
             if std::time::Instant::now() >= deadline {
                 return Err(format!(
-                    "applied index {applied} did not reach the last log index {last_log} in time"
+                    "applied index {applied} did not reach the committed index {committed} in \
+                     time"
                 ));
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -7201,6 +7210,93 @@ mod tests {
                 .purged
                 .is_some_and(|p| p.index >= last_log),
             "the legacy log is purged, so no replica can replay it"
+        );
+        rebooted.raft.shutdown().await.ok();
+        let _ = std::fs::remove_dir_all(&raft_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn compact_to_applied_on_a_rebooted_member_with_an_uncommitted_suffix_succeeds() {
+        // #2241: a multi-voter durable log can retain an uncommitted suffix
+        // that startup replay never applies. Compaction must target the
+        // committed index, not the last log index, or the held legacy owner
+        // times out and is retired on every boot.
+        let raft_dir = unique_log_dir("2241-uncommitted-suffix-raft");
+        let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
+        let first = RaftPartition::bootstrap_member(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport.clone(),
+            Some(raft_dir.clone()),
+            false,
+        )
+        .await
+        .expect("boot");
+        let mut members = BTreeMap::new();
+        members.insert(0, BasicNode::new("local-0"));
+        first.initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || first.raft.metrics().borrow().current_leader
+                == Some(0))
+            .await,
+            "leader elected"
+        );
+        first
+            .propose(deploy_command(), 1_000)
+            .await
+            .expect("deploy");
+        // Add an unreachable voter: the joint-config entry is appended but can
+        // never commit (node 1 never acks), leaving an uncommitted suffix.
+        first
+            .raft
+            .add_learner(1, BasicNode::new("local-1"), false)
+            .await
+            .expect("add learner");
+        let raft = first.raft.clone();
+        let change = tokio::spawn(async move {
+            let voters: std::collections::BTreeSet<u64> = [0, 1].into_iter().collect();
+            raft.change_membership(voters, false).await
+        });
+        let committed_before = first
+            .raft
+            .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0))
+            .await
+            .expect("state");
+        assert!(
+            wait_until(3_000, || first
+                .raft
+                .metrics()
+                .borrow()
+                .last_log_index
+                .unwrap_or(0)
+                > committed_before)
+            .await,
+            "an uncommitted suffix exists"
+        );
+        let last_log = first.raft.metrics().borrow().last_log_index.unwrap_or(0);
+        change.abort();
+        first.raft.shutdown().await.ok();
+        drop(first);
+
+        let rebooted = RaftPartition::bootstrap_member(
+            0,
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            transport,
+            Some(raft_dir.clone()),
+            false,
+        )
+        .await
+        .expect("reboot");
+        let compacted = rebooted
+            .compact_to_applied(5_000)
+            .await
+            .expect("compaction must not wait for the uncommitted suffix");
+        assert!(
+            compacted >= committed_before && compacted < last_log,
+            "compacted through the committed prefix only: {compacted} (committed \
+             {committed_before}, last log {last_log})"
         );
         rebooted.raft.shutdown().await.ok();
         let _ = std::fs::remove_dir_all(&raft_dir);

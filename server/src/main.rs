@@ -21558,8 +21558,11 @@ impl ServerImpl {
             let mut p0_owner_legacy = false;
             // #2241: set only when partition 0 was hosted through the repair
             // (moved aside, already marked/fresh, or an owner's legacy log
-            // compacted) — the deploy-through-Raft-log marker is stamped iff set.
-            let mut p0_repaired = false;
+            // compacted). Holds the DURABLE dir that repair selected and the
+            // member was hosted from: the deploy-through-Raft-log marker is
+            // stamped on exactly that dir, never on a dir the member did not
+            // use (a volatile `Host(None)` leaves an old dir untouched).
+            let mut p0_repaired_dir: Option<PathBuf> = None;
             for p in topology.replica_partitions() {
                 // Phase E hand-off (NANOBPMN_RECLAIM_HANDOFF): defer hosting a
                 // partition this node OWNS until AFTER the incumbent probe below.
@@ -21628,7 +21631,7 @@ impl ServerImpl {
                 let log_dir = if p == 0 {
                     match repair_legacy_partition0_log_dir(log_dir, topology.is_local(0)) {
                         P0Hosting::Host(dir) => {
-                            p0_repaired = true;
+                            p0_repaired_dir = dir.clone();
                             dir
                         }
                         P0Hosting::OwnerLegacy(dir) => {
@@ -21657,11 +21660,11 @@ impl ServerImpl {
                         topology.node_id as u64,
                         engine,
                         transport.clone(),
-                        dir,
+                        dir.clone(),
                         evict_terminal,
                     )
                     .await
-                    .inspect(|_| p0_repaired = true)
+                    .inspect(|_| p0_repaired_dir = Some(dir))
                 } else {
                     crate::raft::RaftPartition::bootstrap_member(
                         topology.node_id as u64,
@@ -21775,20 +21778,20 @@ impl ServerImpl {
                                 p,
                                 engine,
                                 transport.clone(),
-                                dir,
+                                dir.clone(),
                                 false,
                             )
                             .await
-                            .inspect(|_| p0_repaired = true),
+                            .inspect(|_| p0_repaired_dir = dir),
                             P0Hosting::OwnerLegacy(dir) => host_legacy_partition0_owner(
                                 me,
                                 engine,
                                 transport.clone(),
-                                dir,
+                                dir.clone(),
                                 false,
                             )
                             .await
-                            .inspect(|_| p0_repaired = true),
+                            .inspect(|_| p0_repaired_dir = Some(dir)),
                             P0Hosting::Fenced => continue,
                         }
                     } else {
@@ -21836,10 +21839,9 @@ impl ServerImpl {
             // #2241: partition 0's member now folds every deployment from the
             // Raft log — stamp its durable dir so a later boot never takes it
             // for pre-#2229 legacy state.
-            if p0_repaired
+            if let Some(dir) = p0_repaired_dir.as_deref()
                 && server.raft_registry().get(0).is_some()
-                && let Some(dir) = raft_log_dir_for(0)
-                && let Err(e) = write_deploy_raft_log_marker(&dir)
+                && let Err(e) = write_deploy_raft_log_marker(dir)
             {
                 tracing::warn!(
                     "raft: could not stamp partition 0's deploy-through-Raft-log marker next \
