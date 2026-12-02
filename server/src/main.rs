@@ -32215,6 +32215,19 @@ struct RaftProgressRow {
     partition: u64,
     last_applied: u64,
     last_log: u64,
+    /// Highest index replicated on a voter majority, reported only by the
+    /// partition's leader (`None` on followers). Committed entries are never
+    /// truncated, so this is a safe post-load catch-up target, unlike the
+    /// longest `last_log`, whose uncommitted suffix a new leader may discard.
+    committed: Option<u64>,
+}
+
+/// Highest log index held by a majority of `matched` (one entry per voter):
+/// the `len/2`-th largest. Pure and total; `None` for an empty voter set.
+fn quorum_matched_index(matched: &[u64]) -> Option<u64> {
+    let mut v = matched.to_vec();
+    v.sort_unstable_by(|a, b| b.cmp(a));
+    v.get(v.len() / 2).copied()
 }
 
 /// Collects [`RaftProgressRow`]s for every Raft partition replica hosted on
@@ -32233,6 +32246,20 @@ fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
             partition: p,
             last_applied: m.last_applied.map(|l| l.index).unwrap_or(0),
             last_log: m.last_log_index.unwrap_or(0),
+            committed: m.replication.as_ref().and_then(|repl| {
+                let matched: Vec<u64> = m
+                    .membership_config
+                    .membership()
+                    .voter_ids()
+                    .map(|id| {
+                        repl.get(&id)
+                            .and_then(|l| l.as_ref())
+                            .map(|l| l.index)
+                            .unwrap_or(0)
+                    })
+                    .collect();
+                quorum_matched_index(&matched)
+            }),
         });
     }
     rows
@@ -32269,6 +32296,23 @@ fn render_raft_progress(rows: &[RaftProgressRow]) -> String {
             "nanobpm_raft_last_log_index{{partition=\"{}\"}} {}",
             r.partition, r.last_log
         );
+    }
+    if rows.iter().any(|r| r.committed.is_some()) {
+        out.push_str(
+            "# HELP nanobpm_raft_committed_index Highest Raft log index replicated on a \
+             voter majority, per partition, reported by the partition leader only \
+             (computed on scrape).\n\
+             # TYPE nanobpm_raft_committed_index gauge\n",
+        );
+        for r in rows {
+            if let Some(c) = r.committed {
+                let _ = writeln!(
+                    out,
+                    "nanobpm_raft_committed_index{{partition=\"{}\"}} {}",
+                    r.partition, c
+                );
+            }
+        }
     }
     out
 }
@@ -68613,6 +68657,17 @@ mod call_activity_hierarchy_read_model_tests {
         );
     }
 
+    /// The committed-index kernel picks the majority-replicated index (#2296).
+    #[test]
+    fn quorum_matched_index_is_majority_replicated() {
+        assert_eq!(quorum_matched_index(&[]), None);
+        assert_eq!(quorum_matched_index(&[5]), Some(5));
+        // RF3: the 2nd largest; a lone leader suffix (120) is not committed.
+        assert_eq!(quorum_matched_index(&[120, 100, 90]), Some(100));
+        assert_eq!(quorum_matched_index(&[90, 120, 100]), Some(100));
+        assert_eq!(quorum_matched_index(&[7, 7, 3, 3, 3]), Some(3));
+    }
+
     /// The per-replica Raft progress gauges (#2296) render one labelled series
     /// per partition for applied and last-log index, and nothing without Raft.
     #[test]
@@ -68623,13 +68678,25 @@ mod call_activity_hierarchy_read_model_tests {
                 partition: 0,
                 last_applied: 7,
                 last_log: 9,
+                committed: Some(8),
             },
             RaftProgressRow {
                 partition: 11,
                 last_applied: 0,
                 last_log: 0,
+                committed: None,
             },
         ]);
+        assert!(body.contains("# TYPE nanobpm_raft_committed_index gauge\n"));
+        assert!(body.contains("nanobpm_raft_committed_index{partition=\"0\"} 8\n"));
+        assert!(!body.contains("nanobpm_raft_committed_index{partition=\"11\"}"));
+        let follower_only = render_raft_progress(&[RaftProgressRow {
+            partition: 0,
+            last_applied: 1,
+            last_log: 1,
+            committed: None,
+        }]);
+        assert!(!follower_only.contains("nanobpm_raft_committed_index"));
         assert!(body.contains("# TYPE nanobpm_raft_last_applied_index gauge\n"));
         assert!(body.contains("# TYPE nanobpm_raft_last_log_index gauge\n"));
         assert!(body.contains("nanobpm_raft_last_applied_index{partition=\"0\"} 7\n"));

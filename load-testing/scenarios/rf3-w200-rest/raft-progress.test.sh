@@ -53,15 +53,21 @@ healthy | check healthy pass "" || fails=$((fails+1))
 { for n in 0 1 2; do echo "target 0 $n 0 100"; done
   echo "after 1 0 0 104"; echo "after 1 1 0 103"; echo "after 1 2 0 99"
 } | check short-of-target fail "node 2: FAILED (partition 0 replica 1 entries behind (bound 0) in after sample 1)" 1 || fails=$((fails+1))
-# a target scrape that missed the leader must not lower the target (100/80/80).
-{ echo "target 0 mark"; for n in 1 2; do echo "target 0 $n 0 80"; done
-  echo "after 1 0 0 100"; echo "after 1 1 0 80"; echo "after 1 2 0 80"
-} | check target-missing-leader fail "node 0: FAILED (partition 0 replica missing in target sample)" 1 || fails=$((fails+1))
-# a target round where every scrape failed (only its marker) fails too.
-{ echo "target 0 mark"; for n in 0 1 2; do echo "after 1 $n 0 10"; done
-} | check target-all-scrapes-failed fail "node 0: FAILED (partition 0 replica missing in target sample)" 1 || fails=$((fails+1))
+# only the leader reports the committed index; a target round that missed the
+# leader's scrape has no row for the partition and must fail, not pass 80/80/80.
+{ echo "target 0 mark"
+  echo "after 1 0 0 80"; echo "after 1 1 0 80"; echo "after 1 2 0 80"
+} | check target-missing-leader fail "cluster: FAILED (partition 0 committed index missing in target sample)" 1 || fails=$((fails+1))
+# a target missing one of several partitions' leaders fails for that partition.
+{ echo "target 0 mark"; echo "target 0 1 0 10"; for n in 0 1 2; do for p in 0 1; do echo "after 1 $n $p 10"; done; done
+} | check target-partition-missing fail "cluster: FAILED (partition 1 committed index missing in target sample)" 1 2 || fails=$((fails+1))
 # a complete target alone (the shell's retry probe) reports nothing.
-{ echo "target 0 mark"; for n in 0 1 2; do echo "target 0 $n 0 10"; done; } | check target-only-complete pass "" 1 || fails=$((fails+1))
+{ echo "target 0 mark"; echo "target 0 2 0 10"; } | check target-only-complete pass "" 1 || fails=$((fails+1))
+# a leadership change discarded an uncommitted suffix: the old leader's log
+# reached 120 but only 100 was committed; replicas converging at 100 pass.
+{ echo "target 0 mark"; echo "target 0 1 0 100"
+  for n in 0 1 2; do echo "after 1 $n 0 100"; done
+} | check discarded-suffix pass "" 1 || fails=$((fails+1))
 # a sampling round where all three scrapes failed (only its marker survives).
 { for s in 1 2 3; do echo "during $s mark"; [ "$s" = 2 ] && continue; for n in 0 1 2; do echo "during $s $n 0 $((s*10))"; done; done
   echo "after 4 mark"; for n in 0 1 2; do echo "after 4 $n 0 40"; done
@@ -75,18 +81,26 @@ healthy | check healthy pass "" || fails=$((fails+1))
     for n in 0 1; do echo "during $s $n 1 $((s*10))"; done; echo "during $s 2 1 $((s<2?10:15))"; done
   for n in 0 1 2; do for p in 0 1; do echo "after 4 $n $p 40"; done; done
 } | check stalled-partition-replica fail "node 2: FAILED (partition 1 replica stalled at 15 between samples 2 and 3)" || fails=$((fails+1))
+# synchronized replicas scraped sequentially: each round shows a newly observed
+# maximum that the earlier-scraped replica had not reached yet; not a stall.
+{ echo "during 1 0 0 10"; echo "during 1 1 0 11"; echo "during 1 2 0 11"
+  echo "during 2 0 0 11"; echo "during 2 1 0 11"; echo "during 2 2 0 12"
+  echo "during 3 0 0 12"; echo "during 3 1 0 13"; echo "during 3 2 0 13"
+  for n in 0 1 2; do echo "after 4 $n 0 13"; done
+} | check sequential-scrape-interleaving pass "" || fails=$((fails+1))
 # an idle partition (no replica moves) is fine while another partition advances.
 { for s in 1 2 3; do for n in 0 1 2; do echo "during $s $n 0 $((s*10))"; echo "during $s $n 1 7"; done; done
   for n in 0 1 2; do echo "after 4 $n 0 40"; echo "after 4 $n 1 7"; done
 } | check idle-partition pass "" 0 2 || fails=$((fails+1))
-# The target samples the LOG index, not the applied index (raft-sample.sh): all
-# replicas applied at 100 while the leader's log reaches 120 must fail.
+# The target samples the leader's COMMITTED index, not the applied index
+# (raft-sample.sh): all replicas applied at 100 while 120 is committed must fail.
 # shellcheck source=raft-sample.sh
 . "$HERE/raft-sample.sh"
 metrics='nanobpm_raft_last_applied_index{partition="0"} 100
-nanobpm_raft_last_log_index{partition="0"} 120'
-if [ "$(raft_parse target 0 0 <<<"$metrics")" = "target 0 0 0 120" ]; then echo "ok   target-uses-log-index"
-else echo "FAIL target-uses-log-index"; fails=$((fails+1)); fi
+nanobpm_raft_last_log_index{partition="0"} 130
+nanobpm_raft_committed_index{partition="0"} 120'
+if [ "$(raft_parse target 0 0 <<<"$metrics")" = "target 0 0 0 120" ]; then echo "ok   target-uses-committed-index"
+else echo "FAIL target-uses-committed-index"; fails=$((fails+1)); fi
 if [ "$(raft_parse after 1 0 <<<"$metrics")" = "after 1 0 0 100" ]; then echo "ok   after-uses-applied-index"
 else echo "FAIL after-uses-applied-index"; fails=$((fails+1)); fi
 { for n in 0 1 2; do raft_parse target 0 "$n" <<<"$metrics"; done

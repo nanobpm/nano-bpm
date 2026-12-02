@@ -24,7 +24,7 @@
 #     growing between in-window samples, trails its partition's most advanced
 #     replica by more than RAFT_LAG_DURING (default 5000) entries during the
 #     run or more than RAFT_LAG_AFTER (default 0) short of the fixed
-#     post-load target (the partition's longest last_log_index) after it, or is missing — HTTP
+#     post-load target (the leader-reported committed index) after it, or is missing — HTTP
 #     readiness and positive throughput alone can mask a stalled follower,
 #     since leaders keep committing on a majority. See raft-progress.awk.
 set -euo pipefail
@@ -127,8 +127,9 @@ LGRC=()
 for pid in "${LG[@]}"; do rc=0; wait "$pid" || rc=$?; LGRC+=("$rc"); done
 wait "$SAMPLER" 2>/dev/null || true; SAMPLER=""
 # Post-run convergence: once the load stops every replica must catch up to a
-# FIXED per-partition target — the longest replica LOG (last_log_index, see
-# raft-sample.sh) in a first post-load sample, so an unapplied tail fails — rather than to a moving maximum (background proposals can keep the
+# FIXED per-partition target — the leader's COMMITTED index (see raft-sample.sh)
+# in a first post-load sample, so a committed-but-unapplied tail fails while a
+# discarded uncommitted suffix does not — rather than to a moving maximum (background proposals can keep the
 # leaders advancing, so exact equality across sequential scrapes is not
 # convergence). Retry until a wall-clock RAFT_SETTLE_S deadline (each scrape's
 # timeout is capped by the remaining budget, so hung endpoints cannot stretch
@@ -140,8 +141,8 @@ settle_per() {
   local left=$((settle_end - SECONDS)); [ "$left" -ge 1 ] || left=1
   local p=$(( (left + 2) / 3 )); [ "$p" -le 5 ] || p=5; echo "$p"
 }
-# The target must cover every replica (a missed leader scrape would lower it),
-# so retry an incomplete one within the same deadline; raft-progress.awk fails
+# The target needs every partition's leader row (only leaders report it), so
+# retry an incomplete one within the same deadline; raft-progress.awk fails
 # the run if it is still incomplete.
 while :; do
   raft_sample target 0 "$(settle_per)" >"$OUT/raft-progress-target.txt"

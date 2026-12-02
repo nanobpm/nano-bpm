@@ -8,11 +8,12 @@
 # Input lines (whitespace-separated): <phase> <sample> <node> <partition> <applied>
 #   phase  = during (sampled inside the load measurement window) | after
 #            (sampled once the load stopped and the cluster settled)
-#          | target (one sample taken right after the load stopped; its
-#            per-partition maximum is the FIXED catch-up target every replica
-#            must reach in `after` samples, instead of the moving maximum —
-#            target rows must cover every node/partition replica, else the
-#            run fails: a missing leader would lower the target)
+#          | target (one sample of the leader-reported committed index taken
+#            right after the load stopped; its per-partition maximum is the
+#            FIXED catch-up target every replica must reach in `after`
+#            samples, instead of the moving maximum — only leaders report it,
+#            so every partition needs at least one target row, else the run
+#            fails: a missing leader scrape would leave no target)
 #   sample = sample number, increasing over time
 # A line "<phase> <sample> mark" registers a sample with no replica rows, so a
 # sampling round in which every scrape failed is still checked (and fails).
@@ -27,7 +28,7 @@ BEGIN { for (p = 0; p < partitions + 0; p++) parts[p] = 1 }
   ph = $1; s = $2; n = $3; p = $4; a = $5 + 0
   if (ph == "target") {
     tseen = 1; if (n == "mark") next
-    tcov[n, p] = 1; parts[p] = 1
+    tcov[p] = 1; parts[p] = 1
     if (!(p in tmx) || a > tmx[p]) tmx[p] = a
     next
   }
@@ -41,10 +42,10 @@ BEGIN { for (p = 0; p < partitions + 0; p++) parts[p] = 1 }
   sum[key, n] += a
 }
 END {
-  # An incomplete target sample (a scrape failed or omitted a replica) could
-  # lower the target below the true leader, so it must cover every replica.
-  if (tseen) for (n = 0; n < nodes; n++) for (p in parts)
-    if (!((n, p) in tcov)) printf "node %d: FAILED (partition %s replica missing in target sample)\n", n, p
+  # Only a partition's leader reports its committed index, so a target sample
+  # without a row for a partition means its leader scrape failed: no target.
+  if (tseen) for (p in parts)
+    if (!(p in tcov)) printf "cluster: FAILED (partition %s committed index missing in target sample)\n", p
   if (ns == 0 && tseen) exit
   if (ns == 0) { print "cluster: FAILED (no nanobpm_raft_last_applied_index samples; binary predates #2296 or scrapes failed)"; exit }
   have_during = 0; have_after = 0
@@ -76,20 +77,32 @@ END {
       if (sph[i] != "during") continue
       key = order[i]
       if (!((key, n, p) in has)) { prev = ""; continue }
-      if (prev != "" && ((prev, p) in mx) && mx[key, p] > mx[prev, p] && v[key, n, p] <= v[prev, n, p])
+      # Stalled only if, already in the PREVIOUS round, some replica was ahead
+      # of this one (a target existed below which it then did not move);
+      # sequential scrapes of synchronized replicas ([10,11,11] then
+      # [11,11,12]) would otherwise flag a newly observed maximum as a stall.
+      if (prev != "" && ((prev, p) in mx) && mx[prev, p] > v[prev, n, p] && mx[key, p] > mx[prev, p] && v[key, n, p] <= v[prev, n, p])
         printf "node %d: FAILED (partition %s replica stalled at %d between samples %s and %s)\n", n, p, v[key, n, p], psnum, snum[i]
       prev = key; psnum = snum[i]
     }
   }
   # Every replica must keep applying while load runs: its applied total must
-  # strictly grow between consecutive in-window samples.
+  # strictly grow between consecutive in-window samples — unless it was already
+  # level with every partition's maximum in the earlier round while the
+  # cluster still advanced (a sequential-scrape interleaving, not a stall).
+  for (i = 1; i <= ns; i++) {
+    key = order[i]; mxsum[key] = 0
+    for (p in parts) if ((key, p) in mx) mxsum[key] += mx[key, p]
+  }
   for (n = 0; n < nodes; n++) {
     prev = ""
     for (i = 1; i <= ns; i++) {
       if (sph[i] != "during") continue
       key = order[i]
       if (!((key, n) in reported)) { prev = ""; continue }
-      if (prev != "" && sum[key, n] <= sum[prev, n])
+      behind = 0
+      if (prev != "") for (p in parts) if (((prev, p) in mx) && (!((prev, n, p) in has) || mx[prev, p] > v[prev, n, p])) behind = 1
+      if (prev != "" && sum[key, n] <= sum[prev, n] && (behind || mxsum[key] <= mxsum[prev]))
         printf "node %d: FAILED (Raft applied index stalled at %d between samples %s and %s)\n", n, sum[key, n], psnum, snum[i]
       prev = key; psnum = snum[i]
     }
