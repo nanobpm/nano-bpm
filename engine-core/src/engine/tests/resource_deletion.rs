@@ -516,3 +516,88 @@ fn legacy_unpinned_instances_block_deleting_their_process_versions() {
     // instance, and the legacy one never runs it).
     delete(&mut engine, other).unwrap();
 }
+
+/// #1954 review: a suspension transition for a deleted version, delivered or
+/// replayed after its deletion, must not re-create suspension state for it —
+/// otherwise replicas that saw the two records in different orders diverge.
+#[test]
+fn suspension_after_deletion_is_ignored_in_every_delivery_order() {
+    let mut source = Engine::new();
+    let key = deploy(&mut source, orders("a"));
+    let suspend = Event::ProcessDefinitionSuspensionChanged {
+        process_definition_key: key,
+        suspended: true,
+        revision: 1,
+    };
+    let deleted = Event::ResourceDeleted {
+        resource_key: key,
+        kind: DeletedResourceKind::Process,
+    };
+    let mut suspend_first = Engine::new();
+    crate::state::apply(&mut suspend_first.state, &suspend);
+    crate::state::apply(&mut suspend_first.state, &deleted);
+    let mut delete_first = Engine::new();
+    crate::state::apply(&mut delete_first.state, &deleted);
+    crate::state::apply(&mut delete_first.state, &suspend);
+    for engine in [&suspend_first, &delete_first] {
+        assert!(engine.state().suspended_process_definitions.is_empty());
+        assert!(engine
+            .state()
+            .process_definition_suspension_revisions
+            .is_empty());
+    }
+}
+
+/// #1954 review: a message start deferred against a version that is then
+/// deleted must be dropped, never released onto the latest remaining
+/// version of the same process id.
+#[test]
+fn deferred_message_start_pinned_to_a_deleted_version_is_dropped() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let v2 = deploy(&mut engine, orders("b"));
+    let pid = "orders".to_string();
+    let ck = "c".to_string();
+    for (message_key, pinned) in [(900, v2), (901, v2)] {
+        crate::state::apply(
+            &mut engine.state,
+            &Event::MessageStartDeferred {
+                partition: engine.partition_id,
+                process_id: pid.clone(),
+                correlation_key: ck.clone(),
+                message_key,
+                message_name: "m".into(),
+                start_element_id: "start".into(),
+                process_definition_key: pinned,
+                variables: Default::default(),
+                business_id: None,
+                deadline: u64::MAX,
+            },
+        );
+    }
+    crate::state::apply(
+        &mut engine.state,
+        &Event::ResourceDeleted {
+            resource_key: v2,
+            kind: DeletedResourceKind::Process,
+        },
+    );
+    let mut log = Vec::new();
+    let mut queue = VecDeque::new();
+    engine.start_next_deferred_message_start(&mut log, &mut queue, pid, ck);
+    assert!(
+        !log.iter().any(|e| matches!(
+            e,
+            Event::ProcessInstanceCreated { .. }
+                | Event::StartInstanceDispatched { .. }
+                | Event::MessageStartLockAcquired { .. }
+        )),
+        "released a start pinned to deleted v2 (latest is now v1 = {v1}): {log:?}"
+    );
+    assert_eq!(
+        log.iter()
+            .filter(|e| matches!(e, Event::MessageStartDeferredRemoved { .. }))
+            .count(),
+        2
+    );
+}
