@@ -32218,12 +32218,11 @@ struct RaftProgressRow {
 }
 
 /// Collects [`RaftProgressRow`]s for every Raft partition replica hosted on
-/// this node (empty when Raft is off).
+/// this node. The Raft registry is the single source of truth: a group
+/// registered without `NANOBPMN_RAFT` (e.g. RF>1) is still reported, and a
+/// node with no registered group reports nothing.
 fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
     let mut rows = Vec::new();
-    if !raft_enabled() {
-        return rows;
-    }
     for p in 0..server.engine.topology().num_partitions {
         let Some(part) = server.raft_registry().get(p) else {
             continue;
