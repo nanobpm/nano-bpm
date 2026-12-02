@@ -29,9 +29,13 @@ backlog, fsync, or a busy follower) at time *t*:
 - a forward sent at about *t* times out at *t* + 2.5 s, about 1.5 to 2 s after
   the AppendEntries log line.
 
-That is the observed gap. Both log lines are symptoms of **one shared stall on
-the partition leader**, not two independent misconfigurations. Making either
-timeout longer would hide the stall without removing it.
+That timing matches the observed gap. A **shared stall on the partition leader**
+is therefore a plausible hypothesis, but it is not established:
+https://github.com/nanobpm/nano-bpm/issues/2093 does not correlate the
+replication and forward failures to the same partition. A single slow follower
+need not block an RF3 quorum, and the forward deadline also includes peer
+transport delay, so other causes (and timeout tuning) remain open until the
+effective config and partition-level latencies are checked.
 
 ## Conclusions
 
@@ -41,11 +45,15 @@ timeout longer would hide the stall without removing it.
    timeout (1 s), so one aborted replication round does not by itself fail a
    forward. A unit test pins this
    (`peer::fast_forward_timeout_tests`).
-3. The unknown-outcome forward is surfaced as a 504 by the
-   https://github.com/nanobpm/nano-bpm/issues/2093 work, so clients retry
-   idempotently instead of seeing a spurious failure.
-4. Root cause to chase under load is the leader's commit/apply latency at
-   ~3k jobs/s. Raising `NANOBPMN_WRITE_FORWARD_TIMEOUT_MS` is a mitigation only.
-   To confirm on a live cluster, print the effective env
+3. A forward that times out has an **unknown outcome**: the command may or may
+   not have been applied. It is surfaced as a 504
+   (`PeerError::command_http_status`) rather than a 503, precisely so clients
+   do not retry it automatically. The 504 does not make the command
+   idempotent: retrying an already-applied job completion returns 404
+   (https://github.com/nanobpm/nano-bpm/issues/2093).
+4. Hypothesis to verify under load: leader commit/apply latency at ~3k jobs/s.
+   It is not confirmed, so neither other causes nor timeout tuning are ruled
+   out. To check on a live cluster, print the effective env
    (`cat /proc/<pid>/environ | tr '\0' '\n' | grep NANOBPMN_`) and correlate
-   the timeouts with the leader's apply-lag metrics.
+   forward and AppendEntries timeouts per partition with that partition
+   leader's apply-lag and peer transport latency.
