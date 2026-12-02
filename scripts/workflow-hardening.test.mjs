@@ -159,8 +159,10 @@ export function runInjections(name, text) {
   }
   const bad = [];
   for (let i = 0; i < lines.length; i++) {
-    const m = lines[i].match(/^(\s*)(?:-\s+)?run:\s*(.*)$/);
+    const m = lines[i].match(/^(\s*(?:-\s+)?)run:\s*(.*)$/);
     if (!m) continue;
+    // Boundary is the `run:` key's own column (past any `- ` list marker), so a
+    // sibling key such as `env:` after `- run:` is not scanned as shell code.
     const ind = m[1].length;
     const body = [[i, m[2]]];
     for (let j = i + 1; j < lines.length; j++) {
@@ -201,6 +203,13 @@ test('the injection guard flags inputs, laundered outputs, and accepts env-passe
     '  - env:',
     '      TAG: ${{ steps.old.outputs.tag }}',
     '    run: go "$TAG"',
+    '  - run: echo "$TAG"',
+    '    env:',
+    "      TAG: '${{ inputs.tag }}'",
+    '  - run: |',
+    '      echo ok',
+    '    env:',
+    '      S: ${{ github.event.inputs.seeds }}',
   ].join('\n');
   const bad = runInjections('w', wf);
   assert.equal(bad.length, 3, bad.join('\n'));
