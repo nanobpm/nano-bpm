@@ -7,7 +7,7 @@
 use std::collections::{BTreeSet, VecDeque};
 
 use super::*;
-use crate::engine::JoinGraph;
+use crate::engine::lifecycle::JoinGraph;
 use crate::model::{ElementKind, IncomingFlow, ProcessBuilder, ProcessDefinition};
 use crate::state::FlowArrivals;
 

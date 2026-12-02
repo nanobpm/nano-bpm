@@ -6,7 +6,7 @@ use crate::json::write_json_string;
 /// The custom-header key under which resolved [`crate::model::LinkedResource`]s are delivered
 /// to the worker (Zeebe `linkedResources`). The value is a JSON array of
 /// `{ resourceKey, resourceType, linkName }` objects.
-const LINKED_RESOURCES_HEADER: &str = "linkedResources";
+pub(super) const LINKED_RESOURCES_HEADER: &str = "linkedResources";
 
 impl Engine {
     /// Looks up a process instance.
@@ -1062,5 +1062,103 @@ impl Engine {
             // soft (leader-local) activation has nothing replicated to restate.
             self.terminal_deadline_stamps.get(&job_key).copied()
         }
+    }
+}
+
+/// The call-activity links of instances a host has spilled out of the engine
+/// to a cold tier (#1856 review). The engine's own indices only cover resident
+/// instances, so walks that must cross a cold instance (e.g.
+/// [`Engine::resolve_cascade_terminal_deadlines_with`]) consult this.
+pub trait ColdTopology {
+    /// The calling parent of the COLD instance `key` (`None` if `key` is not
+    /// cold or is top-level).
+    fn parent_of(&self, key: Key) -> Option<Key>;
+    /// The COLD call-activity children of `parent` (itself resident or cold).
+    fn children_of(&self, parent: Key) -> Vec<Key>;
+    /// The COLD instances `command` addresses directly (by job, user task,
+    /// incident, scope, instance key, message correlation or due timer) —
+    /// cascade roots the engine's resident indices cannot see.
+    fn command_roots(&self, _command: &Command) -> Vec<Key> {
+        Vec::new()
+    }
+}
+
+/// A [`ColdTopology`] for an engine without a cold tier.
+pub struct NoColdTopology;
+
+impl ColdTopology for NoColdTopology {
+    fn parent_of(&self, _key: Key) -> Option<Key> {
+        None
+    }
+
+    fn children_of(&self, _parent: Key) -> Vec<Key> {
+        Vec::new()
+    }
+}
+
+/// A job handed to a worker by [`Engine::activate_jobs`]: everything the worker
+/// needs to do the work and complete it by key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActivatedJob {
+    pub key: Key,
+    pub job_type: String,
+    pub instance_key: Key,
+    pub element_instance_key: Key,
+    pub element_id: String,
+    /// The BPMN process id of the job's process definition (Zeebe
+    /// `ActivatedJob.bpmnProcessId`).
+    pub bpmn_process_id: String,
+    /// The key of the job's process definition (Zeebe
+    /// `ActivatedJob.processDefinitionKey`).
+    pub process_definition_key: Key,
+    /// The version of the job's process definition (Zeebe
+    /// `ActivatedJob.processDefinitionVersion`).
+    pub process_definition_version: i32,
+    /// The worker the job was locked to.
+    pub worker: String,
+    /// Logical instant at which the activation lock expires.
+    pub deadline: u64,
+    /// Opaque token for an explicitly leased activation, distinct from `deadline`.
+    /// Every job kind supports leasing. `None` when the worker did not opt in.
+    pub lease_token: Option<String>,
+    /// Remaining retries for this job.
+    pub retries: i32,
+    /// Activation priority (higher is activated first; Zeebe
+    /// `ActivatedJob.priority`).
+    pub priority: i32,
+    /// Static custom headers declared on the task via `zeebe:taskHeaders`,
+    /// surfaced verbatim (Zeebe `ActivatedJob.customHeaders`). Empty for jobs
+    /// that are not ordinary BPMN-element jobs or whose task declares none. A
+    /// `BTreeMap` for deterministic serialization order.
+    pub custom_headers: std::collections::BTreeMap<String, String>,
+    /// User-defined tags on the owning process instance (Zeebe
+    /// `ActivatedJob.tags`).
+    pub tags: Vec<String>,
+    /// The owning process instance's business id, if any (Zeebe
+    /// `ActivatedJob.businessId`).
+    pub business_id: Option<String>,
+    /// A snapshot of the instance's variables at activation time. Shared via
+    /// `Arc` with the engine's instance state, so activation does not deep-clone
+    /// the (up to 50 KB) value tree on the single command thread; the response
+    /// mapper encodes it to JSON off-thread by borrowing.
+    pub variables: Arc<BTreeMap<String, Value>>,
+    /// Whether this is an ordinary BPMN-element job or an execution-listener job
+    /// (ADR 0037), surfaced so the worker/transport can report `jobKind` and
+    /// `listenerEventType` (Camunda parity).
+    pub kind: state::JobKind,
+}
+
+/// Whether a job can be activated at the logical instant `now`: it is created
+/// (never activated, or its lock was released) or its current lock has expired.
+/// Failed (incident-parked) and completed jobs are never activatable.
+pub(super) fn job_activatable(job: &state::Job, now: u64) -> bool {
+    match job.state {
+        state::JobState::Completed
+        | state::JobState::Failed
+        | state::JobState::Errored
+        | state::JobState::Canceled => false,
+        // A failed-with-backoff job (#933) waits out its `retryBackOff`.
+        state::JobState::Created => job_backoff_elapsed(job, now),
+        state::JobState::Activated => job.deadline.is_some_and(|d| d <= now),
     }
 }

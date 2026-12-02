@@ -4,7 +4,9 @@
 //! a private `impl Engine` block. Pure movement of whole methods; no logic
 //! change.
 
-use super::{boundary, completion_step, drain_scope_subscriptions, Engine, Step};
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::{boundary, completion_step, Engine, Step};
 use crate::event::Event;
 use crate::model::ElementKind;
 use crate::state::{self, Key};
@@ -494,4 +496,88 @@ impl Engine {
         }
         (events, followups)
     }
+}
+
+/// Bottom-to-top scope-subscription drain (#901, Zeebe
+/// `completeFlowScopeSubscriptionFromBottomToTop`) for a compensation wait
+/// whose handler instance `completing_handler_eik` has just completed.
+///
+/// A triggered scope subscription is drained when no still-outstanding handler
+/// was recorded inside its scope AND no still-outstanding scope subscription
+/// is nested directly inside it. This uses the durable handler -> scope and
+/// scope-subscription -> parent relationships journaled on the trigger — NOT
+/// `compensable`, which the trigger already emptied for every consumed
+/// subscription. Retiring an inner scope can make its parent drained, so this
+/// iterates to a fixpoint. Returns the drained keys in bottom-to-top order and
+/// the count of scope subscriptions that remain outstanding.
+pub(super) fn drain_scope_subscriptions(
+    wait: &crate::state::CompensationWait,
+    completing_handler_eik: Key,
+) -> (Vec<Key>, usize) {
+    // Scopes of the handler instances still outstanding once the completing
+    // one retires. A wait without the aligned binding (pre-#901 journal)
+    // carries no scope subscriptions, so the empty fallback is never consulted.
+    let remaining_handler_scopes: Vec<Key> =
+        if wait.pending_handler_scopes.len() == wait.pending_handler_keys.len() {
+            wait.pending_handler_keys
+                .iter()
+                .zip(&wait.pending_handler_scopes)
+                .filter(|(k, _)| **k != completing_handler_eik)
+                .map(|(_, s)| *s)
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let aligned =
+        wait.pending_scope_subscription_parents.len() == wait.pending_scope_subscriptions.len();
+    let subs = &wait.pending_scope_subscriptions;
+    let parent_of = |i: usize| -> Option<Key> {
+        if aligned {
+            Some(wait.pending_scope_subscription_parents[i])
+        } else {
+            None
+        }
+    };
+    // Hash-based membership + per-scope open-child counts derived once, so the
+    // fixpoint is O(n log n) instead of rescanning every open entry per step.
+    let handler_scope_set: BTreeSet<Key> = remaining_handler_scopes.into_iter().collect();
+    let mut index_of: BTreeMap<Key, usize> = BTreeMap::new();
+    for (i, k) in subs.iter().enumerate() {
+        index_of.entry(*k).or_insert(i);
+    }
+    let mut open_children: BTreeMap<Key, usize> = BTreeMap::new();
+    for i in 0..subs.len() {
+        if let Some(p) = parent_of(i) {
+            *open_children.entry(p).or_default() += 1;
+        }
+    }
+    let eligible = |k: &Key, open_children: &BTreeMap<Key, usize>| {
+        !handler_scope_set.contains(k) && open_children.get(k).copied().unwrap_or(0) == 0
+    };
+    // Lowest-index eligible entry first — the same retirement order as the
+    // former "first eligible position" scan (eligibility only ever grows).
+    let mut ready: std::collections::BTreeSet<usize> = (0..subs.len())
+        .filter(|&i| eligible(&subs[i], &open_children))
+        .collect();
+    let mut done = vec![false; subs.len()];
+    let mut drained = Vec::new();
+    while let Some(i) = ready.pop_first() {
+        if done[i] {
+            continue;
+        }
+        done[i] = true;
+        drained.push(subs[i]);
+        if let Some(p) = parent_of(i) {
+            if let Some(n) = open_children.get_mut(&p) {
+                *n = n.saturating_sub(1);
+            }
+            if let Some(&pi) = index_of.get(&p) {
+                if !done[pi] && eligible(&p, &open_children) {
+                    ready.insert(pi);
+                }
+            }
+        }
+    }
+    let open = subs.len() - drained.len();
+    (drained, open)
 }

@@ -5,8 +5,8 @@ use super::*;
 /// [`Engine::retire_below`] examines at most `max_remove * RETIRE_BELOW_SCAN_FACTOR`
 /// resident instances per call (never fewer than [`RETIRE_BELOW_MIN_SCAN`]), so a
 /// live backlog below the owner's mark costs bounded work per tick (#1908).
-const RETIRE_BELOW_SCAN_FACTOR: usize = 4;
-const RETIRE_BELOW_MIN_SCAN: usize = 64;
+pub(super) const RETIRE_BELOW_SCAN_FACTOR: usize = 4;
+pub(super) const RETIRE_BELOW_MIN_SCAN: usize = 64;
 
 /// The variable upserts produced by [`Engine::drain_dirty_vars`]: each dirty,
 /// resident (non-spilled) instance's key paired with a cheap `Arc` clone of its
@@ -1175,5 +1175,331 @@ impl Engine {
             }
         }
         (state, out)
+    }
+}
+
+/// The version of the serialized snapshot/event **payload** shape (the
+/// serde-derived form of [`EngineSnapshot`] / [`State`] / [`crate::Event`]).
+///
+/// This is the single source of truth the on-disk snapshot envelope stamps into
+/// its header (`format_version`) and the number the CI drift guard (#1069) is
+/// tied to. It lives here in `engine-core` — alongside the types it versions —
+/// rather than in the storage crate, because the dependency edge is one-way
+/// (`nano-server-storage` -> `engine-core`); the storage envelope references
+/// this constant *downward*. engine-core cannot see storage, so the guard that
+/// fingerprints these types (also in engine-core) can only tie to a constant
+/// that lives here.
+///
+/// Bump this whenever a **breaking** change is made to the serialized shape of
+/// the snapshot or event payload (a rename/retag/type-change/reorder — anything
+/// serde's additive `#[serde(default)]` forward-compat does not rescue). A bump
+/// declares "old on-disk snapshots at a lower version are not payload-compatible
+/// with this build", which the loader surfaces as a typed format mismatch (and
+/// #1071's replay-migrator branches on).
+///
+/// `0` is reserved for the historical *headerless* on-disk format (bare
+/// `serde_json` with no envelope); the first versioned envelope is `1`.
+/// Version `2` writes opaque string lease tokens, typed system-prompt arrays,
+/// and explicitly nullable history metrics.
+/// Persistence decoders retain numeric tokens and literal legacy prompt strings
+/// so version-1 journals and snapshots still load.
+/// Version `3` reframes the LOCAL (non-Raft) `snapshot.*.bin` / `msnapshot.bin`
+/// payload as the #1337 chunked sidecar stream (control frame + bounded
+/// instance-chunk frames + a terminal end frame) so a snapshot never
+/// materializes the whole cold/spilled set in RAM (#1463). The versioned
+/// `EngineSnapshot` *payload shape* itself is unchanged — a v3 control frame
+/// carries the same `EngineSnapshot` value a v2 monolith did — so version-2
+/// (and headerless version-0) snapshots still load under this build, and a
+/// pre-v3 build fails a v3 file closed as `FormatMismatch` (then migrates it by
+/// replay, #1071).
+/// Version `4` adds gateway-owned event-based gateway subscriptions
+/// (`ProcessInstance::gateway_subscriptions`, #1963 / #2003). The payload is
+/// additive, so v3 snapshots migrate unchanged — EXCEPT one holding an in-flight
+/// legacy event-gateway race (`State::legacy_event_gateway_race_instances`),
+/// which the loader refuses with a typed `LegacyEventGatewayRace` error naming
+/// the instances (settle or cancel them on the previous release first). See
+/// `docs/adr/0067-event-gateway-runtime-latch.md` for the replay contract.
+/// Version `5` adds root-scope completion evidence
+/// (`ProcessInstance::last_root_completed`, #2165) that the stranded-completion
+/// net needs. The field is additive, but a pre-v5 snapshot holding a drained
+/// active instance (a candidate) lacks the evidence, so the loader refuses it
+/// with a typed, *migratable* `SnapshotLoadError` and the replay migrator
+/// (#1071) rebuilds it from the journal, keeping replicas convergent.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 5;
+
+/// A compact, serializable capture of an [`Engine`]: its materialized [`State`]
+/// plus the scalar generator and clock metadata required to resume operation
+/// identically. Produced by [`Engine::snapshot`] and consumed by
+/// [`Engine::from_snapshot`]; the body of a bounded Raft state-machine snapshot.
+#[cfg(feature = "serde")]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct EngineSnapshot {
+    pub state: State,
+    pub partition_id: u64,
+    pub next_local: u64,
+    pub num_partitions: u64,
+    pub now: u64,
+    pub start_dispatch_rr: u64,
+    /// The last Raft applied-entry record (#1405) at snapshot time —
+    /// `(raft log index, opaque replication state)` — so a snapshot+tail
+    /// recovery restores it exactly as a full journal replay would. Additive: a
+    /// pre-#1405 snapshot decodes with `None`.
+    #[serde(default)]
+    pub raft_applied: Option<(u64, String)>,
+}
+
+/// An entity owned by a single process instance, identified by `instance_key`.
+/// Lets [`drain_owned`] lift every record an instance owns out of a hot-state map
+/// in one generic pass during cold-spill snapshotting.
+pub(super) trait OwnedByInstance {
+    fn instance_key(&self) -> Key;
+}
+
+impl OwnedByInstance for state::Timer {
+    fn instance_key(&self) -> Key {
+        // #1482: test-only op-count instrumentation for the streaming
+        // decomposition guard below — the concrete accessor a per-instance
+        // rescan regression would drive N times per entity. Gated on
+        // `feature = "serde"` to match the `decompose_scaling` module it
+        // counts for, so `cargo check --tests` without serde still compiles.
+        #[cfg(all(test, feature = "serde"))]
+        decompose_scaling::TIMER_OWNER_READS.with(|r| r.set(r.get() + 1));
+        self.instance_key
+    }
+}
+
+impl OwnedByInstance for state::MessageSubscription {
+    fn instance_key(&self) -> Key {
+        self.instance_key
+    }
+}
+
+impl OwnedByInstance for state::SignalSubscription {
+    fn instance_key(&self) -> Key {
+        self.instance_key
+    }
+}
+
+impl OwnedByInstance for state::ConditionalSubscription {
+    fn instance_key(&self) -> Key {
+        self.instance_key
+    }
+}
+
+impl OwnedByInstance for state::UserTask {
+    fn instance_key(&self) -> Key {
+        self.instance_key
+    }
+}
+
+impl OwnedByInstance for state::Incident {
+    fn instance_key(&self) -> Key {
+        self.instance_key
+    }
+}
+
+/// Removes from `map` every entity owned by `instance_key`, returning them. Used
+/// to lift an instance's timers/subscriptions/user-tasks/incidents out of hot
+/// state when snapshotting it for cold spill.
+pub(super) fn drain_owned<V: OwnedByInstance>(
+    map: &mut BTreeMap<Key, V>,
+    instance_key: Key,
+) -> Vec<V> {
+    let owned: Vec<Key> = map
+        .iter()
+        .filter(|(_, v)| v.instance_key() == instance_key)
+        .map(|(k, _)| *k)
+        .collect();
+    owned.into_iter().filter_map(|k| map.remove(&k)).collect()
+}
+
+/// Removes from `map` every entity owned by an instance in `owners`, grouped by
+/// owning instance, in a single pass over `map`. Entities whose owner is not in
+/// `owners` stay in `map`. The linear-time counterpart of calling
+/// [`drain_owned`] once per instance (which is quadratic over a backlog).
+#[cfg(feature = "serde")]
+pub(super) fn group_owned<V: OwnedByInstance>(
+    map: &mut BTreeMap<Key, V>,
+    owners: &BTreeSet<Key>,
+) -> BTreeMap<Key, Vec<V>> {
+    let mut grouped: BTreeMap<Key, Vec<V>> = BTreeMap::new();
+    let owned: Vec<Key> = map
+        .iter()
+        .filter(|(_, v)| owners.contains(&v.instance_key()))
+        .map(|(k, _)| *k)
+        .collect();
+    for k in owned {
+        if let Some(v) = map.remove(&k) {
+            grouped.entry(v.instance_key()).or_default().push(v);
+        }
+    }
+    grouped
+}
+
+/// #1482: `group_owned` (the per-map step of `decompose_state_for_streaming`)
+/// must be linear in the map size — each entity's owner is read a constant
+/// number of times, independent of how many owners there are. A per-instance
+/// rescan (`drain_owned` in a loop) reads every owner N times, i.e. N×M work.
+/// Deterministic op-count guard instead of a wall-clock timing test.
+#[cfg(all(test, feature = "serde"))]
+mod group_owned_scaling {
+    use std::cell::Cell;
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use super::{group_owned, Key, OwnedByInstance};
+
+    thread_local! { static READS: Cell<usize> = const { Cell::new(0) }; }
+
+    struct Probe(Key);
+    impl OwnedByInstance for Probe {
+        fn instance_key(&self) -> Key {
+            READS.with(|r| r.set(r.get() + 1));
+            self.0
+        }
+    }
+
+    fn reads_for(n: u64) -> usize {
+        let mut map: BTreeMap<Key, Probe> = (0..n).map(|i| (1_000_000 + i, Probe(i))).collect();
+        let owners: BTreeSet<Key> = (0..n).collect();
+        READS.with(|r| r.set(0));
+        let grouped = group_owned(&mut map, &owners);
+        assert!(map.is_empty());
+        assert_eq!(grouped.len() as u64, n);
+        assert!(grouped.iter().all(|(k, v)| v.len() == 1 && v[0].0 == *k));
+        READS.with(Cell::get)
+    }
+
+    #[test]
+    fn group_owned_reads_each_owner_a_constant_number_of_times() {
+        let small = reads_for(500);
+        let large = reads_for(4_000);
+        assert!(
+            small <= 2 * 500,
+            "owner reads per entity must be O(1): {small}"
+        );
+        assert!(
+            large <= 2 * 4_000,
+            "owner reads per entity must be O(1): {large}"
+        );
+        // 8x the backlog must cost ~8x the work, never ~64x.
+        assert!(
+            large <= 8 * small,
+            "group_owned scaled super-linearly: {small} -> {large}"
+        );
+    }
+}
+
+/// #1482: the same linear-scaling guarantee at the level a regression would
+/// actually break it — [`Engine::decompose_state_for_streaming`] itself. The
+/// `group_owned` guard above pins the helper, but a per-instance `drain_owned`
+/// rescan restored in the decomposition loop would leave that guard green
+/// while going quadratic here. This drives the real decomposition over a
+/// hand-built backlog (N instances, one timer each) and counts owner reads
+/// through the concrete `state::Timer` accessor (instrumented above, test-only).
+#[cfg(all(test, feature = "serde"))]
+mod decompose_scaling {
+    use std::cell::Cell;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use super::Engine;
+    use crate::state::{
+        ProcessInstance, ProcessInstanceState, State, Timer, TimerKind, TimerState,
+    };
+
+    thread_local! { pub(super) static TIMER_OWNER_READS: Cell<usize> = const { Cell::new(0) }; }
+
+    fn backlog(n: u64) -> State {
+        let mut state = State::default();
+        for i in 0..n {
+            let key = 1_000 + i;
+            state.insert_instance(ProcessInstance {
+                key,
+                process_id: "probe".to_string(),
+                process_definition_key: 0,
+                state: ProcessInstanceState::Active,
+                terminated_epoch: 0,
+                suspended_at: None,
+                created_at: 1_000,
+                tags: Vec::new(),
+                business_id: None,
+                parent_process_instance_key: None,
+                parent_element_instance_key: None,
+                start_message_key: None,
+                active: BTreeMap::new(),
+                scopes: BTreeMap::new(),
+                variables: Arc::new(BTreeMap::new()),
+                join_counts: BTreeMap::new(),
+                join_flow_arrivals: BTreeMap::new(),
+                join_instances: BTreeMap::new(),
+                parked_joins: Default::default(),
+                activating: Default::default(),
+                gateway_routes: BTreeMap::new(),
+                races: BTreeMap::new(),
+                last_root_completed: None,
+                gateway_subscriptions: BTreeMap::new(),
+                gateway_triggers: BTreeMap::new(),
+                latched_activations: Default::default(),
+                incidents: Vec::new(),
+                variables_spilled: false,
+                multi_instances: BTreeMap::new(),
+                adhoc_instances: BTreeMap::new(),
+                scope_parents: BTreeMap::new(),
+                scope_variables: BTreeMap::new(),
+                esp_held_payloads: BTreeMap::new(),
+                compensable: Default::default(),
+                compensation_waits: BTreeMap::new(),
+                agent_instances: BTreeMap::new(),
+                agent_history: BTreeMap::new(),
+            });
+            state.timers.insert(
+                2_000_000 + i,
+                Timer {
+                    key: 2_000_000 + i,
+                    instance_key: key,
+                    element_instance_key: key,
+                    element_id: "wait".to_string(),
+                    due_at: 5_000,
+                    state: TimerState::Created,
+                    kind: TimerKind::IntermediateCatch,
+                    repetitions: None,
+                },
+            );
+        }
+        state
+    }
+
+    fn timer_owner_reads_for(n: u64) -> usize {
+        let state = backlog(n);
+        TIMER_OWNER_READS.with(|r| r.set(0));
+        let (control, instances) = Engine::decompose_state_for_streaming(state);
+        assert_eq!(instances.len() as u64, n);
+        assert!(control.instances.is_empty());
+        assert!(control.timers.is_empty(), "every owned timer is lifted out");
+        for snap in &instances {
+            assert_eq!(snap.timers.len(), 1);
+            assert_eq!(snap.timers[0].instance_key, snap.instance.key);
+        }
+        TIMER_OWNER_READS.with(Cell::get)
+    }
+
+    #[test]
+    fn decompose_for_streaming_reads_each_timer_owner_a_constant_number_of_times() {
+        let small = timer_owner_reads_for(500);
+        let large = timer_owner_reads_for(4_000);
+        assert!(
+            small <= 2 * 500,
+            "timer owner reads per entity must be O(1): {small}"
+        );
+        assert!(
+            large <= 2 * 4_000,
+            "timer owner reads per entity must be O(1): {large}"
+        );
+        // 8x the backlog must cost ~8x the work, never ~64x: a per-instance
+        // rescan reads every timer once per instance, i.e. N×M.
+        assert!(
+            large <= 8 * small,
+            "decompose_state_for_streaming scaled super-linearly: {small} -> {large}"
+        );
     }
 }

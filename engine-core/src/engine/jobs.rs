@@ -5,7 +5,7 @@
 //! change.
 
 use super::resolve::JobProps;
-use super::{Engine, EngineError, Step, LEASE_DIGEST_WORKER};
+use super::{Engine, EngineError, Step};
 use crate::command::JobAttribution;
 use crate::event::Event;
 use crate::model::ElementKind;
@@ -277,3 +277,10 @@ impl Engine {
         Ok(())
     }
 }
+
+/// Synthetic worker name stamped on a job whose activation lease was recovered
+/// from a soft lease digest by a newly-promoted leader (see
+/// [`Engine::recover_lease`]). It marks the lease as "restored from a digest, not
+/// held by a live worker connection".
+/// Never a durable attribution: [`state::Job::attribution_worker`] filters it.
+pub const LEASE_DIGEST_WORKER: &str = "__lease_digest__";

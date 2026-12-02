@@ -241,7 +241,7 @@ pub enum FieldRule {
     StructMap(&'static [(&'static str, FieldRule)]),
 }
 
-/// Every serialized field of `EngineSnapshot` (`src/engine/mod.rs`).
+/// Every serialized field of `EngineSnapshot` (`src/engine/memory.rs`).
 pub const SNAPSHOT_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("state", FieldRule::State),
     ("partition_id", FieldRule::Exact),
@@ -488,7 +488,7 @@ pub fn projection_rule_drift() -> Result<(), String> {
         ),
         (
             "EngineSnapshot",
-            include_str!("../../src/engine/mod.rs"),
+            include_str!("../../src/engine/memory.rs"),
             SNAPSHOT_FIELD_RULES,
         ),
         (
@@ -1395,6 +1395,10 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/model.rs"),
     include_str!("../../src/state/types.rs"),
     include_str!("../../src/engine/mod.rs"),
+    include_str!("../../src/engine/memory.rs"),
+    // `EventGatewayRaceIndex::owners` (moved out of mod.rs, #2265); not
+    // serialized, listed so the map-field coverage guard stays a superset.
+    include_str!("../../src/engine/timers_catch.rs"),
     include_str!("../../src/cluster_vars.rs"),
     include_str!("../../src/engine/call_activity.rs"),
     include_str!("../../src/engine/adhoc.rs"),

@@ -7,11 +7,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
-    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, delivery_deadline,
-    delivery_expired, gate_activated, has_conditional_start, job_backoff_elapsed,
+    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
     limit_error_message, message_start_lock, migration, opens_start_chain, publication_decision,
-    start_message_guard, step_guard, unsupported_migration_reason, ActivationPlan, Drive, Engine,
-    EngineError, Paused, PendingCorrelationAck, PendingTimerFire, RunToCompletion, Step,
+    start_message_guard, step_guard, Drive, Engine, EngineError, Paused, RunToCompletion, Step,
     StepDriver,
 };
 use crate::command::Command;
@@ -6691,4 +6689,144 @@ impl Engine {
             );
         }
     }
+}
+
+/// See [`Engine::emit_pending_correlation_ack`] (#1874).
+#[derive(Debug, Clone)]
+pub(super) struct PendingCorrelationAck {
+    pub(super) subscription_key: Key,
+    pub(super) message_key: Key,
+    pub(super) instance_key: Key,
+    pub(super) target_partition: u64,
+    pub(super) delivery_key: Key,
+}
+
+pub(super) struct ActivationPlan {
+    job_keys: Vec<Key>,
+    worker: String,
+    timeout: u64,
+    now: u64,
+    options: crate::JobActivationOptions,
+    durable: bool,
+}
+
+/// One due timer awaiting its fire in a `TriggerTimers` batch (#1712).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum PendingTimerFire {
+    /// An in-instance timer (catch, boundary, event sub-process start).
+    Timer(Key),
+    /// A process-level start timer.
+    Start(Key),
+}
+
+/// Whether a partition-0 delivery whose publication expires at the absolute
+/// `deadline` (if the buffering partition fixed one) is too late at `now`
+/// (#1943 review). Pure and total.
+pub(super) fn delivery_expired(deadline: Option<u64>, now: u64) -> bool {
+    match deadline {
+        Some(d) => d <= now,
+        None => false,
+    }
+}
+
+/// The deadline a partition-0 delivery record keeps: the buffering
+/// partition's absolute `deadline` when the delivery carries one (never
+/// extended past it), else `now + time_to_live`. Pure and total.
+pub(super) fn delivery_deadline(deadline: Option<u64>, now: u64, time_to_live: u64) -> u64 {
+    let local = now.saturating_add(time_to_live);
+    match deadline {
+        Some(d) if d < local => d,
+        _ => local,
+    }
+}
+
+/// Marker that precedes the existing publication's key in the
+/// [`EngineError::MessageAlreadyExists`] message. A host that receives the
+/// rejection only as text (a replicated apply, a peer reply) reads the key back
+/// with [`message_already_exists_key`], the one parser for this format.
+pub(super) const MESSAGE_KEY_MARKER: &str = " (message key ";
+
+/// The existing publication's key carried by a rendered
+/// [`EngineError::MessageAlreadyExists`] message (#1943), or `None` when
+/// `message` is not one.
+pub fn message_already_exists_key(message: &str) -> Option<Key> {
+    let (_, rest) = message.rsplit_once(MESSAGE_KEY_MARKER)?;
+    rest.strip_suffix(')')?.parse().ok()
+}
+
+/// Marker that precedes the existing publication's remaining time-to-live in
+/// the [`EngineError::MessageAlreadyExists`] message (#1943 review).
+pub(super) const MESSAGE_REMAINING_TTL_MARKER: &str = ", remaining time to live ";
+
+/// The existing publication's remaining time-to-live (ms) carried by a
+/// rendered [`EngineError::MessageAlreadyExists`] message, or `None` when
+/// `message` is not one (or was rendered by a build that did not carry it).
+/// The one parser for this format.
+pub fn message_already_exists_remaining_ttl(message: &str) -> Option<u64> {
+    message_already_exists_key(message)?;
+    let (head, _) = message.rsplit_once(MESSAGE_KEY_MARKER)?;
+    let (_, rest) = head.rsplit_once(MESSAGE_REMAINING_TTL_MARKER)?;
+    rest.strip_suffix("ms")?.parse().ok()
+}
+
+/// Marker that precedes the existing publication's absolute expiry in the
+/// [`EngineError::MessageAlreadyExists`] message (#1943 review).
+pub(super) const MESSAGE_DEADLINE_MARKER: &str = ", expires at ";
+
+/// The existing publication's absolute expiry (engine clock, ms) carried by a
+/// rendered [`EngineError::MessageAlreadyExists`] message, or `None` when
+/// `message` is not one (or was rendered by a build that did not carry it).
+/// The one parser for this format.
+pub fn message_already_exists_deadline(message: &str) -> Option<u64> {
+    message_already_exists_remaining_ttl(message)?;
+    let (head, _) = message.rsplit_once(MESSAGE_KEY_MARKER)?;
+    let (head, _) = head.rsplit_once(MESSAGE_REMAINING_TTL_MARKER)?;
+    let (_, rest) = head.rsplit_once(MESSAGE_DEADLINE_MARKER)?;
+    rest.parse().ok()
+}
+
+/// Marker that heads a rendered [`EngineError::MessageRetryMismatch`]
+/// message, so a host receiving it only as text (a replicated apply, a peer
+/// reply) can tell it from a duplicate: see [`message_retry_mismatch_field`].
+pub(super) const MESSAGE_RETRY_MISMATCH_MARKER: &str = "message retry mismatch: ";
+
+/// Separates the differing field from the rest of a rendered
+/// [`EngineError::MessageRetryMismatch`] message.
+pub(super) const MESSAGE_RETRY_MISMATCH_FIELD: &str = " with a different ";
+
+/// The differing field (`variables` / `timeToLive`) of a rendered
+/// [`EngineError::MessageRetryMismatch`] message (#1943), or `None` when
+/// `message` is not one. The one parser for that format.
+pub fn message_retry_mismatch_field(message: &str) -> Option<&str> {
+    let rest = message.strip_prefix(MESSAGE_RETRY_MISMATCH_MARKER)?;
+    let (_, field) = rest.rsplit_once(MESSAGE_RETRY_MISMATCH_FIELD)?;
+    Some(field)
+}
+
+/// Whether `definition` declares a process-level (root) conditional start
+/// event — the definitions a [`Command::EvaluateConditionalStartEvents`] can
+/// trigger.
+pub(super) fn has_conditional_start(definition: &ProcessDefinition) -> bool {
+    definition
+        .elements
+        .values()
+        .any(|e| e.parent.is_none() && matches!(e.kind, ElementKind::ConditionalStartEvent { .. }))
+}
+
+/// Element classes this migration phase does not remap yet, mirroring Zeebe's
+/// "not supported yet" migration rejections. Returns `Some(reason)` when a
+/// migration touching an active element (or armed boundary runtime) of this kind
+/// must be rejected with [`EngineError::UnsupportedMigration`].
+pub(super) fn unsupported_migration_reason(
+    _kind: &crate::model::ElementKind,
+) -> Option<&'static str> {
+    // Every element class Zeebe migrates is supported; extend here when a new
+    // non-migratable kind appears.
+    None
+}
+
+/// Whether a job's Camunda 8 v2 `retryBackOff` (#933) has elapsed at `now`:
+/// true when no backoff is pending or its instant has been reached.
+pub(super) fn job_backoff_elapsed(job: &state::Job, now: u64) -> bool {
+    job.retry_backoff_until.is_none_or(|until| until <= now)
 }

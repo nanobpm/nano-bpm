@@ -1,5 +1,6 @@
 //! `migration` engine tests (slice 7 of #1201), extracted verbatim.
 use super::*;
+use crate::engine::command::unsupported_migration_reason;
 
 #[test]
 fn modify_terminates_one_element_and_activates_another() {

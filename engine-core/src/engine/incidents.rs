@@ -4,10 +4,7 @@
 //! a private `impl Engine` block. Pure movement of whole methods; no logic
 //! change.
 
-use super::{
-    expression, Engine, IoMappingFailure, RoutingFailure, COLD_ORPHAN_REASON,
-    RESIDENT_ORPHAN_REASON,
-};
+use super::{expression, Engine, RoutingFailure};
 use crate::event::Event;
 use crate::state::{self, Key, ProcessInstanceState};
 
@@ -321,3 +318,23 @@ impl Engine {
             .collect()
     }
 }
+
+/// A `zeebe:ioMapping` source expression that failed to evaluate. Carries a
+/// human-readable `reason` for the `IO_MAPPING_ERROR` incident the caller raises
+/// (#939); the `reason` text embeds the failing mapping's `source` expression and
+/// `target`. Discrimination of an *expected* body-level per-child-binding failure
+/// (`loopCounter` / the configured `inputElement`, absent at the body level) from
+/// a *genuine* failure is done inside [`Engine::eval_io_mappings_tolerating`] by
+/// re-checking the mapping's referenced variables — not by the caller reading a
+/// field off this struct (#946).
+pub(crate) struct IoMappingFailure {
+    pub(crate) reason: String,
+}
+
+/// `reason` of a resident off-heap orphan's `VariablesLost` incident (#1384).
+pub(super) const RESIDENT_ORPHAN_REASON: &str = "variables lost: spill row missing";
+
+/// `reason` of a cold off-heap orphan's `VariablesLost` incident (#1481).
+pub(super) const COLD_ORPHAN_REASON: &str =
+    "variables lost: cold instance row missing from the spill \
+                                  store; the whole instance is unrecoverable";

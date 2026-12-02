@@ -7,7 +7,7 @@ engine's persisted shapes. They serve two jobs at once:
    #1067).** The test [`engine-core/tests/golden_serde_drift.rs`] serializes a
    deterministic, representative corpus and asserts it is **byte-for-byte** equal
    to the files here. Any change to the serialized shape of
-   [`EngineSnapshot`]/[`State`] (`engine-core/src/engine/mod.rs`) or [`Event`]
+   [`EngineSnapshot`]/[`State`] (`engine-core/src/engine/memory.rs`) or [`Event`]
    (`engine-core/src/event.rs`) changes those bytes and fails CI — forcing an
    explicit human decision instead of shipping an incompatible on-disk format
    that only explodes at a production restart (incident #1065). This is the
@@ -27,14 +27,14 @@ engine's persisted shapes. They serve two jobs at once:
     event_witnesses.v<N>.json   # serialized Vec<Event> shape witnesses (NOT a journal)
 
 `<N>` is the [`SNAPSHOT_FORMAT_VERSION`] (from L2 #1068,
-`engine-core/src/engine/mod.rs`) the fixture was produced at. The guard test
+`engine-core/src/engine/memory.rs`) the fixture was produced at. The guard test
 derives the filename from the current `SNAPSHOT_FORMAT_VERSION`, so **bumping the
 version points the guard at a fresh `v<N>` file** you must regenerate, while the
 prior `v<N-1>` files stay checked in as the historical corpus #1071's migrator
 replays. The live `<N>` is always whatever [`SNAPSHOT_FORMAT_VERSION`] resolves
 to at build time — the guard reads it from the constant, so this doc deliberately
 does not restate a specific number here (which would silently drift on the next
-bump); check the constant in `engine-core/src/engine/mod.rs` for the current value.
+bump); check the constant in `engine-core/src/engine/memory.rs` for the current value.
 
 The JSON is emitted in a **canonical** form (object keys sorted, pretty-printed)
 so diffs are reviewable and stable across machines. Do not hand-edit it.

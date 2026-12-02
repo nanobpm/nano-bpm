@@ -345,7 +345,7 @@ second serde job). Two rules, enforced by the #1069 CI drift guard
 - **Breaking change → REQUIRES a version bump + migrator handling.** Renaming or
   removing a variant, retagging, changing a field's type, or reordering in a way
   that changes the serialized form is **not** rescued by serde defaults. It
-  requires bumping `SNAPSHOT_FORMAT_VERSION` (`engine-core/src/engine/mod.rs`,
+  requires bumping `SNAPSHOT_FORMAT_VERSION` (`engine-core/src/engine/memory.rs`,
   #1068) — which the snapshot loader surfaces as a typed `SnapshotLoadError`:
   `FormatMismatch` when the on-disk snapshot is *newer* than this build supports
   (`check_format_version`), or `Corrupt` when an *older* snapshot no longer
