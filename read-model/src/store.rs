@@ -2767,14 +2767,10 @@ impl ReadStore {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         // #2147: archive every correlation history row first, so write-through
         // work a crash or a failed copy dropped is not lost with the tables.
-        if let Some(archive) = &self.archive_path
-            && let Err(e) = copy_correlations_to_archive(&conn, archive, false)
-        {
-            tracing::warn!(
-                error = %e,
-                "failed to reconcile correlation history into the durable audit \
-                 archive before a reseed (#2147)"
-            );
+        // Fail closed: if the copy fails, abort before the destructive rebuild,
+        // since rows missing from the archive could not be reconstructed.
+        if let Some(archive) = &self.archive_path {
+            copy_correlations_to_archive(&conn, archive, false)?;
         }
         rebuild_schema_preserving_retractions(&conn, true)
     }
@@ -14983,6 +14979,31 @@ mod element_instance_tests {
         let rows = shard.correlated_message_subscriptions();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].instance_key, INST);
+        drop(shard);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn failed_reseed_reconcile_preserves_the_live_correlation_rows() {
+        // #2147: if the pre-reseed archive reconcile fails, the reset must
+        // abort rather than drop rows the archive may not hold.
+        let base = temp_base("2147-fail");
+        let mut shard = ReadStore::open(Some(&base.join("a.sqlite"))).unwrap();
+        let mut events = vec![deploy(), created()];
+        events.extend(remote_correlation_events(7_000_001, 42));
+        shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(shard.correlated_message_subscriptions().len(), 1);
+
+        // A directory cannot be attached as a database: the copy fails.
+        let bad = base.join("not-a-db");
+        std::fs::create_dir_all(&bad).unwrap();
+        shard.archive_path = Some(bad);
+        assert!(shard.reset_for_reseed().is_err());
+        assert_eq!(
+            shard.correlated_message_subscriptions().len(),
+            1,
+            "a failed reconcile must leave the live rows in place"
+        );
         drop(shard);
         let _ = std::fs::remove_dir_all(&base);
     }
