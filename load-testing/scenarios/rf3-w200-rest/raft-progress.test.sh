@@ -44,6 +44,15 @@ healthy | check healthy pass "" || fails=$((fails+1))
 # the settle probe (after_only) checks convergence of a lone post-run sample.
 { for n in 0 1 2; do echo "after 1 $n 0 10"; done; } | check settled pass "" 1 || fails=$((fails+1))
 { echo "after 1 0 0 10"; echo "after 1 1 0 10"; echo "after 1 2 0 8"; } | check unsettled fail "node 2: FAILED (partition 0 replica 2 entries behind (bound 0) in after sample 1)" 1 || fails=$((fails+1))
+# leaders keep advancing after the load (background proposals): replicas that
+# reached the fixed post-load target pass even though they differ from each other.
+{ for n in 0 1 2; do echo "target 0 $n 0 $((100+n))"; done
+  echo "after 1 0 0 104"; echo "after 1 1 0 103"; echo "after 1 2 0 102"
+} | check moving-past-target pass "" 1 || fails=$((fails+1))
+# a replica still short of the fixed target fails.
+{ for n in 0 1 2; do echo "target 0 $n 0 100"; done
+  echo "after 1 0 0 104"; echo "after 1 1 0 103"; echo "after 1 2 0 99"
+} | check short-of-target fail "node 2: FAILED (partition 0 replica 1 entries behind (bound 0) in after sample 1)" 1 || fails=$((fails+1))
 # a sampling round where all three scrapes failed (only its marker survives).
 { for s in 1 2 3; do echo "during $s mark"; [ "$s" = 2 ] && continue; for n in 0 1 2; do echo "during $s $n 0 $((s*10))"; done; done
   echo "after 4 mark"; for n in 0 1 2; do echo "after 4 $n 0 40"; done

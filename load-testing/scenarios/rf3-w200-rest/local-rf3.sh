@@ -23,7 +23,8 @@
 #     replicas to converge). The run FAILS if any replica's applied total stops
 #     growing between in-window samples, trails its partition's most advanced
 #     replica by more than RAFT_LAG_DURING (default 5000) entries during the
-#     run or RAFT_LAG_AFTER (default 0) after it, or is missing — HTTP
+#     run or more than RAFT_LAG_AFTER (default 0) short of the fixed
+#     post-load target after it, or is missing — HTTP
 #     readiness and positive throughput alone can mask a stalled follower,
 #     since leaders keep committing on a majority. See raft-progress.awk.
 set -euo pipefail
@@ -100,26 +101,38 @@ for i in 0 1 2; do
     timeout $((DUR + 60)) "$LOADGEN" >"$OUT/loadgen-$i.log" 2>&1 &
   LG+=($!)
 done
-# Sample per-replica Raft progress across the measurement window only (after
-# loadgen's WARMUP_S=15, before its drain), where every replica must advance.
+# Sample per-replica Raft progress across the measurement window only, keyed on
+# loadgen's own MEASURE_START / MEASURE_END markers (startup and ready_pause
+# vary, so a launch-relative timer would drift): start once every loadgen is
+# measuring, stop once every one has left its window.
+all_marked() { for i in 0 1 2; do grep -q "\[loadgen\] $1" "$OUT/loadgen-$i.log" || return 1; done; }
 (
-  sleep 15; k=0; end=$((SECONDS + DUR))
-  while [ "$SECONDS" -lt "$end" ]; do k=$((k+1)); raft_sample during "$k"; sleep "$RAFT_SAMPLE_S"; done
+  wait_end=$((SECONDS + DUR + 60))
+  until all_marked MEASURE_START; do [ "$SECONDS" -lt "$wait_end" ] || exit 0; sleep 0.5; done
+  k=0
+  until all_marked MEASURE_END; do
+    [ "$SECONDS" -lt "$wait_end" ] || break
+    k=$((k+1)); raft_sample during "$k"; sleep "$RAFT_SAMPLE_S"
+  done
 ) >"$OUT/raft-progress.txt" &
 SAMPLER=$!
 # Per-loadgen exit status (`wait a b c` reports only the last child's).
 LGRC=()
 for pid in "${LG[@]}"; do rc=0; wait "$pid" || rc=$?; LGRC+=("$rc"); done
 wait "$SAMPLER" 2>/dev/null || true; SAMPLER=""
-# Post-run convergence: once the load stops every replica must catch up.
-# Retry until a wall-clock RAFT_SETTLE_S deadline (each scrape's timeout is
-# capped by the remaining budget, so hung endpoints cannot stretch it); keep
-# only the final sample. At least one sample is always taken.
+# Post-run convergence: once the load stops every replica must catch up to a
+# FIXED per-partition target — the most advanced replica in a first post-load
+# sample — rather than to a moving maximum (background proposals can keep the
+# leaders advancing, so exact equality across sequential scrapes is not
+# convergence). Retry until a wall-clock RAFT_SETTLE_S deadline (each scrape's
+# timeout is capped by the remaining budget, so hung endpoints cannot stretch
+# it); keep only the final sample. At least one sample is always taken.
 settle_end=$((SECONDS + RAFT_SETTLE_S))
+raft_sample target 0 5 | grep -v ' mark$' >"$OUT/raft-progress-target.txt" || true
 while :; do
   left=$((settle_end - SECONDS)); [ "$left" -ge 1 ] || left=1
   per=$(( (left + 2) / 3 )); [ "$per" -le 5 ] || per=5
-  raft_sample after 999999 "$per" >"$OUT/raft-progress-after.txt"
+  { cat "$OUT/raft-progress-target.txt"; raft_sample after 999999 "$per"; } >"$OUT/raft-progress-after.txt"
   [ -z "$(raft_check 1 "$OUT/raft-progress-after.txt")" ] && break
   [ "$SECONDS" -lt "$settle_end" ] || break
   sleep 1

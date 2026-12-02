@@ -8,6 +8,10 @@
 # Input lines (whitespace-separated): <phase> <sample> <node> <partition> <applied>
 #   phase  = during (sampled inside the load measurement window) | after
 #            (sampled once the load stopped and the cluster settled)
+#          | target (one sample taken right after the load stopped; its
+#            per-partition maximum is the FIXED catch-up target every replica
+#            must reach in `after` samples, instead of the moving maximum —
+#            target rows are not checked themselves)
 #   sample = sample number, increasing over time
 # A line "<phase> <sample> mark" registers a sample with no replica rows, so a
 # sampling round in which every scrape failed is still checked (and fails).
@@ -20,6 +24,7 @@
 BEGIN { for (p = 0; p < partitions + 0; p++) parts[p] = 1 }
 {
   ph = $1; s = $2; n = $3; p = $4; a = $5 + 0
+  if (ph == "target") { if (n != "mark" && (!(p in tmx) || a > tmx[p])) tmx[p] = a; next }
   key = ph SUBSEP s
   if (!(key in seen)) { seen[key] = 1; order[++ns] = key; sph[ns] = ph; snum[ns] = s }
   if (n == "mark") next
@@ -41,7 +46,8 @@ END {
       if (!((key, n) in reported)) { printf "node %d: FAILED (no Raft progress series in %s sample %s)\n", n, ph, snum[i]; continue }
       for (p in parts) {
         if (!((key, n, p) in has)) { printf "node %d: FAILED (partition %s replica missing in %s sample %s)\n", n, p, ph, snum[i]; continue }
-        lag = mx[key, p] - v[key, n, p]
+        ref = (ph == "after" && (p in tmx)) ? tmx[p] : mx[key, p]
+        lag = ref - v[key, n, p]
         if (lag > bound) printf "node %d: FAILED (partition %s replica %d entries behind (bound %d) in %s sample %s)\n", n, p, lag, bound, ph, snum[i]
       }
     }
