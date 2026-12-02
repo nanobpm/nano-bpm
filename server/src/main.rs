@@ -34758,20 +34758,32 @@ async fn main() {
     // isolation) or merged into the public app behind the shared secret.
     let cluster_secret = falcon::cluster_secret_from_env();
     let internal_addr = falcon::internal_addr_from_env();
-    if cluster_secret.is_none() && !server.engine.topology().is_single_node() {
+    let cluster_mount = match falcon::plan_cluster_channel(
+        server.engine.topology().is_single_node(),
+        cluster_secret.is_some(),
+        internal_addr.is_some(),
+    ) {
+        Ok(mount) => mount,
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        }
+    };
+    if cluster_mount == falcon::ClusterMount::Public {
         tracing::warn!(
-            "intra-cluster /cluster channel is UNAUTHENTICATED: set NANOBPMN_CLUSTER_SECRET \
-             (and ideally NANOBPMN_INTERNAL_ADDR) to gate peer traffic — see ADR 0039"
+            "intra-cluster /cluster channel is served on the PUBLIC listener: set \
+             NANOBPMN_INTERNAL_ADDR to isolate peer traffic on a private interface (ADR 0039)"
         );
     }
+    // The cluster router lives in at most one place: a dedicated internal
+    // listener, the public app, or nowhere (single node).
     let cluster_router =
-        falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone());
-    // The cluster router lives in exactly one place: a dedicated internal
-    // listener when an internal address is configured, else merged into the
-    // public app.
-    let (public_cluster_router, internal_cluster_router) = match internal_addr {
-        Some(_) => (None, Some(cluster_router)),
-        None => (Some(cluster_router), None),
+        || falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone());
+    let (public_cluster_router, internal_cluster_router) = match cluster_mount {
+        falcon::ClusterMount::None => (None, None),
+        falcon::ClusterMount::Internal => (None, Some(cluster_router())),
+        falcon::ClusterMount::Public => (Some(cluster_router()), None),
     };
 
     // Clustered partition-0 owner: push the seeded/recovered deployment

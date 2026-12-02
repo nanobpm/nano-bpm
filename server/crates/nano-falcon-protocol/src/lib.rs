@@ -1516,7 +1516,8 @@ pub enum ServerFrame {
 pub const CLUSTER_SECRET_HEADER: &str = "x-nano-cluster-secret";
 
 /// Reads the expected intra-cluster shared secret from the environment
-/// (`NANOBPMN_CLUSTER_SECRET`). An empty/absent value disables authentication.
+/// (`NANOBPMN_CLUSTER_SECRET`). An empty/absent value is `None`; a multi-node
+/// gateway then refuses to start (#2302), and a single node mounts no `/cluster`.
 pub fn cluster_secret_from_env() -> Option<String> {
     std::env::var("NANOBPMN_CLUSTER_SECRET")
         .ok()

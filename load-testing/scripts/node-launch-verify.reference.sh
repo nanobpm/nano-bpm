@@ -23,9 +23,10 @@ EXP_MODE="${4:-}"
 EXP_ENDPOINT="${5:-}"
 # Falcon cluster-channel secret (ADR 0039). Peers dial /cluster; when this is set the
 # handshake requires x-nano-cluster-secret. Forwarded by deploy.sh as $6 from
-# NANO_CLUSTER_SECRET. Omitted (default) => /cluster is open (single-VPC load test;
-# a multi-node deployment then logs a startup warning). All nodes must share the value.
+# NANO_CLUSTER_SECRET. Required: a multi-node gateway refuses to start without it
+# (#2302). All nodes must share the value.
 CLUSTER_SECRET="${6:-}"
+[ -n "$CLUSTER_SECRET" ] || { echo "node-launch-verify: cluster secret (\$6) is required (#2302)" >&2; exit 2; }
 NID="${HOSTNAME##*-}"
 NODES="http://10.128.0.19:8080,http://10.128.0.20:8080,http://10.128.0.18:8080"
 cp -f "$HOME/nano-gw-new" "$HOME/nano-gw"
