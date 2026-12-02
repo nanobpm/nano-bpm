@@ -737,3 +737,618 @@ test('canonicaliseXml rewrites random-UUID ids deterministically', () => {
   // a non-UUID id is left untouched
   assert.equal(canonicaliseXml('<serviceTask id="task1"/>'), '<serviceTask id="task1"/>');
 });
+
+// --- runtime-parameterised Consumer fields (#1713) ---------------------------
+
+const PARAMETERISED_MI_SRC = `
+@RunWith(Parameterized.class)
+public class MultiInstanceActivityTest {
+  private static final String PROCESS_ID = "process";
+  private static final String ELEMENT_ID = "task";
+  private static final Consumer<MultiInstanceLoopCharacteristicsBuilder> INPUT_VARIABLE_BUILDER =
+      multiInstance(m -> m.zeebeInputCollectionExpression("items").zeebeInputElement("item"));
+
+  @Parameterized.Parameter(0)
+  public String loopCharacteristics;
+
+  @Parameterized.Parameter(1)
+  public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+
+  @Parameterized.Parameter(2)
+  public List<Tuple> expectedLifecycle;
+
+  private String jobType;
+
+  private BpmnModelInstance process(
+      final Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+    return Bpmn.createExecutableProcess(PROCESS_ID)
+        .startEvent()
+        .serviceTask(
+            ELEMENT_ID,
+            t -> t.zeebeJobType(jobType).multiInstance(INPUT_VARIABLE_BUILDER.andThen(builder)))
+        .endEvent()
+        .done();
+  }
+
+  @Parameterized.Parameters(name = "{0} multi-instance")
+  public static Object[][] parameters() {
+    return new Object[][] {
+      {"parallel", multiInstance(m -> m.parallel()), parallelLifecycle()},
+      {"sequential", multiInstance(m -> m.sequential()), sequentialLifecycle()},
+    };
+  }
+
+  private static Consumer<MultiInstanceLoopCharacteristicsBuilder> multiInstance(
+      final Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+    return builder;
+  }
+
+  @Test
+  public void shouldSetOutputElementVariable() {
+    ENGINE.deployment().withXmlResource(process(miBuilder)).deploy();
+  }
+
+  @Test
+  public void inline() {
+    final BpmnModelInstance process =
+        Bpmn.createExecutableProcess(PROCESS_ID)
+            .startEvent()
+            .serviceTask(
+                ELEMENT_ID,
+                t ->
+                    t.zeebeJobType(jobType)
+                        .multiInstance(
+                            m -> {
+                              m.zeebeInputCollectionExpression("items")
+                                  .zeebeInputElement("item");
+                              miBuilder.accept(m);
+                            }))
+            .endEvent()
+            .done();
+  }
+}
+`;
+
+test('collectParameterisedConsumers binds each @Parameters row to the Consumer field', async () => {
+  const { collectParameterisedConsumers } = await import('./harvest.mjs');
+  const p = collectParameterisedConsumers(stripComments(PARAMETERISED_MI_SRC));
+  assert.deepEqual(p, {
+    fields: ['miBuilder'],
+    rows: [
+      { label: 'parallel', consumers: { miBuilder: 'm -> m.parallel()' } },
+      { label: 'sequential', consumers: { miBuilder: 'm -> m.sequential()' } },
+    ],
+  });
+});
+
+test('a helper chain bound to a parameterised Consumer harvests one model per parameterisation', () => {
+  const chains = parseFile(PARAMETERISED_MI_SRC);
+  // 2 chains x 2 parameterisations
+  assert.equal(chains.length, 4);
+  for (const c of chains) assert.equal(c.reason, null, JSON.stringify(c));
+  assert.deepEqual(chains.map((c) => [c.index, c.variant]),
+    [[0, 'parallel'], [0, 'sequential'], [1, 'parallel'], [1, 'sequential']]);
+  const helperPar = chains[0].calls.map((c) => c.m);
+  assert.deepEqual(helperPar, [
+    'startEvent', 'serviceTask', 'zeebeJobType', 'multiInstance',
+    'zeebeInputCollectionExpression', 'zeebeInputElement', 'parallel', 'pop', 'endEvent',
+  ]);
+  assert.ok(chains[1].calls.some((c) => c.m === 'sequential'));
+  assert.ok(!chains[1].calls.some((c) => c.m === 'parallel'));
+  // the inline `m -> { …; miBuilder.accept(m); }` block form
+  assert.deepEqual(chains[2].calls.map((c) => c.m), helperPar);
+  assert.ok(chains[3].calls.some((c) => c.m === 'sequential'));
+});
+
+test('a chain that does not reference the parameterised Consumer is harvested once', () => {
+  const src = PARAMETERISED_MI_SRC.replace(
+    '@Test\n  public void inline',
+    '@Test public void plain() { Bpmn.createExecutableProcess("x").startEvent().endEvent().done(); }\n  @Test\n  public void inline');
+  const chains = parseFile(src);
+  const plain = chains.filter((c) => c.processId === 'x');
+  assert.equal(plain.length, 1);
+  assert.equal(plain[0].variant, null);
+});
+
+test('a helper Consumer parameter with no parameterised call site stays unparseable', () => {
+  const src = PARAMETERISED_MI_SRC.replace('process(miBuilder)', 'process(somethingElse)');
+  const chains = parseFile(src);
+  assert.match(chains[0].reason, /unresolved-arg/);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a final local only resolves inside its own method, not file-wide (#1713)', () => {
+  const src = `
+    class T {
+      private static final String P = "p";
+      private String jobType;
+      void a() {
+        Bpmn.createExecutableProcess(P).startEvent().serviceTask("t", t -> t.zeebeJobType(jobType)).endEvent().done();
+      }
+      void b() {
+        final var jobType = "nestedMiJobType";
+        Bpmn.createExecutableProcess(P).startEvent().serviceTask("t", t -> t.zeebeJobType(jobType)).endEvent().done();
+      }
+    }`;
+  const chains = parseFile(src);
+  const jt = (c) => c.calls.find((x) => x.m === 'zeebeJobType').args[0];
+  assert.equal(jt(chains[0]), 'jobType'); // the runtime field -> placeholder
+  assert.equal(jt(chains[1]), 'nestedMiJobType'); // the method's own local
+});
+
+test('colliding or empty @Parameters row labels yield unique nonempty variants (#2264 review)', async () => {
+  const { collectParameterisedConsumers } = await import('./harvest.mjs');
+  const src = `
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters(name = "{0}")
+      public static Object[][] p() {
+        return new Object[][] {
+          {"a b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+          {"a.b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()},
+          {"a b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+          {"..", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+        };
+      }
+    }`;
+  const labels = collectParameterisedConsumers(stripComments(src)).rows.map((r) => r.label);
+  assert.deepEqual(labels, ['a_b', 'a_b-p1', 'a_b-p2', 'p3']);
+});
+
+test('a multi-statement lambda whose earlier statement advances the receiver is rejected (#2264 review)', () => {
+  assert.equal(typeof
+    resolveLambda('sp -> { sp.embeddedSubProcess().startEvent().endEvent(); sp.name("Subprocess"); }'),
+    'symbol');
+  // receiver-preserving statements (incl. a balanced nested scope) still resolve
+  const ok = resolveLambda('t -> { t.zeebeJobType("j"); t.multiInstance(m -> m.parallel()); t.name("n"); }');
+  assert.ok(Array.isArray(ok), String(ok));
+  // a receiver-advancing statement textually identical to the last one is
+  // still guarded (the check is positional, not by statement text)
+  assert.equal(typeof
+    resolveLambda('sp -> { sp.embeddedSubProcess().startEvent().endEvent(); sp.embeddedSubProcess().startEvent().endEvent(); }'),
+    'symbol');
+});
+
+test('a nested class constant is class-level, not a method local (#2264 review)', () => {
+  const src = `
+    class T {
+      static class Inner {
+        private static final String PROCESS_ID = "process";
+        void a() {
+          Bpmn.createExecutableProcess(PROCESS_ID).startEvent().endEvent().done();
+        }
+      }
+    }`;
+  const chains = parseFile(src);
+  assert.equal(chains[0].reason, null, JSON.stringify(chains[0]));
+  assert.equal(chains[0].processId, 'process');
+});
+
+test('@Parameters rows come only from the provider\'s returned initializer (#2264 review)', async () => {
+  const { collectParameterisedConsumers } = await import('./harvest.mjs');
+  const field = '@Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;';
+  const later = 'static Object[][] other() { return new Object[][] { {"x", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()} }; }';
+  // provider returns a helper result: a later unrelated array must not supply rows
+  assert.equal(collectParameterisedConsumers(stripComments(`class T { ${field}
+    @Parameterized.Parameters public static Object[][] p() { return build(); } ${later} }`)), null);
+  // an unused array before the real return must not win
+  const viaLocal = collectParameterisedConsumers(stripComments(`class T { ${field}
+    @Parameterized.Parameters public static Object[][] p() {
+      Object[][] unused = new Object[][] { {"u", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()} };
+      Object[][] rows = new Object[][] { {"r", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      return rows;
+    } }`));
+  assert.deepEqual(viaLocal.rows.map((r) => r.label), ['r']);
+  assert.match(viaLocal.rows[0].consumers.miBuilder, /m -> m\.sequential\(\)$/);
+});
+
+test('X.accept(param) keeps the scope restoration of a named Consumer (#2264 review)', () => {
+  const calls = resolveLambda('t -> { t.zeebeJobType("j"); CONFIG.accept(t); }', {},
+    0, { CONFIG: 't -> t.multiInstance(m -> m.parallel())' });
+  assert.deepEqual(calls.map((c) => c.m), ['zeebeJobType', 'multiInstance', 'parallel', 'pop']);
+});
+
+test('a string literal naming the parameterised field is not a dependency (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+                                {"b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      }
+      void t() { Bpmn.createExecutableProcess("miBuilder").startEvent().endEvent().done(); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a finished local-class method does not become the enclosing method (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      void outer() {
+        final String PID = "proc";
+        Runnable r = new Runnable() { public void run() { int x = 1; } };
+        Bpmn.createExecutableProcess(PID).startEvent().endEvent().done();
+      }
+    }`);
+  assert.equal(chains[0].reason, null, JSON.stringify(chains[0]));
+  assert.equal(chains[0].processId, 'proc');
+});
+
+test('a provider with an undecodable row is rejected, not partially enumerated (#2264 review)', async () => {
+  const { collectParameterisedConsumers } = await import('./harvest.mjs');
+  const src = `class T {
+    @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+    @Parameterized.Parameters public static Object[][] p() {
+      return new Object[][] { {"par", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+        new Object[] {"seq", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+    } }`;
+  assert.equal(collectParameterisedConsumers(stripComments(src)), null);
+});
+
+test('a reassigned or mutated provider local is rejected (#2264 review)', async () => {
+  const { collectParameterisedConsumers } = await import('./harvest.mjs');
+  const field = '@Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;';
+  const init = 'Object[][] rows = new Object[][] { {"r", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()} };';
+  for (const extra of ['rows = other();', 'rows[0][1] = null;', 'mutate(rows);']) {
+    const src = `class T { ${field}
+      @Parameterized.Parameters public static Object[][] p() { ${init} ${extra} return rows; } }`;
+    assert.equal(collectParameterisedConsumers(stripComments(src)), null, extra);
+  }
+});
+
+test('a receiver-changing FINAL statement of a multi-statement lambda is rejected (#2264 review)', () => {
+  assert.equal(typeof resolveLambda('t -> { t.zeebeJobType("job"); t.endEvent("inner"); }'), 'symbol');
+  const chain = parseChain(
+    'Bpmn.createExecutableProcess("p").startEvent().serviceTask("task", t -> { t.zeebeJobType("job"); t.endEvent("inner"); }).endEvent("outer").done();',
+    0);
+  assert.notEqual(chain.reason, null);
+});
+
+test('constants of a lexically enclosing method are visible inside an anonymous-class method (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      void outer() {
+        final String PID = "proc";
+        Runnable r = new Runnable() { public void run() {
+          Bpmn.createExecutableProcess(PID).startEvent().endEvent().done();
+        } };
+      }
+    }`);
+  assert.equal(chains[0].reason, null, JSON.stringify(chains[0]));
+  assert.equal(chains[0].processId, 'proc');
+});
+
+test('a helper parameter shadowing the parameterised field binds via its call sites only (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+                                {"b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      }
+      BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder) {
+        return Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+      }
+      void t() { process(m -> m.sequential()); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a local Consumer shadowing the parameterised field is not expanded per row (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+                                {"b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      }
+      void t() {
+        final Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder = m -> m.sequential();
+        Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+      }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a `var` local shadowing the parameterised field is not expanded per row (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+                                {"b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      }
+      void t() {
+        final var miBuilder = (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential();
+        Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+      }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a declared-then-assigned local shadowing the parameterised field is not expanded per row (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+                                {"b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      }
+      void t() {
+        Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+        miBuilder = m -> m.sequential();
+        Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+      }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+// Helper-call argument resolution respects lexical scoping: a call site's
+// argument binds the helper parameter to the field only when, at THAT call
+// site, the name resolves to the field rather than a shadowing binding.
+const SHADOW_HDR = `
+      private static final Consumer<MultiInstanceLoopCharacteristicsBuilder> INPUT = m -> m.zeebeInputCollectionExpression("=[1]");
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"parallel", multiInstance(m -> m.parallel())},
+                                {"sequential", multiInstance(m -> m.sequential())} };
+      }
+      private static Consumer<MultiInstanceLoopCharacteristicsBuilder> multiInstance(
+          final Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+        return builder;
+      }
+      BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> b) {
+        return Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(INPUT.andThen(b))).endEvent().done();
+      }`;
+
+for (const [form, decl] of [
+  ['typed local', 'final Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder = m -> m.sequential();'],
+  ['var local', 'var miBuilder = (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential();'],
+]) {
+  test(`a helper called with a ${form} shadowing the field is not expanded per row (#2264 review)`, () => {
+    const chains = parseFile(`class T {${SHADOW_HDR}
+      void t() { ${decl} process(miBuilder); }
+    }`);
+    assert.equal(chains.length, 1);
+    assert.equal(chains[0].variant, null);
+  });
+}
+
+test('a helper called with a shadowing method parameter is not expanded per row (#2264 review)', () => {
+  const chains = parseFile(`class T {${SHADOW_HDR}
+      void run(Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder) { process(miBuilder); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a helper called with a shadowing lambda parameter is not expanded per row (#2264 review)', () => {
+  const chains = parseFile(`class T {${SHADOW_HDR}
+      void t() { list.forEach(miBuilder -> process(miBuilder)); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a helper called with the field AND with a shadowed name yields correct parallel and sequential variants (#2264 review)', () => {
+  const chains = parseFile(`class T {${SHADOW_HDR}
+      void shadowed() { final Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder = m -> m.sequential(); process(miBuilder); }
+      void field() { process(miBuilder); }
+    }`);
+  assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
+  for (const c of chains) assert.equal(c.reason, null, JSON.stringify(c));
+  const ms = chains.map((c) => c.calls.map((x) => x.m));
+  assert.ok(ms[0].includes('parallel') && !ms[0].includes('sequential'));
+  assert.ok(ms[1].includes('sequential') && !ms[1].includes('parallel'));
+});
+
+test('`return miBuilder;` is not a shadowing declaration (#2264 review)', () => {
+  const chains = parseFile(`class T {${SHADOW_HDR}
+      Object g() { return miBuilder; }
+      void field() { process(miBuilder); }
+    }`);
+  assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
+});
+
+// Names are resolved per use against only the still-OPEN lexical scopes
+// (#2264 review): captured outer parameters shadow, in-chain lambda
+// parameters shadow, and an expired binding does not.
+test('an outer method parameter captured by an anonymous-class method shadows the field (#2264 review)', () => {
+  const chains = parseFile(`class T {${SHADOW_HDR}
+      void run(Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder) {
+        new Runnable() { public void run() { process(miBuilder); } };
+      }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('an in-chain lambda parameter named like the field is not a field use (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+                                {"b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      }
+      void t() {
+        Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder -> miBuilder.sequential())).endEvent().done();
+      }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+for (const [form, expired] of [
+  ['finished expression lambda', 'list.forEach(miBuilder -> miBuilder.toString());'],
+  ['closed block local', '{ final Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder = m -> m.sequential(); }'],
+]) {
+  test(`a ${form} does not suppress a later genuine field use (#2264 review)`, () => {
+    const chains = parseFile(`class T {${SHADOW_HDR}
+      void field() { ${expired} process(miBuilder); }
+    }`);
+    assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
+  });
+}
+
+// A local declared in a for/try header stays in scope through the governed
+// statement, so it shadows the field there (#2264 review).
+for (const [form, body] of [
+  ['enhanced-for block', 'for (Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder : bs) { process(miBuilder); }'],
+  ['enhanced-for statement', 'for (Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder : bs) process(miBuilder);'],
+  ['classic for', 'for (Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder = null; ; ) { process(miBuilder); }'],
+  ['try-with-resources', 'try (var miBuilder = res()) { process(miBuilder); }'],
+]) {
+  test(`a helper called with a ${form} local shadowing the field is not expanded per row (#2264 review)`, () => {
+    const chains = parseFile(`class T {${SHADOW_HDR}
+      void t(java.util.List<Consumer<MultiInstanceLoopCharacteristicsBuilder>> bs) { ${body} }
+    }`);
+    assert.equal(chains.length, 1);
+    assert.equal(chains[0].variant, null);
+  });
+}
+
+test('a for-header local goes out of scope after its loop (#2264 review)', () => {
+  const chains = parseFile(`class T {${SHADOW_HDR}
+      void t(java.util.List<Consumer<MultiInstanceLoopCharacteristicsBuilder>> bs) {
+        for (Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder : bs) { bs.size(); }
+        process(miBuilder);
+      }
+    }`);
+  assert.equal(chains.length, 2);
+});
+
+test('a non-identity lambda helper in a @Parameters row is not unwrapped (#2264 review)', async () => {
+  const { collectParameterisedConsumers, isIdentityHelper } = await import('./harvest.mjs');
+  const mk = (helper) => `class T {
+  @Parameterized.Parameter(0) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+  @Parameterized.Parameters public static Object[][] parameters() {
+    return new Object[][] { {forceSequential(m -> m.parallel())} };
+  }
+  ${helper}
+}`;
+  const transform = 'private static Consumer<MultiInstanceLoopCharacteristicsBuilder> forceSequential(final Consumer<MultiInstanceLoopCharacteristicsBuilder> b) { return m -> m.sequential(); }';
+  const identity = 'private static Consumer<MultiInstanceLoopCharacteristicsBuilder> forceSequential(final Consumer<MultiInstanceLoopCharacteristicsBuilder> b) { return b; }';
+  assert.deepEqual(collectParameterisedConsumers(stripComments(mk(transform))).rows[0].consumers, {});
+  assert.deepEqual(collectParameterisedConsumers(stripComments(mk(identity))).rows[0].consumers,
+    { miBuilder: 'm -> m.parallel()' });
+  // Undeclared helper (unknown body) is not identity either.
+  assert.equal(isIdentityHelper(mk(''), 'forceSequential'), false);
+});
+
+test('a reassigned parameterised Consumer field is not bound to its row value (#2264 review)', () => {
+  for (const write of ['miBuilder = m -> m.sequential();', 'this.miBuilder = m -> m.sequential();']) {
+    const src = `class T {
+  @Parameterized.Parameter(0) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+  @Parameterized.Parameters public static Object[][] parameters() {
+    return new Object[][] { {m -> m.parallel()}, {m -> m.sequential()} };
+  }
+  @Test public void t() {
+    ${write}
+    Bpmn.createExecutableProcess("p").startEvent()
+      .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+  }
+}`;
+    const chains = parseFile(src);
+    assert.ok(chains.length > 0);
+    for (const c of chains) assert.notEqual(c.reason, null, `${write}: ${JSON.stringify(c)}`);
+  }
+});
+
+// Helper-parameter binding must be sound (#2264 review round 3): only a
+// single-parameter helper binds by `name(field)` call sites, and a helper
+// parameter reassigned before the chain leaves the chain unresolved.
+test('a two-parameter overload is not bound by a one-argument call site (#2264 review)', () => {
+  const chains = parseFile(`class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"parallel", m -> m.parallel()}, {"sequential", m -> m.sequential()} };
+      }
+      BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> a, Consumer<MultiInstanceLoopCharacteristicsBuilder> b) {
+        return Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(a.andThen(b))).endEvent().done();
+      }
+      void t() { process(miBuilder); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a helper parameter reassigned before the chain leaves every row unresolved (#2264 review)', () => {
+  const chains = parseFile(`class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"parallel", m -> m.parallel()}, {"sequential", m -> m.sequential()} };
+      }
+      BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+        builder = m -> m.sequential();
+        return Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(builder)).endEvent().done();
+      }
+      void t() { process(miBuilder); }
+    }`);
+  assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
+  for (const c of chains) assert.match(c.reason ?? '', /parameterised-consumer-unresolved/);
+});
+
+test('two parameterised fields passed to the same helper leave every row unresolved (#2264 review)', () => {
+  const chains = parseFile(`class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> first;
+      @Parameterized.Parameter(2) public Consumer<MultiInstanceLoopCharacteristicsBuilder> second;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", m -> m.parallel(), m -> m.sequential()} };
+      }
+      BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+        return Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(builder)).endEvent().done();
+      }
+      void t() { process(first); process(second); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.match(chains[0].reason ?? '', /parameterised-consumer-unresolved.*ambiguous/);
+});
+
+test('a row lambda naming a constant shadowed by a chain-method local is unresolved (#2264 review)', () => {
+  const chains = parseFile(`class T {
+      static final String ITEM = "rowItem";
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"parallel", m -> m.parallel().zeebeInputElement(ITEM)} };
+      }
+      void t() {
+        final String ITEM = "testItem";
+        Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+      }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.match(chains[0].reason ?? '', /method-local ITEM/);
+  assert.ok(!JSON.stringify(chains[0].calls).includes('testItem'));
+});
+
+test('a row lambda naming an unshadowed class constant resolves it (#2264 review)', () => {
+  const chains = parseFile(`class T {
+      static final String ITEM = "rowItem";
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"parallel", m -> m.parallel().zeebeInputElement(ITEM)} };
+      }
+      void t() {
+        Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder)).endEvent().done();
+      }
+    }`);
+  assert.equal(chains[0].reason, null, JSON.stringify(chains[0]));
+  assert.ok(JSON.stringify(chains[0].calls).includes('rowItem'));
+});

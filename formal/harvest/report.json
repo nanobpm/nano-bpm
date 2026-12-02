@@ -9,10 +9,10 @@
   },
   "counts": {
     "scannedFiles": 81,
-    "harvested": 109,
+    "harvested": 115,
     "runnable": 50,
     "unverified": 6,
-    "outOfScope": 467
+    "outOfScope": 470
   },
   "unverified": [
     {
@@ -47,9 +47,9 @@
     }
   ],
   "outOfScopeBreakdown": {
-    "unparseable": 414,
+    "unparseable": 411,
     "normalise": 2,
-    "run": 51
+    "run": 57
   },
   "unparseableByClass": [
     {
@@ -360,9 +360,9 @@
     },
     {
       "testClass": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/multiinstance/MultiInstanceActivityTest",
-      "unparseable": 4,
-      "harvested": 0,
-      "fullyUnparseable": true
+      "unparseable": 1,
+      "harvested": 6,
+      "fullyUnparseable": false
     },
     {
       "testClass": "zeebe/engine/src/test/java/io/camunda/zeebe/engine/processing/bpmn/multiinstance/MultiInstanceCallActivityTest",
