@@ -23,6 +23,7 @@
 //     in.
 
 import {
+  canonicalJson,
   emptyObservation,
   MAX_JOBS_TO_ACTIVATE,
   variablesFromSearchItems,
@@ -125,10 +126,11 @@ export function isAwaitCompletionTimeout(err) {
 }
 
 // Canonical form of a variable value for the readiness witness: the JSON
-// serialisation, so the harness's written value and the query API's JSON
-// `value` string compare equal regardless of formatting.
+// key-order-insensitive serialisation (the single `canonicalJson` of
+// observation.mjs), so the harness's written value and the query API's JSON
+// `value` string compare equal regardless of formatting or object key order.
 function canonicalValue(v) {
-  return JSON.stringify(v ?? null);
+  return canonicalJson(v ?? null);
 }
 
 // Record the variables (name -> latest written value) the harness writes into
@@ -520,7 +522,7 @@ export class CamundaBackend {
         if (seen.get(n) !== v) missing.push(n);
       }
       const sig = JSON.stringify(
-        items.map((i) => [i.name, i.value]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+        items.map((i) => [i.name, seen.get(i.name) ?? i.value]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
       );
       if (missing.length === 0 && sig === prevSig) break;
       prevSig = sig;

@@ -1528,3 +1528,55 @@ test("CamundaBackend message start: a stale value of an overwritten variable is 
     await once(server, "close");
   }
 });
+
+test("CamundaBackend message start: a written object matches its exported value regardless of key order (#2366)", async () => {
+  let searches = 0;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const path = req.url.replace(/^.*\/v2/, "");
+      const reply = (status, obj) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+      if (path === "/jobs/activation") {
+        return reply(200, { jobs: [{ jobKey: "9", processInstanceKey: "31" }] });
+      }
+      if (path === "/process-instances/31") {
+        return reply(200, { processDefinitionId: "P", state: "COMPLETED" });
+      }
+      if (path === "/variables/search") {
+        searches += 1;
+        // Exported with nested keys in a different order than written.
+        const items = [{ name: "order", value: '{"nested":{"a":2,"z":1}}', isTruncated: false },
+          { name: "done", value: "true", isTruncated: false },
+        ];
+        return reply(200, { items, page: { endCursor: null } });
+      }
+      return reply(200, {});
+    });
+  });
+  server.listen(0);
+  await once(server, "listening");
+  const { port } = server.address();
+  try {
+    const backend = new CamundaBackend({ address: `http://127.0.0.1:${port}` });
+    const handle = await backend.startByMessage("P", {
+      op: "publishMessage",
+      name: "M",
+      correlationKey: "k",
+      variables: { order: { nested: { z: 1, a: 2 } } },
+      timeToLive: 600000,
+    });
+    await backend.activateAndComplete(handle, "a", { done: true });
+    const obs = await backend.observe(handle);
+    assert.equal(obs.completed, true);
+    assert.deepEqual(obs.variables, { order: { nested: { a: 2, z: 1 } }, done: true });
+    assert.equal(searches, 2);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, "close");
+  }
+});
