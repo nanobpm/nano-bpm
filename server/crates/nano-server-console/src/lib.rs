@@ -1133,7 +1133,11 @@ async fn gateway_proxy(
     let parsed = match reqwest::Url::parse(&target) {
         Ok(u) => u,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, format!("bad X-Gateway-Target: {e}")).into_response();
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("bad X-Gateway-Target: {e}"),
+            )
+                .into_response();
         }
     };
     let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default()) else {
@@ -1253,10 +1257,7 @@ fn gateway_proxy_target_allowed(url: &reqwest::Url, allowlist: &str) -> bool {
 
 /// Reads an upstream body, failing once it exceeds `cap` bytes.
 async fn read_capped(upstream: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
-    if upstream
-        .content_length()
-        .is_some_and(|n| n > cap as u64)
-    {
+    if upstream.content_length().is_some_and(|n| n > cap as u64) {
         return Err(format!("upstream response exceeds {cap} bytes"));
     }
     let mut out = Vec::new();
@@ -5469,9 +5470,11 @@ mod app_view_ws_tests {
         super::projects::supervisor()
             .test_force_running(name, console)
             .await;
-        let resp = reqwest::get(format!("http://127.0.0.1:{console}/console/app-view/{name}/"))
-            .await
-            .unwrap();
+        let resp = reqwest::get(format!(
+            "http://127.0.0.1:{console}/console/app-view/{name}/"
+        ))
+        .await
+        .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
     }
 
@@ -5494,7 +5497,10 @@ mod app_view_ws_tests {
 
     #[tokio::test]
     async fn gateway_proxy_refuses_self_target_and_marks_requests() {
-        let app = Router::new().route("/console/api/gateway-proxy/{*path}", any(super::gateway_proxy));
+        let app = Router::new().route(
+            "/console/api/gateway-proxy/{*path}",
+            any(super::gateway_proxy),
+        );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -5509,7 +5515,9 @@ mod app_view_ws_tests {
             format!("http://0.0.0.0:{port}"),
         ] {
             let resp = client
-                .get(format!("http://127.0.0.1:{port}/console/api/gateway-proxy/v2/topology"))
+                .get(format!(
+                    "http://127.0.0.1:{port}/console/api/gateway-proxy/v2/topology"
+                ))
                 .header("x-gateway-target", &target)
                 .send()
                 .await
@@ -5519,7 +5527,9 @@ mod app_view_ws_tests {
 
         // A non-loopback, non-allowlisted target is refused.
         let resp = client
-            .get(format!("http://127.0.0.1:{port}/console/api/gateway-proxy/v2/topology"))
+            .get(format!(
+                "http://127.0.0.1:{port}/console/api/gateway-proxy/v2/topology"
+            ))
             .header("x-gateway-target", "http://203.0.113.9:8080")
             .send()
             .await
@@ -5548,7 +5558,9 @@ mod app_view_ws_tests {
             axum::serve(ul, upstream).await.unwrap();
         });
         let resp = client
-            .get(format!("http://127.0.0.1:{port}/console/api/gateway-proxy/v2/topology"))
+            .get(format!(
+                "http://127.0.0.1:{port}/console/api/gateway-proxy/v2/topology"
+            ))
             .header("x-gateway-target", format!("http://127.0.0.1:{uport}"))
             .send()
             .await
@@ -5560,10 +5572,22 @@ mod app_view_ws_tests {
     #[test]
     fn gateway_proxy_allowlist() {
         let u = |s: &str| reqwest::Url::parse(s).unwrap();
-        assert!(super::gateway_proxy_target_allowed(&u("http://localhost:8088"), ""));
-        assert!(super::gateway_proxy_target_allowed(&u("http://127.0.0.1:26500"), ""));
-        assert!(!super::gateway_proxy_target_allowed(&u("http://10.0.0.5:8080"), ""));
-        assert!(!super::gateway_proxy_target_allowed(&u("http://169.254.169.254"), ""));
+        assert!(super::gateway_proxy_target_allowed(
+            &u("http://localhost:8088"),
+            ""
+        ));
+        assert!(super::gateway_proxy_target_allowed(
+            &u("http://127.0.0.1:26500"),
+            ""
+        ));
+        assert!(!super::gateway_proxy_target_allowed(
+            &u("http://10.0.0.5:8080"),
+            ""
+        ));
+        assert!(!super::gateway_proxy_target_allowed(
+            &u("http://169.254.169.254"),
+            ""
+        ));
         assert!(super::gateway_proxy_target_allowed(
             &u("https://c8.example:443"),
             "http://other, https://c8.example"

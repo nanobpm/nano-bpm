@@ -98,7 +98,10 @@ pub fn register_self_port(port: u16) {
 
 /// Ports this process serves on.
 pub fn registered_self_ports() -> Vec<u16> {
-    self_ports().lock().unwrap_or_else(|e| e.into_inner()).clone()
+    self_ports()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
 /// True when `ip` is an address of this host: loopback, unspecified, or one we
@@ -294,9 +297,10 @@ mod tests {
             .header(PROXIED_HEADER, "1")
             .body(Body::empty())
             .unwrap();
-        req.extensions_mut().insert(ConnectInfo(nano_server_net::PeerAddr(
-            "127.0.0.1:40000".parse().unwrap(),
-        )));
+        req.extensions_mut()
+            .insert(ConnectInfo(nano_server_net::PeerAddr(
+                "127.0.0.1:40000".parse().unwrap(),
+            )));
         assert_eq!(
             app.oneshot(req).await.unwrap().status(),
             StatusCode::FORBIDDEN
@@ -321,7 +325,9 @@ mod tests {
 
     #[test]
     fn webhook_ingress_and_non_api_paths_are_open() {
-        assert!(!requires_local_operator("/console/api/projects/acme/hooks/t1"));
+        assert!(!requires_local_operator(
+            "/console/api/projects/acme/hooks/t1"
+        ));
         assert!(requires_local_operator("/console/api/projects/acme/hooks"));
         assert!(requires_local_operator(
             "/console/api/projects/acme/hooks/t1/extra"

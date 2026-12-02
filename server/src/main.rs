@@ -32273,7 +32273,9 @@ mod console_observe_guard_tests {
         assert!(!is_console_authoring_path("/console/api/config/server"));
         assert!(is_console_authoring_path("/console/api/config/ide"));
         // the server-side HTTP client (issue #2299) is refused in observe mode
-        assert!(is_console_authoring_path("/console/api/gateway-proxy/v2/topology"));
+        assert!(is_console_authoring_path(
+            "/console/api/gateway-proxy/v2/topology"
+        ));
     }
 }
 
@@ -34653,9 +34655,7 @@ async fn main() {
                     .ok()
                     .as_deref(),
             ) {
-                tracing::warn!(
-                    "NANOBPM_CONSOLE_REMOTE=on: the console API accepts remote peers"
-                );
+                tracing::warn!("NANOBPM_CONSOLE_REMOTE=on: the console API accepts remote peers");
             } else {
                 console = console.layer(axum::middleware::from_fn(
                     nano_server_console::local_operator::local_operator_guard,

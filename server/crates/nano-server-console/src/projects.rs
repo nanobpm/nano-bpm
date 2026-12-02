@@ -1479,9 +1479,7 @@ pub(crate) fn project_env_name_allowed(name: &str) -> bool {
     ];
     const DENY_PREFIX: &[&str] = &["LD_", "DYLD_", "NPM_CONFIG_", "BUN_", "DENO_"];
     !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !DENY.contains(&upper.as_str())
         && !DENY_PREFIX.iter().any(|p| upper.starts_with(p))
 }
@@ -6484,12 +6482,7 @@ pub fn file_tree(name: &str) -> Option<Vec<FileNode>> {
 
 /// Walks the project collecting `(zip-relative-path, bytes)` for every file,
 /// skipping caches and the compiled `dist/` output unless asked.
-fn collect_files(
-    dir: &Path,
-    prefix: &str,
-    opts: ExportOptions,
-    out: &mut Vec<(String, Vec<u8>)>,
-) {
+fn collect_files(dir: &Path, prefix: &str, opts: ExportOptions, out: &mut Vec<(String, Vec<u8>)>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -10654,7 +10647,8 @@ mod tests {
             assert!(project_env_name_allowed(ok), "{ok}");
         }
         let mut cfg = ProjectConfig::new("p", "");
-        cfg.env.insert("NODE_OPTIONS".into(), "--require /tmp/x.js".into());
+        cfg.env
+            .insert("NODE_OPTIONS".into(), "--require /tmp/x.js".into());
         cfg.env.insert("PROFILE".into(), "dev".into());
         let env = resolve_run_env(&cfg);
         assert!(!env.contains_key("NODE_OPTIONS"));
@@ -11573,10 +11567,9 @@ mod tests {
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::write(dir.join(".git/config"), "VCS-CONFIG").unwrap();
         std::fs::write(dir.join(".env"), "DOTENV-SECRET").unwrap();
-        let blob = String::from_utf8_lossy(
-            &export_zip("zipsec", ExportOptions::default()).unwrap(),
-        )
-        .to_string();
+        let blob =
+            String::from_utf8_lossy(&export_zip("zipsec", ExportOptions::default()).unwrap())
+                .to_string();
         assert!(blob.contains("zipsec/main.ts"));
         assert!(!blob.contains("TOPSECRET-OUTSIDE"));
         assert!(!blob.contains("VCS-CONFIG"));

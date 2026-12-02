@@ -1455,12 +1455,13 @@ fn is_valid_pkg_name(pkg: &str) -> bool {
 /// ever handed to an `npm` positional argument (issue #2299).
 fn is_valid_pkg_spec(spec: &str) -> bool {
     // The version separator is the last `@` that is not the scope's leading one.
-    let split = spec.get(1..).and_then(|rest| rest.rfind('@')).map(|i| i + 1);
+    let split = spec
+        .get(1..)
+        .and_then(|rest| rest.rfind('@'))
+        .map(|i| i + 1);
     match split {
         Some(i) => match (spec.get(..i), spec.get(i + 1..)) {
-            (Some(name), Some(version)) => {
-                is_valid_pkg_name(name) && is_valid_pkg_version(version)
-            }
+            (Some(name), Some(version)) => is_valid_pkg_name(name) && is_valid_pkg_version(version),
             _ => false,
         },
         None => is_valid_pkg_name(spec),
@@ -2875,7 +2876,6 @@ mod tests {
         crate::projects::env_lock()
     }
 
-
     #[test]
     fn npm_specs_never_look_like_options() {
         for bad in [
@@ -2895,7 +2895,12 @@ mod tests {
         }
         assert!(!is_valid_pkg_name("-rf"));
         assert!(!is_valid_pkg_name("@scope/--x"));
-        for good in ["nano-ide-ext-x", "nano-ide-ext-x@1.2.3", "@nanobpm/pack", "@nanobpm/pack@latest"] {
+        for good in [
+            "nano-ide-ext-x",
+            "nano-ide-ext-x@1.2.3",
+            "@nanobpm/pack",
+            "@nanobpm/pack@latest",
+        ] {
             assert!(is_valid_pkg_spec(good), "{good:?} must be accepted");
         }
     }

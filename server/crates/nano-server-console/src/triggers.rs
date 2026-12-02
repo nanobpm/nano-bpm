@@ -444,9 +444,13 @@ fn read_local_secrets(project: &str) -> Result<serde_json::Map<String, Json>, Tr
         Ok(text) => serde_json::from_str::<Json>(&text)
             .ok()
             .and_then(|v| v.as_object().cloned())
-            .ok_or_else(|| TriggerError::Apply(format!("{LOCAL_SECRETS_FILE} is not a JSON object"))),
+            .ok_or_else(|| {
+                TriggerError::Apply(format!("{LOCAL_SECRETS_FILE} is not a JSON object"))
+            }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(serde_json::Map::new()),
-        Err(e) => Err(TriggerError::Apply(format!("could not read {LOCAL_SECRETS_FILE}: {e}"))),
+        Err(e) => Err(TriggerError::Apply(format!(
+            "could not read {LOCAL_SECRETS_FILE}: {e}"
+        ))),
     }
 }
 
@@ -474,8 +478,9 @@ fn store_new_local_secret(project: &str, trigger_id: &str) -> Result<String, Tri
     all.insert(trigger_id.to_string(), json!(secret));
     let path = local_secrets_path(project)?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| TriggerError::Apply(format!("could not create {}: {e}", parent.display())))?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            TriggerError::Apply(format!("could not create {}: {e}", parent.display()))
+        })?;
     }
     let text = serde_json::to_string_pretty(&Json::Object(all))
         .map_err(|e| TriggerError::Apply(format!("could not serialize secrets: {e}")))?;
@@ -2852,7 +2857,11 @@ for (let i = 0; i < 100; i++) {
         unsafe {
             std::env::set_var("NANO_2299_NOT_ALLOWED", "x");
         }
-        for auth in ["env:NANO_2299_NOT_ALLOWED", "HOME", "env:AWS_SECRET_ACCESS_KEY"] {
+        for auth in [
+            "env:NANO_2299_NOT_ALLOWED",
+            "HOME",
+            "env:AWS_SECRET_ACCESS_KEY",
+        ] {
             assert!(
                 matches!(
                     check_webhook_secret(auth, Some("x")),

@@ -52,9 +52,9 @@ pub fn resolve_listen_ip(env: Option<&str>, args: &[String]) -> Result<IpAddr, S
             None => return Ok(DEFAULT_LISTEN_IP),
         },
     };
-    raw.trim()
-        .parse::<IpAddr>()
-        .map_err(|_| format!("invalid listen address '{raw}' (expected an IP such as 127.0.0.1 or 0.0.0.0)"))
+    raw.trim().parse::<IpAddr>().map_err(|_| {
+        format!("invalid listen address '{raw}' (expected an IP such as 127.0.0.1 or 0.0.0.0)")
+    })
 }
 
 /// Resolved cross-origin policy.
