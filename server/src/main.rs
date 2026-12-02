@@ -2033,12 +2033,12 @@ mod cluster_variable_tests {
     ) -> ServerImpl {
         use nanobpmn_engine_core::{IoMapping, Mapping};
         let server = ServerImpl {
-            secret_store: Arc::new(crate::secrets::MapSecretStore(
+            secret_store: Some(Arc::new(crate::secrets::MapSecretStore(
                 std::collections::BTreeMap::from([
                     ("TOKEN".to_string(), "s3cr3t".to_string()),
                     ("DIRECT".to_string(), "direct-value".to_string()),
                 ]),
-            )),
+            ))),
             ..ServerImpl::default()
         };
         for (name, kind) in [
@@ -2183,6 +2183,22 @@ mod cluster_variable_tests {
         let jobs = activate_secret_jobs(&server).await;
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0].variables["token"].0, json!("s3cr3t"));
+    }
+
+    /// #2303: without operator opt-in (no secret store), activation leaves
+    /// every reference — trusted or missing — as its reference text and
+    /// raises no incident.
+    #[tokio::test]
+    async fn job_activation_without_opt_in_leaves_references_unresolved() {
+        let mut server = secret_job_server("MISSING").await;
+        server.secret_store = None;
+        let jobs = activate_secret_jobs(&server).await;
+        assert_eq!(jobs.len(), 1, "the job is delivered, not failed");
+        let vars = &jobs[0].variables;
+        assert_eq!(vars["token"].0, json!("camunda.secrets.TOKEN"));
+        assert_eq!(vars["direct"].0, json!("camunda.secrets.MISSING"));
+        let leaked = serde_json::to_string(&jobs[0].variables).expect("json");
+        assert!(!leaked.contains("s3cr3t"), "no secret value: {leaked}");
     }
 
     /// #1640: a process variable shadowing the trusted cluster root (same
@@ -4153,7 +4169,10 @@ pub struct ServerImpl {
     cluster_variable_writes: Arc<tokio::sync::Mutex<()>>,
     /// The secret provider trusted `camunda.secrets.<name>` references resolve
     /// against at job activation (#1640, env-pointer store — ADR 0027 §5).
-    secret_store: Arc<dyn secrets::SecretStore>,
+    /// `None` unless the operator opted in via
+    /// `NANOBPMN_SECRET_RESOLUTION_ENABLED` (#2303): references then stay
+    /// unresolved in activated jobs.
+    secret_store: Option<Arc<dyn secrets::SecretStore>>,
     /// Job-statistics aggregation state (#907). Empty until that slice fills it.
     #[allow(dead_code)]
     job_statistics: JobStatisticsState,
@@ -4802,7 +4821,7 @@ impl ServerImpl {
             placement_swrr: Arc::new(std::sync::Mutex::new(Vec::new())),
             batch_operations: BatchOperationStore::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
-            secret_store: Arc::new(secrets::EnvSecretStore::from_env()),
+            secret_store: secrets::store_from_env(),
             job_statistics: JobStatisticsState::default(),
             #[cfg(feature = "console")]
             trace_store: Arc::new(nano_trace_store::TraceStore::from_env()),
@@ -25153,6 +25172,10 @@ impl ServerImpl {
         &self,
         activated: Vec<ActivatedJobWithIdentity>,
     ) -> Vec<ActivatedJobWithIdentity> {
+        // #2303: without operator opt-in, references stay unresolved.
+        let Some(store) = self.secret_store.as_ref() else {
+            return activated;
+        };
         if activated.iter().all(|a| a.secret_provenance.is_empty()) {
             return activated;
         }
@@ -25165,7 +25188,7 @@ impl ServerImpl {
             match secrets::resolve_job_variables(
                 &a.job.variables,
                 &a.secret_provenance,
-                self.secret_store.as_ref(),
+                store.as_ref(),
             ) {
                 Ok(None) => out.push(a),
                 Ok(Some(resolved)) => {
