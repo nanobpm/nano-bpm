@@ -263,7 +263,8 @@ async fn strict_agent_write_body_unknown_property_is_a_problem_detail() {
                 .expect("body");
             let problem: nanobpm_gateway_rest::models::ProblemDetail =
                 serde_json::from_slice(&bytes).expect("ProblemDetail body");
-            assert_eq!(problem.title, "INVALID_ARGUMENT", "{path}");
+            // Camunda 8.10: an unknown property is unreadable input (#2102).
+            assert_eq!(problem.title, "Bad Request", "{path}");
             assert!(
                 problem.detail.contains("bogus"),
                 "{path}: {}",

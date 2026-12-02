@@ -1127,6 +1127,16 @@ fn get_operations_match_the_server_for_found_missing_and_malformed_keys() {
             format!(" {real}"),
         ]
     };
+    // Native REST rejects a non-numeric `LongKey` path parameter before the
+    // lookup runs (the spec-derived guard shared with WASM, #2102), so the
+    // server side of the comparison is that guard, then the lookup.
+    let native_guard = |base: &str, key: &str| -> Result<(), String> {
+        match nanobpmn_request_diagnostics::invalid_long_key_param("GET", &format!("{base}/{key}"))
+        {
+            Some((name, value)) => Err(format!("Failed to convert '{name}' with value: '{value}'")),
+            None => Ok(()),
+        }
+    };
     let mut found = 0;
     let mut check = |name: &str, wasm: Result<String, String>, server: Result<J, String>| {
         let wasm = wasm.map(|s| serde_json::from_str::<J>(&s).expect("wasm JSON"));
@@ -1143,14 +1153,16 @@ fn get_operations_match_the_server_for_found_missing_and_malformed_keys() {
         check(
             &format!("getFormByKey({k:?})"),
             eng.get_form_by_key_json(&k).map_err(|e| e.to_string()),
-            server_lookup(nanobpmn_search::get::get_form_by_key(&src, &k)),
+            native_guard("/v2/forms", &k)
+                .and_then(|()| server_lookup(nanobpmn_search::get::get_form_by_key(&src, &k))),
         );
     }
     for k in probes(&resource_key) {
         check(
             &format!("getResource({k:?})"),
             eng.get_resource_by_key_json(&k).map_err(|e| e.to_string()),
-            server_lookup(nanobpmn_search::get::get_resource(&src, &k)),
+            native_guard("/v2/resources", &k)
+                .and_then(|()| server_lookup(nanobpmn_search::get::get_resource(&src, &k))),
         );
     }
     for k in probes(&agent_key) {

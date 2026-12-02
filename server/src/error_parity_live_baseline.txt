@@ -1,0 +1,88 @@
+# Known REST error status/title mismatches against a live Camunda 8.10.6, found
+# by `live_camunda_error_corpus_differential` (#2102). Shrink-only ratchet: the
+# differential fails on any mismatch not listed here, and on a listed entry
+# that no longer mismatches. Remaining fixes: https://github.com/nanobpm/nano-bpm/issues/2237
+# Format: <operationId> <corpus case>
+createAgentInstance bad path parameter
+updateAgentInstance bad path parameter
+getAuditLog bad path parameter
+takeHistoryBackup malformed json
+takeHistoryBackup empty object
+getHistoryBackup bad path parameter
+deleteHistoryBackup bad path parameter
+getBatchOperation bad path parameter
+cancelBatchOperation bad path parameter
+suspendBatchOperation bad path parameter
+resumeBatchOperation bad path parameter
+searchClusterVariables bad path parameter
+updateGlobalClusterVariable bad path parameter
+updateTenantClusterVariable bad path parameter
+changeClusterMode malformed json
+changeClusterMode wrong type
+changeClusterMode empty object
+changeClusterMode wrong content type
+changeClusterMode bad path parameter
+restore bad path parameter
+getDecisionInstance malformed json
+getDecisionInstance wrong type
+getDecisionInstance empty object
+getDecisionInstance wrong content type
+getDecisionInstance bad path parameter
+deleteDecisionInstance wrong type
+createDeployment malformed json
+createDeployment wrong type
+createDeployment empty object
+createDeployment wrong content type
+createDeployment bad path parameter
+getResource bad path parameter
+getResourceContent bad path parameter
+getResourceContentBinary bad path parameter
+createDocument malformed json
+createDocument wrong type
+createDocument empty object
+createDocument wrong content type
+createDocument bad path parameter
+createDocuments malformed json
+createDocuments wrong type
+createDocuments empty object
+createDocuments wrong content type
+createDocuments bad path parameter
+createElementInstanceVariables bad path parameter
+activateAdHocSubProcessActivities bad path parameter
+updateGlobalTaskListener bad path parameter
+updateGroup bad path parameter
+resolveIncident wrong type
+getGlobalJobStatistics malformed json
+getGlobalJobStatistics wrong type
+getGlobalJobStatistics empty object
+getGlobalJobStatistics wrong content type
+getGlobalJobStatistics bad path parameter
+throwJobError bad path parameter
+updateJob bad path parameter
+suspendProcessDefinitions malformed json
+suspendProcessDefinitions wrong type
+suspendProcessDefinitions empty object
+suspendProcessDefinitions wrong content type
+suspendProcessDefinitions bad path parameter
+resumeProcessDefinitions malformed json
+resumeProcessDefinitions wrong type
+resumeProcessDefinitions empty object
+resumeProcessDefinitions wrong content type
+resumeProcessDefinitions bad path parameter
+cancelProcessInstance wrong type
+deleteProcessInstance wrong type
+migrateProcessInstance bad path parameter
+assignProcessInstanceBusinessId bad path parameter
+modifyProcessInstance bad path parameter
+suspendProcessInstance wrong type
+resumeProcessInstance wrong type
+updateRole bad path parameter
+getUsageMetrics malformed json
+getUsageMetrics wrong type
+getUsageMetrics empty object
+getUsageMetrics wrong content type
+getUsageMetrics bad path parameter
+updateTenant bad path parameter
+assignUserTask bad path parameter
+updateUserTask empty object
+updateUser bad path parameter
