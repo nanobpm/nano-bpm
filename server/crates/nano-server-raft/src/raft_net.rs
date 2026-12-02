@@ -631,10 +631,7 @@ impl RaftNetwork<RaftConfig> for PartitionConnection {
                 ));
             }
         };
-        let resp = self
-            .send(req)
-            .await
-            .map_err(|e| self.unreachable(e))?;
+        let resp = self.send(req).await.map_err(|e| self.unreachable(e))?;
         match resp {
             RaftRpcResponse::AppendEntries(r) => Ok(r),
             _ => Err(self.mismatch()),
