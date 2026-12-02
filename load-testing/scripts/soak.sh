@@ -12,6 +12,12 @@
 #
 # Usage: soak.sh <neg|50kb> <5m|30m|SECONDS> [label]
 set -u
+# Non-loopback nodes require a bearer token (issue #2299): NANO_API_TOKEN is the
+# shared token deploy.sh forwards to every node. The SDK's command stream cannot
+# carry it, so the loadgens drive the nodes over REST (TRANSPORT=rest).
+: "${NANO_API_TOKEN:?set NANO_API_TOKEN: the nodes listen beyond loopback and require a bearer token}"
+export NANO_API_TOKEN
+AUTH=(-H "Authorization: Bearer $NANO_API_TOKEN")
 SSHK="-i $HOME/.ssh/google_compute_engine -o StrictHostKeyChecking=no -o ConnectTimeout=8"
 IPS="10.128.0.19 10.128.0.20 10.128.0.18"
 LG="$HOME/rw-build/target/release/loadgen"
@@ -39,7 +45,7 @@ esac
 LABEL="${3:-soak-${PAYLOAD}-${DURSPEC}}"
 
 rm -f "$HOME/$LABEL"-*.out
-PDK=$(curl -s --max-time 10 -F resources=@"$HOME/test-job-process.bpmn" \
+PDK=$(curl -s --max-time 10 "${AUTH[@]}" -F resources=@"$HOME/test-job-process.bpmn" \
   http://10.128.0.19:8080/v2/deployments \
   | grep -o "\"processDefinitionKey\":\"[0-9]*\"" | grep -o "[0-9]*" | head -1)
 [ -z "$PDK" ] && { echo "[$(date +%H:%M:%S)] $LABEL DEPLOY FAILED"; exit 1; }
@@ -56,7 +62,7 @@ i=0
 for ip in $IPS; do
   for ((j=0; j<LGN; j++)); do
     env BASE_URL=http://$ip:8080 PDK=$PDK WORKERS=$W PROD_CONNS=$PC MAXPAR=$MP RATE=$RATE \
-      WARMUP_S=12 DURATION_S=$DUR DRAIN_S=15 MAX_INFLIGHT=$MI TRANSPORT=stream \
+      WARMUP_S=12 DURATION_S=$DUR DRAIN_S=15 MAX_INFLIGHT=$MI TRANSPORT=rest \
       VAR_BYTES=$VB "${VBENV[@]}" \
       "$LG" > "$HOME/$LABEL-$i.out" 2>&1 &
     i=$((i+1))
