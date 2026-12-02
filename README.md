@@ -678,7 +678,10 @@ scales with concurrent sockets:
 
 | Variable | Effect |
 | --- | --- |
-| `NANOBPMN_STREAM_SUBMISSION_WINDOW=<n>` | Per-connection create-submission window (default `256`). |
+| `NANOBPMN_STREAM_SUBMISSION_WINDOW=<n>` | Per-connection create-submission window (default `256`). Enforced on `/falcon`: a `createInstance` sent without a held credit is refused with `429`. |
+| `NANOBPMN_FALCON_MAX_CONNECTIONS=<n>` | Global cap on open `/falcon` connections (default `4096`); further upgrades get `503`. |
+| `NANOBPMN_FALCON_MAX_SUBSCRIPTIONS=<n>` | Per-connection cap on distinct job-type subscriptions (default `256`); a further `subscribe` gets `429`. |
+| `NANOBPMN_FALCON_MAX_AWAITS=<n>` | Per-connection cap on in-flight `awaitInstance` / `awaitCompletion` waits (default `1024`); a further wait gets `429`. |
 
 **Stream durability: ack-before-fsync pipelining.** To maximize throughput, job
 lifecycle commands (`completeJob` / `failJob` / `throwError`) use **pipelined
