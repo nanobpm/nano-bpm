@@ -67,6 +67,14 @@ pub const BODY_REQUIRED_ON_CAMUNDA: &[(&str, &str)] = &[
     ("POST", "/v2/roles"),
 ];
 
+/// `PUT` operations Camunda checks like `POST`: the media type first (a
+/// missing `Content-Type` is `415`, not "Required request body is missing"):
+/// `(method, path)`.
+pub const MEDIA_TYPE_FIRST_ON_PUT: &[(&str, &str)] = &[
+    ("PUT", "/v2/clock"),
+    ("PUT", "/v2/element-instances/{}/variables"),
+];
+
 /// Path parameters Camunda validates against their spec pattern before the
 /// handler, answering `400 INVALID_ARGUMENT`: `(method, path, segment index,
 /// name, Camunda's pattern wording, example)`.
@@ -115,7 +123,8 @@ impl Rejection {
 /// observed Camunda body requirement applied.
 fn route(method: &str, path: &str) -> Option<RequestRoute> {
     let (m, template) = crate::resolve_template(method, path)?;
-    let (rm, rp, body, types, query) = request_routes().find(|(rm, rp, ..)| *rm == m && *rp == template)?;
+    let (rm, rp, body, types, query) =
+        request_routes().find(|(rm, rp, ..)| *rm == m && *rp == template)?;
     let listed = |list: &[(&str, &str)]| list.iter().any(|(lm, lp)| *lm == m && *lp == template);
     let body = if listed(BODY_OPTIONAL_ON_CAMUNDA) {
         RequestBody::Optional
@@ -184,7 +193,8 @@ pub fn pre_handler_rejection(
     body_empty: bool,
 ) -> Option<Rejection> {
     let route = route(method, path);
-    let is_put = method.eq_ignore_ascii_case("PUT");
+    let is_put = method.eq_ignore_ascii_case("PUT")
+        && !route.is_some_and(|(m, p, ..)| MEDIA_TYPE_FIRST_ON_PUT.contains(&(m, p)));
     if let Some((_, _, body, types, _)) = route
         && !is_put
         && let Some(rejection) = media_type_rejection(body, types, content_type)
@@ -300,7 +310,11 @@ mod tests {
         for (m, p, _) in LONG_KEY_REMOVED {
             assert!(known(m, p), "{m} {p}");
         }
-        for (m, p) in BODY_OPTIONAL_ON_CAMUNDA.iter().chain(BODY_REQUIRED_ON_CAMUNDA) {
+        for (m, p) in BODY_OPTIONAL_ON_CAMUNDA
+            .iter()
+            .chain(BODY_REQUIRED_ON_CAMUNDA)
+            .chain(MEDIA_TYPE_FIRST_ON_PUT)
+        {
             assert!(known(m, p), "{m} {p}");
         }
         for (m, p, ..) in PATTERN_CHECKED_PARAMS {
@@ -326,34 +340,101 @@ mod tests {
     #[test]
     fn missing_content_type_on_required_body_is_415_before_key_conversion() {
         let r = pre_handler_rejection("POST", "/v2/jobs/not-a-key/error", None, None, true);
-        assert_eq!(r.map(|r| (r.status, r.detail)), Some((415, "Content-Type 'null' is not supported.".into())));
+        assert_eq!(
+            r.map(|r| (r.status, r.detail)),
+            Some((415, "Content-Type 'null' is not supported.".into()))
+        );
         // An optional body may be omitted.
-        let r = pre_handler_rejection("POST", "/v2/process-instances/1/cancellation", None, None, true);
+        let r = pre_handler_rejection(
+            "POST",
+            "/v2/process-instances/1/cancellation",
+            None,
+            None,
+            true,
+        );
         assert_eq!(r, None);
         // Observed deviations from the spec's requirement.
-        assert!(pre_handler_rejection("POST", "/v2/element-instances/1/incidents/search", None, None, true).is_none());
-        assert_eq!(pre_handler_rejection("POST", "/v2/groups", None, None, true).map(|r| r.status), Some(415));
+        assert!(
+            pre_handler_rejection(
+                "POST",
+                "/v2/element-instances/1/incidents/search",
+                None,
+                None,
+                true
+            )
+            .is_none()
+        );
+        assert_eq!(
+            pre_handler_rejection("POST", "/v2/groups", None, None, true).map(|r| r.status),
+            Some(415)
+        );
     }
 
     #[test]
     fn unaccepted_media_type_is_415() {
-        let r = pre_handler_rejection("POST", "/v2/deployments", None, Some("application/json"), false);
-        assert_eq!(r.map(|r| (r.status, r.detail)), Some((415, "Content-Type 'application/json' is not supported.".into())));
-        let ok = pre_handler_rejection("POST", "/v2/deployments", None, Some("multipart/form-data; boundary=x"), false);
+        let r = pre_handler_rejection(
+            "POST",
+            "/v2/deployments",
+            None,
+            Some("application/json"),
+            false,
+        );
+        assert_eq!(
+            r.map(|r| (r.status, r.detail)),
+            Some((
+                415,
+                "Content-Type 'application/json' is not supported.".into()
+            ))
+        );
+        let ok = pre_handler_rejection(
+            "POST",
+            "/v2/deployments",
+            None,
+            Some("multipart/form-data; boundary=x"),
+            false,
+        );
         assert_eq!(ok, None);
-        let ok = pre_handler_rejection("POST", "/v2/process-instances/search", None, Some("Application/JSON; charset=utf-8"), false);
+        let ok = pre_handler_rejection(
+            "POST",
+            "/v2/process-instances/search",
+            None,
+            Some("Application/JSON; charset=utf-8"),
+            false,
+        );
         assert_eq!(ok, None);
     }
 
     #[test]
     fn put_converts_keys_then_requires_the_body() {
         let r = pre_handler_rejection("PUT", "/v2/authorizations/not-a-key", None, None, true);
-        assert_eq!(r.map(|r| r.detail), Some("Failed to convert 'authorizationKey' with value: 'not-a-key'".into()));
+        assert_eq!(
+            r.map(|r| r.detail),
+            Some("Failed to convert 'authorizationKey' with value: 'not-a-key'".into())
+        );
         let r = pre_handler_rejection("PUT", "/v2/groups/g1", None, None, true);
-        assert_eq!(r.map(|r| (r.status, r.title, r.detail)), Some((400, BAD_REQUEST_TITLE, "Required request body is missing".into())));
+        assert_eq!(
+            r.map(|r| (r.status, r.title, r.detail)),
+            Some((
+                400,
+                BAD_REQUEST_TITLE,
+                "Required request body is missing".into()
+            ))
+        );
         let r = pre_handler_rejection("PUT", "/v2/groups/g1", None, Some("text/plain"), false);
         assert_eq!(r.map(|r| r.status), Some(415));
-        assert_eq!(pre_handler_rejection("PUT", "/v2/groups/g1", None, Some("application/json"), false), None);
+        assert_eq!(
+            pre_handler_rejection(
+                "PUT",
+                "/v2/groups/g1",
+                None,
+                Some("application/json"),
+                false
+            ),
+            None
+        );
+        // Observed: these PUTs check the media type before the body.
+        let r = pre_handler_rejection("PUT", "/v2/clock", None, None, true);
+        assert_eq!(r.map(|r| r.status), Some(415));
     }
 
     #[test]
@@ -362,17 +443,47 @@ mod tests {
             crate::invalid_long_key_param("GET", "/v2/resources/x/content"),
             Some(("resourceKey".into(), "x".into()))
         );
-        assert_eq!(crate::invalid_long_key_param("GET", "/v2/audit-logs/x"), None);
-        assert_eq!(crate::invalid_long_key_param("GET", "/v2/resources/1"), None);
+        assert_eq!(
+            crate::invalid_long_key_param("GET", "/v2/audit-logs/x"),
+            None
+        );
+        assert_eq!(
+            crate::invalid_long_key_param("GET", "/v2/resources/1"),
+            None
+        );
     }
 
     #[test]
     fn required_query_parameters_in_spec_order() {
-        let r = pre_handler_rejection("GET", "/v2/system/usage-metrics", Some("startTime=x"), None, true);
-        assert_eq!(r.map(|r| (r.title, r.detail)), Some((BAD_REQUEST_TITLE, "Required parameter 'endTime' is not present.".into())));
+        let r = pre_handler_rejection(
+            "GET",
+            "/v2/system/usage-metrics",
+            Some("startTime=x"),
+            None,
+            true,
+        );
+        assert_eq!(
+            r.map(|r| (r.title, r.detail)),
+            Some((
+                BAD_REQUEST_TITLE,
+                "Required parameter 'endTime' is not present.".into()
+            ))
+        );
         let r = pre_handler_rejection("GET", "/v2/system/usage-metrics", None, None, true);
-        assert_eq!(r.map(|r| r.detail), Some("Required parameter 'startTime' is not present.".into()));
-        assert_eq!(pre_handler_rejection("GET", "/v2/system/usage-metrics", Some("startTime=a&endTime=b"), None, true), None);
+        assert_eq!(
+            r.map(|r| r.detail),
+            Some("Required parameter 'startTime' is not present.".into())
+        );
+        assert_eq!(
+            pre_handler_rejection(
+                "GET",
+                "/v2/system/usage-metrics",
+                Some("startTime=a&endTime=b"),
+                None,
+                true
+            ),
+            None
+        );
     }
 
     #[test]
@@ -382,22 +493,54 @@ mod tests {
             r.map(|r| (r.title, r.detail)),
             Some((INVALID_ARGUMENT_TITLE, "The provided decisionEvaluationInstanceKey '123' is not a valid decision evaluation instance key. Expected a value matching the pattern '^\\d+-\\d+$' (e.g. '2251799813684367-1').".into()))
         );
-        assert_eq!(pre_handler_rejection("GET", "/v2/decision-instances/1-2", None, None, true), None);
+        assert_eq!(
+            pre_handler_rejection("GET", "/v2/decision-instances/1-2", None, None, true),
+            None
+        );
     }
 
     #[test]
     fn non_object_json_body_cannot_be_parsed() {
         let json = Some("application/json");
         for body in ["[1]", " \"x\"", "1", "-1", "true", "false", "[1]x"] {
-            let r = body_shape_rejection("POST", "/v2/process-instances/1/cancellation", json, body.as_bytes());
-            assert_eq!(r.map(|r| r.detail), Some("Request property [] cannot be parsed".into()), "{body}");
+            let r = body_shape_rejection(
+                "POST",
+                "/v2/process-instances/1/cancellation",
+                json,
+                body.as_bytes(),
+            );
+            assert_eq!(
+                r.map(|r| r.detail),
+                Some("Request property [] cannot be parsed".into()),
+                "{body}"
+            );
         }
         for body in ["{}", "null", "", "{"] {
-            assert_eq!(body_shape_rejection("POST", "/v2/process-instances/1/cancellation", json, body.as_bytes()), None, "{body}");
+            assert_eq!(
+                body_shape_rejection(
+                    "POST",
+                    "/v2/process-instances/1/cancellation",
+                    json,
+                    body.as_bytes()
+                ),
+                None,
+                "{body}"
+            );
         }
         // `oneOf` bodies keep Camunda's "at least one of" answer.
-        assert_eq!(body_shape_rejection("POST", "/v2/process-instances", json, b"[1]"), None);
+        assert_eq!(
+            body_shape_rejection("POST", "/v2/process-instances", json, b"[1]"),
+            None
+        );
         // Non-JSON media types are the media-type check's concern.
-        assert_eq!(body_shape_rejection("POST", "/v2/process-instances/1/cancellation", Some("text/plain"), b"[1]"), None);
+        assert_eq!(
+            body_shape_rejection(
+                "POST",
+                "/v2/process-instances/1/cancellation",
+                Some("text/plain"),
+                b"[1]"
+            ),
+            None
+        );
     }
 }

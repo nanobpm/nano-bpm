@@ -46878,7 +46878,11 @@ mod clustered_startup_tests {
                 Some(serde_json::json!({ "assignee": "a" })),
             ),
             (crate::falcon::UserTaskOp::Unassign, None),
-            (crate::falcon::UserTaskOp::Update, None),
+            // An update needs data to pass Camunda's pre-lookup check (#2237).
+            (
+                crate::falcon::UserTaskOp::Update,
+                Some(serde_json::json!({ "action": "a" })),
+            ),
         ] {
             let (status, detail) = node1.apply_user_task_forwarded(op, &key, payload).await;
             assert_eq!(status, 504, "{op:?}: {detail:?}");
@@ -47506,7 +47510,12 @@ mod clustered_startup_tests {
                     &models::UpdateUserTaskPathParams {
                         user_task_key: key.clone(),
                     },
-                    &None,
+                    // Data to apply: an empty update is rejected before the
+                    // owner lookup (#2237).
+                    &Some(models::UserTaskUpdateRequest {
+                        action: Some(types::Nullable::Present("a".to_string())),
+                        changeset: None,
+                    }),
                 )
                 .await
                 .expect("update handler");
@@ -64519,13 +64528,14 @@ mod batch_operation_tests {
 
         let server = ServerImpl::default();
 
-        // Non-numeric key → 400 (invalid), not 500.
+        // Non-numeric key on GET → 404, as Camunda looks it up as a legacy
+        // string id (#2237); the lifecycle endpoints below answer 400.
         let bad = models::GetBatchOperationPathParams {
             batch_operation_key: "not-a-key".to_string(),
         };
         assert!(matches!(
             server.get_batch_operation_impl(&bad).await.unwrap(),
-            GetResp::Status400_TheProvidedDataIsNotValid(_)
+            GetResp::Status404_TheBatchOperationIsNotFound(_)
         ));
 
         // Well-formed but unknown key → 404.

@@ -227,7 +227,7 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .map(str::to_string);
-    let body_empty = req.body().size_hint().exact() == Some(0);
+    let body_empty = axum::body::HttpBody::size_hint(req.body()).exact() == Some(0);
     if let Some(r) = nanobpmn_request_diagnostics::camunda_request::pre_handler_rejection(
         method.as_str(),
         &path,
