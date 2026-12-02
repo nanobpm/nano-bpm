@@ -12,7 +12,7 @@
 //!   `processos_token=<t>` cookie).
 //! - Every request's `Host` must name a loopback host (DNS-rebinding defence) when bound
 //!   to loopback, or be in `PROCESSOS_ALLOWED_HOSTS` (comma-separated). A request carrying
-//!   an `Origin` must be same-origin with its `Host` (or an allowed host): a foreign web
+//!   an `Origin` must be strictly same-origin with its `Host` (scheme aside): a foreign web
 //!   page can never drive the API from the operator's browser.
 //! - Some surfaces are **local-operator-only** even with a valid token: custom tool
 //!   registration (`/api/tools*` mutations — Python/Subprocess backends execute code) and
@@ -148,12 +148,12 @@ pub fn decide(policy: &AccessPolicy, req: &RequestFacts<'_>) -> Result<(), (Stat
 
     // 2. Origin validation: a browser request must come from the server's own origin.
     if let Some(origin) = req.origin {
+        // Strictly same-origin: the allow-list governs only which Host may be served,
+        // never which Origin is trusted (an allow-listed host on another port is a
+        // different origin and must not bypass this check).
         let same =
             origin_authority(origin).is_some_and(|auth| auth.eq_ignore_ascii_case(host_raw.trim()));
-        // An explicitly allow-listed (non-loopback) origin host is also accepted.
-        let allowed = origin_authority(origin)
-            .is_some_and(|auth| policy.allowed_hosts.iter().any(|h| *h == host_name(auth)));
-        if !(same || allowed) {
+        if !same {
             return forbidden("cross-origin request refused");
         }
     }
@@ -338,6 +338,37 @@ mod tests {
         assert!(decide(
             &p2,
             &facts(&get, "/", Some("box.lan:8090"), None, None, true)
+        )
+        .is_ok());
+    }
+
+    #[test]
+    fn allow_listed_origin_on_other_port_is_cross_origin() {
+        let p = AccessPolicy::resolve(None, None, Some("box.lan")).unwrap();
+        let post = Method::POST;
+        let h = Some("box.lan:8090");
+        assert!(decide(
+            &p,
+            &facts(
+                &post,
+                "/api/pilot/reset",
+                h,
+                Some("http://box.lan:9000"),
+                None,
+                true
+            )
+        )
+        .is_err());
+        assert!(decide(
+            &p,
+            &facts(
+                &post,
+                "/api/pilot/reset",
+                h,
+                Some("http://box.lan:8090"),
+                None,
+                true
+            )
         )
         .is_ok());
     }
