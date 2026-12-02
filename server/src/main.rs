@@ -57917,6 +57917,158 @@ mod subscription_placement_tests {
         );
     }
 
+    /// #2147: a cross-partition correlation stays searchable, with its
+    /// definition attribution, after a below-floor reseed of the message
+    /// shard (reset, engine-state seed, archive replay) while its owning
+    /// instance lives on the other shard.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cross_shard_correlation_is_searchable_after_a_message_shard_reseed() {
+        use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as Search;
+        let dir = std::env::temp_dir().join(format!(
+            "nano-2147-cross-shard-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://n0".into()],
+            num_partitions: 4,
+            replication_factor: 1,
+        };
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        let shards: Vec<(u64, Arc<nano_server_storage::readstore::ReadStore>)> = journals
+            .iter()
+            .map(|j| {
+                let pid = j.partition_id();
+                let path = dir.join(format!("read-model-{pid}.sqlite"));
+                let shard = nano_server_storage::readstore::ReadStore::open(Some(&path)).unwrap();
+                (pid, Arc::new(shard))
+            })
+            .collect();
+        let store = Arc::new(ReadModel::from_shards(shards.clone()));
+        let server = build_server(journals, store, topology);
+        server
+            .deploy_centralized(
+                vec![("await-payment.bpmn".into(), MESSAGE_CATCH_BPMN.into())],
+                "<default>".into(),
+            )
+            .await
+            .expect("deploy");
+
+        // Correlate instances until one lands its history row on a shard that
+        // does not host the owning instance (the subscription partition is
+        // the correlation key's hash, the instance partition is steered).
+        let search = |server: ServerImpl| async move {
+            let Search::Status200_TheCorrelatedMessageSubscriptionsSearchResult(r) = server
+                .search_correlated_message_subscriptions_impl(&None)
+                .await
+                .expect("search returns")
+            else {
+                panic!("expected a search result");
+            };
+            r.items
+        };
+        let mut target = None;
+        for i in 0..16 {
+            let order = format!("order-2147-{i}");
+            let mut variables = std::collections::BTreeMap::new();
+            variables.insert("orderId".to_string(), Value::Str(order.clone()));
+            let (instance_key, _) = server
+                .create_for_stream(Some("await-payment".into()), None, variables)
+                .await
+                .expect("create succeeds");
+            let mut completed = false;
+            for _ in 0..50 {
+                let published = server
+                    .publish_message_impl(&buffered_publication(
+                        "payment-received",
+                        &order,
+                        None,
+                        None,
+                    ))
+                    .await
+                    .expect("publish returns");
+                assert!(matches!(
+                    published,
+                    apis::message::PublishMessageResponse::Status200_TheMessageWasPublished(_)
+                ));
+                let (_vars, done) = server
+                    .await_completion_for_stream(instance_key, None, Some(100))
+                    .await;
+                if done {
+                    completed = true;
+                    break;
+                }
+            }
+            assert!(completed, "the instance consumes the message");
+            let ik = instance_key;
+            let mut found = None;
+            for _ in 0..200 {
+                found = shards.iter().find_map(|(pid, shard)| {
+                    let row = shard
+                        .correlated_message_subscriptions()
+                        .into_iter()
+                        .find(|r| r.instance_key == ik)?;
+                    let hosts = shard.process_instances().iter().any(|p| p.key == ik);
+                    (!hosts).then_some((*pid, row.message_key, row.subscription_key))
+                });
+                let visible = search(server.clone())
+                    .await
+                    .iter()
+                    .any(|r| r.process_instance_key.0 == ik.to_string());
+                if found.is_some() && visible {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            if let Some(f) = found {
+                target = Some((ik, f));
+                break;
+            }
+        }
+        let (ik, (pid, message_key, subscription_key)) =
+            target.expect("some correlation lands on a shard without its instance");
+        let definition_key = server
+            .store
+            .process_definitions()
+            .into_iter()
+            .find(|d| d.process_id == "await-payment")
+            .expect("deployed")
+            .key
+            .to_string();
+
+        // Below-floor reseed of the message shard. Its live engine state holds
+        // nothing for the completed instance, so an empty state seeds it.
+        let (_, shard) = shards.iter().find(|(p, _)| *p == pid).unwrap();
+        shard.reset_for_reseed().unwrap();
+        assert!(shard.correlated_message_subscriptions().is_empty());
+        shard
+            .seed_from_engine_state(&nanobpmn_engine_core::State::default())
+            .unwrap();
+        shard.replay_terminal_archive().unwrap();
+
+        let items = search(server.clone()).await;
+        let item = items
+            .iter()
+            .find(|r| r.process_instance_key.0 == ik.to_string())
+            .expect("the correlation is searchable after the reseed");
+        assert_eq!(item.message_key.0, message_key.to_string());
+        assert_eq!(item.subscription_key.0, subscription_key.to_string());
+        assert_eq!(item.process_definition_id, "await-payment");
+        assert_eq!(
+            item.process_definition_key,
+            types::Nullable::Present(models::ProcessDefinitionKey(definition_key))
+        );
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #1943: without `timeToLive` (REST default 0) a publish is still
     /// correlate-and-drop — a later instance stays parked.
     #[tokio::test]

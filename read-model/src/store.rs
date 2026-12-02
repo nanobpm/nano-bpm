@@ -880,8 +880,8 @@ const CORRELATION_PENDING_DDL: &str = "CREATE TEMP TABLE IF NOT EXISTS _correlat
      PRIMARY KEY (message_key, subscription_key))";
 
 /// Writes the correlation history rows projected since the last call through
-/// to the durable archive (`INSERT OR IGNORE`: first write wins, like
-/// projection) and clears the pending set (#2147). With no archive the set is
+/// to the durable archive (`INSERT OR REPLACE`: the main store's row wins,
+/// see [`copy_correlations_to_archive`]) and clears the pending set (#2147). With no archive the set is
 /// only cleared. Best-effort like terminal capture; on failure the set is kept
 /// so the next export retries.
 fn archive_pending_correlations(conn: &Connection, archive: Option<&Path>) -> rusqlite::Result<()> {
@@ -900,7 +900,9 @@ fn archive_pending_correlations(conn: &Connection, archive: Option<&Path>) -> ru
 }
 
 /// Copies correlation history rows from the main store into the archive
-/// (`INSERT OR IGNORE`, first write wins). With `pending_only`, only the rows
+/// (`INSERT OR REPLACE`: the main store's row wins over an archived row with
+/// the same key, so a replay after an authoritative [`ReadStore::reset`] that
+/// reuses a key overwrites the stale row from the discarded history). With `pending_only`, only the rows
 /// keyed in `temp._correlation_pending`; the join is driven from that small
 /// table (`CROSS JOIN` fixes the order) and probes the history table's
 /// primary key, so export cost scales with the batch, not the history.
@@ -932,7 +934,7 @@ fn copy_correlations_to_archive(
         };
         conn.execute(
             &format!(
-                "INSERT OR IGNORE INTO terminal_archive.correlated_message_subscriptions \
+                "INSERT OR REPLACE INTO terminal_archive.correlated_message_subscriptions \
                  ({cols}) SELECT {select} FROM {source}"
             ),
             [],
@@ -2742,6 +2744,14 @@ impl ReadStore {
     /// The drop set is derived from `sqlite_master` (not a hand-maintained list,
     /// which silently drifts as `SCHEMA` gains tables), so it can never fall
     /// behind `SCHEMA`.
+    ///
+    /// The terminal-audit archive is kept (#2147). Correlation history rows
+    /// the replay re-projects overwrite their archived copies (`INSERT OR
+    /// REPLACE`), so a reused key never restores stale metadata. Rows from a
+    /// discarded journal suffix whose keys the replay does not reuse stay in
+    /// the archive and a later below-floor reseed restores them. This is a
+    /// corruption-recovery edge only, and harmless for search: those keys are
+    /// never minted again, so they cannot shadow a live correlation.
     pub fn reset(&self) -> rusqlite::Result<()> {
         // Serialize against the adaptive pruner's separate connection in-process
         // (see `write_lock`), exactly like `export`/`advance_exported`: `reset`
@@ -2964,7 +2974,7 @@ impl ReadStore {
                 )?;
                 conn.execute(
                     &format!(
-                        "INSERT OR IGNORE INTO terminal_archive.correlated_message_subscriptions \
+                        "INSERT OR REPLACE INTO terminal_archive.correlated_message_subscriptions \
                          ({cols}) SELECT {cols} FROM main.correlated_message_subscriptions"
                     ),
                     [],
@@ -14931,6 +14941,41 @@ mod element_instance_tests {
             drop(shard_b);
             let _ = std::fs::remove_dir_all(&base);
         }
+    }
+
+    #[test]
+    fn replayed_correlation_with_a_reused_key_replaces_the_stale_archive_row() {
+        // #2147: an authoritative reset() keeps the archive. When the replay
+        // that follows reuses a (message, subscription) key with different
+        // metadata, the replayed row must win in the archive, so a later
+        // below-floor reseed restores it rather than the stale one.
+        let base = temp_base("2147-reuse");
+        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let stale = remote_correlation_events(7_000_003, 44);
+        shard_b.export(&stale.iter().collect::<Vec<_>>()).unwrap();
+        shard_b.reset().unwrap();
+        let mut replayed = remote_correlation_events(7_000_003, 44);
+        for e in &mut replayed {
+            if let Event::RemoteMessageCorrelation { element_id, .. }
+            | Event::MessageSubscriptionCreated { element_id, .. } = e
+            {
+                *element_id = "replayed".to_string();
+            }
+        }
+        shard_b
+            .export(&replayed.iter().collect::<Vec<_>>())
+            .unwrap();
+        assert_eq!(
+            shard_b.correlated_message_subscriptions()[0].element_id,
+            "replayed"
+        );
+        shard_b.reset_for_reseed().unwrap();
+        shard_b.replay_terminal_archive().unwrap();
+        let after = shard_b.correlated_message_subscriptions();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].element_id, "replayed", "the replayed row wins");
+        drop(shard_b);
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
