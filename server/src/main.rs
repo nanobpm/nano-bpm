@@ -32222,6 +32222,11 @@ struct RaftProgressRow {
     committed: Option<u64>,
 }
 
+/// Upper bound on the `/metrics` scrape's round-trip to the openraft core for
+/// the leader's committed index (#2296 review).
+const RAFT_PROGRESS_COMMITTED_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_millis(250);
+
 /// Collects [`RaftProgressRow`]s for every Raft partition replica hosted on
 /// this node. The Raft registry is the single source of truth: a group
 /// registered without `NANOBPMN_RAFT` (e.g. RF>1) is still reported, and a
@@ -32248,10 +32253,16 @@ async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
             )
         };
         let committed = if is_leader {
-            part.raft
-                .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0))
-                .await
-                .ok()
+            // Bounded: a saturated or wedged Raft core (the stalled-replica
+            // case these gauges expose) must never block the whole scrape.
+            // On timeout or Fatal we emit no `committed` row.
+            tokio::time::timeout(
+                RAFT_PROGRESS_COMMITTED_TIMEOUT,
+                part.raft.with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
         } else {
             None
         };
