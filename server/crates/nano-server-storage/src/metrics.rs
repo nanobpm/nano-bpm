@@ -120,7 +120,7 @@ struct Metrics {
     /// is down).
     peer_link_seconds: Histogram,
     /// Per-stage latency of one Raft RPC over the peer transport (#1933), by
-    /// `side` (leader|follower) and `stage`: leader `encode` (serialize +
+    /// `side` (leader|follower) and `stage`: leader `link` (peer-link acquisition), `encode` (serialize +
     /// deflate) and `round_trip` (raft-lane send → reply), follower `decode`
     /// (inflate + parse) and `dispatch` (openraft append/vote/install). Splits an
     /// AppendEntries that hits its deadline into codec CPU, wire/queue time and
@@ -636,7 +636,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let raft_rpc_seconds = prometheus::HistogramVec::new(
         HistogramOpts::new(
             "nanobpm_raft_rpc_seconds",
-            "Per-stage latency of a peer Raft RPC (#1933): side=leader stage=encode|round_trip, \
+            "Per-stage latency of a peer Raft RPC (#1933): side=leader stage=link|encode|round_trip, \
              side=follower stage=decode|dispatch; outcome=ok|error|cancelled. Cancelled/failed \
              stages are recorded too (drop guard), so deadline misses are not survivor-biased.",
         )
@@ -1890,7 +1890,7 @@ pub fn record_peer_link(elapsed: Duration) {
 }
 
 /// Times one stage of a peer Raft RPC (#1933). `side` is `leader` or
-/// `follower`; `stage` is `encode`/`round_trip` (leader) or `decode`/`dispatch`
+/// `follower`; `stage` is `link`/`encode`/`round_trip` (leader) or `decode`/`dispatch`
 /// (follower).
 ///
 /// The elapsed time is ALWAYS recorded: call [`RaftRpcStageTimer::finish`]
