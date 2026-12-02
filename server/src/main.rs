@@ -6980,6 +6980,17 @@ fn spawn_adaptive_pruner(
                 if Arc::strong_count(&store) <= 1 {
                     break;
                 }
+                if let Some(a) = archive.as_mut() {
+                    // While an earlier append is still blocked (#2304), every
+                    // append fails fast; skip the pass instead of re-selecting and
+                    // re-serializing the same history each wake. A dead worker
+                    // (`Err`) falls through so the append surfaces and logs it.
+                    if matches!(a.stalled(), Ok(true)) {
+                        nano_server_storage::metrics::set_history_archive_stalled(partition, true);
+                        store.maybe_checkpoint_wal(&conn);
+                        continue;
+                    }
+                }
                 let archived = archive.is_some();
                 let result = match archive.as_mut() {
                     Some(a) => {

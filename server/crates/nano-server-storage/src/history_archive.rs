@@ -806,46 +806,51 @@ mod tests {
         // thread that also reclaims the WAL). The append times out, later calls
         // fail fast without queueing while it is still blocked, and the archive
         // recovers once the blocked append returns.
+        // Timeout is generous so a healthy append never times out under
+        // scheduler delay; worker entry is synchronized explicitly.
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
         let gate = Arc::new(Mutex::new(()));
         let calls = Arc::new(AtomicUsize::new(0));
+        let (entered_tx, entered) = std::sync::mpsc::channel::<()>();
         let held = gate.lock().unwrap();
         let (g, c) = (gate.clone(), calls.clone());
         let mut archive = BoundedArchive::spawn(
             Box::new(move |_: &[String]| {
                 c.fetch_add(1, Ordering::SeqCst);
+                let _ = entered_tx.send(());
                 drop(g.lock().unwrap());
                 Ok(())
             }),
-            std::time::Duration::from_millis(50),
+            TIMEOUT,
         )
         .unwrap();
         let line = vec!["{}".to_string()];
-        let start = std::time::Instant::now();
         let err = archive.append(&line).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(archive.stalled().unwrap());
+        // The worker is blocked inside the first append.
+        entered
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("worker never entered the append");
+        let start = std::time::Instant::now();
         let err = archive.append(&line).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(start.elapsed() < std::time::Duration::from_secs(5));
+        assert!(start.elapsed() < TIMEOUT, "stalled append must fail fast");
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
             "no work queued while stalled"
         );
         drop(held);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            match archive.append(&line) {
-                Ok(()) => break,
-                Err(e) => {
-                    assert_eq!(e.kind(), io::ErrorKind::TimedOut);
-                    assert!(std::time::Instant::now() < deadline, "never recovered");
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-            }
+        // Poll for recovery without submitting more work.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while archive.stalled().unwrap() {
+            assert!(std::time::Instant::now() < deadline, "never recovered");
+            std::thread::sleep(std::time::Duration::from_millis(10));
         }
+        archive.append(&line).unwrap();
         assert!(!archive.stalled().unwrap());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
