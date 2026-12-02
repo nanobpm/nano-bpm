@@ -9365,10 +9365,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&store_dir);
     }
 
-    /// Boot-state selection (#1405): a durable journal AHEAD of the Raft
-    /// snapshot must win. Restoring the older snapshot over the journal-rebuilt
-    /// engine would discard the journaled suffix and make openraft re-execute
-    /// it — a duplicate `ProcessInstanceCreated` and shifted key counters.
     /// #2241 review: the repair probe takes the partition's LOG dir (the one
     /// `bootstrap_member` is given) and must find the snapshot the state
     /// machine wrote under its `snapshots/` subdirectory — probing the log dir
@@ -9407,6 +9403,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Boot-state selection (#1405): a durable journal AHEAD of the Raft
+    /// snapshot must win. Restoring the older snapshot over the journal-rebuilt
+    /// engine would discard the journaled suffix and make openraft re-execute
+    /// it — a duplicate `ProcessInstanceCreated` and shifted key counters.
     #[tokio::test]
     async fn boot_prefers_a_journal_ahead_of_an_older_snapshot() {
         let dir = unique_log_dir("1405-boot-newest");
