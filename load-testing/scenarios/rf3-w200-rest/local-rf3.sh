@@ -18,7 +18,7 @@
 #     binaries that predate #2256),
 #   - per-replica Raft progress (#2296): every node's
 #     nanobpm_raft_last_applied_index{partition} is sampled every
-#     RAFT_SAMPLE_S (default 5) s across the measurement window and once more
+#     RAFT_SAMPLE_S (default 5) s across the loadgens' shared measurement window and once more
 #     after the load stops (waiting up to RAFT_SETTLE_S, default 30, for the
 #     replicas to converge). The run FAILS if any replica's applied total stops
 #     growing between in-window samples, trails its partition's most advanced
@@ -105,15 +105,20 @@ done
 # Sample per-replica Raft progress across the measurement window only, keyed on
 # loadgen's own MEASURE_START / MEASURE_END markers (startup and ready_pause
 # vary, so a launch-relative timer would drift): start once every loadgen is
-# measuring, stop once every one has left its window.
+# measuring, stop as soon as ANY one has left its window (the shared window is
+# the intersection, so drain on one loadgen cannot satisfy the gate). A sample
+# that straddles a MEASURE_END is discarded rather than recorded.
 all_marked() { for i in 0 1 2; do grep -q "\[loadgen\] $1" "$OUT/loadgen-$i.log" || return 1; done; }
+any_marked() { for i in 0 1 2; do grep -q "\[loadgen\] $1" "$OUT/loadgen-$i.log" && return 0; done; return 1; }
 (
   wait_end=$((SECONDS + DUR + 60))
   until all_marked MEASURE_START; do [ "$SECONDS" -lt "$wait_end" ] || exit 0; sleep 0.5; done
   k=0
-  until all_marked MEASURE_END; do
+  until any_marked MEASURE_END; do
     [ "$SECONDS" -lt "$wait_end" ] || break
-    k=$((k+1)); raft_sample during "$k"; sleep "$RAFT_SAMPLE_S"
+    s=$(raft_sample during "$((k+1))")
+    any_marked MEASURE_END && break
+    k=$((k+1)); printf '%s\n' "$s"; sleep "$RAFT_SAMPLE_S"
   done
 ) >"$OUT/raft-progress.txt" &
 SAMPLER=$!
