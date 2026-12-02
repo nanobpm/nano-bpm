@@ -40,6 +40,7 @@ mod message_cardinality;
 mod message_expiry_index;
 mod message_start_lock;
 mod mi_child_lifecycle;
+mod install_deployment_command;
 mod migration;
 mod migration_compensation;
 mod migration_event_gateway;

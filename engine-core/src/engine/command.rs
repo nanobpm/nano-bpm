@@ -492,13 +492,39 @@ impl Engine {
             } => {
                 check_business_id(business_id.as_deref())?;
                 // Resolve the requested version to a concrete deployed
-                // definition (Zeebe parity; see `State::resolve_creation_target`).
-                let process = self
-                    .state
-                    .resolve_creation_target(&process_id, process_definition_key, version)
-                    .ok_or_else(|| EngineError::ProcessNotFound {
-                        process_id: process_id.clone(),
-                    })?;
+                // definition (Zeebe parity):
+                //   * an explicit definition key selects that exact version
+                //     (creation-by-key — the key already identifies the version);
+                //   * else an explicit positive version number selects that
+                //     version of `process_id` (creation-by-id + version);
+                //   * else the latest version of `process_id`.
+                let process = match (
+                    process_definition_key.filter(|k| *k != 0),
+                    version.filter(|v| *v > 0),
+                ) {
+                    (Some(key), _) => self.state.process_by_key(key).ok_or_else(|| {
+                        EngineError::ProcessNotFound {
+                            process_id: process_id.clone(),
+                        }
+                    })?,
+                    (None, Some(v)) => {
+                        self.state.process_version(&process_id, v).ok_or_else(|| {
+                            EngineError::ProcessNotFound {
+                                process_id: process_id.clone(),
+                            }
+                        })?
+                    }
+                    // Unpinned: the highest version that is not suspended
+                    // (#2177). When every version is suspended, fall through to
+                    // the latest so the check below reports the suspension.
+                    (None, None) => self
+                        .state
+                        .latest_active_process(&process_id)
+                        .or_else(|| self.state.processes.get(&process_id))
+                        .ok_or_else(|| EngineError::ProcessNotFound {
+                            process_id: process_id.clone(),
+                        })?,
+                };
                 let resolved_key = process.key;
                 // A suspended definition version admits no new instance
                 // (Camunda 8.11 definition suspension, #2177).
@@ -2932,7 +2958,16 @@ impl Engine {
                         vec![(p.key, p.definition.clone())]
                     }
                     None => self
-                        .unkeyed_conditional_start_candidates()
+                        .state
+                        .processes
+                        .values()
+                        .filter(|p| has_conditional_start(&p.definition))
+                        // A suspended definition starts no instance (#2177).
+                        .filter(|p| {
+                            definition_suspension::creation_allowed(
+                                self.state.suspended_process_definitions.contains(&p.key),
+                            )
+                        })
                         .map(|p| (p.key, p.definition.clone()))
                         .collect(),
                 };
@@ -3723,6 +3758,17 @@ impl Engine {
                             ),
                         },
                     );
+                }
+            }
+
+            Command::InstallDeployment { events } => {
+                // Every carried deployment record, unconditionally (#2284): the
+                // emitted events depend on the command alone, so every replica
+                // journals the same records whatever it already holds.
+                for event in events {
+                    if event.is_deployment() {
+                        self.emit(&mut log, event);
+                    }
                 }
             }
 
@@ -6766,26 +6812,6 @@ pub fn message_retry_mismatch_field(message: &str) -> Option<&str> {
     let rest = message.strip_prefix(MESSAGE_RETRY_MISMATCH_MARKER)?;
     let (_, field) = rest.rsplit_once(MESSAGE_RETRY_MISMATCH_FIELD)?;
     Some(field)
-}
-
-impl Engine {
-    /// The definitions an unkeyed [`Command::EvaluateConditionalStartEvents`]
-    /// evaluates: the latest version of every process with a top-level
-    /// conditional start event that is not suspended (#2177). Shared by
-    /// command application and the Raft leader's pinning (#2284).
-    pub(crate) fn unkeyed_conditional_start_candidates(
-        &self,
-    ) -> impl Iterator<Item = &crate::state::DeployedProcess> + '_ {
-        self.state
-            .processes
-            .values()
-            .filter(|p| has_conditional_start(&p.definition))
-            .filter(|p| {
-                definition_suspension::creation_allowed(
-                    self.state.suspended_process_definitions.contains(&p.key),
-                )
-            })
-    }
 }
 
 /// Whether `definition` declares a process-level (root) conditional start

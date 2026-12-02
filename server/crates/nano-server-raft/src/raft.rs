@@ -143,60 +143,26 @@ pub struct ReplicatedCommand {
     /// as `false`, omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub message_correlation_ack_v2: bool,
-    /// Replicated entry format version (#2284). `1` (absent on the wire) is
-    /// the legacy format; [`ENTRY_VERSION_DEPLOYMENT_SET`] adds
-    /// [`Self::deployment_set`]. A version this build does not know is
-    /// rejected at decode time (fail closed), never applied with its
-    /// semantics guessed. The version is the upgrade boundary: an old entry
-    /// still decodes and applies with the legacy behaviour.
+    /// Replicated entry format version (#2284), DERIVED from the command by
+    /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
+    /// wire) is the legacy format, byte-identical to pre-#2284 entries.
+    /// [`ENTRY_VERSION_DEPLOYMENT_INSTALL`] marks an entry carrying a
+    /// [`Command::InstallDeployment`]: deployments now reach every partition
+    /// through its own log, and the version is the explicit upgrade boundary.
+    /// A version this build does not know, or one that disagrees with its
+    /// command, is rejected at decode time (fail closed), never applied with
+    /// its semantics guessed. No capability gate or latch.
     #[serde(
         default = "legacy_entry_version",
         skip_serializing_if = "is_legacy_entry_version"
     )]
     pub entry_version: u32,
-    /// The proposing leader's whole deployment set (#2284), from
-    /// [`Engine::deployment_set_stamp`](nanobpmn_engine_core::Engine::deployment_set_stamp):
-    /// its deployment watermark and a digest of every deployed definition key
-    /// up to it. Definitions reach partitions other than 0 outside their Raft
-    /// log, so a replica can hold a different set than the leader, and ANY
-    /// command can resolve a definition (a create, a routed start, a migration
-    /// target, a call-activity callee reached by completing a job). On apply
-    /// every replica compares its own set first and fails the entry closed
-    /// (rebuild + retry) on a mismatch, instead of recording an outcome the
-    /// leader did not. Present exactly from [`ENTRY_VERSION_DEPLOYMENT_SET`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub deployment_set: Option<DeploymentSetPin>,
 }
 
-/// The wire form of a leader's deployment-set stamp (#2284).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct DeploymentSetPin {
-    pub watermark: u64,
-    pub digest: u64,
-}
-
-impl From<nanobpmn_engine_core::DeploymentSetStamp> for DeploymentSetPin {
-    fn from(stamp: nanobpmn_engine_core::DeploymentSetStamp) -> Self {
-        Self {
-            watermark: stamp.watermark,
-            digest: stamp.digest,
-        }
-    }
-}
-
-impl From<DeploymentSetPin> for nanobpmn_engine_core::DeploymentSetStamp {
-    fn from(pin: DeploymentSetPin) -> Self {
-        Self {
-            watermark: pin.watermark,
-            digest: pin.digest,
-        }
-    }
-}
-
-/// The legacy replicated entry format: no definition pins.
+/// The legacy replicated entry format.
 pub const ENTRY_VERSION_LEGACY: u32 = 1;
-/// The entry format carrying the leader's deployment-set pin (#2284).
-pub const ENTRY_VERSION_DEPLOYMENT_SET: u32 = 2;
+/// The entry format carrying a [`Command::InstallDeployment`] (#2284).
+pub const ENTRY_VERSION_DEPLOYMENT_INSTALL: u32 = 2;
 
 fn legacy_entry_version() -> u32 {
     ENTRY_VERSION_LEGACY
@@ -206,20 +172,19 @@ fn is_legacy_entry_version(version: &u32) -> bool {
     *version == ENTRY_VERSION_LEGACY
 }
 
-/// Whether a replica may apply an entry (#2284): a legacy entry carries no
-/// pin and applies as before; a pinned entry applies only when the replica's
-/// deployment set matches the leader's (`set_matches`, computed by
-/// [`Engine::deployment_set_matches`](nanobpmn_engine_core::Engine::deployment_set_matches)).
-/// Total, no I/O.
-pub fn deployment_set_admits(
-    pin: Option<DeploymentSetPin>,
-    set_matches: impl FnOnce(DeploymentSetPin) -> bool,
-) -> bool {
-    match pin {
-        None => true,
-        Some(pin) => set_matches(pin),
+/// The entry format version `command` is replicated under (#2284): the single
+/// derivation used both when building an entry and when validating a decoded
+/// one, so the two cannot drift.
+pub fn entry_version_for(command: &Command) -> u32 {
+    if matches!(command, Command::InstallDeployment { .. }) {
+        ENTRY_VERSION_DEPLOYMENT_INSTALL
+    } else {
+        ENTRY_VERSION_LEGACY
     }
 }
+
+/// Serialized size of `,"entry_version":2` (#2284).
+const ENTRY_VERSION_FIELD_BYTES: u64 = 18;
 
 /// Serialized-size estimate of one `terminal_deadlines` entry: a JSON
 /// `"<key>":<deadline>,` pair with both numbers at full `u64` width (#1856
@@ -236,11 +201,6 @@ const REMOTE_BUFFERED_DELIVERY_FIELD_BYTES: u64 = 32;
 const EVENT_GATEWAY_RUNTIME_FIELD_BYTES: u64 = 29;
 /// Serialized size of `,"message_correlation_ack_v2":true` (#2037).
 const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
-/// Serialized size of `,"entry_version":2` (#2284).
-const ENTRY_VERSION_FIELD_BYTES: u64 = 18;
-/// Upper bound of `,"deployment_set":{"watermark":<u64>,"digest":<u64>}`
-/// (#2284): two 20-digit integers plus the field syntax.
-const DEPLOYMENT_SET_FIELD_BYTES: u64 = 87;
 
 impl ReplicatedCommand {
     /// Approximate serialized size of the whole replicated item — the command
@@ -272,12 +232,7 @@ impl ReplicatedCommand {
         } else {
             ENTRY_VERSION_FIELD_BYTES
         };
-        let pins = if self.deployment_set.is_some() {
-            DEPLOYMENT_SET_FIELD_BYTES
-        } else {
-            0
-        };
-        self.command.approx_bytes() + stamps + remote + gateway + ack_v2 + version + pins
+        self.command.approx_bytes() + stamps + remote + gateway + ack_v2 + version
     }
 
     /// Drops the envelope deadline stamps (#1856 review): emitted only while
@@ -357,8 +312,6 @@ struct ReplicatedCommandWire {
     message_correlation_ack_v2: bool,
     #[serde(default = "legacy_entry_version")]
     entry_version: u32,
-    #[serde(default)]
-    deployment_set: Option<DeploymentSetPin>,
 }
 
 /// A [`Command`] plus any legacy (pre-#1556) `operation_reference` that was
@@ -394,28 +347,21 @@ impl<'de> Deserialize<'de> for LegacyCommand {
 impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
     type Error = String;
 
-    /// Fails closed on an entry format this build does not know, or an entry
-    /// whose deployment-set pin does not match its version (#2284).
+    /// Fails closed on an entry format this build does not know, or one whose
+    /// version disagrees with its command (#2284).
     fn try_from(wire: ReplicatedCommandWire) -> Result<Self, String> {
-        if wire.entry_version == 0 || wire.entry_version > ENTRY_VERSION_DEPLOYMENT_SET {
+        let command = wire.command.command;
+        let expected = entry_version_for(&command);
+        if wire.entry_version != expected {
             return Err(format!(
-                "unsupported replicated entry version {} (this build supports up to {})",
-                wire.entry_version, ENTRY_VERSION_DEPLOYMENT_SET
-            ));
-        }
-        if (wire.entry_version == ENTRY_VERSION_DEPLOYMENT_SET) != wire.deployment_set.is_some() {
-            return Err(format!(
-                "replicated entry version {} {} a deployment-set pin",
+                "replicated entry version {} does not match its `{}` command (expected {expected}; \
+                 this build supports versions {ENTRY_VERSION_LEGACY}..={ENTRY_VERSION_DEPLOYMENT_INSTALL})",
                 wire.entry_version,
-                if wire.deployment_set.is_some() {
-                    "must not carry"
-                } else {
-                    "requires"
-                }
+                command.kind()
             ));
         }
         Ok(Self {
-            command: wire.command.command,
+            command,
             now: wire.now,
             operation_reference: wire.operation_reference.or(wire.command.nested_reference),
             terminal_deadlines: wire.terminal_deadlines,
@@ -423,7 +369,6 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             event_gateway_runtime: wire.event_gateway_runtime,
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
             entry_version: wire.entry_version,
-            deployment_set: wire.deployment_set,
         })
     }
 }
@@ -432,6 +377,7 @@ impl ReplicatedCommand {
     /// A replicated command without an `operationReference`.
     pub fn new(command: Command, now: u64) -> Self {
         Self {
+            entry_version: entry_version_for(&command),
             command,
             now,
             operation_reference: None,
@@ -439,16 +385,7 @@ impl ReplicatedCommand {
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
             message_correlation_ack_v2: false,
-            entry_version: ENTRY_VERSION_LEGACY,
-            deployment_set: None,
         }
-    }
-
-    /// Records the leader's deployment-set pin (#2284) and moves the entry to
-    /// [`ENTRY_VERSION_DEPLOYMENT_SET`].
-    fn pin_deployment_set(&mut self, pin: DeploymentSetPin) {
-        self.entry_version = ENTRY_VERSION_DEPLOYMENT_SET;
-        self.deployment_set = Some(pin);
     }
 }
 
@@ -2896,8 +2833,8 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 remote_buffered_delivery,
                                 event_gateway_runtime,
                                 message_correlation_ack_v2,
+                                // Validated against the command at decode.
                                 entry_version: _,
-                                deployment_set,
                             } in batch.items
                             {
                                 // The leader's replicated rolling-upgrade
@@ -2914,18 +2851,6 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // delta by command kind, on the engine thread.
                                 let timer = crate::cmd_profile::start();
                                 let kind = command.kind();
-                                // #2284: verify the leader's deployment set
-                                // BEFORE executing, so a replica holding a
-                                // different set changes nothing.
-                                if !deployment_set_admits(deployment_set, |pin| {
-                                    journal.engine().deployment_set_matches(pin.into())
-                                }) {
-                                    journal.abort_raft_entry();
-                                    return Err(std::io::Error::other(format!(
-                                        "replica deployment set differs from the leader's \
-                                         ({deployment_set:?}) applying committed batch (#2284)"
-                                    )));
-                                }
                                 let outcome = journal.apply_command_stamped_at(
                                     command,
                                     now,
@@ -4118,7 +4043,6 @@ impl Batcher {
         operation_reference: Option<i64>,
     ) -> Result<ReplicatedItem, ProposeError> {
         let (command, terminal_deadlines) = stamp_for_proposal(&self.engine, command).await;
-        let (command, pin) = pin_for_proposal(&self.engine, command).await;
         let (resp, rx) = tokio::sync::oneshot::channel();
         // Route fresh creation intake to the low-priority lane; the drain path
         // (completes, fails, ticks, admin) takes the high lane so it
@@ -4128,41 +4052,26 @@ impl Batcher {
         } else {
             &self.hi_tx
         };
-        let mut item = ReplicatedCommand {
-            command,
-            now,
-            operation_reference,
-            terminal_deadlines,
-            // Decided by the batcher at proposal time (#1949, #2037).
-            remote_buffered_delivery: false,
-            // Decided by the batcher at proposal time (#2004).
-            event_gateway_runtime: false,
-            message_correlation_ack_v2: false,
-            entry_version: ENTRY_VERSION_LEGACY,
-            deployment_set: None,
-        };
-        // The leader's whole deployment set (#2284).
-        item.pin_deployment_set(pin);
-        tx.send(Submission { item, resp })
-            .map_err(|_| ProposeError::Other("raft propose batcher stopped".to_string()))?;
+        tx.send(Submission {
+            item: ReplicatedCommand {
+                entry_version: entry_version_for(&command),
+                command,
+                now,
+                operation_reference,
+                terminal_deadlines,
+                // Decided by the batcher at proposal time (#1949, #2037).
+                remote_buffered_delivery: false,
+                // Decided by the batcher at proposal time (#2004).
+                event_gateway_runtime: false,
+                message_correlation_ack_v2: false,
+            },
+            resp,
+        })
+        .map_err(|_| ProposeError::Other("raft propose batcher stopped".to_string()))?;
         rx.await.map_err(|_| {
             ProposeError::Other("raft propose batcher dropped the response".to_string())
         })?
     }
-}
-
-/// Stamps a command with the PROPOSING leader's whole deployment set before
-/// it enters the Raft log (#2284), and binds an unpinned create to the version
-/// the leader resolves, in one engine read so both see the same set.
-async fn pin_for_proposal(engine: &DeepthiHandle, command: Command) -> (Command, DeploymentSetPin) {
-    engine
-        .with(move |journal| {
-            let mut command = command;
-            let engine = journal.engine();
-            engine.bind_creation_target(&mut command);
-            (command, engine.deployment_set_stamp().into())
-        })
-        .await
 }
 
 /// Stamps a command with the authoritative soft-job metadata resolved from the
@@ -5912,6 +5821,45 @@ mod tests {
         assert!(plain.terminal_deadlines.is_empty());
     }
 
+    /// #2284: the entry format version is derived from the command. A legacy
+    /// entry stays byte-identical (no version field); an install entry carries
+    /// version 2; and a decoded entry whose version is unknown or disagrees
+    /// with its command fails closed instead of being applied.
+    #[test]
+    fn entry_version_is_derived_from_the_command_and_validated_on_decode() {
+        let legacy = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        assert_eq!(legacy.entry_version, ENTRY_VERSION_LEGACY);
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("entry_version"), "{legacy_json}");
+
+        let install = ReplicatedCommand::new(
+            Command::InstallDeployment { events: Vec::new() },
+            10,
+        );
+        assert_eq!(install.entry_version, ENTRY_VERSION_DEPLOYMENT_INSTALL);
+        let install_json = serde_json::to_string(&install).unwrap();
+        assert!(install_json.contains(r#""entry_version":2"#), "{install_json}");
+        let decoded: ReplicatedCommand = serde_json::from_str(&install_json).unwrap();
+        assert_eq!(decoded.entry_version, ENTRY_VERSION_DEPLOYMENT_INSTALL);
+        assert!(install.approx_bytes() > legacy.approx_bytes());
+
+        // An install without its version, a legacy command claiming the
+        // install version, and an unknown future version are all rejected.
+        let rejected = [
+            r#"{"command":{"InstallDeployment":{"events":[]}},"now":1}"#.to_string(),
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"entry_version":2}"#
+                .to_string(),
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"entry_version":3}"#
+                .to_string(),
+        ];
+        for line in rejected {
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&line).is_err(),
+                "must fail closed: {line}"
+            );
+        }
+    }
+
     /// #1856 review: the batcher's size estimate counts the envelope deadline
     /// map, and each entry's estimate is an upper bound on its real
     /// serialized size, so a stamped batch cannot overshoot
@@ -5981,103 +5929,6 @@ mod tests {
             stamped.approx_bytes() - plain.approx_bytes() >= extra,
             "estimate undercounts the stamp ({extra} bytes)"
         );
-    }
-
-    /// #2284: the deployment-set pin is a versioned wire format. An unpinned
-    /// entry stays the legacy format byte-for-byte; a pinned entry carries
-    /// version 2 and its stamp, round-trips, and the size estimate never
-    /// undercounts it. An old (versionless) entry still decodes as legacy,
-    /// while an unknown version, a v2 entry without a pin, or a legacy entry
-    /// claiming one is rejected (fail closed).
-    #[test]
-    fn the_deployment_set_pin_is_a_versioned_wire_format() {
-        let plain = ReplicatedCommand::new(Command::cancel_instance(42), 10);
-        let plain_json = serde_json::to_string(&plain).unwrap();
-        assert!(!plain_json.contains("entry_version"), "{plain_json}");
-        assert!(!plain_json.contains("deployment_set"), "{plain_json}");
-        let decoded_plain: ReplicatedCommand = serde_json::from_str(&plain_json).unwrap();
-        assert_eq!(decoded_plain.entry_version, ENTRY_VERSION_LEGACY);
-        assert!(decoded_plain.deployment_set.is_none());
-
-        let mut pinned = plain.clone();
-        let pin = DeploymentSetPin {
-            watermark: u64::MAX,
-            digest: u64::MAX,
-        };
-        pinned.pin_deployment_set(pin);
-        let pinned_json = serde_json::to_string(&pinned).unwrap();
-        let decoded: ReplicatedCommand = serde_json::from_str(&pinned_json).unwrap();
-        assert_eq!(decoded.entry_version, ENTRY_VERSION_DEPLOYMENT_SET);
-        assert_eq!(decoded.deployment_set, Some(pin));
-        let extra = (pinned_json.len() - plain_json.len()) as u64;
-        assert!(
-            pinned.approx_bytes() - plain.approx_bytes() >= extra,
-            "estimate undercounts the pin ({extra} bytes)"
-        );
-
-        let future = plain_json.replacen('{', "{\"entry_version\":3,", 1);
-        assert!(serde_json::from_str::<ReplicatedCommand>(&future).is_err());
-        let zero = plain_json.replacen('{', "{\"entry_version\":0,", 1);
-        assert!(serde_json::from_str::<ReplicatedCommand>(&zero).is_err());
-        let unpinned_v2 = plain_json.replacen('{', "{\"entry_version\":2,", 1);
-        assert!(serde_json::from_str::<ReplicatedCommand>(&unpinned_v2).is_err());
-        let forged = plain_json.replacen(
-            '{',
-            "{\"deployment_set\":{\"watermark\":1,\"digest\":1},",
-            1,
-        );
-        assert!(serde_json::from_str::<ReplicatedCommand>(&forged).is_err());
-    }
-
-    /// #2284 apply path, end to end on a state machine: a replica whose
-    /// deployment set differs from the leader's stamp fails the entry closed
-    /// and journals nothing, whatever the command (here a cancel, which names
-    /// no definition); a matching stamp, a legacy entry, and a stamp taken
-    /// before a later deployment all apply.
-    #[tokio::test]
-    async fn the_apply_path_enforces_the_deployment_set_pin() {
-        let leader = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-        leader
-            .with(|j| j.apply_command_at(deploy_command(), 1).map(|_| ()))
-            .await
-            .expect("leader deploy");
-        let (_, leader_pin) = pin_for_proposal(&leader, Command::cancel_instance(1)).await;
-        shutdown_engine(leader).await;
-
-        // Lagging replica: it lacks the leader's deployment.
-        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-        let sm = Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
-        let mut item = ReplicatedCommand::new(Command::cancel_instance(1), 1);
-        item.pin_deployment_set(leader_pin);
-        let r = apply_entry(&sm, 1, vec![item.clone()]).await;
-        assert!(r.is_err(), "a differing deployment set must fail closed");
-        assert!(sm.inner.lock().expect("meta").last_applied.is_none());
-
-        drop(sm);
-        shutdown_engine(engine).await;
-
-        // A replica holding the same set applies the same entries (a real
-        // lagging replica gets here by rebuilding).
-        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
-        let sm = Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
-        apply_entry(&sm, 1, vec![ReplicatedCommand::new(deploy_command(), 1)])
-            .await
-            .expect("legacy deploy applies");
-        let (create, pin) = pin_for_proposal(&engine, Command::create_instance("p")).await;
-        assert_eq!(pin, leader_pin);
-        let mut create = ReplicatedCommand::new(create, 2);
-        create.pin_deployment_set(pin);
-        let out = apply_entry(&sm, 2, vec![create])
-            .await
-            .expect("matching pin applies");
-        assert!(out[0].items[0].error.is_none());
-        assert_eq!(engine.with(|j| j.state().instances.len()).await, 1);
-        let out = apply_entry(&sm, 3, vec![item])
-            .await
-            .expect("pinned cancel applies");
-        assert_eq!(out[0].items.len(), 1);
-        drop(sm);
-        shutdown_engine(engine).await;
     }
 
     /// #2004: the event-gateway-runtime stamp is additive on the wire — an

@@ -47,7 +47,6 @@ ALL_HARNESSES=(
   definition_suspension_revision_monotonic
   definition_suspension_seed_never_drops_state
   inclusive_join_ready_iff_no_active_path
-  stamp_matches_its_own_set
   gateway_route_exclusive_total_and_sound
   gateway_route_inclusive_total_and_sound
   completion_plan_total_and_sound

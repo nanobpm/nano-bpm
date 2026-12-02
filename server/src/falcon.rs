@@ -1590,7 +1590,21 @@ async fn handle_client_frame(
         ClientFrame::InstallDeployment {
             corr,
             events,
+            operation_reference: _,
+            partition: Some(p),
+        } => {
+            // Under Raft (#2284): into partition `p`'s own log, never out of it.
+            let (status, body) = match server.propose_deployment_install_local(p, events).await {
+                Ok(()) => (200, None),
+                Err((status, detail)) => (status, Some(Value::from(detail))),
+            };
+            conn.send(ServerFrame::CommandResult { corr, status, body });
+        }
+        ClientFrame::InstallDeployment {
+            corr,
+            events,
             operation_reference,
+            partition: None,
         } => {
             server
                 .install_replicated_deployment(events, operation_reference)

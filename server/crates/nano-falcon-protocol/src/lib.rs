@@ -668,6 +668,13 @@ pub enum ClientFrame {
         /// decodes as `None` (the legacy unreferenced behaviour).
         #[serde(default)]
         operation_reference: Option<i64>,
+        /// Under Raft (#2284): the partition whose OWN log must carry the
+        /// install. The receiver, which must lead that partition, proposes a
+        /// `Command::InstallDeployment` into it instead of installing out of
+        /// the log. Additive: absent (`None`) is the legacy out-of-log
+        /// broadcast install of a non-Raft cluster.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        partition: Option<u64>,
     },
     /// **Intra-cluster only.** A gateway fans a published message out to this peer
     /// so it correlates the message against the subscriptions on *its* owned

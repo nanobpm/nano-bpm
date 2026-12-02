@@ -3026,17 +3026,20 @@ mod cluster_variable_tests {
     }
 
     #[test]
-    fn log_deployed_partitions_is_partition_0_exactly_when_deploys_go_through_raft() {
-        // #2241: recovery/rebuild seeding exclusion derives from the same
-        // decision as the deploy path, for every input.
-        for bits in 0u8..8 {
-            let (a, b, c) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
-            let expected: Vec<u64> = if super::deploys_through_raft_decision(a, b, c) {
-                vec![0]
-            } else {
-                Vec::new()
-            };
-            assert_eq!(super::log_deployed_partitions(a, b, c), expected);
+    fn log_deployed_partitions_is_every_partition_exactly_when_deploys_go_through_raft() {
+        // #2241, #2284: recovery/rebuild seeding exclusion derives from the
+        // same decision as the deploy path, for every input: under Raft every
+        // partition takes its deployments through its own log.
+        for n in [1u64, 2, 4] {
+            for bits in 0u8..8 {
+                let (a, b, c) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                let expected: Vec<u64> = if b || super::deploys_through_raft_decision(a, b, c) {
+                    (0..n).collect()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(super::log_deployed_partitions(a, b, c, n), expected);
+            }
         }
     }
 
@@ -4012,20 +4015,25 @@ pub(crate) fn deploys_through_raft_decision(
 }
 
 /// The partitions whose engines fold every deployment ONLY from their own
-/// replicated log (#2224, #2229, #2241): partition 0 when deployments go
-/// through its Raft log on this node (see [`deploys_through_raft_decision`]),
-/// else none. Durable recovery and rebuild seeding never install a deployment
-/// copy journaled under a sibling partition into these — the copy carries no
-/// start subscriptions or timer arming, and a lagging partition-0 replica that
-/// already held the definition would apply the later logged deploy as an
-/// idempotent no-op. The single source for every recovery/seed site.
+/// replicated log (#2224, #2229, #2241, #2284): EVERY partition when
+/// deployments go through Raft on this node (see
+/// [`deploys_through_raft_decision`]) — partition 0 takes the deploy itself,
+/// every other partition a `Command::InstallDeployment` in its own log — else
+/// none. Durable recovery and rebuild seeding never install a deployment copy
+/// journaled under a sibling partition into these: a replica that already held
+/// a definition its log had not delivered would diverge from its leader. The
+/// single source for every recovery/seed site.
 pub(crate) fn log_deployed_partitions(
     p0_registered: bool,
     raft_replicated: bool,
     p0_replica: bool,
+    num_partitions: u64,
 ) -> Vec<u64> {
-    if deploys_through_raft_decision(p0_registered, raft_replicated, p0_replica) {
-        vec![0]
+    // Raft is cluster-wide: once it replicates partitions, every partition's
+    // log delivers its deployments, whether or not this node hosts partition 0.
+    if raft_replicated || deploys_through_raft_decision(p0_registered, raft_replicated, p0_replica)
+    {
+        (0..num_partitions.max(1)).collect()
     } else {
         Vec::new()
     }
@@ -4074,6 +4082,8 @@ pub struct ServerImpl {
     /// an identical retry (which emits no events) cannot return success while a
     /// cancelled predecessor's fan-out of the same definition is still running.
     deploy_pipeline: Arc<tokio::sync::Mutex<()>>,
+    /// The deployment-log reconciler's state (#2284).
+    deployment_log_reconcile: Arc<DeploymentLogReconcile>,
     /// Bounds the number of queued + running deploy owners (#1932). A permit is
     /// taken with `try_acquire_owned` BEFORE the owner is spawned and moved into
     /// it, so it is released only when the owner finishes. When none is left
@@ -4754,7 +4764,9 @@ impl ServerImpl {
         // sole copy of each message-start / timer-start subscription. Only the
         // node owning partition 0 can do this locally; cross-node replication to
         // peers is stage-1 broadcast.
-        if owns_deploy_partition && journals.len() > 1 {
+        // Under Raft every partition takes its deployments through its own
+        // log instead (#2284), so no out-of-log sibling copy is installed.
+        if owns_deploy_partition && journals.len() > 1 && !raft_enabled() {
             let replication = deployment_replication_events(&journals[0]);
             if !replication.is_empty() {
                 for journal in journals.iter_mut().skip(1) {
@@ -5121,6 +5133,7 @@ impl ServerImpl {
             jobs_available: Arc::new(tokio::sync::Notify::new()),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
             deploy_pipeline: Arc::new(tokio::sync::Mutex::new(())),
+            deployment_log_reconcile: Arc::new(DeploymentLogReconcile::default()),
             deploy_owners: Arc::new(tokio::sync::Semaphore::new(deploy_owner_cap_from_env())),
             instances_changed: Arc::new(tokio::sync::Notify::new()),
             backpressure,
@@ -7922,6 +7935,30 @@ fn parse_handoff_write_pause(v: Option<&str>) -> std::time::Duration {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(HANDOFF_WRITE_PAUSE_DEFAULT_MS);
     std::time::Duration::from_millis(ms)
+}
+
+/// How often the deployment-log reconciler checks partition 0's leadership
+/// term (#2284).
+const DEPLOYMENT_LOG_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// State of the deployment-log reconciler (#2284): the partition-0 leadership
+/// term of the last completed pass, and whether a deferred install needs
+/// another pass. `term` starts at `u64::MAX` (no pass yet), so the first term
+/// this node leads partition 0 always reconciles — the upgrade boundary from
+/// out-of-log installs included.
+#[derive(Debug)]
+struct DeploymentLogReconcile {
+    term: std::sync::atomic::AtomicU64,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+impl Default for DeploymentLogReconcile {
+    fn default() -> Self {
+        Self {
+            term: std::sync::atomic::AtomicU64::new(u64::MAX),
+            pending: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
 }
 
 /// Cross-pass state for the leader-durable recovery supervisor
@@ -20751,10 +20788,11 @@ impl ServerImpl {
                     }
                 }
                 if !events.is_empty() {
-                    let events = Arc::new(events);
-                    owner.replicate_deployment(&events).await;
-                    owner.install_into_raft_replicas(&events).await;
-                    owner.broadcast_deployment(&events, None).await;
+                    // Every other partition takes the change through its OWN
+                    // Raft log (#2284), never an out-of-log install.
+                    owner
+                        .install_through_partition_logs(&Arc::new(events))
+                        .await;
                 }
                 if let Some(err) = failure {
                     return Err(err);
@@ -21834,15 +21872,22 @@ impl ServerImpl {
                     // under Raft (RF>1) into any follower replica engine actors of
                     // the OTHER partitions. An idempotent redeploy emits no
                     // events, so these are no-ops.
-                    owner.replicate_deployment(&events).await;
-                    owner.install_into_raft_replicas(&events).await;
-                    // Peer broadcast belongs to the same detached, serialized
-                    // owner: a cancelled caller must not leave peers without
-                    // the definition (an identical retry emits no definition
-                    // events, so it could never repair them). The synced spec's
-                    // deployment request carries no `operationReference` yet
-                    // (camunda#67491 re-sync) — `None`.
-                    owner.broadcast_deployment(&events, None).await;
+                    if owner.deploys_through_raft() {
+                        // Under Raft every other partition takes the deployment
+                        // through its OWN log (#2284): no replica of any
+                        // partition holds a definition its log did not deliver.
+                        owner.install_through_partition_logs(&events).await;
+                    } else {
+                        owner.replicate_deployment(&events).await;
+                        owner.install_into_raft_replicas(&events).await;
+                        // Peer broadcast belongs to the same detached, serialized
+                        // owner: a cancelled caller must not leave peers without
+                        // the definition (an identical retry emits no definition
+                        // events, so it could never repair them). The synced spec's
+                        // deployment request carries no `operationReference` yet
+                        // (camunda#67491 re-sync) — `None`.
+                        owner.broadcast_deployment(&events, None).await;
+                    }
                     let (
                         resolved,
                         resolved_drgs,
@@ -22047,6 +22092,18 @@ impl ServerImpl {
         // the caller mid-install must neither drop a pending `Commit` nor
         // abandon the fan-out. The owner runs to completion regardless; the
         // caller merely awaits its handle.
+        // Under Raft every partition takes its deployments through its own log
+        // (#2284): an out-of-log broadcast install (a legacy frame from a
+        // pre-#2284 sender) would hand replicas definitions their logs never
+        // delivered, so it is refused — the deployment log reconciler delivers
+        // the deployment instead.
+        if !self.log_deployed_partitions_now().is_empty() {
+            tracing::warn!(
+                "ignoring an out-of-log deployment broadcast under Raft (#2284); partition \
+                 logs deliver deployments"
+            );
+            return;
+        }
         let owner = self.clone();
         let task = tokio::spawn(async move {
             // Partition 0 folds deployments from its Raft log once this node
@@ -24697,11 +24754,7 @@ impl ServerImpl {
             // Under Raft, partition 0 folds deployments only from its own log:
             // neither the recovery broadcast nor the rebuild seed may install a
             // sibling's deployment copy into it (#2241).
-            let log_deployed = log_deployed_partitions(
-                self.raft.get(0).is_some(),
-                self.raft_replicated(),
-                self.engine.topology().is_replica(0),
-            );
+            let log_deployed = self.log_deployed_partitions_now();
             let recovery = seglog::recover_multi_scoped_log_deployed(
                 &dir,
                 &owned,
@@ -25285,7 +25338,16 @@ impl ServerImpl {
         {
             return Some(h.clone());
         }
-        let Some(seed) = self.current_deployment_events().await else {
+        // A partition whose log delivers its deployments (#2224, #2284) is
+        // never seeded: seeding would hand the replica definitions its log
+        // has not delivered yet and diverge it from its leader.
+        let log_deployed = self.log_deployed_partitions_now().contains(&p);
+        let seed = if log_deployed {
+            Some(Vec::new())
+        } else {
+            self.current_deployment_events().await
+        };
+        let Some(seed) = seed else {
             tracing::error!(
                 partition = p,
                 "raft: cannot build a replica engine for partition {p}: the deployment seed \
@@ -25328,11 +25390,11 @@ impl ServerImpl {
         // would turn the logged deploy into an idempotent no-op on this replica
         // (no message-start subscription, no timer-start arming) and diverge it
         // from its leader.
-        if p != 0 && !seed.is_empty() {
+        if !log_deployed && !seed.is_empty() {
             journal.install_deployment(&seed);
         }
         let handle = DeepthiHandle::spawn(journal, p, None);
-        if p == 0 {
+        if log_deployed {
             // Partition 0's replica takes no fan-in and no re-seed (#2224), so
             // it is fully initialized at construction.
             return Some(
@@ -25852,6 +25914,143 @@ impl ServerImpl {
         }
     }
 
+    /// Delivers deployment records committed on partition 0 to every other
+    /// partition THROUGH THAT PARTITION'S OWN RAFT LOG (#2284), as a
+    /// [`Command::InstallDeployment`]: each replica of the partition installs
+    /// the definitions at the same log index, so no replica ever holds a
+    /// definition (or suspension state) its log did not deliver — the
+    /// structural cure for definition-lag divergence. Proposed locally when
+    /// this node leads the partition, else forwarded to its leader.
+    ///
+    /// Partition 0 has already committed, so a partition that cannot take the
+    /// install right now (no leader mid-election, unreachable peer) does not
+    /// fail the caller: it marks the deployment log reconciler pending, which
+    /// re-proposes partition 0's whole deployment set to every partition
+    /// (idempotent, applied in log order) until one pass lands everywhere.
+    async fn install_through_partition_logs(&self, events: &Arc<Vec<Event>>) {
+        let carried: Vec<Event> = events.iter().filter(|e| e.is_deployment()).cloned().collect();
+        if carried.is_empty() {
+            return;
+        }
+        let partition_count = self.engine.partition_count() as u64;
+        for p in 1..partition_count {
+            if let Err((status, detail)) =
+                self.install_through_partition_log(p, carried.clone()).await
+            {
+                tracing::warn!(
+                    partition = p,
+                    status,
+                    "deployment install through partition {p}'s log deferred to the \
+                     reconciler: {detail}"
+                );
+                self.deployment_log_reconcile
+                    .pending
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Proposes one [`Command::InstallDeployment`] into partition `p`'s log:
+    /// locally when this node leads `p`, else on `p`'s leader via the
+    /// partition-scoped `InstallDeployment` frame.
+    async fn install_through_partition_log(
+        &self,
+        p: u64,
+        events: Vec<Event>,
+    ) -> Result<(), (u16, String)> {
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        let Some(node) = self.route_by_leader(key) else {
+            return self.propose_deployment_install_local(p, events).await;
+        };
+        let link = self.peer_link(node).await?;
+        match link.install_deployment_into_partition(events, p).await {
+            Ok(r) if r.status == 200 => Ok(()),
+            Ok(r) => Err((r.status, peer_detail(&r))),
+            Err(e) => Err((503, e.to_string())),
+        }
+    }
+
+    /// Proposes a [`Command::InstallDeployment`] into partition `p`'s log on
+    /// this node, which must lead `p` (else a retryable 503). Also the handler
+    /// behind a partition-scoped `InstallDeployment` frame (#2284).
+    pub(crate) async fn propose_deployment_install_local(
+        &self,
+        p: u64,
+        events: Vec<Event>,
+    ) -> Result<(), (u16, String)> {
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        let (_events, commit) = self
+            .propose_partition_command(key, Command::InstallDeployment { events }, false)
+            .await?;
+        commit.wait().await;
+        Ok(())
+    }
+
+    /// One deployment-log reconcile pass (#2284): while this node leads
+    /// partition 0, re-proposes partition 0's whole current deployment set
+    /// (definitions, DRGs, forms, resources and suspension state) into every
+    /// other partition's log. Runs once per partition-0 leadership term — which
+    /// covers a leader that crashed mid-fan-out and the upgrade boundary from
+    /// out-of-log installs — and again after any deferred install. Serialized
+    /// with deployments (`deploy_pipeline`), so it never interleaves with a
+    /// fan-out. Idempotent: every install is applied in log order and never
+    /// regresses newer state.
+    async fn reconcile_deployment_logs(&self) {
+        use std::sync::atomic::Ordering;
+        let reconcile = &self.deployment_log_reconcile;
+        if !self.deploys_through_raft() || self.engine.partition_count() < 2 {
+            return;
+        }
+        let me = self.engine.topology().node_id as u64;
+        let Some(term) = self.raft.get(0).and_then(|part| {
+            let metrics = part.raft.metrics();
+            let m = metrics.borrow();
+            (m.current_leader == Some(me)).then_some(m.current_term)
+        }) else {
+            return;
+        };
+        if reconcile.term.load(Ordering::SeqCst) == term && !reconcile.pending.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let _serial = self.deploy_pipeline.clone().lock_owned().await;
+        let Some(handle) = self.engine_handle_for(0) else {
+            return;
+        };
+        reconcile.pending.store(false, Ordering::SeqCst);
+        let events = Arc::new(handle.with(|journal| deployment_replication_events(journal)).await);
+        // A deferral during this pass re-arms `pending`.
+        self.install_through_partition_logs(&events).await;
+        reconcile.term.store(term, Ordering::SeqCst);
+    }
+
+    /// Runs [`Self::reconcile_deployment_logs`] on a fixed tick for the life of
+    /// the server (#2284). A no-op unless Raft is enabled with more than one
+    /// partition.
+    fn spawn_deployment_log_reconciler(&self) {
+        if !raft_enabled() || self.engine.partition_count() < 2 {
+            return;
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(DEPLOYMENT_LOG_RECONCILE_INTERVAL).await;
+                server.reconcile_deployment_logs().await;
+            }
+        });
+    }
+
+    /// [`log_deployed_partitions`] for this node's live topology and Raft
+    /// registry (#2284): the single source for every runtime seed site.
+    fn log_deployed_partitions_now(&self) -> Vec<u64> {
+        log_deployed_partitions(
+            self.raft.get(0).is_some(),
+            self.raft_replicated(),
+            self.engine.topology().is_replica(0),
+            self.engine.partition_count() as u64,
+        )
+    }
+
     /// Fans a deployment into every replica engine actor (followers under RF>1) so
     /// a replicated `CreateInstance` for the new definition applies successfully on
     /// every replica. A no-op (and zero overhead) when this node hosts no replica
@@ -25861,10 +26060,11 @@ impl ServerImpl {
         // deployment from partition 0's Raft log (#2224, #2229), and an engine
         // that already held the definition would apply the logged deploy as an
         // idempotent no-op and diverge from its leader.
+        let log_deployed = self.log_deployed_partitions_now();
         let handles: Vec<DeepthiHandle> = {
             let map = self.raft_replicas.lock().unwrap_or_else(|e| e.into_inner());
             map.iter()
-                .filter(|(p, _)| **p != 0)
+                .filter(|(p, _)| **p != 0 && !log_deployed.contains(p))
                 .map(|(_, h)| h.clone())
                 .collect()
         };
@@ -34756,7 +34956,12 @@ async fn main() {
                         &owned,
                         partitions as u64,
                         varstore.as_deref(),
-                        &log_deployed_partitions(false, raft_enabled(), topology.is_replica(0)),
+                        &log_deployed_partitions(
+                            false,
+                            raft_enabled(),
+                            topology.is_replica(0),
+                            partitions as u64,
+                        ),
                     )
                     .unwrap_or_else(|e| {
                         panic!(
@@ -34863,7 +35068,12 @@ async fn main() {
                         &owned,
                         partitions as u64,
                         varstore.as_deref(),
-                        &log_deployed_partitions(false, raft_enabled(), topology.is_replica(0)),
+                        &log_deployed_partitions(
+                            false,
+                            raft_enabled(),
+                            topology.is_replica(0),
+                            partitions as u64,
+                        ),
                     )
                     .unwrap_or_else(|e| {
                         panic!(
@@ -35522,6 +35732,7 @@ async fn main() {
     // leader loss — this supervisor app-promotes a deterministic survivor. No-op
     // in every other configuration (single node / RF=1 / quorum mode).
     server.spawn_leader_durable_recovery();
+    server.spawn_deployment_log_reconciler();
 
     // Create-load gossip (ADR 0014): in `balanced` placement mode, periodically
     // broadcast this node's composite create-load index to peers so their

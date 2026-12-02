@@ -1112,6 +1112,24 @@ impl PeerLink {
             corr,
             events,
             operation_reference,
+            partition: None,
+        })
+        .await
+    }
+
+    /// Asks this peer, the leader of `partition`, to propose `events` into
+    /// that partition's OWN Raft log as a `Command::InstallDeployment`
+    /// (#2284). Answers 200 once the install is committed and applied there.
+    pub async fn install_deployment_into_partition(
+        &self,
+        events: Vec<nanobpmn_engine_core::Event>,
+        partition: u64,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::InstallDeployment {
+            corr,
+            events,
+            operation_reference: None,
+            partition: Some(partition),
         })
         .await
     }

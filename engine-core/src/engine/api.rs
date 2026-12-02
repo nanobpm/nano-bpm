@@ -1,6 +1,5 @@
 //! `impl Engine` methods: api concern (extracted from the monolithic engine module).
 
-use super::deployment_set::{self, DeploymentSetStamp};
 use super::*;
 use crate::json::write_json_string;
 
@@ -123,58 +122,6 @@ impl Engine {
         });
     }
 
-    /// Binds an unpinned or by-version `CreateInstance` to the definition key
-    /// it resolves to on the proposing Raft leader (#2284), so applying it no
-    /// longer depends on which later versions a replica happens to hold. A
-    /// create the leader cannot resolve, and every other command, is left
-    /// unchanged. Agreement on everything else a command resolves (callees,
-    /// migration targets, routed starts) comes from the whole-deployment-set
-    /// pin ([`Self::deployment_set_stamp`]).
-    pub fn bind_creation_target(&self, command: &mut Command) {
-        if let Command::CreateInstance {
-            process_id,
-            process_definition_key,
-            version,
-            ..
-        } = command
-        {
-            if let Some(p) =
-                self.state
-                    .resolve_creation_target(process_id, *process_definition_key, *version)
-            {
-                *process_definition_key = Some(p.key);
-            }
-        }
-    }
-
-    /// Every deployed definition key this engine holds, ascending and without
-    /// duplicates: the retained versions plus any key only present in the
-    /// latest-by-id index (pre-retention snapshots).
-    fn deployed_definition_keys(&self) -> Vec<Key> {
-        let mut keys: Vec<Key> = self.state.process_versions.keys().copied().collect();
-        for p in self.state.processes.values() {
-            if !self.state.process_versions.contains_key(&p.key) {
-                keys.push(p.key);
-            }
-        }
-        keys.sort_unstable();
-        keys.dedup();
-        keys
-    }
-
-    /// This engine's whole deployment set, as the proposing Raft leader
-    /// stamps it on every replicated entry (#2284).
-    pub fn deployment_set_stamp(&self) -> DeploymentSetStamp {
-        deployment_set::stamp_of(&self.deployed_definition_keys())
-    }
-
-    /// Whether this replica holds exactly the leader's deployment set up to
-    /// the stamp's watermark (#2284). A replica that does not must fail the
-    /// entry closed rather than resolve definitions the leader did not.
-    pub fn deployment_set_matches(&self, stamp: DeploymentSetStamp) -> bool {
-        deployment_set::matches(stamp, &self.deployed_definition_keys())
-    }
-
     /// Whether `command` can terminate a soft-activated job on this partition
     /// (directly or by cascade) — the single source of truth for which
     /// commands need the leader-side proposal stamp (#1570). Exhaustive with
@@ -233,6 +180,7 @@ impl Engine {
             | Command::SettleMessageCorrelationReceipt { .. }
             | Command::SuspendInstance { .. }
             | Command::SetProcessDefinitionSuspension { .. }
+            | Command::InstallDeployment { .. }
             | Command::DispatchStartInstance { .. }
             | Command::ReleaseMessageStartLock { .. }
             | Command::CreateAgentInstance { .. }

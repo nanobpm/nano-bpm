@@ -31,7 +31,6 @@ pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;
 mod deploy;
-pub mod deployment_set;
 mod event_gateway_trigger;
 mod event_subprocess;
 mod expression;

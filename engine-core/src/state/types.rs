@@ -4679,32 +4679,6 @@ impl State {
         self.processes.values().find(|d| d.key == key)
     }
 
-    /// The definition a `CreateInstance` resolves to (Zeebe parity), the
-    /// single resolution shared by command application and the Raft leader's
-    /// proposal-time pinning (#2284):
-    ///   * an explicit non-zero definition key selects that exact version;
-    ///   * else an explicit positive version number selects that version of
-    ///     `process_id`;
-    ///   * else the highest non-suspended version of `process_id` (#2177),
-    ///     falling back to the latest so the caller reports the suspension.
-    pub fn resolve_creation_target(
-        &self,
-        process_id: &str,
-        process_definition_key: Option<Key>,
-        version: Option<i32>,
-    ) -> Option<&DeployedProcess> {
-        match (
-            process_definition_key.filter(|k| *k != 0),
-            version.filter(|v| *v > 0),
-        ) {
-            (Some(key), _) => self.process_by_key(key),
-            (None, Some(v)) => self.process_version(process_id, v),
-            (None, None) => self
-                .latest_active_process(process_id)
-                .or_else(|| self.processes.get(process_id)),
-        }
-    }
-
     /// The current suspension revision of a definition version (`0` = none).
     pub fn definition_suspension_revision(&self, key: Key) -> u64 {
         self.process_definition_suspension_revisions
