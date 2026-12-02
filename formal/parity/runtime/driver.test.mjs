@@ -1476,3 +1476,55 @@ test("CamundaBackend message start: repeated empty and partial reads are not acc
     await once(server, "close");
   }
 });
+
+test("CamundaBackend message start: a stale value of an overwritten variable is not accepted (#2366) (#2366)", async () => {
+  let searches = 0;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const path = req.url.replace(/^.*\/v2/, "");
+      const reply = (status, obj) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+      if (path === "/jobs/activation") {
+        return reply(200, { jobs: [{ jobKey: "9", processInstanceKey: "31" }] });
+      }
+      if (path === "/process-instances/31") {
+        return reply(200, { processDefinitionId: "P", state: "COMPLETED" });
+      }
+      if (path === "/variables/search") {
+        searches += 1;
+        const order = { name: "order", value: "1", isTruncated: false };
+        const order2 = { name: "order", value: "2", isTruncated: false };
+        // Two stale reads of the start value, then the overwritten value.
+        const items = searches <= 2 ? [order] : [order2];
+        return reply(200, { items, page: { endCursor: null } });
+      }
+      return reply(200, {});
+    });
+  });
+  server.listen(0);
+  await once(server, "listening");
+  const { port } = server.address();
+  try {
+    const backend = new CamundaBackend({ address: `http://127.0.0.1:${port}` });
+    const handle = await backend.startByMessage("P", {
+      op: "publishMessage",
+      name: "M",
+      correlationKey: "k",
+      variables: { order: 1 },
+      timeToLive: 600000,
+    });
+    await backend.activateAndComplete(handle, "a", { order: 2 });
+    const obs = await backend.observe(handle);
+    assert.equal(obs.completed, true);
+    assert.deepEqual(obs.variables, { order: 2 });
+    assert.equal(searches, 4);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, "close");
+  }
+});

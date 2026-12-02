@@ -124,13 +124,23 @@ export function isAwaitCompletionTimeout(err) {
   );
 }
 
-// Record the variable names the harness writes into a message-start run, the
-// readiness witness `#observeByQuery` waits for (#2366). No-op for handles
-// observed through awaitCompletion (they carry no witness set).
+// Canonical form of a variable value for the readiness witness: the JSON
+// serialisation, so the harness's written value and the query API's JSON
+// `value` string compare equal regardless of formatting.
+function canonicalValue(v) {
+  return JSON.stringify(v ?? null);
+}
+
+// Record the variables (name -> latest written value) the harness writes into
+// a message-start run, the readiness witness `#observeByQuery` waits for
+// (#2366). Last write wins, so a later overwrite of an already-visible name
+// (e.g. the start's `order: 1`, then a job's `order: 2`) is only accepted once
+// its FINAL value is exported. No-op for handles observed through
+// awaitCompletion (they carry no witness map).
 function recordWrittenNames(handle, variables) {
-  const names = handle?.expectedVariableNames;
-  if (names == null) return;
-  for (const n of Object.keys(variables ?? {})) names.add(n);
+  const expected = handle?.expectedVariables;
+  if (expected == null) return;
+  for (const [n, v] of Object.entries(variables ?? {})) expected.set(n, canonicalValue(v));
 }
 
 export class CamundaBackend {
@@ -367,8 +377,9 @@ export class CamundaBackend {
       // job-completion / setVariables payloads (recorded as they are sent;
       // without output mappings they propagate to the root scope). The root's
       // variables are not fully exported until all of them are visible.
-      expectedVariableNames: new Set(Object.keys(start.variables ?? {})),
+      expectedVariables: new Map(),
     };
+    recordWrittenNames(handle, start.variables);
     // Until `observe` confirms the end state, the instance may be live:
     // `reset()` cancels every key it learned (#1246 review).
     this.#inflight.add(handle);
@@ -479,10 +490,11 @@ export class CamundaBackend {
     // The query side exports the instance state and its variable rows
     // independently (#2366): a COMPLETED root can be visible while its
     // variables are not yet (read as `{}`), or only partly. Accept a read only
-    // when (a) every variable name the harness wrote into the run (start
-    // publication, job completions, setVariables — `expectedVariableNames`)
-    // is visible, so repeated empty or partial reads can never be accepted
-    // while a known write is missing, AND (b) it is identical (names and
+    // when (a) every variable the harness wrote into the run (start
+    // publication, job completions, setVariables — `expectedVariables`) is
+    // visible with its LAST written value, so repeated empty, partial or
+    // stale (pre-overwrite) reads can never be accepted while a known write
+    // is missing, AND (b) it is identical (names and
     // values) to the previous read, which additionally covers rows the
     // process itself derives (output mappings, script results) that the
     // harness cannot name. The wait has its own bounded deadline (not the
@@ -493,8 +505,20 @@ export class CamundaBackend {
     let prevSig = null;
     for (;;) {
       items = await this.#searchRootVariables(key);
-      const names = new Set(items.map((i) => i.name));
-      const missing = [...(handle.expectedVariableNames ?? [])].filter((n) => !names.has(n));
+      const seen = new Map();
+      for (const i of items) {
+        let v;
+        try {
+          v = canonicalValue(JSON.parse(i.value));
+        } catch {
+          v = undefined;
+        }
+        seen.set(i.name, v);
+      }
+      const missing = [];
+      for (const [n, v] of handle.expectedVariables ?? []) {
+        if (seen.get(n) !== v) missing.push(n);
+      }
       const sig = JSON.stringify(
         items.map((i) => [i.name, i.value]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
       );
@@ -503,7 +527,7 @@ export class CamundaBackend {
       if (Date.now() >= varDeadline) {
         throw new Error(
           `message-start instance ${key}: COMPLETED but its variables did not settle ` +
-            `(missing written variables ${JSON.stringify(missing)}) within ` +
+            `(missing or stale written variables ${JSON.stringify(missing)}) within ` +
             `${QUERY_SETTLE_TIMEOUT_MS} ms — refusing to report an unverifiable run`,
         );
       }
