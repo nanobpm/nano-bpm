@@ -1225,6 +1225,14 @@ async fn gateway_proxy(
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let ct = upstream.headers().get(header::CONTENT_TYPE).cloned();
     let cd = upstream.headers().get(header::CONTENT_DISPOSITION).cloned();
+    // Redirects are not followed (issue #2299), so the client must get the
+    // destination: same-target locations are mapped back through the proxy.
+    let location = upstream
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| gateway_proxy_rewrite_location(v, upstream.url(), &parsed))
+        .and_then(|v| axum::http::HeaderValue::from_str(&v).ok());
     let bytes = match read_capped(upstream, GATEWAY_PROXY_MAX_RESPONSE_BYTES).await {
         Ok(b) => b,
         Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
@@ -1238,7 +1246,45 @@ async fn gateway_proxy(
     if let Some(v) = cd {
         out.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
+    if let Some(v) = location {
+        out.headers_mut().insert(header::LOCATION, v);
+    }
     out
+}
+
+/// Map an upstream redirect `location` (resolved against the request `url`)
+/// for the gateway-proxy client: a destination on the proxied `target`
+/// (same origin, under its base path) becomes the matching
+/// `/console/api/gateway-proxy/...` path; any other destination is returned
+/// absolute. `None` only when the location cannot be parsed.
+fn gateway_proxy_rewrite_location(
+    location: &str,
+    url: &reqwest::Url,
+    target: &reqwest::Url,
+) -> Option<String> {
+    let dest = url.join(location).ok()?;
+    let base = target.path().trim_end_matches('/');
+    if dest.origin() == target.origin() {
+        let path = dest.path();
+        let rest = if base.is_empty() {
+            Some(path)
+        } else {
+            path.strip_prefix(base)
+                .filter(|r| r.is_empty() || r.starts_with('/'))
+        };
+        if let Some(rest) = rest {
+            let mut out = format!(
+                "/console/api/gateway-proxy/{}",
+                rest.trim_start_matches('/')
+            );
+            if let Some(q) = dest.query() {
+                out.push('?');
+                out.push_str(q);
+            }
+            return Some(out);
+        }
+    }
+    Some(dest.to_string())
 }
 
 /// Env var: comma-separated origins (`https://host:port`) the gateway proxy may
@@ -5728,7 +5774,10 @@ mod app_view_ws_tests {
             axum::serve(listener, app).await.unwrap();
         });
         super::local_operator::register_self_port(port);
-        let client = reqwest::Client::new();
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
         for target in [
             format!("http://127.0.0.1:{port}"),
             format!("http://localhost:{port}"),
@@ -5787,7 +5836,47 @@ mod app_view_ws_tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            resp.headers().get(reqwest::header::LOCATION).unwrap(),
+            "/console/api/gateway-proxy/elsewhere"
+        );
         assert_eq!(rx.recv().await, Some(true));
+    }
+
+    #[test]
+    fn gateway_proxy_location_rewrite() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        let rw = |loc: &str, target: &str| {
+            let t = u(target);
+            let req = t
+                .join(&format!("{}/v2/topology", t.path().trim_end_matches('/')))
+                .unwrap();
+            super::gateway_proxy_rewrite_location(loc, &req, &t)
+        };
+        let t = "http://127.0.0.1:8080";
+        assert_eq!(
+            rw("/v2/x?a=1", t).unwrap(),
+            "/console/api/gateway-proxy/v2/x?a=1"
+        );
+        assert_eq!(
+            rw("other", t).unwrap(),
+            "/console/api/gateway-proxy/v2/other"
+        );
+        assert_eq!(
+            rw("http://127.0.0.1:8080/v2/y", t).unwrap(),
+            "/console/api/gateway-proxy/v2/y"
+        );
+        assert_eq!(
+            rw("https://idp.example/login", t).unwrap(),
+            "https://idp.example/login"
+        );
+        // A base-path target: in-base maps through, outside stays absolute.
+        let t = "http://127.0.0.1:8080/api";
+        assert_eq!(
+            rw("/api/v2/z", t).unwrap(),
+            "/console/api/gateway-proxy/v2/z"
+        );
+        assert_eq!(rw("/apix", t).unwrap(), "http://127.0.0.1:8080/apix");
     }
 
     #[test]

@@ -35535,9 +35535,25 @@ async fn main() {
     // Internal clients (workers, trigger drivers, the console proxies) dial
     // `127.0.0.1:<port>`. When the operator bound `::1` or one specific
     // interface, keep that reachable with a loopback-only companion listener
-    // on the same port (issue #2299) rather than stranding them.
-    if nano_server_runtime::net_exposure::needs_loopback_companion(listen_ip) {
-        let loopback = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), local_port);
+    // on the same port (issue #2299) rather than stranding them. An IPv6
+    // wildcard bind may be IPv6-only, so probe it: the bound socket already
+    // accepts into its backlog, so a dual-stack `::` answers the connect.
+    let loopback = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), local_port);
+    let companion_needed = match nano_server_runtime::net_exposure::needs_loopback_companion(
+        listen_ip,
+    ) {
+        nano_server_runtime::net_exposure::LoopbackCompanion::No => false,
+        nano_server_runtime::net_exposure::LoopbackCompanion::Yes => true,
+        nano_server_runtime::net_exposure::LoopbackCompanion::IfUnreachable => !matches!(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                tokio::net::TcpStream::connect(loopback),
+            )
+            .await,
+            Ok(Ok(_))
+        ),
+    };
+    if companion_needed {
         match tokio::net::TcpListener::bind(loopback).await {
             Ok(companion) => {
                 let companion_app = app.clone();

@@ -106,12 +106,25 @@ pub fn resolve_console_remote(env: Option<&str>) -> bool {
 /// (spawned workers, trigger drivers, the console proxies) dial
 /// `127.0.0.1:<port>`; a bind to `::1` or to one specific interface address
 /// does not accept that, so those clients would silently fail to connect.
-/// The wildcards already cover IPv4 loopback (`::` is dual-stack on the
-/// supported platforms). Loopback-only, so it never widens exposure.
-pub fn needs_loopback_companion(listen_ip: IpAddr) -> bool {
+/// `0.0.0.0` covers IPv4 loopback; `::` does only when the socket is
+/// dual-stack, which is not guaranteed (IPv6-only by default on Windows, and
+/// under Linux `net.ipv6.bindv6only`), so the caller must probe it.
+/// Loopback-only, so it never widens exposure.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoopbackCompanion {
+    /// The bind already accepts `127.0.0.1`.
+    No,
+    /// The bind can never accept `127.0.0.1`.
+    Yes,
+    /// The IPv6 wildcard: needed iff `127.0.0.1:<port>` is not reachable.
+    IfUnreachable,
+}
+
+pub fn needs_loopback_companion(listen_ip: IpAddr) -> LoopbackCompanion {
     match listen_ip {
-        IpAddr::V4(v4) => !(v4.is_unspecified() || v4 == std::net::Ipv4Addr::LOCALHOST),
-        IpAddr::V6(v6) => !v6.is_unspecified(),
+        IpAddr::V4(v4) if v4.is_unspecified() || v4 == Ipv4Addr::LOCALHOST => LoopbackCompanion::No,
+        IpAddr::V6(v6) if v6.is_unspecified() => LoopbackCompanion::IfUnreachable,
+        _ => LoopbackCompanion::Yes,
     }
 }
 
@@ -179,11 +192,24 @@ mod tests {
 
     #[test]
     fn loopback_companion_only_when_v4_loopback_is_unreachable() {
-        for ip in ["127.0.0.1", "0.0.0.0", "::"] {
-            assert!(!needs_loopback_companion(ip.parse().unwrap()), "{ip}");
+        for ip in ["127.0.0.1", "0.0.0.0"] {
+            assert_eq!(
+                needs_loopback_companion(ip.parse().unwrap()),
+                LoopbackCompanion::No,
+                "{ip}"
+            );
         }
+        // `::` may be IPv6-only (Windows default, Linux bindv6only).
+        assert_eq!(
+            needs_loopback_companion("::".parse().unwrap()),
+            LoopbackCompanion::IfUnreachable
+        );
         for ip in ["::1", "10.1.2.3", "192.168.0.7", "fe80::1"] {
-            assert!(needs_loopback_companion(ip.parse().unwrap()), "{ip}");
+            assert_eq!(
+                needs_loopback_companion(ip.parse().unwrap()),
+                LoopbackCompanion::Yes,
+                "{ip}"
+            );
         }
     }
 }

@@ -162,8 +162,9 @@ test("openDataSource denies ATTACH, DETACH, VACUUM INTO and load_extension", asy
         },
       );
     }
-    // Ordinary statements still work.
+    // Ordinary statements, including plain VACUUM, still work.
     await ds.exec("INSERT INTO t (x) VALUES (1)");
+    await ds.exec("VACUUM");
     assertEquals((await ds.query("SELECT x FROM t")).length, 1);
   } finally {
     ds.close();

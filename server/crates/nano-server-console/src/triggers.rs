@@ -521,6 +521,23 @@ fn ensure_local_secrets_ignored(project: &str) -> Result<(), TriggerError> {
             "invalid project name, or {LOCAL_SECRETS_GITIGNORE} resolves outside the project"
         ))
     })?;
+    // Git does not follow a symlinked `.gitignore`, so an in-project link
+    // (e.g. `.nano/.gitignore -> ../template`) would leave the secrets
+    // unignored. Fail closed on anything but a regular file (issue #2299).
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if !m.file_type().is_file() => {
+            return Err(TriggerError::Apply(format!(
+                "{LOCAL_SECRETS_GITIGNORE} must be a regular file (Git ignores symlinked ignore files)"
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(TriggerError::Apply(format!(
+                "could not inspect {LOCAL_SECRETS_GITIGNORE}: {e}"
+            )));
+        }
+    }
     let existing = match std::fs::read_to_string(&path) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -2984,6 +3001,29 @@ for (let i = 0; i < 100; i++) {
                 .count(),
             1
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_or_non_file_gitignore_is_rejected() {
+        let _g = lock();
+        let name = setup_app("");
+        let path = projects::safe_project_path(&name, LOCAL_SECRETS_GITIGNORE).unwrap();
+        let dir = path.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        let target = dir.join("ignore-template");
+        std::fs::write(&target, format!("{LOCAL_SECRETS_IGNORE_ENTRY}\n")).unwrap();
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        assert!(matches!(
+            ensure_local_secrets_ignored(&name),
+            Err(TriggerError::Apply(_))
+        ));
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            ensure_local_secrets_ignored(&name),
+            Err(TriggerError::Apply(_))
+        ));
     }
 
     #[test]

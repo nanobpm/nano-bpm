@@ -393,7 +393,13 @@ function lockDown(db: DatabaseSync): (sql: string) => void {
   const SQLITE = (nodeSqlite as { constants?: Record<string, number> }).constants;
   if (typeof withAuth.setAuthorizer === "function" && SQLITE) {
     withAuth.setAuthorizer((action, a, b) => {
-      if (action === SQLITE.SQLITE_ATTACH || action === SQLITE.SQLITE_DETACH) {
+      // Plain `VACUUM` is authorized as an ATTACH of an empty filename (a
+      // private temp database), so only a named file is denied; `VACUUM
+      // INTO` and `ATTACH 'file'` always name one (issue #2299).
+      if (action === SQLITE.SQLITE_ATTACH && (a ?? "") !== "") {
+        return SQLITE.SQLITE_DENY;
+      }
+      if (action === SQLITE.SQLITE_DETACH) {
         return SQLITE.SQLITE_DENY;
       }
       if (
