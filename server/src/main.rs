@@ -2824,6 +2824,22 @@ mod cluster_variable_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// #2284 round 6: an install into a partition that lost quorum must not
+    /// hold `deploy_pipeline` forever. A stalled attempt becomes a retryable
+    /// 503 (the reconciler's deferral path); a prompt one passes through.
+    #[tokio::test(start_paused = true)]
+    async fn bounded_install_turns_a_stall_into_a_retryable_503() {
+        let limit = std::time::Duration::from_secs(10);
+        let stalled = super::bounded_install(limit, 3, std::future::pending()).await;
+        assert_eq!(stalled.map_err(|(s, _)| s), Err(503));
+        assert_eq!(
+            super::bounded_install(limit, 3, async { Ok(()) }).await,
+            Ok(())
+        );
+        let refused = super::bounded_install(limit, 3, async { Err((409, "x".into())) }).await;
+        assert_eq!(refused.map_err(|(s, _)| s), Err(409));
+    }
+
     /// #2284 review: an install targets the partition's CURRENT leader,
     /// discovered through its replica set. In a four-node RF3 cluster node 0
     /// can lead partition 0 without hosting partition 1 (replicas 1, 2, 3); with
@@ -8026,6 +8042,34 @@ const DEPLOYMENT_LOG_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 /// barrier that cannot complete (leadership lost mid-pass, a stalled quorum)
 /// leaves the pass for the next tick instead of parking the reconciler.
 const DEPLOYMENT_LOG_BARRIER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound on one local [`Command::InstallDeployment`] proposal (#2284). The
+/// fan-out and reconciler hold `deploy_pipeline` across it, so a partition
+/// that lost quorum must not wedge every later deployment: the attempt times
+/// out as a retryable 503 and the reconciler retries (installs are
+/// idempotent, so a late commit of the timed-out attempt is harmless).
+const DEPLOYMENT_INSTALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Per-record slack between a scratch dry run's install record and the real
+/// deploy's: keys and versions are at most 20 digits each and a record holds
+/// a handful of them (#2284).
+const INSTALL_RECORD_HEADROOM_BYTES: u64 = 256;
+
+/// Runs one install attempt under `limit`, mapping a timeout to a retryable
+/// 503 so the caller defers to the reconciler instead of blocking (#2284).
+async fn bounded_install(
+    limit: Duration,
+    p: u64,
+    attempt: impl std::future::Future<Output = Result<(), (u16, String)>>,
+) -> Result<(), (u16, String)> {
+    match tokio::time::timeout(limit, attempt).await {
+        Ok(r) => r,
+        Err(_) => Err((
+            503,
+            format!("install into partition {p}'s log did not commit within {limit:?}"),
+        )),
+    }
+}
 
 /// What one deployment-log reconcile pass did (#2284).
 #[derive(Debug, PartialEq, Eq)]
@@ -21985,6 +22029,40 @@ impl ServerImpl {
                         // the SAME events (message-start subscriptions and
                         // timer-start arming included), so a leader change can
                         // never leave a replica without them.
+                        // Refuse a deployment whose install record could never
+                        // reach another partition's log (#2284): partition 0
+                        // would commit it and every fan-out/reconcile would be
+                        // rejected for size forever. Dry-run on a scratch
+                        // engine (record shapes depend only on the bundle);
+                        // a dry-run error is left to the real deploy to report.
+                        if owner.engine.partition_count() > 1 {
+                            let probe = command.clone();
+                            let dry = tokio::task::spawn_blocking(move || {
+                                nanobpmn_engine_core::Engine::with_partition(0)
+                                    .apply_command(probe)
+                                    .ok()
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            if let Some(need) = dry.and_then(|evs| {
+                                crate::raft::oversized_install_record(
+                                    &evs,
+                                    crate::raft::replicated_command_limit_bytes(),
+                                    INSTALL_RECORD_HEADROOM_BYTES,
+                                )
+                            }) {
+                                return Err((
+                                    DEPLOY_INVALID,
+                                    format!(
+                                        "a deployed resource's install record (~{need} bytes) \
+                                         exceeds the replicated command limit of {} bytes \
+                                         (derived from NANOBPMN_RAFT_MAX_RPC_BYTES)",
+                                        crate::raft::replicated_command_limit_bytes()
+                                    ),
+                                ));
+                            }
+                        }
                         let (events, _commit) = owner
                             .propose_partition_command(0, command, false)
                             .await
@@ -22662,6 +22740,7 @@ impl ServerImpl {
                         transport.clone(),
                         dir.clone(),
                         evict_terminal,
+                        server.engine.local_for_partition(0).cloned(),
                     )
                     .await
                 } else {
@@ -22795,6 +22874,7 @@ impl ServerImpl {
                                     transport.clone(),
                                     dir,
                                     false,
+                                    server.engine.local_for_partition(0).cloned(),
                                 )
                                 .await
                             }
@@ -26127,17 +26207,24 @@ impl ServerImpl {
                     self.propose_deployment_install_local(p, events.clone())
                         .await
                 }
-                InstallRoute::Peer(node) => match self.peer_link(node).await {
-                    Ok(link) => match link
-                        .install_deployment_into_partition(events.clone(), p)
-                        .await
-                    {
-                        Ok(r) if r.status == 200 => Ok(()),
-                        Ok(r) => Err((r.status, peer_detail(&r))),
-                        Err(e) => Err((503, e.to_string())),
-                    },
-                    Err(e) => Err(e),
-                },
+                // The peer bounds its own proposal; this outer bound also
+                // covers a hung link, with slack for the peer's answer.
+                InstallRoute::Peer(node) => {
+                    bounded_install(DEPLOYMENT_INSTALL_TIMEOUT * 2, p, async {
+                        match self.peer_link(node).await {
+                            Ok(link) => match link
+                                .install_deployment_into_partition(events.clone(), p)
+                                .await
+                            {
+                                Ok(r) if r.status == 200 => Ok(()),
+                                Ok(r) => Err((r.status, peer_detail(&r))),
+                                Err(e) => Err((503, e.to_string())),
+                            },
+                            Err(e) => Err(e),
+                        }
+                    })
+                    .await
+                }
             };
             match outcome {
                 Ok(()) => return Ok(()),
@@ -26159,11 +26246,14 @@ impl ServerImpl {
             return Err((503, format!("this node hosts no member of partition {p}")));
         }
         let key = nanobpmn_engine_core::compose_key(p, 0);
-        let (_events, commit) = self
-            .propose_partition_command(key, Command::InstallDeployment { events }, false)
-            .await?;
-        commit.wait().await;
-        Ok(())
+        bounded_install(DEPLOYMENT_INSTALL_TIMEOUT, p, async {
+            let (_events, commit) = self
+                .propose_partition_command(key, Command::InstallDeployment { events }, false)
+                .await?;
+            commit.wait().await;
+            Ok(())
+        })
+        .await
     }
 
     /// One deployment-log reconcile pass (#2284): while this node leads
@@ -37456,7 +37546,9 @@ async fn host_legacy_partition_owner(
     transport: Arc<dyn crate::raft_net::RaftTransport>,
     dir: PathBuf,
     evict_terminal: bool,
+    deploy_source: Option<DeepthiHandle>,
 ) -> anyhow::Result<crate::raft::RaftPartition> {
+    let seed_target = engine.clone();
     let part = crate::raft::RaftPartition::bootstrap_member_held(
         node_id,
         partition,
@@ -37466,6 +37558,24 @@ async fn host_legacy_partition_owner(
         evict_terminal,
     )
     .await?;
+    // A legacy SIBLING's definitions reached it out of the log (#2284 round
+    // 6): durably they live only in partition 0's journal, and this boot no
+    // longer installs them out of the log. Restore them from partition 0's
+    // locally hosted state BEFORE the cutover snapshot, so the snapshot (what
+    // every replica resyncs from) never holds retained instances without the
+    // definitions they resolve. Version-guarded: never regresses newer state.
+    if partition != 0
+        && let Some(source) = deploy_source
+    {
+        let events = source
+            .with(|journal| deployment_replication_events(journal))
+            .await;
+        if !events.is_empty() {
+            seed_target
+                .with(move |journal| journal.install_deployment_if_newer(&events))
+                .await;
+        }
+    }
     // Stamp the marker BEFORE replication is released (fail closed): once the
     // member votes or acks, an unmarked dir would be moved aside on a later
     // non-owner boot, discarding acknowledged entries and its vote.

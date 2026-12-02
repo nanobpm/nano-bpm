@@ -327,7 +327,9 @@ impl ReadModel {
     // applied yet.
 
     pub fn process_definitions(&self) -> Vec<ProcessDefinitionRow> {
-        union_by_key(&self.shards, |s| s.process_definitions(), |r| r.key)
+        let mut rows = union_by_key(&self.shards, |s| s.process_definitions(), |r| r.key);
+        recompute_process_latest(&mut rows);
+        rows
     }
 
     /// Fetches a single process definition by key across shards (every shard
@@ -360,7 +362,12 @@ impl ReadModel {
     }
 
     pub fn decision_requirements(&self) -> Vec<DecisionRequirementsRow> {
-        union_by_key(&self.shards, |s| s.decision_requirements(), |r| r.drg_key)
+        latest_per_id(
+            &self.shards,
+            |s| s.decision_requirements(),
+            |r| r.drg_id.clone(),
+            |r| r.version,
+        )
     }
 
     pub fn decision_requirements_by_key(&self, key: Key) -> Option<DecisionRequirementsRow> {
@@ -382,10 +389,11 @@ impl ReadModel {
     }
 
     pub fn decision_definitions(&self) -> Vec<DecisionDefinitionRow> {
-        union_by_key(
+        latest_per_id(
             &self.shards,
             |s| s.decision_definitions(),
-            |r| r.decision_key,
+            |r| r.decision_id.clone(),
+            |r| r.version,
         )
     }
 
@@ -795,6 +803,55 @@ fn union_by_key<S, T, K: Ord>(
     out
 }
 
+/// Re-derives each row's `is_latest` over the MERGED set. Every shard computes
+/// `is_latest` against only its own rows, so a lagging shard (v1 only) marks a
+/// superseded version latest; the cross-shard answer is the per-`process_id`
+/// maximum of the union (#2284).
+fn recompute_process_latest(rows: &mut [ProcessDefinitionRow]) {
+    let mut max: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
+    for r in rows.iter() {
+        let e = max.entry(r.process_id.clone()).or_insert(r.version);
+        if r.version > *e {
+            *e = r.version;
+        }
+    }
+    for r in rows.iter_mut() {
+        r.is_latest = max.get(&r.process_id) == Some(&r.version);
+    }
+}
+
+/// Merges latest-only-per-id listings (decision definitions, DRGs). Each shard
+/// returns one row per id, but a lagging shard may still hold an OLDER version,
+/// so a key-union would return both. Merge on the id and keep the highest
+/// version, preserving first-seen order (#2284).
+fn latest_per_id<S, T>(
+    shards: &[S],
+    rows: impl Fn(&S) -> Vec<T>,
+    id: impl Fn(&T) -> String,
+    version: impl Fn(&T) -> i32,
+) -> Vec<T> {
+    let mut slot: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut out: Vec<T> = Vec::new();
+    for shard in shards {
+        for row in rows(shard) {
+            match slot.get(&id(&row)) {
+                Some(&i) => {
+                    if let Some(existing) = out.get_mut(i)
+                        && version(&row) > version(existing)
+                    {
+                        *existing = row;
+                    }
+                }
+                None => {
+                    slot.insert(id(&row), out.len());
+                    out.push(row);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -970,6 +1027,81 @@ mod tests {
             parent_process_instance_key: Some(parent_pi),
             parent_element_instance_key: Some(parent_ei),
         }
+    }
+
+    /// #2284 shard lag: one shard holds p v1, another p v1+v2 (and likewise a
+    /// DMN v1 vs v2). The merged listings must mark exactly one process version
+    /// latest and return only the newest decision/DRG per id.
+    #[test]
+    fn definition_listings_resolve_latest_across_lagging_shards() {
+        use nanobpmn_engine_core::{ProcessBuilder, dmn::DecisionRequirementsGraph};
+        let proc = || {
+            ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap()
+        };
+        let pd = |key: u64, version: i32| Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version,
+            process: proc(),
+        };
+        let dmn = |key: u64, version: i32| {
+            vec![
+                Event::DecisionRequirementsDeployed {
+                    deployment_key: key,
+                    decision_requirements_key: key,
+                    version,
+                    drg: DecisionRequirementsGraph {
+                        id: "drg".to_string(),
+                        name: "drg".to_string(),
+                        namespace: String::new(),
+                        decisions: Vec::new(),
+                        xml: String::new(),
+                    },
+                },
+                Event::DecisionDeployed {
+                    deployment_key: key,
+                    decision_requirements_key: key,
+                    decision_key: key + 1,
+                    decision_id: "d".to_string(),
+                    decision_name: "d".to_string(),
+                    version,
+                },
+            ]
+        };
+        let lagging = shard();
+        let current = shard();
+        lagging.export(&[&pd(10, 1)]).unwrap();
+        lagging
+            .export(&dmn(30, 1).iter().collect::<Vec<_>>())
+            .unwrap();
+        current.export(&[&pd(10, 1), &pd(20, 2)]).unwrap();
+        current
+            .export(&dmn(30, 1).iter().collect::<Vec<_>>())
+            .unwrap();
+        current
+            .export(&dmn(40, 2).iter().collect::<Vec<_>>())
+            .unwrap();
+        let model = ReadModel::from_shards(vec![(0, lagging), (1, current)]);
+
+        let mut procs: Vec<(i32, bool)> = model
+            .process_definitions()
+            .iter()
+            .map(|r| (r.version, r.is_latest))
+            .collect();
+        procs.sort();
+        assert_eq!(procs, vec![(1, false), (2, true)]);
+
+        let decs = model.decision_definitions();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].version, 2);
+        let drgs = model.decision_requirements();
+        assert_eq!(drgs.len(), 1);
+        assert_eq!(drgs[0].version, 2);
     }
 
     /// The bounded newest-first page merges shards exactly like a full

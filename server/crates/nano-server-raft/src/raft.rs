@@ -3622,18 +3622,12 @@ pub fn chunk_install_deployment(
     events: Vec<nanobpmn_engine_core::Event>,
     limit: u64,
 ) -> Vec<Vec<nanobpmn_engine_core::Event>> {
-    let empty = ReplicatedCommand::new(Command::InstallDeployment { events: Vec::new() }, u64::MAX);
-    let (env_exact, env_approx) = (serialized_len(&empty), empty.approx_bytes());
+    let (env_exact, env_approx) = install_envelope_bytes();
     let mut batches = Vec::new();
     let mut current = Vec::new();
     let (mut exact, mut approx) = (env_exact, env_approx);
     for event in events {
-        // `+ 1` for the array separator.
-        let e_exact = serde_json::to_vec(&event).map_or(u64::MAX, |v| v.len() as u64 + 1);
-        let e_approx = Command::InstallDeployment {
-            events: vec![event.clone()],
-        }
-        .approx_bytes();
+        let (e_exact, e_approx) = install_record_bytes(&event);
         let over = exact.saturating_add(e_exact) > limit || approx.saturating_add(e_approx) > limit;
         if !current.is_empty() && over {
             batches.push(std::mem::take(&mut current));
@@ -3647,6 +3641,48 @@ pub fn chunk_install_deployment(
         batches.push(current);
     }
     batches
+}
+
+/// The empty [`Command::InstallDeployment`] envelope, in both admission
+/// measures (exact serialized length, `approx_bytes`).
+fn install_envelope_bytes() -> (u64, u64) {
+    let empty = ReplicatedCommand::new(Command::InstallDeployment { events: Vec::new() }, u64::MAX);
+    (serialized_len(&empty), empty.approx_bytes())
+}
+
+/// One record's contribution to an install batch, in both admission measures.
+fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
+    // `+ 1` for the array separator.
+    let exact = serde_json::to_vec(event).map_or(u64::MAX, |v| v.len() as u64 + 1);
+    let approx = Command::InstallDeployment {
+        events: vec![event.clone()],
+    }
+    .approx_bytes();
+    (exact, approx)
+}
+
+/// The first deployment record that could never be installed into another
+/// partition's log (#2284): alone in an [`Command::InstallDeployment`]
+/// envelope it would exceed `limit` as [`admit_submission`] measures it, so
+/// every fan-out and reconcile would reject it forever. `headroom` is added
+/// per record to cover key/version digits differing between a dry run and
+/// the real deploy. Returns that record's bound in bytes. Deploy admission
+/// calls this BEFORE partition 0 commits, so such a deployment is refused
+/// instead of being stranded on partition 0.
+pub fn oversized_install_record(
+    events: &[nanobpmn_engine_core::Event],
+    limit: u64,
+    headroom: u64,
+) -> Option<u64> {
+    let (env_exact, env_approx) = install_envelope_bytes();
+    events.iter().filter(|e| e.is_deployment()).find_map(|e| {
+        let (exact, approx) = install_record_bytes(e);
+        let need = env_exact
+            .saturating_add(exact)
+            .max(env_approx.saturating_add(approx))
+            .saturating_add(headroom);
+        (need > limit).then_some(need)
+    })
 }
 
 /// One queued command awaiting placement into a batched Raft entry, plus the
@@ -5912,6 +5948,62 @@ mod tests {
         // Under a generous limit it stays one batch; empty input yields none.
         assert_eq!(chunk_install_deployment(events.clone(), u64::MAX).len(), 1);
         assert!(chunk_install_deployment(Vec::new(), limit).is_empty());
+    }
+
+    /// #2284 (round 6): an indivisible deployment record whose install
+    /// envelope exceeds the limit is detected exactly at the admission
+    /// boundary, so deploy can refuse it before partition 0 commits.
+    #[test]
+    fn oversized_install_record_matches_admission_at_the_boundary() {
+        let ev = nanobpmn_engine_core::Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 2,
+            version: 1,
+            process: ProcessBuilder::new(format!("p{}", "x".repeat(4_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let item = ReplicatedCommand::new(
+            Command::InstallDeployment {
+                events: vec![ev.clone()],
+            },
+            u64::MAX,
+        );
+        let need = submission_bytes(&item);
+        let admits = |limit: u64| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let item = ReplicatedCommand::new(
+                Command::InstallDeployment {
+                    events: vec![ev.clone()],
+                },
+                u64::MAX,
+            );
+            admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
+        };
+        // Without headroom the check agrees with admission on both sides.
+        for limit in [need.saturating_sub(64), need - 1, need, need + 64] {
+            let flagged = oversized_install_record(std::slice::from_ref(&ev), limit, 0).is_some();
+            assert_eq!(flagged, !admits(limit), "limit {limit} (need {need})");
+        }
+        // Headroom only makes the check stricter.
+        assert!(oversized_install_record(std::slice::from_ref(&ev), need, 1).is_some());
+        // Non-deployment records are ignored.
+        let other = nanobpmn_engine_core::Event::ProcessInstanceCreated {
+            instance_key: 1,
+            process_id: "x".repeat(10_000),
+            variables: Default::default(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        assert!(oversized_install_record(&[other], 16, 0).is_none());
     }
 
     /// #2284: the entry format version is derived from the command. A legacy

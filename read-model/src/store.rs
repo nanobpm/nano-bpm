@@ -8452,7 +8452,9 @@ fn project_event(
             drg,
             ..
         } => {
-            // Latest version per DRG id (a redeploy replaces), mirroring the
+            // Latest version per DRG id (a redeploy replaces; a LATE older
+            // version — a partition-log install landing after a newer one,
+            // #2284 — never regresses the row), mirroring the
             // engine's `state.decision_requirements`. The resource name is not
             // retained by the engine, so it is synthesized from the DRG id (as the
             // process read model does for BPMN); the raw XML is carried on the DRG.
@@ -8462,7 +8464,8 @@ fn project_event(
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
                  ON CONFLICT(drg_id) DO UPDATE SET drg_key = excluded.drg_key, \
                  name = excluded.name, version = excluded.version, \
-                 resource_name = excluded.resource_name, xml = excluded.xml",
+                 resource_name = excluded.resource_name, xml = excluded.xml \
+                 WHERE excluded.version >= decision_requirements.version",
                 params![
                     drg.id,
                     *decision_requirements_key as i64,
@@ -8504,7 +8507,8 @@ fn project_event(
                  decision_requirements_key = excluded.decision_requirements_key, \
                  decision_requirements_id = excluded.decision_requirements_id, \
                  decision_requirements_name = excluded.decision_requirements_name, \
-                 decision_requirements_version = excluded.decision_requirements_version",
+                 decision_requirements_version = excluded.decision_requirements_version \
+                 WHERE excluded.version >= decision_definitions.version",
                 params![
                     decision_id,
                     *decision_key as i64,
@@ -21672,5 +21676,55 @@ mod no_duplicate_filter_layer {
                 );
             }
         }
+    }
+
+    /// #2284: a partition-log install can journal an OLDER DMN version after a
+    /// newer one. The latest-by-id DRG and decision rows must not regress.
+    #[test]
+    fn late_older_dmn_install_never_regresses_latest_rows() {
+        use crate::ReadStore;
+        use nanobpmn_engine_core::Event as E;
+        use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+        let store = ReadStore::open(None).unwrap();
+        let drg = |name: &str| DecisionRequirementsGraph {
+            id: "drg".to_string(),
+            name: name.to_string(),
+            namespace: String::new(),
+            decisions: Vec::new(),
+            xml: String::new(),
+        };
+        let deploy = |drg_key: u64, dec_key: u64, version: i32, name: &str| {
+            vec![
+                E::DecisionRequirementsDeployed {
+                    deployment_key: drg_key,
+                    decision_requirements_key: drg_key,
+                    version,
+                    drg: drg(name),
+                },
+                E::DecisionDeployed {
+                    deployment_key: drg_key,
+                    decision_requirements_key: drg_key,
+                    decision_key: dec_key,
+                    decision_id: "d".to_string(),
+                    decision_name: name.to_string(),
+                    version,
+                },
+            ]
+        };
+        let v2 = deploy(20, 21, 2, "v2");
+        let v1 = deploy(10, 11, 1, "v1");
+        store.export(&v2.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&v1.iter().collect::<Vec<_>>()).unwrap();
+        let drgs = store.decision_requirements();
+        assert_eq!(drgs.len(), 1);
+        assert_eq!(drgs[0].version, 2);
+        let decs = store.decision_definitions();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].version, 2);
+        assert_eq!(decs[0].decision_key, 21);
+        assert_eq!(decs[0].decision_requirements_version, 2);
+        // A same-version re-install (idempotent) still lands.
+        store.export(&v2.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(store.decision_definitions()[0].version, 2);
     }
 }
