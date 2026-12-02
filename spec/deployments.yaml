@@ -260,20 +260,23 @@ paths:
 
         By default, only the resource itself is deleted from the runtime state. To also delete the
         historic data associated with a resource, set the `deleteHistory` flag in the request body
-        to `true`. History deletion is supported for process definitions only.
+        to `true`. History deletion is supported for process definitions and decision requirements
+        definitions; for other resource types (forms, generic resources) the flag is ignored and no
+        history is deleted.
 
-        A process definition that still has running instances anywhere in the
-        cluster cannot be deleted: the request is rejected with `409` and nothing is deleted.
-        Otherwise the definition is deleted, and with `deleteHistory` set to `true` a
-        `DELETE_PROCESS_INSTANCE` batch operation asynchronously deletes the history of its ended
-        (completed or terminated) instances; the batch operation is returned in the
-        `batchOperation` field of the response.
+        Deleting a process definition that is already draining is accepted again and changes
+        nothing: the definition stays `DRAINING` until its running instances finish. The one repeated
+        deletion that is rejected is one with `deleteHistory` set to `true`, because the history
+        cannot be deleted before the drain finishes.
 
-        Deleting the history of a decision requirements definition is not supported yet: a request
-        with `deleteHistory` set to `true` on a decision requirements definition is rejected with
-        `400` and nothing is deleted (follow-up: https://github.com/nanobpm/nano-bpm/issues/2306).
-        Delete it without `deleteHistory` instead. For forms and generic resources the flag is
-        ignored and no history is deleted.
+        The two supported types differ in how the history is removed. For a decision requirements
+        definition the history is deleted asynchronously via a batch operation whose details are
+        returned in the `batchOperation` field of the response. For a process definition that still
+        exists in the runtime state, the definition first drains its running instances and its
+        history is deleted asynchronously once the definition is fully removed cluster-wide; no batch
+        operation is returned in the response. If the process definition has already been removed
+        from the runtime state and the deletion is later re-triggered with `deleteHistory` set to
+        `true`, a batch operation is created immediately and returned in the `batchOperation` field.
       parameters:
         - name: resourceKey
           in: path
@@ -292,7 +295,9 @@ paths:
               $ref: '#/components/schemas/DeleteResourceRequest'
       responses:
         "200":
-          description: The resource is deleted.
+          description: >-
+            The resource is deleted. For a process definition that is already draining, the
+            repeated deletion is accepted without effect and the definition stays `DRAINING`.
           content:
             application/json:
               schema:
@@ -307,8 +312,9 @@ paths:
                 $ref: "problem-detail.yaml#/components/schemas/ProblemDetail"
         "409":
           description: >-
-            The process definition still has running instances, so it cannot be deleted. Retry once
-            every instance of it has completed or been terminated.
+            The process definition is still draining, so its history cannot be deleted yet. Retry
+            with `deleteHistory` set to `true` once the definition is fully deleted; the batch
+            operation is then created immediately.
           content:
             application/problem+json:
               schema:
@@ -580,12 +586,12 @@ components:
             Indicates if the historic data associated with the resource should also be deleted
             asynchronously.
 
-            This flag is effective for process definitions: a `DELETE_PROCESS_INSTANCE` batch
-            operation deletes the history of the definition's ended instances and is returned in the
-            `batchOperation` field of the response. On a decision requirements definition it is not
-            supported yet and the request is rejected with `400` without deleting anything
-            (follow-up: https://github.com/nanobpm/nano-bpm/issues/2306). For other resource types
-            (forms, generic resources) it is ignored and no history is deleted.
+            This flag is effective for process definitions and decision requirements definitions.
+            For other resource types (forms, generic resources) it is ignored and no history is
+            deleted. For a decision requirements definition the `batchOperation` field in the
+            response carries the created batch operation. For a process definition the history is
+            deleted as part of the definition's draining/deletion lifecycle and no batch operation is
+            returned.
           type: boolean
           default: false
       x-properties-added-in-version:
@@ -609,8 +615,14 @@ components:
           description: |
             The batch operation created for asynchronously deleting the historic data.
 
-            Populated when `deleteHistory` is `true` and the resource is a process definition.
-            It is `null` otherwise.
+            Populated when `deleteHistory` is `true` and either the resource is a decision
+            requirements definition, or the resource is a process definition that is already fully
+            deleted from the runtime state (its history is purged directly by a batch operation).
+
+            For a process definition that still exists in the runtime state, deletion first drains
+            the definition and its history is removed asynchronously as part of that lifecycle, so no
+            batch operation is returned and this field is `null`. It is also `null` for forms and
+            generic resources.
       x-properties-added-in-version:
         - propertyName: resourceKey
           addedInVersion: "8.9"
