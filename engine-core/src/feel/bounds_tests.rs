@@ -393,3 +393,75 @@ fn adversarial_recursion_is_a_typed_error_on_a_small_stack() {
         );
     }
 }
+
+/// A deeply nested engine variable, built iteratively. Leaked by the callers:
+/// its own recursive drop is not what these tests exercise.
+fn deep_list_value(depth: usize) -> Value {
+    let mut v = Value::Int(0);
+    for _ in 0..depth {
+        v = Value::List(vec![v]);
+    }
+    v
+}
+
+fn eval_with_deep_var(expr: &'static str) -> Result<Value, FeelError> {
+    on_worker_stack(move || {
+        let mut vars = BTreeMap::new();
+        vars.insert("x".to_string(), deep_list_value(200_000));
+        let r = eval(expr, &vars);
+        std::mem::forget(vars);
+        r
+    })
+}
+
+#[test]
+fn deeply_nested_variable_read_is_a_typed_error() {
+    let err = eval_with_deep_var("x").unwrap_err().0;
+    assert!(err.contains("maximum depth"), "{err}");
+}
+
+#[test]
+fn deeply_nested_variable_as_callee_is_a_typed_error() {
+    let err = eval_with_deep_var("x(1)").unwrap_err().0;
+    assert!(err.contains("maximum depth"), "{err}");
+}
+
+#[test]
+fn deeply_nested_variable_as_call_argument_is_a_typed_error() {
+    let err = eval_with_deep_var("count(x)").unwrap_err().0;
+    assert!(err.contains("maximum depth"), "{err}");
+}
+
+#[test]
+fn long_lambda_parameter_names_exhaust_the_element_budget() {
+    let name = "p".repeat(100_000);
+    let err = err_of(format!("for i in 1..1000000 return function({name}) 0"));
+    assert!(err.contains("allocated elements"), "{err}");
+}
+
+#[test]
+fn long_context_keys_exhaust_the_element_budget() {
+    let key = "k".repeat(100_000);
+    let err = err_of(format!(
+        "{{x: {{\"{key}\": 0}}, r: for i in 1..1000000 return x}}.r"
+    ));
+    assert!(err.contains("allocated elements"), "{err}");
+}
+
+#[test]
+fn quadratic_list_builtins_exhaust_the_step_budget() {
+    for f in ["mode", "distinct values", "duplicate values", "union"] {
+        let err = err_of(format!("{f}(for i in 1..10000 return i)"));
+        assert!(err.contains("steps"), "{f}: {err}");
+    }
+}
+
+#[test]
+fn replacement_template_processing_is_budgeted() {
+    let mut vars = BTreeMap::new();
+    vars.insert("s".to_string(), Value::Str("a".repeat(10_000)));
+    vars.insert("t".to_string(), Value::Str("$9".repeat(5_000)));
+    let r = on_worker_stack(move || eval("replace(s, \"a\", t)", &vars));
+    let err = r.unwrap_err().0;
+    assert!(err.contains("step budget"), "{err}");
+}

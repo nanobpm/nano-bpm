@@ -429,7 +429,7 @@ pub fn call(
         }
         "median" => median(&list_or_varargs(&args)),
         "stddev" => stddev(&list_or_varargs(&args)),
-        "mode" => mode(&list_or_varargs(&args)),
+        "mode" => mode(&list_or_varargs(&args), ctx),
         "all" | "and" => bool_reduce(&list_or_varargs(&args), true),
         "any" | "or" => bool_reduce(&list_or_varargs(&args), false),
         "sublist" => sublist(&args),
@@ -485,6 +485,8 @@ pub fn call(
             let mut out: Vec<FeelVal> = Vec::new();
             for a in &args {
                 for x in want_list(a, "union")? {
+                    // The membership scan is quadratic: charge it (#2301).
+                    ctx.budget.work(out.len())?;
                     if !out.iter().any(|y| super::eval::feel_eq(&x, y)) {
                         out.push(x);
                     }
@@ -496,6 +498,7 @@ pub fn call(
             let list = want_list(&arg(&args, 0), "distinct values")?;
             let mut out: Vec<FeelVal> = Vec::new();
             for x in list {
+                ctx.budget.work(out.len())?;
                 if !out.iter().any(|y| super::eval::feel_eq(&x, y)) {
                     out.push(x);
                 }
@@ -506,6 +509,7 @@ pub fn call(
             let list = want_list(&arg(&args, 0), "duplicate values")?;
             let mut out: Vec<FeelVal> = Vec::new();
             for x in &list {
+                ctx.budget.work(list.len().saturating_add(out.len()))?;
                 let n = list.iter().filter(|y| super::eval::feel_eq(x, y)).count();
                 if n > 1 && !out.iter().any(|y| super::eval::feel_eq(x, y)) {
                     out.push(x.clone());
@@ -771,7 +775,7 @@ fn stddev(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
     Ok(FeelVal::num(var.sqrt()))
 }
 
-fn mode(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
+fn mode(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     if items.is_empty() {
         return Ok(FeelVal::List(Vec::new()));
     }
@@ -781,6 +785,8 @@ fn mode(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
         .collect::<Result<_, _>>()?;
     let mut counts: Vec<(f64, usize)> = Vec::new();
     for &x in &nums {
+        // The count scan is quadratic: charge it (#2301).
+        ctx.budget.work(counts.len())?;
         if let Some(entry) = counts.iter_mut().find(|(v, _)| *v == x) {
             entry.1 = entry.1.saturating_add(1);
         } else {

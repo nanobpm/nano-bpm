@@ -346,6 +346,8 @@ impl Regex {
                     if out.len() > MAX_REPLACE_OUTPUT {
                         return Err(replace_output_too_large());
                     }
+                    // Template processing is work too: charge it (#2301).
+                    budget.charge(replacement.len())?;
                     expand(replacement, &caps, &chars, &mut out)?;
                     if e > pos {
                         pos = e;

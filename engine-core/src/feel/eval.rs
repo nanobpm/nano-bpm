@@ -60,6 +60,66 @@ impl Budget {
         Ok(())
     }
 
+    /// Charges `n` units of work done outside node visits (a builtin's
+    /// comparison scan) to the shared step budget (#2301).
+    pub(crate) fn work(&mut self, n: usize) -> Result<(), FeelError> {
+        self.steps = self
+            .steps
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if self.steps > MAX_EVAL_STEPS {
+            return Err(FeelError(format!(
+                "evaluation exceeded its budget of {MAX_EVAL_STEPS} steps"
+            )));
+        }
+        Ok(())
+    }
+
+    /// [`Budget::charge_copies`] over a scope frame, also charging the bytes
+    /// of its owned keys, which are copied with it (#2301).
+    pub(crate) fn charge_frame(
+        &mut self,
+        frame: &BTreeMap<String, FeelVal>,
+    ) -> Result<(), FeelError> {
+        self.charge(key_bytes(frame))?;
+        self.charge_copies(frame.values())
+    }
+
+    /// Charges the full size of an engine variable about to be converted
+    /// into a [`FeelVal`] (#2301), rejecting one nested deeper than
+    /// [`MAX_VALUE_DEPTH`] *before* the recursive clone/conversion runs, so a
+    /// deeply nested input cannot overflow the stack. Iterative, and it stops
+    /// once the remaining budget is spent.
+    pub(crate) fn charge_base(&mut self, v: &Value) -> Result<(), FeelError> {
+        let remaining = MAX_EVAL_ELEMENTS.saturating_sub(self.elements);
+        let mut stack: Vec<(&Value, usize)> = vec![(v, 1)];
+        let mut total: u64 = 1;
+        while let Some((cur, depth)) = stack.pop() {
+            if depth > MAX_VALUE_DEPTH {
+                return Err(value_too_deep());
+            }
+            let below = depth.saturating_add(1);
+            match cur {
+                Value::List(items) => {
+                    total = total.saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX));
+                    stack.extend(items.iter().map(|i| (i, below)));
+                }
+                Value::Map(m) => {
+                    total = total.saturating_add(u64::try_from(m.len()).unwrap_or(u64::MAX));
+                    total = total.saturating_add(u64::try_from(key_bytes(m)).unwrap_or(u64::MAX));
+                    stack.extend(m.values().map(|i| (i, below)));
+                }
+                Value::Str(s) => {
+                    total = total.saturating_add(u64::try_from(s.len()).unwrap_or(u64::MAX));
+                }
+                _ => {}
+            }
+            if total > remaining {
+                break;
+            }
+        }
+        self.charge(usize::try_from(total).unwrap_or(usize::MAX))
+    }
+
     pub(crate) fn charge(&mut self, n: usize) -> Result<(), FeelError> {
         self.elements = self
             .elements
@@ -116,6 +176,8 @@ impl Budget {
                 }
                 FeelVal::Context(m) => {
                     total = total.saturating_add(u64::try_from(m.len()).unwrap_or(u64::MAX));
+                    // Keys are owned strings copied with the context.
+                    total = total.saturating_add(u64::try_from(key_bytes(m)).unwrap_or(u64::MAX));
                     stack.extend(m.values().map(|i| (i, below)));
                 }
                 FeelVal::Range(r) => {
@@ -128,8 +190,15 @@ impl Budget {
                 // A closure's captured frame is part of the value: it nests
                 // (closures capturing closures) and is dropped recursively, so
                 // it is charged and depth-bounded like a context.
-                FeelVal::Function(Func::Lambda { closure, .. }) => {
+                FeelVal::Function(Func::Lambda {
+                    params, closure, ..
+                }) => {
                     total = total.saturating_add(u64::try_from(closure.len()).unwrap_or(u64::MAX));
+                    total =
+                        total.saturating_add(u64::try_from(key_bytes(closure)).unwrap_or(u64::MAX));
+                    // Parameter names are owned strings copied with the value.
+                    total = total
+                        .saturating_add(u64::try_from(param_bytes(params)).unwrap_or(u64::MAX));
                     stack.extend(closure.values().map(|i| (i, below)));
                 }
                 _ => {}
@@ -140,6 +209,18 @@ impl Budget {
         }
         self.charge(usize::try_from(total).unwrap_or(usize::MAX))
     }
+}
+
+/// Total bytes of a map's owned keys.
+fn key_bytes<V>(m: &BTreeMap<String, V>) -> usize {
+    m.keys().fold(0usize, |acc, k| acc.saturating_add(k.len()))
+}
+
+/// Total bytes of a lambda's owned parameter names.
+fn param_bytes(params: &[String]) -> usize {
+    params
+        .iter()
+        .fold(0usize, |acc, p| acc.saturating_add(p.len()))
 }
 
 /// Deepest value nesting (list / context / range levels) a value may have
@@ -196,16 +277,12 @@ impl<'a> Ctx<'a> {
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<FeelVal> {
-        for frame in self.scopes.iter().rev() {
-            if let Some(v) = frame.get(name) {
-                return Some(v.clone());
-            }
-        }
-        self.base.get(name).map(|v| FeelVal::from_value(v.clone()))
+    /// Whether `name` is bound, without copying its value (#2301).
+    fn is_bound(&self, name: &str) -> bool {
+        self.scopes.iter().any(|f| f.contains_key(name)) || self.base.contains_key(name)
     }
 
-    /// [`Ctx::lookup`] for a variable reference being evaluated: a value
+    /// Looks up a variable reference being evaluated: a value
     /// held in a local scope (a context entry, a `for` binding, a lambda
     /// parameter) is charged its full recursive size before it is
     /// deep-copied, so `{a: [1], b: [a,a], c: [b,b], …}` cannot double its
@@ -222,9 +299,10 @@ impl<'a> Ctx<'a> {
         // retain n copies under the element budget (#2301).
         match self.base.get(name) {
             Some(v) => {
-                let fv = FeelVal::from_value(v.clone());
-                self.budget.charge_copy(&fv)?;
-                Ok(Some(fv))
+                // Charge and depth-check the borrowed value before the
+                // recursive clone/conversion can overflow the stack.
+                self.budget.charge_base(v)?;
+                Ok(Some(FeelVal::from_value(v.clone())))
             }
             None => Ok(None),
         }
@@ -333,6 +411,8 @@ fn eval_node_inner(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
             let mut map = BTreeMap::new();
             ctx.push(BTreeMap::new());
             for (key, value_node) in entries {
+                // The key is stored twice (result map and scope frame).
+                ctx.budget.charge(key.len().saturating_mul(2))?;
                 let v = eval_node(value_node, ctx)?;
                 map.insert(key.clone(), v.clone());
                 if let Some(scope) = ctx.scopes.last_mut() {
@@ -377,6 +457,11 @@ fn eval_node_inner(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
             // Capturing deep-copies every in-scope value: charge it (#2301).
             ctx.budget
                 .charge_copies(ctx.scopes.iter().flat_map(|f| f.values()))?;
+            // ... plus the captured keys and the copied parameter names.
+            for frame in &ctx.scopes {
+                ctx.budget.charge(key_bytes(frame))?;
+            }
+            ctx.budget.charge(param_bytes(params))?;
             let mut closure = BTreeMap::new();
             for frame in &ctx.scopes {
                 for (k, v) in frame {
@@ -420,7 +505,7 @@ fn eval_for(
     out: &mut Vec<FeelVal>,
 ) -> Result<(), FeelError> {
     if clauses.is_empty() {
-        ctx.budget.charge_copies(frame.values())?;
+        ctx.budget.charge_frame(frame)?;
         ctx.push(frame.clone());
         let v = eval_node(body, ctx);
         ctx.pop();
@@ -431,7 +516,7 @@ fn eval_for(
     let Some(((name, source), rest)) = clauses.split_first() else {
         return Ok(());
     };
-    ctx.budget.charge_copies(frame.values())?;
+    ctx.budget.charge_frame(frame)?;
     ctx.push(frame.clone());
     let source = eval_node(source, ctx);
     ctx.pop();
@@ -577,7 +662,7 @@ fn eval_call(callee: &Node, args: &CallArgs, ctx: &mut Ctx) -> Result<FeelVal, F
     // Resolve the callee to a function value, recognising bare builtin names that
     // are not shadowed by a variable.
     let func = match callee {
-        Node::Var(name) if ctx.lookup(name).is_none() && builtins::is_builtin(name) => {
+        Node::Var(name) if !ctx.is_bound(name) && builtins::is_builtin(name) => {
             FeelVal::Function(Func::Builtin(builtins::canonical(name)))
         }
         _ => eval_node(callee, ctx)?,
@@ -643,7 +728,8 @@ pub fn apply(func: &Func, args: Vec<FeelVal>, ctx: &mut Ctx) -> Result<FeelVal, 
             closure,
         } => {
             // Invocation deep-copies the captured frame: charge it (#2301).
-            ctx.budget.charge_copies(closure.values())?;
+            ctx.budget.charge_frame(closure)?;
+            ctx.budget.charge(param_bytes(params))?;
             let mut body_ctx = Ctx::new(ctx.base);
             // The budget follows the call so recursion cannot reset it.
             body_ctx.budget = std::mem::take(&mut ctx.budget);
