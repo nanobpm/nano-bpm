@@ -945,27 +945,6 @@ fn copy_correlations_to_archive(
     copy
 }
 
-/// Deletes every correlation history row from the archive (#2147), for the
-/// authoritative [`ReadStore::reset`] whose journal-start replay re-derives
-/// them all. A no-op when the archive has no such table yet.
-fn clear_archived_correlations(conn: &Connection, archive: &Path) -> rusqlite::Result<()> {
-    attach_archive(conn, archive)?;
-    let clear = (|| -> rusqlite::Result<()> {
-        let exists: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM terminal_archive.sqlite_master \
-             WHERE type = 'table' AND name = 'correlated_message_subscriptions'",
-            [],
-            |r| r.get(0),
-        )?;
-        if exists > 0 {
-            conn.execute_batch("DELETE FROM terminal_archive.correlated_message_subscriptions")?;
-        }
-        Ok(())
-    })();
-    let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
-    clear
-}
-
 /// Version of the one-time terminal-archive backfill (stored as the value of
 /// the `terminal_archive_backfilled` meta key). Bump it whenever the archived
 /// table set ([`TERMINAL_ARCHIVE_DEP_TABLES`]) grows, so a store already
@@ -2767,34 +2746,11 @@ impl ReadStore {
     /// behind `SCHEMA`.
     ///
     /// The terminal-audit archive is kept in full, including its correlation
-    /// history rows (#2147): a caller may rebuild from only a surviving tail
-    /// above a compaction floor, and the archive is then the only copy of the
-    /// compacted prefix's correlations. A caller that replays from the journal
-    /// START must use [`ReadStore::reset_from_journal_start`] instead.
+    /// history rows (#2147): for an instance evicted below the snapshot floor
+    /// the archive is the only durable copy, so no rebuild may delete it. A
+    /// replay that reuses a key overwrites the archived row through
+    /// `INSERT OR REPLACE` with the replayed (newer) row for that key.
     pub fn reset(&self) -> rusqlite::Result<()> {
-        self.reset_inner(false)
-    }
-
-    /// Like [`ReadStore::reset`], but also drops the archived correlation
-    /// history rows (#2147). Only for a rebuild that replays the WHOLE journal
-    /// from its start: that replay re-derives (and writes through) every real
-    /// correlation, so a row from the discarded history can never be restored
-    /// by a later below-floor reseed. Never use it before a tail-only rebuild.
-    pub fn reset_from_journal_start(&self) -> rusqlite::Result<()> {
-        self.reset_inner(true)
-    }
-
-    /// The reset that precedes a rebuild from the journal events at and above
-    /// `floor` (#2147). A zero floor means the rebuild replays the whole
-    /// journal from its start, so it must drop archived correlations exactly
-    /// like [`ReadStore::reset_from_journal_start`]; a positive floor means the
-    /// archive is the only copy of the compacted prefix, so it is kept. Callers
-    /// pass the floor instead of choosing a reset, so the two cannot disagree.
-    pub fn reset_for_rebuild_from(&self, floor: u64) -> rusqlite::Result<()> {
-        self.reset_inner(floor == 0)
-    }
-
-    fn reset_inner(&self, clear_archived: bool) -> rusqlite::Result<()> {
         // Serialize against the adaptive pruner's separate connection in-process
         // (see `write_lock`), exactly like `export`/`advance_exported`: `reset`
         // performs destructive DDL, so running it concurrently with a pruning /
@@ -2806,14 +2762,6 @@ impl ReadStore {
         // replay that typically follows still honours the deletion.
         // #2045: a replay-from-journal rebuild re-derives every correlation
         // snapshot, so stale ones must not survive to shadow the replayed rows.
-        // #2147: a journal-start replay re-derives (and writes through) every
-        // real correlation history row, so archived ones from the discarded
-        // history are dropped too; else a later reseed would make them
-        // searchable. A tail-only rebuild keeps them: they are the only copy.
-        // Fail closed, before the destructive rebuild.
-        if clear_archived && let Some(archive) = &self.archive_path {
-            clear_archived_correlations(&conn, archive)?;
-        }
         rebuild_schema_preserving_retractions(&conn, false)
     }
 
@@ -15029,32 +14977,6 @@ mod element_instance_tests {
     }
 
     #[test]
-    fn replay_reset_discards_archived_correlations_of_the_dropped_history() {
-        // #2147: reset_from_journal_start() precedes a replay from the START, which
-        // re-derives (and writes through) every real correlation. A row from
-        // a discarded history whose key the replay does not reuse must not
-        // survive in the archive and be resurrected by a later reseed.
-        let base = temp_base("2147-discard");
-        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
-        let discarded = remote_correlation_events(7_000_005, 45);
-        shard_b
-            .export(&discarded.iter().collect::<Vec<_>>())
-            .unwrap();
-        shard_b.reset_from_journal_start().unwrap();
-        let replayed = remote_correlation_events(7_000_006, 46);
-        shard_b
-            .export(&replayed.iter().collect::<Vec<_>>())
-            .unwrap();
-        shard_b.reset_for_reseed().unwrap();
-        shard_b.replay_terminal_archive().unwrap();
-        let after = shard_b.correlated_message_subscriptions();
-        assert_eq!(after.len(), 1, "only the replayed correlation survives");
-        assert_eq!(after[0].subscription_key, 7_000_006);
-        drop(shard_b);
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
     fn tail_rebuild_reset_keeps_archived_correlations_of_the_compacted_prefix() {
         // #2147: the compacted-floor tail rebuild calls reset(), advances to
         // the floor and exports only the tail. The archive is the only copy of
@@ -15082,19 +15004,23 @@ mod element_instance_tests {
     }
 
     #[test]
-    fn rebuild_reset_from_zero_floor_discards_archived_correlations() {
-        // #2147: a zero-floor surviving-tail rebuild replays the whole journal,
-        // so it must clear the archive exactly like a journal-start reset,
-        // while a positive floor keeps the compacted prefix's only copy.
-        for (floor, expected) in [(0_u64, vec![7_000_010]), (1, vec![7_000_009, 7_000_010])] {
-            let base = temp_base(&format!("2147-floor-{floor}"));
+    fn no_rebuild_reset_loses_an_evicted_instances_archived_correlation() {
+        // #2147: once an instance is evicted below the snapshot floor, the
+        // archive holds the only copy of its correlations. No rebuild path —
+        // a whole-journal replay or a tail rebuild from any floor — may
+        // delete that row: after reset + rebuild + reseed it stays searchable.
+        for floor in [0_u64, 1] {
+            let base = temp_base(&format!("2147-keep-{floor}"));
             let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
-            let discarded = remote_correlation_events(7_000_009, 49);
-            shard_b
-                .export(&discarded.iter().collect::<Vec<_>>())
-                .unwrap();
+            let evicted = remote_correlation_events(7_000_009, 49);
+            shard_b.export(&evicted.iter().collect::<Vec<_>>()).unwrap();
+            // Below-floor eviction: the row now lives only in the archive.
             shard_b.reset_for_reseed().unwrap();
-            shard_b.reset_for_rebuild_from(floor).unwrap();
+            assert!(shard_b.correlated_message_subscriptions().is_empty());
+            shard_b.reset().unwrap();
+            if floor > 0 {
+                shard_b.advance_exported(floor as usize).unwrap();
+            }
             let replayed = remote_correlation_events(7_000_010, 50);
             shard_b
                 .export(&replayed.iter().collect::<Vec<_>>())
@@ -15107,7 +15033,7 @@ mod element_instance_tests {
                 .map(|r| r.subscription_key)
                 .collect();
             keys.sort_unstable();
-            assert_eq!(keys, expected, "floor {floor}");
+            assert_eq!(keys, vec![7_000_009, 7_000_010], "floor {floor}");
             drop(shard_b);
             let _ = std::fs::remove_dir_all(&base);
         }

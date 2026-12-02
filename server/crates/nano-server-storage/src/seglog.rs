@@ -3831,7 +3831,7 @@ pub fn catch_up_shard_legacy(
 ) -> rusqlite::Result<bool> {
     let mut pos = shard.exported_position();
     if pos > events.len() {
-        shard.reset_from_journal_start()?;
+        shard.reset()?;
         pos = 0;
     }
     let backfilled = shard.backfill_pending_event_waits(state)?;
@@ -4020,9 +4020,8 @@ fn rebuild_from_surviving_tail(
     surviving: &[&Event],
     export_ctx: &str,
 ) -> rusqlite::Result<()> {
-    // #2147: a zero floor replays the whole journal and must drop archived
-    // correlations; a positive floor keeps them (the prefix's only copy).
-    shard.reset_for_rebuild_from(floor)?;
+    // #2147: reset keeps archived correlations (an evicted instance's only copy).
+    shard.reset()?;
     if floor > 0 {
         shard.advance_exported(floor as usize)?;
     }
