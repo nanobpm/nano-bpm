@@ -1,0 +1,1060 @@
+//! Local-directory history archive for archive-then-prune retention (#1781).
+//!
+//! The read model evicts terminal process instances to bound its disk use. In
+//! `archive` mode an eviction batch is deleted only after this archive has
+//! **durably acknowledged** it: the records are appended as a gzip member to a
+//! `.ndjson.gz` segment, the segment is `fsync`ed, then a manifest line
+//! describing the batch is appended and `fsync`ed. Only then does
+//! [`DirArchive::append`] return `Ok`, and only then does the read model commit
+//! the delete (an `Err` rolls the eviction back — see
+//! `nanobpmn_read_model::ArchiveHook`).
+//!
+//! Layout under the archive directory (one writer per read-model shard, so no
+//! cross-thread locking is needed):
+//!
+//! * `history-p<partition>-<YYYYMMDD>-<seq>.ndjson.gz` — concatenated gzip
+//!   members, one per batch, each holding one JSON record per line
+//!   (`zcat file | jq` reads them). Segments rotate on a UTC day change and
+//!   when they reach the size limit.
+//! * `manifest-p<partition>.ndjson` — one line per acknowledged batch:
+//!   `{"file","instances","minKey","maxKey","bytes","archivedAtMs"}`.
+//!
+//! A crash between the segment `fsync` and the delete commit leaves a batch in
+//! the archive that is still in the read model; the next eviction archives it
+//! again. Duplicates are therefore possible, loss is not. Consumers dedupe on
+//! `instanceKey`.
+//!
+//! Every record carries a `format` version. [`read_segment`] streams a segment
+//! back line by line and decodes each record through the read model's
+//! versioned decoder, which keeps a reader for every format ever written;
+//! corrupt or unknown-format records are reported in a [`ReadReport`] and
+//! skipped, never silently dropped.
+
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+
+use flate2::Compression;
+use flate2::write::GzEncoder;
+
+/// Default segment rotation size (compressed bytes).
+pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// A per-shard archive writer over a local or mounted directory.
+pub struct DirArchive {
+    dir: PathBuf,
+    partition: u64,
+    max_segment_bytes: u64,
+    /// `(day, seq)` of the segment currently being appended to.
+    current: Option<(String, u32)>,
+    /// A failed append whose rollback also failed left an uncertain tail in
+    /// the manifest: repair it before any later append may be acknowledged.
+    manifest_tainted: bool,
+    /// A directory entry was created but its directory fsync has not yet
+    /// succeeded. Kept across failed appends so a retry (which sees the file
+    /// already present) still syncs the directory before acknowledging.
+    dir_sync_pending: bool,
+    /// Exclusive `flock` on `.lock-p<partition>`, held for the writer's
+    /// lifetime so a second process cannot interleave appends to the same
+    /// segments and manifest (released when the file is dropped/closed).
+    _lock: File,
+    io: IoHooks,
+}
+
+/// The two file operations an append can fail in, swappable so tests can
+/// inject a failed write *and* a failed rollback.
+#[derive(Clone, Copy)]
+struct IoHooks {
+    write: fn(&mut File, &[u8]) -> io::Result<()>,
+    truncate: fn(&File, u64) -> io::Result<()>,
+    sync_dir: fn(&Path) -> io::Result<()>,
+}
+
+impl Default for IoHooks {
+    fn default() -> Self {
+        Self {
+            write: write_and_sync,
+            truncate: truncate_and_sync,
+            sync_dir,
+        }
+    }
+}
+
+impl DirArchive {
+    /// Opens (creating it if needed) the archive directory for `partition`'s
+    /// shard. Fails if the directory cannot be created, so a misconfigured
+    /// target is caught at startup, not at the first eviction.
+    pub fn open(dir: &Path, partition: u64, max_segment_bytes: u64) -> io::Result<Self> {
+        create_dir_all_synced(dir)?;
+        let lock = acquire_writer_lock(dir, partition)?;
+        repair_manifest_tail(&dir.join(format!("manifest-p{partition}.ndjson")))?;
+        Ok(Self {
+            dir: dir.to_path_buf(),
+            partition,
+            max_segment_bytes: max_segment_bytes.max(1),
+            current: None,
+            manifest_tainted: false,
+            dir_sync_pending: false,
+            _lock: lock,
+            io: IoHooks::default(),
+        })
+    }
+
+    /// The archive directory.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn segment_path(&self, day: &str, seq: u32) -> PathBuf {
+        self.dir.join(format!(
+            "history-p{}-{day}-{seq:04}.ndjson.gz",
+            self.partition
+        ))
+    }
+
+    fn manifest_path(&self) -> PathBuf {
+        self.dir
+            .join(format!("manifest-p{}.ndjson", self.partition))
+    }
+
+    /// Picks the segment for a batch written at `now_ms`: the current one
+    /// unless the UTC day changed or it reached the size limit. On the first
+    /// call after [`DirArchive::open`] it never reuses an existing segment: a
+    /// crash mid-append may have left a torn gzip member at its tail, and a
+    /// gzip reader stops there, hiding every member appended after it. So a
+    /// restarted writer starts a fresh segment after the highest existing
+    /// sequence for the day.
+    ///
+    /// Fails closed: if the directory scan or a segment stat errors, the
+    /// append fails instead of guessing a sequence, since a wrong guess can
+    /// reopen a segment with a torn tail and hide every later member.
+    fn segment_for(&mut self, now_ms: u64) -> io::Result<PathBuf> {
+        let day = utc_day(now_ms);
+        let (mut cur_day, mut seq) = match self.current.take() {
+            Some(c) => c,
+            None => (day.clone(), next_seq(self.last_seq(&day)?)?),
+        };
+        if cur_day != day {
+            // Re-derive from disk on every day change: the clock may have
+            // moved back to a day that already has segments, one of which can
+            // carry a torn tail. Never reopen one; start after the highest.
+            seq = next_seq(self.last_seq(&day)?)?;
+            cur_day = day;
+        }
+        loop {
+            let path = self.segment_path(&cur_day, seq);
+            let full = match std::fs::metadata(&path) {
+                Ok(m) => m.len() >= self.max_segment_bytes,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            };
+            if !full {
+                self.current = Some((cur_day, seq));
+                return Ok(path);
+            }
+            seq = next_seq(Some(seq))?;
+        }
+    }
+
+    /// Highest existing segment sequence for `day`. Any scan error is
+    /// returned, never read as "no segments" (that would restart at 0).
+    fn last_seq(&self, day: &str) -> io::Result<Option<u32>> {
+        let prefix = format!("history-p{}-{day}-", self.partition);
+        let mut max = None;
+        for entry in std::fs::read_dir(&self.dir)? {
+            let name = entry?.file_name();
+            let Some(name) = name.to_str() else { continue };
+            let parsed = name
+                .strip_prefix(&prefix)
+                .and_then(|r| r.strip_suffix(".ndjson.gz"))
+                .and_then(|r| r.parse::<u32>().ok());
+            if let Some(n) = parsed {
+                max = max.max(Some(n));
+            }
+        }
+        Ok(max)
+    }
+
+    /// Durably appends one eviction batch. `lines` are the archived records
+    /// (one JSON object each, carrying `instanceKey`). Returns only after the
+    /// segment and the manifest line are both `fsync`ed.
+    pub fn append(&mut self, lines: &[String], now_ms: u64) -> io::Result<()> {
+        if lines.is_empty() {
+            return Ok(());
+        }
+        if self.manifest_tainted {
+            // Fail closed until the torn manifest tail is repaired: a later
+            // line appended behind it would not parse.
+            repair_manifest_tail(&self.manifest_path())?;
+            self.manifest_tainted = false;
+        }
+        let path = self.segment_for(now_ms)?;
+        if !path.exists() {
+            self.dir_sync_pending = true;
+        }
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        let (mut min_key, mut max_key) = (u64::MAX, 0u64);
+        for line in lines {
+            gz.write_all(line.as_bytes())?;
+            gz.write_all(b"\n")?;
+            if let Some(k) = instance_key_of(line) {
+                min_key = min_key.min(k);
+                max_key = max_key.max(k);
+            }
+        }
+        let member = gz.finish()?;
+        let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
+        let mut uncertain = false;
+        let res = append_or_rollback(&mut file, &member, self.io, &mut uncertain);
+        if uncertain {
+            // The torn member could not be truncated away: never append behind
+            // it (a gzip reader stops there). The next batch starts a fresh
+            // segment after the highest existing sequence.
+            self.current = None;
+        }
+        res?;
+        self.sync_dir_if_pending()?;
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let entry = serde_json::json!({
+            "file": file_name,
+            "instances": lines.len(),
+            "minKey": if min_key == u64::MAX { 0 } else { min_key },
+            "maxKey": max_key,
+            "bytes": member.len(),
+            "archivedAtMs": now_ms,
+        });
+        let manifest = self.manifest_path();
+        if !manifest.exists() {
+            self.dir_sync_pending = true;
+        }
+        let mut mf = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&manifest)?;
+        let mut uncertain = false;
+        let res = append_or_rollback(
+            &mut mf,
+            format!("{entry}\n").as_bytes(),
+            self.io,
+            &mut uncertain,
+        );
+        if uncertain {
+            self.manifest_tainted = true;
+        }
+        res?;
+        self.sync_dir_if_pending()?;
+        Ok(())
+    }
+
+    /// Fsyncs the archive directory if any created entry is not yet durable.
+    /// The flag clears only on success, so a failed sync is retried by the
+    /// next append before it can be acknowledged.
+    fn sync_dir_if_pending(&mut self) -> io::Result<()> {
+        if self.dir_sync_pending {
+            (self.io.sync_dir)(&self.dir)?;
+            self.dir_sync_pending = false;
+        }
+        Ok(())
+    }
+}
+
+/// Takes the exclusive, non-blocking writer lock for `partition` in `dir` and
+/// records this process's pid in it. Fails fast (naming the holder's pid, if
+/// it recorded one) when another process already archives this shard there.
+fn acquire_writer_lock(dir: &Path, partition: u64) -> io::Result<File> {
+    let path = dir.join(format!(".lock-p{partition}"));
+    let mut file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            let mut holder = String::new();
+            let _ = io::Read::read_to_string(&mut file, &mut holder);
+            let holder = holder.trim();
+            let holder = if holder.is_empty() { "unknown" } else { holder };
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                format!(
+                    "history archive {} is already in use for partition {partition} by \
+                     another process (pid {holder}, lock {}); two writers would corrupt \
+                     its segments — give each node its own archive directory",
+                    dir.display(),
+                    path.display()
+                ),
+            ));
+        }
+        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+    }
+    file.set_len(0)?;
+    file.write_all(std::process::id().to_string().as_bytes())?;
+    file.sync_all()?;
+    Ok(file)
+}
+
+/// Truncates a torn final line (a crash mid-append leaves no trailing `\n`)
+/// so the next manifest entry starts on its own line and every line parses.
+fn repair_manifest_tail(path: &Path) -> io::Result<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    // The manifest never rotates, so never load it whole: scan backward from
+    // EOF in bounded chunks for the last newline (#1781).
+    const CHUNK: u64 = 8 * 1024;
+    let mut file = match OpenOptions::new().read(true).write(true).open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let len = file.metadata()?.len();
+    let mut end = len;
+    let mut buf = vec![0u8; CHUNK as usize];
+    let keep = loop {
+        if end == 0 {
+            break 0;
+        }
+        let start = end.saturating_sub(CHUNK);
+        let n = (end - start) as usize;
+        let chunk = buf
+            .get_mut(..n)
+            .ok_or_else(|| io::Error::other("chunk bound"))?;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(chunk)?;
+        if let Some(i) = chunk.iter().rposition(|&b| b == b'\n') {
+            break start + i as u64 + 1;
+        }
+        end = start;
+    };
+    if keep == len {
+        return Ok(());
+    }
+    file.set_len(keep)?;
+    file.sync_all()
+}
+
+/// The sequence after `last` (0 when there is none). Errors instead of
+/// wrapping or saturating, either of which would reuse an existing segment.
+fn next_seq(last: Option<u32>) -> io::Result<u32> {
+    match last {
+        None => Ok(0),
+        Some(s) => s
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("archive segment sequence exhausted for the day")),
+    }
+}
+
+/// `create_dir_all` that also fsyncs the parent of every directory it
+/// created, so a power loss cannot drop the new directory entries (and with
+/// them the acknowledged archive files beneath) after eviction committed.
+fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.as_os_str().is_empty() || d.exists() {
+            break;
+        }
+        missing.push(d.to_path_buf());
+        cur = d.parent();
+    }
+    std::fs::create_dir_all(dir)?;
+    for d in missing.iter().rev() {
+        match d.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent)?,
+            _ => sync_dir(Path::new("."))?,
+        }
+    }
+    if !missing.is_empty() {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn truncate_and_sync(file: &File, len: u64) -> io::Result<()> {
+    file.set_len(len)?;
+    file.sync_all()
+}
+
+fn write_and_sync(file: &mut File, bytes: &[u8]) -> io::Result<()> {
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+/// Appends `bytes` via `write`, and on any error truncates the file back to
+/// its prior length (best effort) so a partial write (ENOSPC, EIO, a dropped
+/// mount) never leaves a torn gzip member or manifest line in front of every
+/// later, successful append. Callers retry the same batch, so the archive
+/// stays decodable end to end. If the rollback itself fails, `uncertain` is
+/// set: the file may carry a torn tail the caller must route around.
+fn append_or_rollback(
+    file: &mut File,
+    bytes: &[u8],
+    io_hooks: IoHooks,
+    uncertain: &mut bool,
+) -> io::Result<()> {
+    let prev_len = file.metadata()?.len();
+    match (io_hooks.write)(file, bytes) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            if (io_hooks.truncate)(file, prev_len).is_err() {
+                *uncertain = true;
+            }
+            Err(e)
+        }
+    }
+}
+
+fn instance_key_of(line: &str) -> Option<u64> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    v.get("instanceKey")?.as_u64()
+}
+
+/// Upper bound on one archived record line the reader will buffer. A longer
+/// line is reported as corrupt and skipped without being held in memory.
+pub const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
+
+/// How many corrupt-record samples a [`ReadReport`] keeps (the count is exact).
+const CORRUPT_SAMPLES: usize = 16;
+
+/// One archived record that could not be read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CorruptRecord {
+    /// 1-based line number within the segment.
+    pub line: u64,
+    /// Why it was skipped.
+    pub reason: String,
+}
+
+/// What a segment read produced besides the records themselves. Corrupt
+/// records are skipped and reported here, never silently dropped.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadReport {
+    /// Records decoded and delivered.
+    pub records: u64,
+    /// Records skipped as corrupt (exact count).
+    pub corrupt: u64,
+    /// The first few corrupt records, for the operator.
+    pub corrupt_samples: Vec<CorruptRecord>,
+    /// The segment ended in a torn gzip member (a crash mid-append); reading
+    /// stopped there.
+    pub torn_tail: Option<String>,
+}
+
+impl ReadReport {
+    fn skip(&mut self, line: u64, reason: String) {
+        self.corrupt += 1;
+        if self.corrupt_samples.len() < CORRUPT_SAMPLES {
+            self.corrupt_samples.push(CorruptRecord { line, reason });
+        }
+    }
+}
+
+/// Streams the records of one archive segment to `on_record`, one line at a
+/// time (memory is bounded by `max_record_bytes`, not by the segment size).
+/// Every record format ever written is decoded through
+/// [`nanobpmn_read_model::decode_archive_record`]; a record that does not
+/// decode (garbage, a format from a newer build, an over-long line) is
+/// reported in the returned [`ReadReport`] and skipped. A torn gzip tail ends
+/// the read and is reported too. Only failing to open the file is an `Err`.
+pub fn read_segment(
+    path: &Path,
+    max_record_bytes: usize,
+    mut on_record: impl FnMut(nanobpmn_read_model::ArchivedInstance),
+) -> io::Result<ReadReport> {
+    use std::io::BufRead;
+    let file = File::open(path)?;
+    let mut reader =
+        io::BufReader::new(flate2::read::MultiGzDecoder::new(io::BufReader::new(file)));
+    let mut report = ReadReport::default();
+    let mut buf = Vec::new();
+    let mut line_no = 0u64;
+    loop {
+        buf.clear();
+        let mut overflow = false;
+        // Read one line, keeping at most `max_record_bytes` of it.
+        let ended = loop {
+            let chunk = match reader.fill_buf() {
+                Ok(c) => c,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    report.torn_tail = Some(e.to_string());
+                    break None;
+                }
+            };
+            if chunk.is_empty() {
+                break Some(true);
+            }
+            let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (chunk.len(), false),
+            };
+            if !overflow {
+                let room = max_record_bytes.saturating_sub(buf.len());
+                if take.saturating_sub(usize::from(done)) > room {
+                    overflow = true;
+                    buf.clear();
+                } else {
+                    buf.extend_from_slice(&chunk[..take]);
+                }
+            }
+            reader.consume(take);
+            if done {
+                break Some(false);
+            }
+        };
+        let Some(eof) = ended else { break };
+        if eof && buf.is_empty() && !overflow {
+            break;
+        }
+        line_no += 1;
+        if overflow {
+            report.skip(line_no, format!("record exceeds {max_record_bytes} bytes"));
+        } else {
+            let text = String::from_utf8_lossy(&buf);
+            let text = text.trim_end_matches(['\n', '\r']);
+            if !text.is_empty() {
+                match nanobpmn_read_model::decode_archive_record(text) {
+                    Ok(rec) => {
+                        report.records += 1;
+                        on_record(rec);
+                    }
+                    Err(e) => report.skip(line_no, e.to_string()),
+                }
+            }
+        }
+        if eof {
+            break;
+        }
+    }
+    Ok(report)
+}
+
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> io::Result<()> {
+    File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> io::Result<()> {
+    // Directory handles cannot be fsynced portably on Windows; the file data
+    // itself is already synced.
+    Ok(())
+}
+
+/// `YYYYMMDD` (UTC) for a Unix-epoch milliseconds timestamp (civil-from-days,
+/// proleptic Gregorian).
+pub fn utc_day(now_ms: u64) -> String {
+    let days = (now_ms / 86_400_000) as i64;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read;
+
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "nano-hist-archive-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn gunzip_all(path: &Path) -> String {
+        let bytes = std::fs::read(path).unwrap();
+        let mut out = String::new();
+        flate2::read::MultiGzDecoder::new(&bytes[..])
+            .read_to_string(&mut out)
+            .unwrap();
+        out
+    }
+
+    fn only_segment(dir: &Path) -> PathBuf {
+        let mut segs: Vec<PathBuf> = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.to_string_lossy().ends_with(".ndjson.gz"))
+            .collect();
+        assert_eq!(segs.len(), 1, "{segs:?}");
+        segs.remove(0)
+    }
+
+    /// A format-1 record as the first archive-writing build emitted it. Frozen.
+    const FORMAT_1: &str =
+        r#"{"format":1,"instanceKey":7,"tables":{"process_instances":[{"key":7,"state":2}]}}"#;
+
+    #[test]
+    fn reader_decodes_every_format_and_reports_and_skips_corrupt_records() {
+        let dir = tmp("read");
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        let t = 1_795_262_400_000;
+        a.append(&[FORMAT_1.to_string(), "{garbage".to_string()], t)
+            .unwrap();
+        a.append(
+            &[
+                r#"{"format":999,"instanceKey":8,"tables":{}}"#.to_string(),
+                "x".repeat(200),
+                FORMAT_1.replace(":7,", ":9,"),
+            ],
+            t,
+        )
+        .unwrap();
+        let mut keys = Vec::new();
+        let report = read_segment(&only_segment(&dir), 128, |r| keys.push(r.instance_key)).unwrap();
+        assert_eq!(
+            keys,
+            vec![7, 9],
+            "good records on both sides of corrupt ones survive"
+        );
+        assert_eq!(report.records, 2);
+        assert_eq!(report.corrupt, 3);
+        let lines: Vec<u64> = report.corrupt_samples.iter().map(|c| c.line).collect();
+        assert_eq!(lines, vec![2, 3, 4]);
+        assert!(report.corrupt_samples[1].reason.contains("999"));
+        assert!(report.corrupt_samples[2].reason.contains("exceeds 128"));
+        assert!(report.torn_tail.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn reader_reports_a_torn_tail_instead_of_failing() {
+        let dir = tmp("read-torn");
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        a.append(&[FORMAT_1.to_string()], 1_795_262_400_000)
+            .unwrap();
+        let seg = only_segment(&dir);
+        let mut f = OpenOptions::new().append(true).open(&seg).unwrap();
+        // The start of a gzip member, cut off by a crash.
+        f.write_all(&[0x1f, 0x8b, 0x08, 0x00, 0x00]).unwrap();
+        drop(f);
+        let mut n = 0;
+        let report = read_segment(&seg, MAX_RECORD_BYTES, |_| n += 1).unwrap();
+        assert_eq!(n, 1);
+        assert!(report.torn_tail.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn segment_sequence_never_wraps_or_saturates() {
+        assert_eq!(next_seq(None).unwrap(), 0);
+        assert_eq!(next_seq(Some(4)).unwrap(), 5);
+        assert!(next_seq(Some(u32::MAX)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_archive_dir_fails_the_append_instead_of_reusing_sequence_zero() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tmp("scan-error");
+        let mut a = DirArchive::open(&dir, 1, 1 << 20).unwrap();
+        a.append(&["{\"instanceKey\":1}".to_string()], 0).unwrap();
+        // A fresh writer must scan the dir; make that scan fail.
+        a.current = None;
+        let perms = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        // Root (e.g. CI containers) bypasses the mode bits; then the scan
+        // cannot be made to fail this way, so there is nothing to test.
+        if std::fs::read_dir(&dir).is_ok() {
+            std::fs::set_permissions(&dir, perms).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+            return;
+        }
+        let r = a.append(&["{\"instanceKey\":2}".to_string()], 0);
+        std::fs::set_permissions(&dir, perms).unwrap();
+        assert!(
+            r.is_err(),
+            "scan error must fail the append, not restart at seq 0"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn utc_day_matches_known_dates() {
+        assert_eq!(utc_day(0), "19700101");
+        // 2026-11-21T12:00:00Z
+        assert_eq!(utc_day(1_795_262_400_000), "20261121");
+        // 2024-02-29 (leap day) 00:00:01Z
+        assert_eq!(utc_day(1_709_164_801_000), "20240229");
+    }
+
+    #[test]
+    fn append_writes_gzip_members_and_a_manifest() {
+        let dir = tmp("append");
+        let mut a = DirArchive::open(&dir, 3, DEFAULT_SEGMENT_BYTES).unwrap();
+        let t = 1_795_262_400_000;
+        a.append(
+            &[
+                r#"{"instanceKey":5,"tables":{}}"#.to_string(),
+                r#"{"instanceKey":9,"tables":{}}"#.to_string(),
+            ],
+            t,
+        )
+        .unwrap();
+        a.append(&[r#"{"instanceKey":12,"tables":{}}"#.to_string()], t + 1)
+            .unwrap();
+        let seg = dir.join("history-p3-20261121-0000.ndjson.gz");
+        let text = gunzip_all(&seg);
+        let keys: Vec<u64> = text.lines().map(|l| instance_key_of(l).unwrap()).collect();
+        assert_eq!(keys, vec![5, 9, 12]);
+        let manifest = std::fs::read_to_string(dir.join("manifest-p3.ndjson")).unwrap();
+        let entries: Vec<serde_json::Value> = manifest
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0]["instances"], 2);
+        assert_eq!(entries[0]["minKey"], 5);
+        assert_eq!(entries[0]["maxKey"], 9);
+        assert_eq!(entries[1]["file"], "history-p3-20261121-0000.ndjson.gz");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn rotates_on_size_and_day_and_resumes_sequence() {
+        let dir = tmp("rotate");
+        let t = 1_795_262_400_000;
+        let line = vec![r#"{"instanceKey":1}"#.to_string()];
+        {
+            let mut a = DirArchive::open(&dir, 0, 1).unwrap();
+            a.append(&line, t).unwrap();
+            a.append(&line, t).unwrap();
+            // Next UTC day starts at sequence 0 (no segments for it yet).
+            a.append(&line, t + 86_400_000).unwrap();
+        }
+        assert!(dir.join("history-p0-20261121-0000.ndjson.gz").exists());
+        assert!(dir.join("history-p0-20261121-0001.ndjson.gz").exists());
+        assert!(dir.join("history-p0-20261122-0000.ndjson.gz").exists());
+        // A restarted writer starts a fresh segment after the last of the day.
+        let mut b = DirArchive::open(&dir, 0, 1).unwrap();
+        b.append(&line, t).unwrap();
+        assert!(dir.join("history-p0-20261121-0002.ndjson.gz").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn append_fails_when_the_target_is_gone() {
+        let dir = tmp("gone");
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()], 0).is_err());
+    }
+
+    #[test]
+    fn partial_write_is_rolled_back_so_later_members_stay_decodable() {
+        let dir = tmp("partial");
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        let t = 1_795_262_400_000;
+        a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
+        let seg = dir.join("history-p0-20261121-0000.ndjson.gz");
+        let manifest = dir.join("manifest-p0.ndjson");
+        // A torn write into the segment and into the manifest: half the
+        // bytes land, then the device errors.
+        for path in [&seg, &manifest] {
+            let mut f = OpenOptions::new().append(true).open(path).unwrap();
+            let before = f.metadata().unwrap().len();
+            let mut uncertain = false;
+            let hooks = IoHooks {
+                write: torn_write,
+                ..IoHooks::default()
+            };
+            let err = append_or_rollback(&mut f, b"0123456789", hooks, &mut uncertain);
+            assert!(err.is_err());
+            assert!(!uncertain);
+            assert_eq!(f.metadata().unwrap().len(), before);
+        }
+        // The retry succeeds and the whole segment and manifest still decode.
+        a.append(&[r#"{"instanceKey":2}"#.to_string()], t).unwrap();
+        let keys: Vec<u64> = gunzip_all(&seg)
+            .lines()
+            .map(|l| instance_key_of(l).unwrap())
+            .collect();
+        assert_eq!(keys, vec![1, 2]);
+        for l in std::fs::read_to_string(&manifest).unwrap().lines() {
+            serde_json::from_str::<serde_json::Value>(l).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn torn_write(f: &mut File, b: &[u8]) -> io::Result<()> {
+        f.write_all(&b[..b.len() / 2])?;
+        Err(io::Error::other("ENOSPC"))
+    }
+
+    fn failing_truncate(_: &File, _: u64) -> io::Result<()> {
+        Err(io::Error::other("EIO"))
+    }
+
+    fn assert_all_decodable(dir: &Path) -> Vec<u64> {
+        let mut keys = Vec::new();
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        names.sort();
+        for p in names {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("manifest") {
+                for l in std::fs::read_to_string(&p).unwrap().lines() {
+                    serde_json::from_str::<serde_json::Value>(l).unwrap();
+                }
+            }
+        }
+        let manifest = std::fs::read_to_string(dir.join("manifest-p0.ndjson")).unwrap();
+        for l in manifest.lines() {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            let seg = dir.join(v["file"].as_str().unwrap());
+            // A torn tail left by a failed rollback may follow the
+            // acknowledged members; everything before it must decode.
+            let bytes = std::fs::read(&seg).unwrap();
+            let mut out = Vec::new();
+            let _ = flate2::read::MultiGzDecoder::new(&bytes[..]).read_to_end(&mut out);
+            for line in String::from_utf8(out).unwrap().lines() {
+                // Only the torn tail's half-decoded fragment may not parse.
+                if let Some(k) = instance_key_of(line) {
+                    keys.push(k);
+                }
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    #[test]
+    fn failed_segment_rollback_rotates_to_a_fresh_segment() {
+        let dir = tmp("seg-rollback");
+        let t = 1_795_262_400_000;
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
+        a.io = IoHooks {
+            write: torn_write,
+            truncate: failing_truncate,
+            ..IoHooks::default()
+        };
+        assert!(a.append(&[r#"{"instanceKey":2}"#.to_string()], t).is_err());
+        a.io = IoHooks::default();
+        a.append(&[r#"{"instanceKey":2}"#.to_string()], t).unwrap();
+        assert!(dir.join("history-p0-20261121-0001.ndjson.gz").exists());
+        assert_eq!(assert_all_decodable(&dir), vec![1, 2]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_manifest_rollback_is_repaired_before_the_next_ack() {
+        let dir = tmp("mf-rollback");
+        let t = 1_795_262_400_000;
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
+        // The segment write succeeds, the manifest write tears and its
+        // rollback fails.
+        fn seg_ok_manifest_torn(f: &mut File, b: &[u8]) -> io::Result<()> {
+            if b.first() == Some(&b'{') {
+                torn_write(f, b)
+            } else {
+                write_and_sync(f, b)
+            }
+        }
+        a.io = IoHooks {
+            write: seg_ok_manifest_torn,
+            truncate: failing_truncate,
+            ..IoHooks::default()
+        };
+        assert!(a.append(&[r#"{"instanceKey":2}"#.to_string()], t).is_err());
+        assert!(a.manifest_tainted);
+        a.io = IoHooks::default();
+        a.append(&[r#"{"instanceKey":2}"#.to_string()], t).unwrap();
+        assert!(!a.manifest_tainted);
+        assert_eq!(assert_all_decodable(&dir), vec![1, 2]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn revisiting_a_day_after_clock_rollback_never_reopens_a_torn_segment() {
+        let dir = tmp("clock-back");
+        let t = 1_795_262_400_000;
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
+        // Day 0's segment gets a torn tail, then the writer moves to day 1.
+        let seg0 = dir.join("history-p0-20261121-0000.ndjson.gz");
+        let mut f = OpenOptions::new().append(true).open(&seg0).unwrap();
+        f.write_all(&[0x1f, 0x8b, 0x08, 0x00]).unwrap();
+        drop(f);
+        a.append(&[r#"{"instanceKey":2}"#.to_string()], t + 86_400_000)
+            .unwrap();
+        // The clock steps back to day 0: the batch must go to a fresh segment.
+        a.append(&[r#"{"instanceKey":3}"#.to_string()], t).unwrap();
+        let seg1 = dir.join("history-p0-20261121-0001.ndjson.gz");
+        assert_eq!(gunzip_all(&seg1).trim(), r#"{"instanceKey":3}"#);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_dir_sync_is_retried_before_the_next_ack() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SYNCS: AtomicUsize = AtomicUsize::new(0);
+        fn failing_sync(_: &Path) -> io::Result<()> {
+            Err(io::Error::other("injected dir fsync failure"))
+        }
+        fn counting_sync(d: &Path) -> io::Result<()> {
+            SYNCS.fetch_add(1, Ordering::SeqCst);
+            sync_dir(d)
+        }
+        let dir = tmp("dir-sync");
+        let t = 1_795_262_400_000;
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        a.io = IoHooks {
+            sync_dir: failing_sync,
+            ..IoHooks::default()
+        };
+        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()], t).is_err());
+        assert!(a.dir_sync_pending);
+        // The retry sees the segment already present, yet must still sync.
+        a.io = IoHooks {
+            sync_dir: counting_sync,
+            ..IoHooks::default()
+        };
+        a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
+        assert!(SYNCS.load(Ordering::SeqCst) >= 1);
+        assert!(!a.dir_sync_pending);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn open_creates_nested_archive_directories() {
+        let root = tmp("nested");
+        let dir = root.join("a").join("b").join("c");
+        DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        assert!(dir.is_dir());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_second_writer_on_the_same_shard_fails_fast_naming_the_holder() {
+        let dir = tmp("lock");
+        let held = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        // flock is per open file description, so a second open in this
+        // process conflicts exactly as a second process would.
+        let err = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES)
+            .err()
+            .expect("second writer must be refused");
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+        let msg = err.to_string();
+        assert!(
+            msg.contains(&format!("pid {}", std::process::id())),
+            "{msg}"
+        );
+        // Another partition's shard is independent.
+        DirArchive::open(&dir, 1, DEFAULT_SEGMENT_BYTES).unwrap();
+        drop(held);
+        DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Child half of the cross-process test: opens the shard and reports.
+    #[test]
+    fn lock_child_probe() {
+        let Ok(dir) = std::env::var("NANO_ARCHIVE_LOCK_PROBE_DIR") else {
+            return;
+        };
+        let res = DirArchive::open(Path::new(&dir), 0, DEFAULT_SEGMENT_BYTES);
+        assert!(res.is_err(), "second process must be refused");
+    }
+
+    #[test]
+    fn a_second_process_on_the_same_shard_fails_fast() {
+        let dir = tmp("lock-proc");
+        let _held = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "history_archive::tests::lock_child_probe",
+                "--nocapture",
+            ])
+            .env("NANO_ARCHIVE_LOCK_PROBE_DIR", &dir)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn manifest_tail_repair_scans_backward_across_chunks() {
+        // #1781: the repair seeks from EOF in bounded chunks; cover a clean
+        // tail, a torn tail longer than one chunk, and no newline at all.
+        let dir = tmp("tailscan");
+        let p = dir.join("m.ndjson");
+        let line = format!("{}\n", "x".repeat(100));
+        let body = line.repeat(300); // > 8 KiB
+        let cases: [(String, u64); 4] = [
+            (body.clone(), body.len() as u64),
+            (format!("{body}{}", "t".repeat(20_000)), body.len() as u64),
+            ("t".repeat(20_000), 0),
+            (String::new(), 0),
+        ];
+        for (content, want) in cases {
+            std::fs::write(&p, &content).unwrap();
+            repair_manifest_tail(&p).unwrap();
+            assert_eq!(std::fs::metadata(&p).unwrap().len(), want);
+        }
+        repair_manifest_tail(&dir.join("absent")).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn restart_after_a_torn_tail_keeps_new_batches_readable() {
+        let dir = tmp("torn");
+        let t = 1_795_262_400_000;
+        {
+            let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+            a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
+        }
+        // Simulate a crash mid-append: a torn gzip member and manifest line.
+        let seg0 = dir.join("history-p0-20261121-0000.ndjson.gz");
+        let manifest = dir.join("manifest-p0.ndjson");
+        let mut f = OpenOptions::new().append(true).open(&seg0).unwrap();
+        f.write_all(&[0x1f, 0x8b, 0x08, 0x00]).unwrap();
+        let mut m = OpenOptions::new().append(true).open(&manifest).unwrap();
+        m.write_all(br#"{"file":"hist"#).unwrap();
+        drop((f, m));
+
+        let mut b = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        b.append(&[r#"{"instanceKey":2}"#.to_string()], t).unwrap();
+        // The new batch went to a fresh, fully decodable segment.
+        let seg1 = dir.join("history-p0-20261121-0001.ndjson.gz");
+        let keys: Vec<u64> = gunzip_all(&seg1)
+            .lines()
+            .map(|l| instance_key_of(l).unwrap())
+            .collect();
+        assert_eq!(keys, vec![2]);
+        // The torn manifest line was dropped; every line parses.
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&manifest)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1]["file"], "history-p0-20261121-0001.ndjson.gz");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
