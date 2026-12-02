@@ -302,11 +302,23 @@ pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
     // loop (#2301): refuse it at deploy, naming the element.
     for (_, def) in &parsed {
         for (element_id, element) in &def.elements {
-            if let Some(crate::model::TimerDef {
-                kind: crate::model::TimerDefKind::Cycle,
-                expr,
-            }) = &element.timer
-            {
+            // Every place a timer definition lives: the element's own timer
+            // and an event sub-process's timer trigger (#2301).
+            let esp_timer = match &element.kind {
+                crate::model::ElementKind::EventSubProcess {
+                    trigger: crate::model::EventSubProcessTrigger::Timer(t),
+                    ..
+                } => Some(t),
+                _ => None,
+            };
+            for timer in element.timer.iter().chain(esp_timer) {
+                let crate::model::TimerDef {
+                    kind: crate::model::TimerDefKind::Cycle,
+                    expr,
+                } = timer
+                else {
+                    continue;
+                };
                 if crate::engine::timer_cycle::TimerCycle::is_repeating_zero_period_literal(expr) {
                     return Err(ParseError::InvalidProcess {
                         process_id: def.id.clone(),

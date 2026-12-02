@@ -78,3 +78,26 @@ fn step_budget_is_a_typed_error() {
     let err = r.is_match(&input).unwrap_err();
     assert!(err.0.contains("step budget"), "{err:?}");
 }
+
+/// #2301 review: every compiled copy of a character class shares ONE item
+/// buffer, so repeating a large class cannot multiply its storage under the
+/// instruction cap.
+#[test]
+fn repeated_class_copies_share_their_items() {
+    let class: String = (0..9_000u32)
+        .map(|i| char::from_u32(0x4E00 + i).unwrap_or('a'))
+        .collect();
+    let re = Regex::new(&format!("(?:[{class}]{{1000}}){{4}}"), "").unwrap();
+    let mut first: Option<&std::rc::Rc<[ClassItem]>> = None;
+    let mut copies = 0;
+    for inst in &re.prog {
+        if let Inst::Class(items, _) = inst {
+            copies += 1;
+            match first {
+                None => first = Some(items),
+                Some(f) => assert!(std::rc::Rc::ptr_eq(f, items)),
+            }
+        }
+    }
+    assert_eq!(copies, 4_000);
+}

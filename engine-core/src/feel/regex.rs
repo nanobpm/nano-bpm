@@ -54,7 +54,7 @@ impl RegexError {
 enum Inst {
     Char(char),
     Any,
-    Class(Vec<ClassItem>, bool), // items, negated
+    Class(std::rc::Rc<[ClassItem]>, bool), // items (shared by every copy, #2301), negated
     Start,
     End,
     Save(usize),
@@ -427,7 +427,7 @@ enum Ast {
     Empty,
     Char(char),
     Any,
-    Class(Vec<ClassItem>, bool),
+    Class(std::rc::Rc<[ClassItem]>, bool),
     Start,
     End,
     Group(Option<usize>, Box<Ast>),
@@ -753,7 +753,7 @@ impl Parser {
         while let Some(c) = self.peek() {
             if c == ']' {
                 self.bump();
-                return Ok(Ast::Class(items, negated));
+                return Ok(Ast::Class(items.into(), negated));
             }
             if c == '\\' {
                 self.bump();
@@ -791,12 +791,12 @@ impl Parser {
 
 fn escape_atom(c: char) -> Ast {
     match c {
-        'd' => Ast::Class(vec![ClassItem::Digit], false),
-        'D' => Ast::Class(vec![ClassItem::Digit], true),
-        'w' => Ast::Class(vec![ClassItem::Word], false),
-        'W' => Ast::Class(vec![ClassItem::Word], true),
-        's' => Ast::Class(vec![ClassItem::Space], false),
-        'S' => Ast::Class(vec![ClassItem::Space], true),
+        'd' => Ast::Class(std::rc::Rc::from([ClassItem::Digit]), false),
+        'D' => Ast::Class(std::rc::Rc::from([ClassItem::Digit]), true),
+        'w' => Ast::Class(std::rc::Rc::from([ClassItem::Word]), false),
+        'W' => Ast::Class(std::rc::Rc::from([ClassItem::Word]), true),
+        's' => Ast::Class(std::rc::Rc::from([ClassItem::Space]), false),
+        'S' => Ast::Class(std::rc::Rc::from([ClassItem::Space]), true),
         'n' => Ast::Char('\n'),
         't' => Ast::Char('\t'),
         'r' => Ast::Char('\r'),

@@ -231,3 +231,88 @@ fn nested_empty_repetition_compiles_quickly() {
     let r = run("matches(\"x\", \"(?:(?:(?:){1000}){1000}){1000}x\")".to_string());
     assert!(r.is_ok(), "{r:?}");
 }
+
+#[test]
+fn chained_context_put_cannot_compose_an_unbounded_depth() {
+    // #2301 review: each put of a 128-key path adds 128 levels.
+    let mut entries = vec![
+        "p: for i in 1..128 return \"a\"".to_string(),
+        "c0: 0".to_string(),
+    ];
+    for i in 1..80 {
+        entries.push(format!("c{i}: context put({{}}, p, c{})", i - 1));
+    }
+    let err = err_of(format!("{{{}}}", entries.join(", ")));
+    assert!(err.contains("maximum depth"), "{err}");
+    // The single-key overload is bounded the same way.
+    let mut entries = vec!["c0: 0".to_string()];
+    for i in 1..700 {
+        entries.push(format!("c{i}: context put({{}}, \"a\", c{})", i - 1));
+    }
+    let err = err_of(format!("{{{}}}", entries.join(", ")));
+    assert!(err.contains("maximum depth"), "{err}");
+    assert!(run("context put({}, [\"a\", \"b\"], {c: [1]})".to_string()).is_ok());
+}
+
+#[test]
+fn composed_list_nesting_is_bounded() {
+    // The same class through plain list literals over references.
+    let mut entries = vec!["v0: 0".to_string()];
+    for i in 1..700 {
+        entries.push(format!("v{i}: [v{}]", i - 1));
+    }
+    let err = err_of(format!("{{{}}}", entries.join(", ")));
+    assert!(err.contains("maximum depth"), "{err}");
+}
+
+#[test]
+fn range_endpoint_doubling_exhausts_the_element_budget() {
+    let mut entries = vec!["r0: 1..2".to_string()];
+    for i in 1..40 {
+        entries.push(format!("r{i}: r{p}..r{p}", p = i - 1));
+    }
+    let err = err_of(format!("{{{}}}", entries.join(", ")));
+    assert!(err.contains("allocated elements"), "{err}");
+}
+
+#[test]
+fn repeated_reads_of_a_large_input_variable_are_charged() {
+    let mut vars = BTreeMap::new();
+    vars.insert("s".to_string(), Value::Str("a".repeat(100_000)));
+    let r = on_worker_stack(move || eval("for i in 1..1000000 return s", &vars));
+    assert!(r.unwrap_err().0.contains("allocated elements"));
+}
+
+#[test]
+fn closure_captures_are_charged() {
+    let err = err_of(
+        "{a: for i in 1..100000 return 0, b: for i in 1..100000 return function() a}.b"
+            .to_string(),
+    );
+    assert!(err.contains("allocated elements"), "{err}");
+    // Invoking a closure copies its captured frame too.
+    let err = err_of(
+        "{a: for i in 1..100000 return 0, f: function() 0, b: for i in 1..100000 return f()}.b"
+            .to_string(),
+    );
+    assert!(err.contains("allocated elements"), "{err}");
+}
+
+#[test]
+fn deep_right_hand_operands_count_toward_the_ast_height() {
+    let parse_err = |e: String| {
+        on_worker_stack(move || {
+            super::parser::parse(super::lexer::tokenize(&e).unwrap())
+                .unwrap_err()
+                .0
+        })
+    };
+    let expr = format!(
+        "0 + {}1{}{}",
+        "[".repeat(100),
+        "]".repeat(100),
+        " + 1".repeat(60)
+    );
+    assert!(parse_err(expr.clone()).contains("maximum depth"));
+    assert!(crate::feel::exceeds_max_nesting_depth(&expr));
+}

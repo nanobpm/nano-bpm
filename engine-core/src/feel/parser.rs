@@ -23,8 +23,63 @@ pub fn exceeds_max_depth(tokens: Vec<Tok>) -> bool {
         peak: 0,
         depth_exceeded: false,
     };
-    let _ = parser.parse_bp(0);
-    parser.depth_exceeded
+    match parser.parse_bp(0) {
+        Ok(node) => parser.depth_exceeded || height_exceeds(&node, MAX_NESTING_DEPTH),
+        Err(_) => parser.depth_exceeded,
+    }
+}
+
+/// Whether `node`'s tree is taller than `limit` (#2301). The parser's
+/// incremental depth tracking bounds its own recursion; this iterative walk
+/// is the authoritative check on the *built* tree, so no combination of
+/// operator chains, postfix chains and deep operands can hand a taller tree
+/// to the recursive evaluator / free-variable walks.
+pub fn height_exceeds(node: &Node, limit: usize) -> bool {
+    let mut stack: Vec<(&Node, usize)> = vec![(node, 1)];
+    while let Some((cur, h)) = stack.pop() {
+        if h > limit {
+            return true;
+        }
+        let below = h.saturating_add(1);
+        match cur {
+            Node::Null
+            | Node::BoolLit(_)
+            | Node::NumLit(..)
+            | Node::StrLit(_)
+            | Node::AtLit(_)
+            | Node::Var(_) => {}
+            Node::Member(a, _) | Node::Neg(a) | Node::Not(a) | Node::InstanceOf(a, _) => {
+                stack.push((a, below))
+            }
+            Node::FuncDef(_, a) => stack.push((a, below)),
+            Node::Index(a, b) | Node::Bin(_, a, b) | Node::In(a, b) => {
+                stack.push((a, below));
+                stack.push((b, below));
+            }
+            Node::If(a, b, c) | Node::Between(a, b, c) => {
+                stack.push((a, below));
+                stack.push((b, below));
+                stack.push((c, below));
+            }
+            Node::List(items) => stack.extend(items.iter().map(|n| (n, below))),
+            Node::Context(entries) => stack.extend(entries.iter().map(|(_, n)| (n, below))),
+            Node::For(clauses, body) | Node::Quant(_, clauses, body) => {
+                stack.extend(clauses.iter().map(|(_, n)| (n, below)));
+                stack.push((body, below));
+            }
+            Node::Call(callee, args) => {
+                stack.push((callee, below));
+                match args {
+                    CallArgs::Positional(items) => stack.extend(items.iter().map(|n| (n, below))),
+                    CallArgs::Named(items) => stack.extend(items.iter().map(|(_, n)| (n, below))),
+                }
+            }
+            Node::Range(r) => {
+                stack.extend(r.start.iter().chain(r.end.iter()).map(|n| (&**n, below)))
+            }
+        }
+    }
+    false
 }
 
 pub fn parse(tokens: Vec<Tok>) -> Result<Node, FeelError> {
@@ -37,6 +92,11 @@ pub fn parse(tokens: Vec<Tok>) -> Result<Node, FeelError> {
     };
     let node = parser.parse_bp(0)?;
     parser.expect_end()?;
+    if height_exceeds(&node, MAX_NESTING_DEPTH) {
+        return Err(FeelError(format!(
+            "expression nesting exceeds the maximum depth of {MAX_NESTING_DEPTH}"
+        )));
+    }
     Ok(node)
 }
 

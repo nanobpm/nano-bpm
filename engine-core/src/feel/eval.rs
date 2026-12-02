@@ -83,22 +83,41 @@ impl Budget {
     }
 
     /// Charges the full recursive size of a value about to be deep-copied
-    /// (#2301): every nested list item / context entry plus string bytes.
-    /// The walk is iterative and stops once the remaining budget is spent,
-    /// so its own cost is bounded by the budget it charges.
-    fn charge_copy(&mut self, v: &FeelVal) -> Result<(), FeelError> {
+    /// (#2301): every nested list item / context entry / range node plus
+    /// string bytes. It also rejects a value nested deeper than
+    /// [`MAX_VALUE_DEPTH`], so composing deep values through variable
+    /// references cannot grow a tree whose recursive clone/drop overflows the
+    /// stack. The walk is iterative and stops once the remaining budget is
+    /// spent, so its own cost is bounded by the budget it charges.
+    pub(crate) fn charge_copy(&mut self, v: &FeelVal) -> Result<(), FeelError> {
+        self.charge_copies(std::iter::once(v))
+    }
+
+    /// [`Budget::charge_copy`] over several roots (a scope frame's values).
+    pub(crate) fn charge_copies<'v>(
+        &mut self,
+        roots: impl Iterator<Item = &'v FeelVal>,
+    ) -> Result<(), FeelError> {
         let remaining = MAX_EVAL_ELEMENTS.saturating_sub(self.elements);
         let mut total: u64 = 0;
-        let mut stack: Vec<&FeelVal> = vec![v];
-        while let Some(cur) = stack.pop() {
+        let mut stack: Vec<(&FeelVal, usize)> = roots.map(|r| (r, 1)).collect();
+        while let Some((cur, depth)) = stack.pop() {
+            if depth > MAX_VALUE_DEPTH {
+                return Err(value_too_deep());
+            }
+            let below = depth.saturating_add(1);
             match cur {
                 FeelVal::List(items) => {
                     total = total.saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX));
-                    stack.extend(items.iter());
+                    stack.extend(items.iter().map(|i| (i, below)));
                 }
                 FeelVal::Context(m) => {
                     total = total.saturating_add(u64::try_from(m.len()).unwrap_or(u64::MAX));
-                    stack.extend(m.values());
+                    stack.extend(m.values().map(|i| (i, below)));
+                }
+                FeelVal::Range(r) => {
+                    total = total.saturating_add(1);
+                    stack.extend(r.start.iter().chain(r.end.iter()).map(|i| (i, below)));
                 }
                 FeelVal::Str(s) => {
                     total = total.saturating_add(u64::try_from(s.len()).unwrap_or(u64::MAX));
@@ -111,6 +130,41 @@ impl Budget {
         }
         self.charge(usize::try_from(total).unwrap_or(usize::MAX))
     }
+}
+
+/// Deepest value nesting (list / context / range levels) a value may have
+/// when it is copied (#2301). Values only nest deeper than the AST through
+/// composition by reference, and every such reference is charged through
+/// [`Budget::charge_copy`], which enforces this bound.
+pub const MAX_VALUE_DEPTH: usize = 512;
+
+pub(crate) fn value_too_deep() -> FeelError {
+    FeelError(format!(
+        "value nesting exceeds the maximum depth of {MAX_VALUE_DEPTH}"
+    ))
+}
+
+/// The nesting depth of `v`, or `None` once it exceeds `limit`. Iterative,
+/// and its cost is bounded by the size of the value it inspects.
+pub(crate) fn value_depth_within(v: &FeelVal, limit: usize) -> Option<usize> {
+    let mut max = 0usize;
+    let mut stack: Vec<(&FeelVal, usize)> = vec![(v, 1)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > limit {
+            return None;
+        }
+        max = max.max(depth);
+        let below = depth.saturating_add(1);
+        match cur {
+            FeelVal::List(items) => stack.extend(items.iter().map(|i| (i, below))),
+            FeelVal::Context(m) => stack.extend(m.values().map(|i| (i, below))),
+            FeelVal::Range(r) => {
+                stack.extend(r.start.iter().chain(r.end.iter()).map(|i| (i, below)))
+            }
+            _ => {}
+        }
+    }
+    Some(max)
 }
 
 /// A lexical scope: a stack of frames over the engine's base variable map.
@@ -150,7 +204,17 @@ impl<'a> Ctx<'a> {
                 return Ok(Some(v.clone()));
             }
         }
-        Ok(self.base.get(name).map(|v| FeelVal::from_value(v.clone())))
+        // A base variable is converted (copied) on every read: charge it the
+        // same way, so `for i in 1..n return s` over a large input `s` cannot
+        // retain n copies under the element budget (#2301).
+        match self.base.get(name) {
+            Some(v) => {
+                let fv = FeelVal::from_value(v.clone());
+                self.budget.charge_copy(&fv)?;
+                Ok(Some(fv))
+            }
+            None => Ok(None),
+        }
     }
 
     fn push(&mut self, frame: BTreeMap<String, FeelVal>) {
@@ -291,6 +355,9 @@ fn eval_node_inner(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
             Ok(FeelVal::Bool(instance_of(&xv, ty)))
         }
         Node::FuncDef(params, body) => {
+            // Capturing deep-copies every in-scope value: charge it (#2301).
+            ctx.budget
+                .charge_copies(ctx.scopes.iter().flat_map(|f| f.values()))?;
             let mut closure = BTreeMap::new();
             for frame in &ctx.scopes {
                 for (k, v) in frame {
@@ -333,6 +400,7 @@ fn eval_for(
     out: &mut Vec<FeelVal>,
 ) -> Result<(), FeelError> {
     if clauses.is_empty() {
+        ctx.budget.charge_copies(frame.values())?;
         ctx.push(frame.clone());
         let v = eval_node(body, ctx);
         ctx.pop();
@@ -343,6 +411,7 @@ fn eval_for(
     let Some(((name, source), rest)) = clauses.split_first() else {
         return Ok(());
     };
+    ctx.budget.charge_copies(frame.values())?;
     ctx.push(frame.clone());
     let source = eval_node(source, ctx);
     ctx.pop();
@@ -433,10 +502,10 @@ impl Iterator for Iterable {
 
 fn eval_index(obj: &Node, idx: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
     let target = eval_node(obj, ctx)?;
-    let list = match &target {
-        FeelVal::List(items) => items.clone(),
+    let mut list = match target {
+        FeelVal::List(items) => items,
         // A scalar behaves like a singleton list under a filter.
-        other => vec![other.clone()],
+        other => vec![other],
     };
     // An index expression that resolves to a number in the current scope selects
     // a 1-based element (negative counts from the end). Otherwise it is a
@@ -455,14 +524,17 @@ fn eval_index(obj: &Node, idx: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelErro
             };
             return Ok(usize::try_from(resolved)
                 .ok()
-                .and_then(|r| list.get(r))
-                .cloned()
+                .filter(|r| *r < list.len())
+                .map(|r| list.swap_remove(r))
                 .unwrap_or(FeelVal::Null));
         }
     }
     // A boolean filter, evaluated per element.
     let mut out = Vec::new();
     for item in list {
+        // The filter frame copies the item (and its entries): charge it.
+        ctx.budget.charge_copy(&item)?;
+        ctx.budget.charge_copy(&item)?;
         let mut frame = BTreeMap::new();
         if let FeelVal::Context(entries) = &item {
             for (k, v) in entries {
@@ -549,6 +621,8 @@ pub fn apply(func: &Func, args: Vec<FeelVal>, ctx: &mut Ctx) -> Result<FeelVal, 
             body,
             closure,
         } => {
+            // Invocation deep-copies the captured frame: charge it (#2301).
+            ctx.budget.charge_copies(closure.values())?;
             let mut body_ctx = Ctx::new(ctx.base);
             // The budget follows the call so recursion cannot reset it.
             body_ctx.budget = std::mem::take(&mut ctx.budget);

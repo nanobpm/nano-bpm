@@ -3962,6 +3962,36 @@ fn should_reject_a_repeating_zero_period_cycle_at_deploy() {
     assert!(parse_bpmn(xml).is_err());
 }
 
+/// #2301 review: the same rule covers an event sub-process timer trigger,
+/// whose definition lives on the trigger, not on `element.timer`.
+#[test]
+fn should_reject_a_repeating_zero_period_event_subprocess_cycle_at_deploy() {
+    let xml = r#"
+          <bpmn:definitions
+              xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+            <bpmn:process id="p">
+              <bpmn:startEvent id="s" />
+              <bpmn:serviceTask id="work" />
+              <bpmn:endEvent id="done" />
+              <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="work" />
+              <bpmn:sequenceFlow id="f1" sourceRef="work" targetRef="done" />
+              <bpmn:subProcess id="esp" triggeredByEvent="true">
+                <bpmn:startEvent id="esp_start" isInterrupting="false">
+                  <bpmn:timerEventDefinition>
+                    <bpmn:timeCycle>R/PT0S</bpmn:timeCycle>
+                  </bpmn:timerEventDefinition>
+                </bpmn:startEvent>
+                <bpmn:endEvent id="esp_end" />
+                <bpmn:sequenceFlow id="ef" sourceRef="esp_start" targetRef="esp_end" />
+              </bpmn:subProcess>
+            </bpmn:process>
+          </bpmn:definitions>"#;
+    let err = parse_bpmn(xml).unwrap_err();
+    assert!(format!("{err:?}").contains("zero-length"), "{err:?}");
+    // A positive cycle on the same shape still deploys.
+    assert!(parse_bpmn(&xml.replace("R/PT0S", "R/PT1S")).is_ok());
+}
+
 #[test]
 fn should_reject_a_message_event_referencing_an_unknown_message() {
     // given

@@ -915,6 +915,7 @@ fn context_put(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
     // context put(ctx, key, value) or context put(ctx, [keys], value) nested.
     match (arg(args, 1), args.get(2)) {
         (FeelVal::Str(k), Some(v)) => {
+            check_put_depth(1, v)?;
             map.insert(k, v.clone());
         }
         (FeelVal::List(keys), Some(v)) => {
@@ -926,11 +927,24 @@ fn context_put(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
                     super::eval::MAX_EVAL_DEPTH
                 )));
             }
+            check_put_depth(keys.len(), v)?;
             put_nested(&mut map, &keys, v.clone());
         }
         _ => {}
     }
     Ok(FeelVal::Context(map))
+}
+
+/// Rejects a `context put` whose result would nest deeper than
+/// [`super::eval::MAX_VALUE_DEPTH`]: the key path plus the inserted value's
+/// own depth, so chaining puts of deep paths cannot compose an unbounded
+/// tree (#2301).
+fn check_put_depth(path_len: usize, v: &FeelVal) -> Result<(), FeelError> {
+    let limit = super::eval::MAX_VALUE_DEPTH.saturating_sub(path_len);
+    match super::eval::value_depth_within(v, limit) {
+        Some(_) => Ok(()),
+        None => Err(super::eval::value_too_deep()),
+    }
 }
 
 fn put_nested(map: &mut BTreeMap<String, FeelVal>, keys: &[FeelVal], value: FeelVal) {
