@@ -1,0 +1,103 @@
+# Dependency vulnerability + supply-chain gate (#2287).
+#
+#   * cargo-deny (advisories + bans + sources) over EVERY Rust workspace — there
+#     is no workspace root (ADR 0064), so each lockfile is checked on its own
+#     against the one shared policy, deny.toml.
+#   * npm audit (--omit=dev --audit-level=high) over the JS packages we SHIP:
+#     the embedded console and the clients/node-stream library.
+#   * the vendored openraft tree must equal the published crate + the committed
+#     patch (scripts/check-vendored-openraft.sh).
+#
+# New advisories are published continuously, independent of our commits, so the
+# gate also runs on a weekly schedule against main: a fresh advisory against an
+# already-merged lockfile turns that run red instead of waiting for the next
+# unrelated PR to trip over it. Dependabot (.github/dependabot.yml) proposes the
+# bumps.
+
+name: Dependency audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, reopened, ready_for_review]
+  schedule:
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependency-audit-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-deny:
+    name: cargo deny (${{ matrix.workspace }})
+    # linker: cargo-deny only resolves `cargo metadata` + lockfiles — never compiles or links Rust.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        workspace: [engine-core, read-model, processos, engine-wasm, server]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: ./.github/actions/cargo-tool
+        with:
+          tool: cargo-deny
+          version: 0.22.2
+      # engine-wasm and server have path dependencies on the gitignored codegen
+      # crates (generated/, generated-console/). `cargo metadata` must see the
+      # REAL generated manifests: parse-only stubs would prune their
+      # dependencies from the resolved graph and hide their advisories.
+      - if: matrix.workspace == 'server' || matrix.workspace == 'engine-wasm'
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - if: matrix.workspace == 'server' || matrix.workspace == 'engine-wasm'
+        uses: astral-sh/setup-uv@v7
+      - if: matrix.workspace == 'server' || matrix.workspace == 'engine-wasm'
+        name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - if: matrix.workspace == 'server' || matrix.workspace == 'engine-wasm'
+        name: Generate REST layer + stub impls
+        run: |
+          set -euo pipefail
+          uv sync
+          make generate
+      - name: cargo deny check
+        # --locked: the check must audit the COMMITTED lockfile, never a
+        # re-resolved one.
+        run: >-
+          cargo deny --manifest-path ${{ matrix.workspace }}/Cargo.toml
+          --config deny.toml --locked
+          check advisories bans sources
+
+  npm-audit:
+    name: npm audit (${{ matrix.package }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # Packages whose runtime dependencies ship to users. Dev/build-time
+        # tooling is excluded by --omit=dev.
+        package: [console, clients/node-stream]
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+      - name: npm audit (runtime deps, high+)
+        working-directory: ${{ matrix.package }}
+        run: npm audit --package-lock-only --omit=dev --audit-level=high
+
+  vendored-openraft:
+    name: vendored openraft == crates.io + patch
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Verify third_party/openraft-0.9.24
+        run: ./scripts/check-vendored-openraft.sh

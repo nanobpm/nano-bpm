@@ -2,7 +2,7 @@
 // multi-file OpenAPI spec (../spec) into a single self-contained openapi.json,
 // all at build time so Vite ships them in dist/ (and the gateway embeds them)
 // for a fully offline Swagger UI. These generated files are git-ignored;
-// swagger-ui-dist (a pinned devDependency) and ../spec are the sources of truth.
+// swagger-ui-dist (a pinned runtime dependency) and ../spec are the sources of truth.
 // Only index.html under public/swagger is committed.
 import { copyFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
