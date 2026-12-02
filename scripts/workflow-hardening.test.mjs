@@ -8,7 +8,10 @@
 // token scope. Local composites (`uses: ./...`) and `docker://` refs pinned by
 // digest are exempt from the SHA rule.
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -170,7 +173,7 @@ export function unscopedActionCaches(name, text, cacheBearing) {
     if (/^\s*key:\s*/.test(line) && !line.includes(`key: ${SCOPE_PREFIX}`)) bad.push(`${name}:${i + 1}: cache key not scope-prefixed`);
     if (/^\s*restore-keys:/.test(line)) {
       for (let j = i + 1; j < lines.length && !/^\s*[\w-]+:/.test(lines[j]) && !/^\s*-\s/.test(lines[j]); j++) {
-        if (lines[j].trim() && !lines[j].trim().startsWith(SCOPE_PREFIX)) bad.push(`${name}:${j + 1}: restore key not scope-prefixed`);
+        if (lines[j].trim() && !lines[j].trim().startsWith('#') && !lines[j].trim().startsWith(SCOPE_PREFIX)) bad.push(`${name}:${j + 1}: restore key not scope-prefixed`);
       }
     }
     if (/uses:\s*astral-sh\/setup-uv@/.test(line) && !stepWith(lines, i).includes(`enable-cache: ${UV_CACHE_GATE}`)) {
@@ -529,4 +532,58 @@ test('the injection guard flags inputs, laundered outputs, and accepts env-passe
   assert.match(bad[5], /steps\.wc/);
   assert.match(bad[6], /steps\.hop/);
   assert.match(bad[7], /w:35: .*inputs\.multi/);
+});
+
+// Release jobs must not run a cached executable unless its digest is pinned
+// (#2286): a compromised main-branch run cannot write the release scope, but
+// pinning the digests also covers a poisoned release-scoped entry.
+const digestsFile = join(root, '.github', 'cached-tool-digests.txt');
+const verifier = join(root, 'scripts', 'verify-cached-tools.sh');
+
+test('release-scoped tool caches are verified against pinned digests', () => {
+  const cargoTool = readFileSync(join(actionsDir, 'cargo-tool', 'action.yml'), 'utf8');
+  assert.match(cargoTool, /verify-cached-tools\.sh/);
+  assert.match(cargoTool, /if: inputs\.cache-scope != 'ci' && steps\.cache\.outputs\.cache-hit == 'true'/);
+  assert.match(cargoTool, /if: steps\.cache\.outputs\.cache-hit != 'true' \|\| steps\.verify\.outcome == 'failure'/);
+  const wasmPack = readFileSync(join(actionsDir, 'wasm-pack-cache', 'action.yml'), 'utf8');
+  assert.match(wasmPack, /Cache the wasm-pack binary\n\s+if: inputs\.cache-scope == 'ci'/);
+  assert.match(wasmPack, /if: inputs\.cache-scope != 'ci'\n[\s\S]*verify-cached-tools\.sh[\s\S]*nanobpm-wasm-pack/);
+});
+
+test('every cargo-tool pinned in a release workflow has a digest for each runner it uses', () => {
+  const digests = readFileSync(digestsFile, 'utf8');
+  for (const line of digests.split('\n')) {
+    if (!line.trim() || line.startsWith('#')) continue;
+    assert.match(line, /^\S+ [0-9a-f]{64} \S+$/, `malformed digest line: ${line}`);
+  }
+  const text = readFileSync(join(workflowsDir, 'publish-c8ctl-binaries.yml'), 'utf8');
+  const m = text.match(/uses: \.\/\.github\/actions\/cargo-tool\n\s+with:[\s\S]*?tool: (\S+)\n\s+version: '?([\d.]+)'?/);
+  assert.ok(m, 'publish-c8ctl-binaries.yml cargo-tool step not found');
+  assert.ok(digests.includes(`cargo-tool:${m[1]}@${m[2]}:Linux-X64 `), `no pinned digest for ${m[1]}@${m[2]}`);
+});
+
+function runVerifier(files) {
+  const dir = mkdtempSync(join(tmpdir(), 'verify-cached-tools-'));
+  try {
+    const tools = join(dir, 'tools');
+    mkdirSync(join(tools, 'sub'), { recursive: true });
+    for (const [name, body] of Object.entries(files)) writeFileSync(join(tools, name), body);
+    const ok = createHash('sha256').update('good').digest('hex');
+    writeFileSync(join(dir, 'm.txt'), `# c\nscope ${ok} tool\nother ${createHash('sha256').update('evil').digest('hex')} tool\n`);
+    const r = spawnSync('bash', [verifier, join(dir, 'm.txt'), 'scope', tools], { encoding: 'utf8' });
+    return { status: r.status, kept: existsSync(tools) };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('verify-cached-tools accepts only pinned digests and wipes anything else', () => {
+  assert.deepEqual(runVerifier({ tool: 'good' }), { status: 0, kept: true });
+  assert.deepEqual(runVerifier({}), { status: 0, kept: true });
+  // tampered binary
+  assert.deepEqual(runVerifier({ tool: 'evil' }), { status: 1, kept: false });
+  // pinned digest, but only for a different scope
+  assert.deepEqual(runVerifier({ 'sub/tool': 'evil' }), { status: 1, kept: false });
+  // pinned digest under a different file name
+  assert.deepEqual(runVerifier({ tool: 'good', other: 'good' }), { status: 1, kept: false });
 });

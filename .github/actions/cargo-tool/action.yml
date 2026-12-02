@@ -33,14 +33,25 @@ runs:
       with:
         path: ~/.cargo/bin/${{ inputs.bin || inputs.tool }}
         key: ${{ inputs.cache-scope != 'ci' && format('{0}-', inputs.cache-scope) || '' }}cargo-tool-${{ runner.os }}-${{ runner.arch }}-${{ inputs.tool }}-${{ inputs.version }}
+    # Release scope (#2286): a restored binary only runs if its sha256 is
+    # pinned in .github/cached-tool-digests.txt; otherwise the verifier deletes
+    # it and the install steps below fetch a fresh copy from upstream.
+    - id: verify
+      if: inputs.cache-scope != 'ci' && steps.cache.outputs.cache-hit == 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        TOOL_BIN: ${{ inputs.bin || inputs.tool }}
+        TOOL_SCOPE: cargo-tool:${{ inputs.tool }}@${{ inputs.version }}:${{ runner.os }}-${{ runner.arch }}
+      run: bash "$GITHUB_WORKSPACE/scripts/verify-cached-tools.sh" "$GITHUB_WORKSPACE/.github/cached-tool-digests.txt" "$TOOL_SCOPE" "$HOME/.cargo/bin/$TOOL_BIN"
     - id: first
-      if: steps.cache.outputs.cache-hit != 'true'
+      if: steps.cache.outputs.cache-hit != 'true' || steps.verify.outcome == 'failure'
       continue-on-error: true
       uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2
       with:
         tool: ${{ inputs.tool }}@${{ inputs.version }}
     - name: Back off before retrying the upstream fetch
-      if: steps.cache.outputs.cache-hit != 'true' && steps.first.outcome == 'failure'
+      if: (steps.cache.outputs.cache-hit != 'true' || steps.verify.outcome == 'failure') && steps.first.outcome == 'failure'
       shell: bash
       run: sleep 30
     - if: steps.cache.outputs.cache-hit != 'true' && steps.first.outcome == 'failure'

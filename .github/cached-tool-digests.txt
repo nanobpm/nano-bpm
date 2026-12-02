@@ -1,0 +1,23 @@
+# Pinned SHA-256 digests of the executables release/publish jobs restore from
+# the Actions cache (#2286). A release-scoped cache entry is only trusted when
+# EVERY regular file under the restored path has a digest listed here for the
+# entry's scope; anything else (unknown file, mismatched digest) is wiped and
+# the tool is installed fresh from upstream. Verified by
+# scripts/verify-cached-tools.sh, guarded by scripts/workflow-hardening.test.mjs.
+#
+# Format: <scope> <sha256> <file-name>
+#   scope = cargo-tool:<tool>@<version>:<runner.os>-<runner.arch>
+#         | wasm-pack-tools:<runner.os>-<runner.arch>
+#
+# Recompute after bumping a pin: download the upstream release asset the
+# installer fetches, extract it, and `sha256sum` the executable.
+
+# cargo-zigbuild 0.23.2, the x86_64-unknown-linux-musl asset taiki-e/install-action
+# fetches (tarball sha256 505f028a380f16dab50213307d5deb809845633a8a8d4ca2a0df6dd70554c47d).
+cargo-tool:cargo-zigbuild@0.23.2:Linux-X64 adfb8cc6b49c97598da71b5371b2a82ff830259b81cd19c174cf8af1296bb7ca cargo-zigbuild
+
+# wasm-pack 0.15.0 downloads: wasm-bindgen 0.2.127 (engine-wasm/Cargo.lock),
+# x86_64-unknown-linux-musl asset, and binaryen version_117 x86_64-linux.
+wasm-pack-tools:Linux-X64 f36dbe1938e78a79ce34d0ab3700907555161e293954f6f35bf6785a2f0cf916 wasm-bindgen
+wasm-pack-tools:Linux-X64 eb0e4f0b3f6bf6295e7a40f4b5c08e1155035f1e24af72f63f5c443e25998fe1 wasm-bindgen-test-runner
+wasm-pack-tools:Linux-X64 621b5a984f16d0323ea7aa8b389ac9ccda0950ddee5de0e99292970129f571ed wasm-opt
