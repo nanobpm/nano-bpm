@@ -581,3 +581,119 @@ fn malformed_payload_is_typed_malformed_not_unknown() {
         "a truncated record is Malformed (a journal reader may tolerate it only as a torn tail)"
     );
 }
+
+/// **Upgrade boundary for message-delivery records (#1943, #2224).** A
+/// cluster upgrades to the record-keeping build only after quiescing every
+/// node, so no partition-0 dispatch is owed across the boundary. Pre-upgrade
+/// partition-0 deliveries were journaled WITHOUT `MessageDeliveryRecorded`
+/// and snapshots carried no `delivered_messages` field. Under the upgraded
+/// binary both must load into the same live state (records empty — an old
+/// delivery is never retroactively recorded), and the first post-upgrade
+/// delivery records and rejects its re-delivery as ALREADY_EXISTS.
+#[test]
+fn pre_1943_partition_zero_deliveries_replay_across_the_upgrade_boundary() {
+    let process = ProcessBuilder::new("starter")
+        .message_start_event("ms", "go")
+        .end_event("end")
+        .connect("ms", "end")
+        .build()
+        .unwrap();
+    let key = (0..)
+        .map(|i| format!("k-{i}"))
+        .find(|k| nanobpmn_engine_core::subscription_partition(k, 3) == 1)
+        .unwrap();
+    // The partition-0 copy of a buffered publication whose hash partition (1)
+    // minted `message_key`.
+    let deliver = |message_key: Key, id: &str| Command::CorrelateMessage {
+        message_name: "go".into(),
+        correlation_key: key.clone(),
+        variables: Default::default(),
+        business_id: None,
+        message_key: Some(message_key),
+        time_to_live: Some(60_000),
+        message_id: Some(id.into()),
+        deadline: None,
+    };
+    // Foreign keys minted by partition 1 (a key's partition lives in its top bits).
+    let foreign = |n: u64| (1u64 << 51) | n;
+
+    let mut engine = Engine::new();
+    engine.set_num_partitions(3);
+    let mut journal = Vec::new();
+    for (command, now) in [
+        (Command::DeployProcess(process), 0),
+        (deliver(foreign(7), "pre-a"), 1_000),
+        (deliver(foreign(8), "pre-b"), 1_000),
+    ] {
+        journal.extend(engine.apply_command_at(command, now).unwrap());
+    }
+    let is_record = |e: &Event| matches!(e, Event::MessageDeliveryRecorded { .. });
+    assert_eq!(journal.iter().filter(|e| is_record(e)).count(), 2);
+
+    // What the pre-upgrade build journaled: the same frames, no records.
+    let legacy: Vec<Event> = journal
+        .iter()
+        .filter(|e| !is_record(e))
+        .map(|e| decode_event_json(&serde_json::to_string(e).unwrap()).unwrap())
+        .collect();
+    let mut upgraded = Engine::replay_partition(0, legacy);
+    upgraded.set_num_partitions(3);
+    assert!(upgraded.state().delivered_messages.is_empty());
+    assert_eq!(
+        upgraded.state().instances.len(),
+        engine.state().instances.len(),
+        "every pre-upgrade delivery replays its message-start instance"
+    );
+    assert_eq!(upgraded.snapshot().next_local, engine.snapshot().next_local);
+
+    // A pre-upgrade snapshot has no `delivered_messages` field at all.
+    // Strip it from the live (recording) engine's snapshot: the rest of the
+    // state is what the pre-upgrade build held.
+    let mut snap = serde_json::to_value(engine.snapshot()).unwrap();
+    let removed = remove_key(&mut snap, "delivered_messages");
+    assert!(
+        removed,
+        "the snapshot must carry delivered_messages to strip"
+    );
+    let legacy_snapshot: EngineSnapshot = serde_json::from_value(snap).unwrap();
+    let mut restored = Engine::from_snapshot(legacy_snapshot);
+    restored.set_num_partitions(3);
+    assert_eq!(restored.state(), upgraded.state());
+
+    // Post-upgrade: a new delivery records, and its retry is ALREADY_EXISTS.
+    for e in [&mut upgraded, &mut restored] {
+        let events = e
+            .apply_command_at(deliver(foreign(9), "post"), 2_000)
+            .unwrap();
+        assert_eq!(events.iter().filter(|e| is_record(e)).count(), 1);
+        let err = e
+            .apply_command_at(deliver(foreign(9), "post"), 3_000)
+            .expect_err("a re-delivery after the upgrade is rejected");
+        assert!(
+            matches!(err, nanobpmn_engine_core::EngineError::MessageAlreadyExists { message_key, .. } if message_key == foreign(9)),
+            "{err:?}"
+        );
+    }
+    assert_eq!(restored.state(), upgraded.state());
+}
+
+/// Removes every `key` field anywhere in `v`; true if one was removed.
+fn remove_key(v: &mut serde_json::Value, key: &str) -> bool {
+    match v {
+        serde_json::Value::Object(map) => {
+            let mut hit = map.remove(key).is_some();
+            for child in map.values_mut() {
+                hit |= remove_key(child, key);
+            }
+            hit
+        }
+        serde_json::Value::Array(items) => {
+            let mut hit = false;
+            for child in items {
+                hit |= remove_key(child, key);
+            }
+            hit
+        }
+        _ => false,
+    }
+}

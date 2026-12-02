@@ -316,6 +316,13 @@
       "trackedIn": 1960
     },
     {
+      "file": "engine-core/src/engine/join_bookkeeping.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the join-bookkeeping Kani harnesses (take_flow / has_active_path_to), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 1960
+    },
+    {
       "file": "engine-core/src/engine/join_guard.rs",
       "pred": "kani",
       "count": 1,
