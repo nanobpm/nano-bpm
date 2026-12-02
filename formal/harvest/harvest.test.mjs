@@ -1159,3 +1159,45 @@ test('`return miBuilder;` is not a shadowing declaration (#2264 review)', () => 
     }`);
   assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
 });
+
+// Names are resolved per use against only the still-OPEN lexical scopes
+// (#2264 review): captured outer parameters shadow, in-chain lambda
+// parameters shadow, and an expired binding does not.
+test('an outer method parameter captured by an anonymous-class method shadows the field (#2264 review)', () => {
+  const chains = parseFile(`class T {${SHADOW_HDR}
+      void run(Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder) {
+        new Runnable() { public void run() { process(miBuilder); } };
+      }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('an in-chain lambda parameter named like the field is not a field use (#2264 review)', () => {
+  const chains = parseFile(`
+    class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"a", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.parallel()},
+                                {"b", (Consumer<MultiInstanceLoopCharacteristicsBuilder>) m -> m.sequential()} };
+      }
+      void t() {
+        Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(miBuilder -> miBuilder.sequential())).endEvent().done();
+      }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+for (const [form, expired] of [
+  ['finished expression lambda', 'list.forEach(miBuilder -> miBuilder.toString());'],
+  ['closed block local', '{ final Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder = m -> m.sequential(); }'],
+]) {
+  test(`a ${form} does not suppress a later genuine field use (#2264 review)`, () => {
+    const chains = parseFile(`class T {${SHADOW_HDR}
+      void field() { ${expired} process(miBuilder); }
+    }`);
+    assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
+  });
+}

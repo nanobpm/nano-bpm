@@ -1014,11 +1014,23 @@ function parameterisedBindings(src, at, params) {
   const text = maskLiterals(statementText(src, at));
   const code = maskLiterals(src);
   const refs = (name) => new RegExp(`(?<![A-Za-z0-9_$.])${name.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`).test(text);
+  // Each USE of field `f` in the statement is resolved at its own position, so
+  // an in-chain lambda parameter `miBuilder -> …` is not mistaken for the
+  // field (#2264 review).
+  const fieldUse = (f) => {
+    const re = new RegExp(`(?<![A-Za-z0-9_$.])${esc(f)}(?![A-Za-z0-9_$])`, 'g');
+    let u;
+    while ((u = re.exec(text))) {
+      const pos = at + u.index;
+      if (!isDeclarationAt(code, pos, f) && resolvesToField(code, pos, f)) return true;
+    }
+    return false;
+  };
   const out = [];
   const method = enclosingMethod(src, at);
   // A bare field name resolves to the field only when no binding in the
   // enclosing scope shadows it (#2264 review).
-  for (const f of params.fields) if (refs(f) && resolvesToField(code, at, f)) out.push([f, f]);
+  for (const f of params.fields) if (fieldUse(f)) out.push([f, f]);
   if (method) {
     for (const p of method.consumerParams) {
       if (!refs(p)) continue;
@@ -1052,14 +1064,60 @@ function esc(name) {
  * a lambda parameter named `f` (#2264 review).
  */
 function resolvesToField(code, pos, f) {
-  const method = enclosingMethod(code, pos);
-  if (!method) return true;
-  if (method.params.includes(f)) return false;
   const n = esc(f);
-  const scope = code.slice(method.index, pos);
-  const local = new RegExp(`(?:\\bvar|(?<!\\b(?:return|throw|else|case|new|yield))[A-Za-z0-9_$>\\]])\\s+${n}\\s*[=;:]`);
-  const lambda = new RegExp(`(?:(?<![A-Za-z0-9_$.])${n}\\s*->|\\([^()]*(?<![A-Za-z0-9_$.])${n}\\s*\\)\\s*->)`);
-  return !local.test(scope) && !lambda.test(scope);
+  // Parameters of EVERY method whose body encloses `pos` shadow the field —
+  // including an outer method's parameter captured by an anonymous-class
+  // method (#2264 review).
+  for (const m of enclosingMethods(code, pos)) if (m.params.includes(f)) return false;
+  const outer = enclosingMethod(code, pos);
+  if (!outer) return true;
+  const scope = code.slice(outer.outerIndex, pos);
+  const local = new RegExp(`(?:\\bvar|(?<!\\b(?:return|throw|else|case|new|yield))[A-Za-z0-9_$>\\]])\\s+${n}\\s*[=;:]`, 'g');
+  const lambda = new RegExp(`(?:(?<![A-Za-z0-9_$.])${n}\\s*->|\\([^()]*(?<![A-Za-z0-9_$.])${n}\\s*\\)\\s*->)`, 'g');
+  // A binding shadows only while its lexical scope is still open at `pos`:
+  // a local's enclosing block, or a lambda's body (#2264 review).
+  for (const re of [local, lambda]) {
+    let d;
+    while ((d = re.exec(scope))) {
+      const start = outer.outerIndex + d.index + d[0].length;
+      if (scopeOpen(code, start, pos, re === lambda)) return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Whether a binding declared just before `from` is still in scope at `pos`:
+ * no bracket opened before `from` closes in between. An expression-bodied
+ * lambda (`isLambda`, body not a `{` block) also ends at a top-level `,`/`;`.
+ */
+function scopeOpen(code, from, pos, isLambda) {
+  let i = from;
+  while (i < pos && /\s/.test(code[i])) i++;
+  const exprLambda = isLambda && code[i] !== '{';
+  let depth = 0;
+  for (let k = from; k < pos; k++) {
+    const c = code[k];
+    if (c === '(' || c === '{' || c === '[') depth++;
+    else if (c === ')' || c === '}' || c === ']') { if (--depth < 0) return false; }
+    else if (exprLambda && depth === 0 && (c === ',' || c === ';')) return false;
+  }
+  return true;
+}
+
+/** Whether the occurrence of `f` at `pos` declares a binding (local or lambda parameter) rather than using one. */
+function isDeclarationAt(code, pos, f) {
+  const after = code.slice(pos + f.length);
+  if (/^\s*->/.test(after)) return true;
+  if (/^\s*[,)]/.test(after)) {
+    // inside a lambda parameter list `(a, f) ->`
+    const close = code.indexOf(')', pos);
+    const open = code.lastIndexOf('(', pos);
+    if (close >= 0 && open >= 0 && !/[()]/.test(code.slice(open + 1, close)) && /^\)\s*->/.test(code.slice(close))) return true;
+  }
+  const before = code.slice(Math.max(0, pos - 80), pos);
+  if (/^\s*[=;:]/.test(after) && /(?:\bvar|(?<!\b(?:return|throw|else|case|new|yield))[A-Za-z0-9_$>\]])\s+$/.test(before)) return true;
+  return false;
 }
 
 /** The statement text from `at` to its terminating top-level `;`. */
@@ -1078,8 +1136,15 @@ function statementText(src, at) {
   return src.slice(at);
 }
 
+/** Every method declaration whose body encloses `at`, outermost first. */
+function enclosingMethods(src, at) {
+  const out = [];
+  enclosingMethod(src, at, out);
+  return out;
+}
+
 /** The nearest method declaration before `at`: its name and Consumer-typed parameter names. */
-function enclosingMethod(src, at) {
+function enclosingMethod(src, at, all = null) {
   const re = /\b([A-Za-z_$][A-Za-z0-9_$]*)\s*\(([^()]*)\)\s*(?:throws\s[^{;]*)?\{/g;
   let last = null;
   let first = null;
@@ -1098,18 +1163,26 @@ function enclosingMethod(src, at) {
     if (body === null || open + 1 + body.length < at) continue;
     if (!first) first = m;
     last = m;
+    if (all) all.push({ params: paramNames(m[2]) });
   }
   if (!last) return null;
   const consumerParams = [];
-  const params = [];
+  const params = paramNames(last[2]);
   for (const p of splitArgs(last[2])) {
-    const pn = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
-    if (pn) params.push(pn[1]);
     if (!/\bConsumer\s*</.test(p)) continue;
     const name = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
     if (name) consumerParams.push(name[1]);
   }
   return { name: last[1], index: last.index, outerIndex: first.index, consumerParams, params };
+}
+
+function paramNames(list) {
+  const out = [];
+  for (const p of splitArgs(list)) {
+    const pn = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
+    if (pn) out.push(pn[1]);
+  }
+  return out;
 }
 
 // ---------------------------------------------------------------------------
