@@ -902,6 +902,21 @@ impl Engine {
         index: usize,
         reapply_inputs: bool,
     ) -> (Vec<Event>, Vec<Step>) {
+        // A resumed child activation is an element activation like any other
+        // and is charged to the per-drain budget (#2301 review), so a redrive
+        // can never bypass it. A refused resume re-parks with the same redrive
+        // phase it was resumed from.
+        if self.charge_activation(instance_key) == super::step_budget::Admission::Park {
+            let mut incident = self.step_budget_incident(instance_key, child_key, element_id);
+            if let Event::IncidentRaised { redrive, .. } = &mut incident {
+                *redrive = Some(if reapply_inputs {
+                    state::IoMappingRedrive::MiChildActivation { body_key, index }
+                } else {
+                    state::IoMappingRedrive::MiChildBehaviour { body_key, index }
+                });
+            }
+            return (vec![incident], Vec::new());
+        }
         let mut child_vars = (*self.variables_for_element(instance_key, child_key)).clone();
         let mut events = Vec::new();
         // A call-activity child's inputs are owned by its spawn
