@@ -1,0 +1,264 @@
+//! Process-level regressions for the intra-cluster `/cluster` channel wiring
+//! (#2302, ADR 0039). The planner (`falcon::plan_cluster_channel`) is unit
+//! tested; these boot the real binary so they also catch a wiring defect in
+//! `main` (an unconditional `/cluster` mount, a dropped secret, a router placed
+//! on the wrong listener):
+//!
+//! * a multi-node topology with an unset or empty secret exits with code 2;
+//! * a single-node gateway never upgrades `/cluster`;
+//! * a multi-node gateway rejects a missing or wrong secret with `401` on
+//!   whichever listener carries `/cluster` (public, or internal), and the
+//!   public listener does not serve `/cluster` when an internal one is set.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration-test target: unwrap/expect are acceptable in test setup/assertions; \
+clippy.toml allow-unwrap-in-tests does not cover non-#[test] helper fns in tests/*.rs"
+)]
+
+mod common;
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use common::server_command;
+
+const SECRET: &str = "e2e-cluster-secret";
+
+struct ScratchDir {
+    path: PathBuf,
+}
+
+impl ScratchDir {
+    fn new() -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "nanobpmn-cluster-channel-e2e-{}-{nanos}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn reserve_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// A booted gateway child, killed (with its process group) and reaped on drop.
+struct Gateway {
+    child: Child,
+}
+
+impl Drop for Gateway {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        {
+            let _ = std::process::Command::new("kill")
+                .args(["-KILL", &format!("-{}", self.child.id())])
+                .status();
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn base_command(scratch: &ScratchDir, port: u16, env: &[(&str, &str)]) -> std::process::Command {
+    let mut cmd = server_command();
+    // Readiness is probed over HTTP; the stdout pipe is not drained.
+    cmd.stdout(Stdio::null())
+        .env("NANOBPMN_DATA_DIR", &scratch.path)
+        .env("PORT", port.to_string())
+        .env_remove("NANOBPMN_NODES")
+        .env_remove("NANOBPMN_NODE_ID")
+        .env_remove("NANOBPMN_CLUSTER_SECRET")
+        .env_remove("NANOBPMN_INTERNAL_ADDR");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd
+}
+
+/// Raw HTTP/1.1 request; returns the status code, or `None` on a connection error.
+fn status_of(port: u16, request: &str) -> Option<u16> {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream.write_all(request.as_bytes()).ok()?;
+    let mut buf = [0u8; 64];
+    let n = stream.read(&mut buf).ok()?;
+    String::from_utf8_lossy(&buf[..n])
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+}
+
+fn wait_ready(port: u16) {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let probe = "GET /v2/topology HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n";
+    while Instant::now() < deadline {
+        if status_of(port, probe) == Some(200) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("gateway on port {port} never became ready");
+}
+
+/// A WebSocket upgrade of `/cluster`, optionally presenting a secret.
+fn cluster_upgrade(port: u16, secret: Option<&str>) -> Option<u16> {
+    let secret_header = secret
+        .map(|s| format!("x-nano-cluster-secret: {s}\r\n"))
+        .unwrap_or_default();
+    status_of(
+        port,
+        &format!(
+            "GET /cluster HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{secret_header}\r\n"
+        ),
+    )
+}
+
+fn boot(scratch: &ScratchDir, port: u16, env: &[(&str, &str)]) -> Gateway {
+    let child = base_command(scratch, port, env)
+        .spawn()
+        .expect("spawn server binary");
+    let gw = Gateway { child };
+    wait_ready(port);
+    gw
+}
+
+fn exit_code_within(mut child: Child, timeout: Duration) -> Option<i32> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status.code();
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    drop(Gateway { child });
+    panic!("gateway did not exit within {timeout:?}");
+}
+
+fn two_node_env(port: u16) -> String {
+    format!(
+        "http://127.0.0.1:{port},http://127.0.0.1:{}",
+        reserve_port()
+    )
+}
+
+#[test]
+fn multi_node_without_secret_refuses_to_start() {
+    for secret in [None, Some("")] {
+        let scratch = ScratchDir::new();
+        let port = reserve_port();
+        let nodes = two_node_env(port);
+        let mut cmd = base_command(
+            &scratch,
+            port,
+            &[("NANOBPMN_NODES", &nodes), ("NANOBPMN_NODE_ID", "0")],
+        );
+        if let Some(s) = secret {
+            cmd.env("NANOBPMN_CLUSTER_SECRET", s);
+        }
+        let child = cmd.spawn().expect("spawn server binary");
+        assert_eq!(
+            exit_code_within(child, Duration::from_secs(30)),
+            Some(2),
+            "multi-node boot with secret {secret:?} must exit 2"
+        );
+    }
+}
+
+#[test]
+fn single_node_never_upgrades_cluster_channel() {
+    let scratch = ScratchDir::new();
+    let port = reserve_port();
+    let _gw = boot(&scratch, port, &[("NANOBPMN_CLUSTER_SECRET", SECRET)]);
+    for secret in [None, Some(SECRET)] {
+        let status = cluster_upgrade(port, secret).expect("request /cluster");
+        assert_ne!(
+            status, 101,
+            "single node upgraded /cluster (secret {secret:?})"
+        );
+    }
+}
+
+#[test]
+fn public_listener_rejects_missing_or_wrong_secret() {
+    let scratch = ScratchDir::new();
+    let port = reserve_port();
+    let nodes = two_node_env(port);
+    let _gw = boot(
+        &scratch,
+        port,
+        &[
+            ("NANOBPMN_NODES", &nodes),
+            ("NANOBPMN_NODE_ID", "0"),
+            ("NANOBPMN_CLUSTER_SECRET", SECRET),
+        ],
+    );
+    assert_eq!(cluster_upgrade(port, None), Some(401));
+    assert_eq!(cluster_upgrade(port, Some("wrong")), Some(401));
+}
+
+#[test]
+fn internal_listener_rejects_missing_or_wrong_secret_and_public_omits_cluster() {
+    let scratch = ScratchDir::new();
+    let port = reserve_port();
+    let internal = reserve_port();
+    let nodes = two_node_env(port);
+    let internal_addr = format!("127.0.0.1:{internal}");
+    let _gw = boot(
+        &scratch,
+        port,
+        &[
+            ("NANOBPMN_NODES", &nodes),
+            ("NANOBPMN_NODE_ID", "0"),
+            ("NANOBPMN_CLUSTER_SECRET", SECRET),
+            ("NANOBPMN_INTERNAL_ADDR", &internal_addr),
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut internal_status = None;
+    while Instant::now() < deadline {
+        internal_status = cluster_upgrade(internal, None);
+        if internal_status.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(internal_status, Some(401));
+    assert_eq!(cluster_upgrade(internal, Some("wrong")), Some(401));
+    let public = cluster_upgrade(port, Some(SECRET)).expect("request public /cluster");
+    assert_ne!(
+        public, 101,
+        "public listener served /cluster despite an internal listener"
+    );
+    assert_ne!(
+        public, 401,
+        "public listener still mounts the cluster router"
+    );
+}
