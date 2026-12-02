@@ -44,6 +44,10 @@ pub struct DirArchive {
     /// A failed append whose rollback also failed left an uncertain tail in
     /// the manifest: repair it before any later append may be acknowledged.
     manifest_tainted: bool,
+    /// A directory entry was created but its directory fsync has not yet
+    /// succeeded. Kept across failed appends so a retry (which sees the file
+    /// already present) still syncs the directory before acknowledging.
+    dir_sync_pending: bool,
     io: IoHooks,
 }
 
@@ -53,6 +57,7 @@ pub struct DirArchive {
 struct IoHooks {
     write: fn(&mut File, &[u8]) -> io::Result<()>,
     truncate: fn(&File, u64) -> io::Result<()>,
+    sync_dir: fn(&Path) -> io::Result<()>,
 }
 
 impl Default for IoHooks {
@@ -60,6 +65,7 @@ impl Default for IoHooks {
         Self {
             write: write_and_sync,
             truncate: truncate_and_sync,
+            sync_dir,
         }
     }
 }
@@ -77,6 +83,7 @@ impl DirArchive {
             max_segment_bytes: max_segment_bytes.max(1),
             current: None,
             manifest_tainted: false,
+            dir_sync_pending: false,
             io: IoHooks::default(),
         })
     }
@@ -115,8 +122,11 @@ impl DirArchive {
             ),
         };
         if cur_day != day {
+            // Re-derive from disk on every day change: the clock may have
+            // moved back to a day that already has segments, one of which can
+            // carry a torn tail. Never reopen one; start after the highest.
+            seq = self.last_seq(&day).map_or(0, |s| s.saturating_add(1));
             cur_day = day;
-            seq = 0;
         }
         loop {
             let path = self.segment_path(&cur_day, seq);
@@ -158,7 +168,9 @@ impl DirArchive {
             self.manifest_tainted = false;
         }
         let path = self.segment_for(now_ms);
-        let created = !path.exists();
+        if !path.exists() {
+            self.dir_sync_pending = true;
+        }
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         let (mut min_key, mut max_key) = (u64::MAX, 0u64);
         for line in lines {
@@ -180,9 +192,7 @@ impl DirArchive {
             self.current = None;
         }
         res?;
-        if created {
-            sync_dir(&self.dir)?;
-        }
+        self.sync_dir_if_pending()?;
         let file_name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -196,7 +206,9 @@ impl DirArchive {
             "archivedAtMs": now_ms,
         });
         let manifest = self.manifest_path();
-        let manifest_created = !manifest.exists();
+        if !manifest.exists() {
+            self.dir_sync_pending = true;
+        }
         let mut mf = OpenOptions::new()
             .create(true)
             .append(true)
@@ -212,8 +224,17 @@ impl DirArchive {
             self.manifest_tainted = true;
         }
         res?;
-        if manifest_created {
-            sync_dir(&self.dir)?;
+        self.sync_dir_if_pending()?;
+        Ok(())
+    }
+
+    /// Fsyncs the archive directory if any created entry is not yet durable.
+    /// The flag clears only on success, so a failed sync is retried by the
+    /// next append before it can be acknowledged.
+    fn sync_dir_if_pending(&mut self) -> io::Result<()> {
+        if self.dir_sync_pending {
+            (self.io.sync_dir)(&self.dir)?;
+            self.dir_sync_pending = false;
         }
         Ok(())
     }
@@ -407,7 +428,7 @@ mod tests {
             let mut a = DirArchive::open(&dir, 0, 1).unwrap();
             a.append(&line, t).unwrap();
             a.append(&line, t).unwrap();
-            // Next UTC day starts again at sequence 0.
+            // Next UTC day starts at sequence 0 (no segments for it yet).
             a.append(&line, t + 86_400_000).unwrap();
         }
         assert!(dir.join("history-p0-20261121-0000.ndjson.gz").exists());
@@ -518,6 +539,7 @@ mod tests {
         a.io = IoHooks {
             write: torn_write,
             truncate: failing_truncate,
+            ..IoHooks::default()
         };
         assert!(a.append(&[r#"{"instanceKey":2}"#.to_string()], t).is_err());
         a.io = IoHooks::default();
@@ -545,6 +567,7 @@ mod tests {
         a.io = IoHooks {
             write: seg_ok_manifest_torn,
             truncate: failing_truncate,
+            ..IoHooks::default()
         };
         assert!(a.append(&[r#"{"instanceKey":2}"#.to_string()], t).is_err());
         assert!(a.manifest_tainted);
@@ -552,6 +575,57 @@ mod tests {
         a.append(&[r#"{"instanceKey":2}"#.to_string()], t).unwrap();
         assert!(!a.manifest_tainted);
         assert_eq!(assert_all_decodable(&dir), vec![1, 2]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn revisiting_a_day_after_clock_rollback_never_reopens_a_torn_segment() {
+        let dir = tmp("clock-back");
+        let t = 1_795_262_400_000;
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
+        // Day 0's segment gets a torn tail, then the writer moves to day 1.
+        let seg0 = dir.join("history-p0-20261121-0000.ndjson.gz");
+        let mut f = OpenOptions::new().append(true).open(&seg0).unwrap();
+        f.write_all(&[0x1f, 0x8b, 0x08, 0x00]).unwrap();
+        drop(f);
+        a.append(&[r#"{"instanceKey":2}"#.to_string()], t + 86_400_000)
+            .unwrap();
+        // The clock steps back to day 0: the batch must go to a fresh segment.
+        a.append(&[r#"{"instanceKey":3}"#.to_string()], t).unwrap();
+        let seg1 = dir.join("history-p0-20261121-0001.ndjson.gz");
+        assert_eq!(gunzip_all(&seg1).trim(), r#"{"instanceKey":3}"#);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_dir_sync_is_retried_before_the_next_ack() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static SYNCS: AtomicUsize = AtomicUsize::new(0);
+        fn failing_sync(_: &Path) -> io::Result<()> {
+            Err(io::Error::other("injected dir fsync failure"))
+        }
+        fn counting_sync(d: &Path) -> io::Result<()> {
+            SYNCS.fetch_add(1, Ordering::SeqCst);
+            sync_dir(d)
+        }
+        let dir = tmp("dir-sync");
+        let t = 1_795_262_400_000;
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        a.io = IoHooks {
+            sync_dir: failing_sync,
+            ..IoHooks::default()
+        };
+        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()], t).is_err());
+        assert!(a.dir_sync_pending);
+        // The retry sees the segment already present, yet must still sync.
+        a.io = IoHooks {
+            sync_dir: counting_sync,
+            ..IoHooks::default()
+        };
+        a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
+        assert!(SYNCS.load(Ordering::SeqCst) >= 1);
+        assert!(!a.dir_sync_pending);
         std::fs::remove_dir_all(&dir).ok();
     }
 
