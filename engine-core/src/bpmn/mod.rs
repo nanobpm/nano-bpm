@@ -298,6 +298,27 @@ pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
             ),
         });
     }
+    // A literal repeating zero-period `timeCycle` would re-fire in a tight
+    // loop (#2301): refuse it at deploy, naming the element.
+    for (_, def) in &parsed {
+        for (element_id, element) in &def.elements {
+            if let Some(crate::model::TimerDef {
+                kind: crate::model::TimerDefKind::Cycle,
+                expr,
+            }) = &element.timer
+            {
+                if crate::engine::timer_cycle::TimerCycle::is_repeating_zero_period_literal(expr) {
+                    return Err(ParseError::InvalidProcess {
+                        process_id: def.id.clone(),
+                        reason: format!(
+                            "element '{element_id}' has the timeCycle '{expr}', a repeating \
+                             zero-length interval; use a positive period"
+                        ),
+                    });
+                }
+            }
+        }
+    }
     parsed
         .into_iter()
         .map(|(capture, def)| {

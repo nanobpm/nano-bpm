@@ -3937,6 +3937,31 @@ fn should_parse_a_non_interrupting_cycle_timer_boundary_event() {
     );
 }
 
+/// #2301: a repeating zero-period cycle would re-fire in a tight loop, so a
+/// literal one fails deploy instead of running.
+#[test]
+fn should_reject_a_repeating_zero_period_cycle_at_deploy() {
+    let xml = r#"
+          <bpmn:definitions
+              xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+            <bpmn:process id="p">
+              <bpmn:startEvent id="s" />
+              <bpmn:serviceTask id="charge" />
+              <bpmn:endEvent id="done" />
+              <bpmn:boundaryEvent id="tick" attachedToRef="charge" cancelActivity="false">
+                <bpmn:timerEventDefinition>
+                  <bpmn:timeCycle>R/PT0S</bpmn:timeCycle>
+                </bpmn:timerEventDefinition>
+              </bpmn:boundaryEvent>
+              <bpmn:endEvent id="ticked" />
+              <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="charge" />
+              <bpmn:sequenceFlow id="f1" sourceRef="charge" targetRef="done" />
+              <bpmn:sequenceFlow id="f2" sourceRef="tick" targetRef="ticked" />
+            </bpmn:process>
+          </bpmn:definitions>"#;
+    assert!(parse_bpmn(xml).is_err());
+}
+
 #[test]
 fn should_reject_a_message_event_referencing_an_unknown_message() {
     // given
