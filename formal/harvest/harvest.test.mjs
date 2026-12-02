@@ -1439,6 +1439,28 @@ test('a field Consumer capturing an unshadowed field still resolves (#2305 revie
   assert.doesNotMatch(c.reason ?? '', /consumer-capture-mismatch/);
 });
 
+test('a local Consumer capturing a field later shadowed at the chain site is diagnosed (#2305 review)', () => {
+  const [c] = parseFile(`class T {
+      static final Consumer<MultiInstanceLoopCharacteristicsBuilder> BASE = m -> m.parallel();
+      void t() {
+        final Consumer<MultiInstanceLoopCharacteristicsBuilder> APPLY = m -> { m.zeebeInputCollectionExpression("=[1]"); BASE.accept(m); };
+        { final Consumer<MultiInstanceLoopCharacteristicsBuilder> BASE = m -> m.sequential();
+          Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(APPLY)).endEvent().done(); }
+      }
+    }`);
+  assert.equal(c.reason, 'consumer-capture-mismatch: APPLY captures BASE');
+});
+
+test('a same-named Consumer local in an unrelated method does not taint a non-Consumer capture (#2305 review)', () => {
+  const [c] = parseFile(`class T {
+      static final String INPUT = "items";
+      static final Consumer<MultiInstanceLoopCharacteristicsBuilder> APPLY = m -> m.zeebeInputCollectionExpression(INPUT);
+      void other() { final Consumer<MultiInstanceLoopCharacteristicsBuilder> INPUT = m -> m.sequential(); }
+      void t() { Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(APPLY)).endEvent().done(); }
+    }`);
+  assert.doesNotMatch(c.reason ?? '', /consumer-capture-mismatch/);
+});
+
 test('a lambda parameter shadowing the parameterised field is not an indirect read (#2305 review)', () => {
   const chains = parseFile(`class T { ${MI_PARAMS}
       static final Consumer<MultiInstanceLoopCharacteristicsBuilder> FIXED = miBuilder -> miBuilder.sequential();

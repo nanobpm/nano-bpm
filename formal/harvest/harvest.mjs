@@ -450,52 +450,63 @@ export function visibleConsumers(src, decls, at, paramFields = []) {
     if (!byName.has(d.name)) byName.set(d.name, []);
     byName.get(d.name).push(d);
   }
-  const consumers = {};
-  const ambiguous = {};
-  const chosenDecl = new Map();
-  const chainOwner = enclosingMethod(src, at);
-  for (const [name, ds] of byName) {
-    const locals = [];
-    const fields = [];
-    for (const d of ds) {
-      const owner = enclosingMethod(src, d.at);
-      if (owner === null) fields.push(d);
-      else if (d.at < at && chainOwner !== null && chainOwner.outerIndex === owner.outerIndex &&
-        scopeOpen(code, d.end, at, false)) locals.push(d);
+  // Bind every Consumer name as seen from source position `pos`: a
+  // `Map name -> decl` plus `ambiguous[name]` diagnostics. A position outside
+  // any method (a field initialiser) sees only class-level declarations.
+  const bindAt = (pos) => {
+    const chosen = new Map();
+    const amb = {};
+    const posOwner = enclosingMethod(src, pos);
+    for (const [name, ds] of byName) {
+      const locals = [];
+      const fields = [];
+      for (const d of ds) {
+        const owner = enclosingMethod(src, d.at);
+        if (owner === null) fields.push(d);
+        else if (d.at < pos && posOwner !== null && posOwner.outerIndex === owner.outerIndex &&
+          scopeOpen(code, d.end, pos, false)) locals.push(d);
+      }
+      if (locals.length === 1) chosen.set(name, locals[0]);
+      else if (locals.length > 1) {
+        amb[name] = `ambiguous-consumer-owner: ${name} (${locals.length} locals in scope)`;
+      } else if (fields.length === 0) continue;
+      else if (posOwner !== null && !resolvesToField(code, pos, name)) continue; // shadowed by a parameter/local
+      else if (fields.length > 1) {
+        amb[name] = `ambiguous-consumer-owner: ${name} (${fields.length} class-level declarations)`;
+      } else chosen.set(name, fields[0]);
     }
-    let chosen;
-    if (locals.length === 1) chosen = locals[0];
-    else if (locals.length > 1) {
-      ambiguous[name] = `ambiguous-consumer-owner: ${name} (${locals.length} locals in scope)`;
-      continue;
-    } else if (fields.length === 0) continue;
-    else if (!resolvesToField(code, at, name)) continue; // shadowed: a parameter/local of the chain's method
-    else if (fields.length > 1) {
-      ambiguous[name] = `ambiguous-consumer-owner: ${name} (${fields.length} class-level declarations)`;
-      continue;
-    } else chosen = fields[0];
-    const masked = maskLiterals(chosen.expr);
+    return { chosen, amb };
+  };
+  const chain = bindAt(at);
+  const consumers = {};
+  const ambiguous = { ...chain.amb };
+  const chosenDecl = new Map();
+  for (const [name, d] of chain.chosen) {
+    const masked = maskLiterals(d.expr);
     const indirect = paramFields.find((f) => freeRefs(masked, f));
     if (indirect !== undefined) {
       ambiguous[name] = `indirect-parameterised-consumer: ${name} reads ${indirect}`;
       continue;
     }
-    consumers[name] = chosen.expr;
-    chosenDecl.set(name, chosen);
+    consumers[name] = d.expr;
+    chosenDecl.set(name, d);
   }
-  // A class-level Consumer's captured Consumer names resolve at its
-  // declaration (class scope), but the chain substitutes them from the
-  // chain's bindings. When those differ (a chain-method local shadows the
-  // captured field, or its owner is ambiguous), diagnose rather than rebind
-  // the capture to the wrong declaration (#2305 review).
+  // A Consumer's captured names resolve at its DECLARATION site (Java's
+  // lexical scoping), but the chain substitutes them from the CHAIN site's
+  // bindings. Compare the two for every chosen Consumer, field or local,
+  // and diagnose any difference rather than rebind the capture (#2305
+  // review). A captured name bound to no Consumer at either site (e.g. a
+  // String constant, with a same-named Consumer local only in an unrelated
+  // method) is not a Consumer capture and is left alone.
   for (const [name, d] of chosenDecl) {
-    if (enclosingMethod(src, d.at) !== null) continue;
     const masked = maskLiterals(d.expr);
-    for (const [other, ods] of byName) {
+    const declSite = bindAt(d.at);
+    for (const other of byName.keys()) {
       if (other === name || !freeRefs(masked, other)) continue;
-      const fieldDecls = ods.filter((o) => enclosingMethod(src, o.at) === null);
-      const atChain = chosenDecl.get(other);
-      if (fieldDecls.length !== 1 || atChain !== fieldDecls[0]) {
+      const atDecl = declSite.chosen.get(other) ?? (other in declSite.amb ? 'ambiguous' : undefined);
+      const atChain = chain.chosen.get(other) ?? (other in chain.amb ? 'ambiguous' : undefined);
+      if (atDecl === undefined && atChain === undefined) continue;
+      if (atDecl !== atChain || atDecl === 'ambiguous') {
         delete consumers[name];
         ambiguous[name] = `consumer-capture-mismatch: ${name} captures ${other}`;
         break;
