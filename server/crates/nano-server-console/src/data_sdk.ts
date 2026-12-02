@@ -332,7 +332,22 @@ import { DatabaseSync } from "node:sqlite";
 /// another database file (`ATTACH`, which also backs `VACUUM INTO`), `DETACH`,
 /// and loading native code (`load_extension`). Used as a lexical guard only on
 /// Node builds whose `node:sqlite` lacks `setAuthorizer` (< 24.10).
-const FORBIDDEN_SQL = /\b(attach|detach|load_extension)\b|\bvacuum\b[\s\S]*\binto\b/i;
+///
+/// Matched by *position*, not by word: `ATTACH`, `DETACH` and `VACUUM … INTO`
+/// only as the leading keyword of a statement (start of text or after `;`,
+/// optionally behind `EXPLAIN [QUERY PLAN]`), and `load_extension` only as a
+/// call. So columns and tables named `attach`, `detach`, `vacuum` or
+/// `load_extension` stay usable, exactly as they are under the authorizer.
+const STMT_START = String.raw`(?:^|;)\s*(?:explain\s+(?:query\s+plan\s+)?)?`;
+const FORBIDDEN_SQL = new RegExp(
+  String.raw`${STMT_START}(?:attach|detach)\b|${STMT_START}vacuum\b[^;]*\binto\b|\bload_extension\s*\(`,
+  "i",
+);
+
+/// Whether the lexical fallback guard refuses `sql` (exported for tests).
+export function sqlIsForbidden(sql: string): boolean {
+  return FORBIDDEN_SQL.test(sqlCodeOnly(sql));
+}
 
 /// The executable part of `sql`: string literals, quoted identifiers and
 /// comments blanked out (replaced by a space), so the lexical fallback guard
@@ -415,7 +430,7 @@ function lockDown(db: DatabaseSync): (sql: string) => void {
     return () => {};
   }
   return (sql: string) => {
-    if (FORBIDDEN_SQL.test(sqlCodeOnly(sql))) {
+    if (sqlIsForbidden(sql)) {
       throw new Error("not authorized: ATTACH, DETACH, VACUUM INTO and load_extension are disabled");
     }
   };

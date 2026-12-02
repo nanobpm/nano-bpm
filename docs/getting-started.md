@@ -65,6 +65,10 @@ This starts a single-node cluster on port `8080`. Open the web console at
 > must then send `Authorization: Bearer <token>`, except `/health` and the
 > webhook ingresses (they carry their own secret). Cluster members share the
 > token and send it to each other.
+> A loopback request is only exempt when its `Host` names loopback
+> (`localhost`, `127.0.0.1`, `[::1]`), which stops DNS-rebinding pages; list
+> any other local host name you use in `NANOBPM_ALLOWED_HOSTS`
+> (comma-separated, e.g. `nano.internal`).
 
 ### 3. Install the Nano Workforce extension
 

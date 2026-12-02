@@ -452,6 +452,11 @@ pub async fn run(peers: Vec<String>) {
             cluster_secret: None,
             exempt: crate::local_operator::is_webhook_ingress_path,
             allowed_origins: Vec::new(),
+            allowed_hosts: nano_server_net::remote_auth::parse_allowed_hosts(
+                std::env::var(nano_server_net::remote_auth::ALLOWED_HOSTS_ENV)
+                    .ok()
+                    .as_deref(),
+            ),
         },
     );
     let addr = std::net::SocketAddr::new(listen_ip, port);

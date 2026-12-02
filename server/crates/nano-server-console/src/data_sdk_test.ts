@@ -23,6 +23,7 @@ import {
   resolveSource,
   SQLITE_BUSY_TIMEOUT_MS,
   sqlCodeOnly,
+  sqlIsForbidden,
   sqlitePath,
 } from "./data_sdk.ts";
 
@@ -210,7 +211,6 @@ test("previous-release project database migrates unchanged through data-cli (bot
 // Issue #2299: the lexical fallback guard (Node without setAuthorizer) must
 // ignore keywords inside literals and comments, but still see real ones.
 test("sqlCodeOnly blanks literals and comments only", () => {
-  const forbidden = /\b(attach|detach|load_extension)\b|\bvacuum\b[\s\S]*\binto\b/i;
   for (const ok of [
     "SELECT 'attach' AS message",
     "SELECT 1 /* detach */",
@@ -218,17 +218,72 @@ test("sqlCodeOnly blanks literals and comments only", () => {
     `SELECT "attach" FROM t`,
     "SELECT 'it''s attach'",
     "INSERT INTO t VALUES ('load_extension')",
+    // Identifiers that merely share a forbidden keyword's spelling (#2299 review).
+    "CREATE TABLE events (attach TEXT, detach INTEGER)",
+    "SELECT attach, detach FROM events",
+    "INSERT INTO events (attach, detach) VALUES ('a', 1)",
+    "UPDATE events SET detach = 0 WHERE attach IS NOT NULL",
+    "SELECT vacuum FROM t; INSERT INTO t VALUES (1)",
+    "SELECT load_extension FROM t",
   ]) {
-    assertEquals(forbidden.test(sqlCodeOnly(ok)), false, ok);
+    assertEquals(sqlIsForbidden(ok), false, ok);
   }
   for (const bad of [
     "ATTACH DATABASE 'x.db' AS x",
+    "  attach 'x.db' as x",
     "/* c */ DETACH x",
     "SELECT 'a'; attach 'b' as c",
+    "SELECT 1;DETACH DATABASE x",
+    "EXPLAIN ATTACH 'x.db' AS x",
+    "explain query plan detach x",
     "VACUUM INTO 'x.db'",
+    "vacuum main into 'x.db'",
     "SELECT load_extension('x')",
+    "SELECT LOAD_EXTENSION ('x')",
   ]) {
-    assertEquals(forbidden.test(sqlCodeOnly(bad)), true, bad);
+    assertEquals(sqlIsForbidden(bad), true, bad);
+  }
+});
+
+// Issue #2299 review: on the fallback path, valid identifiers named like the
+// forbidden keywords must work end to end, while the statements stay denied.
+test("lexical fallback guard accepts attach/detach identifiers end to end", async () => {
+  const { execFileSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const sdk = fileURLToPath(new URL("./data_sdk.ts", import.meta.url));
+  const noAuthorizer = "data:text/javascript," + encodeURIComponent(
+    'import { DatabaseSync } from "node:sqlite"; delete DatabaseSync.prototype.setAuthorizer;',
+  );
+  for (const extraArgs of [[], ["--import", noAuthorizer]]) {
+    const root = await makeTempDir();
+    try {
+      await writeTextFile(
+        `${root}/nano.app.json`,
+        JSON.stringify({ data: { default: "app", sources: { app: { driver: "sqlite", url: "file:./app.db" } } } }),
+      );
+      const script = `
+        const { openDataSource } = await import(${JSON.stringify(sdk)});
+        const ds = await openDataSource("app", { cwd: ${JSON.stringify(root)} });
+        await ds.exec("CREATE TABLE events (attach TEXT, detach INTEGER)");
+        await ds.exec("INSERT INTO events (attach, detach) VALUES (?, ?)", ["a", 1]);
+        const rows = await ds.query("SELECT attach, detach FROM events");
+        let denied = false;
+        try { await ds.exec("ATTACH DATABASE 'x.db' AS x"); } catch { denied = true; }
+        await ds.close();
+        console.log(JSON.stringify({ rows, denied }));
+      `;
+      const out = execFileSync(
+        process.execPath,
+        ["--experimental-strip-types", "--no-warnings", ...extraArgs, "--input-type=module", "-e", script],
+        { cwd: root, encoding: "utf8" },
+      );
+      const res = JSON.parse(out.trim().split("\n").pop() ?? "{}");
+      const label = extraArgs.length ? "lexical guard" : "authorizer";
+      assertEquals(res.rows, [{ attach: "a", detach: 1 }], label);
+      assertEquals(res.denied, true, label);
+    } finally {
+      await remove(root);
+    }
   }
 });
 

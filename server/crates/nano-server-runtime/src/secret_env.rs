@@ -18,8 +18,21 @@ pub const REDACTED: &str = "***";
 
 /// The job secret store's prefix, given the value of
 /// [`SECRET_ENV_PREFIX_ENV`] (unset → [`DEFAULT_SECRET_ENV_PREFIX`]).
-pub fn secret_env_prefix(env: Option<&str>) -> String {
-    env.unwrap_or(DEFAULT_SECRET_ENV_PREFIX).to_string()
+///
+/// An empty (or all-whitespace) prefix is refused: it would let a secret
+/// reference read *any* process env var (cloud credentials, the API token),
+/// and would make every env var count as "inside the store". Callers fail
+/// closed on the error.
+pub fn secret_env_prefix(env: Option<&str>) -> Result<String, String> {
+    match env {
+        None => Ok(DEFAULT_SECRET_ENV_PREFIX.to_string()),
+        Some(p) if p.trim().is_empty() => Err(format!(
+            "{SECRET_ENV_PREFIX_ENV} is set but empty: an empty prefix would expose every \
+             environment variable as a job secret; unset it or use a prefix such as \
+             {DEFAULT_SECRET_ENV_PREFIX}"
+        )),
+        Some(p) => Ok(p.to_string()),
+    }
 }
 
 /// Name fragments that mark an env var (or URL query key) as a credential.
@@ -50,20 +63,51 @@ pub fn name_looks_secret(name: &str) -> bool {
 /// name inside the job secret store (`secret_prefix`, which an operator can
 /// move to a neutral prefix such as `NANOBPMN_APP_`).
 pub fn env_name_is_secret(name: &str, secret_prefix: &str) -> bool {
-    name_looks_secret(name) || (!secret_prefix.is_empty() && name.starts_with(secret_prefix))
+    // An empty prefix (refused by `secret_env_prefix`, but defended here too)
+    // makes the store read the whole environment, so every name is secret.
+    name_looks_secret(name) || name.starts_with(secret_prefix)
 }
 
 /// Redacts credentials embedded in a configuration value: the userinfo of
 /// every URL (`scheme://user:pass@host` → `scheme://***@host`) and the value
 /// of every credential-looking query parameter (`?token=x` → `?token=***`).
-/// Handles comma-separated lists (e.g. `NANOBPMN_NODES`). Values without a
-/// URL are returned unchanged.
+/// Handles comma-separated URL lists (e.g. `NANOBPMN_NODES`). Values without
+/// a URL are returned unchanged.
+///
+/// A list item starts only at a comma followed by `scheme://`: a comma inside
+/// a password (`user:pa,ss@host`) or a query value (`?token=a,b`) is part of
+/// the secret, and splitting there would leave half of it unredacted.
 pub fn redact_value(value: &str) -> String {
-    value
-        .split(',')
+    list_items(value)
+        .into_iter()
         .map(redact_one)
         .collect::<Vec<_>>()
         .join(",")
+}
+
+/// Splits `value` at each comma that is directly followed by `scheme://`.
+fn list_items(value: &str) -> Vec<&str> {
+    let mut items = Vec::new();
+    let mut start = 0;
+    for (i, c) in value.char_indices() {
+        if c == ',' && i > start && starts_with_scheme(&value[i + 1..]) {
+            items.push(&value[start..i]);
+            start = i + 1;
+        }
+    }
+    items.push(&value[start..]);
+    items
+}
+
+/// Whether `s` begins with an RFC 3986 `scheme://`.
+fn starts_with_scheme(s: &str) -> bool {
+    let Some(end) = s.find("://") else {
+        return false;
+    };
+    let scheme = &s[..end];
+    let mut chars = scheme.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 fn redact_one(item: &str) -> String {
@@ -131,8 +175,21 @@ mod tests {
         ));
         assert!(env_name_is_secret("NANOBPMN_APP_DB", "NANOBPMN_APP_"));
         assert!(!env_name_is_secret("NANOBPMN_NODE_BIN", "NANOBPMN_APP_"));
-        assert_eq!(secret_env_prefix(None), DEFAULT_SECRET_ENV_PREFIX);
-        assert_eq!(secret_env_prefix(Some("X_")), "X_");
+        // An empty prefix reads the whole environment: everything is secret.
+        assert!(env_name_is_secret("NANOBPMN_APP_DB", ""));
+        assert!(env_name_is_secret("NANOBPMN_NODE_BIN", ""));
+        assert_eq!(
+            secret_env_prefix(None).as_deref(),
+            Ok(DEFAULT_SECRET_ENV_PREFIX)
+        );
+        assert_eq!(secret_env_prefix(Some("X_")).as_deref(), Ok("X_"));
+    }
+
+    #[test]
+    fn empty_secret_prefix_is_refused() {
+        for p in ["", " ", "\t"] {
+            assert!(secret_env_prefix(Some(p)).is_err(), "{p:?}");
+        }
     }
 
     #[test]
@@ -153,11 +210,29 @@ mod tests {
             ("file:/var/lib/read.db", "file:/var/lib/read.db"),
             ("/var/lib/read.db", "/var/lib/read.db"),
             ("latency", "latency"),
+            // A comma inside the secret must not split it (#2299).
+            (
+                "postgres://bob:hun,ter2@db:5432/app",
+                "postgres://***@db:5432/app",
+            ),
+            (
+                "http://n1/x?token=s3c,r3t&mode=a",
+                "http://n1/x?token=***&mode=a",
+            ),
+            (
+                "http://a:hu,nter2@n1:8080,https://b:s3,cr3t@n2:8080",
+                "http://***@n1:8080,https://***@n2:8080",
+            ),
+            ("a,b,c", "a,b,c"),
         ];
         for (input, want) in cases {
             let got = redact_value(input);
             assert_eq!(got, want, "{input}");
-            assert!(!got.contains("hunter2") && !got.contains("s3cr3t"), "{got}");
+            for leak in [
+                "hunter2", "s3cr3t", "hun", "ter2", "s3c", "r3t", "nter2", "cr3t",
+            ] {
+                assert!(!got.contains(leak), "{input} -> {got}");
+            }
         }
     }
 }

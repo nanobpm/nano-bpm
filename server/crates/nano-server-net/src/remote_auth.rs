@@ -44,14 +44,10 @@ pub const FORWARDING_HEADERS: [&str; 7] = [
 /// Whether an `authority` (`host[:port]`, bracketed IPv6 allowed) names this
 /// host's loopback (`localhost`, `127.0.0.1`, `::1`).
 pub fn authority_is_loopback(authority: &str) -> bool {
-    let host_name = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else if authority.matches(':').count() > 1 {
-        authority
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    matches!(host_name, "localhost" | "127.0.0.1" | "::1")
+    matches!(
+        authority_host(authority).as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
 }
 
 /// The startup decision: which token (if any) guards remote peers.
@@ -111,6 +107,70 @@ pub struct RemoteAuth {
     /// (cross-site WebSocket hijacking, which CORS does not stop): it gets no
     /// loopback exemption.
     pub allowed_origins: Vec<String>,
+    /// Extra `Host` names (beyond loopback) the operator serves this listener
+    /// under ([`ALLOWED_HOSTS_ENV`], lower-case, no port). A loopback request
+    /// whose `Host` is neither loopback nor listed gets no loopback exemption:
+    /// that is a DNS-rebinding page (`evil.example` re-pointed at 127.0.0.1)
+    /// reaching the gateway through the victim's browser.
+    pub allowed_hosts: Vec<String>,
+}
+
+/// Env var listing extra host names (comma-separated, e.g. `nano.internal`)
+/// that a loopback request's `Host` header may carry and still be exempt.
+pub const ALLOWED_HOSTS_ENV: &str = "NANOBPM_ALLOWED_HOSTS";
+
+/// Parses [`ALLOWED_HOSTS_ENV`]: comma-separated host names, trimmed,
+/// lower-cased, empties dropped. Unset → none (loopback names only).
+pub fn parse_allowed_hosts(env: Option<&str>) -> Vec<String> {
+    env.unwrap_or("")
+        .split(',')
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
+        .filter(|h| !h.is_empty())
+        .collect()
+}
+
+/// The host name of an `authority` (`host[:port]`, bracketed IPv6 allowed),
+/// lower-cased, without a trailing dot.
+fn authority_host(authority: &str) -> String {
+    let host_name = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else if authority.matches(':').count() > 1 {
+        authority
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    host_name.trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Whether the request's `Host` (if any) may use the loopback exemption:
+/// absent (HTTP/1.0 or a native client), a loopback name, or explicitly
+/// allowed. Anything else is a DNS-rebinding page and must authenticate.
+///
+/// HTTP/2 carries the authority in the `:authority` pseudo-header (exposed as
+/// the request URI's authority), not `Host`: `uri_authority` is checked too,
+/// so a rebinding page cannot dodge the check by speaking HTTP/2.
+fn host_permits_loopback(
+    auth: &RemoteAuth,
+    headers: &HeaderMap,
+    uri_authority: Option<&str>,
+) -> bool {
+    let permitted = |host: &str| {
+        let host = host.trim();
+        authority_is_loopback(host) || {
+            let name = authority_host(host);
+            auth.allowed_hosts.contains(&name)
+        }
+    };
+    if uri_authority.is_some_and(|a| !permitted(a)) {
+        return false;
+    }
+    let Some(host) = headers.get(header::HOST) else {
+        return true;
+    };
+    let Ok(host) = host.to_str() else {
+        return false;
+    };
+    permitted(host)
 }
 
 /// Whether the request's `Origin` (if any) may use the loopback exemption:
@@ -144,12 +204,26 @@ pub fn decide(
     path: &str,
     headers: &HeaderMap,
 ) -> Decision {
+    decide_with_authority(auth, peer, path, headers, None)
+}
+
+/// [`decide`] with the request URI's authority (HTTP/2 `:authority`, or an
+/// absolute-form HTTP/1 target), which must also name an allowed host for
+/// the loopback exemption.
+pub fn decide_with_authority(
+    auth: &RemoteAuth,
+    peer: Option<IpAddr>,
+    path: &str,
+    headers: &HeaderMap,
+    uri_authority: Option<&str>,
+) -> Decision {
     let proxied = FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h));
     // `to_canonical` folds IPv4-mapped peers (`::ffff:127.0.0.1`, as seen on a
     // dual-stack `::` listener) so they are judged like `127.0.0.1`.
     if peer.is_some_and(|ip| ip.to_canonical().is_loopback())
         && !proxied
         && origin_permits_loopback(auth, headers)
+        && host_permits_loopback(auth, headers, uri_authority)
     {
         return Decision::Allow;
     }
@@ -206,7 +280,13 @@ async fn remote_auth_guard(
         .extensions()
         .get::<ConnectInfo<PeerAddr>>()
         .map(|ConnectInfo(p)| p.0.ip());
-    match decide(&auth, peer, req.uri().path(), req.headers()) {
+    match decide_with_authority(
+        &auth,
+        peer,
+        req.uri().path(),
+        req.headers(),
+        req.uri().authority().map(|a| a.as_str()),
+    ) {
         Decision::Allow => next.run(req).await,
         Decision::Unauthorized => (
             StatusCode::UNAUTHORIZED,
@@ -258,6 +338,7 @@ mod tests {
             cluster_secret: Some(("x-nano-cluster-secret", Arc::from("cluster-s3cret"))),
             exempt: hooks_exempt,
             allowed_origins: vec!["http://ide.example:5173".to_string()],
+            allowed_hosts: vec!["nano.internal".to_string()],
         }
     }
 
@@ -505,5 +586,104 @@ mod tests {
             ("authorization", &bearer),
         ]);
         assert_eq!(decide(&a, lo, "/falcon", &h), Decision::Allow);
+    }
+
+    #[test]
+    fn dns_rebinding_host_gets_no_loopback_exemption() {
+        let a = auth(Some(TOKEN));
+        let lo: Option<IpAddr> = Some("127.0.0.1".parse().unwrap());
+        for host in [
+            "evil.example",
+            "evil.example:8080",
+            "127.0.0.1.evil.example",
+        ] {
+            assert_eq!(
+                decide(&a, lo, "/v2/topology", &headers(&[("host", host)])),
+                Decision::Unauthorized,
+                "{host}"
+            );
+        }
+        // ... but the bearer still works through any Host.
+        let bearer = format!("Bearer {TOKEN}");
+        assert_eq!(
+            decide(
+                &a,
+                lo,
+                "/v2/topology",
+                &headers(&[("host", "evil.example"), ("authorization", &bearer)])
+            ),
+            Decision::Allow
+        );
+        for host in [
+            "localhost:8080",
+            "LOCALHOST",
+            "127.0.0.1",
+            "[::1]:8080",
+            "nano.internal",
+            "Nano.Internal:8080",
+        ] {
+            assert_eq!(
+                decide(&a, lo, "/v2/topology", &headers(&[("host", host)])),
+                Decision::Allow,
+                "{host}"
+            );
+        }
+        assert_eq!(
+            decide(&a, lo, "/v2/topology", &HeaderMap::new()),
+            Decision::Allow
+        );
+        // HTTP/2: the authority arrives as `:authority` (the URI), not `Host`.
+        assert_eq!(
+            decide_with_authority(
+                &a,
+                lo,
+                "/v2/topology",
+                &HeaderMap::new(),
+                Some("evil.example:8080")
+            ),
+            Decision::Unauthorized
+        );
+        assert_eq!(
+            decide_with_authority(
+                &a,
+                lo,
+                "/v2/topology",
+                &HeaderMap::new(),
+                Some("localhost:8080")
+            ),
+            Decision::Allow
+        );
+    }
+
+    #[tokio::test]
+    async fn layer_refuses_rebound_host_without_origin() {
+        let app = apply_remote_auth(
+            axum::Router::new().route("/v2/topology", axum::routing::get(|| async { "ok" })),
+            auth(Some(TOKEN)),
+        );
+        let lo: SocketAddr = "127.0.0.1:5555".parse().unwrap();
+        for (host, want) in [
+            ("evil.example:8080", StatusCode::UNAUTHORIZED),
+            ("localhost:8080", StatusCode::OK),
+        ] {
+            let mut req = Request::get("/v2/topology")
+                .header("host", host)
+                .body(Body::empty())
+                .unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(crate::PeerAddr(lo)));
+            let res = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(res.status(), want, "{host}");
+        }
+    }
+
+    #[test]
+    fn allowed_hosts_parse() {
+        assert!(parse_allowed_hosts(None).is_empty());
+        assert!(parse_allowed_hosts(Some(" , ")).is_empty());
+        assert_eq!(
+            parse_allowed_hosts(Some(" Nano.Internal. ,box")),
+            vec!["nano.internal".to_string(), "box".to_string()]
+        );
     }
 }

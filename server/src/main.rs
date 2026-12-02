@@ -35966,6 +35966,11 @@ async fn main() {
                         CorsPolicy::Origins(list) => list,
                     }
                 },
+                allowed_hosts: nano_server_net::remote_auth::parse_allowed_hosts(
+                    std::env::var(nano_server_net::remote_auth::ALLOWED_HOSTS_ENV)
+                        .ok()
+                        .as_deref(),
+                ),
             },
         );
     }

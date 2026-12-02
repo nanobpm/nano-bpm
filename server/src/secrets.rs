@@ -31,7 +31,7 @@
 //! **Store.** The secret provider follows the ADR 0027 §5 env-pointer
 //! convention: secret `<name>` is the environment variable
 //! `<prefix><name>`, where the prefix is `NANOBPMN_SECRET_ENV_PREFIX`
-//! (default [`DEFAULT_SECRET_ENV_PREFIX`]). The store id is `default`, the same
+//! (default [`DEFAULT_SECRET_ENV_PREFIX`](nano_server_runtime::secret_env::DEFAULT_SECRET_ENV_PREFIX)). The store id is `default`, the same
 //! id `referencedSecrets` reports.
 //!
 //! **Missing secret.** Matching Zeebe's
@@ -47,11 +47,11 @@ use nanobpmn_engine_core::{SecretProvenance, Value};
 /// expression endpoint's `referencedSecrets` reports).
 pub(crate) const DEFAULT_SECRET_STORE_ID: &str = "default";
 
-/// The default prefix: secret `TOKEN` is read from `NANOBPMN_SECRET_TOKEN`. A
+/// The env var that overrides the secret env-var prefix (default
+/// `NANOBPMN_SECRET_`: secret `TOKEN` is read from `NANOBPMN_SECRET_TOKEN`). A
 /// prefix keeps a trusted reference from reading arbitrary process
-/// environment (e.g. cloud credentials) that was never meant as a secret.
-pub(crate) use nano_server_runtime::secret_env::DEFAULT_SECRET_ENV_PREFIX;
-/// The env var that overrides the secret env-var prefix.
+/// environment (e.g. cloud credentials) that was never meant as a secret, so
+/// an empty one is refused.
 pub(crate) use nano_server_runtime::secret_env::SECRET_ENV_PREFIX_ENV;
 
 /// The operator opt-in that enables activation-time secret resolution
@@ -85,7 +85,14 @@ pub(crate) fn store_from_env() -> Option<std::sync::Arc<dyn SecretStore>> {
              activated jobs, and the API is unauthenticated — any caller able to activate \
              a job can read them"
         );
-        Some(std::sync::Arc::new(EnvSecretStore::from_env()))
+        match EnvSecretStore::from_env() {
+            Ok(store) => Some(std::sync::Arc::new(store)),
+            Err(e) => {
+                // Fail closed: an empty prefix would expose every env var.
+                tracing::error!("secret resolution DISABLED: {e}");
+                None
+            }
+        }
     } else {
         tracing::info!(
             "secret resolution disabled: camunda.secrets.<name> references are left \
@@ -111,12 +118,17 @@ pub(crate) struct EnvSecretStore {
 
 impl EnvSecretStore {
     /// Builds the store from `NANOBPMN_SECRET_ENV_PREFIX` (default
-    /// [`DEFAULT_SECRET_ENV_PREFIX`]).
-    pub(crate) fn from_env() -> Self {
-        Self {
-            prefix: std::env::var(SECRET_ENV_PREFIX_ENV)
-                .unwrap_or_else(|_| DEFAULT_SECRET_ENV_PREFIX.to_string()),
-        }
+    /// [`DEFAULT_SECRET_ENV_PREFIX`](nano_server_runtime::secret_env::DEFAULT_SECRET_ENV_PREFIX)).
+    /// An empty prefix is refused (see
+    /// [`nano_server_runtime::secret_env::secret_env_prefix`]).
+    pub(crate) fn from_env() -> Result<Self, String> {
+        Self::with_prefix_env(std::env::var(SECRET_ENV_PREFIX_ENV).ok().as_deref())
+    }
+
+    fn with_prefix_env(env: Option<&str>) -> Result<Self, String> {
+        Ok(Self {
+            prefix: nano_server_runtime::secret_env::secret_env_prefix(env)?,
+        })
     }
 }
 
@@ -265,6 +277,17 @@ mod tests {
 
     fn s(v: &str) -> Value {
         Value::Str(v.to_string())
+    }
+
+    #[test]
+    fn env_store_refuses_an_empty_prefix() {
+        for p in ["", "  "] {
+            assert!(EnvSecretStore::with_prefix_env(Some(p)).is_err(), "{p:?}");
+        }
+        assert_eq!(
+            EnvSecretStore::with_prefix_env(None).map(|s| s.prefix),
+            Ok(nano_server_runtime::secret_env::DEFAULT_SECRET_ENV_PREFIX.to_string())
+        );
     }
 
     fn store() -> MapSecretStore {

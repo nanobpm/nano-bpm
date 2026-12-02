@@ -530,7 +530,10 @@ pub fn ide_env_readable(name: &str) -> bool {
     use nano_server_runtime::secret_env::{
         SECRET_ENV_PREFIX_ENV, env_name_is_secret, secret_env_prefix,
     };
-    let prefix = secret_env_prefix(std::env::var(SECRET_ENV_PREFIX_ENV).ok().as_deref());
+    // An invalid (empty) store prefix fails closed: no env var is readable.
+    let Ok(prefix) = secret_env_prefix(std::env::var(SECRET_ENV_PREFIX_ENV).ok().as_deref()) else {
+        return false;
+    };
     name.starts_with(IDE_ENV_PREFIX) && !env_name_is_secret(name, &prefix)
 }
 
