@@ -402,11 +402,15 @@ impl ColdIndex {
             // instances; a cold-spilled instance is live but not resident, so
             // page every one of them in, or a replica holding them cold would
             // accept a deletion a replica holding them resident rejects.
+            // Legacy instances (pinned to no definition, indexed under `0`)
+            // may run any version of their process id, so they are paged in
+            // too and the resident gate counts them fail-closed.
             Command::DeleteResource {
                 resource_key,
                 distributed: None,
             } => {
                 targets.extend(self.instances_of_definition(*resource_key));
+                targets.extend(self.instances_of_definition(0));
             }
             _ => {}
         }
@@ -1141,5 +1145,13 @@ mod tests {
         assert_eq!(idx.command_targets(&delete(50)), vec![810]);
         idx.remove(810);
         assert!(idx.command_targets(&delete(50)).is_empty());
+
+        // A legacy (pre-pinning, definition key 0) cold instance may run any
+        // version, so every definition deletion pages it in (fail closed).
+        let mut legacy = snapshot_with_job(830, 831, "work");
+        legacy.instance.process_definition_key = 0;
+        idx.insert(&legacy);
+        assert_eq!(idx.command_targets(&delete(60)), vec![820, 830]);
+        assert_eq!(idx.command_targets(&delete(70)), vec![830]);
     }
 }

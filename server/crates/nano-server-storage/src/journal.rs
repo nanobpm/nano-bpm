@@ -3986,10 +3986,8 @@ impl Journal {
         // Commands whose eventless success restates an earlier write: a job
         // settlement replay (#1181), or a deduplicated routed redelivery
         // (#1497) whose original delivery may still be in flight.
-        let settles_job = matches!(
-            command,
-            Command::CompleteJob { .. } | Command::FailJob { .. } | Command::ThrowJobError { .. }
-        ) || command.routed_delivery_key().is_some();
+        // A retried per-partition resource-deletion copy (#1954) likewise.
+        let settles_job = command.eventless_success_restates_earlier_write();
         // A STAMPED orphan quarantine (#1447) settles this replica's pending
         // report for the key once it applies — unless it applies SUPERSEDED
         // (#1607 review), in which case the report stays pending for the
@@ -6860,6 +6858,50 @@ mod tests {
         );
         block_on(original.wait());
         block_on(redelivery.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1954 regression: a retried per-partition `DeleteResource` copy that
+    /// finds its tombstone already applied is eventless, but it restates the
+    /// ORIGINAL deletion, whose write may still await fsync. Its ack must ride
+    /// a writer barrier, never a bare ready commit.
+    #[test]
+    fn a_retried_distributed_deletion_commit_is_a_durability_barrier() {
+        let dir =
+            std::env::temp_dir().join(format!("nanobpmn-delete-barrier-{}", std::process::id()));
+        let path = dir.join("test.journal");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut journal = Journal::open(&path).unwrap();
+        let deployed = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let resource_key = deployed
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .expect("deploy mints a definition key");
+        let copy = Command::DeleteResource {
+            resource_key,
+            distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+        };
+        let (events, original) = journal.apply_command_at(copy.clone(), 1).unwrap();
+        assert!(!events.is_empty(), "the first copy really deletes");
+        // The original is still pending in the writer queue here.
+        let (events, retry) = journal.apply_command_at(copy, 2).unwrap();
+        assert!(events.is_empty(), "the retry finds the tombstone");
+        assert!(
+            matches!(retry, Commit(CommitInner::Pending(_))),
+            "a retried deletion copy's ack must wait on the writer barrier"
+        );
+        block_on(original.wait());
+        block_on(retry.wait());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -5956,10 +5956,28 @@ fn project_engine_state(
     }
 
     // 5) Process instances (+ their variables). Resolve the deployed identity the
-    //    same way the create projection does (latest version on record).
+    //    same way the create projection does: the version the instance is
+    //    PINNED to — live, or deleted with `deleteHistory: false` (#1954), in
+    //    which case it survives only in the deletion archive and must not
+    //    degrade to `-1`/`0` — falling back to the latest version on record
+    //    only for a legacy instance pinned to none.
     for inst in state.instances.values() {
-        let (def_key, version): (String, i32) = tx
-            .cquery_row(
+        let pinned = (inst.process_definition_key != 0)
+            .then(|| {
+                state
+                    .process_by_key(inst.process_definition_key)
+                    .or_else(|| {
+                        state
+                            .deleted_resource_archive
+                            .processes
+                            .get(&inst.process_definition_key)
+                    })
+            })
+            .flatten();
+        let (def_key, version): (String, i32) = if let Some(deployed) = pinned {
+            (deployed.key.to_string(), deployed.version)
+        } else {
+            tx.cquery_row(
                 "SELECT key, version FROM process_definitions WHERE process_id = ?1 \
                  ORDER BY version DESC LIMIT 1",
                 params![inst.process_id],
@@ -5967,7 +5985,8 @@ fn project_engine_state(
             )
             .optional()?
             .map(|(k, v)| (k.to_string(), v))
-            .unwrap_or_else(|| ("-1".to_string(), 0));
+            .unwrap_or_else(|| ("-1".to_string(), 0))
+        };
         tx.cexecute(
             "INSERT INTO process_instances (key, process_id, process_definition_id, \
              process_definition_key, version, state, start_date_ms, has_incident, tags, business_id, \
@@ -11193,6 +11212,44 @@ mod definition_xml_tests {
             store.process_definition_by_key(6).map(|d| d.version),
             Some(1)
         );
+    }
+
+    /// #1954 review: deleting the only definition with `deleteHistory: false`
+    /// keeps its ended instances' history. A below-compaction-floor reseed
+    /// from engine state must project their pinned definition identity (from
+    /// the deletion archive), never degrade it to key `-1` / version `0`.
+    #[test]
+    fn seed_from_engine_state_keeps_definition_identity_of_deleted_definitions() {
+        use nanobpmn_engine_core::{Command, Engine};
+
+        let mut engine = Engine::new();
+        let def: ProcessDefinition = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let def_key = engine.state().processes["p"].key;
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
+        engine
+            .apply_command(Command::DeleteResource {
+                resource_key: def_key,
+                distributed: None,
+            })
+            .unwrap();
+        assert!(engine.state().processes.is_empty());
+        assert!(
+            engine.state().instances.contains_key(&instance_key),
+            "the ended instance's history is retained"
+        );
+
+        let store = ReadStore::open(None).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        let row = store.process_instance(instance_key).expect("retained row");
+        assert_eq!(row.process_definition_key, def_key.to_string());
+        assert_eq!(row.version, 1);
     }
 
     #[test]

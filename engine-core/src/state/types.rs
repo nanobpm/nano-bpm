@@ -4822,11 +4822,22 @@ impl State {
     }
 
     /// The number of resident live (active, suspended or terminating)
-    /// instances created from process-definition version `key` (#1954).
+    /// instances that may be executing process-definition version `key`
+    /// (#1954). A legacy instance created before definition-key pinning
+    /// (`process_definition_key == 0`) resolves its definition by process id
+    /// ([`Self::definition_for`]), so its exact version is unknown: it counts
+    /// against EVERY version of its process id (fail closed), never against
+    /// none.
     pub fn live_instances_of_definition(&self, key: Key) -> usize {
+        let process_id = self.process_by_key(key).map(|d| d.definition.id.as_str());
         self.instances
             .values()
-            .filter(|i| i.process_definition_key == key && i.state.blocks_resource_deletion())
+            .filter(|i| {
+                i.state.blocks_resource_deletion()
+                    && (i.process_definition_key == key
+                        || (i.process_definition_key == 0
+                            && process_id == Some(i.process_id.as_str())))
+            })
             .count()
     }
 

@@ -13,17 +13,23 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             drg,
             ..
         } => {
-            if state
-                .deleted_resources
-                .contains_key(decision_requirements_key)
-            {
-                return;
-            }
             let deployed = DeployedDrg {
                 key: *decision_requirements_key,
                 version: *version,
                 drg: drg.clone(),
             };
+            // Tombstoned (#1954): archive, never resolve (order-independent).
+            if state
+                .deleted_resources
+                .contains_key(decision_requirements_key)
+            {
+                state
+                    .deleted_resource_archive
+                    .drgs
+                    .entry(*decision_requirements_key)
+                    .or_insert(deployed);
+                return;
+            }
             // Retain every version by its unique key so a decision that
             // references an older DRG (see the DecisionDeployed arm) resolves.
             state
@@ -53,6 +59,27 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
                 .deleted_resources
                 .contains_key(decision_requirements_key)
             {
+                // Tombstoned DRG (#1954): archive the decision against the
+                // archived graph, so the archive is delivery-order independent.
+                if let Some(drg) = state
+                    .deleted_resource_archive
+                    .drgs
+                    .get(decision_requirements_key)
+                    .map(|d| d.drg.clone())
+                {
+                    state
+                        .deleted_resource_archive
+                        .decisions
+                        .entry(*decision_key)
+                        .or_insert(DeployedDecision {
+                            key: *decision_key,
+                            version: *version,
+                            decision_requirements_key: *decision_requirements_key,
+                            decision_id: decision_id.clone(),
+                            decision_name: decision_name.clone(),
+                            drg,
+                        });
+                }
                 return;
             }
             // The DRG carrying this decision was applied by the preceding
@@ -97,9 +124,6 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             schema,
             version_tag,
         } => {
-            if state.deleted_resources.contains_key(form_key) {
-                return;
-            }
             let deployed = DeployedForm {
                 key: *form_key,
                 version: *version,
@@ -109,6 +133,15 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
                 deployment_key: *deployment_key,
                 version_tag: version_tag.clone(),
             };
+            // Tombstoned (#1954): archive, never resolve (order-independent).
+            if state.deleted_resources.contains_key(form_key) {
+                state
+                    .deleted_resource_archive
+                    .forms
+                    .entry(*form_key)
+                    .or_insert(deployed);
+                return;
+            }
             // Retain every version by its unique key so a form binding pinned to
             // a specific version resolves.
             state.form_versions.insert(*form_key, deployed.clone());
@@ -131,9 +164,6 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             content,
             version_tag,
         } => {
-            if state.deleted_resources.contains_key(resource_key) {
-                return;
-            }
             let deployed = DeployedResource {
                 key: *resource_key,
                 version: *version,
@@ -143,6 +173,15 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
                 deployment_key: *deployment_key,
                 version_tag: version_tag.clone(),
             };
+            // Tombstoned (#1954): archive, never resolve (order-independent).
+            if state.deleted_resources.contains_key(resource_key) {
+                state
+                    .deleted_resource_archive
+                    .resources
+                    .entry(*resource_key)
+                    .or_insert(deployed);
+                return;
+            }
             // Retain every version by its unique key so a linked-resource binding
             // pinned to a specific version (or an older key) resolves.
             state

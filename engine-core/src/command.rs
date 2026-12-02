@@ -1345,6 +1345,26 @@ impl Command {
         }
     }
 
+    /// Whether an EVENTLESS success of this command restates an earlier write
+    /// that may still be awaiting fsync, so its acknowledgement must wait on a
+    /// writer durability barrier rather than resolve immediately: a job
+    /// settlement replay (#1181), a deduplicated routed redelivery (#1497), or
+    /// a retried per-partition resource-deletion copy that finds its tombstone
+    /// already applied (#1954). The single source of truth the journal keys its
+    /// eventless-success barrier on.
+    pub fn eventless_success_restates_earlier_write(&self) -> bool {
+        matches!(
+            self,
+            Command::CompleteJob { .. }
+                | Command::FailJob { .. }
+                | Command::ThrowJobError { .. }
+                | Command::DeleteResource {
+                    distributed: Some(_),
+                    ..
+                }
+        ) || self.routed_delivery_key().is_some()
+    }
+
     /// The routed-delivery identity (#1497) this command carries, when it is
     /// one of the four routed recipient commands with a non-zero
     /// `delivery_key`. A deduplicated redelivery of such a command applies

@@ -311,3 +311,208 @@ fn distributed_copy_applies_in_log_order_and_is_idempotent() {
     assert_eq!(engine.apply_command(copy_form).unwrap().len(), 1);
     assert!(engine.state().deleted_resources.contains_key(&777));
 }
+
+/// Deploys one of each deletable kind (a process, a DRG with its decision, a
+/// form, a generic resource) and returns the deploy events plus the keys.
+fn deploy_every_kind(engine: &mut Engine) -> (Vec<Event>, Vec<(Key, DeletedResourceKind)>) {
+    let mut events = engine
+        .apply_command(Command::DeployProcess(orders("a")))
+        .unwrap();
+    events.extend(
+        engine
+            .apply_command(Command::DeployDecisionRequirements(vec![greeting_dmn()]))
+            .unwrap(),
+    );
+    events.extend(
+        engine
+            .apply_command(Command::DeployForms(vec![crate::command::FormResource {
+                id: "f".to_string(),
+                resource_name: "f.form".to_string(),
+                schema: r#"{"id":"f"}"#.to_string(),
+                version_tag: None,
+            }]))
+            .unwrap(),
+    );
+    events.extend(
+        engine
+            .apply_command(Command::DeployGenericResources(vec![
+                crate::command::GenericResource {
+                    resource_id: "p.md".to_string(),
+                    resource_name: "p.md".to_string(),
+                    content: "# v1".to_string(),
+                    version_tag: None,
+                },
+            ]))
+            .unwrap(),
+    );
+    let s = engine.state();
+    let keys = vec![
+        (s.processes["orders"].key, DeletedResourceKind::Process),
+        (
+            s.decision_requirements["drg"].key,
+            DeletedResourceKind::DecisionRequirements,
+        ),
+        (s.forms["f"].key, DeletedResourceKind::Form),
+        (s.resources["p.md"].key, DeletedResourceKind::Resource),
+    ];
+    (events, keys)
+}
+
+/// #1954 review: the deletion archive must not depend on whether a replica
+/// received a resource's deployment before or after its deletion copy, for
+/// every resource kind — otherwise replicas persist different archives and
+/// hand out different historical deployment seeds.
+#[test]
+fn deletion_archive_is_independent_of_deploy_and_delete_delivery_order() {
+    let mut source = Engine::new();
+    let (deploy_events, keys) = deploy_every_kind(&mut source);
+    let deletions: Vec<Event> = keys
+        .iter()
+        .map(|(resource_key, kind)| Event::ResourceDeleted {
+            resource_key: *resource_key,
+            kind: *kind,
+        })
+        .collect();
+
+    // Deploy first, then delete.
+    let mut deploy_first = Engine::new();
+    deploy_first.install_deployment_if_newer(&deploy_events);
+    for event in &deletions {
+        crate::state::apply(&mut deploy_first.state, event);
+    }
+    // Delete first, then the (out-of-order) deployment.
+    let mut delete_first = Engine::new();
+    for event in &deletions {
+        crate::state::apply(&mut delete_first.state, event);
+    }
+    delete_first.install_deployment_if_newer(&deploy_events);
+
+    let archive = &deploy_first.state().deleted_resource_archive;
+    assert_eq!(archive.processes.len(), 1);
+    assert_eq!(archive.drgs.len(), 1);
+    assert_eq!(archive.decisions.len(), 1);
+    assert_eq!(archive.forms.len(), 1);
+    assert_eq!(archive.resources.len(), 1);
+    assert_eq!(&delete_first.state().deleted_resource_archive, archive);
+    // Neither order makes a deleted version resolvable.
+    for engine in [&deploy_first, &delete_first] {
+        let s = engine.state();
+        assert!(s.processes.is_empty() && s.process_versions.is_empty());
+        assert!(s.decision_requirements.is_empty() && s.decisions.is_empty());
+        assert!(s.decision_versions.is_empty());
+        assert!(s.forms.is_empty() && s.form_versions.is_empty());
+        assert!(s.resources.is_empty() && s.resource_versions.is_empty());
+    }
+}
+
+/// #1954 review: a deleted version number is never reused. Deploy v1/v2,
+/// delete v2, redeploy → v3 (not v2); delete every version, redeploy → v4
+/// (not v1) — for processes, DRGs, decisions, forms and generic resources.
+#[test]
+fn deleted_version_numbers_are_never_reused_on_redeploy() {
+    let mut engine = Engine::new();
+    let versions = |engine: &Engine| {
+        let s = engine.state();
+        [
+            s.processes["orders"].version,
+            s.decision_requirements["drg"].version,
+            s.decisions["greeting"].version,
+            s.forms["f"].version,
+            s.resources["p.md"].version,
+        ]
+    };
+    // Each deployment differs from the last so it is never a duplicate.
+    let deploy_round = |engine: &mut Engine, n: u32| {
+        engine
+            .apply_command(Command::DeployProcess(orders(&format!("t{n}"))))
+            .unwrap();
+        let mut drg = greeting_dmn();
+        drg.name = format!("drg {n}");
+        engine
+            .apply_command(Command::DeployDecisionRequirements(vec![drg]))
+            .unwrap();
+        engine
+            .apply_command(Command::DeployForms(vec![crate::command::FormResource {
+                id: "f".to_string(),
+                resource_name: "f.form".to_string(),
+                schema: format!(r#"{{"id":"f","n":{n}}}"#),
+                version_tag: None,
+            }]))
+            .unwrap();
+        engine
+            .apply_command(Command::DeployGenericResources(vec![
+                crate::command::GenericResource {
+                    resource_id: "p.md".to_string(),
+                    resource_name: "p.md".to_string(),
+                    content: format!("# v{n}"),
+                    version_tag: None,
+                },
+            ]))
+            .unwrap();
+    };
+    let latest_keys = |engine: &Engine| {
+        let s = engine.state();
+        [
+            s.processes["orders"].key,
+            s.decision_requirements["drg"].key,
+            s.forms["f"].key,
+            s.resources["p.md"].key,
+        ]
+    };
+    deploy_round(&mut engine, 1);
+    let first = latest_keys(&engine);
+    deploy_round(&mut engine, 2);
+    assert_eq!(versions(&engine), [2; 5]);
+    for key in latest_keys(&engine) {
+        delete(&mut engine, key).unwrap();
+    }
+    assert_eq!(versions(&engine), [1; 5]);
+    deploy_round(&mut engine, 3);
+    assert_eq!(versions(&engine), [3; 5], "v2 must not be reused");
+    for key in latest_keys(&engine).into_iter().chain(first) {
+        delete(&mut engine, key).unwrap();
+    }
+    assert!(engine.state().processes.is_empty());
+    deploy_round(&mut engine, 4);
+    assert_eq!(versions(&engine), [4; 5], "v1 must not be reused");
+}
+
+/// #1954 review: a legacy instance from a pre-pinning snapshot
+/// (`process_definition_key == 0`) resolves its definition by process id, so
+/// its exact version is unknown. It must block deleting any version of its
+/// process id (fail closed), never be skipped by a key comparison.
+#[test]
+fn legacy_unpinned_instances_block_deleting_their_process_versions() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let v2 = deploy(&mut engine, orders("b"));
+    let other = deploy(
+        &mut engine,
+        ProcessBuilder::new("other")
+            .start_event("start")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .unwrap(),
+    );
+    let pi = instance_key(&create(&mut engine, Some(v2)).unwrap());
+    // Simulate the pre-pinning snapshot shape.
+    engine
+        .state
+        .instances
+        .get_mut(&pi)
+        .unwrap()
+        .process_definition_key = 0;
+    for key in [v2, v1] {
+        assert_eq!(
+            delete(&mut engine, key).unwrap_err(),
+            EngineError::ResourceHasLiveInstances {
+                resource_key: key,
+                live_instances: 1
+            }
+        );
+    }
+    // A different process id is unaffected (its definition has no live
+    // instance, and the legacy one never runs it).
+    delete(&mut engine, other).unwrap();
+}
