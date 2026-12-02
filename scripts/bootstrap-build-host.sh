@@ -43,7 +43,7 @@ have() { command -v "$1" >/dev/null 2>&1; }
 fetch_installer() {
   local f
   f=$(mktemp) || return 1
-  if ! curl --proto '=https' --tlsv1.2 -fsSL -o "$f" "$1"; then
+  if ! curl --proto '=https' --tlsv1.2 -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o "$f" "$1"; then
     rm -f "$f"
     return 1
   fi
