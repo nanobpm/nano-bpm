@@ -3438,6 +3438,12 @@ fn raft_config(partition_id: u64) -> Config {
             "NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS",
             DEFAULT_APPEND_ENTRIES_TIMEOUT_MS,
         ),
+        // Derived from the decoded-RPC cap so every JSON-encoded chunk fits
+        // under it (#2302): a reduced `NANOBPMN_RAFT_MAX_RPC_BYTES` must never
+        // reject the snapshot install a lagging follower depends on.
+        snapshot_max_chunk_size: crate::raft_net::snapshot_chunk_bytes_for_cap(
+            crate::raft_net::max_rpc_payload_bytes(),
+        ),
         ..Default::default()
     }
 }

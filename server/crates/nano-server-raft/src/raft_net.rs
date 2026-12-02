@@ -128,6 +128,30 @@ pub fn max_cluster_ws_message_bytes() -> usize {
         .saturating_add(64 * 1024)
 }
 
+/// Headroom reserved in a decoded InstallSnapshot RPC for everything other
+/// than the chunk bytes (vote, snapshot meta incl. membership, offset, enum
+/// tag), capped at half the RPC cap so tiny caps still leave chunk room.
+const SNAPSHOT_RPC_ENVELOPE_BYTES: usize = 64 * 1024;
+
+/// Worst-case JSON expansion of a snapshot chunk: `Vec<u8>` serializes as a
+/// JSON number array, at most `"255,"` = 4 bytes per raw byte.
+const SNAPSHOT_CHUNK_JSON_EXPANSION: usize = 4;
+
+/// openraft's default `snapshot_max_chunk_size` (3 MiB).
+const OPENRAFT_DEFAULT_SNAPSHOT_CHUNK_BYTES: u64 = 3 * 1024 * 1024;
+
+/// Largest snapshot chunk whose JSON-encoded InstallSnapshot RPC always
+/// decodes under `cap`, so a reduced `NANOBPMN_RAFT_MAX_RPC_BYTES` can never
+/// strand a follower that needs a snapshot (#2302 review). Never above
+/// openraft's default and never zero.
+pub fn snapshot_chunk_bytes_for_cap(cap: usize) -> u64 {
+    let envelope = SNAPSHOT_RPC_ENVELOPE_BYTES.min(cap / 2);
+    let chunk = cap.saturating_sub(envelope) / SNAPSHOT_CHUNK_JSON_EXPANSION;
+    u64::try_from(chunk)
+        .unwrap_or(u64::MAX)
+        .clamp(1, OPENRAFT_DEFAULT_SNAPSHOT_CHUNK_BYTES)
+}
+
 /// Reverses [`encode_rpc_payload`]: returns the raw JSON, decompressing iff
 /// `compressed`. Bounded by [`max_rpc_payload_bytes`].
 pub fn decode_rpc_payload(payload: &str, compressed: bool) -> Result<String, String> {
@@ -741,6 +765,37 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
 #[cfg(test)]
 mod codec_tests {
     use super::*;
+
+    /// #2302 review: a full snapshot chunk of worst-case bytes, sized from the
+    /// RPC cap, must encode to a request that decodes under that cap — at the
+    /// floor, a reduced cap, and the default.
+    #[test]
+    fn snapshot_chunk_fits_rpc_cap() {
+        use openraft::{SnapshotMeta, Vote};
+        for cap in [
+            64 * 1024,
+            1024 * 1024,
+            4 * 1024 * 1024,
+            DEFAULT_MAX_RPC_PAYLOAD_BYTES,
+        ] {
+            let chunk = usize::try_from(snapshot_chunk_bytes_for_cap(cap)).unwrap();
+            assert!(chunk > 0);
+            let req = RaftRpcRequest::InstallSnapshot(openraft::raft::InstallSnapshotRequest {
+                vote: Vote::new(u64::MAX, u64::MAX),
+                meta: SnapshotMeta::default(),
+                offset: u64::MAX,
+                data: vec![255u8; chunk],
+                done: false,
+            });
+            let json = serde_json::to_string(&req).unwrap();
+            let (payload, compressed) = encode_rpc_payload(json.clone());
+            assert_eq!(
+                decode_rpc_payload_limited(&payload, compressed, cap).unwrap(),
+                json,
+                "cap {cap}"
+            );
+        }
+    }
 
     /// #1661: the outbound requirement is derived from the entries actually
     /// shipped, so recovery / snapshot paths that replicate a retained
