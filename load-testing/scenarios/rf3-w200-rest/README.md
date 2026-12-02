@@ -51,8 +51,10 @@ AppendEntries averaged about 640 bytes on the wire (4.4 MB over 6,929 RPCs).
 ## Reading
 
 - **No replication-deadline breaches on either build.** Neither run logged a
-  `timeout after 1s when AppendEntries`. The worst round trip was under 10 ms,
-  two orders of magnitude inside `append_entries_timeout` (1 s).
+  `timeout after 1s when AppendEntries`; that log line, not the histograms,
+  is the per-request evidence. The histograms only bound the aggregate: every
+  observed round trip fell in the ≤ 10 ms bucket, two orders of magnitude
+  inside `append_entries_timeout` (1 s).
 - **The codec is not where the time goes at this load.** Encode and decode
   stay under 1 ms for about 99 % of RPCs, so blocking-pool offload has nothing
   to contend for. The before/after throughput difference (about 10 %) is within
@@ -71,5 +73,7 @@ running it on a perf-cluster host still puts the whole cluster on one machine.
 A multi-host run needs the nodes started on separate hosts (one gateway per
 host, `NANOBPMN_NODES` listing the real addresses) and one loadgen pointed at
 each node's `BASE_URL`; the summary steps (RESULT/PROGRESS, AppendEntries
-timeout count, `nanobpm_raft_rpc` scrape) apply unchanged. The metrics then
-say directly which stage, if any, breaches the deadline.
+timeout count, `nanobpm_raft_rpc` scrape) apply unchanged. The timeout log
+lines count deadline breaches; the per-stage histograms are aggregates, so they
+show which stage's latency distribution reaches the 1 s range but cannot
+attribute an individual timed-out request to a stage.
