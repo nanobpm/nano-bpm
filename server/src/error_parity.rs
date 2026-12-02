@@ -258,7 +258,7 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     // the handler too; only its first non-whitespace byte decides (#2237).
     let req = if content_type.is_some() && !body_empty {
         let (parts, body) = req.into_parts();
-        let Ok((body, first)) = peek_first_non_ws(body).await else {
+        let Ok((body, first)) = peek_first_non_ws(body, PEEK_NON_WS_CAP).await else {
             return problem_response(
                 StatusCode::BAD_REQUEST,
                 "Failed to read the request body.",
@@ -366,9 +366,6 @@ fn rejection_response(
     titled_problem_response(status, r.title, &r.detail, path, None)
 }
 
-/// Reads `body` until its first non-whitespace byte, returning a body that is
-/// byte-identical to the original (the read chunks chained with the unread
-/// rest) and that byte (empty when the body is all whitespace).
 /// Whether `body` carries no bytes, reading only up to its first non-empty
 /// chunk; the returned body is byte-identical to the original.
 async fn peek_is_empty(body: Body) -> Result<(Body, bool), axum::Error> {
@@ -389,17 +386,35 @@ async fn peek_is_empty(body: Body) -> Result<(Body, bool), axum::Error> {
     Ok((Body::from_stream(prefix.chain(stream)), empty))
 }
 
-async fn peek_first_non_ws(body: Body) -> Result<(Body, Vec<u8>), axum::Error> {
+/// Bound on the bytes [`peek_first_non_ws`] buffers before it gives up and
+/// forwards the body: a whitespace-only prefix must not be buffered without
+/// limit ahead of the route's own body limit (#2237).
+pub(crate) const PEEK_NON_WS_CAP: usize = 4096;
+
+/// Reads `body` until its first non-whitespace byte, buffering at most `cap`
+/// bytes, and returns a body byte-identical to the original (the read chunks
+/// chained with the unread rest) plus that byte. The byte is absent when the
+/// body is all whitespace or the cap is reached first; the body is then left
+/// to the handler's extractor (and its body limit).
+pub(crate) async fn peek_first_non_ws(
+    body: Body,
+    cap: usize,
+) -> Result<(Body, Vec<u8>), axum::Error> {
     use futures_util::StreamExt as _;
     let mut stream = body.into_data_stream();
     let mut chunks: Vec<Bytes> = Vec::new();
     let mut first = Vec::new();
+    let mut total: usize = 0;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
+        total = total.saturating_add(chunk.len());
         let found = chunk.iter().find(|b| !b.is_ascii_whitespace()).copied();
         chunks.push(chunk);
         if let Some(b) = found {
             first.push(b);
+            break;
+        }
+        if total >= cap {
             break;
         }
     }

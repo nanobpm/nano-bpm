@@ -168,11 +168,49 @@ fn media_type_rejection(
     }
 }
 
-/// Whether the query string carries parameter `name` (with any value).
+/// Whether the query string carries parameter `name` (with any value). Names
+/// are form-urlencoded-decoded first (`%XX`, `+` as space), as the handler's
+/// query extractor decodes them.
 fn has_query_param(query: &str, name: &str) -> bool {
     query
         .split('&')
-        .any(|pair| pair.split('=').next() == Some(name))
+        .any(|pair| decode_query_component(pair.split('=').next().unwrap_or_default()) == name)
+}
+
+/// Decodes one `application/x-www-form-urlencoded` component: `+` is a space
+/// and a valid `%XX` escape is its byte; anything else is kept verbatim.
+/// Invalid UTF-8 is replaced lossily, like the extractor.
+fn decode_query_component(raw: &str) -> String {
+    fn hex(b: u8) -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    }
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if b == b'%'
+            && let (Some(h), Some(l)) = (
+                bytes.get(i + 1).copied().and_then(hex),
+                bytes.get(i + 2).copied().and_then(hex),
+            )
+        {
+            out.push(h * 16 + l);
+            i += 3;
+        } else {
+            out.push(b);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Camunda's answer to `method path?query` that is decided before the handler
@@ -294,6 +332,16 @@ pub fn body_shape_rejection(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn query_param_names_are_url_decoded() {
+        assert!(super::has_query_param("%66rom=x&to=y", "from"));
+        assert!(super::has_query_param("a+b=1", "a b"));
+        assert!(super::has_query_param("from", "from"));
+        assert!(!super::has_query_param("%6", "from"));
+        assert!(!super::has_query_param("fro%6=x", "from"));
+        assert_eq!(super::decode_query_component("%zz%4"), "%zz%4");
+    }
+
     use super::*;
 
     fn known(method: &str, path: &str) -> bool {

@@ -949,3 +949,40 @@ async fn chunked_empty_required_body_is_missing() {
         "a non-empty chunked body is not missing"
     );
 }
+
+/// A body that is an unbounded run of whitespace must not be buffered without
+/// limit before the route's body limit applies: the look-ahead stops at its
+/// cap and forwards the stream (#2237).
+#[tokio::test]
+async fn whitespace_prefix_look_ahead_is_bounded() {
+    let endless = futures_util::stream::repeat_with(|| {
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"          "))
+    });
+    let (_body, first) = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        peek_first_non_ws(Body::from_stream(endless), PEEK_NON_WS_CAP),
+    )
+    .await
+    .expect("look-ahead must stop at its cap")
+    .expect("stream reads");
+    assert!(first.is_empty());
+}
+
+/// A non-whitespace byte within the cap is still found, and the body is
+/// forwarded byte-identical.
+#[tokio::test]
+async fn whitespace_prefix_look_ahead_finds_first_byte() {
+    let chunks = vec![
+        Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"  \n")),
+        Ok(bytes::Bytes::from_static(b" [1]")),
+    ];
+    let (body, first) = peek_first_non_ws(
+        Body::from_stream(futures_util::stream::iter(chunks)),
+        PEEK_NON_WS_CAP,
+    )
+    .await
+    .expect("stream reads");
+    assert_eq!(first, b"[");
+    let all = axum::body::to_bytes(body, usize::MAX).await.expect("body");
+    assert_eq!(&all[..], b"  \n [1]");
+}
