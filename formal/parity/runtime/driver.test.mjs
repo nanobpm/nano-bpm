@@ -1358,6 +1358,62 @@ test("CamundaBackend message start: variables are read only once the start varia
     const obs = await backend.observe(handle);
     assert.equal(obs.completed, true);
     assert.deepEqual(obs.variables, { order: 1, done: true });
+    // Two empty reads, then the full set must be read twice identically.
+    assert.equal(searches, 4);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+    await once(server, "close");
+  }
+});
+
+// #2366 (no start variables): the witness is read stability.
+test("CamundaBackend message start without variables: waits for a stable variable read (#2366)", async () => {
+  let searches = 0;
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const path = req.url.replace(/^.*\/v2/, "");
+      const reply = (status, obj) => {
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(obj));
+      };
+      if (path === "/process-instances/31") {
+        return reply(200, { processDefinitionId: "P", state: "COMPLETED" });
+      }
+      if (path === "/variables/search") {
+        searches += 1;
+        // Variable export lags the instance state by two reads.
+        const items =
+          searches <= 1
+            ? []
+            : [
+                { name: "order", value: "1", isTruncated: false },
+                { name: "done", value: "true", isTruncated: false },
+              ];
+        return reply(200, { items, page: { endCursor: null } });
+      }
+      return reply(200, {});
+    });
+  });
+  server.listen(0);
+  await once(server, "listening");
+  const { port } = server.address();
+  try {
+    const backend = new CamundaBackend({ address: `http://127.0.0.1:${port}` });
+    const handle = await backend.startByMessage("P", {
+      op: "publishMessage",
+      name: "M",
+      correlationKey: "k",
+      timeToLive: 600000,
+    });
+    handle.instanceKeys.add("31");
+    const obs = await backend.observe(handle);
+    assert.equal(obs.completed, true);
+    assert.deepEqual(obs.variables, { order: 1, done: true });
+    // No start variables: an empty first read is not accepted; the set must
+    // be read twice identically.
     assert.equal(searches, 3);
   } finally {
     server.closeAllConnections();

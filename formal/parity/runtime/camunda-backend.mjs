@@ -466,19 +466,30 @@ export class CamundaBackend {
     obs.completed = true;
     // The query side exports the instance state and its variable rows
     // independently (#2366): a COMPLETED root can be visible while its
-    // variables are not yet, which read as `{}`. Wait — bounded, on the same
-    // exporter deadline — until every start-publication variable is visible;
-    // a timeout fails loudly rather than reporting a lagging read.
+    // variables are not yet (read as `{}`), or only partly. Accept a read only
+    // when (a) every start-publication variable is visible AND (b) it is
+    // identical (names and values) to the previous read. (b) covers starts
+    // with no `variables` and rows written later in the run (job completions,
+    // output mappings). Limitation: (b) is a heuristic, not a proof — an
+    // exporter stall longer than one poll interval between two identical
+    // partial reads is not detectable from the query API. The wait has its own
+    // bounded deadline (not the state poll's); a timeout fails loudly.
+    const varDeadline = Date.now() + QUERY_SETTLE_TIMEOUT_MS;
     let items;
+    let prevSig = null;
     for (;;) {
       items = await this.#searchRootVariables(key);
       const names = new Set(items.map((i) => i.name));
       const missing = (handle.startVariableNames ?? []).filter((n) => !names.has(n));
-      if (missing.length === 0) break;
-      if (Date.now() >= deadline) {
+      const sig = JSON.stringify(
+        items.map((i) => [i.name, i.value]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
+      );
+      if (missing.length === 0 && sig === prevSig) break;
+      prevSig = sig;
+      if (Date.now() >= varDeadline) {
         throw new Error(
-          `message-start instance ${key}: COMPLETED but its start variables ` +
-            `${JSON.stringify(missing)} were not exported within ` +
+          `message-start instance ${key}: COMPLETED but its variables did not settle ` +
+            `(missing start variables ${JSON.stringify(missing)}) within ` +
             `${QUERY_SETTLE_TIMEOUT_MS} ms — refusing to report an unverifiable run`,
         );
       }
