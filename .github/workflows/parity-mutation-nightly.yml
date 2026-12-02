@@ -128,7 +128,7 @@ jobs:
             # below does not select them.
             awk '
               /^examine_globs = / {
-                print "examine_globs = [\"src/engine/mod.rs\"]"; skip = 0; next
+                print "examine_globs = [\"src/engine/lifecycle.rs\"]"; skip = 0; next
               }
               /^examine_re = \[/ { print "examine_re = [\x27Engine::activate_join\x27, \x27Engine::has_active_path_to\x27]"; skip = 1; next }
               /^exclude_re = \[/ { print "exclude_re = [\x27Engine::plan_command_inner\x27]"; skip = 1; next }

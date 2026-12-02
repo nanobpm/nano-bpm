@@ -1,0 +1,481 @@
+//! Engine construction, runtime feature flags, replay, and key minting.
+//!
+//! Extracted verbatim from `engine/mod.rs` (issue #1206, epic #1201 slice 5):
+//! a private `impl Engine` block. Pure movement of whole methods; no logic
+//! change.
+
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use super::{Engine, MAX_CALL_ACTIVITY_DEPTH};
+use crate::event::Event;
+use crate::state::{self, Key, State};
+
+impl Engine {
+    /// Creates an empty engine for the single-partition (id `0`) namespace.
+    pub fn new() -> Self {
+        Self::with_partition(0)
+    }
+
+    /// Creates an empty engine that mints keys in partition `partition_id`'s
+    /// namespace. Every key it produces carries `partition_id` in its high bits
+    /// (see [`crate::compose_key`]), so keys are globally unique across a set of
+    /// partitions and route back to their owner via [`crate::partition_of`].
+    ///
+    /// Panics if `partition_id` exceeds [`crate::MAX_PARTITION_ID`].
+    pub fn with_partition(partition_id: u64) -> Self {
+        assert!(
+            partition_id <= state::MAX_PARTITION_ID,
+            "partition id {partition_id} exceeds MAX_PARTITION_ID {}",
+            state::MAX_PARTITION_ID
+        );
+        Self {
+            state: State::new(),
+            partition_id,
+            next_local: 0,
+            num_partitions: 1,
+            now: 0,
+            feel_env: crate::feel::EvalEnv::default(),
+            start_dispatch_rr: 0,
+            legacy_lenient_completion: false,
+            terminal_deadline_stamps: BTreeMap::new(),
+            operation_reference: None,
+            #[cfg(test)]
+            user_task_scan_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            scope_scan_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            resource_scan_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            cascade_scan_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            buffer_scan_count: std::cell::Cell::new(0),
+            track_dirty_vars: false,
+            retire_cursor: 0,
+            dirty_vars: BTreeSet::new(),
+            forgotten_vars: BTreeSet::new(),
+            torn_down_scopes: BTreeSet::new(),
+            esp_start_payloads: BTreeMap::new(),
+            boundary_payloads: BTreeMap::new(),
+            gateway_trigger_payloads: BTreeMap::new(),
+            pending_timer_fires: VecDeque::new(),
+            timer_holds: BTreeSet::new(),
+            buffer_scan_from: 0,
+            pending_lock_releases: Vec::new(),
+            buffer_requeue: VecDeque::new(),
+            pending_correlation_ack: None,
+            remote_buffered_delivery: true,
+            remote_backlog_scan_pending: false,
+            remote_buffered_delivery_envelope: false,
+            event_gateway_runtime_envelope: true,
+            message_correlation_ack_v2_envelope: false,
+            buffer_candidates: BTreeMap::new(),
+            sweep_from: 0,
+            raft_applied: None,
+        }
+    }
+
+    /// The process instance owning variable scope `scope_key` (the instance
+    /// itself, or the instance holding that active element instance) — the
+    /// same resolution `SetVariables` applies, exposed so a storage host can
+    /// prepare the owner's call-activity chain before apply (#2104).
+    pub fn variable_scope_owner(&self, scope_key: Key) -> Option<Key> {
+        self.resolve_scope(scope_key)
+    }
+
+    /// Read-only access to the full engine state (useful for queries and tests).
+    pub fn state(&self) -> &State {
+        &self.state
+    }
+
+    /// The clock reading of the command currently being processed (the units the
+    /// host supplies — Unix epoch ms on the server). The engine never reads a
+    /// wall clock itself; this is the logical `now` the last `apply_command_at`
+    /// set, used by hosts that need to compare a persisted deadline (e.g. a
+    /// job's `retryBackOff`, #933) against the engine's clock.
+    pub fn now(&self) -> u64 {
+        self.now
+    }
+
+    /// Mutable access to the full engine state, for tests that need to simulate
+    /// host-side effects the engine cannot perform on itself (e.g. aging a
+    /// bounded-ledger entry out from under a live job).
+    #[cfg(test)]
+    pub(crate) fn state_mut(&mut self) -> &mut State {
+        &mut self.state
+    }
+
+    /// Sets the cluster-wide partition count used to place message
+    /// subscriptions (see [`crate::subscription_partition`]). Defaults to `1`
+    /// (single-partition, every subscription local). A clustered host calls
+    /// this with `NANOBPMN_PARTITIONS` right after construction/replay so the
+    /// engine routes catch-event subscriptions to the partition owning their
+    /// correlation key. Must be identical on every node and stable for the life
+    /// of the cluster.
+    pub fn set_num_partitions(&mut self, num_partitions: u64) {
+        self.num_partitions = num_partitions.max(1);
+    }
+
+    /// Enables or disables ack-paced delivery of buffered messages to remote
+    /// instances (#1949; see the field docs). A replicated host MUST set this
+    /// from the replicated command envelope before every apply, never from
+    /// local knowledge, so all replicas agree.
+    ///
+    /// One-way latch (#1949): once enabled — or once this partition has ever
+    /// sent an ack-paced delivery — a later `false` (e.g. a peer transiently
+    /// unreachable, so the cluster-wide capability probe fails) is ignored.
+    /// Turning delivery back off mid-flight would strand deferred deliveries
+    /// (the resume handshake would be skipped) and stop remote buffered
+    /// delivery cluster-wide during an ordinary tolerated outage.
+    ///
+    /// The latch lives in durable state, set only by applying
+    /// [`Event::RemoteBufferedDeliveryActivated`]: the first command that
+    /// applies successfully under an enabling envelope records it, so BOTH a
+    /// snapshot and journal replay restore the latch (a replica recovered
+    /// from either agrees with one that applied the envelope live). On the
+    /// first enabling envelope before the latch is recorded, every open remote
+    /// subscription is offered its backlog on the next apply, so one that opened while the
+    /// gate was closed does not wait for a new publication.
+    pub fn set_remote_buffered_delivery(&mut self, enabled: bool) {
+        self.remote_buffered_delivery_envelope = enabled;
+        self.remote_buffered_delivery = enabled || self.remote_buffered_delivery_active();
+        // The scan edge is derived from DURABLE state only (Copilot
+        // r4700605219): an enabling envelope before the latch is journaled.
+        // Never from the in-memory gate flag, whose default differs between a
+        // live engine and one restored from a pre-activation snapshot.
+        if enabled && !self.state.remote_buffered_delivery_latched {
+            self.remote_backlog_scan_pending = true;
+        }
+    }
+
+    /// Records the one-way activation latch (#1949) in the event log the
+    /// first time a command applies under an enabling envelope.
+    pub(super) fn emit_remote_buffered_delivery_activation(&mut self, log: &mut Vec<Event>) {
+        if self.remote_buffered_delivery_envelope && !self.state.remote_buffered_delivery_latched {
+            let partition = self.partition_id;
+            self.emit(log, Event::RemoteBufferedDeliveryActivated { partition });
+        }
+    }
+
+    /// Sets the replicated envelope's `event-gateway-runtime-v1` bit (#2004).
+    /// A replicated host MUST set this from the replicated command envelope
+    /// before every apply (decided once by the proposing leader: `true` only
+    /// while every member advertises the capability), never from local
+    /// knowledge, so all replicas agree. It only ENABLES recording the
+    /// one-way latch ([`Event::EventGatewayRuntimeActivated`]); once latched,
+    /// a later `false` is ignored — the durable latch decides the runtime.
+    pub fn set_event_gateway_runtime(&mut self, enabled: bool) {
+        self.event_gateway_runtime_envelope = enabled;
+    }
+
+    /// Whether the `event-gateway-runtime-v1` latch (#2004) is recorded on
+    /// this partition: event-based gateways run the gateway-owned trigger
+    /// path, and the retained log/snapshot depends on the capability.
+    pub fn event_gateway_runtime_latched(&self) -> bool {
+        self.state.event_gateway_runtime_latched
+    }
+
+    /// Decides which event-based gateway runtime an activation uses (#2004)
+    /// and, on the first new-runtime activation, returns the latch record to
+    /// journal ahead of it. Latched → new path. Not latched → the new path
+    /// (latching now) only when the envelope enables the capability AND no
+    /// legacy race state is left on the partition and no other legacy gateway
+    /// is still in flight (it would arm a race on completion), so a latched
+    /// log never holds legacy race state (which a latched load refuses). Otherwise the
+    /// legacy #1676 race path, exactly as before the capability existed.
+    pub(super) fn event_gateway_runtime_decision(&self, activating: Key) -> (bool, Option<Event>) {
+        if self.state.event_gateway_runtime_latched {
+            return (true, None);
+        }
+        if self.event_gateway_runtime_envelope
+            && self.state.legacy_event_gateway_race_instances().is_empty()
+            && !self.state.legacy_event_gateway_in_flight(activating)
+        {
+            let partition = self.partition_id;
+            return (
+                true,
+                Some(Event::EventGatewayRuntimeActivated { partition }),
+            );
+        }
+        (false, None)
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `message-correlation-ack-v1` (#1949): the activation latch is recorded
+    /// (later disabled envelopes are ignored, so a legacy peer would diverge)
+    /// or an ack-paced delivery was ever sent. One-way.
+    pub fn message_correlation_ack_required(&self) -> bool {
+        self.remote_buffered_delivery_active()
+    }
+
+    /// The effective gate: the envelope's setting OR the durable decision,
+    /// re-derived at every use so capability usage recorded by an apply
+    /// mid-envelope (e.g. this partition answering a paced delivery, Copilot
+    /// r4702895398) opens the gate at once, not only at the next envelope.
+    pub(super) fn remote_buffered_delivery_gate(&self) -> bool {
+        self.remote_buffered_delivery || self.remote_buffered_delivery_active()
+    }
+
+    /// The durable gate decision: latched on, or ack-paced delivery used.
+    pub(super) fn remote_buffered_delivery_active(&self) -> bool {
+        self.state.remote_buffered_delivery_latched || self.message_correlation_ack_ever_used()
+    }
+
+    /// Whether this partition has EVER sent an ack-paced remote buffered
+    /// delivery (#1949). One-way and snapshotted, so the retained
+    /// log/snapshot depends on `message-correlation-ack-v1` once `true`.
+    pub fn message_correlation_ack_ever_used(&self) -> bool {
+        self.state.message_correlation_ack_used
+    }
+
+    /// Sets the replicated envelope's `message-correlation-ack-v2` bit
+    /// (#2037): `true` only once EVERY cluster member advertises v2. A
+    /// replicated host MUST set it from the replicated command envelope
+    /// before every apply, never from local knowledge.
+    ///
+    /// One-way latch, exactly like v1 (#1949): the first command that applies
+    /// under an enabling envelope records
+    /// [`Event::MessageCorrelationAckV2Activated`], and from then on the ack
+    /// output carries the resolved (post-migration) consumption element. A
+    /// later `false` is ignored. Before the latch the legacy v1 ack output is
+    /// emitted unchanged, so mixed-version clusters, replay of pre-v2
+    /// journals and the wasm `TestEngine` keep working.
+    pub fn set_message_correlation_ack_v2(&mut self, enabled: bool) {
+        self.message_correlation_ack_v2_envelope = enabled;
+    }
+
+    /// Records the one-time v2 activation latch (#2037).
+    pub(super) fn emit_message_correlation_ack_v2_activation(&mut self, log: &mut Vec<Event>) {
+        if self.message_correlation_ack_v2_envelope
+            && !self.state.message_correlation_ack_v2_latched
+        {
+            let partition = self.partition_id;
+            self.emit(log, Event::MessageCorrelationAckV2Activated { partition });
+        }
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `message-correlation-ack-v2` (#2037): the v2 latch is recorded. One-way.
+    pub fn message_correlation_ack_v2_required(&self) -> bool {
+        self.state.message_correlation_ack_v2_latched
+    }
+
+    /// Whether lenient completion is in effect: the replicated
+    /// [`State::lenient_completion`] (set by [`crate::Command::SetLenientCompletion`])
+    /// OR the pre-cutover legacy host flag (see
+    /// [`Self::set_legacy_lenient_completion`]).
+    pub fn lenient_completion(&self) -> bool {
+        self.state.lenient_completion || self.legacy_lenient_completion
+    }
+
+    /// Whether the REPLICATED lenient-completion flag has been committed (#1661).
+    /// One-way: once `true` it stays `true` for the partition's life.
+    pub fn replicated_lenient_completion(&self) -> bool {
+        self.state.lenient_completion
+    }
+
+    /// Sets the pre-cutover legacy lenient-completion host flag (#1661, ADR 0066
+    /// "Rolling upgrade"): set identically on every node from the activation
+    /// policy at startup, exactly as before #1661, so a mixed-version cluster
+    /// keeps today's behaviour until the replicated flag is committed.
+    pub fn set_legacy_lenient_completion(&mut self, lenient: bool) {
+        self.legacy_lenient_completion = lenient;
+    }
+
+    /// The replicated cluster-variable state (#1657) every FEEL evaluation
+    /// reads: engine state, changed only by the cluster-variable commands, so
+    /// it is the value at the log position being applied.
+    pub fn cluster_variables(&self) -> &crate::cluster_vars::ClusterVariableState {
+        &self.state.cluster_variables
+    }
+
+    /// Whether this partition has EVER applied a cluster-variable create
+    /// (#1657). One-way: the id cursor is never reset, so this stays `true`
+    /// after every variable is deleted and across snapshot recovery — the
+    /// retained log/snapshot still depends on `cluster-variables-v1`.
+    pub fn cluster_variables_ever_used(&self) -> bool {
+        !self.state.cluster_variables.is_unused()
+    }
+
+    /// Whether this partition has EVER buffered a message (#1874). One-way:
+    /// the buffer sequence cursor is never reset (an expired message leaves
+    /// its slot behind) and survives snapshot recovery, so the retained
+    /// log/snapshot depends on `message-buffering-v1` once this is `true`.
+    pub fn message_buffering_ever_used(&self) -> bool {
+        self.state.next_buffered_seq > 0
+    }
+
+    /// The cluster-wide partition count this engine is configured with.
+    pub fn num_partitions(&self) -> u64 {
+        self.num_partitions
+    }
+
+    /// The partition that owns the message subscription for `correlation_key`.
+    /// Always this engine's own partition when single-partition.
+    pub fn subscription_partition(&self, correlation_key: &str) -> u64 {
+        state::subscription_partition(correlation_key, self.num_partitions)
+    }
+
+    /// Rebuilds an engine by replaying a recorded event log.
+    ///
+    /// State is reconstructed through the applier ([`state::apply`]) — the same
+    /// path used at runtime — and the key generator is advanced past every key
+    /// the log assigned, so commands applied after recovery never mint a key
+    /// that collides with a replayed one. The clock resets to `0`; timestamps
+    /// are carried on the events themselves, so history (e.g. incident
+    /// `created_at`) is preserved, and the next command sets the clock again.
+    ///
+    /// This is the durability primitive: a host persists the events returned by
+    /// [`Engine::apply_command_at`] and, on restart, feeds them back here.
+    pub fn replay<I>(events: I) -> Self
+    where
+        I: IntoIterator<Item = Event>,
+    {
+        Self::replay_partition(0, events)
+    }
+
+    /// Like [`Engine::replay`] but reconstructs partition `partition_id`. The key
+    /// generator is advanced past every replayed key **that belongs to this
+    /// partition** (`partition_of(key) == partition_id`); keys minted by other
+    /// partitions (e.g. a deployment replicated in from partition 0) are applied
+    /// to state but never advance this partition's local counter, so it keeps
+    /// minting in its own namespace without colliding.
+    pub fn replay_partition<I>(partition_id: u64, events: I) -> Self
+    where
+        I: IntoIterator<Item = Event>,
+    {
+        assert!(
+            partition_id <= state::MAX_PARTITION_ID,
+            "partition id {partition_id} exceeds MAX_PARTITION_ID {}",
+            state::MAX_PARTITION_ID
+        );
+        let mut state = State::new();
+        let mut next_local: u64 = 0;
+        let mut raft_applied: Option<(u64, String)> = None;
+        let mut start_dispatch_rr: u64 = 0;
+        for event in events {
+            // A Raft applied-entry record (#1405) carries no keys and mutates no
+            // state; it only reseeds `raft_applied`.
+            if let Event::RaftEntryApplied {
+                index,
+                raft_state,
+                start_dispatch_rr: rr,
+            } = event
+            {
+                raft_applied = Some((index, raft_state));
+                start_dispatch_rr = rr;
+                continue;
+            }
+            event.advance_allocator(partition_id, &mut next_local);
+            state::apply(&mut state, &event);
+        }
+        Self {
+            state,
+            partition_id,
+            next_local,
+            num_partitions: 1,
+            now: 0,
+            feel_env: crate::feel::EvalEnv::default(),
+            start_dispatch_rr,
+            legacy_lenient_completion: false,
+            terminal_deadline_stamps: BTreeMap::new(),
+            operation_reference: None,
+            #[cfg(test)]
+            user_task_scan_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            scope_scan_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            resource_scan_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            cascade_scan_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            buffer_scan_count: std::cell::Cell::new(0),
+            track_dirty_vars: false,
+            retire_cursor: 0,
+            dirty_vars: BTreeSet::new(),
+            forgotten_vars: BTreeSet::new(),
+            torn_down_scopes: BTreeSet::new(),
+            esp_start_payloads: BTreeMap::new(),
+            boundary_payloads: BTreeMap::new(),
+            gateway_trigger_payloads: BTreeMap::new(),
+            pending_timer_fires: VecDeque::new(),
+            timer_holds: BTreeSet::new(),
+            buffer_scan_from: 0,
+            pending_lock_releases: Vec::new(),
+            buffer_requeue: VecDeque::new(),
+            pending_correlation_ack: None,
+            remote_buffered_delivery: true,
+            remote_backlog_scan_pending: false,
+            remote_buffered_delivery_envelope: false,
+            event_gateway_runtime_envelope: true,
+            message_correlation_ack_v2_envelope: false,
+            buffer_candidates: BTreeMap::new(),
+            sweep_from: 0,
+            raft_applied,
+        }
+    }
+
+    /// The last Raft applied-entry record (#1405) this engine journaled or
+    /// recovered by replay: `(raft log index, opaque replication state)`.
+    pub fn raft_applied(&self) -> Option<&(u64, String)> {
+        self.raft_applied.as_ref()
+    }
+
+    /// The round-robin start-dispatch cursor (see the field). Journaled in each
+    /// [`Event::RaftEntryApplied`] record so a seeded replica resumes it (#1405).
+    pub fn start_dispatch_rr(&self) -> u64 {
+        self.start_dispatch_rr
+    }
+
+    /// Records that the Raft entry at `index` was applied, mirroring the
+    /// [`Event::RaftEntryApplied`] record the journal writes in the entry's
+    /// atomic frame, so the in-memory value tracks the durable one without a
+    /// replay.
+    pub fn set_raft_applied(&mut self, index: u64, raft_state: String) {
+        self.raft_applied = Some((index, raft_state));
+    }
+
+    pub(super) fn mint_key(&mut self) -> Key {
+        self.next_local += 1;
+        debug_assert!(
+            self.next_local <= state::LOCAL_MASK,
+            "partition {} exhausted its 51-bit local key space",
+            self.partition_id
+        );
+        state::compose_key(self.partition_id, self.next_local)
+    }
+
+    /// The key [`mint_key`](Self::mint_key) will issue next, WITHOUT advancing
+    /// the allocator. Pure read. Used by the orphan-quarantine leader to stamp
+    /// its proposal's loss-episode id (#1587): two stamped copies of one
+    /// detection episode agree, and a delayed duplicate of a resolved episode
+    /// is a no-op. The episode is the leader's allocator position AT STAMP
+    /// TIME — unrelated key-minting work can advance the allocator before the
+    /// proposal commits, so the apply gate treats a mismatch as a SUPERSEDED
+    /// stamp (re-stamp + re-propose via [`Event::OrphanStampSuperseded`]),
+    /// never as authority to drop a still-pending report (#1587 review).
+    pub(super) fn peek_next_key(&self) -> Key {
+        state::compose_key(self.partition_id, self.next_local.saturating_add(1))
+    }
+
+    /// The root (top-level ancestor) process instance key for `instance_key`:
+    /// walks up the call-activity parent chain, returning `instance_key` itself
+    /// for a top-level instance. Bounded against a pathological cycle.
+    pub(super) fn root_process_instance_key(&self, instance_key: Key) -> Key {
+        let mut current = instance_key;
+        // A legal parent chain is bounded by the same call-activity nesting
+        // limit that guards deployment, so reuse it (plus one to reach the root
+        // from the deepest legal instance) rather than a separate magic number.
+        for _ in 0..=MAX_CALL_ACTIVITY_DEPTH {
+            match self
+                .state
+                .instances
+                .get(&current)
+                .and_then(|i| i.parent_process_instance_key)
+            {
+                Some(parent) => current = parent,
+                None => break,
+            }
+        }
+        current
+    }
+}

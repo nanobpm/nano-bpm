@@ -78,10 +78,10 @@ const ALLOW: &[Allow] = &[
         ),
     },
     Allow {
-        file: "mod.rs",
+        file: "lifecycle.rs",
         contains: "crate::feel::eval_bool(&condition, &",
         rule: Rule::DirectFeel,
-        count: 2,
+        count: 1,
         why: Why::Zeebe(
             "conditional event: an evaluation failure is not-yet-satisfied, no incident \
              (Zeebe BpmnConditionalBehavior.shouldTrigger / \
@@ -89,7 +89,18 @@ const ALLOW: &[Allow] = &[
         ),
     },
     Allow {
-        file: "mod.rs",
+        file: "timers_catch.rs",
+        contains: "crate::feel::eval_bool(&condition, &",
+        rule: Rule::DirectFeel,
+        count: 1,
+        why: Why::Zeebe(
+            "conditional event: an evaluation failure is not-yet-satisfied, no incident \
+             (Zeebe BpmnConditionalBehavior.shouldTrigger / \
+             CatchEventBehavior.tryEvaluateSubscription ignore the Failure)",
+        ),
+    },
+    Allow {
+        file: "timers_catch.rs",
         contains: "crate::feel::eval_bool(condition, vars)",
         rule: Rule::DirectFeel,
         count: 1,
@@ -101,7 +112,7 @@ const ALLOW: &[Allow] = &[
         ),
     },
     Allow {
-        file: "mod.rs",
+        file: "command.rs",
         contains: "crate::feel::eval_bool(condition, &variables)",
         rule: Rule::DirectFeel,
         count: 1,
@@ -113,7 +124,7 @@ const ALLOW: &[Allow] = &[
         ),
     },
     Allow {
-        file: "mod.rs",
+        file: "lifecycle.rs",
         contains: "match crate::feel::eval(&expression, &vars)",
         rule: Rule::DirectFeel,
         count: 1,
