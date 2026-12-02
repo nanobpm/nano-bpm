@@ -1090,11 +1090,13 @@ impl PeerLink {
         &self,
         resource_key: u64,
         operation_reference: Option<i64>,
+        delete_history: bool,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::DeleteResource {
             corr,
             resource_key,
             operation_reference,
+            delete_history,
         })
         .await
     }

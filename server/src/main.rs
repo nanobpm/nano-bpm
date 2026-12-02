@@ -21059,15 +21059,7 @@ impl ServerImpl {
         // from the deployed definitions (every node holds them) and the read
         // model, so either view naming a DRD rejects.
         if delete_history && self.is_decision_requirements_key(resource_key).await {
-            return Ok(fail((
-                400,
-                format!(
-                    "Expected to delete resource with key '{resource_key}' with deleteHistory, \
-                     but deleting the history of a decision requirements definition is not \
-                     supported yet (see https://github.com/nanobpm/nano-bpm/issues/2306); \
-                     retry without deleteHistory"
-                ),
-            )));
+            return Ok(fail(drd_delete_history_rejection(resource_key)));
         }
         // Rolling-upgrade gate (ADR 0066): the `ResourceDeleted` event fans out
         // to every node, so every peer must decode it (and the forward frame).
@@ -21111,7 +21103,7 @@ impl ServerImpl {
             )));
         }
         let kind = match self
-            .apply_resource_deletion(resource_key, operation_reference)
+            .apply_resource_deletion(resource_key, operation_reference, delete_history)
             .await
         {
             Ok(kind) => kind,
@@ -21229,11 +21221,12 @@ impl ServerImpl {
         &self,
         resource_key: u64,
         operation_reference: Option<i64>,
+        delete_history: bool,
     ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
         let owner = self.deploy_target_node();
         if owner == self.engine.topology().node_id {
             return self
-                .delete_resource_local(resource_key, operation_reference)
+                .delete_resource_local(resource_key, operation_reference, delete_history)
                 .await;
         }
         let link = self.peers.link(owner).await.map_err(|e| {
@@ -21243,7 +21236,7 @@ impl ServerImpl {
             )
         })?;
         let res = link
-            .delete_resource(resource_key, operation_reference)
+            .delete_resource(resource_key, operation_reference, delete_history)
             .await
             .map_err(|e| {
                 // An unknown outcome is safe to retry: a repeated deletion is a
@@ -21275,6 +21268,7 @@ impl ServerImpl {
         &self,
         resource_key: u64,
         operation_reference: Option<i64>,
+        delete_history: bool,
     ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
         let owner = self.deploy_target_node();
         if owner != self.engine.topology().node_id {
@@ -21295,6 +21289,13 @@ impl ServerImpl {
             // Detached like the deploy owner (#1855): a cancelled caller must not
             // leave partition 0 changed but the other partitions unreplicated.
             let _serial = owner.deploy_pipeline.clone().lock_owned().await;
+            // Re-checked on the owner, under the deploy pipeline (#1954): the
+            // gateway's preflight may run on a node that has not received the
+            // DRG deployment yet, so the owner is the authoritative guard that
+            // `deleteHistory` never deletes a DRD it cannot clean up.
+            if delete_history && owner.is_decision_requirements_key(resource_key).await {
+                return Err(drd_delete_history_rejection(resource_key));
+            }
             // Sticky (#1954), latched BEFORE the command is proposed or
             // applied: once committed, `ResourceDeleted` replicates through
             // Raft and the tombstone rides every deployment seed, so no peer
@@ -52662,7 +52663,7 @@ mod clustered_startup_tests {
             .wait()
             .await;
         let kind = p0_leader
-            .delete_resource_local(definition, None)
+            .delete_resource_local(definition, None, false)
             .await
             .expect("deletion commits and fans out through each partition log");
         assert_eq!(kind, nanobpmn_engine_core::DeletedResourceKind::Process);
@@ -73591,6 +73592,19 @@ mod resource_deletion_tests {
             other => panic!("expected 400, got {other:?}"),
         }
         assert!(find().is_some(), "a rejected deletion deletes nothing");
+        // The deploy-partition owner re-validates too (#1954 review): a
+        // forwarded deletion whose gateway preflight missed the DRD (that
+        // gateway had not received the deployment yet) is still rejected
+        // before anything is deleted.
+        let key: u64 = drd.parse().expect("numeric key");
+        match server.delete_resource_local(key, None, true).await {
+            Err((400, detail)) => assert!(detail.contains("2306"), "{detail}"),
+            other => panic!("owner must reject deleteHistory on a DRD, got {other:?}"),
+        }
+        assert!(
+            find().is_some(),
+            "an owner-rejected deletion deletes nothing"
+        );
         match delete(&server, &drd, false).await {
             Resp::Status200_TheResourceIsDeleted(r) => {
                 assert!(matches!(r.batch_operation, types::Nullable::Null));
@@ -73692,4 +73706,19 @@ mod correlation_attribution_tests {
         );
         assert_eq!(attr(None, &ids, "current", "2"), current);
     }
+}
+
+/// The 400 for `deleteHistory` on a decision requirements definition (not
+/// supported yet, https://github.com/nanobpm/nano-bpm/issues/2306). One
+/// source for the gateway preflight and the deploy-partition owner's re-check.
+fn drd_delete_history_rejection(resource_key: u64) -> (u16, String) {
+    (
+        400,
+        format!(
+            "Expected to delete resource with key '{resource_key}' with deleteHistory, \
+             but deleting the history of a decision requirements definition is not \
+             supported yet (see https://github.com/nanobpm/nano-bpm/issues/2306); \
+             retry without deleteHistory"
+        ),
+    )
 }

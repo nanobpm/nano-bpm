@@ -231,11 +231,15 @@ mod lease_contract_tests {
             corr,
             resource_key,
             operation_reference,
+            delete_history,
         } = &frame
         else {
             panic!("decodes as a resource-deletion forward");
         };
-        assert_eq!((*corr, *resource_key, *operation_reference), (5, 42, None));
+        assert_eq!(
+            (*corr, *resource_key, *operation_reference, *delete_history),
+            (5, 42, None, false)
+        );
         assert!(!frame.is_public());
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
         // The operationReference rides additively on the wire.
@@ -251,6 +255,16 @@ mod lease_contract_tests {
             panic!("decodes as a resource-deletion forward");
         };
         assert_eq!(*operation_reference, Some(77));
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // deleteHistory rides additively too, so the owner can re-validate.
+        let wire = serde_json::json!({
+            "type": "deleteResource", "corr": 5, "resourceKey": 42, "deleteHistory": true
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::DeleteResource { delete_history, .. } = &frame else {
+            panic!("decodes as a resource-deletion forward");
+        };
+        assert!(*delete_history);
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -930,6 +944,11 @@ pub enum ClientFrame {
         /// and serde-defaulted so a frame from an older peer still decodes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_reference: Option<i64>,
+        /// The REST request's `deleteHistory`, so the owner re-validates the
+        /// resource kind (a DRD rejects) before mutating. Additive and
+        /// serde-defaulted: an older peer's frame decodes as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delete_history: bool,
     },
     /// **Intra-cluster only.** A gateway forwards a by-key process-instance
     /// resumption to the peer that owns the instance's partition. Answered by a
