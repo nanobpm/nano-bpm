@@ -11,7 +11,8 @@
 #          | target (one sample taken right after the load stopped; its
 #            per-partition maximum is the FIXED catch-up target every replica
 #            must reach in `after` samples, instead of the moving maximum —
-#            target rows are not checked themselves)
+#            target rows must cover every node/partition replica, else the
+#            run fails: a missing leader would lower the target)
 #   sample = sample number, increasing over time
 # A line "<phase> <sample> mark" registers a sample with no replica rows, so a
 # sampling round in which every scrape failed is still checked (and fails).
@@ -24,7 +25,12 @@
 BEGIN { for (p = 0; p < partitions + 0; p++) parts[p] = 1 }
 {
   ph = $1; s = $2; n = $3; p = $4; a = $5 + 0
-  if (ph == "target") { if (n != "mark" && (!(p in tmx) || a > tmx[p])) tmx[p] = a; next }
+  if (ph == "target") {
+    tseen = 1; if (n == "mark") next
+    tcov[n, p] = 1; parts[p] = 1
+    if (!(p in tmx) || a > tmx[p]) tmx[p] = a
+    next
+  }
   key = ph SUBSEP s
   if (!(key in seen)) { seen[key] = 1; order[++ns] = key; sph[ns] = ph; snum[ns] = s }
   if (n == "mark") next
@@ -35,6 +41,11 @@ BEGIN { for (p = 0; p < partitions + 0; p++) parts[p] = 1 }
   sum[key, n] += a
 }
 END {
+  # An incomplete target sample (a scrape failed or omitted a replica) could
+  # lower the target below the true leader, so it must cover every replica.
+  if (tseen) for (n = 0; n < nodes; n++) for (p in parts)
+    if (!((n, p) in tcov)) printf "node %d: FAILED (partition %s replica missing in target sample)\n", n, p
+  if (ns == 0 && tseen) exit
   if (ns == 0) { print "cluster: FAILED (no nanobpm_raft_last_applied_index samples; binary predates #2296 or scrapes failed)"; exit }
   have_during = 0; have_after = 0
   for (i = 1; i <= ns; i++) {

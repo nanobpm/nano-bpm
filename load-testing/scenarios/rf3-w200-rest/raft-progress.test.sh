@@ -53,6 +53,15 @@ healthy | check healthy pass "" || fails=$((fails+1))
 { for n in 0 1 2; do echo "target 0 $n 0 100"; done
   echo "after 1 0 0 104"; echo "after 1 1 0 103"; echo "after 1 2 0 99"
 } | check short-of-target fail "node 2: FAILED (partition 0 replica 1 entries behind (bound 0) in after sample 1)" 1 || fails=$((fails+1))
+# a target scrape that missed the leader must not lower the target (100/80/80).
+{ echo "target 0 mark"; for n in 1 2; do echo "target 0 $n 0 80"; done
+  echo "after 1 0 0 100"; echo "after 1 1 0 80"; echo "after 1 2 0 80"
+} | check target-missing-leader fail "node 0: FAILED (partition 0 replica missing in target sample)" 1 || fails=$((fails+1))
+# a target round where every scrape failed (only its marker) fails too.
+{ echo "target 0 mark"; for n in 0 1 2; do echo "after 1 $n 0 10"; done
+} | check target-all-scrapes-failed fail "node 0: FAILED (partition 0 replica missing in target sample)" 1 || fails=$((fails+1))
+# a complete target alone (the shell's retry probe) reports nothing.
+{ echo "target 0 mark"; for n in 0 1 2; do echo "target 0 $n 0 10"; done; } | check target-only-complete pass "" 1 || fails=$((fails+1))
 # a sampling round where all three scrapes failed (only its marker survives).
 { for s in 1 2 3; do echo "during $s mark"; [ "$s" = 2 ] && continue; for n in 0 1 2; do echo "during $s $n 0 $((s*10))"; done; done
   echo "after 4 mark"; for n in 0 1 2; do echo "after 4 $n 0 40"; done
