@@ -40,7 +40,7 @@
     "@types/ws": "^8.5.12",
     "tsup": "^8.3.0",
     "typescript": "^5.6.0",
-    "vitest": "^2.1.0"
+    "vitest": "^5.1.2"
   },
   "keywords": ["nanobpmn", "camunda", "bpmn", "websocket", "stream", "job-worker"],
   "license": "SEE LICENSE IN ../../LICENSE"
