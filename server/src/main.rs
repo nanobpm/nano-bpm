@@ -35898,9 +35898,22 @@ fn write_deploy_raft_log_marker(dir: &Path) -> std::io::Result<()> {
     }
     let file = std::fs::File::create(&marker)?;
     file.sync_all()?;
-    if let Some(parent) = marker.parent() {
+    sync_marker_parent_dir(marker.parent())
+}
+
+/// Makes the marker's directory entry durable. On Unix this is a directory
+/// fsync, and a failure propagates (fail closed). Windows cannot flush a
+/// directory handle (`FlushFileBuffers` on one opened read-only returns
+/// `ERROR_ACCESS_DENIED`) and NTFS journals the entry with the file's own
+/// `sync_all`, so there it is a no-op: propagating that error would fence
+/// partition 0 on every Windows boot.
+fn sync_marker_parent_dir(parent: Option<&Path>) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = parent {
         std::fs::File::open(parent)?.sync_all()?;
     }
+    #[cfg(not(unix))]
+    let _ = parent;
     Ok(())
 }
 
