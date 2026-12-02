@@ -901,3 +901,18 @@ async fn live_camunda_error_corpus_differential() {
         fixed.len(),
     );
 }
+
+/// Native titles 404/405 HTTP-layer rejections from `canonical_reason()`;
+/// WASM uses the shared constants. Pin them together so they cannot drift.
+#[test]
+fn shared_http_layer_titles_match_canonical_reasons() {
+    use nanobpmn_request_diagnostics::{METHOD_NOT_ALLOWED_TITLE, ROUTE_NOT_FOUND_TITLE};
+    for (status, title) in [
+        (StatusCode::BAD_REQUEST, BAD_REQUEST_TITLE),
+        (StatusCode::NOT_FOUND, ROUTE_NOT_FOUND_TITLE),
+        (StatusCode::METHOD_NOT_ALLOWED, METHOD_NOT_ALLOWED_TITLE),
+    ] {
+        assert_eq!(http_layer_title(status), title, "{status}");
+        assert!(CAMUNDA_TITLES.contains(&title), "{title}");
+    }
+}

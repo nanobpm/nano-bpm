@@ -13,9 +13,9 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::ProcessInstanceSearchQuery>,
 ) -> models::ProcessInstanceSearchQueryResult {
-    let instances = store.process_instances();
-    let mut matched =
-        matched_process_instances(store, &instances, body.and_then(|q| q.filter.as_ref()));
+    let filter = body.and_then(|q| q.filter.as_ref());
+    let instances = process_instance_candidates(store, filter);
+    let mut matched = matched_process_instances(store, &instances, filter);
 
     let sort = query::sort_keys(
         body.and_then(|q| q.sort.as_ref()),
@@ -41,6 +41,18 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
         .map(|inst| process_instance_result(inst, &roots))
         .collect();
     models::ProcessInstanceSearchQueryResult::new(page.response, items)
+}
+
+/// The indexed candidate rows for `filter` (#1890): every instance when
+/// unfiltered, else the superset its key / definition-key predicates admit.
+fn process_instance_candidates<S: ReadSource + ?Sized>(
+    store: &S,
+    filter: Option<&models::ProcessInstanceFilter>,
+) -> Vec<readstore::ProcessInstanceRow> {
+    match filter {
+        Some(f) => store.process_instances_matching(&crate::pushdown::process_instance_pushdown(f)),
+        None => store.process_instances(),
+    }
 }
 
 /// The rows of `instances` matched by `filter` (all of them when `None`), in
@@ -88,7 +100,7 @@ pub fn process_instance_rows_page<S: ReadSource + ?Sized>(
             store.instance_count(),
         );
     }
-    let instances = store.process_instances();
+    let instances = process_instance_candidates(store, filter);
     let mut page_keys: Vec<u64> = matched_process_instances(store, &instances, filter)
         .into_iter()
         .map(|inst| inst.key)

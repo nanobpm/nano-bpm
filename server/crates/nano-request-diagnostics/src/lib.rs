@@ -197,6 +197,13 @@ pub const EXTRACTOR_PREFIXES: [&str; 6] = [
 /// property, absent body), observed on Camunda 8.10 (#2102).
 pub const BAD_REQUEST_TITLE: &str = "Bad Request";
 
+/// Camunda's `title` for a request that matches no route (Spring's
+/// reason phrase for an HTTP-layer 404, distinct from a domain `NOT_FOUND`).
+pub const ROUTE_NOT_FOUND_TITLE: &str = "Not Found";
+
+/// Camunda's `title` for a known path requested with an unsupported method.
+pub const METHOD_NOT_ALLOWED_TITLE: &str = "Method Not Allowed";
+
 /// Camunda's `title` for a body that was read but failed validation (a
 /// missing required property: `No x provided.`).
 pub const INVALID_ARGUMENT_TITLE: &str = "INVALID_ARGUMENT";

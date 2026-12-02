@@ -668,6 +668,50 @@ impl ReadModel {
             .collect()
     }
 
+    /// Routes [`ReadStore::process_instances_matching`] (#1890) over every shard.
+    pub fn process_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ProcessInstanceRow> {
+        if pushdown.is_empty_result() {
+            return Vec::new();
+        }
+        self.shards
+            .iter()
+            .flat_map(|s| s.process_instances_matching(pushdown))
+            .collect()
+    }
+
+    /// Routes [`ReadStore::element_instances_matching`] (#1890) over every shard.
+    pub fn element_instances_matching(&self, pushdown: &RowPushdown) -> Vec<ElementInstanceRow> {
+        if pushdown.is_empty_result() {
+            return Vec::new();
+        }
+        self.shards
+            .iter()
+            .flat_map(|s| s.element_instances_matching(pushdown))
+            .collect()
+    }
+
+    /// Routes [`ReadStore::jobs_matching`] (#1890) over every shard.
+    pub fn jobs_matching(&self, pushdown: &RowPushdown) -> Vec<JobRow> {
+        if pushdown.is_empty_result() {
+            return Vec::new();
+        }
+        self.shards
+            .iter()
+            .flat_map(|s| s.jobs_matching(pushdown))
+            .collect()
+    }
+
+    /// Routes [`ReadStore::incidents_matching`] (#1890) over every shard.
+    pub fn incidents_matching(&self, pushdown: &RowPushdown) -> Vec<IncidentRow> {
+        if pushdown.is_empty_result() {
+            return Vec::new();
+        }
+        self.shards
+            .iter()
+            .flat_map(|s| s.incidents_matching(pushdown))
+            .collect()
+    }
+
     // --- counts: sum across shards ---
 
     /// Total process instances across every shard (`COUNT(*)` per shard).

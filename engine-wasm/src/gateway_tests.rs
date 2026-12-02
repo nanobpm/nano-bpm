@@ -404,8 +404,11 @@ fn request_rejections_are_problem_details() {
     let mut eng = TestEngine::new();
     let res = call(&mut eng, "GET", "/v2/nothing-here", &json!(null));
     assert_eq!(res.status, 404);
+    // HTTP-layer rejections carry Spring's reason phrase, as native does (#2102).
+    assert_eq!(json_body(&res)["title"], json!("Not Found"));
     let res = call(&mut eng, "GET", "/v2/jobs/activation", &json!(null));
     assert_eq!(res.status, 405);
+    assert_eq!(json_body(&res)["title"], json!("Method Not Allowed"));
     let res = call(
         &mut eng,
         "POST",
@@ -708,6 +711,8 @@ fn query_parameters_are_form_decoded() {
         &json!({}),
     );
     assert_eq!(res.status, 400, "{}", res.body);
+    // A query decode failure is unreadable input, titled as native (#2102).
+    assert_eq!(json_body(&res)["title"], json!("Bad Request"));
     for bad in [
         "truncateValues=%6",
         "truncateValues=%zz",
@@ -723,6 +728,7 @@ fn query_parameters_are_form_decoded() {
             &json!({}),
         );
         assert_eq!(res.status, 400, "{bad}: {}", res.body);
+        assert_eq!(json_body(&res)["title"], json!("Bad Request"), "{bad}");
     }
 }
 

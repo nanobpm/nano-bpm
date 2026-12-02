@@ -28,7 +28,7 @@ use nanobpmn_engine_core::{
 };
 use nanobpmn_request_diagnostics::{
     decode_title, is_untagged_mismatch, json_syntax_detail, one_of_required_detail, public_detail,
-    sanitize_detail, BAD_REQUEST_TITLE,
+    sanitize_detail, BAD_REQUEST_TITLE, METHOD_NOT_ALLOWED_TITLE, ROUTE_NOT_FOUND_TITLE,
 };
 use nanobpmn_search::{models, types};
 use serde::Serialize;
@@ -357,6 +357,17 @@ impl Problem {
         }
     }
 
+    /// An unreadable request (a query value that does not convert), titled
+    /// `Bad Request` as native's query extractor rejection is (#2102).
+    fn bad_request(detail: impl Into<String>) -> Self {
+        Problem {
+            status: 400,
+            title: BAD_REQUEST_TITLE.to_string(),
+            detail: detail.into(),
+            untagged_mismatch: false,
+        }
+    }
+
     /// A request body that could not be decoded, titled from the raw
     /// diagnostic as the native error-parity layer titles it (`Bad Request`,
     /// or `INVALID_ARGUMENT` for a missing field, #2102).
@@ -424,7 +435,7 @@ fn form_decode(raw: &str) -> Result<String, Problem> {
                     .and_then(|h| std::str::from_utf8(h).ok())
                     .and_then(|h| u8::from_str_radix(h, 16).ok())
                     .ok_or_else(|| {
-                        Problem::invalid(format!("invalid percent-escape in query: {raw:?}"))
+                        Problem::bad_request(format!("invalid percent-escape in query: {raw:?}"))
                     })?;
                 out.push(byte);
                 i += 2;
@@ -434,7 +445,7 @@ fn form_decode(raw: &str) -> Result<String, Problem> {
         i += 1;
     }
     String::from_utf8(out)
-        .map_err(|_| Problem::invalid(format!("query component is not UTF-8: {raw:?}")))
+        .map_err(|_| Problem::bad_request(format!("query component is not UTF-8: {raw:?}")))
 }
 
 fn split_target(raw: &str) -> Target<'_> {
@@ -504,15 +515,19 @@ fn resolve(method: &str, path: &str) -> Result<(&'static Route, Vec<String>), Pr
     if path_known {
         return Err(Problem {
             status: 405,
-            title: "METHOD_NOT_ALLOWED".to_string(),
+            title: METHOD_NOT_ALLOWED_TITLE.to_string(),
             detail: format!("{method} is not supported on {path}"),
             untagged_mismatch: false,
         });
     }
-    Err(Problem::of(
-        ProblemKind::NotFound,
-        format!("no operation is served at {method} {path} by the in-browser engine"),
-    ))
+    // An HTTP-layer route miss, titled as native titles it (`Not Found`),
+    // unlike a domain `NOT_FOUND` from a handler (#2102).
+    Err(Problem {
+        status: 404,
+        title: ROUTE_NOT_FOUND_TITLE.to_string(),
+        detail: format!("no operation is served at {method} {path} by the in-browser engine"),
+        untagged_mismatch: false,
+    })
 }
 
 /// The detail of the native gateway's 415 as production serves it: axum's
@@ -1102,7 +1117,7 @@ impl TestEngine {
                     None | Some("true") => true,
                     Some("false") => false,
                     Some(other) => {
-                        return Err(Problem::invalid(format!(
+                        return Err(Problem::bad_request(format!(
                             "truncateValues must be true or false, got {other:?}"
                         )))
                     }
