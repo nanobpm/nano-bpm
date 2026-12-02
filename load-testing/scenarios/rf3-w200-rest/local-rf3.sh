@@ -68,6 +68,6 @@ done
       END { if (k) printf "node %d: completed/s=%.0f (PROGRESS mean over %d ticks)\n", n, sum/k, k; else printf "node %d: no data\n", n }' "$OUT/loadgen-$i.log"
   done
   for i in 0 1 2; do
-    echo "node $i AppendEntries 1s timeouts: $(grep -c 'timeout after' "$OUT/node-$i.log" || true)"
+    echo "node $i AppendEntries 1s timeouts: $(grep -cE 'timeout after .* when AppendEntries' "$OUT/node-$i.log" || true)"
   done
 } | tee "$OUT/summary.txt"
