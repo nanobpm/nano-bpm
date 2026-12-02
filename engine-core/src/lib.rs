@@ -117,8 +117,8 @@ pub use command::{
     UserTaskChangeset, VariableInstruction,
 };
 pub use command::{OrphanIncidentStamp, OrphanKind};
-#[cfg(feature = "serde")]
 pub use engine::deployment_set::DeploymentSetStamp;
+#[cfg(feature = "serde")]
 pub use engine::EngineSnapshot;
 pub use engine::SNAPSHOT_FORMAT_VERSION;
 mod lease;
