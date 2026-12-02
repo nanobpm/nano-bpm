@@ -67,3 +67,6 @@ nano-version-stamp = { path = "../nano-version-stamp" }
 # `clippy.toml` (`allow-unwrap-in-tests` / `allow-expect-in-tests`).
 unwrap_used = "deny"
 expect_used = "deny"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

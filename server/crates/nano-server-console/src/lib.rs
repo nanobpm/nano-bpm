@@ -47,6 +47,7 @@ pub mod config;
 pub mod connectors;
 use nano_data_envelope as envelope_scan;
 pub mod extensions;
+pub mod local_operator;
 pub mod projects;
 pub mod pty;
 pub mod server_update;
@@ -1128,8 +1129,38 @@ async fn gateway_proxy(
             .into_response();
     }
 
+    // Issue #2299: only allowlisted targets, never this server itself.
+    let parsed = match reqwest::Url::parse(&target) {
+        Ok(u) => u,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, format!("bad X-Gateway-Target: {e}")).into_response();
+        }
+    };
+    let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default()) else {
+        return (StatusCode::BAD_REQUEST, "X-Gateway-Target needs a host").into_response();
+    };
+    let allowlist = std::env::var(GATEWAY_PROXY_TARGETS_ENV).unwrap_or_default();
+    if !gateway_proxy_target_allowed(&parsed, &allowlist) {
+        return (
+            StatusCode::FORBIDDEN,
+            format!(
+                "gateway proxy target {target} is not allowed: only loopback gateways or \
+                 origins listed in {GATEWAY_PROXY_TARGETS_ENV} may be proxied"
+            ),
+        )
+            .into_response();
+    }
+    if local_operator::host_port_is_self(host, port).await {
+        return (
+            StatusCode::FORBIDDEN,
+            "the gateway proxy cannot target this server itself",
+        )
+            .into_response();
+    }
+
     let url = format!("{target}/{rest}");
     let client = match reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
     {
@@ -1159,6 +1190,7 @@ async fn gateway_proxy(
             req = req.header(name, v);
         }
     }
+    req = req.header(local_operator::PROXIED_HEADER, "1");
     if !body.is_empty() {
         req = req.body(body.to_vec());
     }
@@ -1174,11 +1206,9 @@ async fn gateway_proxy(
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let ct = upstream.headers().get(header::CONTENT_TYPE).cloned();
     let cd = upstream.headers().get(header::CONTENT_DISPOSITION).cloned();
-    let bytes = match upstream.bytes().await {
+    let bytes = match read_capped(upstream, GATEWAY_PROXY_MAX_RESPONSE_BYTES).await {
         Ok(b) => b,
-        Err(e) => {
-            return (StatusCode::BAD_GATEWAY, format!("upstream read: {e}")).into_response();
-        }
+        Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
     };
 
     let mut out = Response::new(axum::body::Body::from(bytes));
@@ -1190,6 +1220,55 @@ async fn gateway_proxy(
         out.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
     out
+}
+
+/// Env var: comma-separated origins (`https://host:port`) the gateway proxy may
+/// target besides loopback gateways (issue #2299).
+pub const GATEWAY_PROXY_TARGETS_ENV: &str = "NANOBPM_GATEWAY_PROXY_TARGETS";
+
+/// Largest upstream response the gateway proxy buffers (issue #2299).
+const GATEWAY_PROXY_MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Whether the gateway proxy may target `url`: a loopback host (a local
+/// `c8run`, the documented use) or an origin in the comma-separated
+/// `allowlist`. The self-target refusal is applied separately.
+fn gateway_proxy_target_allowed(url: &reqwest::Url, allowlist: &str) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    if loopback {
+        return true;
+    }
+    let origin = url.origin().ascii_serialization();
+    allowlist
+        .split(',')
+        .map(|o| o.trim().trim_end_matches('/'))
+        .any(|o| !o.is_empty() && o.eq_ignore_ascii_case(&origin))
+}
+
+/// Reads an upstream body, failing once it exceeds `cap` bytes.
+async fn read_capped(upstream: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
+    if upstream
+        .content_length()
+        .is_some_and(|n| n > cap as u64)
+    {
+        return Err(format!("upstream response exceeds {cap} bytes"));
+    }
+    let mut out = Vec::new();
+    let mut stream = upstream.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("upstream read: {e}"))?;
+        if out.len().saturating_add(chunk.len()) > cap {
+            return Err(format!("upstream response exceeds {cap} bytes"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1422,6 +1501,7 @@ async fn app_view_proxy_inner(
         }
         req = req.header(k, v);
     }
+    req = req.header(local_operator::PROXIED_HEADER, "1");
     if !body.is_empty() {
         req = req.body(body.to_vec());
     }
@@ -1479,6 +1559,16 @@ async fn app_view_resolve_port(name: &str) -> Result<u16, Box<Response>> {
     }
     let ui = sup.app_ui(name).await;
     match ui.port {
+        // Issue #2299: an app may not point its UI port at this server.
+        Some(p) if ui.enabled && local_operator::host_port_is_self("127.0.0.1", p).await => {
+            Err(Box::new(
+                (
+                    StatusCode::FORBIDDEN,
+                    "the app view cannot proxy to this server itself",
+                )
+                    .into_response(),
+            ))
+        }
         Some(p) if ui.enabled => Ok(p),
         _ => Err(Box::new(
             (
@@ -1552,6 +1642,10 @@ async fn app_view_ws_tunnel(
             request.headers_mut().insert(name, v);
         }
     }
+    request.headers_mut().insert(
+        local_operator::PROXIED_HEADER,
+        axum::http::HeaderValue::from_static("1"),
+    );
 
     let (upstream, response) = match tokio_tungstenite::connect_async(request).await {
         Ok(pair) => pair,
@@ -4735,6 +4829,11 @@ pub fn request_is_loopback(peer: &nano_server_net::PeerAddr, headers: &HeaderMap
     if !peer.0.ip().is_loopback() {
         return false;
     }
+    // A request one of our own proxies forwarded (issue #2299) arrives from a
+    // loopback socket but speaks for a remote caller: never local.
+    if headers.contains_key(local_operator::PROXIED_HEADER) {
+        return false;
+    }
     let host = headers
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -5357,6 +5456,118 @@ mod app_view_ws_tests {
         );
 
         super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    // ---- Issue #2299: the proxies must never reach this server itself ----
+
+    #[tokio::test]
+    async fn app_view_http_refuses_self_target() {
+        let _g = glock();
+        let name = "self_http";
+        let console = start_console().await;
+        super::local_operator::register_self_port(console);
+        super::projects::supervisor()
+            .test_force_running(name, console)
+            .await;
+        let resp = reqwest::get(format!("http://127.0.0.1:{console}/console/app-view/{name}/"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn app_view_ws_refuses_self_target() {
+        let _g = glock();
+        let name = "self_ws";
+        let console = start_console().await;
+        super::local_operator::register_self_port(console);
+        super::projects::supervisor()
+            .test_force_running(name, console)
+            .await;
+        match connect(console, name, "agentic", &[]).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(resp.status(), 403);
+            }
+            other => panic!("expected a 403 handshake refusal, got {:?}", other.is_ok()),
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_proxy_refuses_self_target_and_marks_requests() {
+        let app = Router::new().route("/console/api/gateway-proxy/{*path}", any(super::gateway_proxy));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        super::local_operator::register_self_port(port);
+        let client = reqwest::Client::new();
+        for target in [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
+            format!("http://0.0.0.0:{port}"),
+        ] {
+            let resp = client
+                .get(format!("http://127.0.0.1:{port}/console/api/gateway-proxy/v2/topology"))
+                .header("x-gateway-target", &target)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN, "{target}");
+        }
+
+        // A non-loopback, non-allowlisted target is refused.
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/console/api/gateway-proxy/v2/topology"))
+            .header("x-gateway-target", "http://203.0.113.9:8080")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // A loopback upstream receives the proxied marker, and redirects are
+        // returned rather than followed.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let upstream = Router::new().route(
+            "/{*p}",
+            any(move |headers: axum::http::HeaderMap| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(headers.contains_key(super::local_operator::PROXIED_HEADER));
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/elsewhere")],
+                    )
+                }
+            }),
+        );
+        let ul = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uport = ul.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(ul, upstream).await.unwrap();
+        });
+        let resp = client
+            .get(format!("http://127.0.0.1:{port}/console/api/gateway-proxy/v2/topology"))
+            .header("x-gateway-target", format!("http://127.0.0.1:{uport}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(rx.recv().await, Some(true));
+    }
+
+    #[test]
+    fn gateway_proxy_allowlist() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(super::gateway_proxy_target_allowed(&u("http://localhost:8088"), ""));
+        assert!(super::gateway_proxy_target_allowed(&u("http://127.0.0.1:26500"), ""));
+        assert!(!super::gateway_proxy_target_allowed(&u("http://10.0.0.5:8080"), ""));
+        assert!(!super::gateway_proxy_target_allowed(&u("http://169.254.169.254"), ""));
+        assert!(super::gateway_proxy_target_allowed(
+            &u("https://c8.example:443"),
+            "http://other, https://c8.example"
+        ));
     }
 }
 

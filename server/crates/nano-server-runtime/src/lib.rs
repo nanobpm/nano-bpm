@@ -36,5 +36,6 @@ pub mod deepthi;
 pub mod drain_guard;
 pub mod partition;
 pub mod placement;
+pub mod net_exposure;
 pub mod recovery_throttle;
 pub mod runtime_config;

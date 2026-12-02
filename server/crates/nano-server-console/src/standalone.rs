@@ -416,11 +416,26 @@ pub async fn run(peers: Vec<String>) {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(8080);
-    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+    // Loopback by default (issue #2299); same opt-in as the gateway.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let listen_ip = match nano_server_runtime::net_exposure::resolve_listen_ip(
+        std::env::var(nano_server_runtime::net_exposure::LISTEN_ENV)
+            .ok()
+            .as_deref(),
+        &args,
+    ) {
+        Ok(ip) => ip,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let addr = std::net::SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|e| panic!("failed to bind {addr}: {e}"));
     let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    crate::local_operator::register_self_port(local_port);
     println!("LISTENING_PORT={local_port}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
