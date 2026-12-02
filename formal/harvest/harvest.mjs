@@ -591,7 +591,7 @@ export function isIdentityHelper(src, name) {
   while ((m = decl.exec(code))) {
     // Skip call sites: a declaration is preceded by a return type.
     const before = code.slice(0, m.index).trimEnd();
-    if (!/[A-Za-z0-9_$>\]]$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
+    if (!/(?:[A-Za-z0-9_$\]]|(?<!-)>)$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
     const params = m[1].trim();
     const pm = /^(?:final\s+)?[A-Za-z_$][A-Za-z0-9_$.]*\s*(?:<[^()]*>)?\s+([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(params);
     if (!pm) return false;
@@ -612,8 +612,8 @@ export function isIdentityHelper(src, name) {
   const bodyless = new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}\\s*\\(([^()]*)\\)\\s*(?:throws\\s[^{;]*)?;`, 'g');
   while ((m = bodyless.exec(code))) {
     const before = code.slice(0, m.index).trimEnd();
-    if (!/[A-Za-z0-9_$>\]]$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
-    if (splitParams(m[1]).every((p) => /[A-Za-z0-9_$>\]]\s+[A-Za-z_$][A-Za-z0-9_$]*$/.test(p))) return false;
+    if (!/(?:[A-Za-z0-9_$\]]|(?<!-)>)$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
+    if (splitParams(m[1]).every((p) => /(?:[A-Za-z0-9_$\]]|(?<!-)>)\s+[A-Za-z_$][A-Za-z0-9_$]*$/.test(p))) return false;
   }
   return found > 0;
 }
@@ -697,7 +697,7 @@ export function isFieldReassigned(code, name) {
     const before = code.slice(0, m.index).trimEnd();
     if (before.endsWith('.')) continue; // some other object's member
     // A declaration initialiser is preceded by its type (`Consumer<…> x =`, `var x =`).
-    if (/[A-Za-z0-9_$>\]]$/.test(before) && !/(?:^|[^A-Za-z0-9_$])(?:return|else|case)$/.test(before)) continue;
+    if (/(?:[A-Za-z0-9_$\]]|(?<!-)>)$/.test(before) && !/(?:^|[^A-Za-z0-9_$])(?:return|else|case)$/.test(before)) continue;
     return true;
   }
   return false;
@@ -1412,9 +1412,9 @@ function oneParamDeclarations(code, name) {
   let m;
   while ((m = decl.exec(code))) {
     const before = code.slice(0, m.index).trimEnd();
-    if (!/[A-Za-z0-9_$>\]]$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
+    if (!/(?:[A-Za-z0-9_$\]]|(?<!-)>)$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
     const ps = splitParams(m[1]);
-    if (m[2] === ';' && !ps.every((p) => /[A-Za-z0-9_$>\]]\s+[A-Za-z_$][A-Za-z0-9_$]*$/.test(p))) continue;
+    if (m[2] === ';' && !ps.every((p) => /(?:[A-Za-z0-9_$\]]|(?<!-)>)\s+[A-Za-z_$][A-Za-z0-9_$]*$/.test(p))) continue;
     if (ps.length === 1) n++;
   }
   return n;
@@ -1453,7 +1453,7 @@ function resolvesToField(code, pos, f) {
 function shadowedByLocal(code, from, pos, f) {
   const n = esc(f);
   const scope = code.slice(from, pos);
-  const local = new RegExp(`(?:\\bvar|(?<!\\b(?:return|throw|else|case|new|yield))[A-Za-z0-9_$>\\]])\\s+${n}\\s*[=;:]`, 'g');
+  const local = new RegExp(`(?:\\bvar|(?<!\\b(?:return|throw|else|case|new|yield))(?:[A-Za-z0-9_$\\]]|(?<!-)>))\\s+${n}\\s*[=;:]`, 'g');
   const lambda = new RegExp(`(?:(?<![A-Za-z0-9_$.])${n}\\s*->|\\([^()]*(?<![A-Za-z0-9_$.])${n}\\s*\\)\\s*->)`, 'g');
   // A binding shadows only while its lexical scope is still open at `pos`:
   // a local's enclosing block, or a lambda's body (#2264 review).
@@ -1484,7 +1484,8 @@ function resolvesToFieldOf(code, pos, f, inner) {
 /**
  * Whether a binding declared just before `from` is still in scope at `pos`:
  * no bracket opened before `from` closes in between. An expression-bodied
- * lambda (`isLambda`, body not a `{` block) also ends at a top-level `,`/`;`.
+ * lambda (`isLambda`, body not a `{` block) also ends at a top-level `,`/`;`;
+ * a block-bodied lambda ends at the `}` closing its body.
  */
 function scopeOpen(code, from, pos, isLambda) {
   let i = from;
@@ -1495,7 +1496,10 @@ function scopeOpen(code, from, pos, isLambda) {
     const c = code[k];
     if (c === '(' || c === '{' || c === '[') depth++;
     else if (c === ')' || c === '}' || c === ']') {
-      if (--depth < 0) {
+      // A block-bodied lambda's parameter goes out of scope at the `}` that
+      // closes its body (#2305 review).
+      if (--depth === 0 && isLambda && !exprLambda && k >= i) return false;
+      if (depth < 0) {
         // A local declared in a `for (...)` / `try (...)` header stays in
         // scope through the statement that header governs (#2264 review).
         if (c !== ')' || isLambda) return false;
@@ -1544,7 +1548,7 @@ function isDeclarationAt(code, pos, f) {
     if (close >= 0 && open >= 0 && !/[()]/.test(code.slice(open + 1, close)) && /^\)\s*->/.test(code.slice(close))) return true;
   }
   const before = code.slice(Math.max(0, pos - 80), pos);
-  if (/^\s*[=;:]/.test(after) && /(?:\bvar|(?<!\b(?:return|throw|else|case|new|yield))[A-Za-z0-9_$>\]])\s+$/.test(before)) return true;
+  if (/^\s*[=;:]/.test(after) && /(?:\bvar|(?<!\b(?:return|throw|else|case|new|yield))(?:[A-Za-z0-9_$\]]|(?<!-)>))\s+$/.test(before)) return true;
   return false;
 }
 
@@ -1583,7 +1587,7 @@ function enclosingMethod(src, at, all = null) {
     const before = src.slice(Math.max(0, m.index - 80), m.index);
     if (/\b(if|for|while|switch|catch|synchronized|new|return)\s*$/.test(before) ||
         ['if', 'for', 'while', 'switch', 'catch', 'synchronized'].includes(m[1])) continue;
-    if (!/[A-Za-z0-9_$>\]]\s+$/.test(before)) continue;
+    if (!/(?:[A-Za-z0-9_$\]]|(?<!-)>)\s+$/.test(before)) continue;
     // Only a method whose brace-matched body CONTAINS `at` encloses it — a
     // local/anonymous-class method that already ended does not (#2264 review).
     const open = m.index + m[0].length - 1;
@@ -1669,7 +1673,7 @@ function isClassBodyOpen(code, i) {
  * regardless of declaration order.
  */
 function nestedClassFieldBrace(code, pos, f) {
-  const decl = new RegExp(`[A-Za-z0-9_$>\\]]\\s+${esc(f)}\\s*[=;,]`, 'g');
+  const decl = new RegExp(`(?:[A-Za-z0-9_$\\]]|(?<!-)>)\\s+${esc(f)}\\s*[=;,]`, 'g');
   let depth = 0;
   for (let i = pos - 1; i >= 0; i--) {
     const c = code[i];

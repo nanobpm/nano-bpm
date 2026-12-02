@@ -1647,3 +1647,30 @@ test('nested local shadowing: an inner non-Consumer local hides the outer Consum
     assert.deepEqual(miKinds(c), []);
   }
 });
+
+test('a completed lambda parameter (block or expression body) no longer shadows the field (#2305 review)', () => {
+  const chain = 'Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(MI)).endEvent().done();';
+  const C = 'Consumer<MultiInstanceLoopCharacteristicsBuilder>';
+  for (const kind of ['parallel', 'sequential']) {
+    for (const body of ['{ MI.sequential(); }', 'MI.sequential()']) {
+      const [c] = parseFile(`class T { private static final ${C} MI = m -> m.${kind}();
+        void test() { ${C} other = MI -> ${body}; ${chain} } }`);
+      assert.equal(c.reason, null, `${body}: ${JSON.stringify(c)}`);
+      assert.deepEqual(miKinds(c), [kind]);
+    }
+  }
+});
+
+test('a lambda arrow returning a name is not a declaration of it (#2305 review)', () => {
+  const chain = 'Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(MI)).endEvent().done();';
+  const C = 'Consumer<MultiInstanceLoopCharacteristicsBuilder>';
+  for (const kind of ['parallel', 'sequential']) {
+    for (const pre of [`final ${C} MI = m -> m.${kind}();`, '']) {
+      const fld = pre ? '' : `private static final ${C} MI = m -> m.${kind}();`;
+      const [c] = parseFile(`class T { ${fld} void test() { ${pre}
+        Supplier<${C}> copy = () -> MI; ${chain} } }`);
+      assert.equal(c.reason, null, JSON.stringify(c));
+      assert.deepEqual(miKinds(c), [kind]);
+    }
+  }
+});
