@@ -2701,13 +2701,13 @@ mod cluster_variable_tests {
         // In-memory member: nothing to repair.
         assert_eq!(
             super::repair_legacy_partition0_log_dir(None, false),
-            (None, false)
+            super::P0Hosting::Host(None)
         );
 
         // Absent dir (a fresh node): hosted as-is, nothing moved.
         assert_eq!(
             super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
-            (Some(dir.clone()), false)
+            super::P0Hosting::Host(Some(dir.clone()))
         );
         assert!(asides(&root).is_empty());
 
@@ -2715,14 +2715,14 @@ mod cluster_variable_tests {
         legacy(&dir);
         assert_eq!(
             super::repair_legacy_partition0_log_dir(Some(dir.clone()), true),
-            (Some(dir.clone()), false)
+            super::P0Hosting::OwnerLegacy(dir.clone())
         );
         assert!(dir.join("log.bin").exists(), "the owner's state is kept");
 
         // A non-owner's unmarked state is moved aside, intact.
         assert_eq!(
             super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
-            (Some(dir.clone()), false)
+            super::P0Hosting::Host(Some(dir.clone()))
         );
         assert!(!dir.exists(), "the member boots from an empty dir");
         let moved = asides(&root);
@@ -2739,12 +2739,12 @@ mod cluster_variable_tests {
         assert!(root.join("raft").join("p0.deploy-raft-log").exists());
         assert_eq!(
             super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
-            (Some(dir.clone()), false)
+            super::P0Hosting::Host(Some(dir.clone()))
         );
         assert!(dir.join("log.bin").exists(), "a marked member resumes");
         assert_eq!(asides(&root).len(), 1);
 
-        // A FAILED move leaves the legacy state in place and reports it, so
+        // A FAILED move fences partition 0 (not hosted) and leaves it unmarked, so
         // the caller does not stamp the marker and the next boot retries.
         #[cfg(unix)]
         {
@@ -2759,9 +2759,12 @@ mod cluster_variable_tests {
             } else {
                 assert_eq!(
                     super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
-                    (Some(dir.clone()), true)
+                    super::P0Hosting::Fenced
                 );
-                assert!(dir.join("log.bin").exists(), "the legacy state is resumed");
+                assert!(
+                    dir.join("log.bin").exists(),
+                    "the legacy state is left in place, unhosted"
+                );
             }
             std::fs::set_permissions(&raft, std::fs::Permissions::from_mode(0o755)).unwrap();
             assert!(
@@ -21552,7 +21555,7 @@ impl ServerImpl {
             // the state machine to apply the replicated log into.
             // #2241: set when the legacy partition-0 repair could not move the
             // unmarked state aside, so the marker below is NOT stamped over it.
-            let mut p0_legacy_state_kept = false;
+            let mut p0_owner_legacy = false;
             for p in topology.replica_partitions() {
                 // Phase E hand-off (NANOBPMN_RECLAIM_HANDOFF): defer hosting a
                 // partition this node OWNS until AFTER the incumbent probe below.
@@ -21619,10 +21622,14 @@ impl ServerImpl {
                 // #2241 upgrade repair: a legacy partition-0 replica that never
                 // folded deployments from the Raft log resyncs from the owner.
                 let log_dir = if p == 0 {
-                    let (dir, legacy_kept) =
-                        repair_legacy_partition0_log_dir(log_dir, topology.is_local(0));
-                    p0_legacy_state_kept = legacy_kept;
-                    dir
+                    match repair_legacy_partition0_log_dir(log_dir, topology.is_local(0)) {
+                        P0Hosting::Host(dir) => dir,
+                        P0Hosting::OwnerLegacy(dir) => {
+                            p0_owner_legacy = true;
+                            Some(dir)
+                        }
+                        P0Hosting::Fenced => continue,
+                    }
                 } else {
                     log_dir
                 };
@@ -21778,10 +21785,31 @@ impl ServerImpl {
                 }
             }
 
+            // #2241: the owner's legacy log lacks pre-#2229 deployments, so a
+            // resyncing replica must never replay it — compact it to a snapshot
+            // BEFORE the group forms. On failure leave it unmarked so the next
+            // boot retries.
+            let mut p0_compact_failed = false;
+            if p0_owner_legacy && let Some(part) = server.raft_registry().get(0) {
+                match part.compact_to_applied(30_000).await {
+                    Ok(index) => tracing::info!(
+                        "raft: compacted partition 0's legacy log through index {index} so \
+                         replicas resync from the owner's snapshot (#2241)"
+                    ),
+                    Err(e) => {
+                        p0_compact_failed = true;
+                        tracing::error!(
+                            "raft: could not compact partition 0's legacy log ({e}); a \
+                             resyncing replica may replay it without pre-#2229 deployments \
+                             — retried on the next boot (#2241)"
+                        );
+                    }
+                }
+            }
             // #2241: partition 0's member now folds every deployment from the
             // Raft log — stamp its durable dir so a later boot never takes it
             // for pre-#2229 legacy state.
-            if !p0_legacy_state_kept
+            if !p0_compact_failed
                 && server.raft_registry().get(0).is_some()
                 && let Some(dir) = raft_log_dir_for(0)
                 && let Err(e) = write_deploy_raft_log_marker(&dir)
@@ -35750,35 +35778,50 @@ fn partition0_needs_legacy_resync(owns_p0: bool, has_local_state: bool, marked: 
     !owns_p0 && has_local_state && !marked
 }
 
+/// How partition 0's member is hosted after the #2241 upgrade repair.
+#[derive(Debug, PartialEq, Eq)]
+enum P0Hosting {
+    /// Host from this dir as-is (`None` = in-memory member). Already marked,
+    /// fresh, or moved aside to empty on a non-owner.
+    Host(Option<PathBuf>),
+    /// This node OWNS partition 0 and its dir holds unmarked legacy state: host
+    /// it, then compact its log to a snapshot BEFORE forming the group, so a
+    /// resyncing replica installs the authoritative snapshot instead of
+    /// replaying a legacy log that lacks pre-#2229 deployments.
+    OwnerLegacy(PathBuf),
+    /// Legacy state on a non-owner could not be moved aside: do NOT host
+    /// partition 0 on this node (fail closed) — a replica missing start
+    /// subscriptions, timer arming and allocator state must never become
+    /// leader. The next boot retries the repair.
+    Fenced,
+}
+
 /// Applies the #2241 upgrade repair to partition 0's durable member directory
-/// before it is hosted: a legacy (pre-#2229, unmarked) replica directory on a
-/// node that does not own partition 0 is moved aside
-/// (`p0.legacy-<unix-secs>`, kept for the operator, never deleted), so the
-/// member boots as an EMPTY durable member — uninitialized, so it cannot
-/// campaign — and the leader (partition 0's owner, which forms the group)
-/// installs its authoritative snapshot: definitions, start subscriptions,
-/// timer arming and key allocator included. Returns the dir to host from
-/// (unchanged; `None` stays `None`) and whether unmarked legacy state was LEFT
-/// in place because the move failed. In that case the member resumes its local
-/// state, logged loudly, and the caller must NOT stamp the marker, so the next
-/// boot retries the repair instead of trusting the legacy state forever.
+/// before it is hosted. A legacy (pre-#2229, unmarked) replica directory on a
+/// node that does not own partition 0 is moved aside (`p0.legacy-<unix-secs>`,
+/// kept for the operator, never deleted), so the member boots EMPTY —
+/// uninitialized, so it cannot campaign. The owner's legacy state is the
+/// authoritative copy; it is kept but reported as [`P0Hosting::OwnerLegacy`]
+/// so the caller compacts the owner's log before the group forms, forcing the
+/// empty replica onto the owner's snapshot. A failed move yields
+/// [`P0Hosting::Fenced`].
 ///
 /// Requires the quiesced all-members upgrade the #2229 ledger entry already
-/// mandates: every replica caught up, so the owner's log holds every committed
-/// entry the moved-aside state did.
-fn repair_legacy_partition0_log_dir(
-    dir: Option<PathBuf>,
-    owns_p0: bool,
-) -> (Option<PathBuf>, bool) {
+/// mandates: every replica caught up, so the owner's state holds every
+/// committed entry the moved-aside state did.
+fn repair_legacy_partition0_log_dir(dir: Option<PathBuf>, owns_p0: bool) -> P0Hosting {
     let Some(dir) = dir else {
-        return (None, false);
+        return P0Hosting::Host(None);
     };
     let has_local_state = std::fs::read_dir(&dir)
         .map(|mut entries| entries.next().is_some())
         .unwrap_or(false);
     let marked = deploy_raft_log_marker(&dir).exists();
+    if owns_p0 && has_local_state && !marked {
+        return P0Hosting::OwnerLegacy(dir);
+    }
     if !partition0_needs_legacy_resync(owns_p0, has_local_state, marked) {
-        return (Some(dir), false);
+        return P0Hosting::Host(Some(dir));
     }
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -35789,7 +35832,7 @@ fn repair_legacy_partition0_log_dir(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "p0".to_string());
     let aside = dir.with_file_name(format!("{name}.legacy-{secs}"));
-    let legacy_kept = match std::fs::rename(&dir, &aside) {
+    match std::fs::rename(&dir, &aside) {
         Ok(()) => {
             tracing::warn!(
                 "raft: partition 0's local member state at {} predates deployments in the Raft \
@@ -35798,19 +35841,18 @@ fn repair_legacy_partition0_log_dir(
                 dir.display(),
                 aside.display()
             );
-            false
+            P0Hosting::Host(Some(dir))
         }
         Err(e) => {
             tracing::error!(
                 "raft: partition 0's local member state at {} predates deployments in the Raft \
-             log (#2229) but could not be moved aside ({e}); resuming it — its definitions \
-             may lack start subscriptions/timer arming until resynced (#2241)",
+             log (#2229) but could not be moved aside ({e}); NOT hosting partition 0 on this \
+             node until the repair succeeds on a later boot (#2241)",
                 dir.display()
             );
-            true
+            P0Hosting::Fenced
         }
-    };
-    (Some(dir), legacy_kept)
+    }
 }
 
 /// Whether the boot **purge-hole → snapshot fallback** is enabled

@@ -5160,6 +5160,46 @@ impl RaftPartition {
         m.membership_config.membership().get_joint_config().len() > 1
     }
 
+    /// Snapshots this member at its current applied index and purges its log up
+    /// to that snapshot, waiting (bounded by `timeout_ms`) for both. Afterwards
+    /// a replica that lacks any entry at or below the returned index can only
+    /// catch up by installing the snapshot, never by AppendEntries replay
+    /// (#2241: a legacy partition-0 log lacks pre-#2229 deployments, so
+    /// replaying it would rebuild a replica without them).
+    pub async fn compact_to_applied(&self, timeout_ms: u64) -> Result<u64, String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+        let applied = self.compaction_indices().0;
+        if applied == 0 {
+            return Ok(0);
+        }
+        self.raft
+            .trigger()
+            .snapshot()
+            .await
+            .map_err(|e| format!("trigger snapshot: {e}"))?;
+        while self.compaction_indices().1 < applied {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("snapshot did not reach index {applied} in time"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        self.raft
+            .trigger()
+            .purge_log(applied)
+            .await
+            .map_err(|e| format!("purge log: {e}"))?;
+        loop {
+            let purged = self.raft.metrics().borrow().purged.map(|l| l.index);
+            if purged.is_some_and(|p| p >= applied) {
+                return Ok(applied);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("log purge did not reach index {applied} in time"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     /// Applied-log index and the index the last local snapshot covers, for the
     /// compaction governor. `unsnapshotted = last_applied − snapshot` is the log
     /// tail a snapshot would compact away.
@@ -6787,6 +6827,70 @@ mod tests {
         shutdown_engine(engine).await;
         let _ = std::fs::remove_dir_all(&journal_dir);
         let _ = std::fs::remove_dir_all(&raft_dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn compact_to_applied_forces_an_empty_replica_onto_the_snapshot() {
+        // #2241: after the owner compacts its (legacy) log, an empty replica
+        // cannot replay that log from index 1 — it must install the snapshot.
+        use crate::raft_net::LocalCluster;
+        let cluster = LocalCluster::default();
+        let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let leader_engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let leader =
+            RaftPartition::bootstrap_member(0, 0, leader_engine, transport.clone(), None, false)
+                .await
+                .expect("boot leader");
+        cluster.register(0, 0, leader.raft.clone());
+        let mut members = BTreeMap::new();
+        members.insert(0, BasicNode::new("local-0"));
+        leader.initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || leader.raft.metrics().borrow().current_leader
+                == Some(0))
+            .await,
+            "leader elected"
+        );
+        leader
+            .propose(deploy_command(), 1_000)
+            .await
+            .expect("deploy");
+        let applied = leader.compaction_indices().0;
+        assert!(applied > 0);
+        let compacted = leader.compact_to_applied(5_000).await.expect("compact");
+        assert_eq!(compacted, applied);
+        assert!(
+            leader
+                .raft
+                .metrics()
+                .borrow()
+                .purged
+                .is_some_and(|p| p.index >= applied),
+            "the log is purged through the applied index"
+        );
+
+        let follower_engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let follower =
+            RaftPartition::bootstrap_member(1, 0, follower_engine, transport.clone(), None, true)
+                .await
+                .expect("boot follower");
+        cluster.register(0, 1, follower.raft.clone());
+        leader
+            .add_learner(1, BasicNode::new("local-1"))
+            .await
+            .expect("add learner");
+        assert!(
+            wait_until(10_000, || follower
+                .raft
+                .metrics()
+                .borrow()
+                .snapshot
+                .is_some_and(|s| s.index >= applied))
+            .await,
+            "the empty replica catches up through the owner's snapshot"
+        );
+        leader.raft.shutdown().await.ok();
+        follower.raft.shutdown().await.ok();
     }
 
     /// #1701: a divergence-marked partition heals ITSELF through the public
