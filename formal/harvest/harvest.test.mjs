@@ -1265,3 +1265,39 @@ test('a reassigned parameterised Consumer field is not bound to its row value (#
     for (const c of chains) assert.notEqual(c.reason, null, `${write}: ${JSON.stringify(c)}`);
   }
 });
+
+// Helper-parameter binding must be sound (#2264 review round 3): only a
+// single-parameter helper binds by `name(field)` call sites, and a helper
+// parameter reassigned before the chain leaves the chain unresolved.
+test('a two-parameter overload is not bound by a one-argument call site (#2264 review)', () => {
+  const chains = parseFile(`class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"parallel", m -> m.parallel()}, {"sequential", m -> m.sequential()} };
+      }
+      BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> a, Consumer<MultiInstanceLoopCharacteristicsBuilder> b) {
+        return Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(a.andThen(b))).endEvent().done();
+      }
+      void t() { process(miBuilder); }
+    }`);
+  assert.equal(chains.length, 1);
+  assert.equal(chains[0].variant, null);
+});
+
+test('a helper parameter reassigned before the chain leaves every row unresolved (#2264 review)', () => {
+  const chains = parseFile(`class T {
+      @Parameterized.Parameter(1) public Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder;
+      @Parameterized.Parameters public static Object[][] p() {
+        return new Object[][] { {"parallel", m -> m.parallel()}, {"sequential", m -> m.sequential()} };
+      }
+      BpmnModelInstance process(Consumer<MultiInstanceLoopCharacteristicsBuilder> builder) {
+        builder = m -> m.sequential();
+        return Bpmn.createExecutableProcess("p").startEvent()
+          .serviceTask("t", t -> t.zeebeJobType("j").multiInstance(builder)).endEvent().done();
+      }
+      void t() { process(miBuilder); }
+    }`);
+  assert.deepEqual(chains.map((c) => c.variant), ['parallel', 'sequential']);
+  for (const c of chains) assert.match(c.reason ?? '', /parameterised-consumer-unresolved/);
+});

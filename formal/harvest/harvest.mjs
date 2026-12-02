@@ -1101,9 +1101,18 @@ function parameterisedBindings(src, at, params) {
   // A bare field name resolves to the field only when no binding in the
   // enclosing scope shadows it (#2264 review).
   for (const f of params.fields) if (fieldUse(f)) out.push([f, f]);
-  if (method) {
+  // Only a single-parameter helper binds by a one-argument `name(field)` call
+  // site: an overload of another arity would bind the wrong parameter (#2264
+  // review). Arguments are not resolved positionally.
+  if (method && method.params.length === 1) {
     for (const p of method.consumerParams) {
       if (!refs(p)) continue;
+      // A helper parameter written before the chain no longer holds the
+      // caller's value: bind it to a non-row key so every row is unresolved.
+      if (isFieldReassigned(code.slice(method.index, at), p)) {
+        out.push([p, `${p} (reassigned helper parameter)`]);
+        continue;
+      }
       // A call site binds the helper parameter to field `f` only when its
       // argument `f` resolves (lexically, at THAT call site) to the field — a
       // caller's shadowing local/parameter is a different binding (#2264 review).
