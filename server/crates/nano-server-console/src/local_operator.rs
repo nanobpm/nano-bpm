@@ -6,7 +6,9 @@
 //! over every `/console/api/**` route instead of per handler, so a new route is
 //! covered without anybody remembering to list it. The one exception is the
 //! webhook ingress (`/console/api/projects/{name}/hooks/{triggerId}`), which
-//! exists for external producers and carries its own shared-secret check.
+//! exists for external producers and carries its own shared-secret check, and
+//! an app's own webhook ingress through the app-view proxy
+//! (`/console/app-view/{name}/…/api/hooks/{id}`), which the app authenticates.
 //!
 //! The app-view reverse proxy (`/console/app-view/**`) sits behind the same
 //! layer: a proxied route is authorized exactly like the API it fronts.
@@ -44,13 +46,44 @@ pub const LOCAL_OPERATOR_PREFIXES: [&str; 3] = [
 ];
 
 /// True when `path` must come from the local operator: everything under a
-/// [`LOCAL_OPERATOR_PREFIXES`] entry except the external webhook ingress.
+/// [`LOCAL_OPERATOR_PREFIXES`] entry except the external webhook ingresses
+/// (the console's own and an app's, see [`is_app_view_webhook_ingress`]).
 pub fn requires_local_operator(path: &str) -> bool {
     let under = LOCAL_OPERATOR_PREFIXES.iter().any(|prefix| {
         path.strip_prefix(prefix)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
     });
-    under && !is_webhook_ingress(path)
+    under && !is_webhook_ingress(path) && !is_app_view_webhook_ingress(path)
+}
+
+/// An app's own webhook ingress reached through the app-view proxy:
+/// `/console/app-view/{name}/…/api/hooks/{hookId}…` — any path under an app
+/// whose segments contain `api`, `hooks`, then a non-empty hook id. External
+/// producers (e.g. remote workers calling an app's token-authenticated
+/// `app/api/hooks/abandon`) must reach these, so they stay open exactly like
+/// the console's webhook ingress; the app authenticates them itself, and the
+/// forwarded request carries [`PROXIED_HEADER`] so the app never sees it as
+/// local.
+fn is_app_view_webhook_ingress(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/console/app-view/") else {
+        return false;
+    };
+    let segs: Vec<&str> = rest.split('/').collect();
+    if segs.first().is_none_or(|name| name.is_empty()) {
+        return false;
+    }
+    // Reject dot segments (raw or percent-encoded) and backslashes so a
+    // hook-shaped prefix can't be normalized away upstream into a non-hook
+    // app route.
+    if segs
+        .iter()
+        .any(|s| *s == ".." || *s == "." || s.contains('%') || s.contains('\\'))
+    {
+        return false;
+    }
+    segs.windows(3)
+        .skip(1)
+        .any(|w| w[0] == "api" && w[1] == "hooks" && !w[2].is_empty())
 }
 
 /// `/console/api/projects/{name}/hooks/{triggerId}` — exactly that shape.
@@ -64,6 +97,14 @@ fn is_webhook_ingress(path: &str) -> bool {
         && segs[4] == "hooks"
         && !segs[5].is_empty()
 }
+
+/// The `403` detail: names every escape hatch, including
+/// [`crate::TRUSTED_PROXIES_ENV`] for a same-host reverse proxy.
+pub const FORBIDDEN_DETAIL: &str = "Open the console on this machine \
+     (http://localhost:<port>/console), or set NANOBPM_CONSOLE_REMOTE=on to allow remote \
+     peers. Behind a same-host reverse proxy (tailscale serve, nginx) that adds \
+     X-Forwarded-*/Forwarded headers, list the proxy's address in NANOBPM_TRUSTED_PROXIES \
+     (e.g. 127.0.0.1,::1).";
 
 /// Router layer: refuses a [`requires_local_operator`] request that is not
 /// [`crate::request_is_loopback`] with `403`. Fails closed when the peer
@@ -82,8 +123,7 @@ pub async fn local_operator_guard(
                 StatusCode::FORBIDDEN,
                 axum::Json(serde_json::json!({
                     "error": "the console API is available to the local operator only",
-                    "detail": "Open the console on this machine (http://localhost:<port>/console), \
-                               or set NANOBPM_CONSOLE_REMOTE=on to allow remote peers.",
+                    "detail": FORBIDDEN_DETAIL,
                 })),
             )
                 .into_response();
@@ -457,6 +497,40 @@ mod tests {
         assert!(!requires_local_operator("/console/apix"));
         assert!(requires_local_operator("/console/api"));
         assert!(!requires_local_operator("/v2/topology"));
+    }
+
+    #[test]
+    fn app_view_webhook_ingress_is_open_but_other_app_view_routes_are_local() {
+        assert!(!requires_local_operator(
+            "/console/app-view/Workforce/app/api/hooks/abandon"
+        ));
+        assert!(!requires_local_operator(
+            "/console/app-view/acme/api/hooks/h1"
+        ));
+        assert!(requires_local_operator("/console/app-view/acme/api/hooks"));
+        assert!(requires_local_operator("/console/app-view/acme/api/hooks/"));
+        assert!(requires_local_operator(
+            "/console/app-view/acme/app/api/state"
+        ));
+        assert!(requires_local_operator("/console/app-view/acme/"));
+        assert!(requires_local_operator("/console/app-view/acme"));
+        assert!(requires_local_operator(
+            "/console/app-view/acme/api/hooks/x/../../admin"
+        ));
+        assert!(requires_local_operator("/console/app-view//api/hooks/h1"));
+        assert!(requires_local_operator(
+            "/console/app-view/acme/api/hooks/x/%2e%2e/%2e%2e/admin"
+        ));
+        assert!(requires_local_operator(
+            "/console/app-view/acme/api/hooks/x\\..\\..\\admin"
+        ));
+        assert!(requires_local_operator("/console/app-view-icon/acme"));
+    }
+
+    #[test]
+    fn forbidden_detail_names_both_escape_hatches() {
+        assert!(FORBIDDEN_DETAIL.contains(crate::TRUSTED_PROXIES_ENV));
+        assert!(FORBIDDEN_DETAIL.contains(nano_server_runtime::net_exposure::CONSOLE_REMOTE_ENV));
     }
 
     #[test]

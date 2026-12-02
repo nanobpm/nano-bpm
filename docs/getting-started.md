@@ -46,6 +46,17 @@ c8ctl nano start
 This starts a single-node cluster on port `8080`. Open the web console at
 <http://localhost:8080/console>.
 
+> **Console access.** The console API (`/console/api/**`) and the app-view
+> proxy (`/console/app-view/**`) serve the **local operator only**; remote
+> callers get `403`. Webhook ingresses stay open to external producers: the
+> console's `/console/api/projects/{name}/hooks/{id}` and an app's own
+> `/console/app-view/{name}/…/api/hooks/{id}` (the app authenticates it).
+> A request carrying a forwarding header (`X-Forwarded-*`, `Forwarded`,
+> `X-Real-IP`) is never treated as local, so if you put a **same-host reverse
+> proxy** (`tailscale serve`, nginx) in front of the console, list its address
+> in `NANOBPM_TRUSTED_PROXIES` (comma-separated IPs, e.g. `127.0.0.1,::1`).
+> To open the console to remote peers entirely, set `NANOBPM_CONSOLE_REMOTE=on`.
+
 ### 3. Install the Nano Workforce extension
 
 In the console, open the **Extensions** tab (the marketplace), find **Nano
