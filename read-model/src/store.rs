@@ -945,6 +945,27 @@ fn copy_correlations_to_archive(
     copy
 }
 
+/// Deletes every correlation history row from the archive (#2147), for the
+/// authoritative [`ReadStore::reset`] whose journal-start replay re-derives
+/// them all. A no-op when the archive has no such table yet.
+fn clear_archived_correlations(conn: &Connection, archive: &Path) -> rusqlite::Result<()> {
+    attach_archive(conn, archive)?;
+    let clear = (|| -> rusqlite::Result<()> {
+        let exists: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM terminal_archive.sqlite_master \
+             WHERE type = 'table' AND name = 'correlated_message_subscriptions'",
+            [],
+            |r| r.get(0),
+        )?;
+        if exists > 0 {
+            conn.execute_batch("DELETE FROM terminal_archive.correlated_message_subscriptions")?;
+        }
+        Ok(())
+    })();
+    let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+    clear
+}
+
 /// Version of the one-time terminal-archive backfill (stored as the value of
 /// the `terminal_archive_backfilled` meta key). Bump it whenever the archived
 /// table set ([`TERMINAL_ARCHIVE_DEP_TABLES`]) grows, so a store already
@@ -2745,13 +2766,10 @@ impl ReadStore {
     /// which silently drifts as `SCHEMA` gains tables), so it can never fall
     /// behind `SCHEMA`.
     ///
-    /// The terminal-audit archive is kept (#2147). Correlation history rows
-    /// the replay re-projects overwrite their archived copies (`INSERT OR
-    /// REPLACE`), so a reused key never restores stale metadata. Rows from a
-    /// discarded journal suffix whose keys the replay does not reuse stay in
-    /// the archive and a later below-floor reseed restores them. This is a
-    /// corruption-recovery edge only, and harmless for search: those keys are
-    /// never minted again, so they cannot shadow a live correlation.
+    /// The terminal-audit archive is kept, except its correlation history
+    /// rows (#2147): the replay re-derives and writes every one through again,
+    /// so a row from a discarded history can never be restored by a later
+    /// below-floor reseed.
     pub fn reset(&self) -> rusqlite::Result<()> {
         // Serialize against the adaptive pruner's separate connection in-process
         // (see `write_lock`), exactly like `export`/`advance_exported`: `reset`
@@ -2764,6 +2782,13 @@ impl ReadStore {
         // replay that typically follows still honours the deletion.
         // #2045: a replay-from-journal rebuild re-derives every correlation
         // snapshot, so stale ones must not survive to shadow the replayed rows.
+        // #2147: the same replay re-derives (and writes through) every real
+        // correlation history row, so archived ones from the discarded history
+        // are dropped too; else a later reseed would make them searchable.
+        // Fail closed, before the destructive rebuild.
+        if let Some(archive) = &self.archive_path {
+            clear_archived_correlations(&conn, archive)?;
+        }
         rebuild_schema_preserving_retractions(&conn, false)
     }
 
@@ -14974,6 +14999,32 @@ mod element_instance_tests {
         let after = shard_b.correlated_message_subscriptions();
         assert_eq!(after.len(), 1);
         assert_eq!(after[0].element_id, "replayed", "the replayed row wins");
+        drop(shard_b);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn replay_reset_discards_archived_correlations_of_the_dropped_history() {
+        // #2147: reset() precedes a replay from the journal START, which
+        // re-derives (and writes through) every real correlation. A row from
+        // a discarded history whose key the replay does not reuse must not
+        // survive in the archive and be resurrected by a later reseed.
+        let base = temp_base("2147-discard");
+        let shard_b = ReadStore::open(Some(&base.join("b.sqlite"))).unwrap();
+        let discarded = remote_correlation_events(7_000_005, 45);
+        shard_b
+            .export(&discarded.iter().collect::<Vec<_>>())
+            .unwrap();
+        shard_b.reset().unwrap();
+        let replayed = remote_correlation_events(7_000_006, 46);
+        shard_b
+            .export(&replayed.iter().collect::<Vec<_>>())
+            .unwrap();
+        shard_b.reset_for_reseed().unwrap();
+        shard_b.replay_terminal_archive().unwrap();
+        let after = shard_b.correlated_message_subscriptions();
+        assert_eq!(after.len(), 1, "only the replayed correlation survives");
+        assert_eq!(after[0].subscription_key, 7_000_006);
         drop(shard_b);
         let _ = std::fs::remove_dir_all(&base);
     }
