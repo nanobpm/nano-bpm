@@ -31,7 +31,7 @@ both. Each node exposes the scrape-computed gauges
 `nanobpm_raft_last_applied_index{partition}` and
 `nanobpm_raft_last_log_index{partition}` for every Raft replica it hosts, and
 the partition leader also exposes `nanobpm_raft_committed_index{partition}`
-(majority-replicated index).
+(openraft's committed index).
 `local-rf3.sh` samples the applied index on every node every `RAFT_SAMPLE_S`
 (default 5) seconds across the measurement window, then once more after the
 load stops (waiting up to `RAFT_SETTLE_S`, default 30, for convergence), into

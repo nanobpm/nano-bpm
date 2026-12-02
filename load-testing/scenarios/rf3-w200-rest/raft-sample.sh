@@ -3,7 +3,7 @@
 # raft-progress.test.sh (#2296) so the phase -> metric choice has one source.
 #
 # The fixed post-load `target` uses the leader-reported COMMITTED index
-# (majority-replicated; followers emit no such series): a target taken from
+# (openraft's commit state; followers emit no such series): a target taken from
 # applied indices would let a run pass with a committed-but-unapplied tail,
 # while the longest last_log_index could include an uncommitted suffix that a
 # new leader legitimately discards, rejecting healthy replicas. The `during`
