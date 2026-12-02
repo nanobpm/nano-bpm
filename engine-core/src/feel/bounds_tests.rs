@@ -623,3 +623,20 @@ fn repeated_regex_compilation_exhausts_the_step_budget() {
         Value::Bool(false)
     );
 }
+
+/// A failed regex compilation is work too (#2301 review): an oversized
+/// pattern swallowed by an empty-list filter probe must still be charged,
+/// so repeating it cannot bypass the step budget.
+#[test]
+fn failed_regex_compilation_is_charged_even_when_suppressed() {
+    for f in [
+        "matches(\"a\", p)",
+        "replace(\"a\", p, \"b\")",
+        "split(\"a\", p)",
+    ] {
+        let e = err_of(format!(
+            "{{p: \"(a{{1000}}){{1000}}\", r: for i in 1..200 return [][{f}]}}.r"
+        ));
+        assert!(e.contains("budget") || e.contains("steps"), "{f}: {e}");
+    }
+}

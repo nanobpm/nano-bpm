@@ -1800,7 +1800,16 @@ fn compile_regex(
     flags: &str,
 ) -> Result<Regex, FeelError> {
     ctx.budget.work(pattern.chars().count())?;
-    let re = Regex::new(pattern, flags).map_err(|e| regex_error(pattern, e))?;
+    // A failed compile may have built up to `MAX_PROGRAM` instructions before
+    // rejecting; charge that bound so a failure swallowed by a caller (e.g. an
+    // empty-list filter probe) cannot repeat unbudgeted (#2301 review).
+    let re = match Regex::new(pattern, flags) {
+        Ok(re) => re,
+        Err(e) => {
+            ctx.budget.work(super::regex::MAX_PROGRAM)?;
+            return Err(regex_error(pattern, e));
+        }
+    };
     ctx.budget.work(re.program_len())?;
     Ok(re)
 }
