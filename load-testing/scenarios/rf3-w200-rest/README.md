@@ -33,7 +33,9 @@ both. Each node exposes the scrape-computed gauges
 `local-rf3.sh` samples the applied index on every node every `RAFT_SAMPLE_S`
 (default 5) seconds across the measurement window, then once more after the
 load stops (waiting up to `RAFT_SETTLE_S`, default 30, for convergence), into
-`raft-progress.txt`. `raft-progress.awk` fails the run when a replica:
+`raft-progress.txt`. The post-load catch-up target is each partition's
+longest `last_log_index` (not applied index), so an unapplied log tail fails
+the run. `raft-progress.awk` fails the run when a replica:
 
 - stops advancing (its applied total does not grow between two in-window samples),
 - trails its partition's most advanced replica by more than `RAFT_LAG_DURING`

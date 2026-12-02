@@ -79,4 +79,17 @@ healthy | check healthy pass "" || fails=$((fails+1))
 { for s in 1 2 3; do for n in 0 1 2; do echo "during $s $n 0 $((s*10))"; echo "during $s $n 1 7"; done; done
   for n in 0 1 2; do echo "after 4 $n 0 40"; echo "after 4 $n 1 7"; done
 } | check idle-partition pass "" 0 2 || fails=$((fails+1))
+# The target samples the LOG index, not the applied index (raft-sample.sh): all
+# replicas applied at 100 while the leader's log reaches 120 must fail.
+# shellcheck source=raft-sample.sh
+. "$HERE/raft-sample.sh"
+metrics='nanobpm_raft_last_applied_index{partition="0"} 100
+nanobpm_raft_last_log_index{partition="0"} 120'
+if [ "$(raft_parse target 0 0 <<<"$metrics")" = "target 0 0 0 120" ]; then echo "ok   target-uses-log-index"
+else echo "FAIL target-uses-log-index"; fails=$((fails+1)); fi
+if [ "$(raft_parse after 1 0 <<<"$metrics")" = "after 1 0 0 100" ]; then echo "ok   after-uses-applied-index"
+else echo "FAIL after-uses-applied-index"; fails=$((fails+1)); fi
+{ for n in 0 1 2; do raft_parse target 0 "$n" <<<"$metrics"; done
+  for n in 0 1 2; do raft_parse after 1 "$n" <<<"$metrics"; done
+} | check unapplied-log-tail fail "node 0: FAILED (partition 0 replica 20 entries behind (bound 0) in after sample 1)" 1 || fails=$((fails+1))
 [ "$fails" = 0 ] || { echo "$fails failing case(s)"; exit 1; }

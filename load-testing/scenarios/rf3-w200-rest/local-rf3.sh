@@ -24,7 +24,7 @@
 #     growing between in-window samples, trails its partition's most advanced
 #     replica by more than RAFT_LAG_DURING (default 5000) entries during the
 #     run or more than RAFT_LAG_AFTER (default 0) short of the fixed
-#     post-load target after it, or is missing — HTTP
+#     post-load target (the partition's longest last_log_index) after it, or is missing — HTTP
 #     readiness and positive throughput alone can mask a stalled follower,
 #     since leaders keep committing on a majority. See raft-progress.awk.
 set -euo pipefail
@@ -46,12 +46,13 @@ RAFT_LAG_DURING=${RAFT_LAG_DURING:-5000}; RAFT_LAG_AFTER=${RAFT_LAG_AFTER:-0}
 # fails, so a cluster-wide scrape failure cannot vanish from the record.
 # Partition count: one source for the cluster config and the Raft checker.
 PARTITIONS=${PARTITIONS:-12}
+# shellcheck source=raft-sample.sh
+. "$HERE/raft-sample.sh"
 raft_sample() { # <phase> <sample> [per-scrape timeout s, default 5]
   echo "$1 $2 mark"
   for i in 0 1 2; do
     curl -fsS --max-time "${3:-5}" "http://127.0.0.1:$((18080+i))/metrics" 2>/dev/null |
-      sed -n 's/^nanobpm_raft_last_applied_index{partition="\([0-9]*\)"} \([0-9]*\)$/\1 \2/p' |
-      while read -r p a; do echo "$1 $2 $i $p $a"; done || true
+      raft_parse "$1" "$2" "$i" || true
   done
 }
 raft_check() { # <after_only> <samples file>
@@ -121,8 +122,8 @@ LGRC=()
 for pid in "${LG[@]}"; do rc=0; wait "$pid" || rc=$?; LGRC+=("$rc"); done
 wait "$SAMPLER" 2>/dev/null || true; SAMPLER=""
 # Post-run convergence: once the load stops every replica must catch up to a
-# FIXED per-partition target — the most advanced replica in a first post-load
-# sample — rather than to a moving maximum (background proposals can keep the
+# FIXED per-partition target — the longest replica LOG (last_log_index, see
+# raft-sample.sh) in a first post-load sample, so an unapplied tail fails — rather than to a moving maximum (background proposals can keep the
 # leaders advancing, so exact equality across sequential scrapes is not
 # convergence). Retry until a wall-clock RAFT_SETTLE_S deadline (each scrape's
 # timeout is capped by the remaining budget, so hung endpoints cannot stretch
