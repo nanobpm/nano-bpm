@@ -1024,3 +1024,70 @@ async fn body_independent_answers_do_not_read_the_body() {
         assert_eq!(a.status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{}", a.body);
     }
 }
+
+/// The bounded whitespace look-ahead must not open a bypass (#2237): a
+/// non-object body split after a whitespace prefix longer than the cap is
+/// rejected exactly like the same bytes in one chunk, never deserialized
+/// into a single-field request (`[1]` → `CancelProcessInstanceRequest`).
+#[tokio::test]
+async fn non_object_body_after_capped_whitespace_is_still_rejected() {
+    let app = app();
+    let path = "/v2/process-instances/2251799813685249/cancellation";
+    let ws = " ".repeat(PEEK_NON_WS_CAP + 1);
+    let one = send(
+        &app,
+        Method::POST,
+        path,
+        Some("application/json"),
+        Body::from(format!("{ws}[1]")),
+    )
+    .await;
+    let split = send(
+        &app,
+        Method::POST,
+        path,
+        Some("application/json"),
+        Body::from_stream(futures_util::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from(ws.clone())),
+            Ok(bytes::Bytes::from_static(b"[1]")),
+        ])),
+    )
+    .await;
+    assert_eq!(one.status, StatusCode::BAD_REQUEST, "{}", one.body);
+    assert_eq!(split.status, one.status, "{}", split.body);
+    assert_eq!(split.body, one.body);
+    // A legitimate object after the same prefix is unaffected.
+    let ok = send(
+        &app,
+        Method::POST,
+        path,
+        Some("application/json"),
+        Body::from_stream(futures_util::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from(ws)),
+            Ok(bytes::Bytes::from_static(b"{}")),
+        ])),
+    )
+    .await;
+    assert_ne!(ok.body, one.body);
+}
+
+/// A body stream that fails while the guard peeks it is an HTTP-layer
+/// `Bad Request`, titled like the same failure reaching the extractor —
+/// never `INVALID_ARGUMENT` (#2237).
+#[tokio::test]
+async fn body_read_failure_is_titled_bad_request() {
+    let app = app();
+    let a = send(
+        &app,
+        Method::POST,
+        "/v2/process-instances/2251799813685249/cancellation",
+        Some("application/json"),
+        Body::from_stream(futures_util::stream::iter([Err::<bytes::Bytes, _>(
+            std::io::Error::other("boom"),
+        )])),
+    )
+    .await;
+    assert_eq!(a.status, StatusCode::BAD_REQUEST, "{}", a.body);
+    let p: serde_json::Value = serde_json::from_str(&a.body).expect("json");
+    assert_eq!(p["title"], BAD_REQUEST_TITLE, "{}", a.body);
+}
