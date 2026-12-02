@@ -163,15 +163,28 @@ pub async fn host_port_is_self(host: &str, port: u16) -> bool {
     if !own.contains(&port) {
         return false;
     }
+    match resolve_host(host, port).await {
+        Some(resolved) => targets_self(&resolved, port, &own),
+        None => false,
+    }
+}
+
+/// Resolves `host` (an IP literal, bracketed or not, or a DNS name) once.
+/// `None` when it does not resolve. The gateway proxy validates exactly these
+/// addresses and pins them into its HTTP client, so a second, independent DNS
+/// answer (DNS rebinding) can never redirect the connection (issue #2299).
+pub async fn resolve_host(host: &str, port: u16) -> Option<Vec<IpAddr>> {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
-    let resolved: Vec<IpAddr> = match bare.parse::<IpAddr>() {
-        Ok(ip) => vec![ip],
+    match bare.parse::<IpAddr>() {
+        Ok(ip) => Some(vec![ip]),
         Err(_) => match tokio::net::lookup_host((bare, port)).await {
-            Ok(addrs) => addrs.map(|a| a.ip()).collect(),
-            Err(_) => return false,
+            Ok(addrs) => {
+                let v: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+                (!v.is_empty()).then_some(v)
+            }
+            Err(_) => None,
         },
-    };
-    targets_self(&resolved, port, &own)
+    }
 }
 
 #[cfg(test)]

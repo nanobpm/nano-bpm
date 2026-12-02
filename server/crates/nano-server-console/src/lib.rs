@@ -1154,16 +1154,31 @@ async fn gateway_proxy(
         )
             .into_response();
     }
-    if local_operator::host_port_is_self(host, port).await {
+    // Resolve ONCE, validate those addresses, and pin them into the client
+    // (issue #2299): a separate resolution by reqwest could be rebound to a
+    // local address after the self-target check passed.
+    let Some(resolved) = local_operator::resolve_host(host, port).await else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!("gateway proxy target host {host} does not resolve"),
+        )
+            .into_response();
+    };
+    if local_operator::targets_self(&resolved, port, &local_operator::registered_self_ports()) {
         return (
             StatusCode::FORBIDDEN,
             "the gateway proxy cannot target this server itself",
         )
             .into_response();
     }
+    let pinned: Vec<std::net::SocketAddr> = resolved
+        .iter()
+        .map(|ip| std::net::SocketAddr::new(*ip, port))
+        .collect();
 
     let url = format!("{target}/{rest}");
     let client = match reqwest::Client::builder()
+        .resolve_to_addrs(host, &pinned)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()

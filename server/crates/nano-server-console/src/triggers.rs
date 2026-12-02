@@ -28,7 +28,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{Hash, Hasher};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -433,6 +433,18 @@ pub(crate) const WEBHOOK_AUTH_ENV_PREFIX: &str = "NANO_WEBHOOK_";
 const LOCAL_SECRETS_FILE: &str = ".nano/webhook-secrets.json";
 
 fn local_secrets_path(project: &str) -> Result<std::path::PathBuf, TriggerError> {
+    // An in-project alias (`.nano -> data`) passes containment but would put
+    // tokens in a directory the exporter includes; reject any symlinked
+    // secret-store directory outright (issue #2299).
+    if let Some(dir) = projects::project_dir(project)
+        && std::fs::symlink_metadata(dir.join(".nano"))
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+    {
+        return Err(TriggerError::Manifest(
+            "the project's .nano directory is a symlink; refusing to store secrets there".into(),
+        ));
+    }
     // Through the containment helper (issue #2299): an imported project's
     // `.nano` dir or the secrets file itself may be a symlink out of the
     // project, which must not be read, rewritten or chmod-ed.
@@ -499,7 +511,9 @@ fn store_new_local_secret(project: &str, trigger_id: &str) -> Result<String, Tri
 /// (issue #2299): a `.nano/` dir in an imported checkout is not otherwise
 /// ignored, so `git add .` would publish every generated bearer token.
 const LOCAL_SECRETS_GITIGNORE: &str = ".nano/.gitignore";
-const LOCAL_SECRETS_IGNORE_ENTRY: &str = "webhook-secrets.json";
+/// Trailing `*` also covers the in-flight `webhook-secrets.json.*.tmp` files
+/// [`write_private_file`] creates, which an abrupt shutdown could strand.
+const LOCAL_SECRETS_IGNORE_ENTRY: &str = "webhook-secrets.json*";
 
 fn ensure_local_secrets_ignored(project: &str) -> Result<(), TriggerError> {
     let path = projects::safe_project_path(project, LOCAL_SECRETS_GITIGNORE).ok_or_else(|| {
@@ -537,8 +551,11 @@ fn ensure_local_secrets_ignored(project: &str) -> Result<(), TriggerError> {
 /// byte is written) which then atomically replaces `path` (issue #2299).
 fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
+    // A per-call unique name: concurrent writers never unlink or rename each
+    // other's in-flight temp file (issue #2299).
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{n}.tmp", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -1255,6 +1272,11 @@ pub(crate) fn add_trigger(
         ));
     }
 
+    // Serialize the manifest + secret-store read-modify-write so concurrent
+    // creations cannot lose each other's triggers or secrets (issue #2299).
+    let _guard = trigger_write_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let mut manifest = read_manifest(project)?;
     let triggers = manifest
         .as_object_mut()
@@ -1316,6 +1338,12 @@ pub(crate) fn add_trigger(
     arr.push(Json::Object(obj));
     write_manifest(project, &manifest)?;
     Ok(())
+}
+
+/// Process-wide lock over trigger manifest / secret-store mutations.
+fn trigger_write_lock() -> &'static std::sync::Mutex<()> {
+    static L: OnceLock<std::sync::Mutex<()>> = OnceLock::new();
+    L.get_or_init(|| std::sync::Mutex::new(()))
 }
 
 /// Persist the App manifest, pretty-printed (nano.app.json is strict JSON).
@@ -1489,7 +1517,6 @@ pub(crate) fn read_manifest(project: &str) -> Result<Json, TriggerError> {
 #[cfg(test)]
 mod tests {
     use std::sync::MutexGuard;
-    use std::sync::atomic::AtomicU64;
 
     use super::super::workers;
     use super::*;
@@ -2951,6 +2978,66 @@ for (let i = 0; i < 100; i++) {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn ignore_entry_covers_temp_secret_files() {
+        // The `*` glob must match both the final store and every temp name
+        // write_private_file can produce.
+        let stem = LOCAL_SECRETS_IGNORE_ENTRY.trim_end_matches('*');
+        assert!(LOCAL_SECRETS_IGNORE_ENTRY.ends_with('*'));
+        assert!("webhook-secrets.json".starts_with(stem));
+        assert!("webhook-secrets.json.123.4.tmp".starts_with(stem));
+    }
+
+    #[test]
+    fn concurrent_webhook_creations_keep_every_secret() {
+        let _g = lock();
+        let name = setup_app(r#", "triggers": []"#);
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let name = name.clone();
+                std::thread::spawn(move || {
+                    add_trigger(
+                        &name,
+                        &format!("hook{i}"),
+                        "webhook",
+                        &Default::default(),
+                        None,
+                        &json!({ "start": "p" }),
+                    )
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap().unwrap();
+        }
+        let manifest = read_manifest(&name).unwrap();
+        assert_eq!(manifest["triggers"].as_array().unwrap().len(), 8);
+        for i in 0..8 {
+            assert!(local_webhook_secret(&name, &format!("hook{i}")).is_some());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_secret_store_dir_is_refused() {
+        let _g = lock();
+        let name = setup_app(r#", "triggers": []"#);
+        let dir = projects::project_dir(&name).unwrap();
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let _ = std::fs::remove_dir_all(dir.join(".nano"));
+        std::os::unix::fs::symlink("data", dir.join(".nano")).unwrap();
+        let r = add_trigger(
+            &name,
+            "hook",
+            "webhook",
+            &Default::default(),
+            None,
+            &json!({ "start": "p" }),
+        );
+        assert!(matches!(r, Err(TriggerError::Manifest(_))));
+        assert!(!dir.join("data/webhook-secrets.json").exists());
     }
 
     #[test]
