@@ -98,15 +98,24 @@ struct Budget(u64);
 
 impl Budget {
     fn tick(&mut self) -> Result<(), RegexError> {
-        self.0 = self.0.checked_sub(1).ok_or_else(RegexError::budget)?;
-        Ok(())
+        self.charge(1)
     }
 
     /// Charges `n` steps at once (a class scan's worst-case entry count).
+    /// An overdraw drains the budget to zero, so callers can tell an
+    /// exhausted allowance from any other failure (#2301).
     fn charge(&mut self, n: usize) -> Result<(), RegexError> {
         let n = u64::try_from(n).unwrap_or(u64::MAX);
-        self.0 = self.0.checked_sub(n).ok_or_else(RegexError::budget)?;
-        Ok(())
+        match self.0.checked_sub(n) {
+            Some(left) => {
+                self.0 = left;
+                Ok(())
+            }
+            None => {
+                self.0 = 0;
+                Err(RegexError::budget())
+            }
+        }
     }
 }
 
@@ -159,10 +168,16 @@ impl Regex {
         })
     }
 
-    pub fn is_match(&self, input: &str) -> Result<bool, RegexError> {
+    pub fn is_match(&self, input: &str, steps: &mut u64) -> Result<bool, RegexError> {
         let chars: Vec<char> = input.chars().collect();
-        let mut budget = Budget(STEP_BUDGET);
-        Ok(self.find(&chars, 0, &mut budget)?.is_some())
+        let mut budget = Budget(*steps);
+        let out = self.is_match_inner(&chars, &mut budget);
+        *steps = budget.0;
+        out
+    }
+
+    fn is_match_inner(&self, chars: &[char], budget: &mut Budget) -> Result<bool, RegexError> {
+        Ok(self.find(chars, 0, budget)?.is_some())
     }
 
     /// The Pike VM: returns the captures of the leftmost-first match starting
@@ -334,13 +349,29 @@ impl Regex {
     }
 
     /// Replaces every match with `replacement`, expanding `$0`/`$1`… group refs.
-    pub fn replace_all(&self, input: &str, replacement: &str) -> Result<String, RegexError> {
+    pub fn replace_all(
+        &self,
+        input: &str,
+        replacement: &str,
+        steps: &mut u64,
+    ) -> Result<String, RegexError> {
         let chars: Vec<char> = input.chars().collect();
-        let mut budget = Budget(STEP_BUDGET);
+        let mut budget = Budget(*steps);
+        let out = self.replace_all_inner(&chars, replacement, &mut budget);
+        *steps = budget.0;
+        out
+    }
+
+    fn replace_all_inner(
+        &self,
+        chars: &[char],
+        replacement: &str,
+        budget: &mut Budget,
+    ) -> Result<String, RegexError> {
         let mut out = String::new();
         let mut pos = 0;
         while pos <= chars.len() {
-            match self.next_span(&chars, pos, &mut budget)? {
+            match self.next_span(chars, pos, budget)? {
                 Some((caps, s, e)) => {
                     out.extend(chars.get(pos..s).unwrap_or_default());
                     if out.len() > MAX_REPLACE_OUTPUT {
@@ -348,7 +379,7 @@ impl Regex {
                     }
                     // Template processing is work too: charge it (#2301).
                     budget.charge(replacement.len())?;
-                    expand(replacement, &caps, &chars, &mut out)?;
+                    expand(replacement, &caps, chars, &mut out)?;
                     if e > pos {
                         pos = e;
                     } else {
@@ -369,14 +400,20 @@ impl Regex {
     }
 
     /// Splits `input` on matches, returning the pieces between matches.
-    pub fn split(&self, input: &str) -> Result<Vec<String>, RegexError> {
+    pub fn split(&self, input: &str, steps: &mut u64) -> Result<Vec<String>, RegexError> {
         let chars: Vec<char> = input.chars().collect();
-        let mut budget = Budget(STEP_BUDGET);
+        let mut budget = Budget(*steps);
+        let out = self.split_inner(&chars, &mut budget);
+        *steps = budget.0;
+        out
+    }
+
+    fn split_inner(&self, chars: &[char], budget: &mut Budget) -> Result<Vec<String>, RegexError> {
         let mut out = Vec::new();
         let mut last = 0;
         let mut pos = 0;
         while pos <= chars.len() {
-            match self.next_span(&chars, pos, &mut budget)? {
+            match self.next_span(chars, pos, budget)? {
                 Some((_, s, e)) => {
                     if e == s {
                         pos = s.saturating_add(1);
@@ -395,13 +432,23 @@ impl Regex {
 
     /// Returns every non-overlapping whole match in `input`, in order (the
     /// `extract` builtin's `findAllIn` semantics).
-    pub fn find_all(&self, input: &str) -> Result<Vec<String>, RegexError> {
+    pub fn find_all(&self, input: &str, steps: &mut u64) -> Result<Vec<String>, RegexError> {
         let chars: Vec<char> = input.chars().collect();
-        let mut budget = Budget(STEP_BUDGET);
+        let mut budget = Budget(*steps);
+        let out = self.find_all_inner(&chars, &mut budget);
+        *steps = budget.0;
+        out
+    }
+
+    fn find_all_inner(
+        &self,
+        chars: &[char],
+        budget: &mut Budget,
+    ) -> Result<Vec<String>, RegexError> {
         let mut out = Vec::new();
         let mut pos = 0;
         while pos <= chars.len() {
-            match self.next_span(&chars, pos, &mut budget)? {
+            match self.next_span(chars, pos, budget)? {
                 Some((_, s, e)) => {
                     out.push(chars.get(s..e).unwrap_or_default().iter().collect());
                     // Advance past the match; step one char on a zero-width hit.

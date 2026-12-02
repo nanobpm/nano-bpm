@@ -71,6 +71,11 @@ impl Budget {
         Ok(())
     }
 
+    /// The steps still available before the step budget fires.
+    pub(crate) fn remaining_steps(&self) -> u64 {
+        MAX_EVAL_STEPS.saturating_sub(self.steps)
+    }
+
     /// Charges `n` units of work done outside node visits (a builtin's
     /// comparison scan) to the shared step budget (#2301).
     pub(crate) fn work(&mut self, n: usize) -> Result<(), FeelError> {
@@ -460,7 +465,7 @@ fn eval_node_inner(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
         Node::In(x, rhs) => {
             let xv = eval_node(x, ctx)?;
             let rv = eval_node(rhs, ctx)?;
-            Ok(in_test(&xv, &rv))
+            in_test(&xv, &rv, &mut ctx.budget)
         }
         Node::InstanceOf(x, ty) => {
             let xv = eval_node(x, ctx)?;
@@ -854,18 +859,31 @@ fn dt_member(d: &DtDuration, name: &str) -> FeelVal {
 /// a range or a single value against an ill-typed `x` is a suppressed failure
 /// (`null`), as in feel-scala (#1392); a `null` on either side of a single-value
 /// test is a plain `false`.
-fn in_test(x: &FeelVal, rhs: &FeelVal) -> FeelVal {
-    match rhs {
+fn in_test(x: &FeelVal, rhs: &FeelVal, budget: &mut Budget) -> Result<FeelVal, FeelError> {
+    Ok(match rhs {
         FeelVal::Range(r) => range_contains(r, x).map_or(FeelVal::Null, FeelVal::Bool),
-        FeelVal::List(items) => FeelVal::Bool(items.iter().any(|item| match item {
-            FeelVal::Range(r) => range_contains(r, x) == Some(true),
-            other => feel_eq(x, other),
-        })),
-        other if matches!(x, FeelVal::Null) || matches!(other, FeelVal::Null) => {
-            FeelVal::Bool(feel_eq(x, other))
+        FeelVal::List(items) => {
+            let mut found = false;
+            for item in items {
+                let hit = match item {
+                    FeelVal::Range(r) => {
+                        budget.work(1)?;
+                        range_contains(r, x) == Some(true)
+                    }
+                    other => feel_eq(x, other, budget)?,
+                };
+                if hit {
+                    found = true;
+                    break;
+                }
+            }
+            FeelVal::Bool(found)
         }
-        other => eq_op(x, other),
-    }
+        other if matches!(x, FeelVal::Null) || matches!(other, FeelVal::Null) => {
+            FeelVal::Bool(feel_eq(x, other, budget)?)
+        }
+        other => eq_op(x, other, budget)?,
+    })
 }
 
 /// Range membership; `None` when `x` is incomparable with a bound.
@@ -948,8 +966,8 @@ fn eval_binary(op: BinOp, lhs: &Node, rhs: &Node, ctx: &mut Ctx) -> Result<FeelV
             (Some(a), Some(b)) => Some(FeelVal::num(libm::pow(a, b))),
             _ => None,
         },
-        BinOp::Eq => Some(eq_op(&l, &r)),
-        BinOp::Ne => Some(match eq_op(&l, &r) {
+        BinOp::Eq => Some(eq_op(&l, &r, &mut ctx.budget)?),
+        BinOp::Ne => Some(match eq_op(&l, &r, &mut ctx.budget)? {
             FeelVal::Bool(b) => FeelVal::Bool(!b),
             other => other,
         }),
@@ -1134,15 +1152,31 @@ fn time_from_nanos(nanos: i128, like: &Time) -> Time {
 
 // --- Equality & comparison --------------------------------------------------
 
-pub fn feel_eq(l: &FeelVal, r: &FeelVal) -> bool {
+/// Structural FEEL equality, charging one step per visited value node to the
+/// shared evaluation budget (#2301). A single comparison is bounded by the
+/// operands' size (itself bounded by the element budget); charging it keeps
+/// *repeated* deep comparisons (in a `for`, a membership scan, `=` over nested
+/// values) inside the step budget. There is deliberately no uncharged
+/// variant, so no equality site can bypass the budget.
+pub fn feel_eq(l: &FeelVal, r: &FeelVal, budget: &mut Budget) -> Result<bool, FeelError> {
+    let mut visited: u64 = 0;
+    let eq = eq_counted(l, r, &mut visited);
+    budget.work(usize::try_from(visited).unwrap_or(usize::MAX))?;
+    Ok(eq)
+}
+
+fn eq_counted(l: &FeelVal, r: &FeelVal, visited: &mut u64) -> bool {
     use FeelVal::*;
+    *visited = visited.saturating_add(1);
     match (l, r) {
         (a, b) if a.is_number() && b.is_number() => a.as_f64() == b.as_f64(),
-        (List(a), List(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| feel_eq(x, y)),
+        (List(a), List(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| eq_counted(x, y, visited))
+        }
         (Context(a), Context(b)) => {
             a.len() == b.len()
                 && a.iter()
-                    .all(|(k, v)| b.get(k).map(|w| feel_eq(v, w)).unwrap_or(false))
+                    .all(|(k, v)| b.get(k).map(|w| eq_counted(v, w, visited)).unwrap_or(false))
         }
         (Date(_), Date(_))
         | (Time(_), Time(_))
@@ -1177,13 +1211,13 @@ fn cmp_op(l: &FeelVal, r: &FeelVal, f: impl Fn(Ordering) -> bool) -> Option<Feel
 /// values of different types are a suppressed failure (`null`), as in
 /// feel-scala (#1394). Nested list / context items keep [`feel_eq`]'s
 /// structural `false` on a mismatch, which feel-scala also does.
-fn eq_op(l: &FeelVal, r: &FeelVal) -> FeelVal {
+fn eq_op(l: &FeelVal, r: &FeelVal, budget: &mut Budget) -> Result<FeelVal, FeelError> {
     let either_null = matches!(l, FeelVal::Null) || matches!(r, FeelVal::Null);
-    if either_null || l.type_name() == r.type_name() {
-        FeelVal::Bool(feel_eq(l, r))
+    Ok(if either_null || l.type_name() == r.type_name() {
+        FeelVal::Bool(feel_eq(l, r, budget)?)
     } else {
         FeelVal::Null
-    }
+    })
 }
 
 fn ternary_and(l: &FeelVal, r: &FeelVal) -> FeelVal {

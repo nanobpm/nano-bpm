@@ -236,7 +236,10 @@ fn quadratic_string_replacement_is_a_typed_error() {
     let mut vars = BTreeMap::new();
     vars.insert("s".to_string(), Value::Str(s));
     let r = on_worker_stack(move || eval("replace(s, \"a\", s)", &vars));
-    assert!(r.unwrap_err().0.contains("replacement output"));
+    // The template work is charged to the shared step budget, which fires
+    // before the regex module's own output cap (covered in regex/tests.rs).
+    let e = r.unwrap_err().0;
+    assert!(e.contains("steps"), "{e}");
 }
 
 #[test]
@@ -476,7 +479,7 @@ fn replacement_template_processing_is_budgeted() {
     vars.insert("t".to_string(), Value::Str("$9".repeat(5_000)));
     let r = on_worker_stack(move || eval("replace(s, \"a\", t)", &vars));
     let err = r.unwrap_err().0;
-    assert!(err.contains("step budget"), "{err}");
+    assert!(err.contains("budget"), "{err}");
 }
 
 #[test]
@@ -525,4 +528,37 @@ fn member_access_on_a_context_stays_within_budget() {
     // large entry still evaluates.
     let r = run("{a: for i in 1..100000 return i}.a[1]".to_string());
     assert_eq!(r.unwrap(), Value::Int(1));
+}
+
+/// Repeated regex calls share the evaluation's step budget instead of each
+/// getting a fresh per-call allowance (#2301).
+#[test]
+fn repeated_regex_calls_exhaust_the_step_budget() {
+    for builtin in [
+        "matches(s, \"b\")",
+        "replace(s, \"b\", \"c\")",
+        "split(s, \"b\")",
+        "extract(s, \"b\")",
+    ] {
+        let mut vars = BTreeMap::new();
+        vars.insert("s".to_string(), Value::Str("a".repeat(50_000)));
+        let expr = format!("count(for i in 1..100000 return {builtin})");
+        let r = on_worker_stack(move || eval(&expr, &vars));
+        let e = r.unwrap_err().0;
+        assert!(e.contains("steps"), "{builtin}: {e}");
+    }
+}
+
+/// Deep equality is charged one step per visited node to the shared budget
+/// (#2301), so repeated deep comparisons cannot run uncharged.
+#[test]
+fn deep_equality_is_charged_per_visited_node() {
+    use super::value::FeelVal;
+    let leaf = |n: i64| FeelVal::List((0..n).map(FeelVal::Int).collect());
+    let l = FeelVal::List(vec![leaf(1000), leaf(1000)]);
+    let mut budget = eval::Budget::default();
+    let before = budget.remaining_steps();
+    assert!(eval::feel_eq(&l, &l.clone(), &mut budget).unwrap());
+    // Root + 2 inner lists + 2000 leaves.
+    assert_eq!(before - budget.remaining_steps(), 2003);
 }

@@ -4,28 +4,39 @@ fn re(p: &str, f: &str) -> Regex {
     Regex::new(p, f).unwrap()
 }
 
+fn steps() -> u64 {
+    STEP_BUDGET
+}
+
 #[test]
 fn basic_matches() {
-    assert!(re("^a.c$", "").is_match("abc").unwrap());
-    assert!(!re("^a.c$", "").is_match("abbc").unwrap());
-    assert!(re("[0-9]+", "").is_match("xx42").unwrap());
-    assert!(re("foo|bar", "").is_match("a bar b").unwrap());
-    assert!(re("AB", "i").is_match("xxabyy").unwrap());
-    assert!(re("a{2,3}", "").is_match("aaa").unwrap());
-    assert!(!re("^a{2,3}$", "").is_match("a").unwrap());
-    assert!(re("^a$", "m").is_match("b\na\nc").unwrap());
-    assert!(!re("^a$", "").is_match("b\na\nc").unwrap());
+    assert!(re("^a.c$", "").is_match("abc", &mut steps()).unwrap());
+    assert!(!re("^a.c$", "").is_match("abbc", &mut steps()).unwrap());
+    assert!(re("[0-9]+", "").is_match("xx42", &mut steps()).unwrap());
+    assert!(re("foo|bar", "").is_match("a bar b", &mut steps()).unwrap());
+    assert!(re("AB", "i").is_match("xxabyy", &mut steps()).unwrap());
+    assert!(re("a{2,3}", "").is_match("aaa", &mut steps()).unwrap());
+    assert!(!re("^a{2,3}$", "").is_match("a", &mut steps()).unwrap());
+    assert!(re("^a$", "m").is_match("b\na\nc", &mut steps()).unwrap());
+    assert!(!re("^a$", "").is_match("b\na\nc", &mut steps()).unwrap());
 }
 
 #[test]
 fn replace_and_split() {
-    assert_eq!(re("a", "").replace_all("banana", "o").unwrap(), "bonono");
     assert_eq!(
-        re("(\\w+)@(\\w+)", "").replace_all("a@b", "$2.$1").unwrap(),
+        re("a", "")
+            .replace_all("banana", "o", &mut steps())
+            .unwrap(),
+        "bonono"
+    );
+    assert_eq!(
+        re("(\\w+)@(\\w+)", "")
+            .replace_all("a@b", "$2.$1", &mut steps())
+            .unwrap(),
         "b.a"
     );
     assert_eq!(
-        re("\\s*,\\s*", "").split("a, b ,c").unwrap(),
+        re("\\s*,\\s*", "").split("a, b ,c", &mut steps()).unwrap(),
         vec!["a", "b", "c"]
     );
 }
@@ -33,14 +44,32 @@ fn replace_and_split() {
 #[test]
 fn leftmost_first_priority_matches_backtracking_semantics() {
     // Greedy vs lazy-ignored alternation order: first branch wins.
-    assert_eq!(re("a|ab", "").find_all("ab").unwrap(), vec!["a"]);
-    assert_eq!(re("ab|a", "").find_all("ab").unwrap(), vec!["ab"]);
-    assert_eq!(re("a*", "").replace_all("baaac", "-").unwrap(), "-b--c-");
     assert_eq!(
-        re("(a+)(b?)", "").replace_all("aab", "[$1|$2]").unwrap(),
+        re("a|ab", "").find_all("ab", &mut steps()).unwrap(),
+        vec!["a"]
+    );
+    assert_eq!(
+        re("ab|a", "").find_all("ab", &mut steps()).unwrap(),
+        vec!["ab"]
+    );
+    assert_eq!(
+        re("a*", "")
+            .replace_all("baaac", "-", &mut steps())
+            .unwrap(),
+        "-b--c-"
+    );
+    assert_eq!(
+        re("(a+)(b?)", "")
+            .replace_all("aab", "[$1|$2]", &mut steps())
+            .unwrap(),
         "[aa|b]"
     );
-    assert_eq!(re("x(y)?z", "").replace_all("xz", "<$1>").unwrap(), "<>");
+    assert_eq!(
+        re("x(y)?z", "")
+            .replace_all("xz", "<$1>", &mut steps())
+            .unwrap(),
+        "<>"
+    );
 }
 
 /// Red/green for #2301 item 3: a pathological pattern was exponential (or, for
@@ -48,10 +77,10 @@ fn leftmost_first_priority_matches_backtracking_semantics() {
 #[test]
 fn pathological_patterns_finish_quickly() {
     let input = format!("{}c", "a".repeat(5_000));
-    assert!(!re("^(a*)*b$", "").is_match(&input).unwrap());
-    assert!(!re("^(a|a)*b$", "").is_match(&input).unwrap());
-    assert!(!re("^(a|aa)+b$", "").is_match(&input).unwrap());
-    assert!(re("(a*)*", "").is_match("b").unwrap());
+    assert!(!re("^(a*)*b$", "").is_match(&input, &mut steps()).unwrap());
+    assert!(!re("^(a|a)*b$", "").is_match(&input, &mut steps()).unwrap());
+    assert!(!re("^(a|aa)+b$", "").is_match(&input, &mut steps()).unwrap());
+    assert!(re("(a*)*", "").is_match("b", &mut steps()).unwrap());
 }
 
 #[test]
@@ -75,7 +104,7 @@ fn step_budget_is_a_typed_error() {
     // A large program against a large input exceeds the step budget.
     let r = re("(?:a?){1000}(?:a?){1000}b", "");
     let input = "a".repeat(20_000);
-    let err = r.is_match(&input).unwrap_err();
+    let err = r.is_match(&input, &mut steps()).unwrap_err();
     assert!(err.0.contains("step budget"), "{err:?}");
 }
 
@@ -107,7 +136,7 @@ fn one_match_cannot_amplify_past_the_output_cap() {
     let r = re("a+", "");
     let input = "a".repeat(100_000);
     let template = "$0".repeat(200);
-    let err = r.replace_all(&input, &template).unwrap_err();
+    let err = r.replace_all(&input, &template, &mut steps()).unwrap_err();
     assert!(err.0.contains("replacement output exceeds"), "{}", err.0);
 }
 
@@ -132,6 +161,10 @@ fn large_class_scans_are_charged_per_entry() {
         .collect();
     let r = re(&format!("[{class}]"), "");
     let input = "a".repeat(10_000);
-    let err = r.is_match(&input).err().map(|e| e.0).unwrap_or_default();
+    let err = r
+        .is_match(&input, &mut steps())
+        .err()
+        .map(|e| e.0)
+        .unwrap_or_default();
     assert!(err.contains("step budget"), "{err}");
 }

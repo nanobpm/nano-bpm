@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::error::FeelError;
 use super::eval::compare;
-use super::regex::{Regex, RegexError};
+use super::regex::{Regex, RegexError, STEP_BUDGET};
 use super::temporal::{civil_from_days, Date, DateTime, DtDuration, Time, YmDuration};
 use super::value::{FeelVal, Range};
 
@@ -336,9 +336,8 @@ pub fn call(
                 _ => String::new(),
             };
             let re = Regex::new(&pattern, &flags).map_err(|e| regex_error(&pattern, e))?;
-            Ok(Bool(
-                re.is_match(&input).map_err(|e| regex_error(&pattern, e))?,
-            ))
+            let found = regex_run(ctx, &pattern, |steps| re.is_match(&input, steps))?;
+            Ok(Bool(found))
         }
         "replace" => {
             let input = want_str(&arg(&args, 0), "replace")?;
@@ -349,17 +348,16 @@ pub fn call(
                 _ => String::new(),
             };
             let re = Regex::new(&pattern, &flags).map_err(|e| regex_error(&pattern, e))?;
-            Ok(Str(re
-                .replace_all(&input, &replacement)
-                .map_err(|e| regex_error(&pattern, e))?))
+            Ok(Str(regex_run(ctx, &pattern, |steps| {
+                re.replace_all(&input, &replacement, steps)
+            })?))
         }
         "split" => {
             let input = want_str(&arg(&args, 0), "split")?;
             let pattern = want_str(&arg(&args, 1), "split")?;
             let re = Regex::new(&pattern, "").map_err(|e| regex_error(&pattern, e))?;
             Ok(List(
-                re.split(&input)
-                    .map_err(|e| regex_error(&pattern, e))?
+                regex_run(ctx, &pattern, |steps| re.split(&input, steps))?
                     .into_iter()
                     .map(Str)
                     .collect(),
@@ -372,8 +370,7 @@ pub fn call(
             let pattern = want_str(&arg(&args, 1), "extract")?;
             let re = Regex::new(&pattern, "").map_err(|e| regex_error(&pattern, e))?;
             Ok(List(
-                re.find_all(&input)
-                    .map_err(|e| regex_error(&pattern, e))?
+                regex_run(ctx, &pattern, |steps| re.find_all(&input, steps))?
                     .into_iter()
                     .map(Str)
                     .collect(),
@@ -392,7 +389,14 @@ pub fn call(
         "list contains" => {
             let list = want_list(&arg(&args, 0), "list contains")?;
             let e = arg(&args, 1);
-            Ok(Bool(list.iter().any(|x| super::eval::feel_eq(x, &e))))
+            let mut found = false;
+            for x in &list {
+                if super::eval::feel_eq(x, &e, &mut ctx.budget)? {
+                    found = true;
+                    break;
+                }
+            }
+            Ok(Bool(found))
         }
         "count" => Ok(Int(want_list(&arg(&args, 0), "count")?.len() as i64)),
         "min" => reduce_num(&list_or_varargs(&args), "min", |a, b| a.min(b)),
@@ -473,12 +477,12 @@ pub fn call(
         "index of" => {
             let list = want_list(&arg(&args, 0), "index of")?;
             let m = arg(&args, 1);
-            let out: Vec<FeelVal> = list
-                .iter()
-                .enumerate()
-                .filter(|(_, x)| super::eval::feel_eq(x, &m))
-                .map(|(i, _)| Int((i as i64).saturating_add(1)))
-                .collect();
+            let mut out: Vec<FeelVal> = Vec::new();
+            for (i, x) in list.iter().enumerate() {
+                if super::eval::feel_eq(x, &m, &mut ctx.budget)? {
+                    out.push(Int((i as i64).saturating_add(1)));
+                }
+            }
             Ok(List(out))
         }
         "union" => {
@@ -487,7 +491,7 @@ pub fn call(
                 for x in want_list(a, "union")? {
                     // The membership scan is quadratic: charge it (#2301).
                     ctx.budget.work(out.len())?;
-                    if !out.iter().any(|y| super::eval::feel_eq(&x, y)) {
+                    if !contains_eq(&out, &x, ctx)? {
                         out.push(x);
                     }
                 }
@@ -499,7 +503,7 @@ pub fn call(
             let mut out: Vec<FeelVal> = Vec::new();
             for x in list {
                 ctx.budget.work(out.len())?;
-                if !out.iter().any(|y| super::eval::feel_eq(&x, y)) {
+                if !contains_eq(&out, &x, ctx)? {
                     out.push(x);
                 }
             }
@@ -510,8 +514,13 @@ pub fn call(
             let mut out: Vec<FeelVal> = Vec::new();
             for x in &list {
                 ctx.budget.work(list.len().saturating_add(out.len()))?;
-                let n = list.iter().filter(|y| super::eval::feel_eq(x, y)).count();
-                if n > 1 && !out.iter().any(|y| super::eval::feel_eq(x, y)) {
+                let mut n = 0usize;
+                for y in &list {
+                    if super::eval::feel_eq(x, y, &mut ctx.budget)? {
+                        n = n.saturating_add(1);
+                    }
+                }
+                if n > 1 && !contains_eq(&out, x, ctx)? {
                     out.push(x.clone());
                 }
             }
@@ -1739,6 +1748,47 @@ fn name_at(names: &[&str], ordinal: impl TryInto<usize>) -> FeelVal {
         .and_then(|o: usize| o.checked_sub(1))
         .and_then(|i| names.get(i))
         .map_or(FeelVal::Null, |n| FeelVal::Str((*n).to_string()))
+}
+
+/// Whether `list` holds an item FEEL-equal to `x`, charging every
+/// comparison to the evaluation budget (#2301).
+fn contains_eq(
+    list: &[FeelVal],
+    x: &FeelVal,
+    ctx: &mut super::eval::Ctx,
+) -> Result<bool, FeelError> {
+    for y in list {
+        if super::eval::feel_eq(x, y, &mut ctx.budget)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Runs one regex operation under a step allowance that is the smaller of
+/// the per-call regex budget and what is left of the evaluation's step
+/// budget, then charges the steps it spent to the evaluation (#2301). So
+/// repeated regex calls (one per `for` iteration, say) share one bound
+/// instead of each getting a fresh per-call budget.
+fn regex_run<T>(
+    ctx: &mut super::eval::Ctx,
+    pattern: &str,
+    op: impl FnOnce(&mut u64) -> Result<T, RegexError>,
+) -> Result<T, FeelError> {
+    let allowance = STEP_BUDGET.min(ctx.budget.remaining_steps());
+    let mut steps = allowance;
+    let out = op(&mut steps);
+    let spent = allowance.saturating_sub(steps);
+    // A run that hit the evaluation-limited allowance charges one more step
+    // so the evaluation budget fires (and is marked exhausted) too.
+    let charge = if out.is_err() && steps == 0 {
+        spent.saturating_add(1)
+    } else {
+        spent
+    };
+    ctx.budget
+        .work(usize::try_from(charge).unwrap_or(usize::MAX))?;
+    out.map_err(|e| regex_error(pattern, e))
 }
 
 /// A regex compile or bounded-match failure as a FEEL error (#2301).
