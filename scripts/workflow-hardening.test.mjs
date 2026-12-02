@@ -312,14 +312,6 @@ export function expressions(line) {
 }
 
 /**
- * Script-injection guard (#2286): a value a dispatcher or caller controls must
- * reach shell code through `env:` and a quoted shell variable, never through a
- * `${{ }}` expression spliced into a `run:` script. Flags, inside `run:` blocks,
- * `${{ github.event.inputs.* }}`, `${{ inputs.* }}`, and `${{ steps.<id>.outputs.* }}`
- * where step `<id>` itself derives from `github.event.inputs` (laundering an
- * input through a step output does not make it safe).
- */
-/**
  * Canonical dotted form of an expression so the guard sees one spelling:
  * GitHub accepts bracket indexing (`inputs['tag']`, `github['event'].inputs`,
  * `steps['id'].outputs`) and whitespace around `.`, all of which would
@@ -327,12 +319,29 @@ export function expressions(line) {
  */
 export function canonicalExpr(text) {
   return text
-    .replace(/[ \t]*\[[ \t]*(['"])([\w-]+)\1[ \t]*\]/g, '.$2')
-    .replace(/[ \t]*\.[ \t]*/g, '.');
+    .replace(/\s*\[\s*(['"])([\w-]+)\1\s*\]/g, '.$2')
+    .replace(/\s*\.\s*/g, '.');
 }
 
-export function runInjections(name, rawText) {
-  const text = canonicalExpr(rawText);
+/**
+ * True when a canonical expression reads caller/dispatch input in any form:
+ * a member (`inputs.tag`), the whole object (`toJSON(inputs)`), or a dynamic
+ * index (`inputs[matrix.k]`).
+ */
+const readsInput = (expr) => /github\.event\.inputs\b|(^|[^.\w])inputs\b/.test(expr);
+
+/**
+ * Script-injection guard (#2286): a value a dispatcher or caller controls must
+ * reach shell code through `env:` and a quoted shell variable, never through a
+ * `${{ }}` expression spliced into a `run:` script. Flags, inside `run:` blocks,
+ * `${{ github.event.inputs.* }}`, `${{ inputs.* }}`, and `${{ steps.<id>.outputs.* }}`
+ * where step `<id>` itself derives from `github.event.inputs` (laundering an
+ * input through a step output does not make it safe).
+ */
+
+export function runInjections(name, text) {
+  // Canonicalise per expression (never the raw text) so multi-line
+  // expressions are normalised while line numbers stay intact.
   const lines = text.split('\n');
   // Steps (by id) whose own block references a dispatch input.
   // Iterated to a fixpoint: a step reading a tainted step's outputs is itself
@@ -354,8 +363,9 @@ export function runInjections(name, rawText) {
     changed = false;
     for (const [id, blk] of blocks) {
       if (tainted.has(id)) continue;
-      const refs = [...blk.matchAll(/steps\.([\w-]+)\.outputs/g)].map((o) => o[1]);
-      if (/github\.event\.inputs\.|(^|[^.\w])inputs\./.test(blk) || refs.some((r) => tainted.has(r))) {
+      const exprs = expressions(blk).map(canonicalExpr);
+      const refs = exprs.flatMap((x) => [...x.matchAll(/steps\.([\w-]+)\.outputs/g)].map((o) => o[1]));
+      if (exprs.some(readsInput) || refs.some((r) => tainted.has(r))) {
         tainted.add(id);
         changed = true;
       }
@@ -386,9 +396,10 @@ export function runInjections(name, rawText) {
       while (k + 1 < starts.length && starts[k + 1] <= at) k++;
       const j = body[k][0];
       {
-        const outs = [...expr.matchAll(/steps\.([\w-]+)\.outputs/g)].map((o) => o[1]);
-        if (/github\.event\.inputs\.|(^|[^.\w])inputs\./.test(expr) || outs.some((o) => tainted.has(o))) {
-          bad.push(`${name}:${j + 1}: \${{${expr.replace(/\s+/g, ' ')}}} interpolated into run:`);
+        const c = canonicalExpr(expr);
+        const outs = [...c.matchAll(/steps\.([\w-]+)\.outputs/g)].map((o) => o[1]);
+        if (readsInput(c) || outs.some((o) => tainted.has(o))) {
+          bad.push(`${name}:${j + 1}: \${{${c.replace(/\s+/g, ' ')}}} interpolated into run:`);
         }
       }
     }
@@ -441,9 +452,25 @@ test('the injection guard flags inputs, laundered outputs, and accepts env-passe
     '        inputs.multi }}"',
     "  - run: go \"${{ inputs['brk'] }}\" \"${{ github['event']['inputs'][\"seed\"] }}\"",
     "  - run: go \"${{ steps['old'].outputs['tag'] }}\" \"${{ inputs . sp }}\"",
+    '  - run: |',
+    '      go "${{ inputs',
+    '        .nl }}" "${{ inputs[',
+    "        'nb'] }}\"",
+    '  - run: go "${{ toJSON(inputs) }}" "${{ toJSON(github.event.inputs) }}" "${{ inputs[matrix.k] }}"',
+    '  - id: whole',
+    '    env:',
+    '      J: ${{ toJSON(inputs) }}',
+    '    run: echo "j=$J" >> "$GITHUB_OUTPUT"',
+    '  - run: echo "${{ steps.whole.outputs.j }}" inputs',
   ].join('\n');
   const bad = runInjections('w', wf);
-  assert.equal(bad.length, 12, bad.join('\n'));
+  assert.equal(bad.length, 18, bad.join('\n'));
+  assert.match(bad[12], /w:40: .*inputs\.nl/);
+  assert.match(bad[13], /w:41: .*inputs\.nb/);
+  assert.match(bad[14], /toJSON\(inputs\)/);
+  assert.match(bad[15], /toJSON\(github\.event\.inputs\)/);
+  assert.match(bad[16], /inputs\[matrix\.k\]/);
+  assert.match(bad[17], /steps\.whole/);
   assert.match(bad[8], /inputs\.brk/);
   assert.match(bad[9], /github\.event\.inputs\.seed/);
   assert.match(bad[10], /steps\.old\.outputs\.tag/);
