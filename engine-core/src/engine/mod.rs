@@ -33,6 +33,7 @@ mod event_subprocess;
 mod expression;
 mod flow_scope;
 pub(crate) mod gateway_route;
+pub(crate) mod join_bookkeeping;
 pub(crate) mod join_guard;
 mod memory;
 pub(crate) mod message_start_lock;
@@ -19769,19 +19770,30 @@ impl Engine {
         }
     }
 
+    /// The join-relevant class of `element_id` (collector for
+    /// [`join_bookkeeping`]); `Other` when it is unknown.
+    fn gateway_class(&self, instance_key: Key, element_id: &str) -> join_bookkeeping::GatewayClass {
+        match self
+            .process_of_instance(instance_key)
+            .and_then(|p| p.element(element_id))
+            .map(|e| &e.kind)
+        {
+            Some(ElementKind::ParallelGateway) => join_bookkeeping::GatewayClass::Parallel,
+            Some(ElementKind::InclusiveGateway) => join_bookkeeping::GatewayClass::Inclusive,
+            _ => join_bookkeeping::GatewayClass::Other,
+        }
+    }
+
     /// Which join `element_id` is, if any: a parallel or inclusive gateway with
     /// more than one incoming flow.
     fn join_kind(&self, instance_key: Key, element_id: &str) -> Option<JoinKind> {
-        let join = match self
-            .process_of_instance(instance_key)?
-            .element(element_id)?
-            .kind
-        {
-            ElementKind::ParallelGateway => JoinKind::Parallel,
-            ElementKind::InclusiveGateway => JoinKind::Inclusive,
-            _ => return None,
-        };
-        (self.incoming_count(instance_key, element_id) > 1).then_some(join)
+        let class = self.gateway_class(instance_key, element_id);
+        // Non-gateways are never joins: skip the whole-process incoming-flow
+        // scan so ordinary activations stay O(1) here.
+        if class == join_bookkeeping::GatewayClass::Other {
+            return None;
+        }
+        join_bookkeeping::join_kind_of(class, self.incoming_count(instance_key, element_id))
     }
 
     /// Take `from`'s `index`-th outgoing sequence flow: the
@@ -19812,7 +19824,15 @@ impl Engine {
             from: from.to_string(),
             to: to.clone(),
         }];
-        if self.join_kind(instance_key, &to).is_some() {
+        // Only gateways can count arrivals: gather the (whole-process)
+        // incoming count only for them.
+        let class = self.gateway_class(instance_key, &to);
+        if class != join_bookkeeping::GatewayClass::Other
+            && join_bookkeeping::take_flow_counts_arrival(
+                class,
+                self.incoming_count(instance_key, &to),
+            )
+        {
             events.push(Event::ParallelJoinTokenArrived {
                 instance_key,
                 element_id: to.clone(),
@@ -20096,29 +20116,51 @@ impl Engine {
         let active = instance
             .active
             .iter()
-            .filter(|(eik, id)| id.as_str() != join && self.scope_of(instance_key, **eik) == scope)
+            .filter(|(eik, id)| {
+                join_bookkeeping::source_is_live(
+                    join_bookkeeping::SourceClass::ActiveElement,
+                    true,
+                    self.scope_of(instance_key, **eik) == scope,
+                    id.as_str() == join,
+                )
+            })
             .map(|(_, id)| id.as_str());
-        let in_transit = pending.iter().filter_map(|step| match step {
-            Step::Activate {
-                instance_key: key,
-                element_id,
-                scope: step_scope,
-                via: Some(_),
-                ..
-            } if *key == instance_key && *step_scope == scope && element_id != join => {
-                Some(element_id.as_str())
-            }
-            // A gateway-triggered catch (#2004) is in transit too: its gateway
-            // has already completed, so it is the only live path source.
-            Step::ActivateTriggeredCatch {
-                instance_key: key,
-                element_id,
-                scope: step_scope,
-                ..
-            } if *key == instance_key && *step_scope == scope && element_id != join => {
-                Some(element_id.as_str())
-            }
-            _ => None,
+        let in_transit = pending.iter().filter_map(|step| {
+            let (class, key, element_id, step_scope) = match step {
+                Step::Activate {
+                    instance_key: key,
+                    element_id,
+                    scope: step_scope,
+                    via: Some(_),
+                } => (
+                    join_bookkeeping::SourceClass::FlowActivation,
+                    *key,
+                    element_id,
+                    *step_scope,
+                ),
+                // A gateway-triggered catch (#2004) is in transit too: its
+                // gateway has already completed, so it is the only live path
+                // source.
+                Step::ActivateTriggeredCatch {
+                    instance_key: key,
+                    element_id,
+                    scope: step_scope,
+                    ..
+                } => (
+                    join_bookkeeping::SourceClass::TriggeredCatch,
+                    *key,
+                    element_id,
+                    *step_scope,
+                ),
+                _ => return None,
+            };
+            join_bookkeeping::source_is_live(
+                class,
+                key == instance_key,
+                step_scope == scope,
+                element_id == join,
+            )
+            .then_some(element_id.as_str())
         });
         // Fast path: no live or in-transit source means nothing can still
         // reach the join, so skip building the dense graph.
@@ -20129,9 +20171,8 @@ impl Engine {
         let Some(graph) = JoinGraph::collect(process, join, taken) else {
             return false;
         };
-        let live: Vec<usize> = sources
-            .filter_map(|source| graph.index_of(source))
-            .collect();
+        let resolved: Vec<Option<usize>> = sources.map(|source| graph.index_of(source)).collect();
+        let live = join_bookkeeping::live_indices(&resolved);
         join_guard::has_active_path(&graph.succ, &live, graph.join, &graph.taken)
     }
 
@@ -21416,7 +21457,8 @@ impl<'a> JoinGraph<'a> {
                 let Some(target) = index_of(&flow.to) else {
                     continue;
                 };
-                let tokens = if target == join_index {
+                let into_join = target == join_index;
+                let arrived = if into_join {
                     process
                         .incoming_flow(&element.id, index)
                         .map_or(0, |(_, incoming)| arrivals.count(&incoming))
@@ -21424,7 +21466,7 @@ impl<'a> JoinGraph<'a> {
                     0
                 };
                 flows.push((target, taken.len()));
-                taken.push(u32::try_from(tokens).unwrap_or(u32::MAX));
+                taken.push(join_bookkeeping::flow_tokens(into_join, arrived));
             }
             // Flows first, then boundary edges (order is irrelevant to the
             // decision).
