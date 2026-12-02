@@ -332,3 +332,89 @@ fn multi_instance_children_are_charged_to_the_budget() {
     }
     assert!(engine.active_incidents().is_empty());
 }
+
+/// A budget-parked multi-instance CALL-ACTIVITY child must, on resolution,
+/// apply its input mappings exactly once (#2301 review): they are owned by the
+/// child spawn, so the activation redrive must not apply them as well.
+#[test]
+fn budget_resolution_applies_mi_call_activity_inputs_once() {
+    let callee = crate::model::ProcessBuilder::new("callee")
+        .start_event("cs")
+        .service_task("cw", "callee-work")
+        .end_event("ce")
+        .connect("cs", "cw")
+        .connect("cw", "ce")
+        .build()
+        .unwrap();
+    let def = crate::model::ProcessBuilder::new("mi-call")
+        .start_event("start")
+        .call_activity("each", "callee")
+        .with_multi_instance(
+            "each",
+            crate::model::MultiInstance {
+                input_collection: "=items".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .with_io(
+            "each",
+            crate::model::IoMapping {
+                inputs: vec![crate::model::Mapping {
+                    source: "=n + 1".to_string(),
+                    target: "n".to_string(),
+                }],
+                outputs: vec![],
+            },
+        )
+        .end_event("done")
+        .connect("start", "each")
+        .connect("each", "done")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_activation_budget_for_test(10);
+    engine
+        .apply_command(Command::DeployProcess(callee))
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let items = Value::List((0..20).map(Value::Int).collect());
+    engine
+        .apply_command(Command::create_instance_with(
+            "mi-call",
+            vars(&[("items", items), ("n", Value::Int(1))]),
+        ))
+        .unwrap();
+    let mut rounds = 0;
+    let mut saw_budget = false;
+    loop {
+        let incidents = engine.active_incidents();
+        if incidents.is_empty() {
+            break;
+        }
+        assert!(incidents
+            .iter()
+            .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded));
+        saw_budget = true;
+        let keys: Vec<_> = incidents.iter().map(|i| i.key).collect();
+        for k in keys {
+            engine.apply_command(Command::resolve_incident(k)).unwrap();
+        }
+        rounds += 1;
+        assert!(rounds < 1000, "resolution must make progress");
+    }
+    assert!(saw_budget, "the fan-out must exhaust the budget");
+    let jobs = engine.activate_jobs("callee-work", "W", 100, 60_000, 0);
+    assert_eq!(jobs.len(), 20, "every child spawned its callee");
+    for job in &jobs {
+        assert_eq!(
+            job.variables.get("n"),
+            Some(&Value::Int(2)),
+            "input mappings applied exactly once"
+        );
+    }
+}

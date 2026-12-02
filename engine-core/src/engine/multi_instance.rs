@@ -904,7 +904,15 @@ impl Engine {
     ) -> (Vec<Event>, Vec<Step>) {
         let mut child_vars = (*self.variables_for_element(instance_key, child_key)).clone();
         let mut events = Vec::new();
-        let inputs = if reapply_inputs {
+        // A call-activity child's inputs are owned by its spawn
+        // (`spawn_call_activity_child`, see `activate_mi_child`), so they are
+        // never applied here, whatever the redrive source (an input-mapping or a
+        // budget incident, #2301): applying them would evaluate them twice.
+        let is_call_activity = matches!(
+            self.element_kind(instance_key, &element_id),
+            Some(ElementKind::CallActivity { .. })
+        );
+        let inputs = if reapply_inputs && !is_call_activity {
             self.io_inputs(instance_key, &element_id)
         } else {
             Default::default()
