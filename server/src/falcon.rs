@@ -627,6 +627,9 @@ async fn cluster_ws_handler(
         .advertise_cluster_version
         .load(std::sync::atomic::Ordering::Relaxed);
     let worker = params.worker.unwrap_or_default();
+    // Bound peer frames (#2302): never buffer an unbounded message from a peer.
+    let ws_cap = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
+    let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
     let mut response = ws.on_upgrade(move |socket| handle_socket(socket, state, worker));
     // Answer with our own partition count + features + version so the dialer
     // can refuse a mismatch from its side and learn what we can decode.

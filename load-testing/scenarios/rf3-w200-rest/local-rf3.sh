@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Local three-node RF3 cluster + W200 REST loadgen run (#2259).
+#
+# Usage: local-rf3.sh <gateway-binary> <label> [duration_s]
+#   LOADGEN=<path to release loadgen>  (load-testing/rust-worker, --bin loadgen)
+#   OUT=<results dir>                   (default /tmp/rf3-w200)
+#
+# Starts nodes 0..2 on 127.0.0.1:18080..18082 (RF=3, 12 partitions, Raft on,
+# leader-durable; DURABILITY=async by default because three nodes
+# sharing one laptop SSD under sync fsync are disk-bound at ~40 jobs/s, far
+# below the ~4k jobs/s the issue is about — set DURABILITY=sync on real disks), deploys the
+# single-service-task fixture, runs loadgen TRANSPORT=rest WORKERS=200 against
+# every node (one per node, 200 workers each — the SDK matrix W200 REST cell
+# fanned out like soak.sh), then records:
+#   - the RESULT line per loadgen,
+#   - the count of `timeout after 1s when AppendEntries` per node,
+#   - the nanobpm_raft_rpc_seconds / _wire_bytes series per node (absent on
+#     binaries that predate #2256).
+set -euo pipefail
+BIN=$1; LABEL=$2; DUR=${3:-120}
+LOADGEN=${LOADGEN:?set LOADGEN}
+OUT=${OUT:-/tmp/rf3-w200}/$LABEL
+HERE=$(cd "$(dirname "$0")" && pwd)
+rm -rf "$OUT"; mkdir -p "$OUT"
+NODES="http://127.0.0.1:18080,http://127.0.0.1:18081,http://127.0.0.1:18082"
+PIDS=()
+cleanup() { kill "${PIDS[@]}" 2>/dev/null || true; wait 2>/dev/null || true; }
+trap cleanup EXIT
+# The timeout count below matches OpenRaft's ERROR line for a 1 s deadline, so
+# both the deadline and the log filter are pinned per node (an inherited
+# NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS / RUST_LOG would make it read 0).
+for i in 0 1 2; do
+  env PORT=$((18080+i)) NANOBPMN_NODES="$NODES" NANOBPMN_NODE_ID=$i \
+    NANOBPMN_RF=3 NANOBPMN_PARTITIONS=12 NANOBPMN_RAFT=1 \
+    NANOBPMN_REPLICATION=leader-durable NANOBPMN_DURABILITY="${DURABILITY:-async}" \
+    NANOBPMN_JOURNAL=segmented NANOBPMN_JOURNAL_LINGER_US=0 \
+    NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS=1000 \
+    NANOBPMN_DATA_DIR="$OUT/data-$i" RUST_LOG=warn \
+    "$BIN" >"$OUT/node-$i.log" 2>&1 &
+  PIDS+=($!)
+done
+# Readiness: each launched child must still be alive and have bound its own
+# port (LISTENING_PORT=<port> on stdout) before its topology answers — else a
+# stale cluster on these ports would silently take the load.
+for i in 0 1 2; do
+  ok=""
+  for _ in $(seq 120); do
+    kill -0 "${PIDS[$i]}" 2>/dev/null || { echo "node $i exited during startup; see $OUT/node-$i.log"; exit 1; }
+    if grep -qx "LISTENING_PORT=$((18080+i))" "$OUT/node-$i.log" &&
+       curl -fs "http://127.0.0.1:$((18080+i))/v2/topology" >/dev/null; then ok=1; break; fi
+    sleep 1
+  done
+  [ -n "$ok" ] || { echo "node $i not ready within 120s; see $OUT/node-$i.log"; exit 1; }
+done
+sleep 10 # let every partition elect a leader
+PDK=""
+for _ in $(seq 30); do
+  PDK=$(curl -fs -X POST http://127.0.0.1:18080/v2/deployments \
+    -F "resources=@$HERE/test-job.bpmn" | sed -n 's/.*"processDefinitionKey":"\{0,1\}\([0-9]*\).*/\1/p') && [ -n "$PDK" ] && break
+  sleep 2
+done
+[ -n "$PDK" ] || { echo "deploy failed"; exit 1; }
+LG=()
+for i in 0 1 2; do
+  env BASE_URL="http://127.0.0.1:$((18080+i))" PDK="$PDK" TRANSPORT=rest \
+    WORKERS=200 MAXPAR="${MAXPAR:-32}" PROD_CONNS="${PROD_CONNS:-8}" RATE=0 MAX_INFLIGHT=0 \
+    WARMUP_S=15 DURATION_S="$DUR" DRAIN_S=10 PROGRESS=1 \
+    timeout $((DUR + 60)) "$LOADGEN" >"$OUT/loadgen-$i.log" 2>&1 &
+  LG+=($!)
+done
+# Per-loadgen exit status (`wait a b c` reports only the last child's).
+LGRC=()
+for pid in "${LG[@]}"; do rc=0; wait "$pid" || rc=$?; LGRC+=("$rc"); done
+for i in 0 1 2; do
+  # A node that died under load fails the run (its peers' loadgens can still
+  # report positive rates).
+  kill -0 "${PIDS[$i]}" 2>/dev/null || { echo "node $i exited during the load run; see $OUT/node-$i.log"; exit 1; }
+  # A failed scrape fails the run; a successful scrape with no RPC series
+  # (binaries predating #2256) leaves an empty file.
+  curl -fsS "http://127.0.0.1:$((18080+i))/metrics" >"$OUT/metrics-$i.txt" ||
+    { echo "metrics scrape failed for node $i"; exit 1; }
+  grep -E '^nanobpm_raft_rpc' "$OUT/metrics-$i.txt" >"$OUT/rpc-metrics-$i.txt" || true
+done
+summarize() {
+  echo "== $LABEL"
+  for i in 0 1 2; do
+    # RESULT when loadgen exits cleanly; otherwise (only on a `timeout` kill,
+    # rc 124 — REST worker shutdown can outlive it) derive completed/s from the
+    # PROGRESS ticker, but only if it covers the whole measurement window.
+    rc=${LGRC[$i]}
+    # An empty run (loadgen can drop create errors and still exit 0) fails:
+    # RESULT needs positive producedRate and tput, PROGRESS positive sums.
+    if [ "$rc" = 0 ] && awk '/^RESULT/ { line=$0; p=0; t=0
+        for (f=1; f<=NF; f++) { split($f,kv,"="); if (kv[1]=="producedRate") p=kv[2]+0; if (kv[1]=="tput") t=kv[2]+0 }
+        ok=(p>0 && t>0) }
+      END { if (ok) { print line; exit 0 } exit 1 }' "$OUT/loadgen-$i.log"; then continue; fi
+    # Ticks are deltas since the previous tick and can be late under load, so
+    # divide by the elapsed time actually covered (previous tick -> last tick),
+    # never by the tick count.
+    if [ "$rc" = 124 ] && awk -v n="$i" -v d="$DUR" '/^PROGRESS/ {
+        split($2,t,"="); split($3,p,"="); split($4,c,"="); ts=t[2]+0
+        if (ts>15 && ts<=15+d) { if (!k) start=(seen ? prev : 15); sum+=c[2]; psum+=p[2]; k++; last=ts }
+        prev=ts; seen=1 }
+      END { span=last-start
+            if (k && last >= 15+d-1 && span > 0 && sum > 0 && psum > 0) { printf "node %d: completed/s=%.0f (PROGRESS, %d completions over %.1fs)\n", n, sum/span, sum, span; exit 0 }
+            exit 1 }' "$OUT/loadgen-$i.log"; then continue; fi
+    echo "node $i: FAILED (loadgen exit $rc, no RESULT with positive producedRate/tput, and PROGRESS does not cover the ${DUR}s window with positive counts; see $OUT/loadgen-$i.log)"
+  done
+  for i in 0 1 2; do
+    # A replica that fail-stopped on divergence and auto-resynced still lets
+    # every loadgen report positive rates, so a degraded run must not pass:
+    # any non-zero divergence counter or DIVERGE log line fails it.
+    div=$(awk '/^nanobpm_raft_divergence_total/ { s+=$NF } END { print s+0 }' "$OUT/metrics-$i.txt")
+    dlog=$(grep -cE 'DIVERGE' "$OUT/node-$i.log" || true)
+    if [ "$div" != 0 ] || [ "$dlog" != 0 ]; then
+      echo "node $i: FAILED (replica divergence: divergence_total=$div, DIVERGE log lines=$dlog; see $OUT/node-$i.log)"
+    fi
+  done
+  for i in 0 1 2; do
+    # OpenRaft logs each replication RPC error twice (WARN "error replication"
+    # and ERROR "RPCError"); count only the ERROR site, 1 s deadline only.
+    echo "node $i AppendEntries 1s timeouts: $(grep -cE 'RPCError.*timeout after 1s when AppendEntries' "$OUT/node-$i.log" || true)"
+  done
+}
+summarize > "$OUT/summary.txt"
+cat "$OUT/summary.txt"
+grep -q FAILED "$OUT/summary.txt" && exit 1
+exit 0

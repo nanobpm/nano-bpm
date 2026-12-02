@@ -107,10 +107,15 @@ pub trait ProjectionSink: Send + Sync {
 
     /// Caps retained terminal instances at `max_keep`, deleting up to
     /// `max_delete` of the oldest beyond the cap (0 = unbounded). Returns the
-    /// number evicted. A no-op for append-only sinks that don't retain state.
-    fn prune_terminal(&self, max_keep: usize, max_delete: usize) -> anyhow::Result<usize> {
+    /// evicted batch's summary (count, key range, start-time span — #1781). A
+    /// no-op for append-only sinks that don't retain state.
+    fn prune_terminal(
+        &self,
+        max_keep: usize,
+        max_delete: usize,
+    ) -> anyhow::Result<nanobpmn_read_model::EvictionSummary> {
         let _ = (max_keep, max_delete);
-        Ok(0)
+        Ok(nanobpmn_read_model::EvictionSummary::default())
     }
 }
 
@@ -119,7 +124,11 @@ impl ProjectionSink for ReadStore {
         Ok(ReadStore::export(self, events)?)
     }
 
-    fn prune_terminal(&self, max_keep: usize, max_delete: usize) -> anyhow::Result<usize> {
+    fn prune_terminal(
+        &self,
+        max_keep: usize,
+        max_delete: usize,
+    ) -> anyhow::Result<nanobpmn_read_model::EvictionSummary> {
         Ok(ReadStore::prune_terminal_instances(
             self, max_keep, max_delete,
         )?)
