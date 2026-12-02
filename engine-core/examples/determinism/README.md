@@ -150,6 +150,21 @@ ignored silently:
    emits the record, so an entry would be stale; the ledger records the
    boundary (already enforced at v0.16.0).
 
+   Release-note line for the #2229 ledger entry (`deployment-raft-log`,
+   v0.16.0): "**Behaviour change at the upgrade boundary: under Raft
+   (RF>1) a deployment (and a definition suspension) is now a command in
+   partition 0's Raft log, proposed through partition 0's current leader,
+   so every replica of partition 0 folds the same deployment events —
+   message-start subscriptions and timer-start arming included — and a
+   message start after a partition-0 leader change starts exactly one
+   instance (https://github.com/nanobpm/nano-bpm/issues/2229). The previous
+   release applied the deployment outside the log on partition 0's owner
+   only. Do NOT roll this release across the cluster. Upgrade only with the
+   cluster quiesced and ALL members on this release.**" It has no allowlist
+   entry: the corpus replays engine commands, whose events do not change —
+   only the server path that carries the deploy does — so an entry would be
+   stale; the ledger records the boundary.
+
    An entry **expires** (must be removed) once the
    previous release is at or past `introduced_in`, and a **stale** entry —
    one the run never needs — fails too, so the file cannot drift. The
