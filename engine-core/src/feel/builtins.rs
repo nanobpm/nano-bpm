@@ -365,7 +365,7 @@ pub fn call(
                     .collect(),
             ))
         }
-        "string join" => string_join(&args),
+        "string join" => string_join(&args, ctx),
         "trim" => Ok(Str(want_str(&arg(&args, 0), "trim")?.trim().to_string())),
         "extract" => {
             let input = want_str(&arg(&args, 0), "extract")?;
@@ -836,7 +836,7 @@ fn flatten(v: &FeelVal, out: &mut Vec<FeelVal>) {
     }
 }
 
-fn string_join(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
+fn string_join(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     let list = want_list(&arg(args, 0), "string join")?;
     let sep = match args.get(1) {
         Some(FeelVal::Str(s)) => s.clone(),
@@ -855,6 +855,13 @@ fn string_join(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
             }
         }
     }
+    // Preflight the joined size against the allocation budget before `join`
+    // allocates it: a long separator amplifies by the part count (#2301).
+    let seps = parts.len().saturating_sub(1).saturating_mul(sep.len());
+    let total = parts
+        .iter()
+        .fold(seps, |acc, p| acc.saturating_add(p.len()));
+    ctx.budget.charge(total)?;
     Ok(FeelVal::Str(parts.join(&sep)))
 }
 

@@ -455,7 +455,7 @@ impl Parser {
                 }
                 self.expect(Tok::RParen)?;
                 let body = self.parse_bp(0)?;
-                Ok(Node::FuncDef(params, Box::new(body)))
+                Ok(Node::FuncDef(params, std::rc::Rc::new(body)))
             }
             _ => {
                 // A (possibly multi-word) variable or function name.

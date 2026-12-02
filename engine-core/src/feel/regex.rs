@@ -35,6 +35,10 @@ pub const MAX_PROGRAM: usize = 50_000;
 /// re-inserts the input per match could otherwise grow quadratically before
 /// any caller-side allocation charge runs.
 pub const MAX_REPLACE_OUTPUT: usize = 10_000_000;
+/// Largest `program × capture slots` product accepted at compile time
+/// (#2301). The Pike VM holds at most a few threads per instruction, each with
+/// a full capture vector, so this bounds live capture storage per search.
+pub const MAX_CAPTURE_CELLS: usize = 1_000_000;
 /// VM steps one builtin call may spend across all its searches.
 pub const STEP_BUDGET: u64 = 20_000_000;
 
@@ -97,6 +101,13 @@ impl Budget {
         self.0 = self.0.checked_sub(1).ok_or_else(RegexError::budget)?;
         Ok(())
     }
+
+    /// Charges `n` steps at once (a class scan's worst-case entry count).
+    fn charge(&mut self, n: usize) -> Result<(), RegexError> {
+        let n = u64::try_from(n).unwrap_or(u64::MAX);
+        self.0 = self.0.checked_sub(n).ok_or_else(RegexError::budget)?;
+        Ok(())
+    }
 }
 
 /// The per-search VM state threaded through the epsilon closure.
@@ -134,6 +145,11 @@ impl Regex {
             .checked_add(1)
             .and_then(|g| g.checked_mul(2))
             .ok_or_else(invalid)?;
+        if prog.len().saturating_mul(slots) > MAX_CAPTURE_CELLS {
+            return Err(RegexError(format!(
+                "regex program × capture groups exceeds {MAX_CAPTURE_CELLS} capture cells"
+            )));
+        }
         Ok(Regex {
             prog,
             slots,
@@ -188,6 +204,8 @@ impl Regex {
                     (Some(Inst::Char(c)), Some(ch)) => self.char_eq(ch, *c),
                     (Some(Inst::Any), Some(ch)) => self.dotall || ch != '\n',
                     (Some(Inst::Class(items, negated)), Some(ch)) => {
+                        // A class scan inspects every entry: charge each (#2301).
+                        vm.budget.charge(items.len())?;
                         self.class_match(ch, items, *negated)
                     }
                     _ => false,

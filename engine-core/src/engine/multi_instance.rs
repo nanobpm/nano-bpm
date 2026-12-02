@@ -86,6 +86,17 @@ impl Engine {
         scope: Key,
         mi: crate::model::MultiInstance,
     ) -> (Vec<Event>, Vec<Step>) {
+        // Every body activation — including an empty one, which never reaches
+        // `activate_body_with_vars` — is charged to the per-drain activation
+        // budget (#2301). Once spent, park the body; resolution re-drives this
+        // body activation (`MiBodyActivation`) with a fresh budget.
+        if self.charge_activation(instance_key) == super::step_budget::Admission::Park {
+            let mut incident = self.step_budget_incident(instance_key, body_key, element_id);
+            if let Event::IncidentRaised { redrive, .. } = &mut incident {
+                *redrive = Some(state::IoMappingRedrive::MiBodyActivation);
+            }
+            return (vec![incident], Vec::new());
+        }
         let mut events = Vec::new();
         let already_activated = self
             .state

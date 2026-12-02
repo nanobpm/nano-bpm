@@ -60,7 +60,7 @@ impl Budget {
         Ok(())
     }
 
-    fn charge(&mut self, n: usize) -> Result<(), FeelError> {
+    pub(crate) fn charge(&mut self, n: usize) -> Result<(), FeelError> {
         self.elements = self
             .elements
             .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
@@ -184,7 +184,7 @@ pub(crate) fn value_depth_within(v: &FeelVal, limit: usize) -> Option<usize> {
 pub struct Ctx<'a> {
     base: &'a BTreeMap<String, Value>,
     scopes: Vec<BTreeMap<String, FeelVal>>,
-    budget: Budget,
+    pub(crate) budget: Budget,
 }
 
 impl<'a> Ctx<'a> {
@@ -263,7 +263,11 @@ fn eval_node_inner(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
         } else {
             FeelVal::num(*v)
         }),
-        Node::StrLit(s) => Ok(FeelVal::Str(s.clone())),
+        Node::StrLit(s) => {
+            // Each visit clones the literal: charge its bytes first (#2301).
+            ctx.budget.charge(s.len())?;
+            Ok(FeelVal::Str(s.clone()))
+        }
         Node::AtLit(s) => builtins::parse_temporal(s)
             .ok_or_else(|| FeelError(format!("invalid temporal literal @\"{s}\""))),
         Node::Var(name) => Ok(ctx.lookup_charged(name)?.unwrap_or_else(|| {
@@ -379,7 +383,8 @@ fn eval_node_inner(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
             }
             Ok(FeelVal::Function(Func::Lambda {
                 params: params.clone(),
-                body: Rc::new((**body).clone()),
+                // Closures share the parsed body: no per-closure AST copy (#2301).
+                body: Rc::clone(body),
                 closure: Rc::new(closure),
             }))
         }

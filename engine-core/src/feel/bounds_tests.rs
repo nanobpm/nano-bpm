@@ -325,3 +325,30 @@ fn deep_right_hand_operands_count_toward_the_ast_height() {
     assert!(parse_err(expr.clone()).contains("maximum depth"));
     assert!(crate::feel::exceeds_max_nesting_depth(&expr));
 }
+
+#[test]
+fn repeated_large_string_literals_exhaust_the_element_budget() {
+    let lit = "x".repeat(100_000);
+    let e = err_of(format!("count(for i in 1..1000000 return \"{lit}\")"));
+    assert!(e.contains("allocated elements"), "{e}");
+}
+
+#[test]
+fn repeated_closures_share_their_parsed_body() {
+    // Each closure shares the body via `Rc`, so a large-body closure per
+    // iteration costs no AST copy; evaluation stays bounded.
+    let lit = "x".repeat(100_000);
+    let r = run(format!(
+        "count(for i in 1..1000 return function() \"{lit}\")"
+    ));
+    assert!(r.is_ok(), "{r:?}");
+}
+
+#[test]
+fn string_join_separator_amplification_is_preflighted() {
+    let sep = "s".repeat(100_000);
+    let e = err_of(format!(
+        "string join(for i in 1..100000 return \"\", \"{sep}\")"
+    ));
+    assert!(e.contains("allocated elements"), "{e}");
+}

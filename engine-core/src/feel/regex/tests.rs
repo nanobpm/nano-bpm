@@ -110,3 +110,28 @@ fn one_match_cannot_amplify_past_the_output_cap() {
     let err = r.replace_all(&input, &template).unwrap_err();
     assert!(err.0.contains("replacement output exceeds"), "{}", err.0);
 }
+
+#[test]
+fn many_groups_times_repeated_optionals_is_rejected_at_compile() {
+    // #2301: 4,000 empty groups plus a large repeated-optional body would hold
+    // thousands of 8,002-slot capture vectors live during one search.
+    let pattern = format!("{}(?:(?:a?){{1000}}){{20}}", "()".repeat(4000));
+    let err = Regex::new(&pattern, "")
+        .err()
+        .map(|e| e.0)
+        .unwrap_or_default();
+    assert!(err.contains("capture cells"), "{err}");
+}
+
+#[test]
+fn large_class_scans_are_charged_per_entry() {
+    // #2301: a ~3,000-entry class against a long non-matching input must spend
+    // the step budget per inspected entry, not one tick per class instruction.
+    let class: String = (0..3000u32)
+        .filter_map(|i| char::from_u32(0x4E00 + i))
+        .collect();
+    let r = re(&format!("[{class}]"), "");
+    let input = "a".repeat(10_000);
+    let err = r.is_match(&input).err().map(|e| e.0).unwrap_or_default();
+    assert!(err.contains("step budget"), "{err}");
+}

@@ -222,3 +222,59 @@ fn a_budget_parked_join_does_not_fire_on_a_later_arrival() {
     assert!(engine.active_incidents().is_empty());
     assert!(engine.is_completed(inst), "resolution fires the join");
 }
+
+/// An empty multi-instance body never reaches `activate_body_with_vars`, so a
+/// cycle through it must be charged at the body activation itself: `s -> t`
+/// (MI over `[]`) `-> g`, `g` loops back to `t` by default, exits when `stop`.
+#[test]
+fn an_empty_multi_instance_cycle_parks_on_a_budget_incident_and_resolution_continues() {
+    let xml = format!(
+        r#"<bpmn:definitions {NS} xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="mi" isExecutable="true">
+          <bpmn:startEvent id="s" />
+          <bpmn:serviceTask id="t">
+            <bpmn:extensionElements><zeebe:taskDefinition type="w" /></bpmn:extensionElements>
+            <bpmn:multiInstanceLoopCharacteristics>
+              <bpmn:extensionElements>
+                <zeebe:loopCharacteristics inputCollection="=[]" inputElement="item" />
+              </bpmn:extensionElements>
+            </bpmn:multiInstanceLoopCharacteristics>
+          </bpmn:serviceTask>
+          <bpmn:exclusiveGateway id="g" default="back" />
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="t" />
+          <bpmn:sequenceFlow id="f2" sourceRef="t" targetRef="g" />
+          <bpmn:sequenceFlow id="back" sourceRef="g" targetRef="t" />
+          <bpmn:sequenceFlow id="out" sourceRef="g" targetRef="e">
+            <bpmn:conditionExpression>=stop</bpmn:conditionExpression>
+          </bpmn:sequenceFlow>
+        </bpmn:process></bpmn:definitions>"#
+    );
+    let mut engine = Engine::new();
+    engine.set_activation_budget_for_test(50);
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(&xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    let events = engine
+        .apply_command(Command::create_instance_with(
+            "mi",
+            vars(&[("stop", Value::Bool(false))]),
+        ))
+        .unwrap();
+    let inst = events.iter().find_map(|e| e.instance_key()).unwrap();
+    assert!(!engine.is_completed(inst));
+    let incident = budget_incident(&engine);
+    engine
+        .apply_command(Command::set_variables(
+            inst,
+            vars(&[("stop", Value::Bool(true))]),
+        ))
+        .unwrap();
+    engine
+        .apply_command(Command::resolve_incident(incident.key))
+        .unwrap();
+    assert!(engine.active_incidents().is_empty());
+    assert!(engine.is_completed(inst), "the re-driven body exits");
+}
