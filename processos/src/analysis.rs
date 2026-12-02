@@ -202,32 +202,38 @@ impl Analysis {
     pub fn export_csv(&self, dir: &std::path::Path) -> Result<(), String> {
         for table in ["instances", "jobs", "incidents"] {
             let path = dir.join(format!("{table}.csv"));
-            let body = self
-                .table_csv(table)
+            let file =
+                std::fs::File::create(&path).map_err(|e| format!("export {table}.csv: {e}"))?;
+            let mut w = std::io::BufWriter::new(file);
+            self.write_table_csv(table, &mut w)
                 .map_err(|e| format!("export {table}.csv: {e}"))?;
-            std::fs::write(&path, body).map_err(|e| format!("export {table}.csv: {e}"))?;
+            std::io::Write::flush(&mut w).map_err(|e| format!("export {table}.csv: {e}"))?;
         }
         Ok(())
     }
 
-    fn table_csv(&self, table: &str) -> Result<String, String> {
+    /// Stream one table as CSV into `w`, holding a single record in memory at a time.
+    fn write_table_csv(&self, table: &str, w: &mut impl std::io::Write) -> Result<(), String> {
         let mut stmt = self
             .conn
             .prepare(&format!("SELECT COLUMNS(*)::VARCHAR FROM {table}"))
             .map_err(|e| e.to_string())?;
         let mut rows = stmt.query([]).map_err(|e| e.to_string())?;
         let columns: Vec<String> = rows.as_ref().map(|s| s.column_names()).unwrap_or_default();
-        let mut out = String::new();
-        push_csv_line(&mut out, columns.iter().map(|c| Some(c.as_str())));
+        let mut line = String::new();
+        push_csv_line(&mut line, columns.iter().map(|c| Some(c.as_str())));
+        w.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
         while let Some(row) = rows.next().map_err(|e| e.to_string())? {
             let mut cells: Vec<Option<String>> = Vec::with_capacity(columns.len());
             for i in 0..columns.len() {
                 let v: Option<String> = row.get(i).map_err(|e| e.to_string())?;
                 cells.push(v);
             }
-            push_csv_line(&mut out, cells.iter().map(|c| c.as_deref()));
+            line.clear();
+            push_csv_line(&mut line, cells.iter().map(|c| c.as_deref()));
+            w.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Run one read-only `SELECT`/`WITH` query, capped to [`MAX_ROWS`].

@@ -2739,9 +2739,14 @@ async fn put_settings(
     peer: Option<axum::Extension<access::Peer>>,
     Json(patch): Json<settings::GlobalsPatch>,
 ) -> impl IntoResponse {
-    // Binary paths are executed by the server: local-operator-only (#2300).
+    // Binary paths are executed by the server: local-operator-only (#2300). Clients
+    // resend every field, so only an actual change to a binary is refused.
     let local = peer.is_some_and(|p| p.0.loopback);
-    if !local && (patch.python_bin.is_some() || patch.llama_bin.is_some()) {
+    let snap = state.settings.snapshot();
+    let changes_bin =
+        settings::patch_changes(snap.python_bin.as_deref(), patch.python_bin.as_ref())
+            || settings::patch_changes(snap.llama_bin.as_deref(), patch.llama_bin.as_ref());
+    if !local && changes_bin {
         return (
             StatusCode::FORBIDDEN,
             Json(serde_json::json!({
@@ -2759,12 +2764,15 @@ async fn put_settings(
 /// `sidecarArgs` is appended verbatim to the spawned `llama-server` command line (e.g.
 /// `--host 0.0.0.0`, `--log-file <path>`), so — like `pythonBin`/`llamaBin` — only a local
 /// (loopback) operator may set it (#2300). Returns the 403 response for a remote peer.
+/// `current` is the profile's existing value (`None` for a new profile): resending it
+/// unchanged is not a change, so ordinary remote edits of other fields still save.
 fn deny_remote_sidecar_args(
     peer: Option<&axum::Extension<access::Peer>>,
     patch: &settings::ProfilePatch,
+    current: Option<&str>,
 ) -> Option<axum::response::Response> {
     let local = peer.is_some_and(|p| p.0.loopback);
-    if local || patch.sidecar_args.is_none() {
+    if local || !settings::patch_changes(current, patch.sidecar_args.as_ref()) {
         return None;
     }
     Some(
@@ -2785,7 +2793,7 @@ async fn post_profile(
     peer: Option<axum::Extension<access::Peer>>,
     Json(patch): Json<settings::ProfilePatch>,
 ) -> impl IntoResponse {
-    if let Some(denied) = deny_remote_sidecar_args(peer.as_ref(), &patch) {
+    if let Some(denied) = deny_remote_sidecar_args(peer.as_ref(), &patch, None) {
         return denied;
     }
     match state.settings.add_profile(patch) {
@@ -2802,7 +2810,14 @@ async fn put_profile(
     peer: Option<axum::Extension<access::Peer>>,
     Json(patch): Json<settings::ProfilePatch>,
 ) -> impl IntoResponse {
-    if let Some(denied) = deny_remote_sidecar_args(peer.as_ref(), &patch) {
+    let current = state
+        .settings
+        .snapshot()
+        .profiles
+        .into_iter()
+        .find(|p| p.id == id)
+        .and_then(|p| p.sidecar_args);
+    if let Some(denied) = deny_remote_sidecar_args(peer.as_ref(), &patch, current.as_deref()) {
         return denied;
     }
     match state.settings.update_profile(&id, patch) {
@@ -7715,6 +7730,81 @@ mod access_router_tests {
         .await
         .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
+        // Clients always resend the protected fields with their current values; an
+        // unchanged (no-op) value must not block an otherwise-permitted remote save.
+        let r = send(
+            Method::PUT,
+            "/api/settings",
+            remote,
+            Some("tok"),
+            r#"{"modelsDir":"/m2","llamaBin":"","pythonBin":" "}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "no-op binary fields");
+        let r = send(
+            Method::POST,
+            "/api/settings/profiles",
+            remote,
+            Some("tok"),
+            r#"{"name":"r","sidecarArgs":""}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "empty sidecarArgs on create");
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let pid = v["id"].as_str().unwrap().to_string();
+        let r = send(
+            Method::PUT,
+            &format!("/api/settings/profiles/{pid}"),
+            remote,
+            Some("tok"),
+            r#"{"name":"renamed","sidecarArgs":""}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::OK,
+            "unchanged sidecarArgs on update"
+        );
+        // The local profile created above has real args: a remote no-op resend passes,
+        // a remote clear or change is still refused.
+        let r = send(Method::GET, "/api/settings", "127.0.0.1:4000", None, "")
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let local_id = v["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["sidecarArgs"] == "--ctx-size 4096")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for (body, want) in [
+            (r#"{"sidecarArgs":"--ctx-size 4096"}"#, StatusCode::OK),
+            (r#"{"sidecarArgs":""}"#, StatusCode::FORBIDDEN),
+            (r#"{"sidecarArgs":"--host 0.0.0.0"}"#, StatusCode::FORBIDDEN),
+        ] {
+            let r = send(
+                Method::PUT,
+                &format!("/api/settings/profiles/{local_id}"),
+                remote,
+                Some("tok"),
+                body,
+            )
+            .await
+            .unwrap();
+            assert_eq!(r.status(), want, "{body}");
+        }
         // …and the local operator may change the binaries.
         let r = send(
             Method::PUT,
