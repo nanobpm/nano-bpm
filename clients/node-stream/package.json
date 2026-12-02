@@ -39,7 +39,7 @@
     "@types/node": "^22.0.0",
     "@types/ws": "^8.5.12",
     "tsup": "^8.3.0",
-    "typescript": "^5.6.0",
+    "typescript": "^7.0.2",
     "vitest": "^2.1.0"
   },
   "keywords": ["nanobpmn", "camunda", "bpmn", "websocket", "stream", "job-worker"],
