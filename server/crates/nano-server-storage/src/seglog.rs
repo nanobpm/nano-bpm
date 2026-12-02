@@ -3831,7 +3831,7 @@ pub fn catch_up_shard_legacy(
 ) -> rusqlite::Result<bool> {
     let mut pos = shard.exported_position();
     if pos > events.len() {
-        shard.reset()?;
+        shard.reset_from_journal_start()?;
         pos = 0;
     }
     let backfilled = shard.backfill_pending_event_waits(state)?;

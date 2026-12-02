@@ -5740,7 +5740,7 @@ fn rebuild_read_model_legacy(
     }
     for (pid, shard) in shards {
         shard
-            .reset()
+            .reset_from_journal_start()
             .expect("reset read store shard for legacy rebuild");
         if let Some(evs) = per_shard.get(pid)
             && !evs.is_empty()
