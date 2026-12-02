@@ -133,3 +133,78 @@ test('the guard rejects tag, branch and comment-less refs and accepts pins', () 
   assert.equal(hasTopLevelPermissions('on: push\njobs:\n  a:\n    permissions:\n      contents: read\n'), false);
   assert.equal(hasTopLevelPermissions('on: push\npermissions:\n  contents: read\njobs: {}\n'), true);
 });
+
+/**
+ * Script-injection guard (#2286): a value a dispatcher or caller controls must
+ * reach shell code through `env:` and a quoted shell variable, never through a
+ * `${{ }}` expression spliced into a `run:` script. Flags, inside `run:` blocks,
+ * `${{ github.event.inputs.* }}`, `${{ inputs.* }}`, and `${{ steps.<id>.outputs.* }}`
+ * where step `<id>` itself derives from `github.event.inputs` (laundering an
+ * input through a step output does not make it safe).
+ */
+export function runInjections(name, text) {
+  const lines = text.split('\n');
+  // Steps (by id) whose own block references a dispatch input.
+  const tainted = new Set();
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(\s*)(?:-\s+)?id:\s*['"]?([\w-]+)/);
+    if (!m) continue;
+    // Step block: from the nearest preceding "- " line to the next sibling "- ".
+    let s = i;
+    while (s > 0 && !/^\s*-\s/.test(lines[s])) s--;
+    const ind = lines[s].match(/^(\s*)/)[1].length;
+    let e = s + 1;
+    while (e < lines.length && !(lines[e].trim() && lines[e].match(/^(\s*)/)[1].length <= ind)) e++;
+    if (/github\.event\.inputs\./.test(lines.slice(s, e).join('\n'))) tainted.add(m[2]);
+  }
+  const bad = [];
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^(\s*)(?:-\s+)?run:\s*(.*)$/);
+    if (!m) continue;
+    const ind = m[1].length;
+    const body = [[i, m[2]]];
+    for (let j = i + 1; j < lines.length; j++) {
+      if (lines[j].trim() && lines[j].match(/^(\s*)/)[1].length <= ind) break;
+      body.push([j, lines[j]]);
+    }
+    for (const [j, l] of body) {
+      for (const x of l.matchAll(/\$\{\{([^}]*)\}\}/g)) {
+        const expr = x[1];
+        const out = expr.match(/steps\.([\w-]+)\.outputs/);
+        if (/github\.event\.inputs\.|(^|[^.\w])inputs\./.test(expr) || (out && tainted.has(out[1]))) {
+          bad.push(`${name}:${j + 1}: \${{${expr}}} interpolated into run:`);
+        }
+      }
+    }
+  }
+  return bad;
+}
+
+test('no dispatch/caller input or input-derived output is interpolated into a run: script', () => {
+  const bad = yamlFiles().flatMap(({ name, path }) => runInjections(name, readFileSync(path, 'utf8')));
+  assert.deepEqual(bad, [], `script-injection sites:\n${bad.join('\n')}`);
+});
+
+test('the injection guard flags inputs, laundered outputs, and accepts env-passed values', () => {
+  const wf = [
+    'steps:',
+    '  - id: old',
+    '    env:',
+    '      T: ${{ github.event.inputs.tag }}',
+    '    run: echo "tag=$T" >> "$GITHUB_OUTPUT"',
+    '  - id: safe',
+    '    run: echo x=1 >> "$GITHUB_OUTPUT"',
+    '  - run: |',
+    '      go "${{ steps.old.outputs.tag }}"',
+    '      go "${{ steps.safe.outputs.x }}"',
+    '      go "${{ inputs.tool }}" "${{ github.event.inputs.seeds }}"',
+    '  - env:',
+    '      TAG: ${{ steps.old.outputs.tag }}',
+    '    run: go "$TAG"',
+  ].join('\n');
+  const bad = runInjections('w', wf);
+  assert.equal(bad.length, 3, bad.join('\n'));
+  assert.match(bad[0], /w:9: .*steps\.old/);
+  assert.match(bad[1], /inputs\.tool/);
+  assert.match(bad[2], /github\.event\.inputs\.seeds/);
+});

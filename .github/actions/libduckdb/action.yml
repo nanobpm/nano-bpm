@@ -20,7 +20,9 @@ runs:
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.cache/nanobpm-libduckdb/${{ steps.ver.outputs.duckdb }}
-        key: libduckdb-${{ runner.os }}-${{ runner.arch }}-${{ steps.ver.outputs.duckdb }}
+        # The pinned digest is in the key so entries cached before checksum
+        # verification existed (#2286) can never be restored unverified.
+        key: libduckdb-${{ runner.os }}-${{ runner.arch }}-${{ steps.ver.outputs.duckdb }}-${{ steps.ver.outputs.sha256 }}
     - name: Download libduckdb (cold cache only)
       if: steps.cache.outputs.cache-hit != 'true'
       shell: bash

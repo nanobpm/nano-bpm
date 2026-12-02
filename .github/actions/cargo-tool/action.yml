@@ -42,6 +42,8 @@ runs:
         tool: ${{ inputs.tool }}@${{ inputs.version }}
     - name: Verify ${{ inputs.tool }}
       shell: bash
+      env:
+        TOOL_BIN: ${{ inputs.bin || inputs.tool }}
       run: |
         echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-        test -x "$HOME/.cargo/bin/${{ inputs.bin || inputs.tool }}"
+        test -x "$HOME/.cargo/bin/$TOOL_BIN"

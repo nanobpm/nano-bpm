@@ -505,7 +505,10 @@ jobs:
       - name: Actions pinned to commit SHAs + workflow permissions (#2286)
         # Every third-party `uses:` must be a 40-hex SHA (version in a trailing
         # comment) and every workflow must declare top-level `permissions:`.
+        # Also: no dispatch/caller input reaches a run: script via ${{ }}.
         run: node --test scripts/workflow-hardening.test.mjs
+      - name: Bootstrap never runs a failed/partial installer download (#2286)
+        run: node --test scripts/bootstrap-fetch-installer.test.mjs
       - name: armv6 ARM-RTABI shim wired into every zigbuild (#1322)
         # Rust >= 1.99's strict-align armv6 libstd needs __aeabi_uread4 & co.,
         # which zig's compiler-rt lacks; every `cargo zigbuild` site must source

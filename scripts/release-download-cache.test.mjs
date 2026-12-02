@@ -106,6 +106,8 @@ test('the locked libduckdb release has a pinned sha256 that the action verifies'
   assert.throws(() => libduckdbSha256('0.0.0'), /no pinned sha256/);
   const t = readFileSync(join(root, '.github', 'actions', 'libduckdb', 'action.yml'), 'utf8');
   assert.match(t, /sha256sum -c/);
+  // Pre-verification cache entries must not be restorable: the digest keys the cache.
+  assert.match(t, /key: libduckdb-[^\n]*steps\.ver\.outputs\.sha256/);
 });
 
 // A job with system binaryen (wasm-opt on PATH) makes wasm-pack skip the

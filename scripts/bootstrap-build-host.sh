@@ -38,10 +38,15 @@ have() { command -v "$1" >/dev/null 2>&1; }
 # HTTPS (TLS 1.2+, fail on HTTP errors) and print its path. The script is then
 # run from disk rather than piped from the network into a shell (#2286), so a
 # truncated or failed download never executes partially.
+# It runs inside $(...), where bash clears errexit, so every failure is
+# propagated explicitly and a partial download is removed, never printed.
 fetch_installer() {
   local f
-  f=$(mktemp)
-  curl --proto '=https' --tlsv1.2 -fsSL -o "$f" "$1"
+  f=$(mktemp) || return 1
+  if ! curl --proto '=https' --tlsv1.2 -fsSL -o "$f" "$1"; then
+    rm -f "$f"
+    return 1
+  fi
   printf '%s\n' "$f"
 }
 

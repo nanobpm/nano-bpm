@@ -101,11 +101,12 @@ jobs:
         env:
           ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
           GH_TOKEN: ${{ github.token }}
+          SEEDS: ${{ steps.seeds.outputs.seeds }}
         run: |
-          echo "::notice::sweeping seeds ${{ steps.seeds.outputs.seeds }} (repro: node formal/traces/fuzz/sweep.mjs --seeds <seed>)"
+          echo "::notice::sweeping seeds ${SEEDS} (repro: node formal/traces/fuzz/sweep.mjs --seeds <seed>)"
           file=""
           if [ "${{ github.event_name }}" = "schedule" ]; then file="--file"; fi
-          node formal/traces/fuzz/sweep.mjs --seeds "${{ steps.seeds.outputs.seeds }}" \
+          node formal/traces/fuzz/sweep.mjs --seeds "$SEEDS" \
             --work "$RUNNER_TEMP/fuzz" $file
       - name: Upload the minimised cases
         if: failure()
