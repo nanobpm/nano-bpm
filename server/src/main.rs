@@ -7022,8 +7022,12 @@ fn spawn_adaptive_pruner(
                     }
                     record_history_eviction(partition, &summary, archived);
                 }
-                if let Some(a) = archive.as_ref() {
-                    nano_server_storage::metrics::set_history_archive_stalled(a.stalled());
+                if let Some(a) = archive.as_mut() {
+                    // A dead worker is surfaced by the next append; report it as stalled.
+                    nano_server_storage::metrics::set_history_archive_stalled(
+                        partition,
+                        a.stalled().unwrap_or(true),
+                    );
                 }
                 match error {
                     None => {}

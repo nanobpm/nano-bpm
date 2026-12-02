@@ -328,29 +328,30 @@ impl BoundedArchive {
         })
     }
 
-    /// Whether an append has outlived its timeout and is still blocked.
-    pub fn stalled(&self) -> bool {
-        self.stalled
-    }
-
-    /// Appends `lines`, waiting at most the configured timeout. `Ok` means the
-    /// target durably acknowledged the batch.
-    pub fn append(&mut self, lines: &[String]) -> io::Result<()> {
+    /// Whether an append has outlived its timeout and is still blocked. Polls
+    /// the outstanding result, so the flag clears as soon as the blocked append
+    /// returns, even if no further append is ever attempted.
+    pub fn stalled(&mut self) -> io::Result<bool> {
         if self.stalled {
             match self.results.try_recv() {
                 // The stalled append finished; its batch was rolled back already,
                 // so its result is moot. The target is responsive again.
                 Ok(_) => self.stalled = false,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "history archive still blocked on an earlier append",
-                    ));
-                }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return Err(worker_gone());
-                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => return Err(worker_gone()),
             }
+        }
+        Ok(self.stalled)
+    }
+
+    /// Appends `lines`, waiting at most the configured timeout. `Ok` means the
+    /// target durably acknowledged the batch.
+    pub fn append(&mut self, lines: &[String]) -> io::Result<()> {
+        if self.stalled()? {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "history archive still blocked on an earlier append",
+            ));
         }
         self.requests
             .send(lines.to_vec())
@@ -824,7 +825,7 @@ mod tests {
         let start = std::time::Instant::now();
         let err = archive.append(&line).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
-        assert!(archive.stalled());
+        assert!(archive.stalled().unwrap());
         let err = archive.append(&line).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert!(start.elapsed() < std::time::Duration::from_secs(5));
@@ -845,8 +846,34 @@ mod tests {
                 }
             }
         }
-        assert!(!archive.stalled());
+        assert!(!archive.stalled().unwrap());
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn bounded_archive_stall_clears_without_a_further_append() {
+        // #2304: once the blocked append returns, `stalled()` must report false
+        // even if the store fell below the high mark and no append follows.
+        use std::sync::{Arc, Mutex};
+        let gate = Arc::new(Mutex::new(()));
+        let held = gate.lock().unwrap();
+        let g = gate.clone();
+        let mut archive = BoundedArchive::spawn(
+            Box::new(move |_: &[String]| {
+                drop(g.lock().unwrap());
+                Ok(())
+            }),
+            std::time::Duration::from_millis(50),
+        )
+        .unwrap();
+        assert!(archive.append(&["{}".to_string()]).is_err());
+        assert!(archive.stalled().unwrap());
+        drop(held);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while archive.stalled().unwrap() {
+            assert!(std::time::Instant::now() < deadline, "stall never cleared");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]
@@ -864,7 +891,7 @@ mod tests {
         .unwrap();
         assert!(archive.append(&["x".to_string()]).is_ok());
         assert_eq!(archive.append(&[]).unwrap_err().to_string(), "empty");
-        assert!(!archive.stalled());
+        assert!(!archive.stalled().unwrap());
     }
 
     #[test]

@@ -100,7 +100,7 @@ struct Metrics {
     /// Read-model history retention (#1781) — see `record_history_eviction`.
     history_evicted_instances_total: prometheus::IntCounterVec,
     history_archive_failures_total: IntCounter,
-    history_archive_stalled: IntGauge,
+    history_archive_stalled: prometheus::IntGaugeVec,
     history_archive_last_success_seconds: IntGauge,
     history_storage_bytes: prometheus::IntGaugeVec,
     history_retention_mode: prometheus::IntGaugeVec,
@@ -611,11 +611,15 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
          eviction was rolled back, so nothing was deleted (#1781).",
     )
     .expect("valid counter");
-    let history_archive_stalled = IntGauge::new(
-        "nanobpm_history_archive_stalled",
-        "1 while a history archive append has outlived its timeout and is still blocked \
-         (e.g. a hung mount); eviction pauses (nothing unarchived is deleted) while WAL \
-         checkpointing continues. Alert on it (#2304).",
+    let history_archive_stalled = prometheus::IntGaugeVec::new(
+        Opts::new(
+            "nanobpm_history_archive_stalled",
+            "1 while a partition's history archive append has outlived its timeout and is \
+             still blocked (e.g. a hung mount); eviction pauses (nothing unarchived is \
+             deleted) while WAL checkpointing continues. Labelled by partition so one \
+             healthy partition cannot mask another's stall. Alert on it (#2304).",
+        ),
+        &["partition"],
     )
     .expect("valid gauge");
     let history_archive_last_success_seconds = IntGauge::new(
@@ -1749,9 +1753,6 @@ pub fn set_engine_cardinality(partition: u64, instances: usize, jobs: usize, act
         .set(activated as i64);
 }
 
-/// Records one admission shed (a `createProcessInstance` rejected to protect
-/// latency or memory), labelled by the rail that tripped. Delta-scraping this
-/// counter shows shed rate and which rail is active — the observability that
 /// Counts one observational admission-gate evaluation (a placement load poll)
 /// that found rail `reason` tripped. Kept apart from the rejected-create count
 /// so polling never inflates it (#2304).
@@ -1978,9 +1979,21 @@ pub fn record_history_archive_failure() {
     METRICS.history_archive_failures_total.inc();
 }
 
-/// Sets whether a history archive append is stalled past its timeout (#2304).
-pub fn set_history_archive_stalled(stalled: bool) {
-    METRICS.history_archive_stalled.set(i64::from(stalled));
+/// Sets whether `partition`'s history archive append is stalled past its
+/// timeout (#2304). Per-partition so pruners never overwrite each other.
+pub fn set_history_archive_stalled(partition: u64, stalled: bool) {
+    METRICS
+        .history_archive_stalled
+        .with_label_values(&[&partition.to_string()])
+        .set(i64::from(stalled));
+}
+
+/// The `nanobpm_history_archive_stalled` value for `partition` (#2304).
+pub fn history_archive_stalled(partition: u64) -> i64 {
+    METRICS
+        .history_archive_stalled
+        .with_label_values(&[&partition.to_string()])
+        .get()
 }
 
 /// Records a history archive batch durably acknowledged at `unix_secs`.
@@ -2283,6 +2296,15 @@ pub fn snapshot() -> MetricsSnapshot {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn history_archive_stalled_is_per_partition() {
+        // #2304: a healthy partition's pruner must not clear another's stall.
+        super::set_history_archive_stalled(90_001, true);
+        super::set_history_archive_stalled(90_002, false);
+        assert_eq!(super::history_archive_stalled(90_001), 1);
+        assert_eq!(super::history_archive_stalled(90_002), 0);
+    }
+
     /// Drift guard: every literal reason passed to `record_admission_shed`
     /// in the server binary must be listed in `SHED_REASONS`, or it drops
     /// out of the aggregate total (and trips the debug_assert at runtime).
