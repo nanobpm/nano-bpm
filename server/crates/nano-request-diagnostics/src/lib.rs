@@ -39,6 +39,13 @@ pub fn json_syntax_detail(raw: &str, parse_error: Option<&str>) -> Option<String
 
 mod long_key_routes;
 
+/// Camunda's `400 INVALID_ARGUMENT` detail for a user-task update carrying
+/// neither an `action` nor a non-null `changeset` attribute, answered before
+/// the task lookup (#2237, observed on 8.10.6). Both surfaces reject with it.
+pub const USER_TASK_UPDATE_NO_DATA: &str = "No update data provided. Provide at least an \"action\" or a non-null value for a supported attribute in the \"changeset\".";
+pub mod camunda_request;
+mod request_routes;
+
 /// One operation: `(method, normalized path, [(segment index, LongKey name)])`.
 pub type LongKeyRoute = (&'static str, &'static str, &'static [(usize, &'static str)]);
 
@@ -48,16 +55,10 @@ pub fn long_key_routes() -> impl Iterator<Item = LongKeyRoute> {
     long_key_routes::LONG_KEY_ROUTES.iter().copied()
 }
 
-/// The first `LongKey` path parameter of the operation `method path` resolves
-/// to whose value is not a Java `long`, as `(name, value)`. Camunda converts
-/// these before the handler (and any body / media-type check) runs and
-/// answers `400 Bad Request` (#2102). The ONE implementation: the native
-/// gateway's error-parity layer and the engine-wasm REST driver both call it,
-/// first, so a malformed key gives the same 400 on both surfaces.
-///
-/// Routing mirrors the router: the path template with the most literal
-/// segments wins, then the method must match (`HEAD` is served by `GET`).
-pub fn invalid_long_key_param(method: &str, path: &str) -> Option<(String, String)> {
+/// The route template (from [`long_key_routes`]) `method path` resolves to,
+/// mirroring the router: the template with the most literal segments wins,
+/// then the method must match (`HEAD` is served by `GET`).
+fn resolve_template(method: &str, path: &str) -> Option<(&'static str, &'static str)> {
     let method = if method.eq_ignore_ascii_case("HEAD") {
         "GET"
     } else {
@@ -69,8 +70,41 @@ pub fn invalid_long_key_param(method: &str, path: &str) -> Option<(String, Strin
         .filter(|(_, p, _)| matches(p))
         .map(|(_, p, _)| specificity(p))
         .max()?;
-    let (_, _, keys) =
-        long_key_routes().find(|(m, p, _)| matches(p) && specificity(p) == best && *m == method)?;
+    long_key_routes()
+        .find(|(m, p, _)| matches(p) && specificity(p) == best && *m == method)
+        .map(|(m, p, _)| (m, p))
+}
+
+/// The first `LongKey` path parameter of the operation `method path` resolves
+/// to whose value is not a Java `long`, as `(name, value)`. Camunda converts
+/// these before the handler (and any body / media-type check) runs and
+/// answers `400 Bad Request` (#2102). The ONE implementation: the native
+/// gateway's error-parity layer and the engine-wasm REST driver both call it
+/// (through [`camunda_request::pre_handler_rejection`]), so a malformed key
+/// gives the same 400 on both surfaces.
+///
+/// The spec's `LongKey` typing is corrected by the observed Camunda
+/// conversions in [`camunda_request::LONG_KEY_ADDED`] /
+/// [`camunda_request::LONG_KEY_REMOVED`] (#2237).
+pub fn invalid_long_key_param(method: &str, path: &str) -> Option<(String, String)> {
+    let (m, template) = resolve_template(method, path)?;
+    let (_, _, spec_keys) = long_key_routes().find(|(rm, rp, _)| *rm == m && *rp == template)?;
+    let removed = |name: &str| {
+        camunda_request::LONG_KEY_REMOVED
+            .iter()
+            .any(|(rm, rp, n)| *rm == m && *rp == template && *n == name)
+    };
+    let added = camunda_request::LONG_KEY_ADDED
+        .iter()
+        .filter(|(rm, rp, _, _)| *rm == m && *rp == template)
+        .map(|(_, _, i, n)| (*i, *n));
+    let mut keys: Vec<(usize, &str)> = spec_keys
+        .iter()
+        .copied()
+        .filter(|(_, n)| !removed(n))
+        .chain(added)
+        .collect();
+    keys.sort_unstable();
     keys.iter().find_map(|(index, name)| {
         let value = percent_decode(path.split('/').nth(*index)?);
         value
@@ -83,7 +117,7 @@ pub fn invalid_long_key_param(method: &str, path: &str) -> Option<(String, Strin
 /// Percent-decode one path segment as the router does for path parameters.
 /// Invalid escapes are kept verbatim; non-UTF-8 output is decoded lossily
 /// (it can never parse as a key either way).
-fn percent_decode(segment: &str) -> String {
+pub(crate) fn percent_decode(segment: &str) -> String {
     fn hex(b: u8) -> Option<u8> {
         match b {
             b'0'..=b'9' => Some(b - b'0'),

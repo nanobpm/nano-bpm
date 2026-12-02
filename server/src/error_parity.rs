@@ -219,19 +219,49 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
     }
     let method = req.method().clone();
 
-    // Camunda converts `LongKey` path parameters before the handler (and the
-    // body decoding) runs: a non-numeric key is a 400, never a domain 404.
-    if let Some((name, value)) =
-        nanobpmn_request_diagnostics::invalid_long_key_param(method.as_str(), &path)
-    {
-        return titled_problem_response(
-            StatusCode::BAD_REQUEST,
-            http_layer_title(StatusCode::BAD_REQUEST),
-            &format!("Failed to convert '{name}' with value: '{value}'"),
-            &path,
-            None,
-        );
+    // Camunda's checks that run before the handler, in Camunda's order: media
+    // type, `LongKey` path conversion, missing body, pattern-validated path
+    // parameters, required query parameters (#2102, #2237).
+    let content_type = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let body_empty = req.body().size_hint().exact() == Some(0);
+    if let Some(r) = nanobpmn_request_diagnostics::camunda_request::pre_handler_rejection(
+        method.as_str(),
+        &path,
+        req.uri().query(),
+        content_type.as_deref(),
+        body_empty,
+    ) {
+        return rejection_response(r, &path);
     }
+
+    // A JSON body whose top-level value is not an object is rejected before
+    // the handler too; only its first non-whitespace byte decides (#2237).
+    let req = if content_type.is_some() && !body_empty {
+        let (parts, body) = req.into_parts();
+        let Ok((body, first)) = peek_first_non_ws(body).await else {
+            return problem_response(
+                StatusCode::BAD_REQUEST,
+                "Failed to read the request body.",
+                &path,
+                None,
+            );
+        };
+        if let Some(r) = nanobpmn_request_diagnostics::camunda_request::body_shape_rejection(
+            method.as_str(),
+            &path,
+            content_type.as_deref(),
+            first.as_slice(),
+        ) {
+            return rejection_response(r, &path);
+        }
+        Request::from_parts(parts, body)
+    } else {
+        req
+    };
 
     // Only `oneOf` creation bodies need the request to tailor the detail.
     let inspect =
@@ -307,6 +337,38 @@ pub(crate) async fn guard(req: Request, next: Next) -> Response {
         sanitize_detail(&raw)
     };
     titled_problem_response(status, title, &detail, &path, Some(&template))
+}
+
+/// The problem-detail response for a pre-handler [`Rejection`].
+///
+/// [`Rejection`]: nanobpmn_request_diagnostics::camunda_request::Rejection
+fn rejection_response(
+    r: nanobpmn_request_diagnostics::camunda_request::Rejection,
+    path: &str,
+) -> Response {
+    let status = StatusCode::from_u16(r.status).unwrap_or(StatusCode::BAD_REQUEST);
+    titled_problem_response(status, r.title, &r.detail, path, None)
+}
+
+/// Reads `body` until its first non-whitespace byte, returning a body that is
+/// byte-identical to the original (the read chunks chained with the unread
+/// rest) and that byte (empty when the body is all whitespace).
+async fn peek_first_non_ws(body: Body) -> Result<(Body, Vec<u8>), axum::Error> {
+    use futures_util::StreamExt as _;
+    let mut stream = body.into_data_stream();
+    let mut chunks: Vec<Bytes> = Vec::new();
+    let mut first = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk?;
+        let found = chunk.iter().find(|b| !b.is_ascii_whitespace()).copied();
+        chunks.push(chunk);
+        if let Some(b) = found {
+            first.push(b);
+            break;
+        }
+    }
+    let prefix = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, axum::Error>));
+    Ok((Body::from_stream(prefix.chain(stream)), first))
 }
 
 /// Result of [`read_prefix`].

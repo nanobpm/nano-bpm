@@ -769,19 +769,38 @@ impl TestEngine {
     ) -> HttpResponse {
         let t = split_target(target);
         let instance = format!("/v2{}", t.path);
-        // First of all, as the native gateway's error-parity guard: a
-        // non-numeric `LongKey` path parameter is Camunda's conversion 400,
-        // before query decoding, routing, media-type or body checks (#2102).
-        // It inspects the path only, so a malformed query string cannot
-        // bypass it.
-        let key_guard = nanobpmn_request_diagnostics::invalid_long_key_param(method, &instance)
-            .map(|(name, value)| Problem {
-                status: 400,
-                title: BAD_REQUEST_TITLE.to_string(),
-                detail: format!("Failed to convert '{name}' with value: '{value}'"),
+        // First of all, as the native gateway's error-parity guard: Camunda's
+        // pre-handler checks (media type, `LongKey` path conversion, missing
+        // body, required query parameters, a non-object JSON body), before
+        // query decoding, routing or dispatch (#2102, #2237). The guard reads
+        // the raw path and query, so a malformed query string cannot bypass
+        // it.
+        let content_type = parse_headers(headers_json)
+            .ok()
+            .and_then(|h| header(&h, "content-type").map(str::to_string));
+        let raw_query = target.split_once('?').map(|(_, q)| q);
+        let pre_guard = {
+            use nanobpmn_request_diagnostics::camunda_request::{
+                body_shape_rejection, pre_handler_rejection,
+            };
+            pre_handler_rejection(
+                method,
+                &instance,
+                raw_query,
+                content_type.as_deref(),
+                body.is_empty(),
+            )
+            .or_else(|| {
+                body_shape_rejection(method, &instance, content_type.as_deref(), body.as_bytes())
+            })
+            .map(|r| Problem {
+                status: r.status,
+                title: r.title.to_string(),
+                detail: r.detail,
                 untagged_mismatch: false,
-            });
-        let outcome = match key_guard {
+            })
+        };
+        let outcome = match pre_guard {
             Some(p) => Err(p),
             None => t.query,
         }
@@ -1054,6 +1073,20 @@ impl TestEngine {
             Op::UpdateUserTask => {
                 let user_task_key = path_key("userTaskKey", param(0))?;
                 let req = body::<models::UserTaskUpdateRequest>(raw)?;
+                // Camunda rejects an update with nothing to apply before the
+                // task lookup, as the native gateway does (#2237).
+                let has_data = req.as_ref().is_some_and(|r| {
+                    present(r.action.as_ref()).is_some()
+                        || present(r.changeset.as_ref())
+                            .and_then(|c| serde_json::to_value(c).ok())
+                            .and_then(|v| v.as_object().map(|o| o.values().any(|v| !v.is_null())))
+                            .unwrap_or(false)
+                });
+                if !has_data {
+                    return Err(Problem::invalid(
+                        nanobpmn_request_diagnostics::USER_TASK_UPDATE_NO_DATA,
+                    ));
+                }
                 reject_action(req.as_ref().and_then(|r| present(r.action.as_ref())))?;
                 let changeset = req
                     .as_ref()
