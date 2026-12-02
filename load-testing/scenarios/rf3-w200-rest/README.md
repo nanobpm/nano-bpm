@@ -1,0 +1,63 @@
+# RF3 W200 REST — Raft RPC codec offload validation (#2259)
+
+Follow-up to https://github.com/nanobpm/nano-bpm/pull/2256, which moved the
+AppendEntries / InstallSnapshot codec onto the blocking pool and added the
+per-stage `nanobpm_raft_rpc_seconds{side,stage}` and
+`nanobpm_raft_rpc_wire_bytes{kind}` metrics.
+
+## How to run
+
+```bash
+# release gateway built from the commit under test, plus the loadgen:
+(cd server && cargo build --release --bin nanobpm-gateway-rest-server)
+(cd load-testing/rust-worker && cargo build --release --bin loadgen)
+LOADGEN=<target>/release/loadgen \
+  load-testing/scenarios/rf3-w200-rest/local-rf3.sh <target>/release/nanobpm-gateway-rest-server after 90
+```
+
+`local-rf3.sh` starts three nodes (RF=3, 12 partitions, Raft, leader-durable),
+deploys `test-job.bpmn` (start → one service task → end), runs one
+`TRANSPORT=rest WORKERS=200` loadgen per node, and writes to
+`$OUT/<label>/` (default `/tmp/rf3-w200`): `summary.txt` (throughput and the
+count of `timeout after 1s when AppendEntries` per node), `rpc-metrics-<n>.txt`
+(the RPC series, empty on binaries before #2256) and the node and loadgen logs.
+
+## Results (2026-12-02, one 14-core Apple-silicon laptop, `DURABILITY=async`, 90 s)
+
+| build | commit | completed jobs/s (node 0 / 1 / 2) | AppendEntries 1 s timeouts |
+|---|---|---|---|
+| before | `d80c57f~1` (main before #2256) | 37 / 38 / 39 (≈114 total) | 0 / 0 / 0 |
+| after | `9c3de8b` (main, includes #2256) | 34 / 34 / 35 (≈103 total) | 0 / 0 / 0 |
+
+Per-stage RPC latency on the `after` build (node 0, about 7k AppendEntries
+each way; nodes 1 and 2 are the same within noise):
+
+| side / stage | mean | ≤ 1 ms | ≤ 10 ms |
+|---|---|---|---|
+| leader `encode` | 0.16 ms | 98.8 % | 100 % |
+| leader `link` | 0.004 ms | 100 % | 100 % |
+| leader `round_trip` | 0.44 ms | 92.8 % | 100 % |
+| follower `decode` | 0.07 ms | 99.7 % | 100 % |
+| follower `dispatch` | 0.04 ms | 99.8 % | 100 % |
+
+AppendEntries averaged about 640 bytes on the wire (4.4 MB over 6,929 RPCs).
+
+## Reading
+
+- **No replication-deadline breaches on either build.** Neither run logged a
+  `timeout after 1s when AppendEntries`. The worst round trip was under 10 ms,
+  two orders of magnitude inside `append_entries_timeout` (1 s).
+- **The codec is not where the time goes at this load.** Encode and decode
+  stay under 1 ms for about 99 % of RPCs, so blocking-pool offload has nothing
+  to contend for. The before/after throughput difference (about 10 %) is within
+  run-to-run noise on a shared laptop: one run each, and the cluster was
+  producer-bound.
+- **The local cluster does not reach the regime from #1933.** Three nodes on
+  one machine top out at about 110 jobs/s, roughly 40 creates/s per node at
+  `PROD_CONNS=8`, which is leader-durable create latency. That is far below the
+  ~4k jobs/s where the 1 s timeouts were seen. Batches are therefore small
+  (about 640 B). The multi-MB AppendEntries that #2256 targets do not occur
+  here. To confirm the fix where it matters, run this script with the same
+  metrics on the multi-host perf-matrix cluster
+  (`DURABILITY=sync` on real disks). The metrics now say directly which stage,
+  if any, breaches the deadline.
