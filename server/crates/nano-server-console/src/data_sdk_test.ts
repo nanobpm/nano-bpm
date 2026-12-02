@@ -162,6 +162,17 @@ test("openDataSource denies ATTACH, DETACH, VACUUM INTO and load_extension", asy
         },
       );
     }
+    // Parameterized and computed ATTACH targets reach the authorizer as a
+    // null filename; they must be denied too, not treated like plain VACUUM.
+    for (const [sql, params] of [
+      ["ATTACH DATABASE ? AS other", [`${root}/param.db`]],
+      ["ATTACH DATABASE (? || '.db') AS other", [`${root}/computed`]],
+      [`ATTACH DATABASE '${root}/' || 'concat.db' AS other`, []],
+    ] as const) {
+      await assertRejects(async () => {
+        await ds.exec(sql, [...params]);
+      });
+    }
     // Ordinary statements, including plain VACUUM, still work.
     await ds.exec("INSERT INTO t (x) VALUES (1)");
     await ds.exec("VACUUM");

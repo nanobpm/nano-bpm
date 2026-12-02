@@ -393,10 +393,12 @@ function lockDown(db: DatabaseSync): (sql: string) => void {
   const SQLITE = (nodeSqlite as { constants?: Record<string, number> }).constants;
   if (typeof withAuth.setAuthorizer === "function" && SQLITE) {
     withAuth.setAuthorizer((action, a, b) => {
-      // Plain `VACUUM` is authorized as an ATTACH of an empty filename (a
-      // private temp database), so only a named file is denied; `VACUUM
-      // INTO` and `ATTACH 'file'` always name one (issue #2299).
-      if (action === SQLITE.SQLITE_ATTACH && (a ?? "") !== "") {
+      // Plain `VACUUM` is authorized as an ATTACH of an empty-string
+      // filename (a private temp database); only that exact value is
+      // exempt. A null filename means a parameterized or computed ATTACH
+      // (`ATTACH ? AS x`), whose target is unknown here, so it is denied
+      // along with every named file (issue #2299).
+      if (action === SQLITE.SQLITE_ATTACH && a !== "") {
         return SQLITE.SQLITE_DENY;
       }
       if (action === SQLITE.SQLITE_DETACH) {
