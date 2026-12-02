@@ -26,12 +26,16 @@ NODES="http://127.0.0.1:18080,http://127.0.0.1:18081,http://127.0.0.1:18082"
 PIDS=()
 cleanup() { kill "${PIDS[@]}" 2>/dev/null || true; wait 2>/dev/null || true; }
 trap cleanup EXIT
+# The timeout count below matches OpenRaft's ERROR line for a 1 s deadline, so
+# both the deadline and the log filter are pinned per node (an inherited
+# NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS / RUST_LOG would make it read 0).
 for i in 0 1 2; do
   env PORT=$((18080+i)) NANOBPMN_NODES="$NODES" NANOBPMN_NODE_ID=$i \
     NANOBPMN_RF=3 NANOBPMN_PARTITIONS=12 NANOBPMN_RAFT=1 \
     NANOBPMN_REPLICATION=leader-durable NANOBPMN_DURABILITY="${DURABILITY:-async}" \
     NANOBPMN_JOURNAL=segmented NANOBPMN_JOURNAL_LINGER_US=0 \
-    NANOBPMN_DATA_DIR="$OUT/data-$i" RUST_LOG="${RUST_LOG:-warn}" \
+    NANOBPMN_RAFT_APPEND_ENTRIES_TIMEOUT_MS=1000 \
+    NANOBPMN_DATA_DIR="$OUT/data-$i" RUST_LOG=warn \
     "$BIN" >"$OUT/node-$i.log" 2>&1 &
   PIDS+=($!)
 done
@@ -81,18 +85,23 @@ summarize() {
     # rc 124 — REST worker shutdown can outlive it) derive completed/s from the
     # PROGRESS ticker, but only if it covers the whole measurement window.
     rc=${LGRC[$i]}
-    if [ "$rc" = 0 ] && grep -h '^RESULT' "$OUT/loadgen-$i.log"; then continue; fi
+    # An empty run (loadgen can drop create errors and still exit 0) fails:
+    # RESULT needs positive producedRate and tput, PROGRESS positive sums.
+    if [ "$rc" = 0 ] && awk '/^RESULT/ { line=$0; p=0; t=0
+        for (f=1; f<=NF; f++) { split($f,kv,"="); if (kv[1]=="producedRate") p=kv[2]+0; if (kv[1]=="tput") t=kv[2]+0 }
+        ok=(p>0 && t>0) }
+      END { if (ok) { print line; exit 0 } exit 1 }' "$OUT/loadgen-$i.log"; then continue; fi
     # Ticks are deltas since the previous tick and can be late under load, so
     # divide by the elapsed time actually covered (previous tick -> last tick),
     # never by the tick count.
     if [ "$rc" = 124 ] && awk -v n="$i" -v d="$DUR" '/^PROGRESS/ {
-        split($2,t,"="); split($4,c,"="); ts=t[2]+0
-        if (ts>15 && ts<=15+d) { if (!k) start=(seen ? prev : 15); sum+=c[2]; k++; last=ts }
+        split($2,t,"="); split($3,p,"="); split($4,c,"="); ts=t[2]+0
+        if (ts>15 && ts<=15+d) { if (!k) start=(seen ? prev : 15); sum+=c[2]; psum+=p[2]; k++; last=ts }
         prev=ts; seen=1 }
       END { span=last-start
-            if (k && last >= 15+d-1 && span > 0) { printf "node %d: completed/s=%.0f (PROGRESS, %d completions over %.1fs)\n", n, sum/span, sum, span; exit 0 }
+            if (k && last >= 15+d-1 && span > 0 && sum > 0 && psum > 0) { printf "node %d: completed/s=%.0f (PROGRESS, %d completions over %.1fs)\n", n, sum/span, sum, span; exit 0 }
             exit 1 }' "$OUT/loadgen-$i.log"; then continue; fi
-    echo "node $i: FAILED (loadgen exit $rc, no RESULT and PROGRESS does not cover the ${DUR}s window; see $OUT/loadgen-$i.log)"
+    echo "node $i: FAILED (loadgen exit $rc, no RESULT with positive producedRate/tput, and PROGRESS does not cover the ${DUR}s window with positive counts; see $OUT/loadgen-$i.log)"
   done
   for i in 0 1 2; do
     # OpenRaft logs each replication RPC error twice (WARN "error replication"
