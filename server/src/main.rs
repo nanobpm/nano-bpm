@@ -2657,6 +2657,93 @@ mod cluster_variable_tests {
     }
 
     #[test]
+    fn partition0_legacy_resync_only_for_unmarked_non_owner_state() {
+        // #2241: only a non-owner with unmarked local state resyncs.
+        for bits in 0u8..8 {
+            let (owns, has, marked) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+            assert_eq!(
+                super::partition0_needs_legacy_resync(owns, has, marked),
+                !owns && has && !marked,
+                "owns={owns} has_state={has} marked={marked}"
+            );
+        }
+    }
+
+    /// #2241 legacy-state regression: a pre-#2229 partition-0 replica
+    /// directory on a non-owner is moved aside (kept, never deleted) so the
+    /// member boots empty and installs the owner's state; the owner, a marked
+    /// directory and an absent directory are left untouched; the marker is
+    /// idempotent and makes the next boot resume.
+    #[test]
+    fn legacy_partition0_replica_dir_is_moved_aside_on_a_non_owner() {
+        let root = std::env::temp_dir().join(format!(
+            "nanobpmn-2241-legacy-p0-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("raft").join("p0");
+        let legacy = |dir: &std::path::Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("log.bin"), b"legacy").unwrap();
+        };
+        let asides = |root: &std::path::Path| -> Vec<String> {
+            std::fs::read_dir(root.join("raft"))
+                .map(|rd| {
+                    rd.filter_map(|e| e.ok())
+                        .map(|e| e.file_name().to_string_lossy().into_owned())
+                        .filter(|n| n.starts_with("p0.legacy-"))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+
+        // In-memory member: nothing to repair.
+        assert_eq!(super::repair_legacy_partition0_log_dir(None, false), None);
+
+        // Absent dir (a fresh node): hosted as-is, nothing moved.
+        assert_eq!(
+            super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
+            Some(dir.clone())
+        );
+        assert!(asides(&root).is_empty());
+
+        // The owner keeps its legacy state: it is the authoritative copy.
+        legacy(&dir);
+        assert_eq!(
+            super::repair_legacy_partition0_log_dir(Some(dir.clone()), true),
+            Some(dir.clone())
+        );
+        assert!(dir.join("log.bin").exists(), "the owner's state is kept");
+
+        // A non-owner's unmarked state is moved aside, intact.
+        assert_eq!(
+            super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
+            Some(dir.clone())
+        );
+        assert!(!dir.exists(), "the member boots from an empty dir");
+        let moved = asides(&root);
+        assert_eq!(moved.len(), 1, "moved aside exactly once: {moved:?}");
+        assert!(
+            root.join("raft").join(&moved[0]).join("log.bin").exists(),
+            "the legacy state is kept for the operator"
+        );
+
+        // Once stamped, a later boot resumes its (new-format) state.
+        legacy(&dir);
+        super::write_deploy_raft_log_marker(&dir).unwrap();
+        super::write_deploy_raft_log_marker(&dir).unwrap();
+        assert!(root.join("raft").join("p0.deploy-raft-log").exists());
+        assert_eq!(
+            super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
+            Some(dir.clone())
+        );
+        assert!(dir.join("log.bin").exists(), "a marked member resumes");
+        assert_eq!(asides(&root).len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn log_deployed_partitions_is_partition_0_exactly_when_deploys_go_through_raft() {
         // #2241: recovery/rebuild seeding exclusion derives from the same
         // decision as the deploy path, for every input.
@@ -21497,6 +21584,13 @@ impl ServerImpl {
                 } else {
                     raft_log_dir_for(p)
                 };
+                // #2241 upgrade repair: a legacy partition-0 replica that never
+                // folded deployments from the Raft log resyncs from the owner.
+                let log_dir = if p == 0 {
+                    repair_legacy_partition0_log_dir(log_dir, topology.is_local(0))
+                } else {
+                    log_dir
+                };
                 // One core per partition (issue #1455): construct + register under
                 // the partition's rebuild lock, and skip if a concurrent
                 // promotion/hand-off rebuild already hosted a member — inserting
@@ -21647,6 +21741,21 @@ impl ServerImpl {
                         }
                     }
                 }
+            }
+
+            // #2241: partition 0's member now folds every deployment from the
+            // Raft log — stamp its durable dir so a later boot never takes it
+            // for pre-#2229 legacy state.
+            if server.raft_registry().get(0).is_some()
+                && let Some(dir) = raft_log_dir_for(0)
+                && let Err(e) = write_deploy_raft_log_marker(&dir)
+            {
+                tracing::warn!(
+                    "raft: could not stamp partition 0's deploy-through-Raft-log marker next \
+                     to {}: {e}; the next boot resyncs it as legacy state if this node does \
+                     not own partition 0 (#2241)",
+                    dir.display()
+                );
             }
 
             // Form each group this node leads from its replica set. `initialize`
@@ -35555,6 +35664,104 @@ fn raft_log_dir_for(partition: u64) -> Option<PathBuf> {
     let (journal, _) = resolve_data_paths();
     let root = journal?.parent()?.to_path_buf();
     Some(root.join("raft").join(format!("p{partition}")))
+}
+
+/// The marker file that records a partition-0 Raft member directory as
+/// folding every deployment from partition 0's Raft log (#2229, #2241): a
+/// sibling of the member directory (`<data_dir>/raft/p0.deploy-raft-log`), so
+/// it never sits inside the log store's own layout.
+fn deploy_raft_log_marker(dir: &Path) -> PathBuf {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "p0".to_string());
+    dir.with_file_name(format!("{name}.deploy-raft-log"))
+}
+
+/// Stamps `dir` (partition 0's Raft member directory) with the
+/// [`deploy_raft_log_marker`], durably (file + parent directory fsync).
+fn write_deploy_raft_log_marker(dir: &Path) -> std::io::Result<()> {
+    let marker = deploy_raft_log_marker(dir);
+    if marker.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let file = std::fs::File::create(&marker)?;
+    file.sync_all()?;
+    if let Some(parent) = marker.parent() {
+        std::fs::File::open(parent)?.sync_all()?;
+    }
+    Ok(())
+}
+
+/// Whether partition 0's member must be resynced from the owner at boot
+/// rather than resume its local state (#2241) — the pure upgrade-repair
+/// decision. Before #2229 a deployment was applied outside partition 0's Raft
+/// log on partition 0's static owner only; every other replica got the
+/// definitions through an in-memory fan-in, with no message-start subscription
+/// and no timer-start arming, and its key allocator never advanced for the
+/// deployment. Such a replica's saved state is not a valid baseline: resuming
+/// it (`restore_newest_boot_state` keeps it, and an unchanged redeploy skips
+/// trigger creation) serves the definitions without their starts after a
+/// failover. The static owner applied every deployment itself, so its state is
+/// the authoritative one and it keeps it.
+///
+/// Resync exactly when this node does NOT own partition 0, has local member
+/// state, and that state carries no deploy-through-Raft-log marker.
+fn partition0_needs_legacy_resync(owns_p0: bool, has_local_state: bool, marked: bool) -> bool {
+    !owns_p0 && has_local_state && !marked
+}
+
+/// Applies the #2241 upgrade repair to partition 0's durable member directory
+/// before it is hosted: a legacy (pre-#2229, unmarked) replica directory on a
+/// node that does not own partition 0 is moved aside
+/// (`p0.legacy-<unix-secs>`, kept for the operator, never deleted), so the
+/// member boots as an EMPTY durable member — uninitialized, so it cannot
+/// campaign — and the leader (partition 0's owner, which forms the group)
+/// installs its authoritative snapshot: definitions, start subscriptions,
+/// timer arming and key allocator included. Returns the dir to host from
+/// (unchanged; `None` stays `None`). If the move fails the member resumes its
+/// local state as before, logged loudly.
+///
+/// Requires the quiesced all-members upgrade the #2229 ledger entry already
+/// mandates: every replica caught up, so the owner's log holds every committed
+/// entry the moved-aside state did.
+fn repair_legacy_partition0_log_dir(dir: Option<PathBuf>, owns_p0: bool) -> Option<PathBuf> {
+    let dir = dir?;
+    let has_local_state = std::fs::read_dir(&dir)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false);
+    let marked = deploy_raft_log_marker(&dir).exists();
+    if !partition0_needs_legacy_resync(owns_p0, has_local_state, marked) {
+        return Some(dir);
+    }
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "p0".to_string());
+    let aside = dir.with_file_name(format!("{name}.legacy-{secs}"));
+    match std::fs::rename(&dir, &aside) {
+        Ok(()) => tracing::warn!(
+            "raft: partition 0's local member state at {} predates deployments in the Raft \
+             log (#2229) and this node does not own partition 0: moved it aside to {} and \
+             hosting an empty member so the owner installs its authoritative state (#2241)",
+            dir.display(),
+            aside.display()
+        ),
+        Err(e) => tracing::error!(
+            "raft: partition 0's local member state at {} predates deployments in the Raft \
+             log (#2229) but could not be moved aside ({e}); resuming it — its definitions \
+             may lack start subscriptions/timer arming until resynced (#2241)",
+            dir.display()
+        ),
+    }
+    Some(dir)
 }
 
 /// Whether the boot **purge-hole → snapshot fallback** is enabled
