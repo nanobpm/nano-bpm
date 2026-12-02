@@ -8,9 +8,15 @@
 //! webhook ingress (`/console/api/projects/{name}/hooks/{triggerId}`), which
 //! exists for external producers and carries its own shared-secret check.
 //!
+//! The app-view reverse proxy (`/console/app-view/**`) sits behind the same
+//! layer: a proxied route is authorized exactly like the API it fronts.
+//!
 //! "Local" is [`crate::request_is_loopback`]: a loopback peer, a loopback
 //! `Host`, a loopback `Origin` when one is sent, and no [`PROXIED_HEADER`]
-//! marker (a request our own proxies forwarded is never local).
+//! marker (a request our own proxies forwarded is never local). Forwarding
+//! headers (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) are never trusted by
+//! default: a request carrying one is a proxied remote caller unless its peer
+//! is listed in [`crate::TRUSTED_PROXIES_ENV`].
 //!
 //! This module also owns the self-target check the proxies share: neither
 //! `gateway_proxy` nor the app-view proxy may forward to this server itself.
@@ -27,16 +33,24 @@ use axum::response::{IntoResponse, Response};
 /// caller into a loopback-only handler.
 pub const PROXIED_HEADER: &str = "x-nanobpm-proxied";
 
-/// True when `path` must come from the local operator: everything under
-/// `/console/api` except the external webhook ingress.
+/// Path prefixes served to the local operator only: the console API and the
+/// app-view reverse proxy (and its icon route), which forward into the
+/// operator's running apps (issue #2299 review: proxied routes are authorized
+/// exactly like the API).
+pub const LOCAL_OPERATOR_PREFIXES: [&str; 3] = [
+    "/console/api",
+    "/console/app-view",
+    "/console/app-view-icon",
+];
+
+/// True when `path` must come from the local operator: everything under a
+/// [`LOCAL_OPERATOR_PREFIXES`] entry except the external webhook ingress.
 pub fn requires_local_operator(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/console/api") else {
-        return false;
-    };
-    if !(rest.is_empty() || rest.starts_with('/')) {
-        return false;
-    }
-    !is_webhook_ingress(path)
+    let under = LOCAL_OPERATOR_PREFIXES.iter().any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    under && !is_webhook_ingress(path)
 }
 
 /// `/console/api/projects/{name}/hooks/{triggerId}` — exactly that shape.
@@ -204,7 +218,7 @@ mod tests {
     fn route_literals(src: &str) -> Vec<String> {
         let mut out = Vec::new();
         for piece in src.split('"').skip(1).step_by(2) {
-            if piece.starts_with("/console/api")
+            if LOCAL_OPERATOR_PREFIXES.iter().any(|p| piece.starts_with(p))
                 && !piece.contains(char::is_whitespace)
                 && !piece.contains('\\')
             {
@@ -297,6 +311,10 @@ mod tests {
             "/console/api/projects/{name}/pty",
             "/console/api/gateway-proxy/{*path}",
             "/console/api/consumers",
+            "/console/app-view/{name}",
+            "/console/app-view/{name}/",
+            "/console/app-view/{name}/{*rest}",
+            "/console/app-view-icon/{name}",
         ] {
             assert!(routes.contains(must), "enumeration missed {must}");
         }

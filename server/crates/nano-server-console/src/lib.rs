@@ -1306,6 +1306,8 @@ async fn read_capped(upstream: reqwest::Response, cap: usize) -> Result<Vec<u8>,
 /// app can compress — reqwest is built without any decode feature, so it hands
 /// back the coded bytes untouched and we relay `content-encoding` verbatim (see
 /// [`app_view_strip_response_header`]), keeping metadata and body coherent.
+/// Client-supplied [`FORWARDING_HEADERS`] are dropped too (issue #2299
+/// review): the app must never see a caller-spoofed address.
 fn app_view_strip_request_header(name: &str) -> bool {
     matches!(
         name,
@@ -1318,7 +1320,7 @@ fn app_view_strip_request_header(name: &str) -> bool {
             | "trailer"
             | "upgrade"
             | "content-length"
-    )
+    ) || FORWARDING_HEADERS.contains(&name)
 }
 
 /// Response headers we must not copy back: hop-by-hop, length/transfer framing
@@ -4851,9 +4853,92 @@ fn authority_is_loopback(authority: &str) -> bool {
 /// every endpoint that touches the operator's machine directly (filesystem
 /// browsing, the integrated terminal) so the policy can never drift.
 pub fn request_is_loopback(peer: &nano_server_net::PeerAddr, headers: &HeaderMap) -> bool {
+    request_is_loopback_with(peer, headers, trusted_proxies())
+}
+
+/// Env var: comma-separated IP addresses of reverse proxies whose forwarding
+/// headers the console trusts (issue #2299 review). Unset (the default) means
+/// **no** proxy is trusted, so a request carrying any forwarding header is
+/// never local. Unparseable entries are ignored (they trust nothing).
+pub const TRUSTED_PROXIES_ENV: &str = "NANOBPM_TRUSTED_PROXIES";
+
+/// Headers a reverse proxy uses to speak for the original client. Their
+/// presence means the socket peer is not the caller.
+pub const FORWARDING_HEADERS: [&str; 7] = [
+    "forwarded",
+    "x-forwarded-for",
+    "x-forwarded-host",
+    "x-forwarded-proto",
+    "x-forwarded-port",
+    "x-forwarded-server",
+    "x-real-ip",
+];
+
+/// Parses [`TRUSTED_PROXIES_ENV`] (canonicalized, so an IPv4-mapped entry
+/// matches the IPv4 peer).
+pub fn parse_trusted_proxies(raw: &str) -> Vec<std::net::IpAddr> {
+    raw.split(',')
+        .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .collect()
+}
+
+fn trusted_proxies() -> &'static [std::net::IpAddr] {
+    static TRUSTED: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
+    TRUSTED.get_or_init(|| {
+        parse_trusted_proxies(&std::env::var(TRUSTED_PROXIES_ENV).unwrap_or_default())
+    })
+}
+
+/// The client a trusted proxy reports: the right-most `X-Forwarded-For` hop
+/// (the one the trusted proxy itself appended; anything left of it is
+/// client-supplied). `None` when absent or unparseable.
+fn forwarded_client(headers: &HeaderMap) -> Option<std::net::IpAddr> {
+    let last = headers.get_all("x-forwarded-for").iter().next_back()?;
+    let hop = last.to_str().ok()?.rsplit(',').next()?.trim();
+    hop.parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical())
+}
+
+/// [`request_is_loopback`] with the trusted-proxy list passed explicitly (the
+/// testable core). Forwarding headers are judged only when the socket peer is
+/// a trusted proxy; from any other peer they mark the request as proxied, so
+/// spoofing them can only ever make a request *less* privileged.
+pub fn request_is_loopback_with(
+    peer: &nano_server_net::PeerAddr,
+    headers: &HeaderMap,
+    trusted: &[std::net::IpAddr],
+) -> bool {
     // `to_canonical` folds IPv4-mapped peers (`::ffff:127.0.0.1`, as seen on a
     // dual-stack `::` listener) to IPv4 so they are judged like `127.0.0.1`.
-    if !peer.0.ip().to_canonical().is_loopback() {
+    let peer_ip = peer.0.ip().to_canonical();
+    if FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+        if !trusted.contains(&peer_ip) {
+            return false;
+        }
+        // RFC 7239 `Forwarded` is not parsed: fail closed rather than guess.
+        if headers.contains_key("forwarded") {
+            return false;
+        }
+        if !forwarded_client(headers).is_some_and(|ip| ip.is_loopback()) {
+            return false;
+        }
+        if let Some(real) = headers.get("x-real-ip")
+            && !real
+                .to_str()
+                .ok()
+                .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
+                .is_some_and(|ip| ip.to_canonical().is_loopback())
+        {
+            return false;
+        }
+        if let Some(fh) = headers.get("x-forwarded-host")
+            && !fh.to_str().is_ok_and(authority_is_loopback)
+        {
+            return false;
+        }
+    } else if !peer_ip.is_loopback() {
         return false;
     }
     // A request one of our own proxies forwarded (issue #2299) arrives from a
@@ -4924,6 +5009,104 @@ mod loopback_gate_tests {
         assert!(!req("::ffff:203.0.113.7", "127.0.0.1:8080", None));
     }
 
+    fn req_fwd(peer_ip: &str, fwd: &[(&'static str, &str)], trusted: &[&str]) -> bool {
+        let peer = nano_server_net::PeerAddr(SocketAddr::new(peer_ip.parse().unwrap(), 12345));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "localhost:8080".parse().unwrap());
+        for (k, v) in fwd {
+            headers.append(axum::http::HeaderName::from_static(k), v.parse().unwrap());
+        }
+        let trusted = parse_trusted_proxies(&trusted.join(","));
+        request_is_loopback_with(&peer, &headers, &trusted)
+    }
+
+    /// Issue #2299 review: forwarding headers are never trusted by default.
+    /// Every forwarding header, even one claiming a loopback client, makes a
+    /// loopback-socket request non-local (a local reverse proxy fronting
+    /// remote traffic), and spoofing one from a remote peer never helps.
+    #[test]
+    fn spoofed_forwarding_headers_are_never_trusted_by_default() {
+        for h in FORWARDING_HEADERS {
+            let v = if h == "forwarded" {
+                "for=127.0.0.1"
+            } else {
+                "127.0.0.1"
+            };
+            assert!(
+                !req_fwd("127.0.0.1", &[(h, v)], &[]),
+                "{h} from loopback, untrusted"
+            );
+            assert!(
+                !req_fwd("203.0.113.7", &[(h, v)], &[]),
+                "{h} spoofed by remote peer"
+            );
+            // Listing a different proxy doesn't trust this peer.
+            assert!(
+                !req_fwd("127.0.0.1", &[(h, v)], &["10.0.0.9"]),
+                "{h} wrong proxy"
+            );
+        }
+    }
+
+    /// Only a configured trusted proxy's forwarding headers are read, and then
+    /// the right-most `X-Forwarded-For` hop (the one that proxy appended)
+    /// decides — a client-supplied loopback entry to its left cannot.
+    #[test]
+    fn trusted_proxy_forwarding_headers_judge_the_real_client() {
+        let t = &["10.0.0.9"];
+        assert!(req_fwd("10.0.0.9", &[("x-forwarded-for", "127.0.0.1")], t));
+        assert!(req_fwd("::ffff:10.0.0.9", &[("x-forwarded-for", "::1")], t));
+        assert!(!req_fwd(
+            "10.0.0.9",
+            &[("x-forwarded-for", "127.0.0.1, 203.0.113.7")],
+            t
+        ));
+        assert!(!req_fwd(
+            "10.0.0.9",
+            &[
+                ("x-forwarded-for", "127.0.0.1"),
+                ("x-forwarded-for", "203.0.113.7")
+            ],
+            t
+        ));
+        assert!(
+            !req_fwd("10.0.0.9", &[("x-forwarded-proto", "https")], t),
+            "no client"
+        );
+        assert!(!req_fwd("10.0.0.9", &[("x-forwarded-for", "garbage")], t));
+        assert!(!req_fwd(
+            "10.0.0.9",
+            &[
+                ("x-forwarded-for", "127.0.0.1"),
+                ("forwarded", "for=127.0.0.1")
+            ],
+            t
+        ));
+        assert!(!req_fwd(
+            "10.0.0.9",
+            &[
+                ("x-forwarded-for", "127.0.0.1"),
+                ("x-real-ip", "203.0.113.7")
+            ],
+            t
+        ));
+        assert!(!req_fwd(
+            "10.0.0.9",
+            &[
+                ("x-forwarded-for", "127.0.0.1"),
+                ("x-forwarded-host", "evil.example")
+            ],
+            t
+        ));
+        assert_eq!(
+            parse_trusted_proxies(" 10.0.0.9 ,nope,::ffff:10.0.0.8"),
+            vec![
+                "10.0.0.9".parse::<std::net::IpAddr>().unwrap(),
+                "10.0.0.8".parse().unwrap()
+            ]
+        );
+    }
+
     #[test]
     fn rejects_non_loopback_peer() {
         assert!(!req("203.0.113.7", "localhost:8080", None));
@@ -4969,6 +5152,11 @@ mod app_view_proxy_tests {
             "upgrade",
             "transfer-encoding",
         ] {
+            assert!(app_view_strip_request_header(h), "should strip {h}");
+        }
+        // Issue #2299 review: client-supplied forwarding headers never reach
+        // the app, so a caller cannot spoof its address to the upstream.
+        for h in super::FORWARDING_HEADERS {
             assert!(app_view_strip_request_header(h), "should strip {h}");
         }
         // accept-encoding is forwarded (relayed content-encoding stays coherent).

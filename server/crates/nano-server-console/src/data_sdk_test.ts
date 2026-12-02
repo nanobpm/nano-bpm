@@ -22,7 +22,6 @@ import {
   resolveEnvTemplate,
   resolveSource,
   SQLITE_BUSY_TIMEOUT_MS,
-  confinedSqlitePath,
   sqlCodeOnly,
   sqlitePath,
 } from "./data_sdk.ts";
@@ -58,49 +57,55 @@ test("sqlitePath resolves file: urls against project root", () => {
   assertEquals(sqlitePath(":memory:", "/proj"), ":memory:");
 });
 
-// Issue #2299: a datasource file must stay inside the project directory.
-test("sqlitePath refuses paths outside the project", () => {
-  for (const url of [
-    "file:/abs/app.db",
-    "/etc/passwd",
-    "file:../other/app.db",
-    "file:./db/../../x.db",
-    "C:/x.db",
-    "file:app.db?mode=ro",
-  ]) {
-    let threw = false;
-    try {
-      sqlitePath(url, "/proj");
-    } catch {
-      threw = true;
-    }
-    assertEquals(threw, true, `${url} must be refused`);
-  }
+// Issue #2299 review: every datasource url form the previous release accepted
+// (absolute, `..`, a symlinked dir) still resolves exactly as before.
+test("sqlitePath keeps every previously accepted url form", () => {
+  assertEquals(sqlitePath("file:/abs/app.db", "/proj"), "/abs/app.db");
+  assertEquals(sqlitePath("/abs/app.db", "/proj"), "/abs/app.db");
+  assertEquals(sqlitePath("file:../other/app.db", "/proj"), "/proj/../other/app.db");
+  assertEquals(sqlitePath("file:./db/../x.db", "/proj"), "/proj/db/../x.db");
 });
 
-// Issue #2299: a symlinked directory or database file must not let a
-// datasource escape the project, whether or not the database exists yet.
-test("confinedSqlitePath refuses symlink escapes", async () => {
+// Issue #2299 review (SQLite compatibility): a database created by the
+// previous release — opened with plain `new DatabaseSync(path)`, at each url
+// form that release accepted — opens through openDataSource with its data
+// intact and migrates (ALTER / CREATE INDEX / UPDATE) unchanged.
+test("databases created by the previous release open and migrate unchanged", async () => {
   const { symlinkSync } = await import("node:fs");
+  const { DatabaseSync } = await import("node:sqlite");
   const root = await makeTempDir();
   const outside = await makeTempDir();
   try {
-    await writeTextFile(`${outside}/ext.db`, "");
-    symlinkSync(outside, `${root}/db`);
-    symlinkSync(`${outside}/ext.db`, `${root}/app.db`);
-    for (const url of ["file:./db/new.db", "file:./db/ext.db", "file:./app.db", "file:./db"]) {
-      let threw = false;
+    await mkdir(`${root}/proj`);
+    symlinkSync(outside, `${root}/proj/linked`);
+    const cases: Array<[string, string]> = [
+      ["file:./in.db", `${root}/proj/in.db`],
+      [`file:${outside}/abs.db`, `${outside}/abs.db`],
+      ["file:../up.db", `${root}/up.db`],
+      ["file:./linked/sym.db", `${outside}/sym.db`],
+    ];
+    for (const [url, file] of cases) {
+      // Previous release: plain connection, schema + a row.
+      const old = new DatabaseSync(file);
+      old.exec("CREATE TABLE orders (id INTEGER PRIMARY KEY, total REAL)");
+      old.exec("INSERT INTO orders (total) VALUES (9.5)");
+      old.close();
+
+      await writeTextFile(
+        `${root}/proj/nano.app.json`,
+        JSON.stringify({ data: { default: "app", sources: { app: { driver: "sqlite", url } } } }),
+      );
+      const ds = await openDataSource(undefined, { cwd: `${root}/proj` });
       try {
-        confinedSqlitePath(url, root);
-      } catch {
-        threw = true;
+        assertEquals((await ds.query("SELECT total FROM orders"))[0].total, 9.5, url);
+        await ds.exec("ALTER TABLE orders ADD COLUMN status TEXT DEFAULT 'new'");
+        await ds.exec("CREATE INDEX orders_status ON orders (status)");
+        await ds.exec("UPDATE orders SET status = 'paid'");
+        assertEquals((await ds.query("SELECT status FROM orders"))[0].status, "paid", url);
+      } finally {
+        ds.close();
       }
-      assertEquals(threw, true, `${url} must be refused`);
     }
-    // In-project paths (existing dir or not yet created) still resolve.
-    assertEquals(confinedSqlitePath("file:./data.db", root), `${root}/data.db`);
-    assertEquals(confinedSqlitePath("file:./sub/x.db", root), `${root}/sub/x.db`);
-    assertEquals(confinedSqlitePath(":memory:", root), ":memory:");
   } finally {
     await remove(root);
     await remove(outside);

@@ -306,71 +306,25 @@ export async function manifestWorkers(
 }
 
 /// Turn a datasource `url` into a filesystem path for file-backed drivers.
-/// Accepts `file:./app.db`, `file:app.db`, a bare relative path,
-/// or `:memory:`. Relative paths resolve against the project
+/// Accepts `file:./app.db`, `file:app.db`, `file:/abs/app.db`, a bare relative
+/// or absolute path, or `:memory:`. Relative paths resolve against the project
 /// root so `file:./app.db` is the same file wherever the consumer's cwd is.
 ///
-/// The file must stay inside the project directory (issue #2299): an absolute
-/// path (POSIX or Windows), a `..` segment, or a URI query is refused, so a
-/// datasource can never open — and so read or write — a database elsewhere on
-/// the host.
+/// Every form the previous release accepted still opens unchanged (issue
+/// #2299 review): the datasource URL is authored by the same principal that
+/// authors the project's executable code, so confining it adds no boundary,
+/// while refusing a working absolute or `..` path would strand existing
+/// databases. The connection-level lockdown below is what #2299 adds.
 export function sqlitePath(url: string, root: string): string {
   let p = url.startsWith("file:") ? url.slice("file:".length) : url;
   if (p === "" || p === ":memory:") return ":memory:";
   while (p.startsWith("./")) p = p.slice(2);
-  const segments = p.split(/[\\/]/);
-  if (
-    p.startsWith("/") ||
-    p.startsWith("\\") ||
-    /^[A-Za-z]:/.test(p) ||
-    p.includes("?") ||
-    segments.includes("..")
-  ) {
-    throw new Error(
-      `sqlite datasource url "${url}" must name a file inside the project directory`,
-    );
-  }
-  return `${root}/${p}`;
-}
-
-/// [`sqlitePath`] plus symlink containment (issue #2299): the lexical checks
-/// cannot see that `db/` (or `app.db` itself) is a symlink to a directory or
-/// file elsewhere on the host. Resolve the deepest existing ancestor of the
-/// database file — the file itself when it exists, else the dir SQLite would
-/// create it in — and require it to stay under the resolved project root.
-export function confinedSqlitePath(url: string, root: string): string {
-  const p = sqlitePath(url, root);
-  if (p === ":memory:") return p;
-  const realRoot = realpathSync(root);
-  let probe = p;
-  for (;;) {
-    let exists = true;
-    try {
-      lstatSync(probe);
-    } catch {
-      exists = false;
-    }
-    if (exists) {
-      const real = realpathSync(probe);
-      if (real !== realRoot && !real.startsWith(realRoot + pathSep)) {
-        throw new Error(
-          `sqlite datasource url "${url}" resolves outside the project directory`,
-        );
-      }
-      return p;
-    }
-    const parent = dirname(probe);
-    if (parent === probe) {
-      throw new Error(`sqlite datasource url "${url}" has no resolvable directory`);
-    }
-    probe = parent;
-  }
+  if (!p.startsWith("/")) p = `${root}/${p}`;
+  return p;
 }
 
 // --- SQLite driver (core) --------------------------------------------------
 
-import { lstatSync, realpathSync } from "node:fs";
-import { dirname, sep as pathSep } from "node:path";
 import * as nodeSqlite from "node:sqlite";
 import { DatabaseSync } from "node:sqlite";
 
@@ -727,7 +681,7 @@ export async function openDataSource(
 
   let ds: DataSource;
   if (resolved.driver === "sqlite") {
-    ds = new SqliteDataSource(confinedSqlitePath(resolved.url, root), () => CACHE.delete(key));
+    ds = new SqliteDataSource(sqlitePath(resolved.url, root), () => CACHE.delete(key));
   } else {
     throw new Error(
       `datasource driver "${resolved.driver}" is not bundled; install a nano-ide-data-${resolved.driver} pack (ADR 0024 §3)`,
