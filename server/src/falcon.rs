@@ -33,7 +33,7 @@
 //! command path and a new consumer of `activate_jobs`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -180,6 +180,15 @@ fn admit_connection(open: usize, cap: usize) -> bool {
     open < cap
 }
 
+/// The connect handshake's frames. The single source of the initial
+/// submission grant: exactly `window` credits, carried by `Welcome` alone.
+fn welcome_frame(window: i64) -> ServerFrame {
+    ServerFrame::Welcome {
+        submission_credits: window,
+        heartbeat_ms: HEARTBEAT_MS,
+    }
+}
+
 type ConnId = u64;
 
 /// One round-robin–ordered dispatch target: a live connection and its
@@ -271,11 +280,17 @@ impl Connection {
     /// submission window never reopens — the producer wedges. Accounting on the
     /// send result makes a dropped grant self-heal on the next top-up pass.
     /// Returns whether the grant was enqueued.
+    ///
+    /// The counter is credited *before* the frame is enqueued: with the window
+    /// enforced, a client that receives the frame may send a create that the
+    /// reader processes before a post-send add lands (multi-threaded runtime),
+    /// which would be a spurious 429. A dropped send rolls the credit back.
     fn grant_submission_credits(&self, n: i64) -> bool {
+        saturating_credit_add(&self.submission_outstanding, n);
         if !self.send(ServerFrame::SubmissionCredits { n }) {
+            saturating_credit_sub(&self.submission_outstanding, n);
             return false;
         }
-        saturating_credit_add(&self.submission_outstanding, n);
         true
     }
 }
@@ -290,6 +305,19 @@ pub struct Registry {
     /// Round-robin cursor per job type, for fair credit spreading.
     rr: Mutex<HashMap<String, usize>>,
     next_id: AtomicU64,
+    /// Admission slots held (#2302): reserved atomically at upgrade time and
+    /// released when the connection's handler ends, so concurrent upgrades
+    /// cannot all pass a `len() < cap` check and overshoot `max_connections`.
+    admitted: AtomicUsize,
+}
+
+/// An admission slot reserved by [`Registry::try_admit`]; released on drop.
+struct AdmissionSlot(Arc<Registry>);
+
+impl Drop for AdmissionSlot {
+    fn drop(&mut self) {
+        self.0.admitted.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Registry {
@@ -299,12 +327,27 @@ impl Registry {
             by_type: Mutex::new(HashMap::new()),
             rr: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            admitted: AtomicUsize::new(0),
         })
     }
 
-    /// Number of currently registered connections.
-    fn len(&self) -> usize {
-        self.conns.lock().unwrap_or_else(|e| e.into_inner()).len()
+    /// Atomically reserves one connection slot under `cap`, or `None` when full.
+    fn try_admit(self: &Arc<Self>, cap: usize) -> Option<AdmissionSlot> {
+        let mut open = self.admitted.load(Ordering::Acquire);
+        loop {
+            if !admit_connection(open, cap) {
+                return None;
+            }
+            match self.admitted.compare_exchange_weak(
+                open,
+                open.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(AdmissionSlot(self.clone())),
+                Err(seen) => open = seen,
+            }
+        }
     }
 
     fn register(&self, conn: Arc<Connection>) {
@@ -722,7 +765,7 @@ async fn ws_handler(
 ) -> Response {
     // Global connection cap (#2302): refuse the upgrade before allocating
     // per-connection state once the channel is full.
-    if !admit_connection(state.registry.len(), state.limits.max_connections) {
+    let Some(slot) = state.registry.try_admit(state.limits.max_connections) else {
         use axum::response::IntoResponse as _;
         crate::metrics::record_stream_frame("rejected_connection_cap");
         return (
@@ -730,9 +773,13 @@ async fn ws_handler(
             "falcon connection limit reached; retry later",
         )
             .into_response();
-    }
+    };
     let worker = params.worker.unwrap_or_default();
-    ws.on_upgrade(move |socket| handle_socket(socket, state, worker))
+    ws.on_upgrade(move |socket| async move {
+        // The slot lives for the whole connection and is released on return.
+        let _slot = slot;
+        handle_socket(socket, state, worker).await
+    })
 }
 
 /// Upgrade handler for the authenticated intra-cluster `/cluster` channel. When
@@ -858,7 +905,11 @@ async fn handle_socket(socket: WebSocket, state: CsState, default_worker: String
         id,
         tx,
         subs: Mutex::new(HashMap::new()),
-        submission_outstanding: AtomicI64::new(0),
+        // Open the submission window before the connection is registered: a
+        // dispatcher top-up pass in between must already see the full window
+        // outstanding, or it would grant a second window that a later store
+        // would then hide from the server's count.
+        submission_outstanding: AtomicI64::new(submission_window),
         submission_window,
         create_slots: Arc::new(tokio::sync::Semaphore::new(
             submission_window.max(0) as usize
@@ -882,17 +933,11 @@ async fn handle_socket(socket: WebSocket, state: CsState, default_worker: String
         server.dispatch_wake_handle(),
     ));
 
-    // Open the submission window so the client may start sending creates, and
-    // announce the connection parameters.
-    conn.submission_outstanding
-        .store(submission_window, Ordering::Relaxed);
-    conn.send(ServerFrame::Welcome {
-        submission_credits: submission_window,
-        heartbeat_ms: HEARTBEAT_MS,
-    });
-    conn.send(ServerFrame::SubmissionCredits {
-        n: submission_window,
-    });
+    // Announce the connection parameters. `Welcome.submission_credits` IS the
+    // initial grant (already counted in `submission_outstanding`); no separate
+    // `SubmissionCredits` frame follows, or clients that add it to the Welcome
+    // grant would believe they hold twice the window the server enforces.
+    conn.send(welcome_frame(submission_window));
 
     reader_loop(stream, &server, &registry, &conn, &default_worker, channel).await;
 
@@ -4017,6 +4062,55 @@ mod registry_tests {
             0,
             "a dropped grant must NOT inflate outstanding"
         );
+    }
+
+    #[test]
+    fn connection_admission_reserves_slots_atomically_and_releases_on_drop() {
+        // Regression (#2302): the cap was a `len() < cap` check before the
+        // upgrade with registration later, so concurrent upgrades could all pass.
+        let registry = Registry::new();
+        let cap = 3;
+        let slots: Vec<_> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..16)
+                .map(|_| s.spawn(|| registry.try_admit(cap)))
+                .collect();
+            hs.into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        assert_eq!(slots.len(), cap, "exactly `cap` concurrent admissions win");
+        assert!(registry.try_admit(cap).is_none(), "full channel refuses");
+        drop(slots);
+        assert!(
+            registry.try_admit(cap).is_some(),
+            "dropping slots frees them"
+        );
+    }
+
+    #[test]
+    fn the_handshake_grants_exactly_one_window() {
+        // Regression (#2302): the server sent Welcome{window} AND
+        // SubmissionCredits{window}; clients adding both held 2x the window the
+        // server enforces. The Welcome alone carries the initial grant.
+        match welcome_frame(256) {
+            ServerFrame::Welcome {
+                submission_credits, ..
+            } => assert_eq!(submission_credits, 256),
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_credit_grant_is_counted_before_the_frame_is_observable() {
+        // Regression (#2302): the counter was credited after the send, so a
+        // client acting on the frame could race the add and get a spurious 429.
+        let (conn, mut rx) = test_connection_with_rx(1, 4);
+        assert!(conn.grant_submission_credits(3));
+        assert!(matches!(
+            rx.try_recv().ok(),
+            Some(ServerFrame::SubmissionCredits { n: 3 })
+        ));
+        assert_eq!(conn.submission_outstanding.load(Ordering::Relaxed), 3);
     }
 
     #[test]
