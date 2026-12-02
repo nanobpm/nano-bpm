@@ -1488,3 +1488,29 @@ test('freeRefs ignores lambda-bound occurrences only within the lambda body (#23
   assert.equal(freeRefs('m -> { x.accept(m); }', 'x'), true);
   assert.equal(freeRefs('m -> m.y.x()', 'x'), false);
 });
+
+test('a diagnosed Consumer reached only through another named Consumer still rejects the chain (#2305 review)', () => {
+  const chains = parseFile(`class T { ${MI_PARAMS}
+      private final Consumer<MultiInstanceLoopCharacteristicsBuilder> composed = m -> { miBuilder.accept(m); };
+      private final Consumer<ServiceTaskBuilder> OUTER = t -> t.zeebeJobType("j").multiInstance(composed);
+      private final Consumer<ServiceTaskBuilder> LOOP = t -> t.zeebeJobType("j").multiInstance(LOOP);
+      void a() { Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", OUTER).serviceTask("u", LOOP).endEvent().done(); }
+    }`);
+  assert.ok(chains.length >= 1);
+  for (const c of chains) assert.equal(c.reason, 'indirect-parameterised-consumer: composed reads miBuilder');
+});
+
+test('a local shadowing the parameterised field is not an indirect read (#2305 review)', () => {
+  for (const local of [
+    'final Consumer<MultiInstanceLoopCharacteristicsBuilder> miBuilder = m -> m.sequential();',
+    'final String miBuilder = "=[1]";',
+  ]) {
+    const use = local.startsWith('final String') ? 'm.zeebeInputCollectionExpression(miBuilder)' : 'miBuilder.accept(m)';
+    const chains = parseFile(`class T { ${MI_PARAMS}
+        void a() { ${local}
+          final Consumer<MultiInstanceLoopCharacteristicsBuilder> composed = m -> { ${use}; };
+          Bpmn.createExecutableProcess("p").startEvent().serviceTask("t", t -> t.zeebeJobType("j").multiInstance(composed)).endEvent().done(); }
+      }`);
+    for (const c of chains) assert.doesNotMatch(c.reason ?? '', /indirect-parameterised-consumer/);
+  }
+});

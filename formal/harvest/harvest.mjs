@@ -483,7 +483,9 @@ export function visibleConsumers(src, decls, at, paramFields = []) {
   const chosenDecl = new Map();
   for (const [name, d] of chain.chosen) {
     const masked = maskLiterals(d.expr);
-    const indirect = paramFields.find((f) => freeRefs(masked, f));
+    // A local or parameter visible at the declaration shadows the runtime
+    // field, so only a read that resolves to the field is indirect (#2305 review).
+    const indirect = paramFields.find((f) => freeRefs(masked, f) && resolvesToField(code, d.at, f));
     if (indirect !== undefined) {
       ambiguous[name] = `indirect-parameterised-consumer: ${name} reads ${indirect}`;
       continue;
@@ -1188,10 +1190,22 @@ export function parseFile(src) {
     // A chain that references a Consumer whose owner could not be decided gets
     // that diagnostic as its reason, never a guessed model (#2305).
     const chainText = maskLiterals(statementText(clean, at));
+    // Follow named Consumers transitively (with a visited set against
+    // cycles): a diagnosed Consumer reached only through another Consumer's
+    // body must still reject the chain (#2305 review).
     const diagnose = (parsed, bound) => {
+      const texts = [chainText];
+      const seen = new Set();
+      for (let i = 0; i < texts.length; i++) {
+        for (const name of Object.keys(bound)) {
+          if (seen.has(name) || !freeRefs(texts[i], name)) continue;
+          seen.add(name);
+          texts.push(maskLiterals(bound[name]));
+        }
+      }
       for (const [name, diag] of Object.entries(ambiguous)) {
         if (Object.hasOwn(bound, name)) continue;
-        if (freeRefs(chainText, name)) {
+        if (texts.some((t) => freeRefs(t, name))) {
           parsed.reason = diag;
           break;
         }
