@@ -3236,12 +3236,23 @@ impl Engine {
         // A join already parked under an active budget incident stays parked
         // until that incident resolves, even when a later command's fresh
         // budget would admit it: the arrival is retained, nothing fires.
+        // Reads the instance's active-incident index (`instance.incidents`),
+        // not the partition-wide incident history: a join re-evaluation can
+        // run up to the step budget times per command, so the check must
+        // scale with this instance's open incidents only.
         let budget_parked = |this: &Self, eik: Key| {
-            this.state.incidents.values().any(|i| {
-                i.element_instance_key == eik
-                    && i.kind == state::IncidentKind::StepBudgetExceeded
-                    && i.state == state::IncidentState::Active
-            })
+            this.state
+                .instances
+                .get(&instance_key)
+                .is_some_and(|inst| {
+                    inst.incidents.iter().any(|k| {
+                        this.state.incidents.get(k).is_some_and(|i| {
+                            i.element_instance_key == eik
+                                && i.kind == state::IncidentKind::StepBudgetExceeded
+                                && i.state == state::IncidentState::Active
+                        })
+                    })
+                })
         };
         if accepted && open.is_some_and(|eik| budget_parked(self, eik)) {
             return (events, Vec::new());
