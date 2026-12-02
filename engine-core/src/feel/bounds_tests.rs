@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 
-use super::eval::{MAX_EVAL_DEPTH, MAX_EVAL_ELEMENTS, MAX_EVAL_STACK_BYTES, MAX_EVAL_STEPS};
+use super::eval::{MAX_EVAL_DEPTH, MAX_EVAL_ELEMENTS, MAX_EVAL_STEPS};
 use super::parser::MAX_NESTING_DEPTH;
 use super::{eval, FeelError};
 use crate::model::Value;
@@ -353,12 +353,20 @@ fn string_join_separator_amplification_is_preflighted() {
     assert!(e.contains("allocated elements"), "{e}");
 }
 
-/// Red before the native-stack guard: in an unoptimised build each recursion
-/// level of a user function spans ~45 KiB of frames, so unbounded recursion
-/// overflowed the 2 MiB worker stack (SIGABRT) long before the level-counting
-/// [`MAX_EVAL_DEPTH`] fired. Every adversarial recursion/nesting shape must end
-/// in a typed error on a stack only twice the guard's allowance (1 MiB in an
-/// optimised build — the wasm32 default stack).
+/// Native stack an adversarial recursion may use before the deterministic
+/// [`MAX_EVAL_DEPTH`] fires. Outcomes must not depend on native frame sizes
+/// (replicas on different builds/targets must agree), so the depth limit is the
+/// only guard and is sized for optimised builds: it must fit in half the
+/// smallest shipped stack (the 1 MiB wasm32 default). Unoptimised (test) frames
+/// are several times larger, so a debug run gets a correspondingly larger stack.
+const RECURSION_STACK: usize = if cfg!(debug_assertions) {
+    4 * 1024 * 1024
+} else {
+    512 * 1024
+};
+
+/// Every adversarial recursion/nesting shape must end in a typed depth/budget
+/// error, never a native stack overflow, within [`RECURSION_STACK`].
 #[test]
 fn adversarial_recursion_is_a_typed_error_on_a_small_stack() {
     let shapes = [
@@ -373,14 +381,14 @@ fn adversarial_recursion_is_a_typed_error_on_a_small_stack() {
     for expr in shapes {
         let shown = expr.clone();
         let r = std::thread::Builder::new()
-            .stack_size(MAX_EVAL_STACK_BYTES * 2)
+            .stack_size(RECURSION_STACK)
             .spawn(move || eval(&expr, &BTreeMap::new()))
             .unwrap()
             .join()
             .unwrap();
         let e = r.unwrap_err().0;
         assert!(
-            e.contains("maximum depth") || e.contains("budget"),
+            e.contains("maximum depth of") || e.contains("budget"),
             "{shown}: {e}"
         );
     }
