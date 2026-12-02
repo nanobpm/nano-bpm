@@ -3495,7 +3495,7 @@ impl ReadStore {
             // so the exporter interleaves and is never starved for a whole wake.
             let evicted = {
                 let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-                prune_oldest_terminal(conn, want, archive.as_mut().map(|h| &mut **h))?
+                prune_oldest_terminal(conn, want, archive.as_deref_mut())?
             };
             if evicted.count == 0 {
                 break;
