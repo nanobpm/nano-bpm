@@ -3161,7 +3161,20 @@ impl Journal {
         // Key-targeted routing (single source shared with proposal-time
         // deadline stamping, #1856 review); the batch commands below page in
         // on their own terms.
-        let targets = cold.index.command_targets(command);
+        let mut targets = cold.index.command_targets(command);
+        // #1954 review: with no pinned cold witness, a legacy (unpinned) cold
+        // instance of the definition's PROCESS ID still blocks the deletion
+        // (the resident gate counts it fail-closed); resolve the process id
+        // here, where the deployed definitions are known.
+        if let Command::DeleteResource {
+            resource_key,
+            distributed: None,
+        } = command
+            && targets.is_empty()
+            && let Some(process) = self.engine.state().process_by_key(*resource_key)
+        {
+            targets.extend(cold.index.legacy_deletion_witness(&process.definition.id));
+        }
         match command {
             // Opportunistic batch commands (#1388): locally, an unreadable
             // candidate must not fail the whole poll/tick closed (that would

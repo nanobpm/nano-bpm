@@ -68,6 +68,10 @@ struct ColdFacets {
     /// reads, derived at insert from every wait kind an [`InstanceSnapshot`]
     /// carries, so a waiting instance is never paged in and re-spilled.
     waits: bool,
+    /// The process id of a legacy instance (`definition == 0`, created before
+    /// definition-key pinning), which resolves its definition by process id;
+    /// `None` for a pinned instance (#1954 review).
+    legacy_process: Option<String>,
 }
 
 /// A resident index from routing keys to the cold instance that owns them.
@@ -85,6 +89,10 @@ pub struct ColdIndex {
     by_scope: BTreeMap<Key, Key>,
     by_parent: BTreeMap<Key, BTreeSet<Key>>,
     by_definition: BTreeMap<Key, BTreeSet<Key>>,
+    /// Legacy (definition key `0`) cold instances by process id, so a
+    /// resource deletion pages in a legacy witness of the SAME process, never
+    /// one of an unrelated process (#1954 review).
+    by_legacy_process: BTreeMap<String, BTreeSet<Key>>,
 }
 
 impl ColdIndex {
@@ -182,6 +190,14 @@ impl ColdIndex {
             .or_default()
             .insert(key);
         facets.definition = definition;
+        if definition == 0 {
+            let process = snapshot.instance.process_id.clone();
+            self.by_legacy_process
+                .entry(process.clone())
+                .or_default()
+                .insert(key);
+            facets.legacy_process = Some(process);
+        }
 
         self.instances.insert(key, facets);
     }
@@ -247,6 +263,14 @@ impl ColdIndex {
             set.remove(&key);
             if set.is_empty() {
                 self.by_definition.remove(&facets.definition);
+            }
+        }
+        if let Some(process) = facets.legacy_process
+            && let Some(set) = self.by_legacy_process.get_mut(&process)
+        {
+            set.remove(&key);
+            if set.is_empty() {
+                self.by_legacy_process.remove(&process);
             }
         }
     }
@@ -402,28 +426,39 @@ impl ColdIndex {
             // instances; a cold-spilled instance is live but not resident, so
             // a replica holding them cold must still reject a deletion a
             // replica holding them resident rejects. One live instance is
-            // enough to reject, so page in a single WITNESS — the lowest-keyed
-            // cold instance of the definition, else the lowest-keyed legacy
-            // one (pinned to no definition, indexed under `0`, which may run
-            // any version and is counted fail-closed by the resident gate).
-            // Paging in every instance would load an unbounded set into
-            // memory just to reject the command. If the witness row is
-            // missing or unreadable the deletion fails closed (retryable) and
-            // the next attempt picks the next witness.
+            // enough to reject, so page in a single pinned WITNESS — the
+            // lowest-keyed cold instance of the definition. Paging in every
+            // instance would load an unbounded set into memory just to reject
+            // the command. Legacy (unpinned) instances count against every
+            // version of their PROCESS ID, which this index cannot resolve
+            // from a definition key: the journal adds that witness through
+            // [`Self::legacy_deletion_witness`]. If the witness row is missing
+            // or unreadable the deletion fails closed (retryable) and the
+            // next attempt picks the next witness.
             Command::DeleteResource {
                 resource_key,
                 distributed: None,
             } => {
-                let witness = self
-                    .by_definition
-                    .get(resource_key)
-                    .and_then(|set| set.iter().next())
-                    .or_else(|| self.by_definition.get(&0).and_then(|set| set.iter().next()));
-                targets.extend(witness.copied());
+                targets.extend(
+                    self.by_definition
+                        .get(resource_key)
+                        .and_then(|set| set.iter().next())
+                        .copied(),
+                );
             }
             _ => {}
         }
         targets
+    }
+
+    /// The lowest-keyed legacy (unpinned) cold instance of `process_id`: the
+    /// deletion witness when no pinned instance of the definition is cold
+    /// (#1954 review). Legacy instances of other processes never qualify.
+    pub fn legacy_deletion_witness(&self, process_id: &str) -> Option<Key> {
+        self.by_legacy_process
+            .get(process_id)
+            .and_then(|set| set.iter().next())
+            .copied()
     }
 
     /// Whether any cold instance has a calling parent — i.e. whether a
@@ -1156,13 +1191,21 @@ mod tests {
         idx.remove(810);
         assert!(idx.command_targets(&delete(50)).is_empty());
 
-        // A legacy (pre-pinning, definition key 0) cold instance may run any
-        // version, so a deletion with no pinned witness pages it in (fail
-        // closed); a pinned witness alone already rejects.
-        let mut legacy = snapshot_with_job(830, 831, "work");
-        legacy.instance.process_definition_key = 0;
-        idx.insert(&legacy);
+        // A legacy (pre-pinning, definition key 0) cold instance is indexed by
+        // its process id: the bucket mixes processes, so the witness must
+        // match the target's process, not merely be the lowest legacy key.
+        for (key, process) in [(830, "other"), (840, "orders")] {
+            let mut legacy = snapshot_with_job(key, key + 1, "work");
+            legacy.instance.process_definition_key = 0;
+            legacy.instance.process_id = process.into();
+            idx.insert(&legacy);
+        }
         assert_eq!(idx.command_targets(&delete(60)), vec![820]);
-        assert_eq!(idx.command_targets(&delete(70)), vec![830]);
+        assert!(idx.command_targets(&delete(70)).is_empty());
+        assert_eq!(idx.legacy_deletion_witness("orders"), Some(840));
+        assert_eq!(idx.legacy_deletion_witness("other"), Some(830));
+        assert_eq!(idx.legacy_deletion_witness("missing"), None);
+        idx.remove(840);
+        assert_eq!(idx.legacy_deletion_witness("orders"), None);
     }
 }
