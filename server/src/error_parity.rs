@@ -338,7 +338,17 @@ pub(crate) async fn guard(mut req: Request, next: Next) -> Response {
                 (Request::from_parts(parts, Body::from(bytes.clone())), bytes)
             }
             Ok(Prefix::Partial(body)) => (Request::from_parts(parts, body), Bytes::new()),
-            Err(_) => return body_read_failure(&path),
+            Err(_) => {
+                // A deferred shape rejection makes the wrapped stream fail on
+                // purpose; answer with it, not the generic read failure (#2237).
+                if let Some(r) = deferred_shape
+                    .as_ref()
+                    .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take())
+                {
+                    return rejection_response(r, &path);
+                }
+                return body_read_failure(&path);
+            }
         }
     } else {
         (req, Bytes::new())

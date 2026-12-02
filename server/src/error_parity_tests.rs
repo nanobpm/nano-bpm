@@ -1091,3 +1091,35 @@ async fn body_read_failure_is_titled_bad_request() {
     let p: serde_json::Value = serde_json::from_str(&a.body).expect("json");
     assert_eq!(p["title"], BAD_REQUEST_TITLE, "{}", a.body);
 }
+
+/// On a `oneOf` creation route the guard itself reads the (shape-wrapped)
+/// body prefix; a non-object top-level value past the capped look-ahead must
+/// still get the shape rejection, not the generic body-read failure (#2237).
+#[tokio::test]
+async fn non_object_body_after_capped_whitespace_on_one_of_route_is_shape_rejected() {
+    let app = app();
+    let path = "/v2/process-instances";
+    let ws = " ".repeat(PEEK_NON_WS_CAP + 1);
+    let short = send(
+        &app,
+        Method::POST,
+        path,
+        Some("application/json"),
+        Body::from("[1]"),
+    )
+    .await;
+    let long = send(
+        &app,
+        Method::POST,
+        path,
+        Some("application/json"),
+        Body::from_stream(futures_util::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from(ws)),
+            Ok(bytes::Bytes::from_static(b"[1]")),
+        ])),
+    )
+    .await;
+    assert_eq!(short.status, StatusCode::BAD_REQUEST, "{}", short.body);
+    assert_eq!(long.status, short.status, "{}", long.body);
+    assert_eq!(long.body, short.body);
+}
