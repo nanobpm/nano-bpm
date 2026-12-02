@@ -105,6 +105,48 @@ pub enum ProcessInstanceState {
     Suspended,
 }
 
+impl ProcessInstanceState {
+    /// The states that count as a *live* instance for resource deletion
+    /// (#1954): the single source of truth shared by the engine's
+    /// deploy-partition check and the server's cluster-wide check.
+    pub const LIVE_FOR_DELETION: [ProcessInstanceState; 3] = [
+        ProcessInstanceState::Active,
+        ProcessInstanceState::Suspended,
+        ProcessInstanceState::Terminating,
+    ];
+
+    /// Whether an instance in this state blocks deleting its definition.
+    pub fn blocks_resource_deletion(self) -> bool {
+        let mut i = 0;
+        while i < Self::LIVE_FOR_DELETION.len() {
+            if Self::LIVE_FOR_DELETION[i] == self {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod live_for_deletion_tests {
+    use super::ProcessInstanceState as S;
+
+    #[test]
+    fn live_for_deletion_is_exactly_the_non_terminal_states() {
+        for s in [
+            S::Active,
+            S::Suspended,
+            S::Terminating,
+            S::Completed,
+            S::Terminated,
+        ] {
+            let expected = !matches!(s, S::Completed | S::Terminated);
+            assert_eq!(s.blocks_resource_deletion(), expected, "{s:?}");
+        }
+    }
+}
+
 /// An event-based gateway's recorded trigger (#2004): the catch whose event
 /// fired and the element instance key its direct activation uses. See
 /// `docs/adr/0067-event-gateway-runtime-latch.md` for the arbitration and
@@ -4757,15 +4799,7 @@ impl State {
     pub fn live_instances_of_definition(&self, key: Key) -> usize {
         self.instances
             .values()
-            .filter(|i| {
-                i.process_definition_key == key
-                    && matches!(
-                        i.state,
-                        ProcessInstanceState::Active
-                            | ProcessInstanceState::Suspended
-                            | ProcessInstanceState::Terminating
-                    )
-            })
+            .filter(|i| i.process_definition_key == key && i.state.blocks_resource_deletion())
             .count()
     }
 

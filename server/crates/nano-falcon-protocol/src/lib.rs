@@ -294,6 +294,7 @@ mod lease_contract_tests {
             corr,
             process_definition_keys,
             suspended,
+            terminating,
         } = &frame
         else {
             panic!("decodes as a definition-instance listing");
@@ -302,8 +303,22 @@ mod lease_contract_tests {
             (*corr, process_definition_keys.as_slice(), *suspended),
             (5, &[7u64, 9][..], true)
         );
+        assert!(!*terminating, "absent `terminating` decodes as false");
         assert!(!frame.is_public());
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        let wire_t = serde_json::json!({
+            "type": "listDefinitionInstances", "corr": 5,
+            "processDefinitionKeys": [7], "suspended": false, "terminating": true
+        });
+        let frame_t: ClientFrame = serde_json::from_value(wire_t.clone()).unwrap();
+        assert!(matches!(
+            frame_t,
+            ClientFrame::ListDefinitionInstances {
+                terminating: true,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&frame_t).unwrap(), wire_t);
     }
 
     /// #1600 (#1556 step 4): `PublishMessage`, `RouteSubscription` and
@@ -850,6 +865,12 @@ pub enum ClientFrame {
         corr: u64,
         process_definition_keys: Vec<u64>,
         suspended: bool,
+        /// Additive (#1954): list `TERMINATING` instances instead (takes
+        /// precedence over `suspended`). Only sent by a resource deletion,
+        /// which is gated on every peer advertising
+        /// `FEATURE_RESOURCE_DELETION`, so every recipient understands it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        terminating: bool,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which

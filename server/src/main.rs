@@ -20903,6 +20903,7 @@ impl ServerImpl {
             .into_iter()
             .collect();
         let suspended = from == ProcessInstanceState::Suspended;
+        let terminating = from == ProcessInstanceState::Terminating;
         for node in self.engine.peer_nodes() {
             let link = self.peer_link(node).await.map_err(|(_, m)| {
                 (
@@ -20911,7 +20912,7 @@ impl ServerImpl {
                 )
             })?;
             let res = link
-                .list_definition_instances(def_keys.clone(), suspended)
+                .list_definition_instances(def_keys.clone(), suspended, terminating)
                 .await
                 .map_err(|e| {
                     (
@@ -21008,12 +21009,14 @@ impl ServerImpl {
         }
         // The engine rejects a definition with live instances on the deploy
         // partition; instances on every other partition are checked here,
-        // cluster-wide, before the definition is removed.
+        // cluster-wide, before the definition is removed. The live set is
+        // the engine's own (`LIVE_FOR_DELETION`), so the two checks cannot
+        // drift. Known window: an instance created on another partition
+        // between this check and the `ResourceDeleted` fan-out survives with
+        // a deleted definition (the engine re-checks only the deploy
+        // partition).
         let mut live = 0usize;
-        for from in [
-            ProcessInstanceState::Active,
-            ProcessInstanceState::Suspended,
-        ] {
+        for from in ProcessInstanceState::LIVE_FOR_DELETION {
             match self
                 .cluster_definition_instance_keys(&[resource_key], from)
                 .await

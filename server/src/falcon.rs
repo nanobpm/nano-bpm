@@ -1573,10 +1573,14 @@ async fn handle_client_frame(
             corr,
             process_definition_keys,
             suspended,
+            terminating,
         } => {
-            // A gateway collecting a definition suspend/resume batch (#2205):
-            // answer from this node's own read model only, never fan out again.
-            let from = if suspended {
+            // A gateway collecting a definition suspend/resume batch (#2205)
+            // or a resource deletion's live check (#1954): answer from this
+            // node's own read model only, never fan out again.
+            let from = if terminating {
+                nanobpmn_engine_core::ProcessInstanceState::Terminating
+            } else if suspended {
                 nanobpmn_engine_core::ProcessInstanceState::Suspended
             } else {
                 nanobpmn_engine_core::ProcessInstanceState::Active
