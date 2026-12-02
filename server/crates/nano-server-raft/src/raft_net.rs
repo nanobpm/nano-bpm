@@ -149,6 +149,8 @@ pub async fn encode_request_offloaded(
     req: RaftRpcRequest,
 ) -> Result<(String, bool), TransportError> {
     fn encode(req: &RaftRpcRequest) -> Result<(String, bool), TransportError> {
+        #[cfg(test)]
+        codec_tests::note_codec_on_this_thread();
         let json = serde_json::to_string(req).map_err(|e| TransportError(e.to_string()))?;
         Ok(encode_rpc_payload(json))
     }
@@ -168,6 +170,8 @@ pub async fn decode_request_offloaded(
     compressed: bool,
 ) -> Result<RaftRpcRequest, String> {
     fn decode(payload: &str, compressed: bool) -> Result<RaftRpcRequest, String> {
+        #[cfg(test)]
+        codec_tests::note_codec_on_this_thread();
         let json = decode_rpc_payload(payload, compressed)?;
         serde_json::from_str(&json).map_err(|e| e.to_string())
     }
@@ -973,46 +977,71 @@ mod codec_tests {
         })
     }
 
+    thread_local! {
+        /// Codec invocations that ran on the current OS thread. A
+        /// current-thread runtime polls every task on the test thread, so an
+        /// inline codec bumps the test thread's counter, while an offloaded
+        /// one bumps a blocking-pool thread's — deterministic, no timing.
+        static CODEC_ON_THREAD: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(super) fn note_codec_on_this_thread() {
+        CODEC_ON_THREAD.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    fn codec_on_this_thread() -> u64 {
+        CODEC_ON_THREAD.with(std::cell::Cell::get)
+    }
+
     /// #1933 regression guard: the codec of a heavy Raft RPC must run OFF the
-    /// async worker. On a current-thread runtime a task spawned before the
-    /// encode can only run if the encode yields the worker; an inline
-    /// serialize+deflate completes in one poll without yielding, so the flag
-    /// would still be unset — the head-of-line stall that starves co-hosted
-    /// partitions' replication tasks under load.
+    /// async worker (on the blocking pool), so its CPU never stalls co-hosted
+    /// partitions' replication tasks. Asserted structurally — the codec must
+    /// not have executed on the runtime's own thread — rather than by racing a
+    /// sentinel task against the payload's encode time.
     #[tokio::test(flavor = "current_thread")]
-    async fn heavy_rpc_codec_yields_the_async_worker() {
-        use std::sync::atomic::{AtomicBool, Ordering};
+    async fn heavy_rpc_codec_runs_off_the_async_worker() {
         let req = heavy_append_entries(16, 256 * 1024);
-        let ran = Arc::new(AtomicBool::new(false));
-        let flag = ran.clone();
-        let other = tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
+        let before = codec_on_this_thread();
         let (wire, compressed) = encode_request_offloaded(req).await.expect("encode");
-        assert!(
-            ran.load(Ordering::SeqCst),
+        assert_eq!(
+            codec_on_this_thread(),
+            before,
             "heavy AppendEntries encode ran inline on the async worker"
         );
-        other.await.expect("other task");
         assert!(
             compressed,
             "a multi-MB AppendEntries is compressed for the wire"
         );
 
-        let ran = Arc::new(AtomicBool::new(false));
-        let flag = ran.clone();
-        let other = tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
         let back = decode_request_offloaded(wire, compressed)
             .await
             .expect("decode");
-        assert!(
-            ran.load(Ordering::SeqCst),
+        assert_eq!(
+            codec_on_this_thread(),
+            before,
             "heavy AppendEntries decode ran inline on the async worker"
         );
-        other.await.expect("other task");
         assert_eq!(
             serde_json::to_string(&back).expect("ser"),
             serde_json::to_string(&heavy_append_entries(16, 256 * 1024)).expect("ser"),
             "offloaded codec round-trips the RPC unchanged"
         );
+    }
+
+    /// Guards the probe itself: an inline (small) codec IS counted on this
+    /// thread, so the off-worker assertion above cannot pass vacuously.
+    #[tokio::test(flavor = "current_thread")]
+    async fn codec_probe_counts_inline_codec() {
+        let req = RaftRpcRequest::Vote(openraft::raft::VoteRequest::new(
+            openraft::Vote::new(2, 1),
+            None,
+        ));
+        let before = codec_on_this_thread();
+        let (wire, compressed) = encode_request_offloaded(req).await.expect("encode");
+        decode_request_offloaded(wire, compressed)
+            .await
+            .expect("decode");
+        assert_eq!(codec_on_this_thread(), before + 2);
     }
 
     /// Small control RPCs keep the inline codec (no blocking-pool hop) and
@@ -1037,18 +1066,15 @@ mod codec_tests {
     /// never queues behind large codecs or snapshot work.
     #[tokio::test(flavor = "current_thread")]
     async fn heartbeat_append_entries_encodes_inline() {
-        use std::sync::atomic::{AtomicBool, Ordering};
         let req = heavy_append_entries(0, 0);
         assert!(!req.heavy_codec(), "empty AppendEntries is not heavy");
-        let ran = Arc::new(AtomicBool::new(false));
-        let flag = ran.clone();
-        let other = tokio::spawn(async move { flag.store(true, Ordering::SeqCst) });
+        let before = codec_on_this_thread();
         let (wire, compressed) = encode_request_offloaded(req).await.expect("encode");
-        assert!(
-            !ran.load(Ordering::SeqCst),
+        assert_eq!(
+            codec_on_this_thread(),
+            before + 1,
             "heartbeat encode hopped to the blocking pool"
         );
-        other.await.expect("other task");
         assert!(!compressed);
         let back = decode_request_offloaded(wire, compressed)
             .await
