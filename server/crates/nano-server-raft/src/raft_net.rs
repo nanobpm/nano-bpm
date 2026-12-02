@@ -99,10 +99,57 @@ pub(crate) fn encode_rpc_payload(json: String) -> (String, bool) {
     }
 }
 
+/// Default cap (bytes) on a decoded Raft RPC payload: 256 MiB. Far above any
+/// legitimate AppendEntries batch or InstallSnapshot chunk, but finite so a
+/// peer cannot inflate a tiny deflate stream into unbounded memory (#2302).
+pub const DEFAULT_MAX_RPC_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
+
+/// The configured cap on a decoded Raft RPC payload
+/// (`NANOBPMN_RAFT_MAX_RPC_BYTES`, default [`DEFAULT_MAX_RPC_PAYLOAD_BYTES`],
+/// floored at 64 KiB). Read once per process.
+pub fn max_rpc_payload_bytes() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("NANOBPMN_RAFT_MAX_RPC_BYTES")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(DEFAULT_MAX_RPC_PAYLOAD_BYTES)
+            .max(64 * 1024)
+    })
+}
+
+/// WebSocket message/frame size limit for the intra-cluster channels: room for
+/// a maximal base64-encoded payload (4/3 of the raw cap, rounded up generously
+/// to 2x) plus the JSON frame envelope. Both the `/cluster` acceptor and the
+/// peer dialer apply it so neither side buffers an unbounded frame (#2302).
+pub fn max_cluster_ws_message_bytes() -> usize {
+    max_rpc_payload_bytes()
+        .saturating_mul(2)
+        .saturating_add(64 * 1024)
+}
+
 /// Reverses [`encode_rpc_payload`]: returns the raw JSON, decompressing iff
-/// `compressed`.
+/// `compressed`. Bounded by [`max_rpc_payload_bytes`].
 pub fn decode_rpc_payload(payload: &str, compressed: bool) -> Result<String, String> {
+    decode_rpc_payload_limited(payload, compressed, max_rpc_payload_bytes())
+}
+
+/// [`decode_rpc_payload`] with an explicit cap: rejects (never truncates) any
+/// payload whose decoded form exceeds `limit` bytes. The inflater reads
+/// through `take(limit + 1)`, so at most `limit + 1` bytes are ever
+/// materialized whatever the input (a deflate bomb included).
+pub fn decode_rpc_payload_limited(
+    payload: &str,
+    compressed: bool,
+    limit: usize,
+) -> Result<String, String> {
     if !compressed {
+        if payload.len() > limit {
+            return Err(format!(
+                "raft rpc payload of {} bytes exceeds the {limit}-byte cap",
+                payload.len()
+            ));
+        }
         return Ok(payload.to_string());
     }
     use std::io::Read;
@@ -112,11 +159,18 @@ pub fn decode_rpc_payload(payload: &str, compressed: bool) -> Result<String, Str
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(payload.as_bytes())
         .map_err(|e| format!("raft rpc base64 decode: {e}"))?;
-    let mut out = String::new();
+    let mut out = Vec::new();
+    let take = u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1);
     DeflateDecoder::new(&bytes[..])
-        .read_to_string(&mut out)
+        .take(take)
+        .read_to_end(&mut out)
         .map_err(|e| format!("raft rpc inflate: {e}"))?;
-    Ok(out)
+    if out.len() > limit {
+        return Err(format!(
+            "raft rpc payload inflates past the {limit}-byte cap"
+        ));
+    }
+    String::from_utf8(out).map_err(|e| format!("raft rpc inflate: {e}"))
 }
 
 impl RaftRpcRequest {
@@ -942,6 +996,65 @@ mod codec_tests {
     fn decode_passthrough_when_not_compressed() {
         let raw = "{\"k\":1}";
         assert_eq!(decode_rpc_payload(raw, false).unwrap(), raw);
+    }
+
+    fn deflate(raw: &[u8]) -> String {
+        use std::io::Write;
+
+        use base64::Engine;
+        let mut enc = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::best());
+        enc.write_all(raw).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap())
+    }
+
+    #[test]
+    fn decode_rejects_a_deflate_bomb_past_the_cap() {
+        // 64 MiB of zeros deflates to ~64 KiB; with a 1 MiB cap it must be
+        // rejected, not inflated (#2302).
+        let bomb = deflate(&vec![0u8; 64 * 1024 * 1024]);
+        let err = decode_rpc_payload_limited(&bomb, true, 1024 * 1024).unwrap_err();
+        assert!(err.contains("cap"), "{err}");
+    }
+
+    #[test]
+    fn decode_rejects_an_oversized_raw_payload() {
+        let raw = "x".repeat(2048);
+        assert!(decode_rpc_payload_limited(&raw, false, 2047).is_err());
+        assert_eq!(decode_rpc_payload_limited(&raw, false, 2048).unwrap(), raw);
+    }
+
+    #[test]
+    fn decode_accepts_exactly_the_cap() {
+        let raw = "y".repeat(4096);
+        assert_eq!(
+            decode_rpc_payload_limited(&deflate(raw.as_bytes()), true, 4096).unwrap(),
+            raw
+        );
+        assert!(decode_rpc_payload_limited(&deflate(raw.as_bytes()), true, 4095).is_err());
+    }
+
+    proptest::proptest! {
+        /// No input — raw or compressed, valid or not — decodes to more than
+        /// the cap (#2302).
+        #[test]
+        fn no_input_decodes_past_the_cap(
+            raw in proptest::collection::vec(proptest::num::u8::ANY, 0..8192),
+            repeat in 1usize..64,
+            limit in 0usize..16384,
+            compress in proptest::bool::ANY,
+        ) {
+            let body: Vec<u8> = raw.iter().copied().cycle().take(raw.len() * repeat).collect();
+            let text = String::from_utf8_lossy(&body).into_owned();
+            let payload = if compress { deflate(text.as_bytes()) } else { text.clone() };
+            if let Ok(out) = decode_rpc_payload_limited(&payload, compress, limit) {
+                proptest::prop_assert!(out.len() <= limit);
+                proptest::prop_assert_eq!(&out, &text);
+            }
+            // Arbitrary bytes posing as a compressed payload never exceed it either.
+            if let Ok(out) = decode_rpc_payload_limited(&text, true, limit) {
+                proptest::prop_assert!(out.len() <= limit);
+            }
+        }
     }
 
     #[test]
