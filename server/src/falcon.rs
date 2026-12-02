@@ -949,6 +949,7 @@ async fn handle_client_frame(
         ClientFrame::ForwardAgentInstance { .. } => "forward_agent_instance",
         ClientFrame::ResolveIncident { .. } => "resolve_incident",
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
+        ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::SetVariables { .. } => "set_variables",
         ClientFrame::ActivateJobs { .. } => "activate_jobs",
         ClientFrame::GetByKey { .. } => "get_by_key",
@@ -1971,6 +1972,30 @@ async fn handle_client_frame(
                     corr,
                     status: 200,
                     body: Some(serde_json::to_value(record).unwrap_or(Value::Null)),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(reply);
+        }
+        ClientFrame::ApplyResourceDeletion {
+            corr,
+            partition,
+            resource_key,
+            kind,
+            operation_reference,
+        } => {
+            let reply = match server
+                .apply_resource_deletion_local(partition, resource_key, kind, operation_reference)
+                .await
+            {
+                Ok(()) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: None,
                 },
                 Err((status, message)) => ServerFrame::CommandResult {
                     corr,

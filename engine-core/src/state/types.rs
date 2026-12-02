@@ -3000,6 +3000,16 @@ pub struct State {
     /// snapshots deserialize with none deleted.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deleted_resources: BTreeMap<Key, crate::engine::resource_deletion::DeletedResourceKind>,
+    /// The versions `ResourceDeleted` removed (#1954), kept so the deployment
+    /// seed can still hand a freshly built replica every definition its
+    /// partition's log may reference. Deployments reach partitions other than
+    /// the deployment partition outside their logs, so a replica rebuilt
+    /// empty replays its log against the seed; a `CreateInstance` committed
+    /// before the deletion must still resolve there, and the log's own
+    /// deletion copy removes the version afterwards. Never read for
+    /// resolution. `serde(default)`: older snapshots carry none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deleted_resource_archive: DeletedResourceArchive,
     pub instances: BTreeMap<Key, ProcessInstance>,
     pub jobs: BTreeMap<Key, Job>,
     /// The **settlement ledger** (#1181): for each *leased* job, every recorded
@@ -3981,6 +3991,23 @@ impl State {
 
 /// A deployed decision requirements graph together with the identity the engine
 /// assigned it at deploy time.
+/// Deleted resource versions by key (#1954): see
+/// [`State::deleted_resource_archive`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DeletedResourceArchive {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub processes: BTreeMap<Key, DeployedProcess>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub drgs: BTreeMap<Key, DeployedDrg>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub decisions: BTreeMap<Key, DeployedDecision>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub forms: BTreeMap<Key, DeployedForm>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub resources: BTreeMap<Key, DeployedResource>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DeployedDrg {

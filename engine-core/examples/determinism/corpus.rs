@@ -1281,6 +1281,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     }]}));
     g.push(Command::DeleteResource {
         resource_key: find(&doomed, "GenericResourceDeployed", "resource_key").unwrap_or(0),
+        distributed: None,
     });
 
     // ---- Suspend then cancel (#1863) ---------------------------------------

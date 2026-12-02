@@ -3875,6 +3875,12 @@ pub fn catch_up_shard_legacy(
         shard.reset()?;
         pos = 0;
     }
+    if shard.full_reseed_pending()? {
+        log_upgrade_reseed();
+        let refs: Vec<&Event> = events.iter().collect();
+        reseed_from_engine_state(shard, events.len() as u64, state, &refs)?;
+        return Ok(true);
+    }
     let backfilled = shard.backfill_pending_event_waits(state)?;
     if backfilled {
         tracing::info!(
@@ -3915,6 +3921,18 @@ pub fn catch_up_shard(
 ) -> rusqlite::Result<()> {
     let exported = shard.exported_position() as u64;
     match plan_catch_up(exported, floor, surviving.len() as u64) {
+        CatchUpPlan::Resume { .. } if reseed_state.is_some() && shard.full_reseed_pending()? => {
+            // An upgrade boundary (#1954, read-model schema 28): the store
+            // predates the per-version DRG/decision tables and kept only the
+            // latest version of each id, so every older version the engine
+            // retains is restored by reprojecting from the boot snapshot,
+            // which already reflects the surviving tail.
+            if let Some(state) = reseed_state {
+                log_upgrade_reseed();
+                let total = floor.saturating_add(surviving.len() as u64);
+                reseed_from_engine_state(shard, total, state, surviving)?;
+            }
+        }
         CatchUpPlan::Resume { skip } => {
             // A store migrated from before `event_waits` (schema v9) has no rows
             // for waits armed before the upgrade: backfill them from the engine
@@ -3995,6 +4013,15 @@ pub fn catch_up_shard(
         }
     }
     Ok(())
+}
+
+fn log_upgrade_reseed() {
+    tracing::warn!(
+        "read-model schema upgrade boundary (#1954): reprojecting the read model from the \
+         authoritative engine snapshot so every retained decision-requirements and decision \
+         version is restored. Terminal history is restored from the durable terminal-audit \
+         archive where available."
+    );
 }
 
 /// Resets a shard and reprojects it from the authoritative boot engine `state`,
@@ -6818,6 +6845,87 @@ mod tests {
             },
             "the reprojected cursor must resume, not re-abort, on the next boot"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #1954 upgrade boundary: a pre-schema-28 read model kept only the latest
+    /// DRG version of each id. Boot catch-up must reseed it from the engine
+    /// snapshot, so an older version the engine retains is visible again and
+    /// deleting the latest restores it.
+    #[test]
+    fn schema_28_upgrade_reseeds_older_retained_drg_versions() {
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("readmodel-schema28-reseed");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store_path = dir.join("read-model.sqlite");
+        let mut engine = crate::journal::Journal::in_memory_partition(0);
+        let dmn = |text: &str| {
+            nanobpmn_engine_core::dmn::parse_dmn(&format!(
+                r#"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="greet" name="greet">
+                  <decision id="base" name="Base">
+                    <literalExpression id="bl"><text>"{text}"</text></literalExpression>
+                  </decision>
+                </definitions>"#
+            ))
+            .unwrap()
+        };
+        let mut events = Vec::new();
+        for text in ["v1", "v2"] {
+            let evs = engine
+                .apply_synced(Command::DeployDecisionRequirements(vec![dmn(text)]))
+                .unwrap();
+            events.extend(evs.iter().cloned());
+        }
+        let mut drg_keys: Vec<u64> = engine
+            .engine_state()
+            .decision_requirements_versions
+            .keys()
+            .copied()
+            .collect();
+        drg_keys.sort_unstable();
+        assert_eq!(drg_keys.len(), 2, "the engine retains both versions");
+        let (v1, v2) = (drg_keys[0], drg_keys[1]);
+        {
+            let store = ReadStore::open(Some(&store_path)).expect("read store");
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).expect("export deploys");
+        }
+        {
+            // Rewind the store to its pre-v28 shape: no per-version rows.
+            let conn = rusqlite::Connection::open(&store_path).expect("raw open");
+            conn.execute_batch(
+                "DELETE FROM decision_requirements_versions; \
+                 DELETE FROM decision_definition_versions; \
+                 UPDATE meta SET v = 27 WHERE k = 'schema_version';",
+            )
+            .expect("rewind to v27");
+        }
+        let store = ReadStore::open(Some(&store_path)).expect("migrated store");
+        assert!(store.full_reseed_pending().expect("flag"));
+        let refs: Vec<&Event> = events.iter().collect();
+        catch_up_shard(&store, 0, &refs, Some(engine.engine_state())).expect("catch up");
+        assert!(!store.full_reseed_pending().expect("flag"));
+        assert_eq!(store.exported_position(), events.len());
+        assert_eq!(
+            store.decision_requirements_by_key(v2).map(|d| d.drg_key),
+            Some(v2),
+            "the latest version is projected"
+        );
+        let deleted = engine
+            .apply_synced(Command::DeleteResource {
+                resource_key: v2,
+                distributed: None,
+            })
+            .unwrap();
+        let refs: Vec<&Event> = deleted.iter().collect();
+        store.export(&refs).expect("export deletion");
+        // Deleting the latest re-points the id at v1, which only the reseed's
+        // per-version rows can supply: the older retained version is visible.
+        let drgs = store.decision_requirements();
+        assert_eq!(drgs.len(), 1, "v1 is visible after the reseed: {drgs:?}");
+        assert_eq!(drgs[0].drg_key, v1);
 
         let _ = fs::remove_dir_all(&dir);
     }

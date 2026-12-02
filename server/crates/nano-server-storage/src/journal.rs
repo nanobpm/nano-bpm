@@ -8555,6 +8555,7 @@ mod tests {
 
         let delete = || Command::DeleteResource {
             resource_key: definition,
+            distributed: None,
         };
         let hot_err = hot.apply_synced(delete()).unwrap_err();
         let cold_err = cold.apply_synced(delete()).unwrap_err();

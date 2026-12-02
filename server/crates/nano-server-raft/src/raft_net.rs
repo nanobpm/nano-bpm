@@ -1191,7 +1191,8 @@ mod codec_tests {
         // #1954: a resource deletion never ships to a peer that cannot decode it.
         assert_eq!(
             required_features_for(&req(vec![entry(Command::DeleteResource {
-                resource_key: 1
+                resource_key: 1,
+                distributed: None,
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION]
         );

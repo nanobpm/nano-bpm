@@ -47,6 +47,7 @@ ALL_HARNESSES=(
   definition_suspension_revision_monotonic
   definition_suspension_seed_never_drops_state
   resource_deletion_step_total_and_exact
+  resource_deletion_distributed_step_is_idempotent
   resource_deletion_successor_latest_is_max_of_rest
   inclusive_join_ready_iff_no_active_path
   gateway_route_exclusive_total_and_sound

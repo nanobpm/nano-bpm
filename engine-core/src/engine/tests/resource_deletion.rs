@@ -29,7 +29,10 @@ fn deploy(engine: &mut Engine, def: ProcessDefinition) -> Key {
 }
 
 fn delete(engine: &mut Engine, key: Key) -> Result<Vec<Event>, EngineError> {
-    engine.apply_command(Command::DeleteResource { resource_key: key })
+    engine.apply_command(Command::DeleteResource {
+        resource_key: key,
+        distributed: None,
+    })
 }
 
 fn create(engine: &mut Engine, key: Option<Key>) -> Result<Vec<Event>, EngineError> {
@@ -270,4 +273,41 @@ fn deleting_forms_resources_and_drgs_re_points_latest() {
     assert!(engine.state().decision_requirements.is_empty());
     assert!(engine.state().decisions.is_empty());
     assert!(engine.state().decision_versions.is_empty());
+}
+
+/// #1954: the per-partition copy a deciding node proposes through every
+/// other partition's Raft log. It applies the tombstone at its own log
+/// position (a `CreateInstance` ordered before it still finds the definition),
+/// then is an idempotent no-op on retry, and a create ordered after it is
+/// deterministically rejected on every replica.
+#[test]
+fn distributed_copy_applies_in_log_order_and_is_idempotent() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    // Committed before the copy: still applies.
+    create(&mut engine, Some(v1)).unwrap();
+    let copy = || Command::DeleteResource {
+        resource_key: v1,
+        distributed: Some(DeletedResourceKind::Process),
+    };
+    assert_eq!(
+        engine.apply_command(copy()).unwrap(),
+        vec![Event::ResourceDeleted {
+            resource_key: v1,
+            kind: DeletedResourceKind::Process
+        }]
+    );
+    assert!(engine.state().process_by_key(v1).is_none());
+    // A retry finds the tombstone and emits nothing.
+    assert_eq!(engine.apply_command(copy()).unwrap(), Vec::<Event>::new());
+    // Ordered after the copy: rejected, identically on every replica.
+    assert!(create(&mut engine, Some(v1)).is_err());
+    // A copy of a resource this partition never held still records the
+    // tombstone, so an out-of-order deploy copy cannot resurrect it.
+    let copy_form = Command::DeleteResource {
+        resource_key: 777,
+        distributed: Some(DeletedResourceKind::Form),
+    };
+    assert_eq!(engine.apply_command(copy_form).unwrap().len(), 1);
+    assert!(engine.state().deleted_resources.contains_key(&777));
 }

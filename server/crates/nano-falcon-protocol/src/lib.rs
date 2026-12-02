@@ -254,6 +254,29 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #1954: the per-partition resource-deletion copy round-trips its exact
+    /// wire shape.
+    #[test]
+    fn apply_resource_deletion_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "applyResourceDeletion", "corr": 5, "partition": 2,
+            "resourceKey": 42, "kind": "DecisionRequirements"
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ApplyResourceDeletion {
+                corr: 5,
+                partition: 2,
+                resource_key: 42,
+                kind: nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
+                operation_reference: None,
+            }
+        ));
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #2179: the definition-suspension forward round-trips its exact wire
     /// shape (both selection forms) and its outcome body.
     #[test]
@@ -1391,6 +1414,24 @@ pub enum ClientFrame {
         corr: u64,
         partition: u64,
         command: nanobpmn_engine_core::Command,
+    },
+    /// **Intra-cluster only.** Applies the per-partition copy of a committed
+    /// resource deletion (#1954, `Command::DeleteResource` with
+    /// `distributed: Some(kind)`) on global partition `partition`, which the
+    /// receiving node leads, through that partition's own Raft log, so every
+    /// replica removes the resource at the same log position. Idempotent: a
+    /// partition already holding the tombstone commits nothing. Sent only
+    /// while every peer advertises [`cluster_join::FEATURE_RESOURCE_DELETION`].
+    /// Answered by a `CommandResult`: 200 (no body) or 503/5xx with the
+    /// detail string.
+    #[serde(rename_all = "camelCase")]
+    ApplyResourceDeletion {
+        corr: u64,
+        partition: u64,
+        resource_key: u64,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_reference: Option<i64>,
     },
 }
 

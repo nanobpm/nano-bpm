@@ -149,6 +149,20 @@ cluster feature). The determinism gate pins the new events as a ratified
 upgrade-boundary divergence (`call-release-output-retained` in
 `engine-core/examples/determinism/divergence-allowlist.json`).
 
+### 1e. Upgrade note: read-model reseed on schema 28, resource deletion (#1954)
+
+Call this out in the release notes of the release that ships resource deletion
+(https://github.com/nanobpm/nano-bpm/issues/1954). Read-model schema 28 keeps
+every retained decision-requirements version in its version tables, but the
+in-place migration from an older schema can only copy the latest DRG per id.
+So the first start on schema 28 flags a one-time full reseed of each read-model
+shard from the engine snapshot (the engine retains every version); the server
+logs it once. Expect that first start to take longer on a large read model.
+Afterwards an older retained DRG version is queryable and deletable through
+`POST /v2/resources/{resourceKey}/deletion`. Resource deletion reaches every
+partition through that partition's own Raft log (`Command::DeleteResource`
+with a `distributed` kind), never by an out-of-log install.
+
 ### 2. Tag every bumped train from the merge commit
 
 ```bash

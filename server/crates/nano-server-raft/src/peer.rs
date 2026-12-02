@@ -1496,6 +1496,28 @@ impl PeerLink {
         .await
     }
 
+    /// Applies the per-partition copy of a committed resource deletion
+    /// (#1954) on global `partition`, which the peer leads, through that
+    /// partition's Raft log. Idempotent on the receiver.
+    pub async fn apply_resource_deletion(
+        &self,
+        partition: u64,
+        resource_key: u64,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        operation_reference: Option<i64>,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(fast_forward_timeout(), |corr| {
+            ClientFrame::ApplyResourceDeletion {
+                corr,
+                partition,
+                resource_key,
+                kind,
+                operation_reference,
+            }
+        })
+        .await
+    }
+
     /// Forwards a by-key variable merge to the peer that owns the scope.
     pub async fn set_variables(
         &self,

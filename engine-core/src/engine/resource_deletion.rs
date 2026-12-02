@@ -36,6 +36,20 @@ pub enum DeletionStep {
     RejectLiveInstances,
     /// Delete the resource: emit `ResourceDeleted`.
     Delete,
+    /// A per-partition copy of a deletion this partition already applied:
+    /// emit nothing (idempotent retry).
+    AlreadyDeleted,
+}
+
+/// The decision for a per-partition copy of a committed deletion
+/// (`DeleteResource { distributed: Some(_) }`): never rejected, and a no-op
+/// once the partition holds the tombstone.
+pub fn distributed_step(tombstoned: bool) -> DeletionStep {
+    if tombstoned {
+        DeletionStep::AlreadyDeleted
+    } else {
+        DeletionStep::Delete
+    }
 }
 
 /// The single canonical deletion decision. Only a process definition can have

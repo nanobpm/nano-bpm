@@ -23,6 +23,12 @@ fn deletion_step_is_exact_over_every_kind_and_small_count() {
     }
 }
 
+#[test]
+fn distributed_step_never_rejects_and_is_idempotent() {
+    assert_eq!(distributed_step(false), DeletionStep::Delete);
+    assert_eq!(distributed_step(true), DeletionStep::AlreadyDeleted);
+}
+
 /// Reference: the max over the remaining versions, computed the obvious way.
 fn reference(versions: &[i32], deleted: usize) -> Option<i32> {
     versions

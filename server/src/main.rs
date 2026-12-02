@@ -5374,6 +5374,25 @@ fn seed_versions<'a, T>(
 /// Serialized-size budget for one `InstallDeployment` seed batch. Kept well
 /// under the cluster WebSocket handler's 16 MiB default frame limit so frame
 /// envelope overhead (and JSON escaping) never pushes a batch over it.
+/// [`seed_versions`] plus the versions a resource deletion removed (#1954,
+/// `State::deleted_resource_archive`): a replica rebuilt empty replays its
+/// partition log against the deployment seed, and an entry committed before
+/// the deletion may still reference the deleted version. The log's own
+/// deletion copy removes it afterwards, and a replica already holding the
+/// tombstone ignores it. Seed-only: live resolution never sees the archive.
+fn seed_versions_with_archived<'a, T>(
+    versions: &'a std::collections::BTreeMap<Key, T>,
+    latest: &'a std::collections::BTreeMap<String, T>,
+    archived: &'a std::collections::BTreeMap<Key, T>,
+    key: impl Fn(&T) -> Key,
+) -> std::collections::BTreeMap<Key, &'a T> {
+    let mut all = seed_versions(versions, latest, key);
+    for (k, v) in archived {
+        all.entry(*k).or_insert(v);
+    }
+    all
+}
+
 const SEED_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Splits ordered seed events into consecutive batches whose JSON-serialized
@@ -5530,18 +5549,22 @@ fn check_replication_event_sizes(
 /// The pure state → seed-events derivation behind
 /// [`deployment_replication_events`].
 fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State) -> Vec<Event> {
-    let mut events: Vec<Event> =
-        seed_versions(&state.process_versions, &state.processes, |d| d.key)
-            .into_values()
-            .map(|deployed| Event::ProcessDeployed {
-                // The deployment key anchors `deployment`-bound form/resource
-                // resolution (#1193), so it must replicate faithfully.
-                deployment_key: deployed.deployment_key,
-                process_definition_key: deployed.key,
-                version: deployed.version,
-                process: deployed.definition.clone(),
-            })
-            .collect();
+    let mut events: Vec<Event> = seed_versions_with_archived(
+        &state.process_versions,
+        &state.processes,
+        &state.deleted_resource_archive.processes,
+        |d| d.key,
+    )
+    .into_values()
+    .map(|deployed| Event::ProcessDeployed {
+        // The deployment key anchors `deployment`-bound form/resource
+        // resolution (#1193), so it must replicate faithfully.
+        deployment_key: deployed.deployment_key,
+        process_definition_key: deployed.key,
+        version: deployed.version,
+        process: deployed.definition.clone(),
+    })
+    .collect();
     // Re-emit each deployed DRG version followed by its decision versions so a
     // freshly seeded replica can evaluate business rule tasks pinned to any
     // historical key. DecisionRequirementsDeployed must precede its
@@ -5550,17 +5573,23 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // Decisions are bucketed by DRG key once (O(n log n)), not rescanned per DRG.
     let mut decisions_by_drg: std::collections::HashMap<Key, Vec<_>> =
         std::collections::HashMap::new();
-    for decision in
-        seed_versions(&state.decision_versions, &state.decisions, |d| d.key).into_values()
+    for decision in seed_versions_with_archived(
+        &state.decision_versions,
+        &state.decisions,
+        &state.deleted_resource_archive.decisions,
+        |d| d.key,
+    )
+    .into_values()
     {
         decisions_by_drg
             .entry(decision.decision_requirements_key)
             .or_default()
             .push(decision);
     }
-    for drg in seed_versions(
+    for drg in seed_versions_with_archived(
         &state.decision_requirements_versions,
         &state.decision_requirements,
+        &state.deleted_resource_archive.drgs,
         |d| d.key,
     )
     .into_values()
@@ -5587,7 +5616,14 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // it via GetFormByKey. Forms are independent (no sub-resources). The
     // deployment key and version tag anchor `deployment`/`versionTag`-bound
     // user-task form resolution (#1193), so they replicate faithfully.
-    for form in seed_versions(&state.form_versions, &state.forms, |f| f.key).into_values() {
+    for form in seed_versions_with_archived(
+        &state.form_versions,
+        &state.forms,
+        &state.deleted_resource_archive.forms,
+        |f| f.key,
+    )
+    .into_values()
+    {
         events.push(Event::FormDeployed {
             deployment_key: form.deployment_key,
             form_key: form.key,
@@ -5602,8 +5638,13 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // replica can serve it via GetResourceByKey / searchResources. The
     // deployment key and version tag anchor `deployment`/`versionTag`-bound
     // linked-resource resolution (#1193), so they replicate faithfully.
-    for resource in
-        seed_versions(&state.resource_versions, &state.resources, |r| r.key).into_values()
+    for resource in seed_versions_with_archived(
+        &state.resource_versions,
+        &state.resources,
+        &state.deleted_resource_archive.resources,
+        |r| r.key,
+    )
+    .into_values()
     {
         events.push(Event::GenericResourceDeployed {
             deployment_key: resource.deployment_key,
@@ -5623,9 +5664,24 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // never-transitioned version is omitted, so a never-suspended seed stays
     // decodable by OLD-binary peers in a mixed-binary rolling upgrade.
     events.extend(state.definition_suspension_seed());
-    events.extend(state.resource_deletion_seed());
+    // Resource-deletion tombstones (#1954) deliberately do NOT ride the seed:
+    // a seed is installed outside a partition's log, so a tombstone in it
+    // could reach a replica ahead of a `CreateInstance` its leader committed
+    // before the deletion, and that replica would reject an entry the others
+    // applied. Every partition learns a deletion only from its own log (the
+    // per-partition copy `ServerImpl::distribute_resource_deletion` proposes).
+    // For the same reason the deleted VERSIONS do ride it (from
+    // `deleted_resource_archive`): a replica rebuilt empty must still resolve
+    // the entries its log committed before that copy.
     events
 }
+
+/// Inline passes of the per-partition resource-deletion fan-out (#1954)
+/// before the remaining partitions are handed to the detached retry loop.
+const RESOURCE_DELETION_INLINE_ATTEMPTS: u32 = 5;
+
+/// Pause between passes of the detached resource-deletion retry loop.
+const RESOURCE_DELETION_BACKGROUND_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The parsed content of a deploy request: BPMN process definitions and DMN
 /// decision requirements graphs, each with a map from its id back to the
@@ -21203,12 +21259,23 @@ impl ServerImpl {
                 .peers
                 .require_feature(nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION)
                 .await;
-            let command = Command::DeleteResource { resource_key };
+            let command = Command::DeleteResource {
+                resource_key,
+                distributed: None,
+            };
             let events: Vec<Event> = if owner.deploys_through_raft() {
-                let (evs, _commit) = owner
+                let proposed = owner
                     .propose_partition_command_ref(0, command, false, operation_reference)
-                    .await?;
-                evs.iter().cloned().collect()
+                    .await;
+                match proposed {
+                    Ok((evs, _commit)) => evs.iter().cloned().collect(),
+                    Err(e) => {
+                        owner
+                            .redrive_resource_deletion(resource_key, operation_reference)
+                            .await;
+                        return Err(e);
+                    }
+                }
             } else {
                 let applied = owner
                     .engine
@@ -21220,7 +21287,15 @@ impl ServerImpl {
                             .map_err(|e| (e.problem_kind().status(), e.to_string()))
                     })
                     .await;
-                let (evs, commit) = applied?;
+                let (evs, commit) = match applied {
+                    Ok(applied) => applied,
+                    Err(e) => {
+                        owner
+                            .redrive_resource_deletion(resource_key, operation_reference)
+                            .await;
+                        return Err(e);
+                    }
+                };
                 commit.wait().await;
                 evs
             };
@@ -21228,12 +21303,11 @@ impl ServerImpl {
                 Event::ResourceDeleted { kind, .. } => Some(*kind),
                 _ => None,
             });
-            let events = Arc::new(events);
-            if !events.is_empty() {
-                owner.replicate_deployment(&events).await;
-                owner.install_into_raft_replicas(&events).await;
+            // Never installed outside a log (#1954 review): every other
+            // partition applies its own copy at its own log position.
+            if let Some(kind) = kind {
                 owner
-                    .broadcast_deployment(&events, operation_reference)
+                    .distribute_resource_deletion(resource_key, kind, operation_reference)
                     .await;
             }
             kind.ok_or((
@@ -21245,6 +21319,168 @@ impl ServerImpl {
             Ok(r) => r,
             Err(e) => Err((500, format!("resource deletion task failed: {e}"))),
         }
+    }
+
+    /// Re-drives the per-partition copies of a deletion partition 0 has
+    /// already committed (#1954): a retried `DELETE` of a tombstoned key is a
+    /// 404 on partition 0, but it still converges every partition an earlier,
+    /// interrupted fan-out missed. A no-op for a key partition 0 never deleted.
+    async fn redrive_resource_deletion(&self, resource_key: Key, operation_reference: Option<i64>) {
+        let Some(handle) = self.engine_handle_for(0) else {
+            return;
+        };
+        let kind = handle
+            .try_with(move |journal| {
+                journal
+                    .engine()
+                    .state()
+                    .deleted_resources
+                    .get(&resource_key)
+                    .copied()
+            })
+            .await
+            .flatten();
+        if let Some(kind) = kind {
+            self.distribute_resource_deletion(resource_key, kind, operation_reference)
+                .await;
+        }
+    }
+
+    /// Orders a committed deletion into every other partition (#1954 review):
+    /// proposes `DeleteResource { distributed: Some(kind) }` through each
+    /// partition's own Raft log (via its leader, locally or over the
+    /// `ApplyResourceDeletion` frame) — or, without Raft, through the owning
+    /// partition's journal — so every replica removes the resource at the same
+    /// log position and a lagging follower replays a `CreateInstance` committed
+    /// before the deletion exactly as its leader did. The copy is idempotent,
+    /// so failures are retried with backoff; partitions still unreached after
+    /// the inline attempts are handed to a detached retry loop, and a retried
+    /// `DELETE` re-drives them too ([`Self::redrive_resource_deletion`]).
+    async fn distribute_resource_deletion(
+        &self,
+        resource_key: Key,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        operation_reference: Option<i64>,
+    ) {
+        let pending: Vec<u64> = (1..self.engine.partition_count() as u64).collect();
+        let pending = self
+            .distribute_resource_deletion_round(
+                pending,
+                resource_key,
+                kind,
+                operation_reference,
+                RESOURCE_DELETION_INLINE_ATTEMPTS,
+            )
+            .await;
+        if pending.is_empty() {
+            return;
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            let mut pending = pending;
+            while !pending.is_empty() {
+                tokio::time::sleep(RESOURCE_DELETION_BACKGROUND_RETRY).await;
+                pending = server
+                    .distribute_resource_deletion_round(
+                        pending,
+                        resource_key,
+                        kind,
+                        operation_reference,
+                        1,
+                    )
+                    .await;
+            }
+        });
+    }
+
+    /// Up to `attempts` passes over `pending`, with exponential backoff
+    /// between passes; returns the partitions still unreached.
+    async fn distribute_resource_deletion_round(
+        &self,
+        mut pending: Vec<u64>,
+        resource_key: Key,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        operation_reference: Option<i64>,
+        attempts: u32,
+    ) -> Vec<u64> {
+        let mut delay = std::time::Duration::from_millis(50);
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2);
+            }
+            let mut unreached = Vec::new();
+            for p in pending {
+                if let Err((status, detail)) = self
+                    .apply_resource_deletion_on(p, resource_key, kind, operation_reference)
+                    .await
+                {
+                    tracing::warn!(
+                        partition = p,
+                        resource_key,
+                        status,
+                        "resource deletion copy not yet applied on partition {p}; retrying: \
+                         {detail}"
+                    );
+                    unreached.push(p);
+                }
+            }
+            pending = unreached;
+            if pending.is_empty() {
+                break;
+            }
+        }
+        pending
+    }
+
+    /// Applies the per-partition deletion copy on global partition `p`:
+    /// locally when this node leads (or, without Raft, owns) it, else
+    /// forwarded to its leader.
+    async fn apply_resource_deletion_on(
+        &self,
+        p: u64,
+        resource_key: Key,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        let Some(node) = self.route_by_leader(key) else {
+            return self
+                .apply_resource_deletion_local(p, resource_key, kind, operation_reference)
+                .await;
+        };
+        let link = self.peer_link(node).await?;
+        match link
+            .apply_resource_deletion(p, resource_key, kind, operation_reference)
+            .await
+        {
+            Ok(r) if r.status == 200 => Ok(()),
+            Ok(r) => Err((r.status, peer_detail(&r))),
+            Err(e) => Err((503, e.to_string())),
+        }
+    }
+
+    /// Commits the per-partition deletion copy on local partition `p` through
+    /// its replicated funnel (its Raft log, or its journal without Raft). Also
+    /// the handler behind the intra-cluster `ApplyResourceDeletion` frame.
+    pub(crate) async fn apply_resource_deletion_local(
+        &self,
+        p: u64,
+        resource_key: Key,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        self.apply_partition_command_ref(
+            key,
+            Command::DeleteResource {
+                resource_key,
+                distributed: Some(kind),
+            },
+            operation_reference,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// `POST /v2/process-definitions/suspension` (`suspendProcessDefinitions`,
@@ -38218,6 +38454,89 @@ mod clustered_startup_tests {
         );
     }
 
+    /// #1954: a deleted version keeps riding the deployment seed (from the
+    /// engine's deletion archive), without its tombstone, so a replica rebuilt
+    /// empty can still replay a `CreateInstance` its partition log committed
+    /// before the deletion; the replica learns the deletion from its own log.
+    #[tokio::test]
+    async fn deployment_seed_carries_deleted_versions_without_tombstones() {
+        let node0 = clustered_node(0);
+        let build = |end: &str| {
+            ProcessBuilder::new("deleted-proc")
+                .start_event("s")
+                .end_event(end)
+                .connect("s", end)
+                .build()
+                .expect("valid process")
+        };
+        let (v1, v2) = (build("e1"), build("e2"));
+        let state = node0
+            .engine
+            .deploy_partition()
+            .with(move |journal| {
+                for process in [v1, v2] {
+                    journal
+                        .apply_command(Command::DeployResources(vec![process]))
+                        .expect("deploy process")
+                        .1
+                        .blocking_wait();
+                }
+                let v2_key = journal.state().processes["deleted-proc"].key;
+                journal
+                    .apply_command(Command::DeleteResource {
+                        resource_key: v2_key,
+                        distributed: None,
+                    })
+                    .expect("delete v2")
+                    .1
+                    .blocking_wait();
+                journal.state().clone()
+            })
+            .await;
+        let v2_key = *state
+            .deleted_resource_archive
+            .processes
+            .keys()
+            .next()
+            .expect("the deleted version is archived");
+        assert!(state.process_by_key(v2_key).is_none(), "v2 is not live");
+        let events = deployment_replication_events_from_state(&state);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::ProcessDeployed { process_definition_key, .. } if *process_definition_key == v2_key
+            )),
+            "the deleted version rides the seed"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ResourceDeleted { .. })),
+            "tombstones never ride the out-of-log seed"
+        );
+
+        // A fresh replica seeded with it resolves the deleted version, and
+        // the log's deletion copy then removes it; a replica that already
+        // holds the tombstone ignores the seeded version.
+        let mut fresh = Journal::in_memory_partition(1);
+        fresh.install_deployment(&events);
+        assert!(fresh.engine().state().process_by_key(v2_key).is_some());
+        fresh
+            .apply_command(Command::DeleteResource {
+                resource_key: v2_key,
+                distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+            })
+            .expect("deletion copy applies")
+            .1
+            .blocking_wait();
+        assert!(fresh.engine().state().process_by_key(v2_key).is_none());
+        fresh.install_deployment(&events);
+        assert!(
+            fresh.engine().state().process_by_key(v2_key).is_none(),
+            "the tombstone keeps a re-seed from resurrecting it"
+        );
+    }
+
     /// #1467 finding F1 (reworked in #1338): every journal SHARES one spill
     /// store, so a sweep built from only ONE partition's live set scans the
     /// whole store and deletes the OTHER partition's live rows. The GC must run
@@ -52125,6 +52444,239 @@ mod clustered_startup_tests {
 
         for node in [&node0, &node1] {
             for p in 0..4u64 {
+                if let Some(part) = node.raft_registry().get(p) {
+                    part.raft.shutdown().await.ok();
+                }
+            }
+        }
+    }
+
+    /// #1954 review: a resource deletion reaches every other partition only
+    /// through that partition's own Raft log. A follower of partition 1 that
+    /// is DOWN while partition 1 commits a `CreateInstance` of the definition
+    /// and then the deletion catches up afterwards and applies both in log
+    /// order: the create still finds the definition, the tombstone lands
+    /// after it, and the follower's engine ends byte-identical to its peers'.
+    /// (Under the old out-of-log fan-in the tombstone reached the lagging
+    /// replica first, which then rejected the committed create.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_resource_deletion_orders_through_each_partition_log() {
+        use crate::raft::RaftPartition;
+
+        let mut listeners = Vec::new();
+        let mut ports = Vec::new();
+        for i in 0..3u32 {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|_| panic!("bind node {i}"));
+            ports.push(l.local_addr().expect("addr").port());
+            listeners.push(l);
+        }
+        let peers: Vec<String> = ports
+            .iter()
+            .map(|p| format!("http://127.0.0.1:{p}"))
+            .collect();
+        let build_node = |node_id: u32| {
+            let topology = cluster::Topology {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: 3,
+                replication_factor: 3,
+            };
+            let journals: Vec<Journal> = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            build_server_in_memory(journals, topology)
+        };
+        let nodes = [build_node(0), build_node(1), build_node(2)];
+        for server in &nodes {
+            let listener = listeners.remove(0);
+            let registry = falcon::Registry::new();
+            falcon::spawn_dispatcher(server.clone(), registry.clone());
+            let app = peer_facing_app(server.clone(), registry);
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+        }
+        tokio::join!(
+            nodes[0].raft_bootstrap(),
+            nodes[1].raft_bootstrap(),
+            nodes[2].raft_bootstrap()
+        );
+        let leader_of = |node: &ServerImpl, p: u64| -> Option<u64> {
+            node.raft_registry()
+                .get(p)
+                .and_then(|part: Arc<RaftPartition>| part.raft.metrics().borrow().current_leader)
+        };
+        let applied = |node: &ServerImpl, p: u64| -> u64 {
+            node.raft_registry()
+                .get(p)
+                .and_then(|part| part.raft.metrics().borrow().last_applied.map(|l| l.index))
+                .unwrap_or(0)
+        };
+        let mut leaders = [None, None];
+        for _ in 0..500 {
+            leaders = [leader_of(&nodes[0], 0), leader_of(&nodes[0], 1)];
+            if leaders.iter().all(Option::is_some) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let p0_leader = &nodes[leaders[0].expect("partition 0 elects a leader") as usize];
+        let p1_leader_id = leaders[1].expect("partition 1 elects a leader") as usize;
+        let p1_leader = &nodes[p1_leader_id];
+
+        // A start->end process: its instances complete at once, so the
+        // cluster-wide live check never blocks the deletion.
+        let proc = ProcessBuilder::new("fast")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("valid process");
+        let mut names = std::collections::HashMap::new();
+        names.insert("fast".to_string(), "fast.bpmn".to_string());
+        p0_leader
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy through partition 0's leader");
+        let definition = p0_leader
+            .engine_handle_for(0)
+            .expect("p0 leader hosts p0")
+            .with(|journal| journal.engine().state().processes["fast"].key)
+            .await;
+        // Every replica of partition 1 holds the deployment before the lag.
+        for node in &nodes {
+            let handle = node.engine_handle_for(1).expect("RF3 hosts p1 everywhere");
+            let mut seen = false;
+            for _ in 0..500 {
+                if handle
+                    .with(move |j| j.engine().state().process_by_key(definition).is_some())
+                    .await
+                {
+                    seen = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(seen, "every p1 replica learns the deployment");
+        }
+
+        // Stall a follower's partition-1 state machine: its engine actor is
+        // parked, so it keeps receiving the log but applies nothing until
+        // released — a lagging follower.
+        let lagging_id = (0..3).find(|n| *n != p1_leader_id).expect("a follower");
+        let lagging = &nodes[lagging_id];
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let stalled = lagging
+            .raft_registry()
+            .get(1)
+            .expect("follower hosts p1")
+            .sm_engine()
+            .clone();
+        let stall = tokio::spawn(async move {
+            stalled
+                .with(move |_| {
+                    entered_tx.send(()).ok();
+                    parked.recv().ok();
+                })
+                .await
+        });
+        entered_rx.await.expect("the follower's engine is parked");
+        let lag_start = applied(lagging, 1);
+
+        // Partition 1 commits a create of the definition, then the deletion.
+        p1_leader
+            .propose_partition_command_ref(
+                nanobpmn_engine_core::compose_key(1, 0),
+                Command::CreateInstance {
+                    process_id: String::new(),
+                    variables: Default::default(),
+                    tags: Vec::new(),
+                    business_id: None,
+                    process_definition_key: Some(definition),
+                    version: None,
+                },
+                false,
+                None,
+            )
+            .await
+            .expect("create commits on partition 1 with the lagging follower down")
+            .1
+            .wait()
+            .await;
+        let kind = p0_leader
+            .delete_resource_local(definition, None)
+            .await
+            .expect("deletion commits and fans out through each partition log");
+        assert_eq!(kind, nanobpmn_engine_core::DeletedResourceKind::Process);
+        let p1_head = applied(p1_leader, 1);
+        assert!(
+            applied(lagging, 1) < p1_head && applied(lagging, 1) <= lag_start,
+            "the follower lagged across the create and the deletion"
+        );
+
+        // Release the follower: it applies the backlog in log order.
+        release.send(()).expect("release the parked follower");
+        stall.await.expect("the stall task ends");
+        let mut caught_up = false;
+        for _ in 0..1000 {
+            if applied(lagging, 1) >= p1_head {
+                caught_up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            caught_up,
+            "the lagging follower catches up: {} < {p1_head} (divergence {:?})",
+            applied(lagging, 1),
+            lagging.raft_registry().get(1).and_then(|p| p.divergence())
+        );
+
+        // Every replica of partition 1 ends byte-identical, holding the
+        // tombstone, with no divergence latched.
+        let mut images = Vec::new();
+        for (n, node) in nodes.iter().enumerate() {
+            let part = node.raft_registry().get(1).expect("hosts p1");
+            assert!(part.divergence().is_none(), "node {n} p1 diverged");
+            let target = applied(p1_leader, 1);
+            for _ in 0..500 {
+                if applied(node, 1) >= target {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let (tombstoned, image) = part
+                .sm_engine()
+                .with(move |j| {
+                    let state = j.engine().state();
+                    (
+                        state.deleted_resources.contains_key(&definition)
+                            && state.process_by_key(definition).is_none(),
+                        serde_json::to_vec(&j.engine().snapshot()).expect("snapshot encodes"),
+                    )
+                })
+                .await;
+            assert!(tombstoned, "node {n} p1 applied the deletion");
+            images.push(image);
+        }
+        assert!(
+            images.windows(2).all(|w| w[0] == w[1]),
+            "every partition-1 replica ends byte-identical"
+        );
+
+        for node in &nodes {
+            for p in 0..3u64 {
                 if let Some(part) = node.raft_registry().get(p) {
                     part.raft.shutdown().await.ok();
                 }

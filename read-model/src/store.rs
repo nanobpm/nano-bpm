@@ -87,8 +87,16 @@ const MESSAGE_START_POSITION_SCHEMA_VERSION: i64 = 16;
 const MESSAGE_SUBSCRIPTION_POSITION_SCHEMA_VERSION: i64 = 21;
 /// The schema version that added the per-key `decision_requirements_versions`
 /// / `decision_definition_versions` tables (#1954). Older stores are
-/// backfilled from their latest-by-id rows (the only versions they retained).
+/// backfilled from their latest-by-id rows, and flagged for a full reseed from
+/// the engine snapshot ([`FULL_RESEED_KEY`]): the latest-by-id rows are the
+/// only versions an older store kept, but the engine retains every version,
+/// so only the engine can restore an older retained DRG/decision version.
 const DECISION_VERSIONS_SCHEMA_VERSION: i64 = 28;
+/// `meta` key flagging that this store must be fully reseeded from the boot
+/// engine snapshot before it resumes projecting (an upgrade boundary, #1954:
+/// see [`DECISION_VERSIONS_SCHEMA_VERSION`] and [`ReadStore::full_reseed_pending`]).
+/// The reseed's own schema rebuild drops it.
+const FULL_RESEED_KEY: &str = "full_reseed_pending";
 /// `meta` key flagging that `message_start_subscriptions` awaits an
 /// engine-state backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
@@ -3069,6 +3077,13 @@ impl ReadStore {
         }
         if stored_version.is_none_or(|v| v < DECISION_VERSIONS_SCHEMA_VERSION) {
             backfill_decision_versions(conn)?;
+            // The backfill restores only the latest version of each id; every
+            // older version the engine still retains is restored by a full
+            // reseed from the engine snapshot at boot (#1954).
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+                params![FULL_RESEED_KEY],
+            )?;
         }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
@@ -3456,6 +3471,23 @@ impl ReadStore {
         })();
         let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
         restored
+    }
+
+    /// Whether this store was migrated across an upgrade boundary that needs a
+    /// full reseed from the boot engine snapshot (#1954, schema
+    /// [`DECISION_VERSIONS_SCHEMA_VERSION`]). The boot catch-up then reseeds
+    /// (`reset_for_reseed` + `seed_from_engine_state` + cursor plant) instead
+    /// of resuming; the reseed's schema rebuild clears the flag.
+    pub fn full_reseed_pending(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![FULL_RESEED_KEY],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
     }
 
     /// Backfills `event_waits` (and, independently, `message_start_subscriptions`)
@@ -10812,6 +10844,33 @@ mod definition_xml_tests {
         let drgs = store.decision_requirements();
         assert_eq!(drgs.len(), 1);
         assert_eq!(drgs[0].drg_key, 10);
+    }
+
+    /// #1954 upgrade boundary: migrating a pre-v28 store flags a full reseed
+    /// from the engine snapshot (the only source of an older retained DRG
+    /// version), and the reseed's own schema rebuild clears the flag.
+    #[test]
+    fn migrating_across_decision_versions_flags_a_full_reseed() {
+        let store = ReadStore::open(None).unwrap();
+        assert!(!store.full_reseed_pending().unwrap());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::DECISION_VERSIONS_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        assert!(store.full_reseed_pending().unwrap());
+        store.reset_for_reseed().unwrap();
+        assert!(!store.full_reseed_pending().unwrap());
+        // A store already at the current version is never flagged.
+        {
+            let conn = store.conn.lock().unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        assert!(!store.full_reseed_pending().unwrap());
     }
 
     #[test]

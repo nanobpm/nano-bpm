@@ -136,7 +136,20 @@ pub enum Command {
     /// a process definition still has live instances on this partition. On
     /// success emits [`Event::ResourceDeleted`], a deployment-class record that
     /// is distributed to every partition exactly like the deploy it undoes.
-    DeleteResource { resource_key: Key },
+    ///
+    /// `distributed` is `None` for the deciding command (on the deployment
+    /// partition). `Some(kind)` is the per-partition copy the deciding node
+    /// proposes through every other partition's own Raft log once the
+    /// deletion has committed, so each replica removes the resource at the
+    /// same log position (never ahead of a `CreateInstance` committed before
+    /// it). A copy never rejects: it emits `ResourceDeleted` with `kind`, or
+    /// nothing when the partition already holds the tombstone, so it is
+    /// idempotent and safe to retry.
+    DeleteResource {
+        resource_key: Key,
+        #[cfg_attr(feature = "serde", serde(default))]
+        distributed: Option<crate::engine::resource_deletion::DeletedResourceKind>,
+    },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
     /// [`crate::EngineError::ClusterVariableAlreadyExists`] when one already
@@ -1390,8 +1403,19 @@ impl Command {
             Command::DeleteProcessInstanceHistory { instance_key } => {
                 h.key(*instance_key);
             }
-            Command::DeleteResource { resource_key } => {
+            Command::DeleteResource {
+                resource_key,
+                distributed,
+            } => {
                 h.key(*resource_key);
+                if let Some(kind) = distributed {
+                    h.str(match kind {
+                        crate::engine::resource_deletion::DeletedResourceKind::Process => "process",
+                        crate::engine::resource_deletion::DeletedResourceKind::DecisionRequirements => "drg",
+                        crate::engine::resource_deletion::DeletedResourceKind::Form => "form",
+                        crate::engine::resource_deletion::DeletedResourceKind::Resource => "resource",
+                    });
+                }
             }
             Command::CreateClusterVariable {
                 tenant_id, name, ..

@@ -118,6 +118,7 @@
   "DeleteProcessInstanceHistory",
   "DeleteProcessInstanceHistory.instance_key",
   "DeleteResource",
+  "DeleteResource.distributed",
   "DeleteResource.resource_key",
   "DeployBundle",
   "DeployBundle.adhoc",

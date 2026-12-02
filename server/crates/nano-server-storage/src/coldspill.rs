@@ -402,7 +402,10 @@ impl ColdIndex {
             // instances; a cold-spilled instance is live but not resident, so
             // page every one of them in, or a replica holding them cold would
             // accept a deletion a replica holding them resident rejects.
-            Command::DeleteResource { resource_key } => {
+            Command::DeleteResource {
+                resource_key,
+                distributed: None,
+            } => {
                 targets.extend(self.instances_of_definition(*resource_key));
             }
             _ => {}
@@ -1126,7 +1129,10 @@ mod tests {
             snap.instance.process_definition_key = definition;
             idx.insert(&snap);
         }
-        let delete = |resource_key| Command::DeleteResource { resource_key };
+        let delete = |resource_key| Command::DeleteResource {
+            resource_key,
+            distributed: None,
+        };
         assert_eq!(idx.command_targets(&delete(50)), vec![800, 810]);
         assert_eq!(idx.command_targets(&delete(60)), vec![820]);
         assert!(idx.command_targets(&delete(70)).is_empty());

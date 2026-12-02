@@ -230,7 +230,7 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
     state.deleted_resources.insert(key, *kind);
     match kind {
         crate::engine::resource_deletion::DeletedResourceKind::Process => {
-            remove_version(
+            let removed = remove_version(
                 &mut state.process_versions,
                 &mut state.processes,
                 key,
@@ -238,6 +238,9 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
                 |d| d.version,
                 |d| d.definition.id.clone(),
             );
+            if let Some(d) = removed {
+                state.deleted_resource_archive.processes.insert(key, d);
+            }
             state.suspended_process_definitions.remove(&key);
             state.process_definition_suspension_revisions.remove(&key);
             state
@@ -248,7 +251,7 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
                 .retain(|_, s| s.process_definition_key != key);
         }
         crate::engine::resource_deletion::DeletedResourceKind::DecisionRequirements => {
-            remove_version(
+            let removed = remove_version(
                 &mut state.decision_requirements_versions,
                 &mut state.decision_requirements,
                 key,
@@ -256,6 +259,9 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
                 |d| d.version,
                 |d| d.drg.id.clone(),
             );
+            if let Some(d) = removed {
+                state.deleted_resource_archive.drgs.insert(key, d);
+            }
             let decision_keys: Vec<Key> = state
                 .decision_versions
                 .values()
@@ -270,7 +276,7 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
                 )
                 .collect();
             for decision_key in decision_keys {
-                remove_version(
+                let removed = remove_version(
                     &mut state.decision_versions,
                     &mut state.decisions,
                     decision_key,
@@ -278,24 +284,40 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
                     |d| d.version,
                     |d| d.decision_id.clone(),
                 );
+                if let Some(d) = removed {
+                    state
+                        .deleted_resource_archive
+                        .decisions
+                        .insert(decision_key, d);
+                }
             }
         }
-        crate::engine::resource_deletion::DeletedResourceKind::Form => remove_version(
-            &mut state.form_versions,
-            &mut state.forms,
-            key,
-            |f| f.key,
-            |f| f.version,
-            |f| f.form_id.clone(),
-        ),
-        crate::engine::resource_deletion::DeletedResourceKind::Resource => remove_version(
-            &mut state.resource_versions,
-            &mut state.resources,
-            key,
-            |r| r.key,
-            |r| r.version,
-            |r| r.resource_id.clone(),
-        ),
+        crate::engine::resource_deletion::DeletedResourceKind::Form => {
+            let removed = remove_version(
+                &mut state.form_versions,
+                &mut state.forms,
+                key,
+                |f| f.key,
+                |f| f.version,
+                |f| f.form_id.clone(),
+            );
+            if let Some(f) = removed {
+                state.deleted_resource_archive.forms.insert(key, f);
+            }
+        }
+        crate::engine::resource_deletion::DeletedResourceKind::Resource => {
+            let removed = remove_version(
+                &mut state.resource_versions,
+                &mut state.resources,
+                key,
+                |r| r.key,
+                |r| r.version,
+                |r| r.resource_id.clone(),
+            );
+            if let Some(r) = removed {
+                state.deleted_resource_archive.resources.insert(key, r);
+            }
+        }
     }
 }
 
@@ -303,6 +325,9 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
 /// and, when it was the latest of its id, re-points the latest entry at the
 /// highest remaining version (the pure [`crate::engine::resource_deletion::successor_latest`] kernel) or drops
 /// it when none remains.
+///
+/// Returns the removed version (from `versions`, or from the latest index for
+/// a pre-retention snapshot), for the deletion archive.
 fn remove_version<T: Clone>(
     versions: &mut BTreeMap<Key, T>,
     latest: &mut BTreeMap<String, T>,
@@ -310,19 +335,16 @@ fn remove_version<T: Clone>(
     key_of: impl Fn(&T) -> Key,
     version_of: impl Fn(&T) -> i32,
     id_of: impl Fn(&T) -> String,
-) {
-    let removed = versions.remove(&key);
+) -> Option<T> {
+    let mut removed = versions.remove(&key);
+    if removed.is_none() {
+        removed = latest.values().find(|v| key_of(v) == key).cloned();
+    }
     // The id: from the removed version, or (pre-retention snapshots, whose
     // `*_versions` is empty) from the latest entry carrying the key.
-    let id = match removed.as_ref() {
-        Some(v) => id_of(v),
-        None => match latest.values().find(|v| key_of(v) == key) {
-            Some(v) => id_of(v),
-            None => return,
-        },
-    };
+    let id = id_of(removed.as_ref()?);
     if latest.get(&id).map(&key_of) != Some(key) {
-        return;
+        return removed;
     }
     // Gather the remaining versions of the id (the deleted one is already
     // gone from `versions`, so no index is excluded) and let the kernel pick.
@@ -339,4 +361,5 @@ fn remove_version<T: Clone>(
             latest.remove(&id);
         }
     }
+    removed
 }

@@ -3727,7 +3727,25 @@ impl Engine {
                 }
             }
 
-            Command::DeleteResource { resource_key } => {
+            Command::DeleteResource {
+                resource_key,
+                distributed: Some(kind),
+            } => {
+                // A per-partition copy (#1954): the deletion was decided on the
+                // deployment partition; apply it here at this log position
+                // unless the tombstone is already present.
+                let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+                if resource_deletion::distributed_step(tombstoned)
+                    == resource_deletion::DeletionStep::Delete
+                {
+                    self.emit(&mut log, Event::ResourceDeleted { resource_key, kind });
+                }
+            }
+
+            Command::DeleteResource {
+                resource_key,
+                distributed: None,
+            } => {
                 // Gather: classify the key and count the definition's live
                 // instances resident on this partition.
                 let kind = self.state.deployed_resource_kind(resource_key);

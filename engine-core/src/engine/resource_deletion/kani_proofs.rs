@@ -28,6 +28,18 @@ fn resource_deletion_step_total_and_exact() {
     kani::cover!(step == DeletionStep::Delete);
 }
 
+/// A per-partition copy is never rejected and is a no-op exactly when the
+/// tombstone is already present.
+#[kani::proof]
+fn resource_deletion_distributed_step_is_idempotent() {
+    let tombstoned: bool = kani::any();
+    let step = distributed_step(tombstoned);
+    assert!(step != DeletionStep::NotFound && step != DeletionStep::RejectLiveInstances);
+    assert!((step == DeletionStep::AlreadyDeleted) == tombstoned);
+    kani::cover!(step == DeletionStep::Delete);
+    kani::cover!(step == DeletionStep::AlreadyDeleted);
+}
+
 /// The latest-successor scan never picks the deleted index, stays in bounds,
 /// and picks a maximum of the remaining versions.
 #[kani::proof]
