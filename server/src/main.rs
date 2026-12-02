@@ -3627,6 +3627,26 @@ pub(crate) fn deploys_through_raft_decision(
     p0_registered || (raft_replicated && p0_replica)
 }
 
+/// The partitions whose engines fold every deployment ONLY from their own
+/// replicated log (#2224, #2229, #2241): partition 0 when deployments go
+/// through its Raft log on this node (see [`deploys_through_raft_decision`]),
+/// else none. Durable recovery and rebuild seeding never install a deployment
+/// copy journaled under a sibling partition into these — the copy carries no
+/// start subscriptions or timer arming, and a lagging partition-0 replica that
+/// already held the definition would apply the later logged deploy as an
+/// idempotent no-op. The single source for every recovery/seed site.
+pub(crate) fn log_deployed_partitions(
+    p0_registered: bool,
+    raft_replicated: bool,
+    p0_replica: bool,
+) -> Vec<u64> {
+    if deploys_through_raft_decision(p0_registered, raft_replicated, p0_replica) {
+        vec![0]
+    } else {
+        Vec::new()
+    }
+}
+
 /// The error for a write to partition `p` when this node hosts no Raft group
 /// for it. During `raft_bootstrap` (the registry fills asynchronously after the
 /// HTTP listener is up) or a group's stop, this is transient: a retryable 503,
@@ -21092,46 +21112,72 @@ impl ServerImpl {
             // Partition 0 folds deployments from its Raft log once this node
             // hosts its member (#2224): never install the fan-in into it.
             let skip_p0 = owner.deploys_through_raft();
-            let handles: Vec<DeepthiHandle> = owner
-                .engine
-                .topology()
-                .local_partitions()
-                .into_iter()
-                .filter(|p| !(skip_p0 && *p == 0))
-                .filter_map(|p| owner.engine.local_for_partition(p).cloned())
-                .collect();
-            let Some(first) = handles.first() else {
-                owner.install_into_raft_replicas(&Arc::new(events)).await;
-                return;
-            };
             let events = Arc::new(events);
-            let durable = {
-                let events = Arc::clone(&events);
-                // Owner's durable commit under its shared guard.
-                let _lifecycle = first.lifecycle_shared().await;
-                first
-                    .with(move |journal| {
-                        journal.install_deployment_durable_ref(&events, operation_reference)
-                    })
-                    .await
-            };
-            for handle in handles.iter().skip(1) {
-                let events = Arc::clone(&events);
-                // Each sibling install under its own shared guard.
-                let _lifecycle = handle.lifecycle_shared().await;
-                handle
-                    .with(move |journal| journal.install_deployment(&events))
-                    .await;
-            }
+            let durable = owner
+                .install_into_owned_partitions_durably(&events, operation_reference, skip_p0)
+                .await;
             // Under Raft (RF>1) also fan into any follower replica engine actors.
             owner.install_into_raft_replicas(&events).await;
-            durable.wait().await;
+            if let Some(durable) = durable {
+                durable.wait().await;
+            }
         });
         if let Err(e) = task.await
             && e.is_panic()
         {
             std::panic::resume_unwind(e.into_panic());
         }
+    }
+
+    /// Installs `events` into this node's owned partitions (partition 0
+    /// excluded when `skip_p0`): ONE durable copy on the first of them plus an
+    /// in-memory copy on the rest. The restart demux replays the durable copy
+    /// into every owned partition, so the definitions (and suspensions) survive
+    /// this node's independent restart. Returns the durable copy's commit for
+    /// the caller to await before acknowledging, or `None` when no owned
+    /// partition takes the install. The single canonical owned-partition
+    /// install for every node that does not journal the deployment itself on a
+    /// partition it owns: a broadcast receiver
+    /// ([`install_replicated_deployment`](Self::install_replicated_deployment))
+    /// and a partition-0 Raft leader that does not statically own partition 0
+    /// ([`replicate_deployment`](Self::replicate_deployment), #2241).
+    ///
+    /// Every install holds that engine's lifecycle lock SHARED (#1473); the
+    /// durable owner's guard is released BEFORE the sibling fan-out.
+    async fn install_into_owned_partitions_durably(
+        &self,
+        events: &Arc<Vec<Event>>,
+        operation_reference: Option<i64>,
+        skip_p0: bool,
+    ) -> Option<Commit> {
+        let handles: Vec<DeepthiHandle> = self
+            .engine
+            .topology()
+            .local_partitions()
+            .into_iter()
+            .filter(|p| !(skip_p0 && *p == 0))
+            .filter_map(|p| self.engine.local_for_partition(p).cloned())
+            .collect();
+        let first = handles.first()?;
+        let durable = {
+            let events = Arc::clone(events);
+            // Owner's durable commit under its shared guard.
+            let _lifecycle = first.lifecycle_shared().await;
+            first
+                .with(move |journal| {
+                    journal.install_deployment_durable_ref(&events, operation_reference)
+                })
+                .await
+        };
+        for handle in handles.iter().skip(1) {
+            let events = Arc::clone(events);
+            // Each sibling install under its own shared guard.
+            let _lifecycle = handle.lifecycle_shared().await;
+            handle
+                .with(move |journal| journal.install_deployment(&events))
+                .await;
+        }
+        Some(durable)
     }
 
     /// Forwards a deploy to the partition-0 owner over the Falcon protocol and
@@ -23639,20 +23685,33 @@ impl ServerImpl {
             // a healthy sibling's pending rows are its LIVE spilled payloads
             // (the only copy rehydration reads) and must survive the repair.
             let owned = self.engine.topology().local_partitions();
-            let recovery = seglog::recover_multi_scoped(
+            // Under Raft, partition 0 folds deployments only from its own log:
+            // neither the recovery broadcast nor the rebuild seed may install a
+            // sibling's deployment copy into it (#2241).
+            let log_deployed = log_deployed_partitions(
+                self.raft.get(0).is_some(),
+                self.raft_replicated(),
+                self.engine.topology().is_replica(0),
+            );
+            let recovery = seglog::recover_multi_scoped_log_deployed(
                 &dir,
                 &owned,
                 num_partitions,
                 varstore.as_deref(),
                 &[p],
+                &log_deployed,
             )?;
             let mut engines = recovery.engines;
             // Seed from the DURABLY recovered deployment owner (#1473).
-            let seed = owned
-                .first()
-                .and_then(|owner| engines.iter().find(|(pid, _)| pid == owner))
-                .map(|(_, e)| deployment_replication_events_from_state(e.state()))
-                .unwrap_or_default();
+            let seed = if log_deployed.contains(&p) {
+                Vec::new()
+            } else {
+                owned
+                    .first()
+                    .and_then(|owner| engines.iter().find(|(pid, _)| pid == owner))
+                    .map(|(_, e)| deployment_replication_events_from_state(e.state()))
+                    .unwrap_or_default()
+            };
             let engine = engines
                 .iter()
                 .position(|(pid, _)| *pid == p)
@@ -23978,11 +24037,25 @@ impl ServerImpl {
         if self.engine.is_single() {
             return;
         }
-        // Every local partition but the deployment partition (0), which applied
-        // the deployment itself. A node that does not own partition 0 (e.g. its
-        // Raft leader after a failover, #2224) installs into ALL of its owned
-        // partitions.
         let topology = self.engine.topology().clone();
+        // A node that does not statically own partition 0 (e.g. its Raft
+        // leader after a failover, #2224) journals the deployment only in its
+        // partition-0 REPLICA, never in an owned journal, and the broadcast
+        // skips the sender — so an in-memory install would be lost on this
+        // node's independent restart or rebuild. It takes the same durable
+        // owned-partition install a broadcast receiver does (#2241).
+        if !topology.is_local(0) {
+            if let Some(durable) = self
+                .install_into_owned_partitions_durably(events, None, true)
+                .await
+            {
+                durable.wait().await;
+            }
+            return;
+        }
+        // Every local partition but the deployment partition (0), which applied
+        // the deployment itself and journals it: the restart demux re-derives
+        // the sibling copies from it.
         for p in topology.local_partitions() {
             if p == 0 {
                 continue;
@@ -33370,11 +33443,12 @@ async fn main() {
                         .map(std::path::Path::to_path_buf)
                         .unwrap_or_else(|| std::path::PathBuf::from("."));
                     let owned: Vec<u64> = (0..partitions as u64).collect();
-                    let (shared, recovery) = SharedWriter::open_segmented(
+                    let (shared, recovery) = SharedWriter::open_segmented_log_deployed(
                         &dir,
                         &owned,
                         partitions as u64,
                         varstore.as_deref(),
+                        &log_deployed_partitions(false, raft_enabled(), topology.is_replica(0)),
                     )
                     .unwrap_or_else(|e| {
                         panic!(
@@ -33476,11 +33550,12 @@ async fn main() {
                         .parent()
                         .map(std::path::Path::to_path_buf)
                         .unwrap_or_else(|| std::path::PathBuf::from("."));
-                    let (shared, recovery) = SharedWriter::open_segmented(
+                    let (shared, recovery) = SharedWriter::open_segmented_log_deployed(
                         &dir,
                         &owned,
                         partitions as u64,
                         varstore.as_deref(),
+                        &log_deployed_partitions(false, raft_enabled(), topology.is_replica(0)),
                     )
                     .unwrap_or_else(|e| {
                         panic!(
@@ -40811,6 +40886,97 @@ mod clustered_startup_tests {
                 .cmp(&b.decision_evaluation_instance_key)
         });
         items
+    }
+
+    /// #2241: a partition-0 Raft leader that does NOT statically own partition
+    /// 0 (a failover leader) installs every deployment and definition
+    /// suspension into its owned partitions. The broadcast skips the sender
+    /// and its partition-0 replica journals nothing under an owned partition,
+    /// so the install must itself be durable: after the node's independent
+    /// restart (a cold durable recovery of only its own journal) every owned
+    /// partition still resolves the definition AND its suspension.
+    #[tokio::test]
+    async fn non_owning_partition0_leader_journals_deployments_and_suspensions() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-2241-failover-leader-durable-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Node 1 of 2: owns partitions 1 and 3, never partition 0.
+        let topology = cluster::Topology {
+            node_id: 1,
+            peers: vec!["http://n0".into(), "http://n1".into()],
+            num_partitions: 4,
+            replication_factor: 1,
+        };
+        let owned = topology.local_partitions();
+        assert!(!owned.contains(&0), "the node must not own partition 0");
+        let (writer, recovery) = SharedWriter::open_segmented(&dir, &owned, 4, None).unwrap();
+        let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+            recovery.engines.into_iter().collect();
+        let journals: Vec<Journal> = owned
+            .iter()
+            .map(|&p| {
+                let engine = engines
+                    .remove(&p)
+                    .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+                Journal::from_engine_shared(p, engine, true, &writer)
+            })
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+
+        // The events partition 0's replica folded from the Raft log: a deploy
+        // and then a suspension of the deployed version.
+        let mut p0 = Journal::in_memory_partition(0);
+        let proc = ProcessBuilder::new("failover-leader-2241")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("valid process");
+        let (deployed, _) = p0
+            .apply_command(Command::DeployResources(vec![proc]))
+            .expect("deploy on partition 0");
+        let pdk = deployed
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .expect("ProcessDeployed emitted");
+        let (suspended, _) = p0
+            .apply_command(Command::SetProcessDefinitionSuspension {
+                process_definition_key: pdk,
+                suspended: true,
+            })
+            .expect("suspend on partition 0");
+        assert!(!suspended.is_empty(), "the suspension changed state");
+
+        server.replicate_deployment(&Arc::new(deployed.to_vec())).await;
+        server
+            .replicate_deployment(&Arc::new(suspended.to_vec()))
+            .await;
+        drop(server);
+        drop(writer);
+
+        // Independent restart: recover the node's own journal only.
+        let recovery = seglog::recover_multi(&dir, &owned, 4, None).expect("recover");
+        assert_eq!(recovery.engines.len(), owned.len());
+        for (p, engine) in &recovery.engines {
+            assert!(
+                engine.state().process_by_key(pdk).is_some(),
+                "partition {p} lost the failover leader's deployment on restart"
+            );
+            assert!(
+                engine.state().suspended_process_definitions.contains(&pdk),
+                "partition {p} lost the failover leader's suspension on restart"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #1606: `DeleteDecisionInstanceRequest.operationReference` is threaded

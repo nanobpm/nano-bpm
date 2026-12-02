@@ -3204,19 +3204,54 @@ pub fn recover_multi_scoped(
     varstore: Option<&crate::varstore::VarStore>,
     discard_pending_for: &[u64],
 ) -> io::Result<MultiSegRecovery> {
-    let recovery =
-        recover_multi_scoped_unchecked(dir, owned, num_partitions, varstore, discard_pending_for)?;
+    recover_multi_scoped_log_deployed(
+        dir,
+        owned,
+        num_partitions,
+        varstore,
+        discard_pending_for,
+        &[],
+    )
+}
+
+/// [`recover_multi_scoped`] for a node where the partitions in
+/// `log_deployed` fold every deployment from their OWN replicated log (Raft
+/// partition 0, #2224/#2229): recovery never installs a deployment copy
+/// journaled under a sibling partition into them (#2241). Such a copy is a
+/// peer fan-in or failover-leader install that carries only the definitions,
+/// never the message-start subscriptions or timer-start arming; installing it
+/// into a partition-0 replica whose log lags would make the later logged
+/// deploy an idempotent no-op there, so the replica would serve the
+/// definition without its start triggers.
+pub fn recover_multi_scoped_log_deployed(
+    dir: &Path,
+    owned: &[u64],
+    num_partitions: usize,
+    varstore: Option<&crate::varstore::VarStore>,
+    discard_pending_for: &[u64],
+    log_deployed: &[u64],
+) -> io::Result<MultiSegRecovery> {
+    let recovery = recover_multi_scoped_unchecked(
+        dir,
+        owned,
+        num_partitions,
+        varstore,
+        discard_pending_for,
+        log_deployed,
+    )?;
     refuse_legacy_races_after_replay(recovery.engines.iter().map(|(_, e)| e))?;
     Ok(recovery)
 }
 
-/// [`recover_multi_scoped`] without the post-replay legacy-race refusal.
+/// [`recover_multi_scoped_log_deployed`] without the post-replay legacy-race
+/// refusal.
 fn recover_multi_scoped_unchecked(
     dir: &Path,
     owned: &[u64],
     num_partitions: usize,
     varstore: Option<&crate::varstore::VarStore>,
     discard_pending_for: &[u64],
+    log_deployed: &[u64],
 ) -> io::Result<MultiSegRecovery> {
     fs::create_dir_all(dir)?;
     let active_path = dir.join(ACTIVE_NAME);
@@ -3636,11 +3671,17 @@ fn recover_multi_scoped_unchecked(
             // Install partition-agnostic replicated deployments produced under
             // another partition (skips those this partition already replayed as
             // its own tagged events). Version-guarded so it is monotonic.
-            let broadcast_for_p: Vec<Event> = broadcast
-                .iter()
-                .filter(|(tag, _)| *tag != p)
-                .map(|(_, e)| e.clone())
-                .collect();
+            // A partition that folds deployments only from its own replicated
+            // log never takes a sibling's copy (#2241).
+            let broadcast_for_p: Vec<Event> = if log_deployed.contains(&p) {
+                Vec::new()
+            } else {
+                broadcast
+                    .iter()
+                    .filter(|(tag, _)| *tag != p)
+                    .map(|(_, e)| e.clone())
+                    .collect()
+            };
             if !broadcast_for_p.is_empty() {
                 engine.install_deployment_if_newer(&broadcast_for_p);
             }
