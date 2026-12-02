@@ -489,14 +489,80 @@ fn store_new_local_secret(project: &str, trigger_id: &str) -> Result<String, Tri
     }
     let text = serde_json::to_string_pretty(&Json::Object(all))
         .map_err(|e| TriggerError::Apply(format!("could not serialize secrets: {e}")))?;
-    std::fs::write(&path, format!("{text}\n"))
+    ensure_local_secrets_ignored(project)?;
+    write_private_file(&path, format!("{text}\n").as_bytes())
         .map_err(|e| TriggerError::Apply(format!("could not write {LOCAL_SECRETS_FILE}: {e}")))?;
+    Ok(secret)
+}
+
+/// Project-relative ignore file that keeps the secret store out of Git
+/// (issue #2299): a `.nano/` dir in an imported checkout is not otherwise
+/// ignored, so `git add .` would publish every generated bearer token.
+const LOCAL_SECRETS_GITIGNORE: &str = ".nano/.gitignore";
+const LOCAL_SECRETS_IGNORE_ENTRY: &str = "webhook-secrets.json";
+
+fn ensure_local_secrets_ignored(project: &str) -> Result<(), TriggerError> {
+    let path = projects::safe_project_path(project, LOCAL_SECRETS_GITIGNORE).ok_or_else(|| {
+        TriggerError::Manifest(format!(
+            "invalid project name, or {LOCAL_SECRETS_GITIGNORE} resolves outside the project"
+        ))
+    })?;
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(TriggerError::Apply(format!(
+                "could not read {LOCAL_SECRETS_GITIGNORE}: {e}"
+            )));
+        }
+    };
+    if existing
+        .lines()
+        .any(|l| l.trim() == LOCAL_SECRETS_IGNORE_ENTRY || l.trim() == "*")
+    {
+        return Ok(());
+    }
+    let mut text = existing;
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(LOCAL_SECRETS_IGNORE_ENTRY);
+    text.push('\n');
+    std::fs::write(&path, text)
+        .map_err(|e| TriggerError::Apply(format!("could not write {LOCAL_SECRETS_GITIGNORE}: {e}")))
+}
+
+/// Write `bytes` to `path` so no other user can ever read them: the data
+/// goes to a fresh `0600` temp file (mode set at creation, before any secret
+/// byte is written) which then atomically replaces `path` (issue #2299).
+fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
     }
-    Ok(secret)
+    let result = (|| {
+        let mut f = opts.open(&tmp)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Guard against a restrictive-but-wrong umask edge: enforce 0600
+            // before writing, and propagate failure.
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
 }
 
 /// Resolve the secret a trigger's `auth` names. `local` reads the generated
@@ -2855,6 +2921,36 @@ for (let i = 0; i < 100; i++) {
         assert!(check_enqueue_target(&name, "hook").is_ok());
         let overview = triggers_overview(&name).await.unwrap();
         assert_eq!(overview["triggers"][0]["webhookSecret"], json!(secret));
+        // Issue #2299: the store is git-ignored and owner-only.
+        let ignore = projects::safe_project_path(&name, LOCAL_SECRETS_GITIGNORE).unwrap();
+        let ignore = std::fs::read_to_string(ignore).unwrap();
+        assert!(ignore.lines().any(|l| l == LOCAL_SECRETS_IGNORE_ENTRY));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = local_secrets_path(&name).unwrap();
+            let mode = std::fs::metadata(path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // A second trigger does not duplicate the ignore entry.
+        add_trigger(
+            &name,
+            "hook2",
+            "webhook",
+            &Default::default(),
+            None,
+            &json!({ "start": "p" }),
+        )
+        .unwrap();
+        let ignore = projects::safe_project_path(&name, LOCAL_SECRETS_GITIGNORE).unwrap();
+        let ignore = std::fs::read_to_string(ignore).unwrap();
+        assert_eq!(
+            ignore
+                .lines()
+                .filter(|l| *l == LOCAL_SECRETS_IGNORE_ENTRY)
+                .count(),
+            1
+        );
     }
 
     #[test]

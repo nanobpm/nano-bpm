@@ -162,7 +162,7 @@ test("openDataSource denies ATTACH, DETACH, VACUUM INTO and load_extension", asy
     assertEquals((await ds.query("SELECT x FROM t")).length, 1);
   } finally {
     ds.close();
-    await remove(root, { recursive: true });
+    await remove(root);
   }
 });
 

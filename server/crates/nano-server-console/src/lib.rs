@@ -1244,7 +1244,7 @@ fn gateway_proxy_target_allowed(url: &reqwest::Url, allowlist: &str) -> bool {
     let loopback = bare.eq_ignore_ascii_case("localhost")
         || bare
             .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
+            .is_ok_and(|ip| ip.to_canonical().is_loopback());
     if loopback {
         return true;
     }
@@ -4827,7 +4827,9 @@ fn authority_is_loopback(authority: &str) -> bool {
 /// every endpoint that touches the operator's machine directly (filesystem
 /// browsing, the integrated terminal) so the policy can never drift.
 pub fn request_is_loopback(peer: &nano_server_net::PeerAddr, headers: &HeaderMap) -> bool {
-    if !peer.0.ip().is_loopback() {
+    // `to_canonical` folds IPv4-mapped peers (`::ffff:127.0.0.1`, as seen on a
+    // dual-stack `::` listener) to IPv4 so they are judged like `127.0.0.1`.
+    if !peer.0.ip().to_canonical().is_loopback() {
         return false;
     }
     // A request one of our own proxies forwarded (issue #2299) arrives from a
@@ -4889,6 +4891,13 @@ mod loopback_gate_tests {
             "127.0.0.1",
             Some("https://127.0.0.1:8443")
         ));
+    }
+
+    #[test]
+    fn ipv4_mapped_peers_are_judged_as_ipv4() {
+        // Dual-stack `::` listener: IPv4 localhost arrives IPv4-mapped.
+        assert!(req("::ffff:127.0.0.1", "127.0.0.1:8080", None));
+        assert!(!req("::ffff:203.0.113.7", "127.0.0.1:8080", None));
     }
 
     #[test]
