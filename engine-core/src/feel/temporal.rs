@@ -72,17 +72,20 @@ pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
-/// The largest epoch-day magnitude [`civil_from_days`] resolves; beyond it the
-/// year no longer fits `i32`, so the input saturates here (#2301).
-const MAX_EPOCH_DAY: i64 = i32::MAX as i64 * 365;
+/// The epoch-day range whose year fits `i32`: `i32::MIN-01-01` ..=
+/// `i32::MAX-12-31`, as computed by [`days_from_civil`]. [`civil_from_days`]
+/// saturates its input to this range, so every representable date round-trips
+/// and nothing beyond it overflows (#2301).
+const MIN_EPOCH_DAY: i64 = -784_353_015_833;
+const MAX_EPOCH_DAY: i64 = 784_351_576_776;
 
 /// Inverse of [`days_from_civil`].
 #[expect(
     clippy::arithmetic_side_effects,
-    reason = "z is clamped to ±MAX_EPOCH_DAY first, so every intermediate fits i64 (#2301)"
+    reason = "z is clamped to [MIN_EPOCH_DAY, MAX_EPOCH_DAY] first, so every intermediate fits i64 (#2301)"
 )]
 pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
-    let z = z.clamp(-MAX_EPOCH_DAY, MAX_EPOCH_DAY) + 719468;
+    let z = z.clamp(MIN_EPOCH_DAY, MAX_EPOCH_DAY) + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = z - era * 146097; // [0, 146096]
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
@@ -583,6 +586,28 @@ mod tests {
         let a = Date::parse("2024-01-01").unwrap();
         let b = Date::parse("2024-12-31").unwrap();
         assert_eq!(b.epoch_day() - a.epoch_day(), 365);
+    }
+
+    /// Every representable `i32` year round-trips through the epoch-day
+    /// conversions, including the extremes; out-of-range days saturate to them (#2301).
+    #[test]
+    fn civil_days_round_trip_at_year_extremes() {
+        for (y, m, d) in [
+            (i32::MAX, 12, 31),
+            (i32::MAX, 1, 1),
+            (i32::MAX - 1, 6, 15),
+            (2_146_500_000, 3, 1),
+            (i32::MIN, 1, 1),
+            (i32::MIN, 12, 31),
+            (i32::MIN + 1, 2, 28),
+        ] {
+            assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
+        }
+        assert_eq!(civil_from_days(i64::MAX), (i32::MAX, 12, 31));
+        assert_eq!(civil_from_days(i64::MIN), (i32::MIN, 1, 1));
+        // The saturation bounds are derived from, not drifted from, days_from_civil.
+        assert_eq!(MAX_EPOCH_DAY, days_from_civil(i32::MAX, 12, 31));
+        assert_eq!(MIN_EPOCH_DAY, days_from_civil(i32::MIN, 1, 1));
     }
 
     #[test]
