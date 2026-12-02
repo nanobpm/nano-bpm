@@ -32223,9 +32223,10 @@ struct RaftProgressRow {
 }
 
 /// Upper bound on the `/metrics` scrape's round-trip to the openraft core for
-/// the leader's committed index (#2296 review).
-const RAFT_PROGRESS_COMMITTED_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_millis(250);
+/// the leader's committed index (#2296 review). This is ONE deadline shared by
+/// every locally led partition, not a per-partition budget: N wedged cores must
+/// not add N timeouts and overrun the console's 1.5 s peer-scrape timeout.
+const RAFT_PROGRESS_COMMITTED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// Collects [`RaftProgressRow`]s for every Raft partition replica hosted on
 /// this node. The Raft registry is the single source of truth: a group
@@ -32239,6 +32240,7 @@ const RAFT_PROGRESS_COMMITTED_TIMEOUT: std::time::Duration =
 /// match-majority can name a discardable suffix (#2296 review).
 async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
     let mut rows = Vec::new();
+    let deadline = tokio::time::Instant::now() + RAFT_PROGRESS_COMMITTED_TIMEOUT;
     for p in 0..server.engine.topology().num_partitions {
         let Some(part) = server.raft_registry().get(p) else {
             continue;
@@ -32252,13 +32254,15 @@ async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
                 m.current_leader == Some(m.id),
             )
         };
-        let committed = if is_leader {
-            // Bounded: a saturated or wedged Raft core (the stalled-replica
-            // case these gauges expose) must never block the whole scrape.
-            // On timeout or Fatal we emit no `committed` row.
-            tokio::time::timeout(
-                RAFT_PROGRESS_COMMITTED_TIMEOUT,
-                part.raft.with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0)),
+        let committed = if is_leader && tokio::time::Instant::now() < deadline {
+            // Bounded by the scrape-wide deadline: a saturated or wedged Raft
+            // core (the stalled-replica case these gauges expose) must never
+            // block the whole scrape. On timeout, an expired deadline or Fatal
+            // we emit no `committed` row; applied/log rows are always kept.
+            tokio::time::timeout_at(
+                deadline,
+                part.raft
+                    .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0)),
             )
             .await
             .ok()
