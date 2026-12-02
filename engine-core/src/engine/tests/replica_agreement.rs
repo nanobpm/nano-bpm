@@ -460,34 +460,167 @@ fn exclusive_routing_does_not_evaluate_conditions_past_the_first_match() {
     );
 }
 
-/// #2284: the deployment watermark is monotonic over deploys, so a replica
-/// that lacks a definition the leader holds has a strictly lower watermark,
-/// and a `CreateInstance` against an unknown definition is one of the
-/// commands the leader stamps with it.
-#[test]
-fn definition_watermark_tracks_deploys_and_detects_a_lagging_replica() {
-    let def = crate::bpmn::parse_bpmn(XML).unwrap().remove(0);
-    let mut leader = Engine::new();
-    let lagging = Engine::new();
-    assert_eq!(leader.state().process_definition_watermark(), 0);
-    leader
-        .apply_command_at(Command::DeployProcess(def.clone()), T0)
+/// #2284 helpers: a definition of process `id`, deployed on `engine`, whose
+/// deployment events are returned so a test can install them on another
+/// replica (the out-of-log fan-in).
+fn deploy_version(engine: &mut Engine, id: &str, job_type: &str) -> (Vec<Event>, Key) {
+    let xml = XML
+        .replace("id=\"p\"", &format!("id=\"{id}\""))
+        .replace("type=\"b\"", &format!("type=\"{job_type}\""));
+    let def = crate::bpmn::parse_bpmn(&xml).unwrap().remove(0);
+    let events = engine
+        .apply_command_at(Command::DeployProcess(def), T0)
         .unwrap();
-    let first = leader.state().process_definition_watermark();
-    assert!(first > 0);
-    let changed = crate::bpmn::parse_bpmn(&XML.replace("type=\"b\"", "type=\"b2\""))
-        .unwrap()
-        .remove(0);
-    leader
-        .apply_command_at(Command::DeployProcess(changed), T0)
-        .unwrap();
-    let second = leader.state().process_definition_watermark();
-    assert!(second > first, "watermark must advance on a new version");
-    assert!(lagging.state().process_definition_watermark() < second);
+    let key = engine.state().processes.get(id).unwrap().key;
+    (events, key)
+}
 
-    let create = Command::create_instance("p");
-    assert!(Engine::command_resolves_deployed_definition(&create));
-    assert!(!Engine::command_resolves_deployed_definition(
-        &Command::cancel_instance(1)
+fn pinned_create_key(command: &Command) -> Option<Key> {
+    match command {
+        Command::CreateInstance {
+            process_definition_key,
+            ..
+        } => *process_definition_key,
+        _ => None,
+    }
+}
+
+/// #2284 (deployment-history gap): a follower that missed deployment A but
+/// received the later deployment B holds a definition with a key at least as
+/// high as any the leader holds, yet still lacks A. The leader pins A's exact
+/// key, so the follower sees the pin is missing instead of comparing maxima.
+#[test]
+fn pinning_detects_a_gap_in_deployment_history() {
+    let mut leader = Engine::new();
+    let mut follower = Engine::new();
+    let (_a_events, a_key) = deploy_version(&mut leader, "a", "b");
+    let (b_events, b_key) = deploy_version(&mut leader, "b", "b");
+    follower.install_deployment(&b_events);
+    assert!(b_key > a_key);
+
+    let mut create = Command::create_instance("a");
+    let pins = leader.pin_deployed_definitions(&mut create).unwrap();
+    assert_eq!(pins, vec![a_key]);
+    assert_eq!(pinned_create_key(&create), Some(a_key));
+    assert!(follower.state().process_by_key(a_key).is_none());
+    assert!(follower.state().process_by_key(b_key).is_some());
+}
+
+/// #2284 (unpinned create): a follower holding v1 but missing v2 would create
+/// an unpinned instance of v1 while the leader creates v2. Pinning rewrites
+/// the create to the leader's resolved v2 key, so the follower cannot silently
+/// pick v1, and the pinned create on the leader still yields v2.
+#[test]
+fn pinning_rewrites_an_unpinned_create_to_the_leaders_version() {
+    let mut leader = Engine::new();
+    let mut follower = Engine::new();
+    let (v1_events, v1) = deploy_version(&mut leader, "p", "b");
+    follower.install_deployment(&v1_events);
+    let (_v2_events, v2) = deploy_version(&mut leader, "p", "b2");
+    assert_ne!(v1, v2);
+
+    let mut create = Command::create_instance("p");
+    assert!(Engine::requires_pinned_definition(&create));
+    assert_eq!(leader.pin_deployed_definitions(&mut create), Some(vec![v2]));
+    assert_eq!(pinned_create_key(&create), Some(v2));
+    assert!(follower.state().process_by_key(v2).is_none());
+    let instance = leader.apply_command_at(create, T0).unwrap();
+    assert!(instance.iter().any(|e| matches!(
+        e,
+        Event::ProcessInstanceCreated { process_definition_key, .. } if *process_definition_key == v2
+    )));
+}
+
+/// #2284 (race between stamping and apply): a deployment that reaches the
+/// leader after the create was pinned does not change what the create runs.
+/// A create the leader could not resolve pins nothing, and every replica
+/// records the same command-derived rejection, even if the leader holds the
+/// definition by the time the entry applies.
+#[test]
+fn pinning_is_immune_to_a_deployment_between_stamping_and_apply() {
+    let mut leader = Engine::new();
+    let (_e, v1) = deploy_version(&mut leader, "p", "b");
+    let mut create = Command::create_instance("p");
+    assert_eq!(leader.pin_deployed_definitions(&mut create), Some(vec![v1]));
+    let (_e2, v2) = deploy_version(&mut leader, "p", "b2");
+    assert_ne!(v1, v2);
+    let events = leader.apply_command_at(create, T0).unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ProcessInstanceCreated { process_definition_key, .. } if *process_definition_key == v1
+    )));
+
+    let mut unresolved = Command::create_instance("late");
+    assert_eq!(
+        leader.pin_deployed_definitions(&mut unresolved),
+        Some(Vec::new())
+    );
+    assert_eq!(pinned_create_key(&unresolved), None);
+    deploy_version(&mut leader, "late", "b");
+    assert!(matches!(
+        Engine::unresolved_definition_error(&unresolved),
+        EngineError::ProcessNotFound { ref process_id } if process_id == "late"
     ));
+}
+
+/// #2284 (migration target): `MigrateInstance` pins its target definition,
+/// so a follower missing the target fails closed rather than recording
+/// `TargetProcessDefinitionNotFound`; an unresolved target derives exactly
+/// that rejection. Commands that resolve no definition pin nothing.
+#[test]
+fn pinning_covers_migration_targets_and_skips_unrelated_commands() {
+    let mut leader = Engine::new();
+    let (_e, target) = deploy_version(&mut leader, "p", "b");
+    let mut migrate = Command::MigrateInstance {
+        instance_key: 1,
+        target_process_definition_key: target,
+        mapping_instructions: Vec::new(),
+    };
+    assert_eq!(
+        leader.pin_deployed_definitions(&mut migrate),
+        Some(vec![target])
+    );
+    let mut missing = Command::MigrateInstance {
+        instance_key: 1,
+        target_process_definition_key: target + 1_000,
+        mapping_instructions: Vec::new(),
+    };
+    assert_eq!(
+        leader.pin_deployed_definitions(&mut missing),
+        Some(Vec::new())
+    );
+    assert!(matches!(
+        Engine::unresolved_definition_error(&missing),
+        EngineError::TargetProcessDefinitionNotFound { process_definition_key }
+            if process_definition_key == target + 1_000
+    ));
+    let mut cancel = Command::cancel_instance(1);
+    assert_eq!(leader.pin_deployed_definitions(&mut cancel), None);
+    assert!(!Engine::requires_pinned_definition(&cancel));
+    // The classifier is exactly "pinning returns Some" over every
+    // definition-resolving shape and a non-resolving one.
+    let mut samples = vec![
+        Command::create_instance("p"),
+        Command::EvaluateConditionalStartEvents {
+            variables: BTreeMap::new(),
+            process_definition_key: None,
+        },
+        Command::EvaluateConditionalStartEvents {
+            variables: BTreeMap::new(),
+            process_definition_key: Some(target),
+        },
+        Command::SetProcessDefinitionSuspension {
+            process_definition_key: target,
+            suspended: true,
+        },
+        Command::cancel_instance(1),
+    ];
+    for command in &mut samples {
+        let classified = Engine::resolves_deployed_definition(command);
+        assert_eq!(
+            classified,
+            leader.pin_deployed_definitions(command).is_some(),
+            "{command:?}"
+        );
+    }
 }

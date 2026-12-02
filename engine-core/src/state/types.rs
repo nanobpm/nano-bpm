@@ -4679,20 +4679,30 @@ impl State {
         self.processes.values().find(|d| d.key == key)
     }
 
-    /// The highest process-definition key this engine holds (`0` = none): a
-    /// monotonic deployment watermark (#2284). Definition keys are minted in
-    /// increasing order by the deployment partition and definitions are never
-    /// removed, so an engine whose watermark is below another's is missing at
-    /// least one definition the other holds. Checks the version-retention map
-    /// first, then the latest-by-id index (pre-retention snapshots, where
-    /// `process_versions` is empty).
-    pub fn process_definition_watermark(&self) -> Key {
-        let retained = self
-            .process_versions
-            .last_key_value()
-            .map_or(0, |(key, _)| *key);
-        let latest = self.processes.values().map(|d| d.key).max().unwrap_or(0);
-        retained.max(latest)
+    /// The definition a `CreateInstance` resolves to (Zeebe parity), the
+    /// single resolution shared by command application and the Raft leader's
+    /// proposal-time pinning (#2284):
+    ///   * an explicit non-zero definition key selects that exact version;
+    ///   * else an explicit positive version number selects that version of
+    ///     `process_id`;
+    ///   * else the highest non-suspended version of `process_id` (#2177),
+    ///     falling back to the latest so the caller reports the suspension.
+    pub fn resolve_creation_target(
+        &self,
+        process_id: &str,
+        process_definition_key: Option<Key>,
+        version: Option<i32>,
+    ) -> Option<&DeployedProcess> {
+        match (
+            process_definition_key.filter(|k| *k != 0),
+            version.filter(|v| *v > 0),
+        ) {
+            (Some(key), _) => self.process_by_key(key),
+            (None, Some(v)) => self.process_version(process_id, v),
+            (None, None) => self
+                .latest_active_process(process_id)
+                .or_else(|| self.processes.get(process_id)),
+        }
     }
 
     /// The current suspension revision of a definition version (`0` = none).
