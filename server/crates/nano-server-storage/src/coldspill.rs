@@ -400,17 +400,26 @@ impl ColdIndex {
             }
             // Resource deletion (#1954) is gated on the definition's live
             // instances; a cold-spilled instance is live but not resident, so
-            // page every one of them in, or a replica holding them cold would
-            // accept a deletion a replica holding them resident rejects.
-            // Legacy instances (pinned to no definition, indexed under `0`)
-            // may run any version of their process id, so they are paged in
-            // too and the resident gate counts them fail-closed.
+            // a replica holding them cold must still reject a deletion a
+            // replica holding them resident rejects. One live instance is
+            // enough to reject, so page in a single WITNESS — the lowest-keyed
+            // cold instance of the definition, else the lowest-keyed legacy
+            // one (pinned to no definition, indexed under `0`, which may run
+            // any version and is counted fail-closed by the resident gate).
+            // Paging in every instance would load an unbounded set into
+            // memory just to reject the command. If the witness row is
+            // missing or unreadable the deletion fails closed (retryable) and
+            // the next attempt picks the next witness.
             Command::DeleteResource {
                 resource_key,
                 distributed: None,
             } => {
-                targets.extend(self.instances_of_definition(*resource_key));
-                targets.extend(self.instances_of_definition(0));
+                let witness = self
+                    .by_definition
+                    .get(resource_key)
+                    .and_then(|set| set.iter().next())
+                    .or_else(|| self.by_definition.get(&0).and_then(|set| set.iter().next()));
+                targets.extend(witness.copied());
             }
             _ => {}
         }
@@ -1122,8 +1131,8 @@ mod tests {
     }
 
     /// #1954 review: `DeleteResource` is gated on the definition's live
-    /// instances, so it must page in every cold instance of that definition —
-    /// and only those — or replicas with different spill residency decide the
+    /// instances, so it must page in a cold instance of that definition —
+    /// one bounded witness, never the whole set — or replicas with different spill residency decide the
     /// same deletion differently.
     #[test]
     fn routes_resource_deletion_to_cold_instances_of_the_definition() {
@@ -1137,7 +1146,8 @@ mod tests {
             resource_key,
             distributed: None,
         };
-        assert_eq!(idx.command_targets(&delete(50)), vec![800, 810]);
+        // One witness suffices to reject: never page the whole set in.
+        assert_eq!(idx.command_targets(&delete(50)), vec![800]);
         assert_eq!(idx.command_targets(&delete(60)), vec![820]);
         assert!(idx.command_targets(&delete(70)).is_empty());
 
@@ -1147,11 +1157,12 @@ mod tests {
         assert!(idx.command_targets(&delete(50)).is_empty());
 
         // A legacy (pre-pinning, definition key 0) cold instance may run any
-        // version, so every definition deletion pages it in (fail closed).
+        // version, so a deletion with no pinned witness pages it in (fail
+        // closed); a pinned witness alone already rejects.
         let mut legacy = snapshot_with_job(830, 831, "work");
         legacy.instance.process_definition_key = 0;
         idx.insert(&legacy);
-        assert_eq!(idx.command_targets(&delete(60)), vec![820, 830]);
+        assert_eq!(idx.command_targets(&delete(60)), vec![820]);
         assert_eq!(idx.command_targets(&delete(70)), vec![830]);
     }
 }
