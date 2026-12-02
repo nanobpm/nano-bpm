@@ -41,6 +41,27 @@ pub struct DirArchive {
     max_segment_bytes: u64,
     /// `(day, seq)` of the segment currently being appended to.
     current: Option<(String, u32)>,
+    /// A failed append whose rollback also failed left an uncertain tail in
+    /// the manifest: repair it before any later append may be acknowledged.
+    manifest_tainted: bool,
+    io: IoHooks,
+}
+
+/// The two file operations an append can fail in, swappable so tests can
+/// inject a failed write *and* a failed rollback.
+#[derive(Clone, Copy)]
+struct IoHooks {
+    write: fn(&mut File, &[u8]) -> io::Result<()>,
+    truncate: fn(&File, u64) -> io::Result<()>,
+}
+
+impl Default for IoHooks {
+    fn default() -> Self {
+        Self {
+            write: write_and_sync,
+            truncate: truncate_and_sync,
+        }
+    }
 }
 
 impl DirArchive {
@@ -48,13 +69,15 @@ impl DirArchive {
     /// shard. Fails if the directory cannot be created, so a misconfigured
     /// target is caught at startup, not at the first eviction.
     pub fn open(dir: &Path, partition: u64, max_segment_bytes: u64) -> io::Result<Self> {
-        std::fs::create_dir_all(dir)?;
+        create_dir_all_synced(dir)?;
         repair_manifest_tail(&dir.join(format!("manifest-p{partition}.ndjson")))?;
         Ok(Self {
             dir: dir.to_path_buf(),
             partition,
             max_segment_bytes: max_segment_bytes.max(1),
             current: None,
+            manifest_tainted: false,
+            io: IoHooks::default(),
         })
     }
 
@@ -128,6 +151,12 @@ impl DirArchive {
         if lines.is_empty() {
             return Ok(());
         }
+        if self.manifest_tainted {
+            // Fail closed until the torn manifest tail is repaired: a later
+            // line appended behind it would not parse.
+            repair_manifest_tail(&self.manifest_path())?;
+            self.manifest_tainted = false;
+        }
         let path = self.segment_for(now_ms);
         let created = !path.exists();
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
@@ -142,7 +171,15 @@ impl DirArchive {
         }
         let member = gz.finish()?;
         let mut file = OpenOptions::new().create(true).append(true).open(&path)?;
-        append_or_rollback(&mut file, &member, write_and_sync)?;
+        let mut uncertain = false;
+        let res = append_or_rollback(&mut file, &member, self.io, &mut uncertain);
+        if uncertain {
+            // The torn member could not be truncated away: never append behind
+            // it (a gzip reader stops there). The next batch starts a fresh
+            // segment after the highest existing sequence.
+            self.current = None;
+        }
+        res?;
         if created {
             sync_dir(&self.dir)?;
         }
@@ -164,7 +201,17 @@ impl DirArchive {
             .create(true)
             .append(true)
             .open(&manifest)?;
-        append_or_rollback(&mut mf, format!("{entry}\n").as_bytes(), write_and_sync)?;
+        let mut uncertain = false;
+        let res = append_or_rollback(
+            &mut mf,
+            format!("{entry}\n").as_bytes(),
+            self.io,
+            &mut uncertain,
+        );
+        if uncertain {
+            self.manifest_tainted = true;
+        }
+        res?;
         if manifest_created {
             sync_dir(&self.dir)?;
         }
@@ -189,6 +236,37 @@ fn repair_manifest_tail(path: &Path) -> io::Result<()> {
     file.sync_all()
 }
 
+/// `create_dir_all` that also fsyncs the parent of every directory it
+/// created, so a power loss cannot drop the new directory entries (and with
+/// them the acknowledged archive files beneath) after eviction committed.
+fn create_dir_all_synced(dir: &Path) -> io::Result<()> {
+    let mut missing = Vec::new();
+    let mut cur = Some(dir);
+    while let Some(d) = cur {
+        if d.as_os_str().is_empty() || d.exists() {
+            break;
+        }
+        missing.push(d.to_path_buf());
+        cur = d.parent();
+    }
+    std::fs::create_dir_all(dir)?;
+    for d in missing.iter().rev() {
+        match d.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => sync_dir(parent)?,
+            _ => sync_dir(Path::new("."))?,
+        }
+    }
+    if !missing.is_empty() {
+        sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+fn truncate_and_sync(file: &File, len: u64) -> io::Result<()> {
+    file.set_len(len)?;
+    file.sync_all()
+}
+
 fn write_and_sync(file: &mut File, bytes: &[u8]) -> io::Result<()> {
     file.write_all(bytes)?;
     file.sync_all()
@@ -198,18 +276,20 @@ fn write_and_sync(file: &mut File, bytes: &[u8]) -> io::Result<()> {
 /// its prior length (best effort) so a partial write (ENOSPC, EIO, a dropped
 /// mount) never leaves a torn gzip member or manifest line in front of every
 /// later, successful append. Callers retry the same batch, so the archive
-/// stays decodable end to end.
+/// stays decodable end to end. If the rollback itself fails, `uncertain` is
+/// set: the file may carry a torn tail the caller must route around.
 fn append_or_rollback(
     file: &mut File,
     bytes: &[u8],
-    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+    io_hooks: IoHooks,
+    uncertain: &mut bool,
 ) -> io::Result<()> {
     let prev_len = file.metadata()?.len();
-    match write(file, bytes) {
+    match (io_hooks.write)(file, bytes) {
         Ok(()) => Ok(()),
         Err(e) => {
-            if file.set_len(prev_len).is_ok() {
-                let _ = file.sync_all();
+            if (io_hooks.truncate)(file, prev_len).is_err() {
+                *uncertain = true;
             }
             Err(e)
         }
@@ -361,11 +441,14 @@ mod tests {
         for path in [&seg, &manifest] {
             let mut f = OpenOptions::new().append(true).open(path).unwrap();
             let before = f.metadata().unwrap().len();
-            let err = append_or_rollback(&mut f, b"0123456789", |f, b| {
-                f.write_all(&b[..5])?;
-                Err(io::Error::other("ENOSPC"))
-            });
+            let mut uncertain = false;
+            let hooks = IoHooks {
+                write: torn_write,
+                ..IoHooks::default()
+            };
+            let err = append_or_rollback(&mut f, b"0123456789", hooks, &mut uncertain);
             assert!(err.is_err());
+            assert!(!uncertain);
             assert_eq!(f.metadata().unwrap().len(), before);
         }
         // The retry succeeds and the whole segment and manifest still decode.
@@ -379,6 +462,106 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(l).unwrap();
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn torn_write(f: &mut File, b: &[u8]) -> io::Result<()> {
+        f.write_all(&b[..b.len() / 2])?;
+        Err(io::Error::other("ENOSPC"))
+    }
+
+    fn failing_truncate(_: &File, _: u64) -> io::Result<()> {
+        Err(io::Error::other("EIO"))
+    }
+
+    fn assert_all_decodable(dir: &Path) -> Vec<u64> {
+        let mut keys = Vec::new();
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        names.sort();
+        for p in names {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            if name.starts_with("manifest") {
+                for l in std::fs::read_to_string(&p).unwrap().lines() {
+                    serde_json::from_str::<serde_json::Value>(l).unwrap();
+                }
+            }
+        }
+        let manifest = std::fs::read_to_string(dir.join("manifest-p0.ndjson")).unwrap();
+        for l in manifest.lines() {
+            let v: serde_json::Value = serde_json::from_str(l).unwrap();
+            let seg = dir.join(v["file"].as_str().unwrap());
+            // A torn tail left by a failed rollback may follow the
+            // acknowledged members; everything before it must decode.
+            let bytes = std::fs::read(&seg).unwrap();
+            let mut out = Vec::new();
+            let _ = flate2::read::MultiGzDecoder::new(&bytes[..]).read_to_end(&mut out);
+            for line in String::from_utf8(out).unwrap().lines() {
+                // Only the torn tail's half-decoded fragment may not parse.
+                if let Some(k) = instance_key_of(line) {
+                    keys.push(k);
+                }
+            }
+        }
+        keys.sort();
+        keys.dedup();
+        keys
+    }
+
+    #[test]
+    fn failed_segment_rollback_rotates_to_a_fresh_segment() {
+        let dir = tmp("seg-rollback");
+        let t = 1_795_262_400_000;
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
+        a.io = IoHooks {
+            write: torn_write,
+            truncate: failing_truncate,
+        };
+        assert!(a.append(&[r#"{"instanceKey":2}"#.to_string()], t).is_err());
+        a.io = IoHooks::default();
+        a.append(&[r#"{"instanceKey":2}"#.to_string()], t).unwrap();
+        assert!(dir.join("history-p0-20261121-0001.ndjson.gz").exists());
+        assert_eq!(assert_all_decodable(&dir), vec![1, 2]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn failed_manifest_rollback_is_repaired_before_the_next_ack() {
+        let dir = tmp("mf-rollback");
+        let t = 1_795_262_400_000;
+        let mut a = DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        a.append(&[r#"{"instanceKey":1}"#.to_string()], t).unwrap();
+        // The segment write succeeds, the manifest write tears and its
+        // rollback fails.
+        fn seg_ok_manifest_torn(f: &mut File, b: &[u8]) -> io::Result<()> {
+            if b.first() == Some(&b'{') {
+                torn_write(f, b)
+            } else {
+                write_and_sync(f, b)
+            }
+        }
+        a.io = IoHooks {
+            write: seg_ok_manifest_torn,
+            truncate: failing_truncate,
+        };
+        assert!(a.append(&[r#"{"instanceKey":2}"#.to_string()], t).is_err());
+        assert!(a.manifest_tainted);
+        a.io = IoHooks::default();
+        a.append(&[r#"{"instanceKey":2}"#.to_string()], t).unwrap();
+        assert!(!a.manifest_tainted);
+        assert_eq!(assert_all_decodable(&dir), vec![1, 2]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn open_creates_nested_archive_directories() {
+        let root = tmp("nested");
+        let dir = root.join("a").join("b").join("c");
+        DirArchive::open(&dir, 0, DEFAULT_SEGMENT_BYTES).unwrap();
+        assert!(dir.is_dir());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]
