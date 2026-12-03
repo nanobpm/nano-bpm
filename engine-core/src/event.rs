@@ -456,6 +456,22 @@ pub enum Event {
     /// its parent edges across the live store and the archive.
     ProcessInstanceHistoryDeleted { instance_key: Key },
 
+    /// A deployed resource was deleted via the `DeleteResource` management API
+    /// (#1954, Camunda 8.8 `POST /resources/{resourceKey}/deletion`).
+    /// `resource_key` is the process-definition, decision-requirements, form or
+    /// generic-resource key; `kind` says which. A deployment-class record
+    /// ([`Event::is_deployment`]): journaled on the deployment partition and
+    /// distributed to every partition and peer exactly like the deploy it
+    /// undoes. Apply removes the version (a DRG with every decision it
+    /// contains), re-points the latest-by-id index at the highest remaining
+    /// version, retracts the version's start subscriptions and timers, and
+    /// records a tombstone so an out-of-order or re-seeded copy of the deploy
+    /// can never resurrect it. Additive, replay-safe new variant.
+    ResourceDeleted {
+        resource_key: Key,
+        kind: crate::engine::resource_deletion::DeletedResourceKind,
+    },
+
     /// A cluster variable was created (#1657; Zeebe `ClusterVariableIntent.CREATED`)
     /// — or, for a distributed fan-out copy, upserted (an existing variable keeps
     /// its id). `tenant_id` `None` is the global scope. Partition-agnostic
@@ -2490,6 +2506,15 @@ pub enum Event {
         /// no dedup (the legacy path).
         #[cfg_attr(feature = "serde", serde(default))]
         delivery_key: Key,
+        /// The process definition whose start event fired (#1954) — the timer
+        /// start's definition or the message start's pinned one. The target
+        /// rechecks its deletion tombstone at delivery so a start of a version
+        /// deleted in flight never runs a surviving older version. `0` on a
+        /// pre-#1954 record: no deletion recheck beyond `message_start`. A zero is omitted on
+        /// the wire so a re-serialized legacy frame keeps its historical
+        /// digest (r4781698748).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
+        source_definition_key: Key,
     },
 
     /// An engine-native AgentInstance was created (Camunda `AgentInstanceIntent.CREATED`,
@@ -2824,6 +2849,7 @@ impl Event {
             | Event::ClusterVariableDeleted { .. }
             | Event::StartInstanceDispatched { .. }
             | Event::ProcessDefinitionSuspensionChanged { .. }
+            | Event::ResourceDeleted { .. }
             | Event::MessageStartLockAcquired { .. }
             | Event::MessageStartDeferred { .. }
             | Event::MessageStartDeferredRemoved { .. }
@@ -2968,7 +2994,9 @@ impl Event {
     pub fn is_non_minting_deletion(&self) -> bool {
         matches!(
             self,
-            Event::ProcessInstanceHistoryDeleted { .. } | Event::DecisionInstanceDeleted { .. }
+            Event::ProcessInstanceHistoryDeleted { .. }
+                | Event::DecisionInstanceDeleted { .. }
+                | Event::ResourceDeleted { .. }
         )
     }
 
@@ -2987,7 +3015,22 @@ impl Event {
                 | Event::FormDeployed { .. }
                 | Event::GenericResourceDeployed { .. }
                 | Event::ProcessDefinitionSuspensionChanged { .. }
+                | Event::ResourceDeleted { .. }
         )
+    }
+
+    /// Whether a durable copy of this event journaled under a FOREIGN
+    /// partition's write tag must be re-installed into this node's other
+    /// owned partitions on recovery (the recovery broadcast set). Every
+    /// [`Event::is_deployment`] kind except [`Event::ResourceDeleted`]: a
+    /// deletion is ordered through EACH partition's own log (#1954, a
+    /// per-partition `DeleteResource` copy), so every partition already
+    /// replays its own deletion at its own log position. Broadcasting another
+    /// partition's copy would install it out of order — before the recipient's
+    /// own entry — so a lagging replica could reject an earlier committed
+    /// create or emit nothing for its own copy, diverging from its peers.
+    pub fn is_recovery_broadcast(&self) -> bool {
+        self.is_deployment() && !matches!(self, Event::ResourceDeleted { .. })
     }
 
     /// The partition that owns this event when a shared (untagged) journal is
@@ -3118,6 +3161,9 @@ impl Event {
                 process_definition_key,
                 ..
             } => m = m.max(*process_definition_key),
+            // Routes with the deploy it undoes (the deployment partition); a
+            // non-minting record, so it never advances the allocator.
+            Event::ResourceDeleted { resource_key, .. } => m = m.max(*resource_key),
             Event::DecisionRequirementsDeployed {
                 deployment_key,
                 decision_requirements_key,
