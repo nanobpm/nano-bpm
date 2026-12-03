@@ -89,7 +89,7 @@ pub use limits::{
 pub use memory::EngineSnapshot;
 pub use memory::SNAPSHOT_FORMAT_VERSION;
 use resolve::rearm_repetitions;
-pub use step_budget::MAX_ACTIVATIONS_PER_COMMAND;
+pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
 pub(crate) use timers_catch::{event_gateway_race_index, is_intermediate_catch};
 
 /// Whether the fixpoint loop should keep draining after a processed step, or pause
@@ -362,6 +362,11 @@ pub struct Engine {
     /// call tree (#2370), whose counter in `activations_this_run` it shares.
     /// Transient like the counts; reset by each `run_with`.
     budget_roots: BTreeMap<Key, Key>,
+    /// The budget semantics the next command is applied under (#2370):
+    /// [`BudgetScope::CallTree`] unless a replicated entry stamped by a
+    /// pre-#2370 leader says otherwise. Host-set per command from the Raft
+    /// entry, never persisted.
+    budget_scope: step_budget::BudgetScope,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.

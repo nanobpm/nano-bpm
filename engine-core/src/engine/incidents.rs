@@ -92,7 +92,10 @@ impl Engine {
     /// Charges one element activation of `instance_key` to the per-drain
     /// budget (#2301) through the pure [`super::step_budget::admit`] kernel.
     pub(super) fn charge_activation(&mut self, instance_key: Key) -> super::step_budget::Admission {
-        let root = self.budget_root(instance_key);
+        let root = match self.budget_scope {
+            super::step_budget::BudgetScope::CallTree => self.budget_root(instance_key),
+            super::step_budget::BudgetScope::Instance => instance_key,
+        };
         let used = self.activations_this_run.entry(root).or_insert(0);
         let (admission, next) = super::step_budget::admit(*used, self.activation_budget);
         *used = next;

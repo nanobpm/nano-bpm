@@ -157,6 +157,46 @@ pub struct ReplicatedCommand {
         skip_serializing_if = "is_legacy_entry_version"
     )]
     pub entry_version: u32,
+    /// The activation-budget semantics this entry is applied under (#2370),
+    /// stamped by the proposing leader and applied as written on every
+    /// replica: the upgrade boundary of the shared call-tree budget.
+    /// [`BUDGET_SEMANTICS_PER_INSTANCE`] (absent on the wire) is what every
+    /// pre-#2370 leader wrote, so a retained legacy entry re-applies with
+    /// per-instance budgets; this build's leader always stamps
+    /// [`BUDGET_SEMANTICS_CURRENT`]. A value this build does not know is
+    /// rejected at decode time (fail closed). No capability gate or latch.
+    #[serde(
+        default = "legacy_budget_semantics",
+        skip_serializing_if = "is_legacy_budget_semantics"
+    )]
+    pub budget_semantics: u32,
+}
+
+/// Budget semantics of a pre-#2370 entry: one activation budget per process
+/// instance per drain.
+pub const BUDGET_SEMANTICS_PER_INSTANCE: u32 = 1;
+/// #2370: one activation budget per call tree per drain.
+pub const BUDGET_SEMANTICS_CALL_TREE: u32 = 2;
+/// The budget semantics this build's leader stamps into every entry.
+pub const BUDGET_SEMANTICS_CURRENT: u32 = BUDGET_SEMANTICS_CALL_TREE;
+
+fn legacy_budget_semantics() -> u32 {
+    BUDGET_SEMANTICS_PER_INSTANCE
+}
+
+fn is_legacy_budget_semantics(version: &u32) -> bool {
+    *version == BUDGET_SEMANTICS_PER_INSTANCE
+}
+
+/// The engine budget scope a stamped `budget_semantics` selects (#2370), or
+/// `None` for a value this build does not know. The single mapping used both
+/// to validate a decoded entry and to apply it, so the two cannot drift.
+pub fn budget_scope_for(budget_semantics: u32) -> Option<nanobpmn_engine_core::BudgetScope> {
+    match budget_semantics {
+        BUDGET_SEMANTICS_PER_INSTANCE => Some(nanobpmn_engine_core::BudgetScope::Instance),
+        BUDGET_SEMANTICS_CALL_TREE => Some(nanobpmn_engine_core::BudgetScope::CallTree),
+        _ => None,
+    }
 }
 
 /// The legacy replicated entry format.
@@ -182,6 +222,9 @@ pub fn entry_version_for(command: &Command) -> u32 {
         ENTRY_VERSION_LEGACY
     }
 }
+
+/// Serialized size of `,"budget_semantics":2` (#2370).
+const BUDGET_SEMANTICS_FIELD_BYTES: u64 = 21;
 
 /// Serialized size of `,"entry_version":2` (#2284).
 const ENTRY_VERSION_FIELD_BYTES: u64 = 18;
@@ -232,7 +275,12 @@ impl ReplicatedCommand {
         } else {
             ENTRY_VERSION_FIELD_BYTES
         };
-        self.command.approx_bytes() + stamps + remote + gateway + ack_v2 + version
+        let budget = if is_legacy_budget_semantics(&self.budget_semantics) {
+            0
+        } else {
+            BUDGET_SEMANTICS_FIELD_BYTES
+        };
+        self.command.approx_bytes() + stamps + remote + gateway + ack_v2 + version + budget
     }
 
     /// Drops the envelope deadline stamps (#1856 review): emitted only while
@@ -312,6 +360,8 @@ struct ReplicatedCommandWire {
     message_correlation_ack_v2: bool,
     #[serde(default = "legacy_entry_version")]
     entry_version: u32,
+    #[serde(default = "legacy_budget_semantics")]
+    budget_semantics: u32,
 }
 
 /// A [`Command`] plus any legacy (pre-#1556) `operation_reference` that was
@@ -360,6 +410,13 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 command.kind()
             ));
         }
+        if budget_scope_for(wire.budget_semantics).is_none() {
+            return Err(format!(
+                "replicated entry budget semantics {} is not supported by this build \
+                 (supports {BUDGET_SEMANTICS_PER_INSTANCE}..={BUDGET_SEMANTICS_CALL_TREE})",
+                wire.budget_semantics
+            ));
+        }
         Ok(Self {
             command,
             now: wire.now,
@@ -369,6 +426,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             event_gateway_runtime: wire.event_gateway_runtime,
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
             entry_version: wire.entry_version,
+            budget_semantics: wire.budget_semantics,
         })
     }
 }
@@ -385,6 +443,7 @@ impl ReplicatedCommand {
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
             message_correlation_ack_v2: false,
+            budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
 }
@@ -2835,8 +2894,22 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 message_correlation_ack_v2,
                                 // Validated against the command at decode.
                                 entry_version: _,
+                                budget_semantics,
                             } in batch.items
                             {
+                                // #2370: the budget semantics the leader
+                                // stamped, applied as written. Validated at
+                                // decode; an unknown stamp that got here
+                                // anyway fails the entry closed rather than
+                                // run under guessed semantics.
+                                let Some(scope) = budget_scope_for(budget_semantics) else {
+                                    journal.abort_raft_entry();
+                                    return Err(std::io::Error::other(format!(
+                                        "unsupported budget semantics \
+                                         {budget_semantics} in committed batch"
+                                    )));
+                                };
+                                journal.set_budget_scope(scope);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -4312,6 +4385,7 @@ impl Batcher {
                 // Decided by the batcher at proposal time (#2004).
                 event_gateway_runtime: false,
                 message_correlation_ack_v2: false,
+                budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
         })
@@ -6396,6 +6470,45 @@ mod tests {
         }
     }
 
+    /// #2370: every entry this build proposes carries the call-tree budget
+    /// stamp; an entry without the field (every pre-#2370 leader's wire
+    /// shape) decodes as per-instance semantics, and an unknown stamp fails
+    /// closed instead of being applied under guessed semantics.
+    #[test]
+    fn budget_semantics_is_stamped_and_validated_on_decode() {
+        let current = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        assert_eq!(current.budget_semantics, BUDGET_SEMANTICS_CALL_TREE);
+        let json = serde_json::to_string(&current).unwrap();
+        assert!(json.contains(r#""budget_semantics":2"#), "{json}");
+        let decoded: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.budget_semantics, BUDGET_SEMANTICS_CALL_TREE);
+
+        let legacy: ReplicatedCommand =
+            serde_json::from_str(r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1}"#)
+                .unwrap();
+        assert_eq!(legacy.budget_semantics, BUDGET_SEMANTICS_PER_INSTANCE);
+        let mut legacy_bytes = legacy.clone();
+        legacy_bytes.budget_semantics = BUDGET_SEMANTICS_CALL_TREE;
+        assert!(legacy_bytes.approx_bytes() > legacy.approx_bytes());
+        assert_eq!(
+            budget_scope_for(legacy.budget_semantics),
+            Some(nanobpmn_engine_core::BudgetScope::Instance)
+        );
+        assert_eq!(
+            budget_scope_for(BUDGET_SEMANTICS_CURRENT),
+            Some(nanobpmn_engine_core::BudgetScope::CallTree)
+        );
+        for bad in [0, 3, u32::MAX] {
+            let line = format!(
+                r#"{{"command":{{"ResolveIncident":{{"incident_key":7}}}},"now":1,"budget_semantics":{bad}}}"#
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&line).is_err(),
+                "must fail closed: {line}"
+            );
+        }
+    }
+
     /// #1856 review: the batcher's size estimate counts the envelope deadline
     /// map, and each entry's estimate is an upper bound on its real
     /// serialized size, so a stamped batch cannot overshoot
@@ -6403,7 +6516,10 @@ mod tests {
     #[test]
     fn replicated_command_size_estimate_counts_terminal_deadlines() {
         let plain = ReplicatedCommand::new(Command::cancel_instance(42), 10);
-        assert_eq!(plain.approx_bytes(), plain.command.approx_bytes());
+        assert_eq!(
+            plain.approx_bytes(),
+            plain.command.approx_bytes() + BUDGET_SEMANTICS_FIELD_BYTES
+        );
         let mut stamped = plain.clone();
         for k in 0..1_000u64 {
             stamped
@@ -9710,6 +9826,135 @@ mod tests {
         };
         let mut sm = sm.clone();
         RaftStateMachine::apply(&mut sm, vec![entry]).await
+    }
+
+    /// `parent` calls `child`, which runs a chain of `len` pass-through
+    /// gateways: each instance fits a small budget the call tree exceeds.
+    fn budget_call_chain(len: usize) -> Vec<Command> {
+        let mut child = nanobpmn_engine_core::ProcessBuilder::new("chain-child").start_event("cs");
+        let mut prev = "cs".to_string();
+        for i in 0..len {
+            let id = format!("t{i}");
+            child = child.exclusive_gateway(&id).connect(&prev, &id);
+            prev = id;
+        }
+        let child = child.end_event("ce").connect(&prev, "ce").build().unwrap();
+        let parent = nanobpmn_engine_core::ProcessBuilder::new("chain-parent")
+            .start_event("ps")
+            .call_activity("call", "chain-child")
+            .end_event("pe")
+            .connect("ps", "call")
+            .connect("call", "pe")
+            .build()
+            .unwrap();
+        vec![
+            Command::DeployProcess(child),
+            Command::DeployProcess(parent),
+        ]
+    }
+
+    /// #2370 upgrade boundary, RF3 mixed log: the shared call-tree budget is
+    /// stamped into each Raft entry and every replica applies it as written.
+    /// Three replicas apply the same log, in which the first create is the
+    /// exact wire bytes a previous-release (pre-#2370) leader writes (no
+    /// `budget_semantics` field) and the second is this build's stamped entry.
+    /// Every replica records identical events and keys for both, and the two
+    /// entries really differ in behaviour (the legacy one completes under
+    /// per-instance budgets, the stamped one parks the call tree), so the stamp
+    /// alone decides the semantics, never the applying replica's build.
+    #[tokio::test]
+    async fn budget_semantics_stamp_yields_identical_events_on_every_replica() {
+        const BUDGET: u32 = 12;
+        let legacy_create: ReplicatedCommand = serde_json::from_str(
+            &serde_json::to_string(&ReplicatedCommand::new(
+                Command::create_instance("chain-parent"),
+                3,
+            ))
+            .unwrap()
+            .replace(r#","budget_semantics":2"#, ""),
+        )
+        .unwrap();
+        assert_eq!(
+            legacy_create.budget_semantics,
+            BUDGET_SEMANTICS_PER_INSTANCE
+        );
+        let mut replicas = Vec::new();
+        for _ in 0..3 {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            engine
+                .with(|j| j.set_activation_budget_for_test(BUDGET))
+                .await;
+            let sm: Arc<PartitionStateMachine> =
+                Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
+            let mut out = Vec::new();
+            let deploys = budget_call_chain(8)
+                .into_iter()
+                .map(|c| ReplicatedCommand::new(c, 1))
+                .collect();
+            for (index, entry) in [
+                deploys,
+                vec![legacy_create.clone()],
+                vec![ReplicatedCommand::new(
+                    Command::create_instance("chain-parent"),
+                    4,
+                )],
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let applied = apply_entry(&sm, index as u64 + 1, entry)
+                    .await
+                    .expect("apply");
+                let events: Vec<Vec<Event>> = applied
+                    .into_iter()
+                    .flat_map(|r| r.items.into_iter().map(|i| i.events))
+                    .collect();
+                out.push(events);
+            }
+            // The legacy stamp never leaks past its entry.
+            assert_eq!(
+                engine.with(|j| j.engine().budget_scope()).await,
+                nanobpmn_engine_core::BudgetScope::CallTree
+            );
+            replicas.push(out);
+        }
+        assert!(
+            replicas.windows(2).all(|w| w[0] == w[1]),
+            "identical events and keys on every replica"
+        );
+        let incident = |events: &Vec<Vec<Event>>| {
+            events
+                .iter()
+                .flatten()
+                .any(|e| matches!(e, Event::IncidentRaised { .. }))
+        };
+        assert!(
+            !incident(&replicas[0][1]),
+            "the legacy entry applies per-instance budgets"
+        );
+        assert!(
+            incident(&replicas[0][2]),
+            "the stamped entry shares the call-tree budget"
+        );
+    }
+
+    /// #2370: an entry carrying a budget stamp this build does not know (one
+    /// built in memory, bypassing the decode check) fails closed at apply and
+    /// journals nothing, instead of running under guessed semantics.
+    #[tokio::test]
+    async fn unknown_budget_semantics_fails_the_entry_closed() {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let sm: Arc<PartitionStateMachine> =
+            Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
+        let mut item = ReplicatedCommand::new(deploy_command(), 1);
+        item.budget_semantics = BUDGET_SEMANTICS_CURRENT + 1;
+        assert!(apply_entry(&sm, 1, vec![item]).await.is_err());
+        assert!(
+            engine
+                .with(|j| j.engine().state().processes.is_empty())
+                .await,
+            "the failed entry journals nothing"
+        );
     }
 
     /// Boots a single-partition state machine over a fresh engine backed by a

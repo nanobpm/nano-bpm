@@ -533,3 +533,77 @@ fn branching_recursive_call_graph_shares_one_budget() {
         .count();
     assert!(activations <= BUDGET as usize + 1, "{activations}");
 }
+
+/// `parent` calls `child` once; `child` runs a chain of `len` pass-through
+/// tasks. Each instance stays within a budget the call tree as a whole spends.
+fn call_chain(len: usize) -> (ProcessDefinition, ProcessDefinition) {
+    let mut child = ProcessBuilder::new("chain-child").start_event("cs");
+    let mut prev = "cs".to_string();
+    for i in 0..len {
+        let id = format!("t{i}");
+        child = child.exclusive_gateway(&id).connect(&prev, &id);
+        prev = id;
+    }
+    let child = child.end_event("ce").connect(&prev, "ce").build().unwrap();
+    let parent = ProcessBuilder::new("chain-parent")
+        .start_event("ps")
+        .call_activity("call", "chain-child")
+        .end_event("pe")
+        .connect("ps", "call")
+        .connect("call", "pe")
+        .build()
+        .unwrap();
+    (parent, child)
+}
+
+/// #2370 upgrade boundary: the budget semantics a command runs under are the
+/// ones stamped into its replicated entry, never the replica's build default.
+/// A log written partly by a pre-#2370 leader (stamped `Instance`) and partly
+/// by a #2370 leader (stamped `CallTree`) is applied by three replicas whose
+/// own defaults differ (a pre-#2370 member applies everything per instance);
+/// each applies every entry under its stamp, so all three record identical
+/// events and keys. The two stamps really produce different events for the
+/// same command, so the stamp is load-bearing.
+#[test]
+fn every_replica_applies_the_stamped_budget_scope() {
+    const BUDGET: u32 = 12;
+    let (parent, child) = call_chain(8);
+    let log: Vec<(BudgetScope, Command)> = vec![
+        (BudgetScope::Instance, Command::DeployProcess(child)),
+        (BudgetScope::Instance, Command::DeployProcess(parent)),
+        (
+            BudgetScope::Instance,
+            Command::create_instance_with("chain-parent", vars(&[])),
+        ),
+        (
+            BudgetScope::CallTree,
+            Command::create_instance_with("chain-parent", vars(&[])),
+        ),
+    ];
+    let replica = |default: BudgetScope| {
+        let mut engine = Engine::new();
+        engine.set_activation_budget_for_test(BUDGET);
+        engine.set_budget_scope(default);
+        let mut out = Vec::new();
+        for (scope, command) in &log {
+            engine.set_budget_scope(*scope);
+            out.push(engine.apply_command(command.clone()).unwrap());
+        }
+        out
+    };
+    let previous_release = replica(BudgetScope::Instance);
+    let head_a = replica(BudgetScope::CallTree);
+    let head_b = replica(BudgetScope::CallTree);
+    assert_eq!(previous_release, head_a);
+    assert_eq!(head_a, head_b);
+
+    let incident = |events: &Vec<Event>| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::IncidentRaised { .. }))
+    };
+    // Per-instance: each of the two instances stays within its own budget.
+    assert!(!incident(&head_a[2]), "{:?}", head_a[2]);
+    // Shared: the call tree as a whole exceeds it and parks.
+    assert!(incident(&head_a[3]), "{:?}", head_a[3]);
+}
