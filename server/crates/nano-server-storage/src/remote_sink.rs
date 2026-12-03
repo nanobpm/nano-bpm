@@ -33,47 +33,45 @@ use crate::readstore::{ExportOutcome, ProjectionSink, ReadStore};
 pub const EXPORTER_SECRET_HEADER: &str = "x-nano-exporter-secret";
 
 /// Checks a presented exporter secret against the configured one. A missing
-/// header is rejected. The comparison is length-independent: it always walks
-/// the longer of the two inputs and folds the length difference into the
-/// result, so neither the content nor the length of the secret is a timing
-/// oracle.
+/// header, or an empty configured secret, is rejected. Both sides are first
+/// hashed to fixed-size SHA-256 digests and the digests compared with a
+/// fixed-length (32-byte) branch-free fold, so the work done is independent of
+/// both the content and the length of either input: neither is a timing oracle.
 pub fn exporter_secret_ok(presented: Option<&[u8]>, expected: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
     let Some(presented) = presented else {
         return false;
     };
-    let n = presented.len().max(expected.len());
-    let mut diff = u8::from(presented.len() != expected.len());
-    let mut i = 0;
-    while i < n {
-        let a = presented.get(i).copied().unwrap_or(0);
-        let b = expected.get(i).copied().unwrap_or(0);
+    let p = Sha256::digest(presented);
+    let e = Sha256::digest(expected);
+    let mut diff = 0u8;
+    for (a, b) in p.iter().zip(e.iter()) {
         diff |= a ^ b;
-        i += 1;
     }
     diff == 0 && !expected.is_empty()
 }
 
 /// True when `endpoint` would carry export batches (and the shared secret) in
 /// clear text over a network: an `http://` URL whose host is not loopback.
-/// `https://` and loopback `http://` endpoints are not flagged.
+/// `https://` and loopback `http://` endpoints are not flagged. The URL is
+/// parsed with the same WHATWG parser the HTTP client uses (`reqwest::Url`),
+/// so the host inspected here is exactly the host the request goes to. An
+/// unparseable endpoint is flagged (fail closed).
 pub fn endpoint_is_insecure(endpoint: &str) -> bool {
-    let trimmed = endpoint.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    let Some(rest) = lower.strip_prefix("http://") else {
-        // https:// (or an unparseable scheme reqwest will reject) is not flagged.
-        return false;
+    let Ok(url) = reqwest::Url::parse(endpoint.trim()) else {
+        return true;
     };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or("");
-    let host = if let Some(v6) = host_port.strip_prefix('[') {
-        v6.split(']').next().unwrap_or("")
-    } else {
-        host_port.split(':').next().unwrap_or("")
-    };
-    if host == "localhost" {
+    if url.scheme() != "http" {
         return false;
     }
-    match host.parse::<std::net::IpAddr>() {
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
         Ok(ip) => !ip.is_loopback(),
         Err(_) => true,
     }
@@ -302,7 +300,16 @@ impl HttpBatchTransport {
                         return;
                     }
                 };
-                let client = reqwest::Client::new();
+                // Never follow redirects: a 3xx would re-send the batch AND the
+                // shared-secret header to whatever host the response names
+                // (reqwest does not strip custom headers cross-origin).
+                let client = match build_exporter_client() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::error!("remote exporter: failed to build HTTP client: {e}");
+                        return;
+                    }
+                };
                 let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
                 rt.block_on(async move {
                     while let Some(batch) = rx.recv().await {
@@ -393,6 +400,14 @@ async fn deliver_batch(
 
 /// Whether a response status is an authentication/authorization rejection,
 /// which is retried (fixable config) rather than dropped as a permanent 4xx.
+/// The exporter HTTP client: redirects disabled so the batch and the
+/// [`EXPORTER_SECRET_HEADER`] can never be forwarded to another origin.
+fn build_exporter_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
 fn is_auth_rejection(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
 }
@@ -860,6 +875,8 @@ mod tests {
         assert!(!exporter_secret_ok(Some(b""), b"s3cret"));
         // An empty configured secret never authenticates anything.
         assert!(!exporter_secret_ok(Some(b""), b""));
+        // Long/short presented values of any length are rejected (digest compare).
+        assert!(!exporter_secret_ok(Some(&[b'x'; 4096]), b"s3cret"));
     }
 
     #[test]
@@ -872,6 +889,17 @@ mod tests {
         assert!(!endpoint_is_insecure("http://localhost:9700/ingest"));
         assert!(!endpoint_is_insecure("http://[::1]:9700/ingest"));
         assert!(endpoint_is_insecure("http://[fd00::1]:9700/ingest"));
+        // Parser-differential class: the host inspected must be the host the
+        // WHATWG parser (reqwest) actually connects to.
+        assert!(endpoint_is_insecure(
+            "http://10.0.0.5\\@localhost:9700/ingest"
+        ));
+        assert!(endpoint_is_insecure(
+            "http://10.0.0.5\\@127.0.0.1:9700/ingest"
+        ));
+        assert!(endpoint_is_insecure("http://localhost.evil.example/ingest"));
+        assert!(!endpoint_is_insecure("http://127.000.000.001:9700/ingest"));
+        assert!(endpoint_is_insecure("not a url"));
     }
 
     #[test]
@@ -900,6 +928,58 @@ mod tests {
             req.contains(&format!("{EXPORTER_SECRET_HEADER}: topsecret")),
             "secret header missing from request: {req}"
         );
+    }
+
+    /// A 307/308 from the exporter must never forward the batch and the shared
+    /// secret to another origin: the exporter client does not follow redirects.
+    #[test]
+    fn exporter_client_does_not_follow_redirects() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        target.set_nonblocking(true).unwrap();
+        for code in [
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+            "302 Found",
+        ] {
+            let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin_addr = origin.local_addr().unwrap();
+            let resp = format!(
+                "HTTP/1.1 {code}\r\nlocation: http://{target_addr}/steal\r\ncontent-length: 0\r\n\r\n"
+            );
+            std::thread::spawn(move || {
+                let (mut sock, _) = origin.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).unwrap();
+                let _ = sock.write_all(resp.as_bytes());
+            });
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let status = rt.block_on(async {
+                build_exporter_client()
+                    .unwrap()
+                    .post(format!("http://{origin_addr}/ingest"))
+                    .header(EXPORTER_SECRET_HEADER, "topsecret")
+                    .body("[]")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            });
+            assert!(status.is_redirection(), "{code}: got {status}");
+            let leaked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if target.accept().is_ok() {
+                leaked.store(true, Ordering::SeqCst);
+            }
+            assert!(
+                !leaked.load(Ordering::SeqCst),
+                "{code}: request followed to redirect target"
+            );
+        }
     }
 
     /// Serves `first` to the first request and 204 to every later one; counts

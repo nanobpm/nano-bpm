@@ -27,6 +27,10 @@ EXP_ENDPOINT="${5:-}"
 # (#2302). All nodes must share the value.
 CLUSTER_SECRET="${6:-}"
 [ -n "$CLUSTER_SECRET" ] || { echo "node-launch-verify: cluster secret (\$6) is required (#2302)" >&2; exit 2; }
+# Shared nano-exporter secret (#2302 item 5), forwarded by deploy.sh as $7 from
+# NANO_EXPORTER_SECRET. Required for remote/tee export: the exporter answers 401
+# to batches without it, and the node retries them forever.
+EXPORTER_SECRET="${7:-}"
 NID="${HOSTNAME##*-}"
 NODES="http://10.128.0.19:8080,http://10.128.0.20:8080,http://10.128.0.18:8080"
 cp -f "$HOME/nano-gw-new" "$HOME/nano-gw"
@@ -40,6 +44,8 @@ EXP_ARG=()
 if [ -n "$EXP_MODE" ] && [ "$EXP_MODE" != "sqlite" ]; then
   EXP_ARG+=(--setenv=NANOBPMN_READ_EXPORTER="$EXP_MODE")
   [ -n "$EXP_ENDPOINT" ] && EXP_ARG+=(--setenv=NANOBPMN_EXPORTER_ENDPOINT="$EXP_ENDPOINT")
+  [ -n "$EXPORTER_SECRET" ] || { echo "node-launch-verify: exporter secret (\$7) is required for exporter mode $EXP_MODE (#2302)" >&2; exit 2; }
+  EXP_ARG+=(--setenv=NANOBPMN_EXPORTER_SECRET="$EXPORTER_SECRET")
 fi
 # Falcon cluster-channel secret (ADR 0039). Always set: the guard above exits 2
 # when $6 is empty, so every node gets the shared secret (#2302).

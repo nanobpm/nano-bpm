@@ -446,8 +446,12 @@ artifact to `nano-exporter-0:~/nano-exporter`.
 ### 2. Run the A/B (wipe between arms — golden rule)
 
 Let `EXP=http://<nano-exporter-0 internal IP>:9700/ingest`, and export
-`NANOBPMN_EXPORTER_SECRET=$EXPORTER_SECRET` on every node (the exporter answers
-401 to batches without it; a plain-http non-loopback endpoint logs a warning).
+`NANO_EXPORTER_SECRET=$EXPORTER_SECRET` on the ops host before `deploy.sh`. It
+forwards the secret to every node's launcher, which sets
+`NANOBPMN_EXPORTER_SECRET` in the systemd unit; `deploy.sh` refuses (before any
+wipe) to deploy a `remote`/`tee` arm without it, since the exporter answers 401
+to unauthenticated batches and the node retries them forever. A plain-http
+non-loopback endpoint logs a warning.
 
 ```bash
 # Arm A — baseline (local SQLite exporter, current default):
@@ -455,7 +459,7 @@ Let `EXP=http://<nano-exporter-0 internal IP>:9700/ingest`, and export
 ~/disk-attribution.sh watch 15 40 | tee ~/attr-armA.log     # capture per-node disk split
 
 # Arm B — remote exporter (nodes project off-node to ES):
-NANO_EXP_MODE=remote NANO_EXP_ENDPOINT="$EXP" ~/deploy.sh default \
+NANO_EXPORTER_SECRET="$EXPORTER_SECRET" NANO_EXP_MODE=remote NANO_EXP_ENDPOINT="$EXP" ~/deploy.sh default \
   && PROD_CONNS=256 MAXPAR=224 ~/soak.sh 50kb 30m es-armB-remote &
 ~/disk-attribution.sh watch 15 40 | tee ~/attr-armB.log
 ```

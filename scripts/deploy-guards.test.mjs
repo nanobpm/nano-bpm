@@ -73,3 +73,31 @@ for (const [name, tok] of [
     assert.match(r.stderr, /whitespace/);
   });
 }
+
+const OK = { ...SECRET, NANO_API_TOKEN: 't'.repeat(40) };
+
+for (const mode of ['remote', 'tee']) {
+  test(`exporter mode ${mode} without NANO_EXPORTER_SECRET: exit 2, nothing wiped`, () => {
+    const r = run({ ...OK, NANO_EXP_MODE: mode, NANO_EXP_ENDPOINT: 'http://10.0.0.5:9700/ingest' });
+    assert.equal(r.status, 2);
+    assert.equal(r.sshCalled, false);
+    assert.match(r.stderr, /NANO_EXPORTER_SECRET is required/);
+  });
+}
+
+for (const bad of ["a'b", 'a"b', 'a$b', 'a`b', 'a\\b']) {
+  test(`exporter secret with shell metacharacter ${JSON.stringify(bad)}: exit 2, nothing wiped`, () => {
+    const r = run({ ...OK, NANO_EXP_MODE: 'remote', NANO_EXPORTER_SECRET: bad });
+    assert.equal(r.status, 2);
+    assert.equal(r.sshCalled, false);
+  });
+}
+
+test('embedded launcher forwards the exporter secret into the systemd unit', () => {
+  const src = readFileSync(join(root, 'load-testing', 'scripts', 'node-launch-verify.reference.sh'), 'utf8');
+  assert.match(src, /--setenv=NANOBPMN_EXPORTER_SECRET="\$EXPORTER_SECRET"/);
+  const dep = readFileSync(deploy, 'utf8');
+  const lb64 = dep.match(/^LB64="([^"]*)"/m)[1];
+  const embedded = Buffer.from(lb64, 'base64').toString('utf8');
+  assert.equal(embedded, src.split('\n').slice(5).join('\n'));
+});
