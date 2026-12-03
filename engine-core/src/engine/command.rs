@@ -3793,24 +3793,32 @@ impl Engine {
                 // staging buffer alone, so every replica journals the same
                 // records whatever definitions it already holds.
                 let carried: Vec<Event> = events.into_iter().filter(Event::is_deployment).collect();
-                // Gather (the staging buffer), then decide: the pure kernel.
+                // Gather (the staging buffer and its unit), then decide: the
+                // pure kernel. A batch of a unit other than the staged one
+                // stages and publishes nothing (#2387).
                 let step = install_stage::install_step(
                     stage,
                     !self.state.staged_deployment_install.is_empty(),
+                    self.state.staged_deployment_install_unit,
                 );
                 if step.discard_staged {
                     self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
                 }
                 if step.stage_carried {
                     // A staged unit publishes only on its commit batch (#2387),
-                    // so a create between batches never sees part of it.
-                    if !carried.is_empty() {
+                    // so a create between batches never sees part of it. A
+                    // `Begin` always stages (even empty) so the buffer takes
+                    // its unit id.
+                    if !carried.is_empty() || matches!(stage, crate::InstallStage::Begin { .. }) {
                         self.emit(
                             &mut log,
-                            Event::DeploymentInstallStaged { records: carried },
+                            Event::DeploymentInstallStaged {
+                                records: carried,
+                                unit: stage.unit(),
+                            },
                         );
                     }
-                } else {
+                } else if step.publish_carried {
                     if step.publish_staged {
                         let staged = self.state.staged_deployment_install.clone();
                         self.emit(&mut log, Event::DeploymentInstallStagingCleared {});

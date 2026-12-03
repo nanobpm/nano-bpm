@@ -4962,7 +4962,7 @@ mod asyncapi_spec_guard {
         // #2387: a staged batch under the unstaged version is refused too.
         let staged = super::install_into_partition_version_error(
             nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION,
-            nanobpmn_engine_core::InstallStage::Begin,
+            nanobpmn_engine_core::InstallStage::Begin { unit: 1 },
         );
         assert!(
             staged

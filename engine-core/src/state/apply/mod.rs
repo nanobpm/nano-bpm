@@ -48,12 +48,16 @@ pub fn apply(state: &mut State, event: &Event) {
         Event::CalledProcessSeeded { .. } => {}
         // Staged install records (#2387): buffered, not applied, until the
         // unit's commit batch publishes them as ordinary deployment events.
-        Event::DeploymentInstallStaged { records } => {
+        Event::DeploymentInstallStaged { records, unit } => {
+            state.staged_deployment_install_unit = *unit;
             state
                 .staged_deployment_install
                 .extend(records.iter().cloned());
         }
-        Event::DeploymentInstallStagingCleared {} => state.staged_deployment_install.clear(),
+        Event::DeploymentInstallStagingCleared {} => {
+            state.staged_deployment_install.clear();
+            state.staged_deployment_install_unit = 0;
+        }
         Event::ProcessInstanceCreated { .. }
         | Event::VariablesUpdated { .. }
         | Event::ScopedVariablesUpdated { .. }

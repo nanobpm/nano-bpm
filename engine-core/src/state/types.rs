@@ -2970,6 +2970,14 @@ pub struct State {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub staged_deployment_install: Vec<crate::event::Event>,
+    /// The unit id the staging buffer holds records of (#2387; `0` when
+    /// empty): a `Continue`/`Commit` batch of any other unit stages and
+    /// publishes nothing. Omitted when `0`, like the buffer.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
+    )]
+    pub staged_deployment_install_unit: u64,
     pub instances: BTreeMap<Key, ProcessInstance>,
     pub jobs: BTreeMap<Key, Job>,
     /// The **settlement ledger** (#1181): for each *leased* job, every recorded
@@ -5619,4 +5627,10 @@ mod pending_call_release_index_tests {
         assert!(state.pending_call_releases.is_empty());
         assert!(state.pending_call_releases_by_parent.is_empty());
     }
+}
+
+/// serde `skip_serializing_if` helper for a `u64` that defaults to `0`.
+#[cfg(feature = "serde")]
+pub(crate) fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }

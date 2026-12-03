@@ -1360,8 +1360,14 @@ pub enum Event {
     /// stage): appended to the staging buffer, invisible to definition
     /// resolution until the unit's `Commit` batch publishes them, so a
     /// create landing between two batches never sees a partial unit.
-    /// Additive, replay-safe new variant.
-    DeploymentInstallStaged { records: Vec<Event> },
+    /// `unit` is the staged unit's id (the buffer adopts it), so a later
+    /// batch of a different, interleaved unit is refused. Additive,
+    /// replay-safe new variant.
+    DeploymentInstallStaged {
+        records: Vec<Event>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        unit: u64,
+    },
 
     /// The install staging buffer was emptied (#2387): by a `Begin` batch
     /// discarding a stale partial unit, or by a `Commit` batch immediately
@@ -3137,7 +3143,7 @@ impl Event {
             } => m = m.max(*process_definition_key),
             // Staged install records (#2387) carry the keys of the records
             // they stage, exactly as the published records will.
-            Event::DeploymentInstallStaged { records } => {
+            Event::DeploymentInstallStaged { records, .. } => {
                 for record in records {
                     m = m.max(record.max_key());
                 }

@@ -3671,9 +3671,9 @@ pub fn chunk_install_deployment(
     let (env_exact, env_approx) = install_envelope_bytes(InstallStage::Publish);
     // A staged batch's envelope also carries its stage: measure the widest.
     let staged_env = [
-        InstallStage::Begin,
-        InstallStage::Continue,
-        InstallStage::Commit,
+        InstallStage::Begin { unit: u64::MAX },
+        InstallStage::Continue { unit: u64::MAX },
+        InstallStage::Commit { unit: u64::MAX },
     ]
     .into_iter()
     .map(install_envelope_bytes)
@@ -3786,13 +3786,14 @@ pub fn chunk_install_deployment(
             batches.push(publish(std::mem::take(&mut current)));
         }
         let first = batches.len();
+        let unit = install_unit_id(&group);
         let (mut sx, mut sa) = staged_env;
         for (event, e_exact, e_approx) in group {
             let over = sx.saturating_add(e_exact) > limit || sa.saturating_add(e_approx) > limit;
             if !current.is_empty() && over {
                 batches.push(InstallBatch {
                     events: std::mem::take(&mut current),
-                    stage: InstallStage::Continue,
+                    stage: InstallStage::Continue { unit },
                 });
                 (sx, sa) = staged_env;
             }
@@ -3802,7 +3803,7 @@ pub fn chunk_install_deployment(
         }
         batches.push(InstallBatch {
             events: std::mem::take(&mut current),
-            stage: InstallStage::Commit,
+            stage: InstallStage::Commit { unit },
         });
         (exact, approx) = (env_exact, env_approx);
         let staged = batches.get_mut(first..).unwrap_or_default();
@@ -3810,13 +3811,29 @@ pub fn chunk_install_deployment(
             // One batch after all: nothing to stage.
             only.stage = InstallStage::Publish;
         } else if let Some(head) = staged.first_mut() {
-            head.stage = InstallStage::Begin;
+            head.stage = InstallStage::Begin { unit };
         }
     }
     if !current.is_empty() {
         batches.push(publish(current));
     }
     batches
+}
+
+/// The id of a staged install unit (#2387): FNV-1a over the canonical JSON of
+/// every record, so every batch of one unit carries the same id and the
+/// receiving partition refuses a batch of any other (interleaved) unit.
+/// Deterministic across nodes and builds; never `0` (no unit).
+fn install_unit_id(records: &[(nanobpmn_engine_core::Event, u64, u64)]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for (event, _, _) in records {
+        let bytes = serde_json::to_vec(event).unwrap_or_default();
+        for b in bytes.iter().chain(b"\n") {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    h.max(1)
 }
 
 /// The unit [`chunk_install_deployment`] publishes atomically (#2284 round
@@ -6174,14 +6191,22 @@ mod tests {
         let stages: Vec<S> = batches.iter().map(|b| b.stage).collect();
         let begin = stages
             .iter()
-            .position(|s| *s == S::Begin)
+            .position(|s| matches!(s, S::Begin { .. }))
             .expect("an over-limit unit is staged");
         let commit = stages
             .iter()
-            .position(|s| *s == S::Commit)
+            .position(|s| matches!(s, S::Commit { .. }))
             .expect("a staged unit commits");
         assert!(begin < commit, "{stages:?}");
-        assert!(stages[begin + 1..commit].iter().all(|s| *s == S::Continue));
+        assert!(
+            stages[begin + 1..commit]
+                .iter()
+                .all(|s| matches!(s, S::Continue { .. }))
+        );
+        // Every batch of the unit carries one non-zero unit id (#2387).
+        let unit_id = stages[begin].unit();
+        assert_ne!(unit_id, 0);
+        assert!(stages[begin..=commit].iter().all(|s| s.unit() == unit_id));
         let mut engine = nanobpmn_engine_core::Engine::with_partition(1);
         for (i, batch) in batches.iter().enumerate() {
             engine

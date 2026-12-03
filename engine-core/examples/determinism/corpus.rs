@@ -880,11 +880,11 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // #2387: an over-limit unit stages its batches and publishes on commit.
     g.push(Command::InstallDeployment {
         events: late_install,
-        stage: nanobpmn_engine_core::InstallStage::Begin,
+        stage: nanobpmn_engine_core::InstallStage::Begin { unit: 1 },
     });
     g.push(Command::InstallDeployment {
         events: Vec::new(),
-        stage: nanobpmn_engine_core::InstallStage::Commit,
+        stage: nanobpmn_engine_core::InstallStage::Commit { unit: 1 },
     });
     let to_cancel = g.push(create(
         "messaging",

@@ -1583,9 +1583,18 @@ impl Command {
                 // keeps its identity.
                 match stage {
                     crate::InstallStage::Publish => {}
-                    crate::InstallStage::Begin => h.str("stage:begin"),
-                    crate::InstallStage::Continue => h.str("stage:continue"),
-                    crate::InstallStage::Commit => h.str("stage:commit"),
+                    crate::InstallStage::Begin { unit } => {
+                        h.str("stage:begin");
+                        h.key(*unit);
+                    }
+                    crate::InstallStage::Continue { unit } => {
+                        h.str("stage:continue");
+                        h.key(*unit);
+                    }
+                    crate::InstallStage::Commit { unit } => {
+                        h.str("stage:commit");
+                        h.key(*unit);
+                    }
                 }
                 for event in events {
                     h.key(event.max_key());

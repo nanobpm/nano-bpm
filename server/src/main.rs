@@ -26319,11 +26319,11 @@ impl ServerImpl {
         }
         let key = nanobpmn_engine_core::compose_key(p, 0);
         bounded_install(DEPLOYMENT_INSTALL_TIMEOUT, p, async {
-            let (_events, commit) = self
+            let (emitted, commit) = self
                 .propose_partition_command(key, Command::InstallDeployment { events, stage }, false)
                 .await?;
             commit.wait().await;
-            Ok(())
+            install_commit_outcome(stage, &emitted)
         })
         .await
     }
@@ -73834,5 +73834,43 @@ mod read_exporter_cfg_log_tests {
             ReadExporterCfg::endpoint_for_log(Some("https://user:pw@exp.example/ingest?token=abc"));
         assert!(!shown.contains("pw") && !shown.contains("abc") && !shown.contains("user"));
         assert_eq!(ReadExporterCfg::endpoint_for_log(None), "<unset>");
+    }
+}
+
+/// The outcome of a committed install batch (#2387). A `Commit` that emitted
+/// nothing was refused by the partition: its unit was not the one staged
+/// (another, interleaved staged run replaced it), so nothing of the unit was
+/// published. That is an error (409), so the caller marks the deployment log
+/// reconciler pending instead of treating the unit as installed.
+fn install_commit_outcome(
+    stage: nanobpmn_engine_core::InstallStage,
+    emitted: &[Event],
+) -> Result<(), (u16, String)> {
+    if matches!(stage, nanobpmn_engine_core::InstallStage::Commit { .. }) && emitted.is_empty() {
+        return Err((
+            409,
+            format!(
+                "staged install unit {} was superseded on the partition; nothing was published",
+                stage.unit()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod install_commit_outcome_tests {
+    use nanobpmn_engine_core::InstallStage;
+
+    use super::install_commit_outcome;
+
+    #[test]
+    fn a_commit_that_published_nothing_is_a_superseded_unit() {
+        let unit = InstallStage::Commit { unit: 5 };
+        assert_eq!(install_commit_outcome(unit, &[]).map_err(|e| e.0), Err(409));
+        let cleared = [nanobpmn_engine_core::Event::DeploymentInstallStagingCleared {}];
+        assert!(install_commit_outcome(unit, &cleared).is_ok());
+        assert!(install_commit_outcome(InstallStage::Publish, &[]).is_ok());
+        assert!(install_commit_outcome(InstallStage::Continue { unit: 5 }, &[]).is_ok());
     }
 }
