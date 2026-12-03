@@ -110,6 +110,9 @@ impl Gen {
     pub fn with_runtime(runtime: Runtime) -> Self {
         let mut engine = Engine::new();
         engine.set_event_gateway_runtime(runtime.event_gateway_runtime());
+        // #2404: the post-latch corpus also latches the start-dispatch
+        // acknowledgement protocol, exactly as the runner replays it.
+        engine.set_start_dispatch_ack(runtime.event_gateway_runtime());
         Self {
             engine,
             now: T0,
@@ -1467,13 +1470,14 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
 
     // ---- Keyed start dispatch (#2404) ----------------------------------------
     // A KEYED cross-partition start (minted on partition 1, as a real sender
-    // does), its lost-ack re-delivery, and the settlement of its pinned dedup
-    // entry. The previous release decodes the dispatch (its `delivery_key`
-    // predates #2404) and journals the same instance and ledger entry; head
-    // additionally pins the entry (`awaiting_ack`, golden-added: erased) and
-    // answers each delivery with `StartInstanceDispatchDelivered`, the
-    // ratified upgrade-boundary variant (`divergence-allowlist.json`). The
-    // re-delivery is deduplicated on both builds: no second instance.
+    // does), its lost-ack re-delivery, and the settlement of its dedup entry.
+    // The acknowledgement protocol is feature-gated behind the replicated
+    // `start-dispatch-ack-v1` latch: in the pre-latch corpus (the
+    // previous-release comparison) head journals exactly the previous
+    // release's events, and the post-latch corpus additionally pins the entry
+    // and answers each delivery with `StartInstanceDispatchDelivered`, checked
+    // by the same-release cells. The re-delivery is deduplicated either way:
+    // no second instance.
     g.scenario("keyed-start-dispatch");
     let keyed_dispatch = json!({"DispatchStartInstance": {
         "process_id": "starters", "start_element_id": "ms", "variables": {},

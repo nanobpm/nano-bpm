@@ -66,6 +66,7 @@ fn envelope_field() -> &'static str {
     match feature().as_str() {
         "message-correlation-ack-v1" => "remote_buffered_delivery",
         "message-correlation-ack-v2" => "message_correlation_ack_v2",
+        "start-dispatch-ack-v1" => "start_dispatch_ack",
         other => panic!("unsupported NANO_UPGRADE_FEATURE {other:?}"),
     }
 }

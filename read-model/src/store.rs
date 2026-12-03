@@ -9490,6 +9490,7 @@ fn project_event(
         // The event-gateway runtime latch (#2004) is partition bookkeeping.
         | Event::EventGatewayRuntimeActivated { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
+        | Event::StartDispatchAckActivated { .. }
         | Event::MessageSubscriptionClosing { .. }
         | Event::MessageSubscriptionOpening { .. }
         | Event::MultiInstanceActivated { .. }

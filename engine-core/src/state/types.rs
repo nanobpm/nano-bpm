@@ -3297,6 +3297,17 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub message_correlation_ack_v2_latched: bool,
+    /// Whether a replicated envelope has EVER enabled `start-dispatch-ack-v1`
+    /// on this partition (#2404): from then on a keyed start dispatch is
+    /// retained until acknowledged and every delivery is answered. One-way
+    /// and snapshotted; set only by applying
+    /// [`crate::Event::StartDispatchAckActivated`], so journal replay
+    /// restores it too. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub start_dispatch_ack_latched: bool,
     /// Open and settled **signal** subscriptions, keyed by subscription key. A
     /// correlated subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) as an audit trail.

@@ -126,6 +126,17 @@ pub const FEATURE_EVENT_GATEWAY_RUNTIME: &str = "event-gateway-runtime-v1";
 /// the leader enables once every member advertises this.
 pub const FEATURE_MESSAGE_CORRELATION_ACK_V2: &str = "message-correlation-ack-v2";
 
+/// Durable start-dispatch acknowledgement (#2404): this binary decodes and
+/// applies `Command::AcknowledgeStartInstanceDispatch` /
+/// `Command::SettleStartInstanceDispatch`, retains a keyed cross-partition
+/// start dispatch until its target acknowledges it, and answers every keyed
+/// delivery. A previous-release binary can decode none of it, so the engine
+/// runs the protocol only after a replicated, one-way latch that the leader
+/// enables (through the Raft log) once every member advertises this, and an
+/// entry carrying the latch bit or either command never ships to a peer that
+/// does not.
+pub const FEATURE_START_DISPATCH_ACK: &str = "start-dispatch-ack-v1";
+
 /// Process-instance history deletion (#1948): this binary decodes and applies
 /// `Command::DeleteProcessInstanceHistory` / `Event::ProcessInstanceHistoryDeleted`.
 /// An older binary cannot decode either, so a gateway proposes the command only
@@ -175,6 +186,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
     FEATURE_DEFINITION_INSTANCE_LISTING,
     FEATURE_RESOURCE_DELETION,
+    FEATURE_START_DISPATCH_ACK,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

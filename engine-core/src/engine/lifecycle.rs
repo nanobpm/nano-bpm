@@ -112,6 +112,9 @@ impl Engine {
             // partition: a host re-delivery carries it to the target, whose
             // routed-delivery ledger dedups a re-delivery after a lost ack.
             let delivery_key = self.mint_key();
+            // #2404: retained until acknowledged only past the replicated
+            // `start-dispatch-ack-v1` latch (the rolling-upgrade boundary).
+            let ack_protocol = self.start_dispatch_ack_active(log);
             self.emit(
                 log,
                 Event::StartInstanceDispatched {
@@ -124,7 +127,7 @@ impl Engine {
                     message_start,
                     delivery_key,
                     source_definition_key,
-                    ack_protocol: true,
+                    ack_protocol,
                 },
             );
         }

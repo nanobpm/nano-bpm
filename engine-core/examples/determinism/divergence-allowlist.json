@@ -6,13 +6,6 @@
       "issue": "#2114",
       "upgrade": "upgrade-boundary",
       "rationale": "upgrade-boundary: Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a mixed-version cluster would journal different events for the same call-activity spawn — the new build journals CalledProcessSeeded (the child key and seed variables, Zeebe record order) inline at spawn, where the old build emitted none — so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it. The event is a state no-op marker, so it is filtered as observational."
-    },
-    {
-      "variant": "StartInstanceDispatchDelivered",
-      "introduced_in": "v0.16.0",
-      "issue": "#2404",
-      "upgrade": "upgrade-boundary",
-      "rationale": "upgrade-boundary: a keyed start dispatch's target now answers every delivery (first and deduplicated re-delivery) with StartInstanceDispatchDelivered, routed back to the sender as AcknowledgeStartInstanceDispatch, a command the previous release cannot decode; and the sender now retains keyed dispatches it emits as pending until acknowledged. Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), so a lagging previous-release replica (or a pre-upgrade command re-executed by an upgraded one during catch-up) would journal different state for the same command. There is no capability gate or latch: the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it, which the cluster-join handshake enforces from upgrade-boundaries.json."
     }
   ],
   "divergences": [
@@ -275,8 +268,8 @@
       },
       "introduced_in": "v0.16.0",
       "issue": "#2404",
-      "upgrade": "upgrade-boundary",
-      "rationale": "upgrade-boundary: the keyed start dispatch journals the same instance on both builds, but the scenario runs after the ratified key-shifting scenarios (message-start-lock, call-release-output-retained), so its keys are re-minted; head's extra StartInstanceDispatchDelivered is the ratified observational variant. Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C) and the previous release cannot decode the acknowledgement commands, so the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
+      "upgrade": "feature-gated",
+      "rationale": "feature-gated: the acknowledgement protocol (StartInstanceDispatchDelivered receipts, pinned dedup entries, retained pending dispatches) runs only past the replicated start-dispatch-ack-v1 latch, which the leader enables through the Raft log once every member advertises the capability, so this pre-latch corpus journals the previous release's events for every command head and the previous release both decode (the acknowledgement commands are undecodable there and excluded). Only the keys differ: the scenario runs after the ratified key-shifting scenarios (message-start-lock, call-release-output-retained), so its keys are re-minted."
     }
   ]
 }

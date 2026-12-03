@@ -2445,6 +2445,14 @@ pub enum Event {
     /// element. One-way latch, recorded in the journal so replay restores it.
     /// Partition-level; names no instance.
     MessageCorrelationAckV2Activated { partition: u64 },
+    /// A replicated envelope enabled `start-dispatch-ack-v1` on this
+    /// partition for the first time (#2404): every cluster member runs the
+    /// start-dispatch acknowledgement protocol, so from here on a keyed
+    /// [`Event::StartInstanceDispatched`] is retained until acknowledged and
+    /// a target answers every keyed delivery. One-way latch, recorded in the
+    /// journal so replay restores it: the rolling-upgrade boundary of the
+    /// protocol. Partition-level; names no instance.
+    StartDispatchAckActivated { partition: u64 },
     /// A process-level message start subscription was opened at deploy time: a
     /// later [`Event::MessagePublished`] with a matching `message_name` creates a
     /// new instance of `process_id`. Carried on the log so replay reconstructs
@@ -2900,6 +2908,7 @@ impl Event {
             | Event::RemoteBufferedDeliveryActivated { .. }
             | Event::EventGatewayRuntimeActivated { .. }
             | Event::MessageCorrelationAckV2Activated { .. }
+            | Event::StartDispatchAckActivated { .. }
             | Event::SignalBroadcast { .. }
             | Event::MessageStartSubscriptionCreated { .. }
             | Event::ProcessStartTimerArmed { .. }
@@ -3128,7 +3137,8 @@ impl Event {
             | Event::StartInstanceDispatchSettled { partition, .. }
             | Event::RemoteBufferedDeliveryActivated { partition }
             | Event::EventGatewayRuntimeActivated { partition }
-            | Event::MessageCorrelationAckV2Activated { partition } => *partition,
+            | Event::MessageCorrelationAckV2Activated { partition }
+            | Event::StartDispatchAckActivated { partition } => *partition,
             // The acknowledgement is recorded on the SENDER, which minted the
             // delivery key; `partition` names the target (r4786571419).
             Event::StartInstanceDispatchAcknowledged { delivery_key, .. } => {

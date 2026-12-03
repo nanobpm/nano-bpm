@@ -72,6 +72,7 @@ impl Engine {
             budget_scope: super::step_budget::BudgetScope::CallTree,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            start_dispatch_ack_envelope: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             raft_applied: None,
@@ -280,6 +281,44 @@ impl Engine {
         }
     }
 
+    /// Sets the replicated envelope's `start-dispatch-ack-v1` bit (#2404):
+    /// `true` only once EVERY cluster member advertises
+    /// the start-dispatch acknowledgement protocol. A replicated host MUST set
+    /// it from the replicated command envelope before every apply, never from
+    /// local knowledge.
+    ///
+    /// One-way latch (the rolling-upgrade boundary, committed through the
+    /// Raft log): the first command that applies under an enabling envelope
+    /// records [`Event::StartDispatchAckActivated`]. Only from then on does a
+    /// sender retain its keyed start dispatches until acknowledged and a
+    /// target answer each delivery with
+    /// [`Event::StartInstanceDispatchDelivered`]. Before the latch the
+    /// previous release's events are emitted unchanged, so a mixed-version
+    /// cluster journals identical events for the same command. A later
+    /// `false` is ignored.
+    pub fn set_start_dispatch_ack(&mut self, enabled: bool) {
+        self.start_dispatch_ack_envelope = enabled;
+    }
+
+    /// Records the one-time `start-dispatch-ack-v1` latch (#2404) when the
+    /// current envelope enables it, and returns whether the acknowledgement
+    /// protocol is in effect. Called at every decision point that depends on
+    /// the protocol (so the very command that first runs under an enabling
+    /// envelope already uses it) and once per drained command.
+    pub(super) fn start_dispatch_ack_active(&mut self, log: &mut Vec<Event>) -> bool {
+        if self.start_dispatch_ack_envelope && !self.state.start_dispatch_ack_latched {
+            let partition = self.partition_id;
+            self.emit(log, Event::StartDispatchAckActivated { partition });
+        }
+        self.state.start_dispatch_ack_latched
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `start-dispatch-ack-v1` (#2404): the latch is recorded. One-way.
+    pub fn start_dispatch_ack_required(&self) -> bool {
+        self.state.start_dispatch_ack_latched
+    }
+
     /// Whether this partition's retained log/snapshot depends on
     /// `message-correlation-ack-v2` (#2037): the v2 latch is recorded. One-way.
     pub fn message_correlation_ack_v2_required(&self) -> bool {
@@ -447,6 +486,7 @@ impl Engine {
             budget_scope: super::step_budget::BudgetScope::CallTree,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            start_dispatch_ack_envelope: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             raft_applied,
