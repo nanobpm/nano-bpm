@@ -2354,7 +2354,12 @@ async fn peer_http_get(
         .map_err(|e| format!("bad peer url: {e}"))?;
 
     // `https://` peers (cluster TLS, #2302) are probed with the same trust and
-    // client identity as the `/cluster` uplink; `http://` stays plain.
+    // client identity as the `/cluster` uplink; `http://` stays plain only when
+    // cluster TLS is not configured, so the API bearer never leaves in the clear.
+    nano_server_net::cluster_tls::refuse_plaintext_peer(
+        uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS),
+        nano_server_net::cluster_tls::ClusterTlsPaths::from_env().is_configured(),
+    )?;
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
         .with_tls_config((*peer_probe_tls()?).clone())
         .https_or_http()

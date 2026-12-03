@@ -169,6 +169,22 @@ fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, ClusterTlsError> {
     })
 }
 
+/// The single plaintext-peer policy (issue #2302), shared by the `/cluster`
+/// uplink and the console health/metrics probes: when cluster TLS is
+/// configured, a non-TLS peer URL is refused so neither the cluster secret nor
+/// the API bearer is ever sent in the clear. The message deliberately omits
+/// the URL, which may carry userinfo or credential query parameters.
+pub fn refuse_plaintext_peer(secure: bool, tls_configured: bool) -> Result<(), String> {
+    if tls_configured && !secure {
+        Err(
+            "refusing plaintext peer link: cluster TLS is configured, use an https:// peer URL"
+                .to_string(),
+        )
+    } else {
+        Ok(())
+    }
+}
+
 /// The internal listener's TLS configuration, or `None` when no certificate is
 /// configured (plaintext). A CA without a certificate is an error: mutual TLS
 /// cannot be required on a listener that does not speak TLS.
@@ -313,6 +329,14 @@ impl axum::serve::Listener for TlsListener {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refuse_plaintext_peer_only_when_tls_configured() {
+        assert!(super::refuse_plaintext_peer(false, true).is_err());
+        assert!(super::refuse_plaintext_peer(true, true).is_ok());
+        assert!(super::refuse_plaintext_peer(false, false).is_ok());
+        assert!(super::refuse_plaintext_peer(true, false).is_ok());
+    }
+
     use super::*;
 
     fn fixture(name: &str) -> PathBuf {

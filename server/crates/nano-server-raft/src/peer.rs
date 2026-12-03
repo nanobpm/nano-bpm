@@ -2067,9 +2067,11 @@ fn select_connector(
                 .map(tokio_tungstenite::Connector::Rustls)
                 .map_err(|e| PeerError::Connect(e.to_string()))
         }
-        (false, Some(_)) => Err(PeerError::Connect(format!(
-            "refusing plaintext peer link {ws_url}: cluster TLS is configured, use an https:// peer URL"
-        ))),
+        (false, Some(_)) => Err(PeerError::Connect(
+            nano_server_net::cluster_tls::refuse_plaintext_peer(false, true)
+                .err()
+                .unwrap_or_default(),
+        )),
         (false, None) => Ok(tokio_tungstenite::Connector::Plain),
     }
 }
@@ -2471,6 +2473,19 @@ mod tests {
             select_connector("ws://10.0.0.2:8080/cluster", Some(tls.clone())),
             Err(PeerError::Connect(_))
         ));
+        // The refusal never echoes the URL, which may carry credentials.
+        match select_connector(
+            "ws://user:pw@10.0.0.2:8080/cluster?token=s3cret",
+            Some(tls.clone()),
+        ) {
+            Err(PeerError::Connect(msg)) => {
+                assert!(
+                    !msg.contains("pw") && !msg.contains("s3cret") && !msg.contains("10.0.0.2"),
+                    "{msg}"
+                );
+            }
+            _ => panic!("expected refusal"),
+        }
         assert!(matches!(
             select_connector("wss://node:443/cluster", Some(tls)),
             Ok(tokio_tungstenite::Connector::Rustls(_))
