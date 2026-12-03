@@ -357,3 +357,24 @@ fn acknowledgement_is_owned_by_a_nonzero_sender() {
     };
     assert_eq!(ack.owning_partition(), 1);
 }
+
+/// r4788183702: a retained dispatch minted on a nonzero sender must be split
+/// to that sender on untagged-journal recovery (its delivery key proves it),
+/// so its pending entry is restored where receipts acknowledge it.
+#[test]
+fn dispatch_is_owned_by_a_nonzero_sender() {
+    let delivery_key = crate::state::compose_key(1, 7);
+    let dispatched = Event::StartInstanceDispatched {
+        process_id: "p".into(),
+        start_element_id: "s".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        target_partition: 0,
+        message_start: None,
+        delivery_key,
+        source_definition_key: 0,
+        ack_protocol: true,
+    };
+    assert_eq!(dispatched.owning_partition(), 1);
+}

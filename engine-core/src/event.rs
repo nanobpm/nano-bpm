@@ -3227,6 +3227,11 @@ impl Event {
             Event::StartInstanceDispatchAcknowledged { delivery_key, .. } => {
                 crate::state::partition_of(*delivery_key)
             }
+            // A dispatch is retained on the SENDER, which minted its delivery
+            // key (r4788183702); a legacy record (`0`) carries no such key.
+            Event::StartInstanceDispatched { delivery_key, .. } if *delivery_key != 0 => {
+                crate::state::partition_of(*delivery_key)
+            }
             // A message key is a PUBLICATION identity shared by every partition
             // the publish fans out to (#1434): it may have been minted on another
             // partition, so it never identifies the record's owner. Route by the
