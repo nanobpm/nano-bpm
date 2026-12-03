@@ -559,7 +559,7 @@ jobs:
       # `gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/<tag>
       #  --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-c8ctl-binaries.yml`.
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v3
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-checksums: dist/SHA256SUMS
 
@@ -569,7 +569,7 @@ jobs:
       # permissions the steps below need. Fails closed when unconfigured.
       - name: Mint the plugin-repo GitHub App token
         id: plugin-token
-        uses: actions/create-github-app-token@v3
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           client-id: ${{ vars.PLUGIN_RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.PLUGIN_RELEASE_APP_PRIVATE_KEY }}

@@ -207,7 +207,7 @@ jobs:
       # `gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/<tag>
       #  --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-processos-binaries.yml`.
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@v3
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
         with:
           subject-checksums: dist/SHA256SUMS
 
@@ -228,7 +228,7 @@ jobs:
 
       - name: Assume the release S3 role (OIDC)
         if: ${{ env.AWS_ROLE_ARN != '' }}
-        uses: aws-actions/configure-aws-credentials@v5
+        uses: aws-actions/configure-aws-credentials@61815dcd50bd041e203e49132bacad1fd04d2708 # v5
         with:
           role-to-assume: ${{ env.AWS_ROLE_ARN }}
           role-session-name: processos-release-${{ github.run_id }}
