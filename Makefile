@@ -391,6 +391,18 @@ cross-windows: $(CROSS_PREREQS) ## Cross-compile the gateway (release; embedded 
 console-frontend: console-wasm ## Build the web console SPA (console/ -> console/dist)
 	cd "$(CONSOLE_DIR)" && npm install && npm run build
 
+# #2375: when WASM_PACK_CACHE is set (CI, ./.github/actions/wasm-pack-cache),
+# re-verify the tool cache after every wasm-pack build. On a cold cache
+# wasm-pack downloads wasm-bindgen/wasm-opt during the build itself, after the
+# composite's restore-time verification ran, so a tampered download must still
+# fail the build (and so is never saved to the cache: actions/cache saves only
+# on success). Unset (local builds): no-op.
+WASM_PACK_CACHE_VERIFY = if [ -n "$${WASM_PACK_CACHE:-}" ]; then \
+	wb="$$(node "$(PROJECT_ROOT)/scripts/cache-checksums.mjs" locked "$(PROJECT_ROOT)/engine-wasm/Cargo.lock" wasm-bindgen)" && \
+	node "$(PROJECT_ROOT)/scripts/cache-checksums.mjs" verify-dir "$$WASM_PACK_CACHE" \
+		"$(PROJECT_ROOT)/.github/cache-checksums/wasm-pack-tools/wasm-bindgen-$$wb.sha256" \
+		"$(PROJECT_ROOT)/.github/cache-checksums/wasm-pack-tools/wasm-pack-$(WASM_PACK_VERSION).sha256"; \
+	fi
 .PHONY: console-wasm
 console-wasm: ## Regenerate the in-browser engine package (engine-wasm -> engine-wasm/pkg, the @nanobpm/engine-wasm package). Builds BOTH subpath variants: lean (pkg/lean) and read-model (pkg/readmodel). engine-wasm/pkg is a gitignored build output (#668), so this is the ONLY way to get it: needs wasm-pack and, for the read-model build, an LLVM clang with a wasm backend (see below). Fails if wasm-pack is absent.
 	@set -e; \
@@ -401,9 +413,11 @@ console-wasm: ## Regenerate the in-browser engine package (engine-wasm -> engine
 		cd "$(PROJECT_ROOT)/engine-wasm"; \
 		wasm-pack build --target web --release --no-pack --out-dir pkg/lean --out-name nanobpmn_engine; \
 		rm -f "$(PROJECT_ROOT)/engine-wasm/pkg/lean/.gitignore"; \
+		$(WASM_PACK_CACHE_VERIFY); \
 		echo "  -> read-model (pkg/readmodel, --features read-model)"; \
 		$(WASM_READ_MODEL_ENV) wasm-pack build --target web --release --no-pack --out-dir pkg/readmodel --out-name nanobpmn_engine -- --features read-model; \
 		rm -f "$(PROJECT_ROOT)/engine-wasm/pkg/readmodel/.gitignore"; \
+		$(WASM_PACK_CACHE_VERIFY); \
 		echo "  -> use-after-free DX guard (scripts/inject-free-guard.mjs)"; \
 		node "$(PROJECT_ROOT)/engine-wasm/scripts/inject-free-guard.mjs" "$(PROJECT_ROOT)/engine-wasm/pkg/lean/nanobpmn_engine.js" "$(PROJECT_ROOT)/engine-wasm/pkg/readmodel/nanobpmn_engine.js"; \
 		echo "  -> stamp package.json + build-info.json (version derived from server/Cargo.toml, #1871)"; \

@@ -55,8 +55,11 @@ export function violations(name, text) {
   if (verifyAt < 0) return [`${name}: restores a cache without verifying a pinned checksum (scripts/cache-checksums.mjs)`];
   if (verifyAt < cacheAt) return [`${name}: verifies before the cache is restored`];
   // The verifying step must not be skippable (e.g. `if: cache-hit != 'true'`).
+  // Inspect the WHOLE step: YAML allows `if:` before or after `run:`.
   const stepStart = body.lastIndexOf('\n    - ', verifyAt);
-  if (/\n\s+if:/.test(body.slice(stepStart, verifyAt))) return [`${name}: the checksum verification step is conditional`];
+  const next = body.indexOf('\n    - ', verifyAt);
+  const step = body.slice(stepStart, next < 0 ? body.length : next);
+  if (/\n\s+if:/.test(step)) return [`${name}: the checksum verification step is conditional`];
   return [];
 }
 
@@ -81,6 +84,9 @@ test('the guard catches the defect class', () => {
   assert.equal(violations('x', before).length, 1, 'verify before restore');
   const cond = `    - shell: bash\n      if: steps.cache.outputs.cache-hit != 'true'\n      run: node scripts/cache-checksums.mjs verify-dir x p\n`;
   assert.equal(violations('x', cache + cond).length, 1, 'conditional verify');
+  const condAfter = `    - shell: bash\n      run: node scripts/cache-checksums.mjs verify-dir x p\n      if: steps.cache.outputs.cache-hit != 'true'\n`;
+  assert.equal(violations('x', cache + condAfter).length, 1, 'conditional verify with if: after run:');
+  assert.deepEqual(violations('x', cache + verify + `    - shell: bash\n      if: always()\n      run: echo next\n`), [], 'a later step\'s if: is not the verify step\'s');
   const commented = `    # run: node scripts/cache-checksums.mjs verify-dir x p\n`;
   assert.equal(violations('x', cache + commented).length, 1, 'comment is not a verify');
 });
@@ -181,6 +187,21 @@ test('verify-dir: every file pinned; extra files, tampering and escaping symlink
   symlinkSync('/usr/bin/env', join(l, 'abs'));
   symlinkSync('../outside', join(l, 'rel'));
   assert.equal(verifyDir(l, []).length, 2, 'absolute and escaping symlinks');
+  // Lexically-inside links whose real resolution escapes (review r4781720297).
+  const m = scratch();
+  const inner = join(m, 'cache');
+  mkdirSync(inner);
+  put(m, 'payload', 'unverified');
+  symlinkSync('.', join(inner, 'alias'));
+  symlinkSync('alias/../payload', join(inner, 'libduckdb.so'));
+  assert.ok(verifyDir(inner, []).some((b) => b.startsWith('libduckdb.so:')), 'alias/.. redirect outside the cache');
+  const g = scratch();
+  symlinkSync('missing', join(g, 'dangling'));
+  assert.equal(verifyDir(g, []).length, 1, 'dangling symlink');
+  const ok = scratch();
+  put(ok, 'lib.so.1', 'x');
+  symlinkSync('lib.so.1', join(ok, 'lib.so'));
+  assert.deepEqual(verifyDir(ok, [pinOf(ok, 'lib.so.1')]), [], 'in-tree link to a verified file');
 });
 
 test('verify-tree: pinned digest, exclusions, tampering fails', () => {

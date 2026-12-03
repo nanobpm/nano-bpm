@@ -30,7 +30,7 @@
 // matches any run of characters within ONE path segment. Several lines may pin
 // the same pattern (e.g. a gnu and a musl build both accepted upstream).
 import { createHash } from 'node:crypto';
-import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync } from 'node:fs';
+import { existsSync, lstatSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -114,13 +114,30 @@ export function walk(root) {
   return { files: files.sort(byRel), links: links.sort(byRel), other: other.sort() };
 }
 
-/** A symlink is allowed only if relative and resolving inside the root. */
+/**
+ * A symlink is allowed only if relative and its REAL resolution (following
+ * every intermediate link, e.g. `alias -> .` then `x -> alias/../payload`)
+ * stays inside the root and lands on a regular file or directory of the
+ * walked tree -- so whatever a consumer opens through it was itself verified.
+ */
 function linkProblem(root, { rel, target }) {
   if (isAbsolute(target)) return `${rel}: symlink to an absolute path (${target})`;
-  const resolved = normalize(join(dirname(rel), target));
-  if (resolved === '..' || resolved.startsWith(`..${sep}`) || resolved.startsWith('../')) {
+  const lexical = normalize(join(dirname(rel), target));
+  if (lexical === '..' || lexical.startsWith(`..${sep}`) || lexical.startsWith('../')) {
     return `${rel}: symlink escapes the cache dir (${target})`;
   }
+  let real;
+  try {
+    real = realpathSync(join(root, rel));
+  } catch {
+    return `${rel}: dangling or looping symlink (${target})`;
+  }
+  const back = relative(realpathSync(root), real);
+  if (back === '..' || back.startsWith(`..${sep}`) || isAbsolute(back)) {
+    return `${rel}: symlink resolves outside the cache dir (${target})`;
+  }
+  const st = statSync(real);
+  if (!st.isFile() && !st.isDirectory()) return `${rel}: symlink to a special file (${target})`;
   return null;
 }
 
