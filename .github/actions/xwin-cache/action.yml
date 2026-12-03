@@ -10,6 +10,15 @@ description: >-
   version, so a tool bump busts the cache; only a cold cache touches the
   network. The Install cargo-xwin step must run BEFORE this action (the key
   derives from the installed binary's version).
+inputs:
+  cache-scope:
+    description: >-
+      Cache policy (#2286). 'ci' (default) restores and saves the shared CI
+      caches. Any other value (release and publish workflows pass 'release')
+      disables every cache restore, so the job starts cold: actions/cache
+      extracts with `tar -P`, so a poisoned entry could overwrite files outside
+      its path (including any verifier), and no post-restore check is safe.
+    default: 'ci'
 runs:
   using: composite
   steps:
@@ -28,7 +37,8 @@ runs:
         echo "version=$v" >> "$GITHUB_OUTPUT"
     - name: Cache the cargo-xwin CRT/SDK
       id: cache
-      uses: actions/cache@v4
+      if: inputs.cache-scope == 'ci'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         # XWIN_CACHE_DIR (exported below) redirects cargo-xwin's default
         # ~/.cache/cargo-xwin here, so the cached path is the one it reads.

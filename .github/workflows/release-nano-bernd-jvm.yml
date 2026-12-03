@@ -19,6 +19,9 @@ on:
       - 'nano-bernd-jvm-v*'
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
 jobs:
   publish:
     if: startsWith(github.ref, 'refs/tags/nano-bernd-jvm-v')
@@ -27,19 +30,20 @@ jobs:
     # mold rustflag never applies.
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # Only a main-reachable release tag may publish (#1830).
       - uses: ./.github/actions/assert-release-ref
         with:
           tag-pattern: '^nano-bernd-jvm-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
-      - name: Set up Java 21 + Maven cache
-        uses: actions/setup-java@v5
+      # No `cache: maven`: a release build must not restore a Maven repository
+      # that main-branch CI can write (#2286).
+      - name: Set up Java 21
+        uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '21'
-          cache: maven
           server-id: central
           server-username: CENTRAL_USERNAME
           server-password: CENTRAL_PASSWORD
@@ -50,17 +54,19 @@ jobs:
           # loaded from settings.xml" warning on every mvn invocation.
           gpg-private-key: ${{ secrets.GPG_PRIVATE_KEY }}
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
 
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: 1.99.0
           targets: wasm32-unknown-unknown
 
       - name: Install binaryen (wasm-opt)
         uses: ./.github/actions/build-tools
         with:
+          cache-scope: release
           binaryen: 'true'
 
       # Build the wasm from source in the release job so the release artefact
