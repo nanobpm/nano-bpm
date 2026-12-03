@@ -4860,7 +4860,7 @@ async fn config_terminal_set(
 
 // `authority_is_loopback` is shared with the gateway's remote-auth layer so
 // the `Host`/`Origin` parsing can never drift.
-use nano_server_net::remote_auth::authority_is_loopback;
+use nano_server_net::remote_auth::{authority_is_loopback, ip_is_loopback};
 
 /// Single source of truth for the console's "local machine only" gate. All of:
 ///   1. the request arrives from a loopback peer (the socket is local),
@@ -4936,7 +4936,7 @@ pub fn request_is_loopback_with(
         if headers.contains_key("forwarded") {
             return false;
         }
-        if !forwarded_client(headers).is_some_and(|ip| ip.is_loopback()) {
+        if !forwarded_client(headers).is_some_and(ip_is_loopback) {
             return false;
         }
         if let Some(real) = headers.get("x-real-ip")
@@ -4944,7 +4944,7 @@ pub fn request_is_loopback_with(
                 .to_str()
                 .ok()
                 .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
-                .is_some_and(|ip| ip.to_canonical().is_loopback())
+                .is_some_and(ip_is_loopback)
         {
             return false;
         }
@@ -4953,7 +4953,7 @@ pub fn request_is_loopback_with(
         {
             return false;
         }
-    } else if !peer_ip.is_loopback() {
+    } else if !ip_is_loopback(peer_ip) {
         return false;
     }
     // A request one of our own proxies forwarded (issue #2299) arrives from a

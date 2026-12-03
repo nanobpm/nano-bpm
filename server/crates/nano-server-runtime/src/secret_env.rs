@@ -131,7 +131,9 @@ fn redact_one(item: &str) -> String {
             let query = query
                 .split('&')
                 .map(|pair| match pair.split_once('=') {
-                    Some((k, _)) if name_looks_secret(k) => format!("{k}={REDACTED}"),
+                    Some((k, _)) if name_looks_secret(&decode_query_key(k)) => {
+                        format!("{k}={REDACTED}")
+                    }
                     _ => pair.to_string(),
                 })
                 .collect::<Vec<_>>()
@@ -144,6 +146,35 @@ fn redact_one(item: &str) -> String {
         None => tail.to_string(),
     };
     format!("{scheme}{authority}{tail}")
+}
+
+/// A query key as URL query parsing sees it (`application/x-www-form-urlencoded`:
+/// `%XX` escapes decoded, `+` as a space), so `%74oken` is classified as
+/// `token`. Invalid escapes are kept literally; non-UTF-8 bytes are replaced.
+/// Only used to classify: the redacted output keeps the original spelling.
+fn decode_query_key(key: &str) -> String {
+    let bytes = key.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        let hex = |j: usize| bytes.get(j).and_then(|c| (*c as char).to_digit(16));
+        match (b, hex(i + 1), hex(i + 2)) {
+            (b'%', Some(hi), Some(lo)) => {
+                out.push(u8::try_from(hi * 16 + lo).unwrap_or(b'?'));
+                i += 3;
+            }
+            (b'+', _, _) => {
+                out.push(b' ');
+                i += 1;
+            }
+            _ => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]
@@ -184,6 +215,31 @@ mod tests {
             Ok(DEFAULT_SECRET_ENV_PREFIX)
         );
         assert_eq!(secret_env_prefix(Some("X_")).as_deref(), Ok("X_"));
+    }
+
+    #[test]
+    fn percent_encoded_query_keys_are_classified_decoded_and_kept_verbatim() {
+        for (input, want) in [
+            (
+                "https://service.example/?%74oken=hunter2",
+                "https://service.example/?%74oken=***",
+            ),
+            (
+                "https://s.example/p?a=1&%70%61%73%73word=x#f",
+                "https://s.example/p?a=1&%70%61%73%73word=***#f",
+            ),
+            (
+                "https://s.example/?api%4Bey=x",
+                "https://s.example/?api%4Bey=***",
+            ),
+            (
+                "https://s.example/?%zz=1&q=%74oken",
+                "https://s.example/?%zz=1&q=%74oken",
+            ),
+        ] {
+            assert_eq!(redact_value(input), want, "{input}");
+        }
+        assert_eq!(decode_query_key("a+b%2"), "a b%2");
     }
 
     #[test]

@@ -225,6 +225,11 @@ test("sqlCodeOnly blanks literals and comments only", () => {
     "UPDATE events SET detach = 0 WHERE attach IS NOT NULL",
     "SELECT vacuum FROM t; INSERT INTO t VALUES (1)",
     "SELECT load_extension FROM t",
+    // Tables/columns named load_extension are valid SQL; extension loading
+    // itself is refused by the connection (`allowExtension: false`).
+    "CREATE TABLE load_extension (id INTEGER)",
+    "INSERT INTO load_extension (id) VALUES (1)",
+    "SELECT load_extension('x')",
   ]) {
     assertEquals(sqlIsForbidden(ok), false, ok);
   }
@@ -238,8 +243,6 @@ test("sqlCodeOnly blanks literals and comments only", () => {
     "explain query plan detach x",
     "VACUUM INTO 'x.db'",
     "vacuum main into 'x.db'",
-    "SELECT load_extension('x')",
-    "SELECT LOAD_EXTENSION ('x')",
   ]) {
     assertEquals(sqlIsForbidden(bad), true, bad);
   }
@@ -267,10 +270,15 @@ test("lexical fallback guard accepts attach/detach identifiers end to end", asyn
         await ds.exec("CREATE TABLE events (attach TEXT, detach INTEGER)");
         await ds.exec("INSERT INTO events (attach, detach) VALUES (?, ?)", ["a", 1]);
         const rows = await ds.query("SELECT attach, detach FROM events");
+        await ds.exec("CREATE TABLE load_extension (id INTEGER)");
+        await ds.exec("INSERT INTO load_extension (id) VALUES (?)", [1]);
+        const ext = await ds.query("SELECT id FROM load_extension");
         let denied = false;
         try { await ds.exec("ATTACH DATABASE 'x.db' AS x"); } catch { denied = true; }
+        let extDenied = false;
+        try { await ds.query("SELECT load_extension('nope')"); } catch { extDenied = true; }
         await ds.close();
-        console.log(JSON.stringify({ rows, denied }));
+        console.log(JSON.stringify({ rows, ext, denied, extDenied }));
       `;
       const out = execFileSync(
         process.execPath,
@@ -281,6 +289,8 @@ test("lexical fallback guard accepts attach/detach identifiers end to end", asyn
       const label = extraArgs.length ? "lexical guard" : "authorizer";
       assertEquals(res.rows, [{ attach: "a", detach: 1 }], label);
       assertEquals(res.denied, true, label);
+      assertEquals(res.ext, [{ id: 1 }], label);
+      assertEquals(res.extDenied, true, label);
     } finally {
       await remove(root);
     }

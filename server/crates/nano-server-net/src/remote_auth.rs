@@ -19,6 +19,9 @@ use axum::response::{IntoResponse, Response};
 
 use crate::PeerAddr;
 
+/// The intra-cluster route: the only path the cluster secret authenticates.
+pub const CLUSTER_PATH: &str = "/cluster";
+
 /// Env var holding the bearer token remote peers must present.
 pub const API_TOKEN_ENV: &str = "NANOBPM_API_TOKEN";
 
@@ -41,13 +44,19 @@ pub const FORWARDING_HEADERS: [&str; 7] = [
     "x-real-ip",
 ];
 
+/// The one loopback predicate for IP addresses: any `127.0.0.0/8` address,
+/// `::1` in any spelling, and IPv4-mapped loopback (`::ffff:127.x.y.z`).
+/// Shared by the startup token decision, the peer check and the `Host` /
+/// `Origin` checks so they cannot disagree about what "loopback" means.
+pub fn ip_is_loopback(ip: IpAddr) -> bool {
+    ip.to_canonical().is_loopback()
+}
+
 /// Whether an `authority` (`host[:port]`, bracketed IPv6 allowed) names this
-/// host's loopback (`localhost`, `127.0.0.1`, `::1`).
+/// host's loopback: `localhost`, or an IP literal [`ip_is_loopback`] accepts.
 pub fn authority_is_loopback(authority: &str) -> bool {
-    matches!(
-        authority_host(authority).as_str(),
-        "localhost" | "127.0.0.1" | "::1"
-    )
+    let host = authority_host(authority);
+    host == "localhost" || host.parse::<IpAddr>().is_ok_and(ip_is_loopback)
 }
 
 /// The startup decision: which token (if any) guards remote peers.
@@ -68,7 +77,7 @@ pub fn resolve_api_token(listen_ip: IpAddr, env: Option<&str>) -> Result<Option<
             "{API_TOKEN_ENV} is too short: use at least {MIN_API_TOKEN_LEN} characters"
         ));
     }
-    if token.is_none() && !listen_ip.is_loopback() {
+    if token.is_none() && !ip_is_loopback(listen_ip) {
         return Err(format!(
             "listening on {listen_ip} exposes the gateway beyond this host; set \
              {API_TOKEN_ENV} (at least {MIN_API_TOKEN_LEN} characters) so remote peers must \
@@ -95,7 +104,9 @@ pub struct RemoteAuth {
     /// The bearer token; `None` refuses every remote peer.
     pub token: Option<Arc<str>>,
     /// `(header name, value)` of the intra-cluster secret: a peer node that
-    /// presents it is authenticated (it dials `/cluster` without a bearer).
+    /// presents it is authenticated on [`CLUSTER_PATH`] only (it dials
+    /// `/cluster` without a bearer). It never stands in for the API token on
+    /// any other path.
     pub cluster_secret: Option<(&'static str, Arc<str>)>,
     /// Paths that authenticate themselves and stay reachable without the
     /// bearer (the webhook ingresses, which carry their own secret, and the
@@ -220,7 +231,7 @@ pub fn decide_with_authority(
     let proxied = FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h));
     // `to_canonical` folds IPv4-mapped peers (`::ffff:127.0.0.1`, as seen on a
     // dual-stack `::` listener) so they are judged like `127.0.0.1`.
-    if peer.is_some_and(|ip| ip.to_canonical().is_loopback())
+    if peer.is_some_and(ip_is_loopback)
         && !proxied
         && origin_permits_loopback(auth, headers)
         && host_permits_loopback(auth, headers, uri_authority)
@@ -239,7 +250,8 @@ pub fn decide_with_authority(
     {
         return Decision::Allow;
     }
-    if let Some((name, secret)) = auth.cluster_secret.as_ref()
+    if path == CLUSTER_PATH
+        && let Some((name, secret)) = auth.cluster_secret.as_ref()
         && let Some(presented) = headers.get(*name).and_then(|v| v.to_str().ok())
         && ct_eq(presented.as_bytes(), secret.as_bytes())
     {
@@ -485,6 +497,19 @@ mod tests {
             ),
             Decision::Unauthorized
         );
+        // The cluster secret is not an alternative public API credential.
+        for path in ["/v2/topology", "/falcon", "/mcp", "/cluster/x", "/clusterx"] {
+            assert_eq!(
+                decide(
+                    &a,
+                    peer,
+                    path,
+                    &headers(&[("x-nano-cluster-secret", "cluster-s3cret")])
+                ),
+                Decision::Unauthorized,
+                "{path}"
+            );
+        }
         let none = RemoteAuth {
             exempt: no_exempt,
             ..auth(Some(TOKEN))
@@ -545,6 +570,39 @@ mod tests {
                 Decision::Unauthorized,
                 "{h}"
             );
+        }
+    }
+
+    /// Every listen address that needs no token at startup must also pass
+    /// the `Host` check when a client addresses it, or a tokenless gateway
+    /// would 401 its own configured loopback address.
+    #[test]
+    fn tokenless_loopback_listen_addresses_pass_the_host_check() {
+        let a = auth(None);
+        for (ip, host) in [
+            ("127.0.0.1", "127.0.0.1:8080"),
+            ("127.0.0.2", "127.0.0.2:8080"),
+            ("127.255.255.254", "127.255.255.254"),
+            ("::1", "[::1]:8080"),
+            ("0:0:0:0:0:0:0:1", "[0:0:0:0:0:0:0:1]:8080"),
+            ("::ffff:127.0.0.3", "[::ffff:127.0.0.3]:8080"),
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert_eq!(resolve_api_token(ip, None), Ok(None), "{ip}");
+            assert!(authority_is_loopback(host), "{host}");
+            assert_eq!(
+                decide(&a, Some(ip), "/v2/topology", &headers(&[("host", host)])),
+                Decision::Allow,
+                "{host}"
+            );
+        }
+        for host in [
+            "128.0.0.1",
+            "[::2]:80",
+            "127.0.0.1.evil.example",
+            "evil.example",
+        ] {
+            assert!(!authority_is_loopback(host), "{host}");
         }
     }
 

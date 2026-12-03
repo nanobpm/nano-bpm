@@ -329,18 +329,24 @@ import * as nodeSqlite from "node:sqlite";
 import { DatabaseSync } from "node:sqlite";
 
 /// Statements a datasource connection may never run (issue #2299): reaching
-/// another database file (`ATTACH`, which also backs `VACUUM INTO`), `DETACH`,
-/// and loading native code (`load_extension`). Used as a lexical guard only on
-/// Node builds whose `node:sqlite` lacks `setAuthorizer` (< 24.10).
+/// another database file (`ATTACH`, which also backs `VACUUM INTO`) and
+/// `DETACH`. Used as a lexical guard only on Node builds whose `node:sqlite`
+/// lacks `setAuthorizer` (< 24.10).
 ///
 /// Matched by *position*, not by word: `ATTACH`, `DETACH` and `VACUUM … INTO`
 /// only as the leading keyword of a statement (start of text or after `;`,
-/// optionally behind `EXPLAIN [QUERY PLAN]`), and `load_extension` only as a
-/// call. So columns and tables named `attach`, `detach`, `vacuum` or
-/// `load_extension` stay usable, exactly as they are under the authorizer.
+/// optionally behind `EXPLAIN [QUERY PLAN]`). So columns and tables named
+/// `attach`, `detach` or `vacuum` stay usable, exactly as they are under the
+/// authorizer.
+///
+/// Native code loading (`load_extension(...)`) is deliberately *not* matched
+/// here: the connection is opened with `allowExtension: false`, which makes
+/// SQLite itself refuse every `load_extension` call on every Node version,
+/// whatever its spelling. A lexical arm would only add false positives
+/// (a table named `load_extension` is valid SQL).
 const STMT_START = String.raw`(?:^|;)\s*(?:explain\s+(?:query\s+plan\s+)?)?`;
 const FORBIDDEN_SQL = new RegExp(
-  String.raw`${STMT_START}(?:attach|detach)\b|${STMT_START}vacuum\b[^;]*\binto\b|\bload_extension\s*\(`,
+  String.raw`${STMT_START}(?:attach|detach)\b|${STMT_START}vacuum\b[^;]*\binto\b`,
   "i",
 );
 
