@@ -677,3 +677,142 @@ fn the_scope_set_per_command_overrides_the_engine_default() {
     // Shared: the call tree as a whole exceeds it and parks.
     assert!(incident(&head_a[3]), "{:?}", head_a[3]);
 }
+
+/// Counts the element activations a command ran.
+fn activations(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::ElementActivated { .. }))
+        .count()
+}
+
+/// #2391: a process whose parallel multi-instance call activity calls the
+/// process itself fans out `items` children per level. Multi-instance body
+/// and child creation are charged to the call tree's shared budget, so one
+/// command stays bounded by the budget however wide the fan-out.
+#[test]
+fn multi_instance_recursive_fan_out_shares_one_budget() {
+    let def = crate::model::ProcessBuilder::new("mi-fork")
+        .start_event("start")
+        .call_activity("each", "mi-fork")
+        .with_multi_instance(
+            "each",
+            crate::model::MultiInstance {
+                input_collection: "=[1, 2, 3, 4]".to_string(),
+                input_element: Some("item".to_string()),
+                output_collection: None,
+                output_element: None,
+                completion_condition: None,
+                cancel_remaining_instances: true,
+                sequential: false,
+            },
+        )
+        .end_event("done")
+        .connect("start", "each")
+        .connect("each", "done")
+        .build()
+        .unwrap();
+    const BUDGET: u32 = 200;
+    let mut engine = Engine::new();
+    engine.set_activation_budget_for_test(BUDGET);
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let events = engine
+        .apply_command(Command::create_instance_with("mi-fork", vars(&[])))
+        .unwrap();
+    let ran = activations(&events);
+    assert!(
+        ran <= BUDGET as usize + 1,
+        "the MI fan-out ran {ran} activations past a budget of {BUDGET}"
+    );
+    let incidents = engine.active_incidents();
+    assert!(!incidents.is_empty(), "the fan-out must exhaust the budget");
+    assert!(incidents
+        .iter()
+        .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded));
+    let events = engine
+        .apply_command(Command::resolve_incident(incidents[0].key))
+        .unwrap();
+    let ran = activations(&events);
+    assert!(ran <= BUDGET as usize + 1, "{ran}");
+}
+
+/// A message-start process `id` on message `go`: when `hold` it waits on a
+/// job (holding its message-start lock), otherwise it runs `len` wait-free
+/// gateways and ends.
+fn message_started_chain(id: &str, len: usize) -> ProcessDefinition {
+    let mut b = ProcessBuilder::new(id)
+        .message_start_event("ms", "go")
+        .exclusive_gateway("g")
+        .service_task("work", "w")
+        .end_event("held-end")
+        .connect_when("ms", "g", "=true")
+        .connect_when("g", "work", "=hold")
+        .connect("work", "held-end");
+    let mut prev = "g".to_string();
+    for i in 0..len {
+        let id = format!("t{i}");
+        b = b.exclusive_gateway(&id);
+        b = if i == 0 {
+            b.connect_default(&prev, &id)
+        } else {
+            b.connect(&prev, &id)
+        };
+        prev = id;
+    }
+    b.end_event("end").connect(&prev, "end").build().unwrap()
+}
+
+fn publish_go(key: &str, hold: bool) -> Command {
+    Command::CorrelateMessage {
+        message_name: "go".into(),
+        correlation_key: key.into(),
+        variables: vars(&[("hold", Value::Bool(hold))]),
+        business_id: None,
+        message_key: None,
+        time_to_live: Some(600_000),
+        message_id: None,
+        deadline: None,
+    }
+}
+
+/// #2391: an ending instance releases its message-start lock, which starts
+/// the next deferred message start in the SAME drain; that instance ends too
+/// and starts the next. The chain of deferred starts shares one budget rather
+/// than each instance getting a fresh one.
+#[test]
+fn deferred_message_start_chain_shares_one_budget() {
+    const BUDGET: u32 = 100;
+    const DEFERRED: usize = 6;
+    let mut engine = Engine::new();
+    engine.set_activation_budget_for_test(BUDGET);
+    engine
+        .apply_command(Command::DeployProcess(message_started_chain("p", 60)))
+        .unwrap();
+    engine
+        .apply_command_at(publish_go("k", true), 1_000)
+        .unwrap();
+    for _ in 0..DEFERRED {
+        let events = engine
+            .apply_command_at(publish_go("k", false), 1_000)
+            .unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, Event::MessageStartDeferred { .. })));
+    }
+    let jobs = engine.activate_jobs("w", "worker", 1, 60_000, 2_000);
+    assert_eq!(jobs.len(), 1);
+    let events = engine
+        .apply_command_at(Command::complete_job(jobs[0].key), 2_000)
+        .unwrap();
+    let ran = activations(&events);
+    // The holder's own tail (task completion, end event) is charged to its
+    // own budget; everything the release chain started shares one.
+    assert!(
+        ran <= BUDGET as usize + 4,
+        "the deferred-start chain ran {ran} activations past a budget of {BUDGET}"
+    );
+    assert!(engine
+        .active_incidents()
+        .iter()
+        .any(|i| i.kind == state::IncidentKind::StepBudgetExceeded));
+}
