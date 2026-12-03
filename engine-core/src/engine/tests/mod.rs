@@ -52,6 +52,7 @@ mod modify_moves;
 mod modify_scopes;
 mod multi_instance;
 mod replica_agreement;
+mod resource_deletion;
 mod retry_phases;
 mod scoped_conditions;
 mod secret_provenance;

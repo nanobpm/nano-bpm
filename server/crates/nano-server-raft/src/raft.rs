@@ -718,6 +718,12 @@ pub struct ReplicatedItem {
     pub events: Vec<Event>,
     #[serde(default)]
     pub error: Option<(u16, String)>,
+    /// For a successfully applied `DeployBundle`: the requested resources'
+    /// metadata, resolved in the SAME engine turn as the apply (#2244), so a
+    /// concurrent redeploy can never interleave between the apply and the
+    /// read-back. `None` for every other command.
+    #[serde(default)]
+    pub deployment: Option<crate::deploy_resolution::DeploymentResolution>,
 }
 
 /// Why a [`RaftPartition::propose_result`] failed before the command could be
@@ -2911,7 +2917,13 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                     // The command `kind` is captured alongside each outcome so the
                     // error-mapping phase below can apply the command-specific HTTP
                     // status contract (`engine_error_status_for`).
-                    type ApplyOutcome = Result<Arc<Vec<Event>>, nanobpmn_engine_core::EngineError>;
+                    type ApplyOutcome = Result<
+                        (
+                            Arc<Vec<Event>>,
+                            Option<crate::deploy_resolution::DeploymentResolution>,
+                        ),
+                        nanobpmn_engine_core::EngineError,
+                    >;
                     // Divergence digest (ADR 0066 slice 5, #1664): compare the
                     // leader's claimed chain with ours at the same index BEFORE
                     // applying anything more — never continue on diverged state.
@@ -2988,6 +3000,12 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // delta by command kind, on the engine thread.
                                 let timer = crate::cmd_profile::start();
                                 let kind = command.kind();
+                                // #2244: capture a deployment's requested ids
+                                // so its metadata resolves atomically below.
+                                let deploy_ids =
+                                    crate::deploy_resolution::DeploymentRequestIds::of_command(
+                                        &command,
+                                    );
                                 let outcome = journal.apply_command_stamped_at(
                                     command,
                                     now,
@@ -3003,7 +3021,19 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                              batch: {e}"
                                         )));
                                     }
-                                    outcome => outcomes.push((kind, outcome.map(|(ev, _)| ev))),
+                                    outcome => {
+                                        let resolution = match (&outcome, deploy_ids) {
+                                            (Ok(_), Some(ids)) => {
+                                                Some(crate::deploy_resolution::resolve_deployment(
+                                                    journal.state(),
+                                                    &ids,
+                                                ))
+                                            }
+                                            _ => None,
+                                        };
+                                        outcomes
+                                            .push((kind, outcome.map(|(ev, _)| (ev, resolution))))
+                                    }
                                 }
                             }
                             // Fold exactly the events this entry journals
@@ -3053,7 +3083,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                     let mut terminal: Vec<nanobpmn_engine_core::Key> = Vec::new();
                     for outcome in outcomes {
                         match outcome {
-                            (_, Ok(events)) => {
+                            (_, Ok((events, deployment))) => {
                                 if evict_terminal {
                                     terminal.extend(
                                         events.iter().filter_map(|e| e.terminal_instance_key()),
@@ -3062,6 +3092,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 items.push(ReplicatedItem {
                                     events: events.to_vec(),
                                     error: None,
+                                    deployment,
                                 });
                             }
                             // A rejected command produced no events; the log entry is
@@ -3073,6 +3104,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 items.push(ReplicatedItem {
                                     events: Vec::new(),
                                     error: Some(engine_error_status_for(kind, &e)),
+                                    deployment: None,
                                 });
                             }
                         }
@@ -6766,6 +6798,106 @@ mod tests {
             stamped.approx_bytes() - plain.approx_bytes() >= extra,
             "estimate undercounts the stamp ({extra} bytes)"
         );
+    }
+
+    /// #2244: a deployment's resource metadata is resolved in the SAME engine
+    /// turn as its apply and returned with the proposal's result. Concurrent
+    /// redeploys of one process id (which the batcher may coalesce into one
+    /// entry, and which a new leader after a failover may apply between a
+    /// deploy's apply and a later read-back) must each report THEIR OWN
+    /// `(key, version)` — never a sibling's. A post-apply read of state (the
+    /// pre-#2244 shape) reports only the latest version for all of them.
+    #[tokio::test]
+    async fn concurrent_redeploys_each_resolve_their_own_metadata() {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let part = Arc::new(
+            RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+                .await
+                .expect("bootstrap single-voter raft"),
+        );
+        // Distinct content per deploy so every one mints a new version.
+        let bundle = |i: usize| {
+            let proc = ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event(format!("e{i}"))
+                .connect("s", format!("e{i}"))
+                .build()
+                .expect("valid process");
+            Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle {
+                processes: vec![proc],
+                decisions: Vec::new(),
+                forms: Vec::new(),
+                resources: Vec::new(),
+            })
+        };
+        const N: usize = 8;
+        let mut tasks = Vec::with_capacity(N);
+        for i in 0..N {
+            let part = part.clone();
+            let command = bundle(i);
+            tasks.push(tokio::spawn(async move {
+                part.propose_result(command, 100).await
+            }));
+        }
+        let mut versions = BTreeSet::new();
+        for t in tasks {
+            let item = t.await.expect("join").expect("propose");
+            assert!(item.error.is_none(), "deploy rejected: {:?}", item.error);
+            let (own_key, own_version) = item
+                .events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ProcessDeployed {
+                        process_definition_key,
+                        version,
+                        ..
+                    } => Some((*process_definition_key, *version)),
+                    _ => None,
+                })
+                .expect("each distinct deploy mints a version");
+            let resolution = item.deployment.expect("deploy carries its resolution");
+            assert_eq!(
+                resolution.processes,
+                vec![("p".to_string(), own_key, own_version)],
+                "resolution must be the deploy's own, not a concurrent sibling's"
+            );
+            versions.insert(own_version);
+        }
+        assert_eq!(versions.len(), N, "every deploy minted a distinct version");
+        // The pre-#2244 post-apply read would have reported the latest version
+        // for every deploy — the mixing this guards against.
+        let latest = engine
+            .with(|j| j.state().processes.get("p").map(|d| d.version))
+            .await;
+        assert_eq!(latest, versions.last().copied());
+
+        // An idempotent redeploy emits no definition event yet still resolves
+        // to the existing (latest) metadata, atomically.
+        // Concurrent proposals need not apply in task-index order, so first
+        // establish a known latest bundle sequentially, then redeploy it.
+        let known = part.propose_result(bundle(N), 150).await.expect("propose");
+        let known_resolution = known.deployment.expect("resolution");
+        assert!(
+            known
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::ProcessDeployed { .. }))
+        );
+        let again = part.propose_result(bundle(N), 200).await.expect("propose");
+        assert!(
+            !again
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::ProcessDeployed { .. })),
+            "identical redeploy must be idempotent"
+        );
+        assert_eq!(again.deployment.expect("resolution"), known_resolution);
+        // A non-deployment command carries no resolution.
+        let other = part
+            .propose_result(Command::create_instance("p"), 300)
+            .await
+            .expect("propose");
+        assert!(other.deployment.is_none());
     }
 
     /// #1570: proposing `CancelInstance` through `RaftPartition::propose`

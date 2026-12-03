@@ -604,6 +604,14 @@
         "version": 1
       }
     },
+    "deleted_resource_archive": {
+      "decisions": {},
+      "drgs": {},
+      "forms": {},
+      "processes": {},
+      "resources": {}
+    },
+    "deleted_resources": {},
     "event_gateway_runtime_latched": true,
     "form_versions": {},
     "forms": {},
