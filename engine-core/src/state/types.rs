@@ -105,6 +105,48 @@ pub enum ProcessInstanceState {
     Suspended,
 }
 
+impl ProcessInstanceState {
+    /// The states that count as a *live* instance for resource deletion
+    /// (#1954): the single source of truth shared by the engine's
+    /// deploy-partition check and the server's cluster-wide check.
+    pub const LIVE_FOR_DELETION: [ProcessInstanceState; 3] = [
+        ProcessInstanceState::Active,
+        ProcessInstanceState::Suspended,
+        ProcessInstanceState::Terminating,
+    ];
+
+    /// Whether an instance in this state blocks deleting its definition.
+    pub fn blocks_resource_deletion(self) -> bool {
+        let mut i = 0;
+        while i < Self::LIVE_FOR_DELETION.len() {
+            if Self::LIVE_FOR_DELETION[i] == self {
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod live_for_deletion_tests {
+    use super::ProcessInstanceState as S;
+
+    #[test]
+    fn live_for_deletion_is_exactly_the_non_terminal_states() {
+        for s in [
+            S::Active,
+            S::Suspended,
+            S::Terminating,
+            S::Completed,
+            S::Terminated,
+        ] {
+            let expected = !matches!(s, S::Completed | S::Terminated);
+            assert_eq!(s.blocks_resource_deletion(), expected, "{s:?}");
+        }
+    }
+}
+
 /// An event-based gateway's recorded trigger (#2004): the catch whose event
 /// fired and the element instance key its direct activation uses. See
 /// `docs/adr/0067-event-gateway-runtime-latch.md` for the arbitration and
@@ -2958,6 +3000,26 @@ pub struct State {
     /// (#2186).
     #[cfg_attr(feature = "serde", serde(default))]
     pub process_definition_suspension_revisions: BTreeMap<Key, u64>,
+    /// Tombstones of deleted resources (#1954): resource key → the kind
+    /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
+    /// ignored, so an out-of-order durable copy or a re-seed can never
+    /// resurrect a deleted version, and the deployment seed carries the
+    /// deletions so a seeded replica drops them too. `serde(default)` so older
+    /// snapshots deserialize with none deleted.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deleted_resources: BTreeMap<Key, crate::engine::resource_deletion::DeletedResourceKind>,
+    /// The versions `ResourceDeleted` removed (#1954), kept so the deployment
+    /// seed can still hand a freshly built replica every definition its
+    /// partition's log may reference. Deployments reach partitions other than
+    /// the deployment partition outside their logs, so a replica rebuilt
+    /// empty replays its log against the seed; a `CreateInstance` committed
+    /// before the deletion must still resolve there, and the log's own
+    /// deletion copy removes the version afterwards. Never read for
+    /// resolution; only its process ids are consulted, to prove a
+    /// key-less dispatched start of a deleted process final.
+    /// `serde(default)`: older snapshots carry none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deleted_resource_archive: DeletedResourceArchive,
     pub instances: BTreeMap<Key, ProcessInstance>,
     pub jobs: BTreeMap<Key, Job>,
     /// The **settlement ledger** (#1181): for each *leased* job, every recorded
@@ -3939,6 +4001,23 @@ impl State {
 
 /// A deployed decision requirements graph together with the identity the engine
 /// assigned it at deploy time.
+/// Deleted resource versions by key (#1954): see
+/// [`State::deleted_resource_archive`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DeletedResourceArchive {
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub processes: BTreeMap<Key, DeployedProcess>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub drgs: BTreeMap<Key, DeployedDrg>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub decisions: BTreeMap<Key, DeployedDecision>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub forms: BTreeMap<Key, DeployedForm>,
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub resources: BTreeMap<Key, DeployedResource>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DeployedDrg {
@@ -4724,6 +4803,66 @@ impl State {
                     revision: self.definition_suspension_revision(key),
                 },
             )
+            .collect()
+    }
+
+    /// Classifies `key` against the deployed resource versions (#1954): the
+    /// kind of deployed resource it names, or `None`. A decision key is not a
+    /// deletable resource (Camunda deletes the whole DRG by its key).
+    pub fn deployed_resource_kind(
+        &self,
+        key: Key,
+    ) -> Option<crate::engine::resource_deletion::DeletedResourceKind> {
+        if self.process_by_key(key).is_some() {
+            Some(crate::engine::resource_deletion::DeletedResourceKind::Process)
+        } else if self.decision_requirements_versions.contains_key(&key)
+            || self.decision_requirements.values().any(|d| d.key == key)
+        {
+            Some(crate::engine::resource_deletion::DeletedResourceKind::DecisionRequirements)
+        } else if self.form_versions.contains_key(&key) || self.forms.values().any(|f| f.key == key)
+        {
+            Some(crate::engine::resource_deletion::DeletedResourceKind::Form)
+        } else if self.resource_versions.contains_key(&key)
+            || self.resources.values().any(|r| r.key == key)
+        {
+            Some(crate::engine::resource_deletion::DeletedResourceKind::Resource)
+        } else {
+            None
+        }
+    }
+
+    /// The number of resident live (active, suspended or terminating)
+    /// instances that may be executing process-definition version `key`
+    /// (#1954). A legacy instance created before definition-key pinning
+    /// (`process_definition_key == 0`) resolves its definition by process id
+    /// ([`Self::definition_for`]), so its exact version is unknown: it counts
+    /// against EVERY version of its process id (fail closed), never against
+    /// none.
+    pub fn live_instances_of_definition(&self, key: Key) -> usize {
+        let process_id = self.process_by_key(key).map(|d| d.definition.id.as_str());
+        self.instances
+            .values()
+            .filter(|i| {
+                i.state.blocks_resource_deletion()
+                    && (i.process_definition_key == key
+                        || (i.process_definition_key == 0
+                            && process_id == Some(i.process_id.as_str())))
+            })
+            .count()
+    }
+
+    /// The deployment-seed records of every deleted resource (#1954): one
+    /// `ResourceDeleted` per tombstone, so a seeded replica that already holds
+    /// a deleted version drops it, and never re-installs it from the seed's
+    /// own deploy records (which no longer carry it). Empty when nothing was
+    /// ever deleted, which keeps such a seed decodable by old-binary peers.
+    pub fn resource_deletion_seed(&self) -> Vec<crate::event::Event> {
+        self.deleted_resources
+            .iter()
+            .map(|(key, kind)| crate::event::Event::ResourceDeleted {
+                resource_key: *key,
+                kind: *kind,
+            })
             .collect()
     }
 

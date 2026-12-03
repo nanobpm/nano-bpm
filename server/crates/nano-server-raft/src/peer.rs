@@ -1092,6 +1092,25 @@ impl PeerLink {
         .await
     }
 
+    /// Forwards a resource deletion (#1954) to this peer (the deploy-partition
+    /// owner), which applies it like a deployment and fans it out. A 200 reply
+    /// carries the deleted resource's kind. `operation_reference` is stamped
+    /// on every record the deletion produces.
+    pub async fn delete_resource(
+        &self,
+        resource_key: u64,
+        operation_reference: Option<i64>,
+        delete_history: bool,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::DeleteResource {
+            corr,
+            resource_key,
+            operation_reference,
+            delete_history,
+        })
+        .await
+    }
+
     /// Asks this peer for the keys of the instances of `process_definition_keys`
     /// its read model projects in the state a definition suspend
     /// (`suspended = false`: ACTIVE) or resume (`suspended = true`: SUSPENDED)
@@ -1100,11 +1119,13 @@ impl PeerLink {
         &self,
         process_definition_keys: Vec<u64>,
         suspended: bool,
+        terminating: bool,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::ListDefinitionInstances {
             corr,
             process_definition_keys,
             suspended,
+            terminating,
         })
         .await
     }
@@ -1502,6 +1523,28 @@ impl PeerLink {
                 corr,
                 partition,
                 command,
+            }
+        })
+        .await
+    }
+
+    /// Applies the per-partition copy of a committed resource deletion
+    /// (#1954) on global `partition`, which the peer leads, through that
+    /// partition's Raft log. Idempotent on the receiver.
+    pub async fn apply_resource_deletion(
+        &self,
+        partition: u64,
+        resource_key: u64,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        operation_reference: Option<i64>,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(fast_forward_timeout(), |corr| {
+            ClientFrame::ApplyResourceDeletion {
+                corr,
+                partition,
+                resource_key,
+                kind,
+                operation_reference,
             }
         })
         .await

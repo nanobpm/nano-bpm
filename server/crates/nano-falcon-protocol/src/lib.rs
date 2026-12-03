@@ -222,6 +222,75 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #1954: the resource-deletion forward round-trips its exact wire shape.
+    #[test]
+    fn delete_resource_wire_shape() {
+        let wire = serde_json::json!({"type": "deleteResource", "corr": 5, "resourceKey": 42});
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::DeleteResource {
+            corr,
+            resource_key,
+            operation_reference,
+            delete_history,
+        } = &frame
+        else {
+            panic!("decodes as a resource-deletion forward");
+        };
+        assert_eq!(
+            (*corr, *resource_key, *operation_reference, *delete_history),
+            (5, 42, None, false)
+        );
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // The operationReference rides additively on the wire.
+        let wire = serde_json::json!({
+            "type": "deleteResource", "corr": 5, "resourceKey": 42, "operationReference": 77
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::DeleteResource {
+            operation_reference,
+            ..
+        } = &frame
+        else {
+            panic!("decodes as a resource-deletion forward");
+        };
+        assert_eq!(*operation_reference, Some(77));
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // deleteHistory rides additively too, so the owner can re-validate.
+        let wire = serde_json::json!({
+            "type": "deleteResource", "corr": 5, "resourceKey": 42, "deleteHistory": true
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::DeleteResource { delete_history, .. } = &frame else {
+            panic!("decodes as a resource-deletion forward");
+        };
+        assert!(*delete_history);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
+    /// #1954: the per-partition resource-deletion copy round-trips its exact
+    /// wire shape.
+    #[test]
+    fn apply_resource_deletion_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "applyResourceDeletion", "corr": 5, "partition": 2,
+            "resourceKey": 42, "kind": "DecisionRequirements"
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ApplyResourceDeletion {
+                corr: 5,
+                partition: 2,
+                resource_key: 42,
+                kind: nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
+                operation_reference: None,
+            }
+        ));
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #2179: the definition-suspension forward round-trips its exact wire
     /// shape (both selection forms) and its outcome body.
     #[test]
@@ -281,6 +350,7 @@ mod lease_contract_tests {
             corr,
             process_definition_keys,
             suspended,
+            terminating,
         } = &frame
         else {
             panic!("decodes as a definition-instance listing");
@@ -289,8 +359,22 @@ mod lease_contract_tests {
             (*corr, process_definition_keys.as_slice(), *suspended),
             (5, &[7u64, 9][..], true)
         );
+        assert!(!*terminating, "absent `terminating` decodes as false");
         assert!(!frame.is_public());
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        let wire_t = serde_json::json!({
+            "type": "listDefinitionInstances", "corr": 5,
+            "processDefinitionKeys": [7], "suspended": false, "terminating": true
+        });
+        let frame_t: ClientFrame = serde_json::from_value(wire_t.clone()).unwrap();
+        assert!(matches!(
+            frame_t,
+            ClientFrame::ListDefinitionInstances {
+                terminating: true,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(&frame_t).unwrap(), wire_t);
     }
 
     /// #1600 (#1556 step 4): `PublishMessage`, `RouteSubscription` and
@@ -909,6 +993,34 @@ pub enum ClientFrame {
         corr: u64,
         process_definition_keys: Vec<u64>,
         suspended: bool,
+        /// Additive (#1954): list `TERMINATING` instances instead (takes
+        /// precedence over `suspended`). Only sent by a resource deletion,
+        /// which is gated on every peer advertising
+        /// `FEATURE_RESOURCE_DELETION`, so every recipient understands it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        terminating: bool,
+    },
+    /// **Intra-cluster only.** A gateway that does not own the deploy partition
+    /// (partition 0) forwards a resource deletion (#1954) to its owner, which
+    /// applies `Command::DeleteResource` like a deployment and fans the
+    /// `ResourceDeleted` event out. Answered by a `CommandResult`: 200 with the
+    /// deleted resource's `DeletedResourceKind` as JSON, or 404/409/503/5xx
+    /// with the detail string. Only sent while every peer advertises
+    /// `FEATURE_RESOURCE_DELETION` (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    DeleteResource {
+        corr: u64,
+        resource_key: u64,
+        /// The REST request's `operationReference`, stamped on every record
+        /// the owner journals and on the `ResourceDeleted` fan-out. Additive
+        /// and serde-defaulted so a frame from an older peer still decodes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_reference: Option<i64>,
+        /// The REST request's `deleteHistory`, so the owner re-validates the
+        /// resource kind (a DRD rejects) before mutating. Additive and
+        /// serde-defaulted: an older peer's frame decodes as `false`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        delete_history: bool,
     },
     /// **Intra-cluster only.** A gateway forwards a by-key process-instance
     /// resumption to the peer that owns the instance's partition. Answered by a
@@ -1393,6 +1505,24 @@ pub enum ClientFrame {
         corr: u64,
         partition: u64,
         command: nanobpmn_engine_core::Command,
+    },
+    /// **Intra-cluster only.** Applies the per-partition copy of a committed
+    /// resource deletion (#1954, `Command::DeleteResource` with
+    /// `distributed: Some(kind)`) on global partition `partition`, which the
+    /// receiving node leads, through that partition's own Raft log, so every
+    /// replica removes the resource at the same log position. Idempotent: a
+    /// partition already holding the tombstone commits nothing. Sent only
+    /// while every peer advertises [`cluster_join::FEATURE_RESOURCE_DELETION`].
+    /// Answered by a `CommandResult`: 200 (no body) or 503/5xx with the
+    /// detail string.
+    #[serde(rename_all = "camelCase")]
+    ApplyResourceDeletion {
+        corr: u64,
+        partition: u64,
+        resource_key: u64,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_reference: Option<i64>,
     },
 }
 

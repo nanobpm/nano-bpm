@@ -1150,6 +1150,7 @@ async fn handle_client_frame(
         ClientFrame::DeleteInstanceHistory { .. } => "delete_instance_history",
         ClientFrame::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
         ClientFrame::ListDefinitionInstances { .. } => "list_definition_instances",
+        ClientFrame::DeleteResource { .. } => "delete_resource",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
         ClientFrame::RouteSubscription { .. } => "route_subscription",
@@ -1160,6 +1161,7 @@ async fn handle_client_frame(
         ClientFrame::ForwardAgentInstance { .. } => "forward_agent_instance",
         ClientFrame::ResolveIncident { .. } => "resolve_incident",
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
+        ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::SetVariables { .. } => "set_variables",
         ClientFrame::ActivateJobs { .. } => "activate_jobs",
         ClientFrame::GetByKey { .. } => "get_by_key",
@@ -1843,10 +1845,14 @@ async fn handle_client_frame(
             corr,
             process_definition_keys,
             suspended,
+            terminating,
         } => {
-            // A gateway collecting a definition suspend/resume batch (#2205):
-            // answer from this node's own read model only, never fan out again.
-            let from = if suspended {
+            // A gateway collecting a definition suspend/resume batch (#2205)
+            // or a resource deletion's live check (#1954): answer from this
+            // node's own read model only, never fan out again.
+            let from = if terminating {
+                nanobpmn_engine_core::ProcessInstanceState::Terminating
+            } else if suspended {
                 nanobpmn_engine_core::ProcessInstanceState::Suspended
             } else {
                 nanobpmn_engine_core::ProcessInstanceState::Active
@@ -1857,6 +1863,32 @@ async fn handle_client_frame(
                 status: 200,
                 body: Some(Value::from(keys)),
             });
+        }
+        ClientFrame::DeleteResource {
+            corr,
+            resource_key,
+            operation_reference,
+            delete_history,
+        } => {
+            // A non-owner gateway forwarded this to the deploy-partition owner
+            // (#1954). Apply it locally only: a node that no longer owns
+            // partition 0 answers 503 and never forwards again.
+            let frame = match server
+                .delete_resource_local(resource_key, operation_reference, delete_history)
+                .await
+            {
+                Ok(kind) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: serde_json::to_value(kind).ok(),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
         }
         ClientFrame::InstallDeploymentIntoPartition {
             corr,
@@ -2231,6 +2263,30 @@ async fn handle_client_frame(
                     corr,
                     status: 200,
                     body: Some(serde_json::to_value(record).unwrap_or(Value::Null)),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(reply);
+        }
+        ClientFrame::ApplyResourceDeletion {
+            corr,
+            partition,
+            resource_key,
+            kind,
+            operation_reference,
+        } => {
+            let reply = match server
+                .apply_resource_deletion_local(partition, resource_key, kind, operation_reference)
+                .await
+            {
+                Ok(()) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: None,
                 },
                 Err((status, message)) => ServerFrame::CommandResult {
                     corr,
