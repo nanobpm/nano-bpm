@@ -541,6 +541,15 @@ impl Engine {
                         process_definition_key: resolved_key,
                     });
                 }
+                // A definition fenced by an in-flight deletion admits no new
+                // instance on this partition (#2279): retryable.
+                if resource_deletion::creation_fenced(
+                    self.state.deletion_fenced_resources.contains(&resolved_key),
+                ) {
+                    return Err(EngineError::ResourceDeletionInProgress {
+                        resource_key: resolved_key,
+                    });
+                }
                 // A by-key request may carry an empty `process_id`; use the
                 // resolved definition's id so the event and indices are coherent.
                 let process_id = process.definition.id.clone();
@@ -2983,6 +2992,13 @@ impl Engine {
                                 process_definition_key: p.key,
                             });
                         }
+                        if resource_deletion::creation_fenced(
+                            self.state.deletion_fenced_resources.contains(&p.key),
+                        ) {
+                            return Err(EngineError::ResourceDeletionInProgress {
+                                resource_key: p.key,
+                            });
+                        }
                         vec![(p.key, p.definition.clone())]
                     }
                     None => self
@@ -2990,10 +3006,13 @@ impl Engine {
                         .processes
                         .values()
                         .filter(|p| has_conditional_start(&p.definition))
-                        // A suspended definition starts no instance (#2177).
+                        // A suspended definition starts no instance (#2177),
+                        // nor does one fenced by an in-flight deletion (#2279).
                         .filter(|p| {
                             definition_suspension::creation_allowed(
                                 self.state.suspended_process_definitions.contains(&p.key),
+                            ) && !resource_deletion::creation_fenced(
+                                self.state.deletion_fenced_resources.contains(&p.key),
                             )
                         })
                         .map(|p| (p.key, p.definition.clone()))
@@ -3767,6 +3786,52 @@ impl Engine {
                     == resource_deletion::DeletionStep::Delete
                 {
                     self.emit(&mut log, Event::ResourceDeleted { resource_key, kind });
+                }
+            }
+
+            Command::FenceResourceDeletion {
+                resource_key,
+                release,
+            } => {
+                // Gather (#2279): the tombstone, the held fence and the live
+                // instances of the definition resident on this partition at
+                // this log position.
+                let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+                let fenced = self.state.deletion_fenced_resources.contains(&resource_key);
+                if release {
+                    if resource_deletion::release_emits(fenced) {
+                        self.emit(
+                            &mut log,
+                            Event::ResourceDeletionFenceChanged {
+                                partition: self.partition_id,
+                                resource_key,
+                                fenced: false,
+                            },
+                        );
+                    }
+                } else {
+                    let live = self.state.live_instances_of_definition(resource_key);
+                    // Decide: the pure kernel.
+                    match resource_deletion::fence_step(tombstoned, fenced, live) {
+                        resource_deletion::FenceStep::RejectLiveInstances => {
+                            return Err(EngineError::ResourceHasLiveInstances {
+                                resource_key,
+                                live_instances: live,
+                            });
+                        }
+                        resource_deletion::FenceStep::Fence => {
+                            self.emit(
+                                &mut log,
+                                Event::ResourceDeletionFenceChanged {
+                                    partition: self.partition_id,
+                                    resource_key,
+                                    fenced: true,
+                                },
+                            );
+                        }
+                        resource_deletion::FenceStep::AlreadyFenced
+                        | resource_deletion::FenceStep::AlreadyDeleted => {}
+                    }
                 }
             }
 
@@ -4709,8 +4774,22 @@ impl Engine {
                             .state
                             .suspended_process_definitions
                             .contains(&target_key),
+                        target_fenced: self
+                            .state
+                            .deletion_fenced_resources
+                            .contains(&target_key),
                     },
                 );
+                // A start held back by an in-flight deletion (#2279): reject
+                // retryably, like a not-yet-installed target, so the delivery
+                // is NOT recorded and the sender re-delivers once the deletion
+                // has resolved (suppressed when it completed, started when it
+                // was rejected).
+                if step == resource_deletion::DispatchedStartStep::DeletionInProgress {
+                    return Err(EngineError::ResourceDeletionInProgress {
+                        resource_key: target_key,
+                    });
+                }
                 // A definition this partition has never installed (no
                 // surviving version, no deletion tombstone) is not final: the
                 // deployment may simply not have reached this partition yet.

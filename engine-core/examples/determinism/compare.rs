@@ -288,6 +288,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
         FieldRule::EntityMap,
     ),
     ("deleted_resources", FieldRule::EntityMap),
+    ("deletion_fenced_resources", FieldRule::KeySet),
     ("deleted_resource_archive", FieldRule::Exact),
     ("jobs_by_instance", FieldRule::KeyIndex),
     ("inflight_by_process", FieldRule::InflightCount),

@@ -612,6 +612,7 @@
       "resources": {}
     },
     "deleted_resources": {},
+    "deletion_fenced_resources": [],
     "event_gateway_runtime_latched": true,
     "form_versions": {},
     "forms": {},

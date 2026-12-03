@@ -933,3 +933,132 @@ fn pinned_message_start_resolves_legacy_snapshot_definition() {
     assert!(result.is_ok(), "{result:?}");
     assert!(engine.state.routed_deliveries.contains(84));
 }
+
+fn fence(engine: &mut Engine, key: Key, release: bool) -> Result<Vec<Event>, EngineError> {
+    engine.apply_command(Command::FenceResourceDeletion {
+        resource_key: key,
+        release,
+    })
+}
+
+/// #2279: the cross-partition start fence is decided at the partition's own
+/// log position. A live instance created before it rejects the fence (and
+/// installs nothing), so there is no window between the live check and the
+/// fence; once installed, a `CreateInstance` ordered after it is refused
+/// retryably, until the fence is released.
+#[test]
+fn fence_rejects_live_instances_and_refuses_creation_until_released() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let pi = instance_key(&create(&mut engine, Some(v1)).unwrap());
+    assert_eq!(
+        fence(&mut engine, v1, false).unwrap_err(),
+        EngineError::ResourceHasLiveInstances {
+            resource_key: v1,
+            live_instances: 1
+        }
+    );
+    assert!(engine.state().deletion_fenced_resources.is_empty());
+    engine
+        .apply_command(Command::CancelInstance {
+            instance_key: pi,
+            terminate_suspended: false,
+        })
+        .unwrap();
+
+    let events = fence(&mut engine, v1, false).unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ResourceDeletionFenceChanged { resource_key, fenced: true, .. } if *resource_key == v1
+    )));
+    // Idempotent: a retried fence emits nothing.
+    assert!(fence(&mut engine, v1, false).unwrap().is_empty());
+
+    for key in [Some(v1), None] {
+        let err = create(&mut engine, key).unwrap_err();
+        assert_eq!(
+            err,
+            EngineError::ResourceDeletionInProgress { resource_key: v1 }
+        );
+        let p = err.problem();
+        assert_eq!(p.status, 503);
+        assert!(p.retryable);
+        assert!(!err.is_environmental());
+    }
+
+    let events = fence(&mut engine, v1, true).unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ResourceDeletionFenceChanged { fenced: false, .. }
+    )));
+    assert!(fence(&mut engine, v1, true).unwrap().is_empty());
+    create(&mut engine, Some(v1)).unwrap();
+}
+
+/// #2279: the deletion's per-partition copy completes the fence (the
+/// tombstone takes over), and a fence after the tombstone is a no-op.
+#[test]
+fn deletion_copy_clears_the_fence_and_a_late_fence_is_a_no_op() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    fence(&mut engine, v1, false).unwrap();
+    engine
+        .apply_command(Command::DeleteResource {
+            resource_key: v1,
+            distributed: Some(DeletedResourceKind::Process),
+        })
+        .unwrap();
+    assert!(engine.state().deletion_fenced_resources.is_empty());
+    assert!(fence(&mut engine, v1, false).unwrap().is_empty());
+    assert!(engine.state().deletion_fenced_resources.is_empty());
+}
+
+/// #2279: a routed start that reaches a fenced partition is rejected
+/// retryably and records no delivery, so the sender re-delivers it once the
+/// deletion resolves: here the deletion is rejected and the fence released,
+/// so the re-delivery starts the instance.
+#[test]
+fn dispatched_start_on_a_fenced_partition_is_retryable_not_lost() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    fence(&mut engine, v1, false).unwrap();
+    let dispatch = Command::DispatchStartInstance {
+        process_id: "orders".into(),
+        start_element_id: "start".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        message_start: None,
+        delivery_key: 83,
+        source_definition_key: v1,
+    };
+    let err = engine.apply_command(dispatch.clone()).unwrap_err();
+    assert_eq!(
+        err,
+        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+    );
+    assert!(err.problem().retryable);
+    fence(&mut engine, v1, true).unwrap();
+    let events = engine.apply_command(dispatch).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceCreated { .. })));
+}
+
+/// #2279: the fence record routes by its explicit partition (its resource
+/// key was minted on the deployment partition) and never advances the key
+/// allocator.
+#[test]
+fn fence_record_routes_by_its_partition_and_mints_nothing() {
+    let event = Event::ResourceDeletionFenceChanged {
+        partition: 3,
+        resource_key: crate::state::compose_key(0, 7),
+        fenced: true,
+    };
+    assert_eq!(event.owning_partition(), 3);
+    assert!(!event.is_deployment());
+    let mut next = 5;
+    event.advance_allocator(3, &mut next);
+    event.advance_allocator(0, &mut next);
+    assert_eq!(next, 5);
+}

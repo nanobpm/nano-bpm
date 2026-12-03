@@ -83,6 +83,7 @@ fn resource_deletion_dispatched_start_exact() {
         keyless: kani::any(),
         id_tombstoned: kani::any(),
         target_suspended: kani::any(),
+        target_fenced: kani::any(),
     };
     let step = dispatched_start_step(i);
     let by_key = i.pinned_tombstoned || i.source_tombstoned;
@@ -92,9 +93,33 @@ fn resource_deletion_dispatched_start_exact() {
     );
     assert!(
         (step == DispatchedStartStep::Start)
-            == (i.target_present && !by_key && !i.target_suspended)
+            == (i.target_present && !by_key && !i.target_suspended && !i.target_fenced)
+    );
+    assert!(
+        (step == DispatchedStartStep::DeletionInProgress)
+            == (i.target_present && !by_key && !i.target_suspended && i.target_fenced)
     );
     kani::cover!(step == DispatchedStartStep::NotYetInstalled);
     kani::cover!(step == DispatchedStartStep::Suppress);
     kani::cover!(step == DispatchedStartStep::Start);
+    kani::cover!(step == DispatchedStartStep::DeletionInProgress);
+}
+
+/// The cross-partition start fence (#2279): a tombstoned partition is never
+/// fenced, live instances always reject (the fence is never installed over a
+/// live instance), and a held fence is idempotent.
+#[kani::proof]
+fn resource_deletion_fence_step_exact() {
+    let tombstoned: bool = kani::any();
+    let fenced: bool = kani::any();
+    let live: usize = kani::any();
+    let step = fence_step(tombstoned, fenced, live);
+    assert!((step == FenceStep::AlreadyDeleted) == tombstoned);
+    assert!((step == FenceStep::RejectLiveInstances) == (!tombstoned && live > 0));
+    assert!((step == FenceStep::Fence) == (!tombstoned && live == 0 && !fenced));
+    assert!((step == FenceStep::AlreadyFenced) == (!tombstoned && live == 0 && fenced));
+    kani::cover!(step == FenceStep::AlreadyDeleted);
+    kani::cover!(step == FenceStep::RejectLiveInstances);
+    kani::cover!(step == FenceStep::AlreadyFenced);
+    kani::cover!(step == FenceStep::Fence);
 }

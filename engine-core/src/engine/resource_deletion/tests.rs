@@ -66,6 +66,8 @@ fn successor_latest_matches_reference_exhaustively() {
 
 /// The pre-kernel inline decision of `DispatchStartInstance`, kept verbatim
 /// as the oracle the extracted kernel must match over every input.
+/// The fence (#2279) is layered on top: a surviving target that would start
+/// is held back retryably while a deletion fence is held on it.
 fn legacy_dispatched_start(i: DispatchedStartInputs) -> DispatchedStartStep {
     let process_deleted = i.keyless && !i.target_present && i.id_tombstoned;
     let pinned_deleted = i.pinned_tombstoned || i.source_tombstoned || process_deleted;
@@ -74,6 +76,9 @@ fn legacy_dispatched_start(i: DispatchedStartInputs) -> DispatchedStartStep {
     }
     let target_suspended = pinned_deleted || !i.target_present || i.target_suspended;
     if crate::engine::definition_suspension::creation_allowed(target_suspended) {
+        if i.target_fenced {
+            return DispatchedStartStep::DeletionInProgress;
+        }
         DispatchedStartStep::Start
     } else {
         DispatchedStartStep::Suppress
@@ -82,7 +87,7 @@ fn legacy_dispatched_start(i: DispatchedStartInputs) -> DispatchedStartStep {
 
 #[test]
 fn dispatched_start_step_matches_legacy_over_all_inputs() {
-    for bits in 0u8..64 {
+    for bits in 0u8..128 {
         let b = |n: u8| bits & (1 << n) != 0;
         let i = DispatchedStartInputs {
             target_present: b(0),
@@ -91,6 +96,7 @@ fn dispatched_start_step_matches_legacy_over_all_inputs() {
             keyless: b(3),
             id_tombstoned: b(4),
             target_suspended: b(5),
+            target_fenced: b(6),
         };
         let step = dispatched_start_step(i);
         assert_eq!(step, legacy_dispatched_start(i), "{i:?}");
@@ -106,8 +112,42 @@ fn dispatched_start_step_matches_legacy_over_all_inputs() {
         // tombstone never suppresses a surviving target.
         assert_eq!(
             step == DispatchedStartStep::Start,
-            i.target_present && !final_by_key && !i.target_suspended,
+            i.target_present && !final_by_key && !i.target_suspended && !i.target_fenced,
+            "{i:?}"
+        );
+        // The fence only ever holds back a start that would otherwise run.
+        assert_eq!(
+            step == DispatchedStartStep::DeletionInProgress,
+            i.target_present && !final_by_key && !i.target_suspended && i.target_fenced,
             "{i:?}"
         );
     }
+}
+
+/// #2279: the fence decision over every input up to a small live count. A
+/// tombstone wins, live instances reject, a held fence is idempotent, and
+/// otherwise the fence is installed.
+#[test]
+fn fence_step_is_exact_over_every_input() {
+    for tombstoned in [false, true] {
+        for fenced in [false, true] {
+            for live in 0usize..4 {
+                let step = fence_step(tombstoned, fenced, live);
+                let expected = if tombstoned {
+                    FenceStep::AlreadyDeleted
+                } else if live > 0 {
+                    FenceStep::RejectLiveInstances
+                } else if fenced {
+                    FenceStep::AlreadyFenced
+                } else {
+                    FenceStep::Fence
+                };
+                assert_eq!(step, expected, "{tombstoned} {fenced} {live}");
+            }
+        }
+    }
+    assert!(release_emits(true));
+    assert!(!release_emits(false));
+    assert!(creation_fenced(true));
+    assert!(!creation_fenced(false));
 }
