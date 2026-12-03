@@ -12,14 +12,20 @@
 # with GitHub's immutable-releases setting (a published release takes no new
 # assets). Assets are never overwritten (`--clobber` is banned by
 # scripts/release-supply-chain.test.mjs). On a re-run (fail closed):
-#   * a published SHA256SUMS must equal ours exactly, so a different build can
-#     never fill in an asset an interrupted run did not upload,
+#   * <dir> must hold exactly SHA256SUMS and the files it lists (no extras),
+#   * a published SHA256SUMS must equal ours byte for byte, so a different
+#     build can never fill in an asset an interrupted run did not upload,
+#   * the release may carry no asset outside SHA256SUMS and its entries,
 #   * an asset already on the release must be fully uploaded and its
 #     GitHub-reported sha256 digest (or, without one, its downloaded content)
 #     must match ours; anything else fails the step, never replaced,
 #   * an asset on the release while SHA256SUMS is not fails (partial earlier
 #     upload that cannot be verified),
-#   * missing assets are uploaded, SHA256SUMS first.
+#   * missing assets are uploaded (SHA256SUMS first) ONLY to a draft; an
+#     already-public release is a no-op when complete and fails before any
+#     upload when incomplete,
+#   * the final asset set must be exactly SHA256SUMS and its entries before
+#     the draft is published.
 # Authenticates through GH_TOKEN. Needs gh, jq and sha256sum.
 set -euo pipefail
 
@@ -40,17 +46,25 @@ fi
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
 
-release="$(gh release view "$tag" --repo "$repo" --json isDraft,assets)"
-published="$(jq -r '.assets[].name' <<<"$release")"
-
-# Normalised manifest: "<sum> <name>" sorted, `*` binary markers dropped.
+# Names listed in our manifest (`*` binary markers dropped), plus SHA256SUMS.
 manifest() { awk '{ f = $2; sub(/^\*/, "", f); print $1, f }' "$1" | LC_ALL=C sort; }
+expected="$( { echo SHA256SUMS; manifest "$dir/SHA256SUMS" | awk '{ print $2 }'; } | LC_ALL=C sort -u)"
+local_files="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+[ "$local_files" = "$expected" ] \
+  || fail "$dir must hold exactly SHA256SUMS and the files it lists; extra: $(comm -23 <(echo "$local_files") <(echo "$expected") | tr '\n' ' ')"
+
+release="$(gh release view "$tag" --repo "$repo" --json isDraft,assets)"
+published="$(jq -r '.assets[].name' <<<"$release" | LC_ALL=C sort)"
+draft="$(jq -r '.isDraft' <<<"$release")"
+
+extra="$(comm -23 <(echo "$published" | sed '/^$/d') <(echo "$expected"))"
+[ -z "$extra" ] \
+  || fail "release $tag carries assets not listed in this build's SHA256SUMS: $(tr '\n' ' ' <<<"$extra"); delete the release to re-cut it"
 
 if grep -qx SHA256SUMS <<<"$published"; then
   gh release download "$tag" --repo "$repo" --pattern SHA256SUMS --dir "$tmp"
-  if [ "$(manifest "$tmp/SHA256SUMS")" != "$(manifest "$dir/SHA256SUMS")" ]; then
-    fail "release $tag already carries a SHA256SUMS that differs from this build's; refusing to mix builds (delete the release to re-cut it)"
-  fi
+  cmp -s "$tmp/SHA256SUMS" "$dir/SHA256SUMS" \
+    || fail "release $tag already carries a SHA256SUMS that differs from this build's; refusing to mix builds (delete the release to re-cut it)"
 fi
 
 while read -r sum name; do
@@ -70,21 +84,21 @@ while read -r sum name; do
     || fail "$name on release $tag has digest $digest, this build sha256:$sum; refusing to replace a published asset"
 done < <(manifest "$dir/SHA256SUMS")
 
+missing="$(comm -13 <(echo "$published" | sed '/^$/d') <(echo "$expected"))"
+if [ -n "$missing" ] && [ "$draft" != true ]; then
+  fail "release $tag is already public but lacks: $(tr '\n' ' ' <<<"$missing"); refusing to modify a published release (delete it to re-cut)"
+fi
 # SHA256SUMS goes up first, so any later partial upload stays verifiable.
-upload() {
-  local f="$1" name
-  name="$(basename "$f")"
-  if grep -qx -- "$name" <<<"$published"; then
-    echo "= $name already published"
-  else
-    gh release upload "$tag" "$f" --repo "$repo"
-  fi
-}
-upload "$dir/SHA256SUMS"
-for f in "$dir"/*; do
-  [ "$(basename "$f")" = SHA256SUMS ] || upload "$f"
-done
+if grep -qx SHA256SUMS <<<"$missing"; then gh release upload "$tag" "$dir/SHA256SUMS" --repo "$repo"; fi
+while read -r name; do
+  [ -n "$name" ] && [ "$name" != SHA256SUMS ] || continue
+  gh release upload "$tag" "$dir/$name" --repo "$repo"
+done <<<"$missing"
 
-if [ "$(jq -r '.isDraft' <<<"$release")" = true ]; then
+final="$(gh release view "$tag" --repo "$repo" --json assets | jq -r '.assets[].name' | LC_ALL=C sort)"
+[ "$final" = "$expected" ] \
+  || fail "release $tag assets after upload do not match SHA256SUMS exactly; not publishing"
+
+if [ "$draft" = true ]; then
   gh release edit "$tag" --repo "$repo" --draft=false
 fi

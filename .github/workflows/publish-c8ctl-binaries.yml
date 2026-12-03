@@ -11,10 +11,14 @@
 #
 # Prerequisites
 # -------------
-# 1. No personal access token (#2288): the release-automation GitHub App
-#    (`vars.RELEASE_APP_ID` + `secrets.RELEASE_APP_PRIVATE_KEY`, the same App
-#    the `prune-allowlist` job uses) must be INSTALLED on jwulf/c8ctl-plugin-nano.
-#    The `publish` job mints a short-lived installation token scoped to that
+# 1. No personal access token (#2288): a DEDICATED plugin-release GitHub App,
+#    installed ONLY on jwulf/c8ctl-plugin-nano (never the shared
+#    release-automation App the `prune-allowlist` job uses, so a leak of that
+#    key grants no plugin write access). Its client ID is the
+#    `PLUGIN_RELEASE_APP_CLIENT_ID` variable and its key the
+#    `PLUGIN_RELEASE_APP_PRIVATE_KEY` secret of the protected `gateway-release`
+#    environment (restrict its deployment rule to `v*` tags / release
+#    operators). The `publish` job mints a short-lived installation token scoped to that
 #    repo only, with "Contents: write" AND "Pull requests: write". The PR scope
 #    is required because the plugin's
 #    `main` ruleset rejects direct pushes, so the marker bump is landed via a
@@ -523,6 +527,8 @@ jobs:
     if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
+    # The plugin-release App key lives only in this protected environment.
+    environment: gateway-release
     permissions:
       contents: read
       id-token: write      # OIDC: Sigstore signing of the build provenance
@@ -558,15 +564,15 @@ jobs:
           subject-checksums: dist/SHA256SUMS
 
       # No personal access token (#2288): a short-lived installation token of
-      # the release-automation GitHub App, scoped to the plugin repo ONLY and to
-      # the two permissions the steps below need. The App must be installed on
-      # jwulf/c8ctl-plugin-nano; this step fails closed when it is not.
+      # the DEDICATED plugin-release GitHub App (installed only on
+      # jwulf/c8ctl-plugin-nano), scoped to that repo and to the two
+      # permissions the steps below need. Fails closed when unconfigured.
       - name: Mint the plugin-repo GitHub App token
         id: plugin-token
         uses: actions/create-github-app-token@v3
         with:
-          app-id: ${{ vars.RELEASE_APP_ID }}
-          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          client-id: ${{ vars.PLUGIN_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PLUGIN_RELEASE_APP_PRIVATE_KEY }}
           owner: jwulf
           repositories: c8ctl-plugin-nano
           permission-contents: write

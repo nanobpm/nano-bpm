@@ -46,11 +46,38 @@ function workflows() {
 }
 
 export function stripComments(text) {
-  return text
-    .split('\n')
-    .map((l) => l.replace(/(^|\s)#.*$/, ''))
-    .join('\n');
+  return joinContinuations(
+    text
+      .split('\n')
+      .map((l) => l.replace(/(^|\s)#.*$/, ''))
+      .join('\n'),
+  );
 }
+
+/** Join backslash-continued shell lines so a flag on a continuation line is seen with its command. */
+export function joinContinuations(text) {
+  return text.replace(/\\[ \t]*\n[ \t]*/g, ' ');
+}
+
+const GH_CREATE_VALUE_FLAGS = new Set(['--repo', '-R', '--title', '-t', '--notes', '-n', '--notes-file', '-F',
+  '--target', '--discussion-category', '--notes-start-tag']);
+
+/** Does a `gh release create` command attach files (positional args beyond the tag)? */
+export function releaseCreateAttachesAssets(text) {
+  for (const m of text.matchAll(/\bgh release create\b([^\n;|&]*)/g)) {
+    const toks = m[1].match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+    let positional = 0;
+    for (let i = 0; i < toks.length; i++) {
+      if (toks[i].startsWith('-')) { if (GH_CREATE_VALUE_FLAGS.has(toks[i])) i++; continue; }
+      positional++;
+    }
+    if (positional > 1) return true;
+  }
+  return false;
+}
+
+/** `gh release upload ... --clobber` anywhere in one (continuation-joined) command. */
+export const CLOBBER = /\bgh release upload\b[^\n;|&]*--clobber\b/;
 
 const RELEASE_SCRIPTS = readdirSync(join(root, 'scripts'))
   .filter((f) => /release[\w-]*\.(mjs|js|sh)$/.test(f) && !/\.test\./.test(f))
@@ -58,7 +85,7 @@ const RELEASE_SCRIPTS = readdirSync(join(root, 'scripts'))
 
 /** Does the workflow attach binaries to a GitHub release (directly or via the helper)? */
 export function publishesBinaryAssets(text) {
-  return /\bgh release upload\b|scripts\/publish-release-assets\.sh\b/.test(text);
+  return /\bgh release upload\b|scripts\/publish-release-assets\.sh\b/.test(text) || releaseCreateAttachesAssets(text);
 }
 
 /**
@@ -124,6 +151,9 @@ export function binaryViolations(text) {
       const tokens = [...job.matchAll(/GH_TOKEN:\s*([^\n]*)/g)].map((m) => m[1].trim());
       if (!scoped || tokens.some((t) => t !== `\${{ steps.${app[1]}.outputs.token }}`))
         why.push(`${name}: plugin-repo writes must use a create-github-app-token output scoped to c8ctl-plugin-nano`);
+      // A dedicated App: the shared release-automation key must not grant plugin writes.
+      if (app && /secrets\.RELEASE_APP_PRIVATE_KEY\b|^\s*app-id:/m.test(app[2]))
+        why.push(`${name}: plugin-repo token must come from the dedicated plugin-release App (client-id), not the shared RELEASE_APP key`);
     }
   }
   if (/\bAWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)\b/.test(text))
@@ -131,7 +161,7 @@ export function binaryViolations(text) {
   // No long-lived token of any name (the default GITHUB_TOKEN is per-run).
   for (const m of text.matchAll(/\b(?:GH_TOKEN|GITHUB_TOKEN|token):\s*\$\{\{\s*secrets\.(\w+)/g))
     if (m[1] !== 'GITHUB_TOKEN') why.push(`uses the long-lived secret ${m[1]} as a GitHub token`);
-  if (/\bgh release upload\b[^\n]*--clobber\b/.test(text))
+  if (CLOBBER.test(joinContinuations(text)))
     why.push('overwrites published release assets with --clobber');
   return why;
 }
@@ -157,6 +187,39 @@ function npmManifests() {
   };
   walk(root, '', 0);
   return out;
+}
+
+const NPM_PUBLISH = /\bnpm publish\b|scripts\/bojtos-release\.mjs/;
+const PROVENANCE_ON = /NPM_CONFIG_PROVENANCE:\s*["']?true\b|--provenance\b(?!=false)/;
+
+/** Every step of every job: {job, text, jobEnv, preamble}. */
+export function splitSteps(text) {
+  const { preamble, jobs } = splitJobs(text);
+  const out = [];
+  for (const { name, text: job } of jobs) {
+    const lines = job.split('\n');
+    const at = lines.findIndex((l) => /^ {4}steps:\s*$/.test(l));
+    const head = at < 0 ? job : lines.slice(0, at).join('\n');
+    const jobEnv = /^ {4}env:[^\n]*\n((?: {6,}[^\n]*\n?)*)/m.exec(`${head}\n`)?.[0] ?? '';
+    if (at < 0) continue;
+    for (const l of lines.slice(at + 1)) {
+      if (/^ {6}- /.test(l)) out.push({ job: name, text: `${l}\n`, jobEnv });
+      else if (out.length && out[out.length - 1].job === name) out[out.length - 1].text += `${l}\n`;
+    }
+  }
+  const wfEnv = /^env:[^\n]*\n((?: +[^\n]*\n?)*)/m.exec(`${preamble}\n`)?.[0] ?? '';
+  return out.map((s) => ({ ...s, wfEnv }));
+}
+
+/** Why an npm publishing step lacks provenance in its effective env (step, then job, then workflow). */
+export function npmPublishViolations(text) {
+  const why = [];
+  for (const s of splitSteps(text)) {
+    if (!NPM_PUBLISH.test(s.text)) continue;
+    if (![s.text, s.jobEnv, s.wfEnv].some((t) => PROVENANCE_ON.test(t)))
+      why.push(`${s.job}: npm publish step does not enable provenance`);
+  }
+  return why;
 }
 
 const GOOD = [
@@ -252,8 +315,38 @@ test('binaryViolations: a PAT under any other name is flagged for plugin writes'
   const why = binaryViolations(pat).join('\n');
   assert.match(why, /SOME_OTHER_PAT/);
   assert.match(why, /create-github-app-token output scoped/);
+  const shared = GOOD.replace('repositories: c8ctl-plugin-nano',
+    'repositories: c8ctl-plugin-nano\n          app-id: ${{ vars.RELEASE_APP_ID }}\n          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}');
+  assert.match(binaryViolations(shared).join('\n'), /dedicated plugin-release App/);
   const unscoped = GOOD.replace('repositories: c8ctl-plugin-nano', 'repositories: other');
   assert.match(binaryViolations(unscoped).join('\n'), /scoped to c8ctl-plugin-nano/);
+});
+
+test('npmPublishViolations: provenance on a sibling step does not cover the publish step', () => {
+  const wf = (extra) => ['jobs:', '  publish:', ...extra, '    steps:',
+    '      - name: Build', '        env:', "          NPM_CONFIG_PROVENANCE: 'true'", '        run: npm run build',
+    '      - name: Publish a', '        env:', "          NPM_CONFIG_PROVENANCE: 'true'", '        run: npm publish',
+    '      - name: Publish b', '        run: npm publish --access public'].join('\n');
+  assert.match(npmPublishViolations(wf([])).join('\n'), /publish: npm publish step does not enable provenance/);
+  assert.equal(npmPublishViolations(wf([])).length, 1);
+  assert.deepEqual(npmPublishViolations(wf(['    env:', "      NPM_CONFIG_PROVENANCE: 'true'"])), []);
+  assert.deepEqual(npmPublishViolations(`env:\n  NPM_CONFIG_PROVENANCE: 'true'\n${wf([])}`), []);
+});
+
+test('binaryViolations: gh release create with files counts as a publish', () => {
+  assert.equal(releaseCreateAttachesAssets('gh release create v1 dist/a.bin --repo o/r --title t'), true);
+  assert.equal(releaseCreateAttachesAssets('gh release create "$tag" --repo o/r --draft --title "a b" --notes n'), false);
+  const bad = ['jobs:', '  rel:', '    steps:', '      - run: gh release create v1 dist/* --notes x'].join('\n');
+  assert.equal(publishesBinaryAssets(bad), true);
+  assert.match(binaryViolations(bad).join('\n'), /rel: publishes binaries without writing a SHA256SUMS/);
+});
+
+test('binaryViolations: --clobber on a continuation line is flagged', () => {
+  const multi = ['jobs:', '  up:', '    steps:', '      - run: |', '          gh release upload v1 dist/a \\',
+    '            --repo o/r \\', '            --clobber'].join('\n');
+  assert.match(binaryViolations(stripComments(multi)).join('\n'), /--clobber/);
+  assert.match(binaryViolations(multi).join('\n'), /--clobber/);
+  assert.equal(CLOBBER.test(stripComments('gh release upload v1 a \\\n  --clobber')), true);
 });
 
 test('provenanceViolations: disabling provenance is flagged', () => {
@@ -269,16 +362,15 @@ test('every binary publish is checksummed, attested, and free of long-lived cred
   assert.deepEqual(publishing.sort(), ['publish-c8ctl-binaries.yml', 'publish-processos-binaries.yml']);
   const offenders = workflows().flatMap(({ file, text }) => binaryViolations(text).map((w) => `${file}: ${w}`));
   for (const { file, text } of RELEASE_SCRIPTS)
-    if (/\bgh release upload\b[^\n]*--clobber\b/.test(text)) offenders.push(`${file}: overwrites release assets with --clobber`);
+    if (CLOBBER.test(text)) offenders.push(`${file}: overwrites release assets with --clobber`);
   assert.deepEqual(offenders, []);
 });
 
 test('every npm publish workflow enables provenance; manifests do not force it (local bootstrap)', () => {
-  const missing = workflows()
-    .filter(({ text }) => /\bnpm publish\b|scripts\/bojtos-release\.mjs/.test(text))
-    .filter(({ text }) => !/NPM_CONFIG_PROVENANCE:\s*["']?true\b|--provenance\b(?!=false)/.test(text))
-    .map(({ file }) => file);
+  const missing = workflows().flatMap(({ file, text }) => npmPublishViolations(text).map((w) => `${file}: ${w}`));
   assert.deepEqual(missing, []);
+  // Non-vacuous: the npm trains are still recognised as publishing.
+  assert.ok(workflows().filter(({ text }) => splitSteps(text).some((s) => NPM_PUBLISH.test(s.text))).length >= 5);
   // npm rejects provenance outside a supported CI provider, so forcing it in a
   // manifest or release script breaks the documented local first publish.
   const forced = [...RELEASE_SCRIPTS, ...npmManifests()]
@@ -366,7 +458,7 @@ test('publish-release-assets: an identical re-run is idempotent and publishes a 
 
 test('publish-release-assets: identical re-run verifies by download when GitHub reports no digest', () => {
   const r = runPublish((rel, dist) => {
-    seed(rel, { 'a.bin': 'build-2', '.nodigest': '' });
+    seed(rel, { 'a.bin': 'build-2', '.nodigest': '', '.draft': '' });
     execFileSync('cp', [join(dist, 'SHA256SUMS'), rel]);
   });
   assert.equal(r.status, 0, r.stderr);
@@ -407,4 +499,49 @@ test('publish-release-assets: a not-fully-uploaded asset fails closed', () => {
   });
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /not fully uploaded/);
+});
+
+test('publish-release-assets: a remote SHA256SUMS differing only in trailing text fails closed', () => {
+  const r = runPublish((rel, dist) => {
+    seed(rel, { '.draft': '' });
+    writeFileSync(join(rel, 'SHA256SUMS'), readFileSync(join(dist, 'SHA256SUMS'), 'utf8').replace(/a\.bin\n/, 'a.bin junk\n'));
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /SHA256SUMS that differs/);
+});
+
+test('publish-release-assets: a local file outside SHA256SUMS fails before any release change', () => {
+  const r = runPublish((rel, dist) => writeFileSync(join(dist, 'stray.txt'), 'x'));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /exactly SHA256SUMS and the files it lists/);
+  assert.deepEqual(r.files, []);
+});
+
+test('publish-release-assets: an extra asset already on the release fails closed', () => {
+  const r = runPublish((rel, dist) => {
+    seed(rel, { 'stray.bin': 'x', '.draft': '' });
+    execFileSync('cp', [join(dist, 'SHA256SUMS'), rel]);
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /not listed in this build's SHA256SUMS: stray\.bin/);
+  assert.equal(r.draft, true);
+});
+
+test('publish-release-assets: an incomplete PUBLIC release is never uploaded to', () => {
+  const r = runPublish((rel, dist) => {
+    seed(rel, { 'a.bin': 'build-2' });
+    execFileSync('cp', [join(dist, 'SHA256SUMS'), rel]);
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /already public but lacks: b\.bin/);
+  assert.deepEqual(r.files, ['SHA256SUMS', 'a.bin']);
+});
+
+test('publish-release-assets: a complete PUBLIC release is a no-op', () => {
+  const r = runPublish((rel, dist) => {
+    seed(rel, { 'a.bin': 'build-2', 'b.bin': 'b' });
+    execFileSync('cp', [join(dist, 'SHA256SUMS'), rel]);
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.files, ['SHA256SUMS', 'a.bin', 'b.bin']);
 });
