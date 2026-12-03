@@ -1265,6 +1265,12 @@ fn build_event_witnesses() -> Vec<Event> {
             delivery_key: 25,
             source_definition_key: 21,
         },
+        // The #2404 start-dispatch receipt frames (additive variants).
+        Event::StartInstanceDispatchDelivered {
+            delivery_key: 25,
+            partition: 1,
+        },
+        Event::StartInstanceDispatchAcknowledged { delivery_key: 25 },
         // The #2137 message-start lock frames (additive variants and an
         // additive `lock_partition` field, no version bump).
         Event::MessageStartEventCorrelated {

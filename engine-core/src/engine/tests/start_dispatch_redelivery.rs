@@ -1,0 +1,195 @@
+//! Durable redelivery of cross-partition start dispatches (#2404): a keyed
+//! `StartInstanceDispatched` stays in the sender's replicated
+//! `pending_start_dispatches` until the target acknowledges its delivery, so a
+//! sender restart before delivery re-drives the start instead of losing it
+//! (and leaving a message-start correlation key locked).
+use super::*;
+
+fn def() -> crate::model::ProcessDefinition {
+    ProcessBuilder::new("p")
+        .message_start_event("ms", "go")
+        .service_task("work", "w")
+        .end_event("end")
+        .connect("ms", "work")
+        .connect("work", "end")
+        .build()
+        .unwrap()
+}
+
+fn publish(key: &str) -> Command {
+    Command::CorrelateMessage {
+        message_name: "go".into(),
+        correlation_key: key.into(),
+        variables: BTreeMap::new(),
+        business_id: None,
+        message_key: None,
+        time_to_live: Some(0),
+        message_id: None,
+        deadline: None,
+    }
+}
+
+/// Sender partition 0 and target partition 1 of a two-partition cluster,
+/// with the deployment replicated to the target, and the first keyed
+/// dispatch the sender routed to partition 1 (with all sender events).
+fn dispatched() -> (Engine, Engine, Vec<Event>, Event) {
+    let mut sender = Engine::with_partition(0);
+    sender.set_num_partitions(2);
+    let mut log = sender.apply_command(Command::DeployProcess(def())).unwrap();
+    let mut target = Engine::with_partition(1);
+    target.set_num_partitions(2);
+    target
+        .apply_command(Command::InstallDeployment {
+            events: log.clone(),
+        })
+        .unwrap();
+    for i in 0..4 {
+        let events = sender
+            .apply_command_at(publish(&format!("k{i}")), 1_000)
+            .unwrap();
+        log.extend(events.iter().cloned());
+        if let Some(e) = events.iter().find(|e| {
+            matches!(e, Event::StartInstanceDispatched { target_partition: 1, delivery_key, .. } if *delivery_key != 0)
+        }) {
+            let e = e.clone();
+            return (sender, target, log, e);
+        }
+    }
+    panic!("no publish dispatched a keyed start to partition 1");
+}
+
+/// The command the host routes for a routable event (mirrors the server's
+/// `route_event` for the two events this protocol uses).
+fn routed(event: &Event) -> Command {
+    match event.clone() {
+        Event::StartInstanceDispatched {
+            process_id,
+            start_element_id,
+            variables,
+            tags,
+            business_id,
+            message_start,
+            delivery_key,
+            source_definition_key,
+            ..
+        } => Command::DispatchStartInstance {
+            process_id,
+            start_element_id,
+            variables,
+            tags,
+            business_id,
+            message_start,
+            delivery_key,
+            source_definition_key,
+        },
+        Event::StartInstanceDispatchDelivered { delivery_key, .. } => {
+            Command::AcknowledgeStartInstanceDispatch { delivery_key }
+        }
+        other => panic!("not a start-dispatch routing event: {other:?}"),
+    }
+}
+
+fn delivery_key_of(event: &Event) -> Key {
+    match event {
+        Event::StartInstanceDispatched { delivery_key, .. } => *delivery_key,
+        _ => unreachable!(),
+    }
+}
+
+fn instances(engine: &Engine) -> usize {
+    engine.state().instances.len()
+}
+
+/// The regression (#2404): the sender restarts (replay of its journal, and a
+/// snapshot restore) BEFORE the dispatch was delivered. The recovered sender
+/// still holds the exact dispatch, so the host re-drives it and the target
+/// mints the instance; the target's receipt then clears it on the sender.
+#[test]
+fn undelivered_dispatch_survives_a_sender_restart_and_is_redelivered() {
+    let (sender, mut target, log, dispatch) = dispatched();
+    let dk = delivery_key_of(&dispatch);
+    assert_eq!(sender.pending_start_dispatches(), vec![dispatch.clone()]);
+
+    // Restart before delivery: the in-memory routing pump is gone.
+    let mut replayed = Engine::replay(log);
+    replayed.set_num_partitions(2);
+    assert_eq!(replayed.pending_start_dispatches(), vec![dispatch.clone()]);
+    #[cfg(feature = "serde")]
+    let mut sender = {
+        let restored = Engine::from_snapshot(sender.snapshot());
+        assert_eq!(restored.pending_start_dispatches(), vec![dispatch.clone()]);
+        let json = serde_json::to_string(&sender.snapshot()).unwrap();
+        let decoded = Engine::from_snapshot(serde_json::from_str(&json).unwrap());
+        assert_eq!(decoded.pending_start_dispatches(), vec![dispatch.clone()]);
+        decoded
+    };
+    #[cfg(not(feature = "serde"))]
+    let mut sender = {
+        drop(sender);
+        replayed
+    };
+
+    // Re-drive from the recovered sender's durable state.
+    let redriven = sender.pending_start_dispatches();
+    assert_eq!(instances(&target), 0);
+    let delivered = target.apply_command(routed(&redriven[0])).unwrap();
+    assert_eq!(
+        instances(&target),
+        1,
+        "the start is not lost: {delivered:?}"
+    );
+    let receipt = delivered
+        .iter()
+        .find(|e| matches!(e, Event::StartInstanceDispatchDelivered { .. }))
+        .expect("the target acknowledges the delivery");
+    assert!(receipt.is_routable());
+    assert_eq!(receipt.owning_partition(), 1);
+    assert_eq!(
+        crate::partition_of(dk),
+        0,
+        "the receipt routes to the sender"
+    );
+
+    let acked = sender.apply_command(routed(receipt)).unwrap();
+    assert_eq!(
+        acked,
+        vec![Event::StartInstanceDispatchAcknowledged { delivery_key: dk }]
+    );
+    assert!(sender.pending_start_dispatches().is_empty());
+    // A duplicate receipt is a no-op.
+    assert!(sender.apply_command(routed(receipt)).unwrap().is_empty());
+}
+
+/// A re-delivery of an already-delivered dispatch (its receipt was lost)
+/// mints no second instance but re-acknowledges, so the sender stops
+/// re-driving it.
+#[test]
+fn redelivered_dispatch_is_deduplicated_and_reacknowledged() {
+    let (mut sender, mut target, _, dispatch) = dispatched();
+    let dk = delivery_key_of(&dispatch);
+    target.apply_command(routed(&dispatch)).unwrap();
+    // The first receipt is lost; the sender re-drives.
+    let again = target.apply_command(routed(&dispatch)).unwrap();
+    assert_eq!(instances(&target), 1, "no second instance: {again:?}");
+    assert_eq!(
+        again,
+        vec![Event::StartInstanceDispatchDelivered {
+            delivery_key: dk,
+            partition: 1,
+        }]
+    );
+    sender.apply_command(routed(&again[0])).unwrap();
+    assert!(sender.pending_start_dispatches().is_empty());
+}
+
+/// An unkeyed (pre-#1497) dispatch has no recipient dedup, so re-driving it
+/// could mint twice: it is never retained.
+#[test]
+fn unkeyed_dispatch_is_not_retained() {
+    let mut legacy = dispatched().3;
+    if let Event::StartInstanceDispatched { delivery_key, .. } = &mut legacy {
+        *delivery_key = 0;
+    }
+    let replayed = Engine::replay(vec![legacy]);
+    assert!(replayed.pending_start_dispatches().is_empty());
+}

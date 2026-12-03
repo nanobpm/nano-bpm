@@ -270,6 +270,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("message_start_locks", FieldRule::Exact),
     ("message_start_deferred", FieldRule::Exact),
     ("message_start_lock_holders", FieldRule::EntityMap),
+    ("pending_start_dispatches", FieldRule::Exact),
     ("delivered_messages", FieldRule::EntityMap),
     ("next_buffered_seq", FieldRule::Exact),
     ("message_correlation_ack_used", FieldRule::Exact),

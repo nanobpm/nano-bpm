@@ -912,9 +912,21 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
         }
 
         // A routing marker on the deploy partition: the instance is created on
-        // the target partition (driven by the host's DispatchStartInstance), so
-        // there is no local state to mutate here.
-        Event::StartInstanceDispatched { .. } => {}
+        // the target partition (driven by the host's DispatchStartInstance).
+        // A keyed dispatch stays pending here until the target acknowledges
+        // its delivery (#2404), so a restart before delivery re-drives it
+        // instead of losing the start. An unkeyed (pre-#1497) dispatch has no
+        // recipient dedup, so re-driving it could mint twice: never retained.
+        Event::StartInstanceDispatched { delivery_key, .. } => {
+            if *delivery_key != 0 {
+                state
+                    .pending_start_dispatches
+                    .insert(*delivery_key, event.clone());
+            }
+        }
+        Event::StartInstanceDispatchAcknowledged { delivery_key } => {
+            state.pending_start_dispatches.remove(delivery_key);
+        }
         _ => unreachable!(),
     }
 }

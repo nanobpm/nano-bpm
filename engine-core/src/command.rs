@@ -928,6 +928,12 @@ pub enum Command {
         message_key: Key,
         instance_key: Key,
     },
+    /// The target partition's receipt (#2404), applied on the **sender**
+    /// partition (routed from [`crate::Event::StartInstanceDispatchDelivered`]),
+    /// that it processed the keyed dispatch `delivery_key`: the sender drops
+    /// it from [`crate::State::pending_start_dispatches`] so no restart
+    /// re-drives it. Idempotent: a no-op unless the dispatch is still pending.
+    AcknowledgeStartInstanceDispatch { delivery_key: Key },
     /// External "activate ad-hoc activities" command (#614 gap 3, Zeebe
     /// `AdHocSubProcessInstructionActivateProcessor` — REST
     /// `POST /element-instances/ad-hoc-activities/{key}/activation`): activate
@@ -1679,6 +1685,7 @@ impl Command {
                 h.key(*message_key);
                 h.key(*instance_key);
             }
+            Command::AcknowledgeStartInstanceDispatch { delivery_key } => h.key(*delivery_key),
             Command::ActivateAdHocActivities {
                 ad_hoc_instance_key,
                 ..
@@ -1764,6 +1771,9 @@ impl Command {
             Command::ModifyInstance { .. } => "modify_instance",
             Command::DispatchStartInstance { .. } => "dispatch_start_instance",
             Command::ReleaseMessageStartLock { .. } => "release_message_start_lock",
+            Command::AcknowledgeStartInstanceDispatch { .. } => {
+                "acknowledge_start_instance_dispatch"
+            }
             Command::ActivateAdHocActivities { .. } => "activate_ad_hoc_sub_process_activities",
             Command::CreateAgentInstance { .. } => "create_agent_instance",
             Command::UpdateAgentInstance { .. } => "update_agent_instance",

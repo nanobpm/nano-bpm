@@ -91,6 +91,17 @@
     }
   },
   {
+    "StartInstanceDispatchDelivered": {
+      "delivery_key": 25,
+      "partition": 1
+    }
+  },
+  {
+    "StartInstanceDispatchAcknowledged": {
+      "delivery_key": 25
+    }
+  },
+  {
     "MessageStartEventCorrelated": {
       "correlation_key": "c",
       "element_id": "start",

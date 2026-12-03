@@ -3119,6 +3119,22 @@ pub struct State {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub message_start_locks: BTreeMap<String, BTreeMap<String, Key>>,
+    /// Keyed cross-partition start dispatches this (sender) partition
+    /// emitted but whose delivery the target has not yet acknowledged (#2404):
+    /// `delivery_key` → the exact [`crate::Event::StartInstanceDispatched`].
+    /// The routing pump only holds a dispatch in memory, so without this a
+    /// sender restart before delivery lost the start (and could leave a
+    /// message-start correlation key locked). Derived only from
+    /// [`crate::Event::StartInstanceDispatched`] (insert, non-zero key) and
+    /// [`crate::Event::StartInstanceDispatchAcknowledged`] (remove); the host
+    /// re-drives every entry ([`crate::Engine::pending_start_dispatches`]),
+    /// and the target deduplicates by delivery key. `serde(default)`:
+    /// snapshots written before #2404 load with none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub pending_start_dispatches: BTreeMap<Key, crate::Event>,
     /// Message starts waiting for a held lock (#2137), in publish order:
     /// `process_id` → `correlation_key` → queue. Derived only from
     /// [`crate::Event::MessageStartDeferred`] /

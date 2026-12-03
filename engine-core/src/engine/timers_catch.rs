@@ -655,6 +655,22 @@ impl Engine {
             .collect()
     }
 
+    /// The keyed cross-partition start dispatches this (sender) partition
+    /// emitted whose delivery the target has not yet acknowledged (#2404),
+    /// rebuilt from durable state as the exact
+    /// [`Event::StartInstanceDispatched`] originally emitted. The host
+    /// re-drives these, so a dispatch held only in memory when the sender
+    /// restarted (or lost leadership) is not lost; the target deduplicates by
+    /// delivery key and answers every delivery with
+    /// [`Event::StartInstanceDispatchDelivered`]. Ordered by delivery key.
+    pub fn pending_start_dispatches(&self) -> Vec<Event> {
+        self.state
+            .pending_start_dispatches
+            .values()
+            .cloned()
+            .collect()
+    }
+
     /// The answers this (instance) partition gave to ack-paced deliveries
     /// whose settlement it has not yet seen (#1949): every pinned receipt,
     /// rebuilt as the exact [`Event::MessageCorrelationAcknowledging`] that

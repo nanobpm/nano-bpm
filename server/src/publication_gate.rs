@@ -546,8 +546,10 @@ impl StalledDeliveries {
     /// for the next pass. A pending resume handshake (#1949,
     /// `Engine::pending_resume_handshakes`) is paced the same way, keyed by
     /// `(subscription_key, 0)` (a real delivery key is never `0`), and so is
-    /// an unsettled ack (`Engine::pending_unsettled_receipts`). Any other
-    /// event is ignored.
+    /// an unsettled ack (`Engine::pending_unsettled_receipts`), and an
+    /// unacknowledged keyed start dispatch (#2404,
+    /// `Engine::pending_start_dispatches`, keyed `(0, delivery_key)`). Any
+    /// other event is ignored.
     pub(crate) fn due(&self, now: Vec<Event>) -> Vec<Event> {
         let identity = |event: &Event| match event {
             Event::RemoteMessageCorrelation {
@@ -567,6 +569,13 @@ impl StalledDeliveries {
                 delivery_key,
                 ..
             } => Some((*subscription_key, *delivery_key)),
+            // A keyed start dispatch not yet acknowledged (#2404,
+            // `Engine::pending_start_dispatches`): it addresses no
+            // subscription, so keyed `(0, delivery_key)` (a subscription key
+            // is never `0`).
+            Event::StartInstanceDispatched { delivery_key, .. } if *delivery_key != 0 => {
+                Some((0, *delivery_key))
+            }
             _ => None,
         };
         let mut previous = self.previous.lock().unwrap_or_else(|e| e.into_inner());

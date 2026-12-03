@@ -2516,6 +2516,20 @@ pub enum Event {
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
         source_definition_key: Key,
     },
+    /// The target partition processed a keyed routed
+    /// [`crate::Command::DispatchStartInstance`] (#2404): it minted the
+    /// instance, suppressed it terminally (deleted / suspended definition), or
+    /// found the delivery already recorded (a re-delivery). Either way the
+    /// sender need not re-deliver it any more. The host routes it as a
+    /// [`crate::Command::AcknowledgeStartInstanceDispatch`] to the sender
+    /// (`partition_of(delivery_key)`: the key was minted there), which drops
+    /// the dispatch from its durable pending set. State-neutral here;
+    /// `partition` is this (target) partition: the delivery key is foreign.
+    StartInstanceDispatchDelivered { delivery_key: Key, partition: u64 },
+    /// The sender received [`Event::StartInstanceDispatchDelivered`] (#2404):
+    /// the keyed [`Event::StartInstanceDispatched`] `delivery_key` leaves
+    /// [`crate::State::pending_start_dispatches`], so no restart re-drives it.
+    StartInstanceDispatchAcknowledged { delivery_key: Key },
 
     /// An engine-native AgentInstance was created (Camunda `AgentInstanceIntent.CREATED`,
     /// stable/8.10). Emitted when an [`crate::model::ElementKind::AgentTask`]
@@ -2834,6 +2848,8 @@ impl Event {
             | Event::MessageSubscriptionResumed { .. }
             | Event::MessageCorrelationSettled { .. }
             | Event::MessageCorrelationReceiptSettled { .. }
+            | Event::StartInstanceDispatchDelivered { .. }
+            | Event::StartInstanceDispatchAcknowledged { .. }
             | Event::RemoteBufferedDeliveryActivated { .. }
             | Event::EventGatewayRuntimeActivated { .. }
             | Event::MessageCorrelationAckV2Activated { .. }
@@ -2937,6 +2953,7 @@ impl Event {
                 | Event::MessageCorrelationSettled { .. }
                 | Event::MessageSubscriptionClosing { .. }
                 | Event::StartInstanceDispatched { .. }
+                | Event::StartInstanceDispatchDelivered { .. }
                 | Event::MessageStartLockReleaseDispatched { .. }
         )
     }
@@ -3059,6 +3076,7 @@ impl Event {
             | Event::MessageCorrelationAcknowledged { partition, .. }
             | Event::MessageSubscriptionResumed { partition, .. }
             | Event::MessageCorrelationSettled { partition, .. }
+            | Event::StartInstanceDispatchDelivered { partition, .. }
             | Event::RemoteBufferedDeliveryActivated { partition }
             | Event::EventGatewayRuntimeActivated { partition }
             | Event::MessageCorrelationAckV2Activated { partition } => *partition,
