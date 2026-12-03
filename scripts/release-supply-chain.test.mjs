@@ -89,7 +89,7 @@ const RELEASE_SCRIPTS = readdirSync(join(root, 'scripts'))
 
 /** Does the workflow attach binaries to a GitHub release (directly or via the helper)? */
 export function publishesBinaryAssets(text) {
-  return /\bgh release upload\b|scripts\/publish-release-assets\.sh\b/.test(text) || releaseCreateAttachesAssets(text);
+  return /\bgh release upload\b|scripts\/publish-release-assets\.sh\b|\baws s3 (?:cp|sync|mv)\b/.test(text) || releaseCreateAttachesAssets(text);
 }
 
 /**
@@ -156,9 +156,15 @@ export function binaryViolations(text) {
       const sumAt = first(SUMS_WRITER), attAt = first(/uses:\s*actions\/attest-build-provenance@/), pubAt = first(PUBLISH_STEP);
       if (sumAt >= 0 && attAt >= 0 && pubAt >= 0 && !(sumAt < attAt && attAt < pubAt))
         why.push(`${name}: SHA256SUMS must be written, then attested, before any asset is published`);
+      // The signing step always runs and its failure stops the job.
+      if (attAt >= 0 && /^ {8}(?:if|continue-on-error):/m.test(steps[attAt]))
+        why.push(`${name}: the attestation step must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
       if (!grants(perms, 'id-token') || !grants(perms, 'attestations'))
         why.push(`${name}: attestation needs \`id-token: write\` and \`attestations: write\` on this job`);
     }
+    // Release write access belongs to the publishing job, never inherited by build legs.
+    if (!/^ {4}permissions:/m.test(job) && grants(effectivePermissions(preamble, ''), 'contents') && publishesBinaryAssets(text))
+      why.push(`${name}: inherits workflow-level \`contents: write\`; grant it only on the publishing job`);
     if (/\baws s3\b/.test(job)) {
       const creds = /uses:\s*aws-actions\/configure-aws-credentials@[^\n]*\n((?:\s{8,}[^\n]*\n?)*)/.exec(job);
       if (!creds || !/role-to-assume:/.test(creds[1]))
@@ -393,6 +399,35 @@ test('npmPublishViolations: the nearest setting wins and command flags override 
   const jobOff = ["env:", "  NPM_CONFIG_PROVENANCE: 'true'", 'jobs:', '  publish:', '    env:',
     '      NPM_CONFIG_PROVENANCE: ${{ false }}', '    steps:', '      - run: npm publish'].join('\n');
   assert.equal(npmPublishViolations(jobOff).length, 1);
+});
+
+test('binaryViolations: an S3-only binary publish needs SHA256SUMS + attestation, in order', () => {
+  const s3Only = [
+    'jobs:', '  publish:', '    environment: release', '    permissions:', '      id-token: write', '    steps:',
+    '      - uses: aws-actions/configure-aws-credentials@v5', '        with:', '          role-to-assume: r',
+    '      - run: aws s3 cp dist/x s3://b/x',
+  ].join('\n');
+  const why = binaryViolations(s3Only).join('\n');
+  assert.match(why, /without writing a SHA256SUMS/);
+  assert.match(why, /without actions\/attest-build-provenance/);
+  // S3 mirror moved above signing: the order check sees it.
+  const mirrorFirst = GOOD.replace('      - run: aws s3 cp dist/x s3://b/x', '')
+    .replace("      - run: (cd dist && sha256sum -- * > SHA256SUMS)", "      - run: aws s3 cp dist/x s3://b/x\n      - run: (cd dist && sha256sum -- * > SHA256SUMS)");
+  assert.match(binaryViolations(mirrorFirst).join('\n'), /written, then attested, before any asset is published/);
+});
+
+test('binaryViolations: a skipped or failure-tolerant signing step is flagged', () => {
+  const at = '      - uses: actions/attest-build-provenance@v3\n';
+  for (const extra of ["        if: ${{ env.SIGN == 'yes' }}\n", '        continue-on-error: true\n']) {
+    const bad = GOOD.replace(at, at + extra);
+    assert.match(binaryViolations(bad).join('\n'), /attestation step must not be conditional/);
+  }
+});
+
+test('binaryViolations: build legs must not inherit workflow-level contents: write', () => {
+  const bad = GOOD.replace('  contents: read', '  contents: write')
+    .replace('jobs:\n', 'jobs:\n  build:\n    steps:\n      - run: make\n');
+  assert.match(binaryViolations(bad).join('\n'), /build: inherits workflow-level `contents: write`/);
 });
 
 test('binaryViolations: attestation after the upload is flagged', () => {

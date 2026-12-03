@@ -18,7 +18,7 @@
 # C++ amalgamation. Native legs use the host compiler; the linux arm64 cross leg
 # needs `g++-aarch64-linux-gnu` and links through it so libstdc++ resolves.
 #
-# Auth: uses the default GITHUB_TOKEN (contents: write on this repo) — no PAT.
+# Auth: uses the default GITHUB_TOKEN (contents: write on the publish job only) — no PAT.
 #
 # S3 mirror
 # ---------
@@ -63,7 +63,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write          # create/upload releases on this private repo
+  contents: read           # build legs need no write; only `publish` gets contents: write
 
 env:
   BIN_NAME: processos
@@ -197,7 +197,7 @@ jobs:
           merge-multiple: true
 
       # SHA256SUMS ships with every release (#2288) so consumers can detect a
-      # replaced binary: `sha256sum --check --ignore-missing SHA256SUMS`.
+      # replaced binary: `sha256sum --check --strict SHA256SUMS`.
       - name: Write SHA256SUMS
         run: |
           set -euo pipefail
