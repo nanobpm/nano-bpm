@@ -127,6 +127,29 @@ pub enum Command {
     /// replica-local; the event's apply removes the root and every resident
     /// descendant from engine state, so snapshots and reseeds never resurrect it.
     DeleteProcessInstanceHistory { instance_key: Key },
+    /// Delete a deployed resource (#1954; Camunda 8.8 `POST
+    /// /resources/{resourceKey}/deletion`): a process-definition version, a
+    /// decision requirements graph (with every decision it contains), a form
+    /// version or a generic-resource version, named by its key. Rejected with
+    /// [`crate::EngineError::ResourceNotFound`] when the key names no deployed
+    /// resource, and with [`crate::EngineError::ResourceHasLiveInstances`] while
+    /// a process definition still has live instances on this partition. On
+    /// success emits [`Event::ResourceDeleted`], a deployment-class record that
+    /// is distributed to every partition exactly like the deploy it undoes.
+    ///
+    /// `distributed` is `None` for the deciding command (on the deployment
+    /// partition). `Some(kind)` is the per-partition copy the deciding node
+    /// proposes through every other partition's own Raft log once the
+    /// deletion has committed, so each replica removes the resource at the
+    /// same log position (never ahead of a `CreateInstance` committed before
+    /// it). A copy never rejects: it emits `ResourceDeleted` with `kind`, or
+    /// nothing when the partition already holds the tombstone, so it is
+    /// idempotent and safe to retry.
+    DeleteResource {
+        resource_key: Key,
+        #[cfg_attr(feature = "serde", serde(default))]
+        distributed: Option<crate::engine::resource_deletion::DeletedResourceKind>,
+    },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
     /// [`crate::EngineError::ClusterVariableAlreadyExists`] when one already
@@ -901,6 +924,12 @@ pub enum Command {
         /// instance after a lost acknowledgement.
         #[cfg_attr(feature = "serde", serde(default))]
         delivery_key: Key,
+        /// The process definition whose start event fired (#1954), carried
+        /// from [`crate::Event::StartInstanceDispatched`]: a start whose
+        /// definition was deleted before delivery mints nothing. `0` = unknown
+        /// (legacy record).
+        #[cfg_attr(feature = "serde", serde(default))]
+        source_definition_key: Key,
     },
     /// Release the message-start lock `(process_id, correlation_key)` held by
     /// message `message_key` on this partition (#2137), routed by the host
@@ -1357,6 +1386,26 @@ impl Command {
         }
     }
 
+    /// Whether an EVENTLESS success of this command restates an earlier write
+    /// that may still be awaiting fsync, so its acknowledgement must wait on a
+    /// writer durability barrier rather than resolve immediately: a job
+    /// settlement replay (#1181), a deduplicated routed redelivery (#1497), or
+    /// a retried per-partition resource-deletion copy that finds its tombstone
+    /// already applied (#1954). The single source of truth the journal keys its
+    /// eventless-success barrier on.
+    pub fn eventless_success_restates_earlier_write(&self) -> bool {
+        matches!(
+            self,
+            Command::CompleteJob { .. }
+                | Command::FailJob { .. }
+                | Command::ThrowJobError { .. }
+                | Command::DeleteResource {
+                    distributed: Some(_),
+                    ..
+                }
+        ) || self.routed_delivery_key().is_some()
+    }
+
     /// The routed-delivery identity (#1497) this command carries, when it is
     /// one of the four routed recipient commands with a non-zero
     /// `delivery_key`. A deduplicated redelivery of such a command applies
@@ -1414,6 +1463,20 @@ impl Command {
             }
             Command::DeleteProcessInstanceHistory { instance_key } => {
                 h.key(*instance_key);
+            }
+            Command::DeleteResource {
+                resource_key,
+                distributed,
+            } => {
+                h.key(*resource_key);
+                if let Some(kind) = distributed {
+                    h.str(match kind {
+                        crate::engine::resource_deletion::DeletedResourceKind::Process => "process",
+                        crate::engine::resource_deletion::DeletedResourceKind::DecisionRequirements => "drg",
+                        crate::engine::resource_deletion::DeletedResourceKind::Form => "form",
+                        crate::engine::resource_deletion::DeletedResourceKind::Resource => "resource",
+                    });
+                }
             }
             Command::CreateClusterVariable {
                 tenant_id, name, ..
@@ -1694,6 +1757,7 @@ impl Command {
             Command::DeployBundle(_) => "deploy_bundle",
             Command::DeleteDecisionInstance { .. } => "delete_decision_instance",
             Command::DeleteProcessInstanceHistory { .. } => "delete_process_instance_history",
+            Command::DeleteResource { .. } => "delete_resource",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",

@@ -290,6 +290,8 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("staged_deployment_install", FieldRule::Exact),
     ("staged_deployment_install_unit", FieldRule::Exact),
     ("staged_deployment_install_seq", FieldRule::Exact),
+    ("deleted_resources", FieldRule::EntityMap),
+    ("deleted_resource_archive", FieldRule::Exact),
     ("jobs_by_instance", FieldRule::KeyIndex),
     ("inflight_by_process", FieldRule::InflightCount),
     ("created_by_process", FieldRule::CreatedCount),
@@ -1412,6 +1414,7 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/validate/mod.rs"),
     include_str!("../../src/agent.rs"),
     include_str!("../../src/dmn/model.rs"),
+    include_str!("../../src/engine/resource_deletion.rs"),
 ];
 
 /// The map field names (`name: BTreeMap<K, _>`, also `HashMap`/`IndexMap`,

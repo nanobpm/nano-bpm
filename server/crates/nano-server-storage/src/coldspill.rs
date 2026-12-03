@@ -54,6 +54,11 @@ struct ColdFacets {
     /// The calling parent instance (call-activity child), for instance-wide
     /// teardown commands that must page in cold descendants.
     parent: Option<Key>,
+    /// The process-definition version the instance runs, for
+    /// `DeleteResource` (#1954): its live-instance gate must see cold
+    /// instances, or replicas with different spill residency would accept
+    /// versus reject the same deletion.
+    definition: Key,
     /// `true` when the instance holds known pending work the stranded repair
     /// rejects: a failed (incident-parked) job or an active incident (#2145).
     pending_work: bool,
@@ -63,6 +68,10 @@ struct ColdFacets {
     /// reads, derived at insert from every wait kind an [`InstanceSnapshot`]
     /// carries, so a waiting instance is never paged in and re-spilled.
     waits: bool,
+    /// The process id of a legacy instance (`definition == 0`, created before
+    /// definition-key pinning), which resolves its definition by process id;
+    /// `None` for a pinned instance (#1954 review).
+    legacy_process: Option<String>,
 }
 
 /// A resident index from routing keys to the cold instance that owns them.
@@ -79,6 +88,11 @@ pub struct ColdIndex {
     by_incident: BTreeMap<Key, Key>,
     by_scope: BTreeMap<Key, Key>,
     by_parent: BTreeMap<Key, BTreeSet<Key>>,
+    by_definition: BTreeMap<Key, BTreeSet<Key>>,
+    /// Legacy (definition key `0`) cold instances by process id, so a
+    /// resource deletion pages in a legacy witness of the SAME process, never
+    /// one of an unrelated process (#1954 review).
+    by_legacy_process: BTreeMap<String, BTreeSet<Key>>,
 }
 
 impl ColdIndex {
@@ -170,6 +184,21 @@ impl ColdIndex {
             facets.parent = Some(parent);
         }
 
+        let definition = snapshot.instance.process_definition_key;
+        self.by_definition
+            .entry(definition)
+            .or_default()
+            .insert(key);
+        facets.definition = definition;
+        if definition == 0 {
+            let process = snapshot.instance.process_id.clone();
+            self.by_legacy_process
+                .entry(process.clone())
+                .or_default()
+                .insert(key);
+            facets.legacy_process = Some(process);
+        }
+
         self.instances.insert(key, facets);
     }
 
@@ -228,6 +257,20 @@ impl ColdIndex {
             set.remove(&key);
             if set.is_empty() {
                 self.by_parent.remove(&parent);
+            }
+        }
+        if let Some(set) = self.by_definition.get_mut(&facets.definition) {
+            set.remove(&key);
+            if set.is_empty() {
+                self.by_definition.remove(&facets.definition);
+            }
+        }
+        if let Some(process) = facets.legacy_process
+            && let Some(set) = self.by_legacy_process.get_mut(&process)
+        {
+            set.remove(&key);
+            if set.is_empty() {
+                self.by_legacy_process.remove(&process);
             }
         }
     }
@@ -379,9 +422,43 @@ impl ColdIndex {
             Command::BroadcastSignal { signal_name, .. } => {
                 targets.extend(self.instances_for_signal(signal_name));
             }
+            // Resource deletion (#1954) is gated on the definition's live
+            // instances; a cold-spilled instance is live but not resident, so
+            // a replica holding them cold must still reject a deletion a
+            // replica holding them resident rejects. One live instance is
+            // enough to reject, so page in a single pinned WITNESS — the
+            // lowest-keyed cold instance of the definition. Paging in every
+            // instance would load an unbounded set into memory just to reject
+            // the command. Legacy (unpinned) instances count against every
+            // version of their PROCESS ID, which this index cannot resolve
+            // from a definition key: the journal adds that witness through
+            // [`Self::legacy_deletion_witness`]. If the witness row is missing
+            // or unreadable the deletion fails closed (retryable) and the
+            // next attempt picks the next witness.
+            Command::DeleteResource {
+                resource_key,
+                distributed: None,
+            } => {
+                targets.extend(
+                    self.by_definition
+                        .get(resource_key)
+                        .and_then(|set| set.iter().next())
+                        .copied(),
+                );
+            }
             _ => {}
         }
         targets
+    }
+
+    /// The lowest-keyed legacy (unpinned) cold instance of `process_id`: the
+    /// deletion witness when no pinned instance of the definition is cold
+    /// (#1954 review). Legacy instances of other processes never qualify.
+    pub fn legacy_deletion_witness(&self, process_id: &str) -> Option<Key> {
+        self.by_legacy_process
+            .get(process_id)
+            .and_then(|set| set.iter().next())
+            .copied()
     }
 
     /// Whether any cold instance has a calling parent — i.e. whether a
@@ -393,6 +470,14 @@ impl ColdIndex {
     /// The calling parent of the cold instance `key`, if any.
     pub fn parent_of(&self, key: Key) -> Option<Key> {
         self.instances.get(&key).and_then(|facets| facets.parent)
+    }
+
+    /// The cold instances running process-definition version `definition`.
+    pub fn instances_of_definition(&self, definition: Key) -> Vec<Key> {
+        self.by_definition
+            .get(&definition)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Whether `key` is a cold instance.
@@ -1078,5 +1163,49 @@ mod tests {
             idx.command_targets(&Command::DeleteProcessInstanceHistory { instance_key: 999 })
                 .is_empty()
         );
+    }
+
+    /// #1954 review: `DeleteResource` is gated on the definition's live
+    /// instances, so it must page in a cold instance of that definition —
+    /// one bounded witness, never the whole set — or replicas with different spill residency decide the
+    /// same deletion differently.
+    #[test]
+    fn routes_resource_deletion_to_cold_instances_of_the_definition() {
+        let mut idx = ColdIndex::default();
+        for (key, definition) in [(800, 50), (810, 50), (820, 60)] {
+            let mut snap = snapshot_with_job(key, key + 1, "work");
+            snap.instance.process_definition_key = definition;
+            idx.insert(&snap);
+        }
+        let delete = |resource_key| Command::DeleteResource {
+            resource_key,
+            distributed: None,
+        };
+        // One witness suffices to reject: never page the whole set in.
+        assert_eq!(idx.command_targets(&delete(50)), vec![800]);
+        assert_eq!(idx.command_targets(&delete(60)), vec![820]);
+        assert!(idx.command_targets(&delete(70)).is_empty());
+
+        idx.remove(800);
+        assert_eq!(idx.command_targets(&delete(50)), vec![810]);
+        idx.remove(810);
+        assert!(idx.command_targets(&delete(50)).is_empty());
+
+        // A legacy (pre-pinning, definition key 0) cold instance is indexed by
+        // its process id: the bucket mixes processes, so the witness must
+        // match the target's process, not merely be the lowest legacy key.
+        for (key, process) in [(830, "other"), (840, "orders")] {
+            let mut legacy = snapshot_with_job(key, key + 1, "work");
+            legacy.instance.process_definition_key = 0;
+            legacy.instance.process_id = process.into();
+            idx.insert(&legacy);
+        }
+        assert_eq!(idx.command_targets(&delete(60)), vec![820]);
+        assert!(idx.command_targets(&delete(70)).is_empty());
+        assert_eq!(idx.legacy_deletion_witness("orders"), Some(840));
+        assert_eq!(idx.legacy_deletion_witness("other"), Some(830));
+        assert_eq!(idx.legacy_deletion_witness("missing"), None);
+        idx.remove(840);
+        assert_eq!(idx.legacy_deletion_witness("orders"), None);
     }
 }

@@ -33,6 +33,7 @@ pub fn apply(state: &mut State, event: &Event) {
         Event::DeploymentCreated { .. }
         | Event::ProcessDeployed { .. }
         | Event::ProcessDefinitionSuspensionChanged { .. } => process::apply_process(state, event),
+        Event::ResourceDeleted { .. } => resource::apply_resource_deleted(state, event),
         Event::DecisionRequirementsDeployed { .. }
         | Event::DecisionDeployed { .. }
         | Event::FormDeployed { .. }

@@ -8,7 +8,10 @@
 //! * a single-node gateway never upgrades `/cluster`;
 //! * a multi-node gateway rejects a missing or wrong secret with `401` on
 //!   whichever listener carries `/cluster` (public, or internal), and the
-//!   public listener does not serve `/cluster` when an internal one is set.
+//!   public listener does not serve `/cluster` when an internal one is set;
+//! * with cluster TLS (`NANOBPMN_CLUSTER_TLS_*`, #2302 item 4) the internal
+//!   listener speaks only (mutual) TLS, and a TLS configuration that would
+//!   leave `/cluster` in plaintext, or is incomplete, exits with code 2.
 
 #![allow(
     clippy::unwrap_used,
@@ -92,7 +95,10 @@ fn base_command(scratch: &ScratchDir, port: u16, env: &[(&str, &str)]) -> std::p
         .env_remove("NANOBPMN_NODES")
         .env_remove("NANOBPMN_NODE_ID")
         .env_remove("NANOBPMN_CLUSTER_SECRET")
-        .env_remove("NANOBPMN_INTERNAL_ADDR");
+        .env_remove("NANOBPMN_INTERNAL_ADDR")
+        .env_remove("NANOBPMN_CLUSTER_TLS_CERT")
+        .env_remove("NANOBPMN_CLUSTER_TLS_KEY")
+        .env_remove("NANOBPMN_CLUSTER_TLS_CA");
     for (k, v) in env {
         cmd.env(k, v);
     }
@@ -258,5 +264,134 @@ fn internal_listener_rejects_missing_or_wrong_secret_and_public_omits_cluster() 
     assert_eq!(
         public, 404,
         "public listener must not mount /cluster when an internal listener is configured"
+    );
+}
+
+fn tls_fixture(name: &str) -> String {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/nano-server-net/tests/fixtures/cluster-tls")
+        .join(name)
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn cluster_tls_that_would_leave_cluster_in_plaintext_refuses_to_start() {
+    let cert = tls_fixture("node.pem");
+    let key = tls_fixture("node.key");
+    let ca = tls_fixture("ca.pem");
+    let no_internal: Vec<(&str, &str)> = vec![
+        ("NANOBPMN_CLUSTER_TLS_CERT", &cert),
+        ("NANOBPMN_CLUSTER_TLS_KEY", &key),
+    ];
+    let cert_without_key: Vec<(&str, &str)> = vec![("NANOBPMN_CLUSTER_TLS_CERT", &cert)];
+    let ca_without_cert: Vec<(&str, &str)> = vec![("NANOBPMN_CLUSTER_TLS_CA", &ca)];
+    for (label, tls_env, internal) in [
+        ("tls without internal listener", no_internal, false),
+        ("cert without key", cert_without_key, true),
+        ("ca without cert", ca_without_cert, true),
+    ] {
+        let scratch = ScratchDir::new();
+        let port = reserve_port();
+        let nodes = two_node_env(port);
+        let internal_addr = format!("127.0.0.1:{}", reserve_port());
+        let mut env: Vec<(&str, &str)> = vec![
+            ("NANOBPMN_NODES", &nodes),
+            ("NANOBPMN_NODE_ID", "0"),
+            ("NANOBPMN_CLUSTER_SECRET", SECRET),
+        ];
+        if internal {
+            env.push(("NANOBPMN_INTERNAL_ADDR", &internal_addr));
+        }
+        env.extend(tls_env);
+        let child = base_command(&scratch, port, &env)
+            .spawn()
+            .expect("spawn server binary");
+        assert_eq!(
+            exit_code_within(child, Duration::from_secs(30)),
+            Some(2),
+            "{label}: must exit 2"
+        );
+    }
+}
+
+/// `/cluster` upgrade over TLS presenting `who`'s certificate (`None`: no
+/// client certificate). Returns the HTTP status, or `None` when the TLS
+/// session was refused.
+fn tls_cluster_upgrade(port: u16, who: Option<&str>) -> Option<u16> {
+    use nano_server_net::cluster_tls::{ClusterTlsPaths, client_config, rustls};
+    let paths = ClusterTlsPaths {
+        cert: who.map(|w| PathBuf::from(tls_fixture(&format!("{w}.pem")))),
+        key: who.map(|w| PathBuf::from(tls_fixture(&format!("{w}.key")))),
+        ca: Some(PathBuf::from(tls_fixture("ca.pem"))),
+    };
+    let config = client_config(&paths).unwrap();
+    let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
+    let conn = rustls::ClientConnection::new(config, name).unwrap();
+    let tcp = TcpStream::connect(("127.0.0.1", port)).ok()?;
+    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    tls.write_all(
+        b"GET /cluster HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
+          Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+    )
+    .ok()?;
+    let mut buf = [0u8; 64];
+    let n = tls.read(&mut buf).ok()?;
+    String::from_utf8_lossy(&buf[..n])
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+}
+
+#[test]
+fn internal_listener_with_cluster_tls_requires_a_cluster_ca_peer() {
+    let scratch = ScratchDir::new();
+    let port = reserve_port();
+    let internal = reserve_port();
+    let nodes = two_node_env(port);
+    let internal_addr = format!("127.0.0.1:{internal}");
+    let cert = tls_fixture("node.pem");
+    let key = tls_fixture("node.key");
+    let ca = tls_fixture("ca.pem");
+    let _gw = boot(
+        &scratch,
+        port,
+        &[
+            ("NANOBPMN_NODES", &nodes),
+            ("NANOBPMN_NODE_ID", "0"),
+            ("NANOBPMN_CLUSTER_SECRET", SECRET),
+            ("NANOBPMN_INTERNAL_ADDR", &internal_addr),
+            ("NANOBPMN_CLUSTER_TLS_CERT", &cert),
+            ("NANOBPMN_CLUSTER_TLS_KEY", &key),
+            ("NANOBPMN_CLUSTER_TLS_CA", &ca),
+        ],
+    );
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut status = None;
+    while Instant::now() < deadline {
+        status = tls_cluster_upgrade(internal, Some("client"));
+        if status.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // TLS admitted the peer; the secret check still runs inside the tunnel.
+    assert_eq!(status, Some(401));
+    assert_eq!(
+        tls_cluster_upgrade(internal, None),
+        None,
+        "no client certificate"
+    );
+    assert_eq!(
+        tls_cluster_upgrade(internal, Some("rogue")),
+        None,
+        "foreign CA"
+    );
+    assert_eq!(
+        cluster_upgrade(internal, None),
+        None,
+        "plaintext on a TLS listener"
     );
 }

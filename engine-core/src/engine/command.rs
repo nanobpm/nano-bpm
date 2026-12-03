@@ -10,6 +10,8 @@ use super::{
     adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
     install_stage, limit_error_message, message_start_lock, migration, opens_start_chain,
     publication_decision, start_message_guard, step_guard, Drive, Engine, EngineError, Paused,
+    limit_error_message, message_start_lock, migration, opens_start_chain, publication_decision,
+    resource_deletion, start_message_guard, step_guard, Drive, Engine, EngineError, Paused,
     RunToCompletion, Step, StepDriver,
 };
 use crate::command::Command;
@@ -187,6 +189,7 @@ impl Engine {
         let mut env = self.feel_env;
         // Each drain starts a fresh activation budget (#2301).
         self.activations_this_run.clear();
+        self.budget_roots.clear();
         let result = crate::feel::with_env(&mut env, || self.plan_command_inner(command));
         self.feel_env = env;
         result
@@ -2829,6 +2832,7 @@ impl Engine {
                             correlation_key: correlation_key.clone(),
                             lock_partition,
                         }),
+                        process_definition_key,
                     );
                 }
                 // Buffer the message until its deadline (#1874): a subscription
@@ -3753,6 +3757,49 @@ impl Engine {
                 }
             }
 
+            Command::DeleteResource {
+                resource_key,
+                distributed: Some(kind),
+            } => {
+                // A per-partition copy (#1954): the deletion was decided on the
+                // deployment partition; apply it here at this log position
+                // unless the tombstone is already present.
+                let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+                if resource_deletion::distributed_step(tombstoned)
+                    == resource_deletion::DeletionStep::Delete
+                {
+                    self.emit(&mut log, Event::ResourceDeleted { resource_key, kind });
+                }
+            }
+
+            Command::DeleteResource {
+                resource_key,
+                distributed: None,
+            } => {
+                // Gather: classify the key and count the definition's live
+                // instances resident on this partition.
+                let kind = self.state.deployed_resource_kind(resource_key);
+                let live = match kind {
+                    Some(resource_deletion::DeletedResourceKind::Process) => {
+                        self.state.live_instances_of_definition(resource_key)
+                    }
+                    _ => 0,
+                };
+                // Decide: the pure kernel.
+                match (resource_deletion::deletion_step(kind, live), kind) {
+                    (resource_deletion::DeletionStep::Delete, Some(kind)) => {
+                        self.emit(&mut log, Event::ResourceDeleted { resource_key, kind });
+                    }
+                    (resource_deletion::DeletionStep::RejectLiveInstances, _) => {
+                        return Err(EngineError::ResourceHasLiveInstances {
+                            resource_key,
+                            live_instances: live,
+                        });
+                    }
+                    _ => return Err(EngineError::ResourceNotFound { resource_key }),
+                }
+            }
+
             Command::SetProcessDefinitionSuspension {
                 process_definition_key,
                 suspended,
@@ -4625,6 +4672,7 @@ impl Engine {
                 business_id,
                 message_start,
                 delivery_key,
+                source_definition_key,
             } => {
                 // At-least-once ⇒ exactly-once (#1497): a re-delivered dispatch
                 // whose `delivery_key` this partition already recorded is
@@ -4644,20 +4692,74 @@ impl Engine {
                 let pinned = message_start
                     .as_ref()
                     .map_or(0, |m| m.process_definition_key);
-                let target_key = self
-                    .state
-                    .process_versions
-                    .get(&pinned)
-                    .or_else(|| self.state.processes.get(&process_id))
-                    .map_or(pinned, |d| d.key);
-                let target_suspended = self
-                    .state
-                    .suspended_process_definitions
-                    .contains(&target_key);
+                // A pinned start resolves ONLY its pinned version: falling
+                // back to the latest would run a different (older) version
+                // when the pinned one has not reached this partition yet, and
+                // record the delivery so the correct re-delivery is lost.
+                let target = if pinned != 0 {
+                    // `process_by_key` keeps exact-key resolution and the
+                    // legacy-snapshot fallback (empty `process_versions`).
+                    self.state.process_by_key(pinned)
+                } else {
+                    self.state.processes.get(&process_id)
+                }
+                .map(|d| d.key);
+                let target_key = target.unwrap_or(pinned);
+                // Recheck deletion at the same boundary (#1954): a start
+                // pinned to a version deleted after it was dispatched must
+                // not fall back to the latest surviving version, and a start
+                // whose process has no surviving definition mints nothing.
+                // Both are suppressed exactly like a suspended target (lock
+                // released, delivery still recorded).
+                // The originating definition is checked independently of
+                // the message-start metadata, so a timer start (which pins
+                // nothing) of a since-deleted version is suppressed too.
+                let deleted = |k: Key| k != 0 && self.state.deleted_resources.contains_key(&k);
+                // A dispatch that pins no key (a pre-#1954 record decodes
+                // `source_definition_key = 0`; a plain/timer start pins no
+                // message-start key) cannot be matched to a tombstone by key,
+                // so a deleted version of this process id also proves the
+                // start final: otherwise it would be rejected retryably
+                // forever once every version is deleted. Restricted to
+                // key-less dispatches with NO surviving target: a keyed
+                // dispatch is judged by its own tombstones, and a surviving
+                // (or redeployed) version still runs (r4781698695).
+                // Only gathered when the kernel can use it (key-less, no
+                // surviving target): the archive scan is linear.
+                let id_tombstoned = pinned == 0
+                    && source_definition_key == 0
+                    && target.is_none()
+                    && self
+                        .state
+                        .deleted_resource_archive
+                        .processes
+                        .values()
+                        .any(|d| d.definition.id == process_id);
+                let step = resource_deletion::dispatched_start_step(
+                    resource_deletion::DispatchedStartInputs {
+                        target_present: target.is_some(),
+                        pinned_tombstoned: deleted(pinned),
+                        source_tombstoned: deleted(source_definition_key),
+                        keyless: pinned == 0 && source_definition_key == 0,
+                        id_tombstoned,
+                        target_suspended: self
+                            .state
+                            .suspended_process_definitions
+                            .contains(&target_key),
+                    },
+                );
+                // A definition this partition has never installed (no
+                // surviving version, no deletion tombstone) is not final: the
+                // deployment may simply not have reached this partition yet.
+                // Reject retryably so the delivery is NOT recorded and the
+                // sender re-delivers, rather than losing the start (#1954).
+                if step == resource_deletion::DispatchedStartStep::NotYetInstalled {
+                    return Err(EngineError::DefinitionNotYetInstalled { process_id });
+                }
                 // Routed from the deploy partition's StartInstanceDispatched: mint
                 // the start-triggered instance here, in this partition's namespace,
                 // so start-triggered load spreads across the cluster.
-                if !definition_suspension::creation_allowed(target_suspended) {
+                if step == resource_deletion::DispatchedStartStep::Suppress {
                     // The suppressed start mints no holder, so release the
                     // message-start lock it carries (r4749974872); otherwise
                     // the key stays locked forever.

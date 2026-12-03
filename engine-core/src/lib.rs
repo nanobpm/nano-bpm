@@ -121,6 +121,7 @@ pub use command::{
     UserTaskChangeset, VariableInstruction,
 };
 pub use command::{OrphanIncidentStamp, OrphanKind};
+pub use engine::resource_deletion::DeletedResourceKind;
 #[cfg(feature = "serde")]
 pub use engine::EngineSnapshot;
 pub use engine::SNAPSHOT_FORMAT_VERSION;
@@ -133,8 +134,8 @@ pub use engine::{
     EngineError, BUSINESS_ID_MAX_CHARS,
 };
 pub use engine::{
-    limit_error_message, MAX_ACTIVATIONS_PER_COMMAND, MAX_ERROR_MESSAGE_LEN, MAX_JOB_TYPE_LENGTH,
-    MAX_MULTI_INSTANCE_CARDINALITY,
+    limit_error_message, BudgetScope, MAX_ACTIVATIONS_PER_COMMAND, MAX_ERROR_MESSAGE_LEN,
+    MAX_JOB_TYPE_LENGTH, MAX_MULTI_INSTANCE_CARDINALITY,
 };
 pub use engine::{BreakCondition, DebugSession};
 pub use engine::{ColdTopology, NoColdTopology};

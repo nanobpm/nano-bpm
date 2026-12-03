@@ -304,6 +304,25 @@ fn boot_cluster(scratch: &ScratchDir) -> (Node, Node) {
             "demo definition never replicated: {body}"
         );
     }
+
+    // Peer-link barrier. Node 0 boots first, so its early dials to node 1 fail
+    // and open node 0's per-peer circuit-breaker (500 ms cooldown). The
+    // definition barrier above does not cross the command-forwarding link, so
+    // without this a test's first forwarded command can land inside the
+    // cooldown and get `503 circuit-open`. Cancelling a nonexistent instance on
+    // a partition the OTHER node owns is forwarded over that link and answers
+    // 404 only once the link is up (503 while the breaker is open); it mutates
+    // no state, so tests that count instances or jobs are unaffected.
+    for (node, peer_partition) in [(&node0, 1u64), (&node1, 0u64)] {
+        let missing_key = (peer_partition << 51) | 1;
+        let (status, body) = node.request_until(
+            "POST",
+            &path(&format!("/process-instances/{missing_key}/cancellation")),
+            Some("{}"),
+            |status, _| status == 404,
+        );
+        assert_eq!(status, 404, "peer link never came up: {body}");
+    }
     (node0, node1)
 }
 
