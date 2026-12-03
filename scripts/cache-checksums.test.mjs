@@ -15,6 +15,7 @@ import {
   lockedVersion,
   matches,
   parseManifest,
+  recordDir,
   sha256File,
   treeDigest,
   verifyDir,
@@ -283,4 +284,22 @@ test('lockedVersion reads exactly one locked crate', () => {
   const lock = '[[package]]\nname = "wasm-bindgen"\nversion = "0.2.1"\n\n[[package]]\nname = "wasm-bindgen-macro"\nversion = "0.2.1"\n';
   assert.equal(lockedVersion(lock, 'wasm-bindgen'), '0.2.1');
   assert.throws(() => lockedVersion('', 'wasm-bindgen'));
+});
+
+test('record: emits exactly the pins verify-dir needs, including file aliases (#2375)', () => {
+  const d = scratch();
+  put(d, 'lib/lib.so.1', 'x');
+  put(d, 'bin/tool', 'y');
+  symlinkSync('lib.so.1', join(d, 'lib/lib.so'));
+  const text = recordDir(d);
+  assert.match(text, /  lib\/lib\.so\n/, 'alias gets its own pin line');
+  assert.deepEqual(verifyDir(d, parseManifest(text, 'recorded')), []);
+  // Round-trips through the CLI too.
+  const cli = execFileSync('node', [fileURLToPath(new URL('./cache-checksums.mjs', import.meta.url)), 'record', d], { encoding: 'utf8' });
+  assert.equal(cli, text);
+  // Entries verify-dir rejects are not silently recorded.
+  const bad = scratch();
+  put(bad, 'sub/f', 'z');
+  symlinkSync('sub', join(bad, 'dirAlias'));
+  assert.throws(() => recordDir(bad), /directory symlink not allowed/);
 });

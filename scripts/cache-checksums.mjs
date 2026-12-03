@@ -169,15 +169,18 @@ export function verifyFile(file, pins) {
   return [];
 }
 
-/** Problems with a cached directory; [] when every entry is pinned. */
-export function verifyDir(root, pins) {
+/**
+ * The entries a verified dir exposes, each with the content behind it: regular
+ * files, plus file symlinks under their OWN name (a consumer opens a link by its
+ * name, so its content must satisfy the pin for the link's path, review
+ * r4782245849). Directory aliases would expose every beneath path under a
+ * second name, so they are problems. Shared by verify-dir and record so the
+ * pin generator can never drift from the verifier.
+ */
+function dirEntries(root) {
   const { files, links, other } = walk(root);
   const bad = other.map((rel) => `${rel}: not a regular file, directory or symlink`);
-  // A consumer opens a symlink by its OWN name, so the content behind each link
-  // must satisfy the pin for the link's relative path (review r4782245849):
-  // `libduckdb.so -> duckdb.h` must not pass on the header's pin. Directory
-  // aliases would expose every beneath path under a second name; reject them.
-  const checked = [...files];
+  const entries = [...files];
   for (const l of links) {
     const p = linkProblem(root, l);
     if (p) {
@@ -186,9 +189,16 @@ export function verifyDir(root, pins) {
     }
     const real = realpathSync(join(root, l.rel));
     if (statSync(real).isDirectory()) bad.push(`${l.rel}: directory symlink not allowed in a verified dir (${l.target})`);
-    else checked.push({ rel: l.rel, path: real });
+    else entries.push({ rel: l.rel, path: real });
   }
-  for (const { rel, path } of checked) {
+  entries.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
+  return { entries, bad };
+}
+
+/** Problems with a cached directory; [] when every entry is pinned. */
+export function verifyDir(root, pins) {
+  const { entries, bad } = dirEntries(root);
+  for (const { rel, path } of entries) {
     const candidates = pins.filter((p) => p.sha && matches(p.pattern, rel));
     if (candidates.length === 0) {
       bad.push(`${rel}: unpinned file`);
@@ -198,6 +208,13 @@ export function verifyDir(root, pins) {
     if (!candidates.some((p) => p.sha === sha)) bad.push(`${rel}: sha256 ${sha} matches no pin`);
   }
   return bad;
+}
+
+/** Pin lines for a dir, exactly the set verify-dir checks. Throws on unpinnable entries. */
+export function recordDir(root) {
+  const { entries, bad } = dirEntries(root);
+  if (bad.length) throw new Error(bad.join('\n'));
+  return entries.map(({ rel, path }) => `${sha256File(path)}  ${rel}\n`).join('');
 }
 
 /**
@@ -256,7 +273,7 @@ function main(argv) {
       process.stdout.write(`${lockedVersion(readFileSync(target, 'utf8'), manifests[0])}\n`);
       return 0;
     case 'record':
-      for (const { rel, path } of walk(target).files) process.stdout.write(`${sha256File(path)}  ${rel}\n`);
+      process.stdout.write(recordDir(target));
       return 0;
     case 'record-tree':
       process.stdout.write(`${treeDigest(target, manifests).digest}  tree\n`);
