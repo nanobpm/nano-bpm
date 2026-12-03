@@ -1,0 +1,5 @@
+# Pinned SHA-256 of what wasm-pack 0.15.0 itself downloads into its cache: binaryen
+# version_117 (wasm-opt, x86_64-linux) and binary-install's empty lock files (#2375). Verified on every cache restore by
+# scripts/cache-checksums.mjs; source: https://github.com/WebAssembly/binaryen/releases/tag/version_117
+621b5a984f16d0323ea7aa8b389ac9ccda0950ddee5de0e99292970129f571ed  wasm-opt-*/bin/wasm-opt
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  .*.lock

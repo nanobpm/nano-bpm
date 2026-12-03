@@ -1,0 +1,8 @@
+# Pinned SHA-256 of the prebuilt libduckdb 2.0.1 (duckdb-shared-libs-linux-amd64.tar.gz) (#2375). Verified on every cache restore by
+# scripts/cache-checksums.mjs; source: https://github.com/duckdb/duckdb/releases/tag/v2.0.1
+1c79e6def4d34d0053d0976b292dd7ca558355dd62cd9d6242ff0cf3dfdd1f99  duckdb.h
+a67312ee4c88b1c3ede25af0a74c253ce39354efe1c3beaf576c441451f84a36  duckdb_extension.h
+eee01b7cab77b72343ee10e404ebd7590b523f41cf887168ccd51266b0bfbd31  duckdb_extension_v2.h
+8821e71b077276184b667097fb84a8a93d099d7f8133b26dfd000214cfccff81  duckdb_static_extension.h
+29da1359d15bb473faf14ceb781a2a2259ac3749311f79516588b13006772278  duckdb_v2.h
+8c21ed8e6016bda56658332f00cc3c36c9fe37950a18ce5fd25d963d848e2b8b  libduckdb.so

@@ -108,7 +108,10 @@ test('the wasm-pack tools cache is partitioned on system binaryen availability',
   const t = code(readFileSync(join(root, '.github', 'actions', 'wasm-pack-cache', 'action.yml'), 'utf8'));
   assert.match(t, /command -v wasm-opt/);
   const keys = t.match(/wasm-pack-tools-[^\n]*/g) ?? [];
-  assert.equal(keys.length, 2, 'expected a key and a restore-keys prefix');
+  // Exactly one exact key: no restore-keys prefix, since a prefix-restored
+  // entry carries another wasm-bindgen version that is not pinned (#2375).
+  assert.equal(keys.length, 1, 'expected one exact key and no restore-keys prefix');
+  assert.doesNotMatch(t, /restore-keys/);
   for (const k of keys) assert.match(k, /steps\.wasmpack\.outputs\.binaryen/, k);
 });
 

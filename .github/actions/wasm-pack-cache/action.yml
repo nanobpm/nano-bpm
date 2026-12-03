@@ -7,6 +7,8 @@ description: >-
   keyed on the wasm-pack version (which fixes the binaryen version) plus
   engine-wasm/Cargo.lock (which fixes the wasm-bindgen version). Every job that
   runs `make console-wasm` must use this action (scripts/release-download-cache.test.mjs).
+  The wasm-pack binary and every restored tool are verified against the
+  checksums pinned in .github/cache-checksums (#2375).
 runs:
   using: composite
   steps:
@@ -26,18 +28,32 @@ runs:
         else
           echo "binaryen=cached" >> "$GITHUB_OUTPUT"
         fi
-    - name: Cache the wasm-pack binary
-      uses: actions/cache@v4
+    # The prebuilt, checksum-pinned wasm-pack (#2375). It replaced a cached
+    # `cargo install` build, whose bytes are not reproducible and so could not
+    # be pinned; `make install-wasm-pack` below is then a no-op.
+    - name: Install the pinned wasm-pack binary (cached, checksum-verified)
+      uses: ./.github/actions/cargo-tool
       with:
-        path: ~/.cargo/bin/wasm-pack
-        key: wasm-pack-${{ runner.os }}-${{ steps.wasmpack.outputs.version }}
+        tool: wasm-pack
+        version: ${{ steps.wasmpack.outputs.version }}
     - name: Cache wasm-pack's downloaded tools (wasm-bindgen, binaryen/wasm-opt)
       uses: actions/cache@v4
+      # Exact key only (no restore-keys): a prefix-restored entry would carry
+      # another wasm-bindgen version, which is not pinned and fails closed.
       with:
         path: ~/.cache/nanobpm-wasm-pack
         key: wasm-pack-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.wasmpack.outputs.binaryen }}-${{ steps.wasmpack.outputs.version }}-${{ hashFiles('engine-wasm/Cargo.lock') }}
-        restore-keys: |
-          wasm-pack-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.wasmpack.outputs.binaryen }}-${{ steps.wasmpack.outputs.version }}-
+    - name: Verify the restored wasm-pack tools against their pinned checksums (#2375)
+      shell: bash
+      # Every file in the restored cache must match a SHA-256 pinned for the
+      # locked wasm-bindgen version or for what this wasm-pack version
+      # downloads (binaryen). A cold (empty) cache passes. Fails closed.
+      run: |
+        set -euo pipefail
+        wb="$(node scripts/cache-checksums.mjs locked engine-wasm/Cargo.lock wasm-bindgen)"
+        node scripts/cache-checksums.mjs verify-dir "$WASM_PACK_CACHE" \
+          ".github/cache-checksums/wasm-pack-tools/wasm-bindgen-$wb.sha256" \
+          ".github/cache-checksums/wasm-pack-tools/wasm-pack-${{ steps.wasmpack.outputs.version }}.sha256"
     - name: Install wasm-pack
       shell: bash
       run: make install-wasm-pack

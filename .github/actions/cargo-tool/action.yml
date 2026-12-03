@@ -5,7 +5,9 @@ description: >-
   required engine-core job with no code cause. The binary is restored from the
   Actions cache keyed on the pinned version, so a warm run never touches the
   upstream; on a miss taiki-e/install-action (which retries) fetches it, with
-  one bounded backoff retry on top. Guarded by scripts/no-uncached-fetch.test.mjs:
+  one bounded backoff retry on top. Either way the binary must match the
+  SHA-256 pinned in .github/cache-checksums/cargo-tool (#2375) before it is put
+  on PATH, so a poisoned cache entry fails closed. Guarded by scripts/no-uncached-fetch.test.mjs:
   no workflow may use taiki-e/install-action directly or download with an
   unretried curl/wget.
 inputs:
@@ -40,8 +42,18 @@ runs:
       uses: taiki-e/install-action@v2
       with:
         tool: ${{ inputs.tool }}@${{ inputs.version }}
-    - name: Verify ${{ inputs.tool }}
+    - name: Verify ${{ inputs.tool }} against its pinned checksum (#2375)
       shell: bash
+      # Runs on a cache hit AND a fresh install: a restored binary may have
+      # been saved by a compromised run, so it must match the SHA-256 pinned in
+      # .github/cache-checksums/cargo-tool/<tool>-<version>.sha256 before any
+      # job (release jobs included) runs it. Fails closed on a mismatch or a
+      # missing pin.
+      env:
+        BIN: ${{ inputs.bin || inputs.tool }}
+        PIN: .github/cache-checksums/cargo-tool/${{ inputs.tool }}-${{ inputs.version }}.sha256
       run: |
+        set -euo pipefail
+        test -x "$HOME/.cargo/bin/$BIN"
+        node scripts/cache-checksums.mjs verify-file "$HOME/.cargo/bin/$BIN" "$PIN"
         echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-        test -x "$HOME/.cargo/bin/${{ inputs.bin || inputs.tool }}"

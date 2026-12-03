@@ -77,7 +77,13 @@ export function unpinnedCargoTool(text) {
   const lines = text.split('\n').map((l) => l.replace(/(^|\s)#.*$/, ''));
   return lines.flatMap((l, i) => {
     if (!/uses:\s*\.\/\.github\/actions\/cargo-tool\b/.test(l)) return [];
-    const pinned = stepAt(lines, i).some((s) => /^\s*version:\s*["']?\d+\.\d+\.\d+["']?\s*$/.test(s));
+    // A literal exact version, or wasm-pack-cache's version derived from the
+    // Makefile's WASM_PACK_VERSION pin (its single source of truth, #2375).
+    const pinned = stepAt(lines, i).some(
+      (s) =>
+        /^\s*version:\s*["']?\d+\.\d+\.\d+["']?\s*$/.test(s) ||
+        /^\s*version:\s*\$\{\{ steps\.wasmpack\.outputs\.version \}\}\s*$/.test(s),
+    );
     return pinned ? [] : [`line ${i + 1}`];
   });
 }
@@ -149,6 +155,8 @@ test('unpinnedCargoTool checks only the step\'s own version', () => {
   assert.deepEqual(unpinnedCargoTool(step('          version: 1.2.3')), []);
   assert.deepEqual(unpinnedCargoTool(step('          version: 1.2')), ['line 1']);
   assert.deepEqual(unpinnedCargoTool(step('          version: 1.2.3-latest')), ['line 1']);
+  assert.deepEqual(unpinnedCargoTool(step('          version: ${{ steps.wasmpack.outputs.version }}')), []);
+  assert.deepEqual(unpinnedCargoTool(step('          version: ${{ inputs.v }}')), ['line 1']);
   assert.deepEqual(unpinnedCargoTool(`${step('')}\n${step('          version: 0.24.2')}`), ['line 1'], 'neighbour version must not count');
 });
 

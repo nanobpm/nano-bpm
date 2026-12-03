@@ -1,0 +1,3 @@
+# Pinned SHA-256 of cargo-zigbuild 0.23.2 (#2375). Verified on every cache restore by
+# scripts/cache-checksums.mjs; source: https://github.com/rust-cross/cargo-zigbuild/releases/tag/v0.23.2
+adfb8cc6b49c97598da71b5371b2a82ff830259b81cd19c174cf8af1296bb7ca  cargo-zigbuild

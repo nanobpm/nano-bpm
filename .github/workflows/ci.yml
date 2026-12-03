@@ -506,6 +506,11 @@ jobs:
         # cached composites (.github/actions/wasm-pack-cache, libduckdb), so a
         # Releases outage cannot fail a required gate on a warm cache.
         run: node --test scripts/release-download-cache.test.mjs
+      - name: Cached executables are verified against pinned checksums on restore (#2375)
+        # Every caching composite must check what it restored against a pin in
+        # .github/cache-checksums (fail closed), and every pinned tool version
+        # must have a pin, so a poisoned cache entry cannot reach a later job.
+        run: node --test scripts/cache-checksums.test.mjs
       - name: armv6 ARM-RTABI shim wired into every zigbuild (#1322)
         # Rust >= 1.99's strict-align armv6 libstd needs __aeabi_uread4 & co.,
         # which zig's compiler-rt lacks; every `cargo zigbuild` site must source

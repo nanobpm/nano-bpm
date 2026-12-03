@@ -1,0 +1,4 @@
+# Pinned SHA-256 of cargo-nextest 0.9.152 (taiki-e/install-action picks the gnu or musl build) (#2375). Verified on every cache restore by
+# scripts/cache-checksums.mjs; source: https://github.com/nextest-rs/nextest/releases/tag/cargo-nextest-0.9.152
+eae075c1f810a15aa3ffa31d774d2a9e3dbbbab3d0a1b8c3abad4f2cdb64c2b3  cargo-nextest
+48b24b85406132894d2fe89d25fd8397e92afe3027ded337ca99f09f92c783d5  cargo-nextest

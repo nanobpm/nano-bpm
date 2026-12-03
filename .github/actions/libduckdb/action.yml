@@ -7,6 +7,8 @@ description: >-
   failed the required gate (#1461). The release is derived from the
   libduckdb-sys version locked in processos/Cargo.lock
   (scripts/libduckdb-version.mjs). Only a cold cache touches the network.
+  The lib is verified against the checksums pinned in
+  .github/cache-checksums/libduckdb/<version>.sha256 on every run (#2375).
   Requires Node on PATH (ubuntu runners ship it).
 runs:
   using: composite
@@ -51,6 +53,11 @@ runs:
         dir="$HOME/.cache/nanobpm-libduckdb/$DUCKDB_VERSION"
         test -f "$dir/libduckdb.so" && test -f "$dir/duckdb.h" \
           || { echo "::error::cached libduckdb at $dir is incomplete"; exit 1; }
+        # #2375: the restored (or freshly downloaded) lib is linked into and
+        # loaded by every processos test binary, so every file must match the
+        # SHA-256 pinned for this DuckDB release. Fails closed.
+        node scripts/cache-checksums.mjs verify-dir "$dir" \
+          ".github/cache-checksums/libduckdb/$DUCKDB_VERSION.sha256"
         {
           echo "DUCKDB_LIB_DIR=$dir"
           echo "DUCKDB_INCLUDE_DIR=$dir"

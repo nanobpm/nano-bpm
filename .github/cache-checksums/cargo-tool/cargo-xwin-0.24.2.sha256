@@ -1,0 +1,3 @@
+# Pinned SHA-256 of cargo-xwin 0.24.2 (#2375). Verified on every cache restore by
+# scripts/cache-checksums.mjs; source: https://github.com/rust-cross/cargo-xwin/releases/tag/v0.24.2
+40f38f23a0668903b962d37af5fd103a1a6abcc1afce42df5e12ef1afe1ea3ad  cargo-xwin

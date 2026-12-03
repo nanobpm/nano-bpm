@@ -8,7 +8,8 @@ description: >-
   code is fine — the same defect class as the uncached libduckdb (#1461) and
   openapi-generator (#1684) downloads. The key embeds the resolved cargo-xwin
   version, so a tool bump busts the cache; only a cold cache touches the
-  network. The Install cargo-xwin step must run BEFORE this action (the key
+  network. The restored tree is verified against a digest pinned in
+  .github/cache-checksums/xwin before use (#2375). The Install cargo-xwin step must run BEFORE this action (the key
   derives from the installed binary's version).
 runs:
   using: composite
@@ -16,6 +17,9 @@ runs:
     - name: Resolve the installed cargo-xwin version
       id: ver
       shell: bash
+      env:
+        XWIN_SDK_VERSION: '10.0.26100'
+        XWIN_CRT_VERSION: '14.44.17.14'
       # `cargo xwin --version` prints e.g. `cargo-xwin-xwin 0.24.1`; take the
       # trailing semver. The CRT/SDK layout cargo-xwin produces is a function
       # of its own version (and the default --xwin-version 17 it resolves), so
@@ -26,6 +30,12 @@ runs:
         v="$(cargo xwin --version | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
         test -n "$v" || { echo "::error::could not parse cargo-xwin version"; exit 1; }
         echo "version=$v" >> "$GITHUB_OUTPUT"
+        # Pin the CRT/SDK instead of taking the newest in Microsoft's channel
+        # manifest, so the downloaded tree is reproducible and its digest can
+        # be pinned (#2375). Bumping these needs a new pin in
+        # .github/cache-checksums/xwin.
+        echo "sdk=$XWIN_SDK_VERSION" >> "$GITHUB_OUTPUT"
+        echo "crt=$XWIN_CRT_VERSION" >> "$GITHUB_OUTPUT"
     - name: Cache the cargo-xwin CRT/SDK
       id: cache
       uses: actions/cache@v4
@@ -33,7 +43,7 @@ runs:
         # XWIN_CACHE_DIR (exported below) redirects cargo-xwin's default
         # ~/.cache/cargo-xwin here, so the cached path is the one it reads.
         path: ~/.cache/cargo-xwin
-        key: cargo-xwin-${{ runner.os }}-${{ runner.arch }}-${{ steps.ver.outputs.version }}
+        key: cargo-xwin-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.ver.outputs.version }}-${{ steps.ver.outputs.sdk }}-${{ steps.ver.outputs.crt }}
     - name: Point cargo-xwin at the cached CRT/SDK
       shell: bash
       # XWIN_ARCH=x86_64: the clippy matrix only ever cross-checks
@@ -43,4 +53,27 @@ runs:
         {
           echo "XWIN_CACHE_DIR=$HOME/.cache/cargo-xwin"
           echo "XWIN_ARCH=x86_64"
+          echo "XWIN_VERSION=17"
+          echo "XWIN_SDK_VERSION=${{ steps.ver.outputs.sdk }}"
+          echo "XWIN_CRT_VERSION=${{ steps.ver.outputs.crt }}"
         } >> "$GITHUB_ENV"
+    - name: Verify the CRT/SDK against its pinned digest (#2375)
+      shell: bash
+      # lld-link (a symlink to the runner's rust-lld) and cmake/ (toolchain
+      # files) are executable surfaces cargo-xwin regenerates on every run, so
+      # a restored copy is discarded rather than trusted; the rest of the tree
+      # must match the digest pinned per cargo-xwin version. On a cold cache
+      # the pinned CRT/SDK is fetched here (`cargo xwin cache xwin`) so the
+      # fresh download is held to the same pin before anything uses it.
+      env:
+        HIT: ${{ steps.cache.outputs.cache-hit }}
+        PIN: .github/cache-checksums/xwin/${{ steps.ver.outputs.version }}.sha256
+      run: |
+        set -euo pipefail
+        dir="$HOME/.cache/cargo-xwin"
+        rm -rf "$dir/lld-link" "$dir/cmake"
+        if [ "$HIT" != true ]; then
+          cargo xwin cache xwin
+          rm -rf "$dir/lld-link" "$dir/cmake"
+        fi
+        node scripts/cache-checksums.mjs verify-tree "$dir" "$PIN"

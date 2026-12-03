@@ -1,0 +1,5 @@
+# Pinned SHA-256 of the wasm-bindgen 0.2.127 binaries wasm-pack downloads into its cache
+# (engine-wasm/Cargo.lock pins the version) (#2375). Verified on every cache restore by
+# scripts/cache-checksums.mjs; source: https://github.com/wasm-bindgen/wasm-bindgen/releases/tag/0.2.127
+f36dbe1938e78a79ce34d0ab3700907555161e293954f6f35bf6785a2f0cf916  wasm-bindgen-*/wasm-bindgen
+eb0e4f0b3f6bf6295e7a40f4b5c08e1155035f1e24af72f63f5c443e25998fe1  wasm-bindgen-*/wasm-bindgen-test-runner

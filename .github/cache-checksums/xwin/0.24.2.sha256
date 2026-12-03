@@ -1,0 +1,8 @@
+# Pinned digest of the cargo-xwin CRT/SDK tree (#2375): cargo-xwin 0.24.2 with
+# XWIN_VERSION=17, XWIN_SDK_VERSION=10.0.26100, XWIN_CRT_VERSION=14.44.17.14,
+# XWIN_ARCH=x86_64. Data only (headers, import libs), but pinned so a poisoned
+# entry cannot reach a later job. Re-pin with `node scripts/cache-checksums.mjs
+# record-tree ~/.cache/cargo-xwin xwin/DONE` after removing its lld-link and cmake/ (DONE lists
+# the packages in an unstable order, so it is excluded).
+exclude xwin/DONE
+12ff8116f5498675685f1c4cac5ab0be61cab35b2ea570877f4937f536f7dc29  tree
