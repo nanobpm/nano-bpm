@@ -171,6 +171,16 @@ pub struct ReplicatedCommand {
     /// therefore never apply the same entry under different semantics. No
     /// capability gate or latch.
     pub budget_semantics: u32,
+    /// The committed cluster-version transition of the call-tree budget
+    /// (#2370): set by the proposing leader, on a per-instance entry, only
+    /// once every cluster member advertises
+    /// [`FEATURE_CALL_TREE_BUDGET`](nano_falcon_protocol::cluster_join::FEATURE_CALL_TREE_BUDGET).
+    /// Applying it records the one-way
+    /// `Event::CallTreeBudgetActivated`; only after the leader has applied
+    /// that does it stamp [`BUDGET_SEMANTICS_CALL_TREE`]. Additive on the wire
+    /// (absent decodes as `false`), and never shipped to a peer lacking the
+    /// feature ([`crate::raft_net::required_features_for`]).
+    pub call_tree_budget_transition: bool,
 }
 
 /// Wire key of the command in a [`BUDGET_SEMANTICS_CALL_TREE`] entry (#2370).
@@ -200,6 +210,8 @@ struct ReplicatedCommandWireOut<'a> {
     message_correlation_ack_v2: bool,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
     entry_version: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    call_tree_budget_transition: bool,
 }
 
 impl Serialize for ReplicatedCommand {
@@ -227,8 +239,22 @@ impl Serialize for ReplicatedCommand {
             event_gateway_runtime: self.event_gateway_runtime,
             message_correlation_ack_v2: self.message_correlation_ack_v2,
             entry_version: self.entry_version,
+            call_tree_budget_transition: self.call_tree_budget_transition,
         }
         .serialize(serializer)
+    }
+}
+
+/// The leader's budget stamp for a proposal (#2370): `(budget_semantics,
+/// call_tree_budget_transition)`. The single decision of the upgrade
+/// boundary: new-format entries only after the committed transition, the
+/// transition only once every member has reported the new version, and the
+/// previous release's format (byte-identical) otherwise.
+pub fn budget_stamp_for(transition_committed: bool, all_members_upgraded: bool) -> (u32, bool) {
+    if transition_committed {
+        (BUDGET_SEMANTICS_CALL_TREE, false)
+    } else {
+        (BUDGET_SEMANTICS_PER_INSTANCE, all_members_upgraded)
     }
 }
 
@@ -237,7 +263,8 @@ impl Serialize for ReplicatedCommand {
 pub const BUDGET_SEMANTICS_PER_INSTANCE: u32 = 1;
 /// #2370: one activation budget per call tree per drain.
 pub const BUDGET_SEMANTICS_CALL_TREE: u32 = 2;
-/// The budget semantics this build's leader stamps into every entry.
+/// The budget semantics this build's leader stamps once the cluster-version
+/// transition has committed ([`budget_stamp_for`]).
 pub const BUDGET_SEMANTICS_CURRENT: u32 = BUDGET_SEMANTICS_CALL_TREE;
 
 /// The engine budget scope a stamped `budget_semantics` selects (#2370), or
@@ -274,6 +301,9 @@ pub fn entry_version_for(command: &Command) -> u32 {
         ENTRY_VERSION_LEGACY
     }
 }
+
+/// Serialized size of `,"call_tree_budget_transition":true` (#2370).
+const CALL_TREE_BUDGET_TRANSITION_FIELD_BYTES: u64 = 35;
 
 /// Extra serialized size of `"call_tree_command"` over `"command"` (#2370).
 const CALL_TREE_COMMAND_KEY_EXTRA_BYTES: u64 = 10;
@@ -332,7 +362,19 @@ impl ReplicatedCommand {
         } else {
             CALL_TREE_COMMAND_KEY_EXTRA_BYTES
         };
-        self.command.approx_bytes() + stamps + remote + gateway + ack_v2 + version + budget
+        let transition = if self.call_tree_budget_transition {
+            CALL_TREE_BUDGET_TRANSITION_FIELD_BYTES
+        } else {
+            0
+        };
+        self.command.approx_bytes()
+            + stamps
+            + remote
+            + gateway
+            + ack_v2
+            + version
+            + budget
+            + transition
     }
 
     /// Drops the envelope deadline stamps (#1856 review): emitted only while
@@ -392,6 +434,17 @@ impl ReplicatedCommand {
     fn enable_message_correlation_ack_v2(&mut self) {
         self.message_correlation_ack_v2 = true;
     }
+
+    /// Stamps this item's budget semantics from the partition's committed
+    /// cluster version (#2370): call-tree once the transition is applied on
+    /// the proposing leader; otherwise the previous release's per-instance
+    /// format, carrying the transition bit once every member advertises
+    /// [`FEATURE_CALL_TREE_BUDGET`](nano_falcon_protocol::cluster_join::FEATURE_CALL_TREE_BUDGET).
+    fn stamp_budget_semantics(&mut self, transition_committed: bool, all_members_upgraded: bool) {
+        let (semantics, transition) = budget_stamp_for(transition_committed, all_members_upgraded);
+        self.budget_semantics = semantics;
+        self.call_tree_budget_transition = transition;
+    }
 }
 
 /// Raw wire shape of a [`ReplicatedCommand`], used to lift the legacy nested
@@ -417,6 +470,9 @@ struct ReplicatedCommandWire {
     message_correlation_ack_v2: bool,
     #[serde(default = "legacy_entry_version")]
     entry_version: u32,
+    /// The call-tree budget cluster-version transition bit (#2370).
+    #[serde(default)]
+    call_tree_budget_transition: bool,
 }
 
 /// A [`Command`] plus any legacy (pre-#1556) `operation_reference` that was
@@ -491,6 +547,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
             entry_version: wire.entry_version,
             budget_semantics,
+            call_tree_budget_transition: wire.call_tree_budget_transition,
         })
     }
 }
@@ -507,7 +564,8 @@ impl ReplicatedCommand {
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
             message_correlation_ack_v2: false,
-            budget_semantics: BUDGET_SEMANTICS_CURRENT,
+            budget_semantics: BUDGET_SEMANTICS_PER_INSTANCE,
+            call_tree_budget_transition: false,
         }
     }
 }
@@ -2959,6 +3017,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
+                                call_tree_budget_transition,
                             } in batch.items
                             {
                                 // #2370: the budget semantics the leader
@@ -2973,7 +3032,22 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                          {budget_semantics} in committed batch"
                                     )));
                                 };
+                                // A call-tree stamp is only legal after the
+                                // committed cluster-version transition; the
+                                // leader never proposes one earlier, so one
+                                // here is a corrupt log: fail closed.
+                                if scope == nanobpmn_engine_core::BudgetScope::CallTree
+                                    && !journal.engine().call_tree_budget_latched()
+                                {
+                                    journal.abort_raft_entry();
+                                    return Err(std::io::Error::other(
+                                        "call-tree budget entry before the committed \
+                                         cluster-version transition",
+                                    ));
+                                }
                                 journal.set_budget_scope(scope);
+                                journal
+                                    .set_call_tree_budget_transition(call_tree_budget_transition);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -4170,6 +4244,7 @@ impl Batcher {
         let command_limit = bounds.command_limit_bytes;
         let gate_raft = raft.clone();
         let gate_transport = transport.clone();
+        let budget_engine = engine.clone();
         tokio::spawn(async move {
             // Whether this batcher has committed a digest cutover (#1692)
             // since the rolling-upgrade gate last opened — and, if so, the
@@ -4318,6 +4393,25 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_message_correlation_ack_v2);
                 }
+                // The call-tree budget upgrade boundary (#2370): this
+                // leader's APPLIED cluster version decides the entry format.
+                // Until the transition entry has committed and applied here,
+                // it keeps emitting the previous release's format, and asks
+                // for the transition only once every member (group and
+                // cluster) has reported the new version.
+                let transition_committed = budget_engine
+                    .with(|j| j.engine().call_tree_budget_latched())
+                    .await;
+                let all_members_upgraded = !transition_committed
+                    && cluster_capability_gate(
+                        &raft,
+                        transport.as_ref(),
+                        nano_falcon_protocol::cluster_join::FEATURE_CALL_TREE_BUDGET,
+                    )
+                    .await;
+                for item in &mut items {
+                    item.stamp_budget_semantics(transition_committed, all_members_upgraded);
+                }
                 // Carry this (leader) replica's latest chain digest so
                 // followers can compare at that index (#1664).
                 // Rolling-upgrade gate (#1664 / #1661): stamp only while
@@ -4449,7 +4543,9 @@ impl Batcher {
                 // Decided by the batcher at proposal time (#2004).
                 event_gateway_runtime: false,
                 message_correlation_ack_v2: false,
-                budget_semantics: BUDGET_SEMANTICS_CURRENT,
+                // Decided by the batcher at proposal time (#2370).
+                budget_semantics: BUDGET_SEMANTICS_PER_INSTANCE,
+                call_tree_budget_transition: false,
             },
             resp,
         })
@@ -6540,7 +6636,12 @@ mod tests {
     /// an entry with neither or both keys fails closed.
     #[test]
     fn budget_semantics_is_stamped_and_validated_on_decode() {
-        let current = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        let mut current = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        assert_eq!(
+            current.budget_semantics, BUDGET_SEMANTICS_PER_INSTANCE,
+            "unstamped items carry the previous release's format"
+        );
+        current.stamp_budget_semantics(true, false);
         assert_eq!(current.budget_semantics, BUDGET_SEMANTICS_CALL_TREE);
         let json = serde_json::to_string(&current).unwrap();
         assert!(json.starts_with(r#"{"call_tree_command":"#), "{json}");
@@ -6613,32 +6714,90 @@ mod tests {
         }
     }
 
-    /// #2370 HEAD -> previous release: every entry a HEAD leader writes is
-    /// REJECTED by the previous release's decoder (fail closed), so an old
-    /// follower can never apply a call-tree entry with per-instance budgets.
-    /// Before the stamp moved into the command key this test was red: the old
-    /// decoder silently dropped an additive `budget_semantics` field.
+    /// #2370 upgrade boundary, wire side. Before the committed transition a
+    /// HEAD leader writes the previous release's format (byte-identical, so
+    /// the previous release decodes it; rollback is safe); the transition
+    /// entry and every call-tree entry after it require
+    /// `call-tree-budget-v1`, so they never ship to a previous-release member,
+    /// and a call-tree entry that reached one anyway is REJECTED by its
+    /// decoder (fail closed), never applied with per-instance budgets.
     #[test]
-    fn previous_release_decoder_rejects_every_head_entry() {
+    fn previous_release_decodes_pre_transition_entries_and_rejects_call_tree_ones() {
+        use nano_falcon_protocol::cluster_join::FEATURE_CALL_TREE_BUDGET;
+        use openraft::{Entry, EntryPayload, LogId};
+        let append = |items: Vec<ReplicatedCommand>| {
+            crate::raft_net::RaftRpcRequest::AppendEntries(openraft::raft::AppendEntriesRequest {
+                vote: openraft::Vote::new(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(ReplicatedBatch::new(items)),
+                }],
+                leader_commit: None,
+            })
+        };
         for command in [
             Command::create_instance("chain-parent"),
             Command::cancel_instance(42),
             deploy_command(),
         ] {
-            let batch = ReplicatedBatch::new(vec![ReplicatedCommand::new(command, 1)]);
-            let bytes = serde_json::to_vec(&batch).unwrap();
-            assert!(
-                serde_json::from_slice::<previous_release::ReplicatedBatch>(&bytes).is_err(),
-                "previous release must fail closed on {}",
-                String::from_utf8_lossy(&bytes)
-            );
+            // (transition committed, every member upgraded) -> wire format.
+            for (committed, upgraded) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
+                let mut item = ReplicatedCommand::new(command.clone(), 1);
+                item.stamp_budget_semantics(committed, upgraded);
+                let bytes = serde_json::to_vec(&ReplicatedBatch::new(vec![item.clone()])).unwrap();
+                let old = serde_json::from_slice::<previous_release::ReplicatedBatch>(&bytes);
+                let head: ReplicatedBatch = serde_json::from_slice(&bytes).expect("HEAD decodes");
+                assert_eq!(head.items[0].budget_semantics, item.budget_semantics);
+                assert_eq!(
+                    head.items[0].call_tree_budget_transition,
+                    item.call_tree_budget_transition
+                );
+                let gated = crate::raft_net::required_features_for(&append(vec![item]))
+                    .contains(&FEATURE_CALL_TREE_BUDGET);
+                match (committed, upgraded) {
+                    (false, false) => {
+                        assert!(old.is_ok(), "pre-transition entries stay decodable");
+                        assert!(!gated, "pre-transition entries ship to every member");
+                        let mut legacy = ReplicatedCommand::new(command.clone(), 1);
+                        legacy.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
+                        assert_eq!(
+                            bytes,
+                            serde_json::to_vec(&ReplicatedBatch::new(vec![legacy])).unwrap(),
+                            "byte-identical to the previous release's entry"
+                        );
+                    }
+                    (false, true) => assert!(gated, "the transition never ships to an old member"),
+                    (true, _) => {
+                        assert!(old.is_err(), "previous release must fail closed");
+                        assert!(gated, "call-tree entries never ship to an old member");
+                    }
+                }
+            }
         }
-        // Previous release -> HEAD still works: a per-instance entry decodes on both.
-        let mut legacy = ReplicatedCommand::new(Command::cancel_instance(42), 1);
-        legacy.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
-        let bytes = serde_json::to_vec(&ReplicatedBatch::new(vec![legacy])).unwrap();
-        assert!(serde_json::from_slice::<previous_release::ReplicatedBatch>(&bytes).is_ok());
-        assert!(serde_json::from_slice::<ReplicatedBatch>(&bytes).is_ok());
+    }
+
+    /// #2370: the leader's stamp decision table.
+    #[test]
+    fn budget_stamp_switches_only_after_the_committed_transition() {
+        assert_eq!(
+            budget_stamp_for(false, false),
+            (BUDGET_SEMANTICS_PER_INSTANCE, false)
+        );
+        assert_eq!(
+            budget_stamp_for(false, true),
+            (BUDGET_SEMANTICS_PER_INSTANCE, true)
+        );
+        assert_eq!(
+            budget_stamp_for(true, false),
+            (BUDGET_SEMANTICS_CALL_TREE, false)
+        );
+        assert_eq!(
+            budget_stamp_for(true, true),
+            (BUDGET_SEMANTICS_CALL_TREE, false)
+        );
     }
 
     /// #1856 review: the batcher's size estimate counts the envelope deadline
@@ -6648,10 +6807,14 @@ mod tests {
     #[test]
     fn replicated_command_size_estimate_counts_terminal_deadlines() {
         let plain = ReplicatedCommand::new(Command::cancel_instance(42), 10);
-        assert_eq!(
-            plain.approx_bytes(),
-            plain.command.approx_bytes() + CALL_TREE_COMMAND_KEY_EXTRA_BYTES
-        );
+        assert_eq!(plain.approx_bytes(), plain.command.approx_bytes());
+        // #2370: the transition bit and the call-tree key are counted.
+        for (committed, upgraded) in [(false, true), (true, false)] {
+            let mut item = plain.clone();
+            item.stamp_budget_semantics(committed, upgraded);
+            assert!(item.approx_bytes() > plain.approx_bytes());
+            assert!(item.approx_bytes() >= serde_json::to_string(&item).unwrap().len() as u64);
+        }
         let mut stamped = plain.clone();
         for k in 0..1_000u64 {
             stamped
@@ -9986,40 +10149,89 @@ mod tests {
     }
 
     /// #2370 upgrade boundary, RF3 mixed membership (two HEAD members, one
-    /// previous-release member) replaying the same log of wire bytes: a
-    /// previous-release leader's per-instance entry, then a HEAD leader's
-    /// call-tree entry. Every member decodes each entry's bytes with its OWN
-    /// release's decoder. Where a member can apply an entry, it records events
-    /// and keys identical to every other member's; where it cannot (the
-    /// previous-release member on a call-tree entry), it fails closed and
-    /// applies nothing, never different events. The previous-release member's
-    /// apply is modelled by HEAD's apply path under the per-instance scope,
-    /// which is what the stamp selects; its decoder is the verbatim v0.15.0
-    /// wire shape. The two entries really differ in behaviour (per-instance
-    /// completes, call-tree parks), so the stamp alone decides the semantics.
+    /// previous-release member) replaying the same log of wire bytes:
+    /// entries a previous-release leader and a pre-transition HEAD leader
+    /// write (both the previous format), the transition entry, then a
+    /// post-transition call-tree entry. Every member decodes each entry's
+    /// bytes with its OWN release's decoder; the previous-release member is
+    /// only shipped what [`crate::raft_net::required_features_for`] allows.
+    /// Wherever a member applies an entry it records events and keys
+    /// identical to every other member's; it never applies one differently.
+    /// The previous-release member's apply is modelled by HEAD's apply path
+    /// under the stamped per-instance scope; its decoder is the verbatim
+    /// v0.15.0 wire shape. The live counterpart (real previous-release
+    /// binary, rolling restart) is `upgrade_e2e.rs` with
+    /// `NANO_UPGRADE_FEATURE=call-tree-budget-v1`.
     #[tokio::test]
     async fn budget_semantics_stamp_yields_identical_events_on_every_replica() {
+        use nano_falcon_protocol::cluster_join::FEATURE_CALL_TREE_BUDGET;
         const BUDGET: u32 = 12;
-        let mut legacy = ReplicatedCommand::new(Command::create_instance("chain-parent"), 3);
-        legacy.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
-        let mut deploys: Vec<ReplicatedCommand> = budget_call_chain(8)
+        let stamped = |command: Command, now: u64, committed: bool, upgraded: bool| {
+            let mut item = ReplicatedCommand::new(command, now);
+            item.stamp_budget_semantics(committed, upgraded);
+            item
+        };
+        let deploys: Vec<ReplicatedCommand> = budget_call_chain(8)
             .into_iter()
-            .map(|c| ReplicatedCommand::new(c, 1))
+            .map(|c| stamped(c, 1, false, false))
             .collect();
-        for d in &mut deploys {
-            d.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
-        }
-        let log: Vec<Vec<u8>> = [
+        let batches: Vec<Vec<ReplicatedCommand>> = vec![
             deploys,
-            vec![legacy],
-            vec![ReplicatedCommand::new(
+            // A previous-release leader's entry.
+            vec![stamped(
+                Command::create_instance("chain-parent"),
+                3,
+                false,
+                false,
+            )],
+            // The cluster-version transition: every member reported HEAD.
+            vec![stamped(
                 Command::create_instance("chain-parent"),
                 4,
+                false,
+                true,
             )],
-        ]
-        .into_iter()
-        .map(|items| serde_json::to_vec(&ReplicatedBatch::new(items)).unwrap())
-        .collect();
+            // After the transition committed.
+            vec![stamped(
+                Command::create_instance("chain-parent"),
+                5,
+                true,
+                false,
+            )],
+        ];
+        let shippable_to_previous: Vec<bool> = batches
+            .iter()
+            .map(|items| {
+                !crate::raft_net::required_features_for(
+                    &crate::raft_net::RaftRpcRequest::AppendEntries(
+                        openraft::raft::AppendEntriesRequest {
+                            vote: openraft::Vote::new(1, 0),
+                            prev_log_id: None,
+                            entries: vec![openraft::Entry::<RaftConfig> {
+                                log_id: openraft::LogId::new(
+                                    openraft::CommittedLeaderId::new(1, 0),
+                                    1,
+                                ),
+                                payload: openraft::EntryPayload::Normal(ReplicatedBatch::new(
+                                    items.clone(),
+                                )),
+                            }],
+                            leader_commit: None,
+                        },
+                    ),
+                )
+                .contains(&FEATURE_CALL_TREE_BUDGET)
+            })
+            .collect();
+        assert_eq!(shippable_to_previous, [true, true, false, false]);
+        let log: Vec<Vec<u8>> = batches
+            .into_iter()
+            .map(|items| serde_json::to_vec(&ReplicatedBatch::new(items)).unwrap())
+            .collect();
+        assert!(
+            serde_json::from_slice::<previous_release::ReplicatedBatch>(&log[3]).is_err(),
+            "a call-tree entry that reached a previous-release member anyway fails closed"
+        );
 
         let mut replicas: Vec<Vec<Option<Vec<Vec<Event>>>>> = Vec::new();
         for previous in [false, false, true] {
@@ -10032,7 +10244,9 @@ mod tests {
             let mut out = Vec::new();
             for (index, bytes) in log.iter().enumerate() {
                 if previous
-                    && serde_json::from_slice::<previous_release::ReplicatedBatch>(bytes).is_err()
+                    && (!shippable_to_previous[index]
+                        || serde_json::from_slice::<previous_release::ReplicatedBatch>(bytes)
+                            .is_err())
                 {
                     out.push(None);
                     continue;
@@ -10055,26 +10269,44 @@ mod tests {
         assert_eq!(
             prev[..2],
             head[..2],
-            "previous release agrees on its entries"
+            "previous release agrees on every entry it is shipped"
         );
-        assert!(
-            prev[2].is_none(),
-            "previous release fails closed on the call-tree entry"
-        );
-        let incident = |events: &Option<Vec<Vec<Event>>>| {
-            events
-                .iter()
-                .flatten()
-                .flatten()
-                .any(|e| matches!(e, Event::IncidentRaised { .. }))
+        assert!(prev[2..].iter().all(Option::is_none));
+        let has = |events: &Option<Vec<Vec<Event>>>, f: fn(&Event) -> bool| {
+            events.iter().flatten().flatten().any(f)
         };
+        let incident: fn(&Event) -> bool = |e| matches!(e, Event::IncidentRaised { .. });
+        let transition: fn(&Event) -> bool = |e| matches!(e, Event::CallTreeBudgetActivated { .. });
         assert!(
-            !incident(&head[1]),
-            "the legacy entry applies per-instance budgets"
+            !has(&head[1], incident),
+            "previous format: per-instance budgets"
         );
         assert!(
-            incident(&head[2]),
-            "the stamped entry shares the call-tree budget"
+            !has(&head[2], incident) && has(&head[2], transition),
+            "the transition entry still applies per-instance budgets"
+        );
+        assert!(
+            has(&head[3], incident),
+            "the post-transition entry shares the call-tree budget"
+        );
+    }
+
+    /// #2370: a call-tree stamped entry before the committed cluster-version
+    /// transition is a corrupt log (no leader proposes one): it fails closed
+    /// at apply and journals nothing.
+    #[tokio::test]
+    async fn call_tree_entry_before_the_transition_fails_closed() {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let sm: Arc<PartitionStateMachine> =
+            Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
+        let mut item = ReplicatedCommand::new(deploy_command(), 1);
+        item.stamp_budget_semantics(true, false);
+        assert!(apply_entry(&sm, 1, vec![item]).await.is_err());
+        assert!(
+            engine
+                .with(|j| j.engine().state().processes.is_empty())
+                .await,
+            "the failed entry journals nothing"
         );
     }
 
@@ -12096,6 +12328,128 @@ mod tests {
         assert!(item.terminates_suspended());
         item.strip_terminate_suspended();
         assert_eq!(item.command, Command::cancel_instance(7));
+    }
+
+    /// #2370 rolling upgrade on a live RF3 group: while one member has not
+    /// reported the new version, the leader keeps the previous release's
+    /// entry format (per-instance budgets) and proposes no transition; once
+    /// every member reports it, the next entry commits the cluster-version
+    /// transition on every replica, and only entries after it carry
+    /// call-tree budgets. Every replica ends with identical engine state
+    /// (events and keys) at every step.
+    #[tokio::test]
+    async fn call_tree_budget_switches_only_after_a_committed_cluster_version_transition() {
+        use crate::raft_net::LocalCluster;
+        let cluster = LocalCluster::default();
+        let upgraded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let transport: Arc<dyn RaftTransport> = Arc::new(RollingUpgrade {
+            inner: cluster.clone(),
+            legacy: 2,
+            upgraded: upgraded.clone(),
+        });
+        let mut parts = Vec::new();
+        for id in 0u64..3 {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            engine.with(|j| j.set_activation_budget_for_test(12)).await;
+            let p = RaftPartition::bootstrap_member(id, 0, engine, transport.clone(), None, false)
+                .await
+                .expect("boot member");
+            cluster.register(0, id, p.raft.clone());
+            parts.push(p);
+        }
+        let mut members = BTreeMap::new();
+        for id in 0u64..3 {
+            members.insert(id, BasicNode::new(format!("local-{id}")));
+        }
+        parts[0].initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                == Some(0))
+            .await
+        );
+        let snapshot = |parts: &[RaftPartition]| {
+            let handles: Vec<DeepthiHandle> = parts.iter().map(|p| p.sm_engine().clone()).collect();
+            async move {
+                let mut out = Vec::new();
+                for h in handles {
+                    out.push(
+                        h.with(|j| {
+                            (
+                                j.engine().call_tree_budget_latched(),
+                                serde_json::to_string(j.engine().state()).expect("state"),
+                            )
+                        })
+                        .await,
+                    );
+                }
+                out
+            }
+        };
+        let incident = |events: &[Event]| {
+            events
+                .iter()
+                .any(|e| matches!(e, Event::IncidentRaised { .. }))
+        };
+        for (i, c) in budget_call_chain(8).into_iter().enumerate() {
+            parts[0].propose(c, 1 + i as u64).await.expect("deploy");
+        }
+        // Mixed versions: node 2 has not reported the new version.
+        let events = parts[0]
+            .propose(Command::create_instance("chain-parent"), 10)
+            .await
+            .expect("create");
+        assert!(!incident(&events), "previous format: per-instance budgets");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::CallTreeBudgetActivated { .. }))
+        );
+        wait_all_applied(&parts).await;
+        let mixed = snapshot(&parts).await;
+        assert!(
+            mixed.iter().all(|(latched, _)| !latched),
+            "no transition while mixed"
+        );
+        assert!(
+            mixed.iter().all(|m| m == &mixed[0]),
+            "replicas identical while mixed"
+        );
+
+        // Node 2 reports the new version: the next entry is the transition.
+        upgraded.store(true, Ordering::SeqCst);
+        let events = parts[0]
+            .propose(Command::create_instance("chain-parent"), 20)
+            .await
+            .expect("transition");
+        assert!(
+            events
+                .iter()
+                .any(|e| matches!(e, Event::CallTreeBudgetActivated { .. })),
+            "the transition commits through the log"
+        );
+        assert!(
+            !incident(&events),
+            "the transition entry keeps per-instance budgets"
+        );
+        // After it: call-tree budgets, identically on every replica.
+        let events = parts[0]
+            .propose(Command::create_instance("chain-parent"), 30)
+            .await
+            .expect("create");
+        assert!(
+            incident(&events),
+            "after the transition the call tree shares one budget"
+        );
+        wait_all_applied(&parts).await;
+        let after = snapshot(&parts).await;
+        assert!(after.iter().all(|(latched, _)| *latched));
+        assert!(
+            after.iter().all(|m| m == &after[0]),
+            "replicas identical after the switch"
+        );
+        for p in parts {
+            p.raft.shutdown().await.ok();
+        }
     }
 
     /// A transport whose member `legacy` runs an OLD binary until `upgraded`

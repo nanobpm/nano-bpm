@@ -59,13 +59,20 @@ fn feature() -> String {
     std::env::var("NANO_UPGRADE_FEATURE").unwrap_or_else(|_| "message-correlation-ack-v1".into())
 }
 
-/// The replicated-item envelope field the selected capability's latch stamps
-/// (`nano-server-raft` `raft.rs`). An unsupported capability name fails the
-/// test instead of silently checking another latch's bit.
-fn envelope_field() -> &'static str {
+/// Whether a logged replicated item was proposed under the selected
+/// capability (`nano-server-raft` `raft.rs`): its envelope bit, or for the
+/// #2370 call-tree budget the cluster-version transition bit or a call-tree
+/// stamped command (carried under `call_tree_command`). An unsupported
+/// capability name fails the test instead of silently checking another
+/// latch's bit.
+fn item_stamped(item: &serde_json::Value) -> bool {
+    let bit = |field: &str| item[field].as_bool() == Some(true);
     match feature().as_str() {
-        "message-correlation-ack-v1" => "remote_buffered_delivery",
-        "message-correlation-ack-v2" => "message_correlation_ack_v2",
+        "message-correlation-ack-v1" => bit("remote_buffered_delivery"),
+        "message-correlation-ack-v2" => bit("message_correlation_ack_v2"),
+        "call-tree-budget-v1" => {
+            bit("call_tree_budget_transition") || !item["call_tree_command"].is_null()
+        }
         other => panic!("unsupported NANO_UPGRADE_FEATURE {other:?}"),
     }
 }
@@ -455,7 +462,7 @@ fn wait_ready(c: &Cluster, id: usize) {
 #[derive(Debug, PartialEq, Eq)]
 struct LoggedItem {
     index: u64,
-    /// The selected latch's new-format envelope bit ([`envelope_field`]):
+    /// Whether the item was proposed under the selected capability ([`item_stamped`]):
     /// what an old member would apply differently.
     stamped: bool,
     /// The whole replicated item, so entries with different commands never
@@ -514,7 +521,7 @@ fn raft_items(data: &Path, partition: u64) -> Vec<LoggedItem> {
         for item in normal["items"].as_array().into_iter().flatten() {
             out.push(LoggedItem {
                 index,
-                stamped: item[envelope_field()].as_bool() == Some(true),
+                stamped: item_stamped(item),
                 payload: item.to_string(),
                 batch: batch.clone(),
             });
@@ -1168,7 +1175,7 @@ fn drive_until_covered(
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
-    envelope_field(); // fail fast on an unsupported NANO_UPGRADE_FEATURE
+    item_stamped(&serde_json::Value::Null); // fail fast on an unsupported NANO_UPGRADE_FEATURE
     let mut c = Cluster::new("latch");
 
     // ---- Phase 0: all-old cluster.
