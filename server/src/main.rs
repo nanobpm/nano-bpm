@@ -19972,9 +19972,10 @@ impl ServerImpl {
             .map_err(|e| match e {
                 // A leadership race (ForwardToLeader while the batched write was
                 // queued) is retryable, not an internal fault. #1306.
-                crate::raft::ProposeError::Leader => {
-                    (503, format!("partition {p} leader unavailable; retry"))
-                }
+                crate::raft::ProposeError::Leader => (
+                    503,
+                    crate::deploy_leader_probe::leader_unavailable_detail(p),
+                ),
                 other => (500, other.to_string()),
             })?;
         if let Some((status, message)) = response.error {
@@ -21033,7 +21034,10 @@ impl ServerImpl {
         if owner != self.engine.topology().node_id {
             return Err((
                 503,
-                format!("{}; the owner is node {owner}", crate::deploy_leader_probe::NOT_OWNER_DETAIL_PREFIX),
+                format!(
+                    "{}; the owner is node {owner}",
+                    crate::deploy_leader_probe::NOT_OWNER_DETAIL_PREFIX
+                ),
             ));
         }
         // Admission (#1932): the detached owner task below is bounded by the
@@ -21662,7 +21666,10 @@ impl ServerImpl {
         if owner != self.engine.topology().node_id {
             return Err((
                 503,
-                format!("{}; the owner is node {owner}", crate::deploy_leader_probe::NOT_OWNER_DETAIL_PREFIX),
+                format!(
+                    "{}; the owner is node {owner}",
+                    crate::deploy_leader_probe::NOT_OWNER_DETAIL_PREFIX
+                ),
             ));
         }
         let Ok(owner_permit) = self.deploy_owners.clone().try_acquire_owned() else {
@@ -28605,7 +28612,7 @@ impl ServerImpl {
                 .map_err(|e| match e {
                     // Leadership race on the batched write is retryable, not 500. #1306.
                     crate::raft::ProposeError::Leader => {
-                        (503, format!("partition {p} leader unavailable; retry"))
+                        (503, crate::deploy_leader_probe::leader_unavailable_detail(p))
                     }
                     other => (500, other.to_string()),
                 })
@@ -28855,7 +28862,10 @@ impl ServerImpl {
             if record_stream_outcome {
                 crate::metrics::record_complete_outcome("leader_reject");
             }
-            return Err((503, format!("partition {p} leader unavailable; retry")));
+            return Err((
+                503,
+                crate::deploy_leader_probe::leader_unavailable_detail(p),
+            ));
         }
         let response = part
             .propose_result_ref(command, now_millis(), operation_reference)
@@ -28869,9 +28879,10 @@ impl ServerImpl {
                     // `client_write`, so leadership can still turn over while the
                     // command is queued. That `ForwardToLeader` race is retryable
                     // (503), not an internal fault (500). #1306.
-                    crate::raft::ProposeError::Leader => {
-                        (503, format!("partition {p} leader unavailable; retry"))
-                    }
+                    crate::raft::ProposeError::Leader => (
+                        503,
+                        crate::deploy_leader_probe::leader_unavailable_detail(p),
+                    ),
                     other => (500, other.to_string()),
                 }
             })?;
