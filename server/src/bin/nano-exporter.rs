@@ -16,6 +16,14 @@
 //! status makes the node retry (so a target outage backpressures rather than
 //! loses data).
 //!
+//! Security (issue #2302): the service listens on loopback by default
+//! (`NANO_EXPORTER_BIND`, default `127.0.0.1:9700`), refuses to start without a
+//! shared secret (`NANO_EXPORTER_SECRET`), rejects any `/ingest` request that
+//! does not present it in the `x-nano-exporter-secret` header (401), and caps
+//! concurrent ingests (`NANO_EXPORTER_MAX_CONCURRENCY`, default 64; excess
+//! requests get 503 so the node retries). The secret travels in clear text on a
+//! plain-http listener: terminate TLS in front of a non-loopback bind.
+//!
 //! Targets are pluggable behind [`RemoteTarget`]:
 //! * [`ElasticsearchTarget`] — bulk-appends to an ES index via `_bulk`.
 //! * [`StdoutTarget`] — logs batch summaries; the default when no ES URL is set,
@@ -27,7 +35,29 @@ use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::{get, post};
+use nano_server_storage::remote_sink::{EXPORTER_SECRET_HEADER, exporter_secret_ok};
 use serde_json::Value;
+
+/// Default concurrent `/ingest` requests admitted before shedding with 503.
+const DEFAULT_MAX_CONCURRENCY: usize = 64;
+
+/// Shared handler state: the downstream target, the required secret, and the
+/// concurrency gate.
+#[derive(Clone)]
+struct AppState {
+    target: Arc<dyn RemoteTarget>,
+    secret: Arc<[u8]>,
+    gate: Arc<tokio::sync::Semaphore>,
+}
+
+/// Builds the service router. Split from `main` so tests drive it directly.
+fn app(state: AppState, max_body: usize) -> Router {
+    Router::new()
+        .route("/ingest", post(ingest))
+        .route("/health", get(|| async { "ok" }))
+        .layer(DefaultBodyLimit::max(max_body))
+        .with_state(state)
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -38,7 +68,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let bind = std::env::var("NANO_EXPORTER_BIND").unwrap_or_else(|_| "0.0.0.0:9700".to_string());
+    let bind = std::env::var("NANO_EXPORTER_BIND").unwrap_or_else(|_| "127.0.0.1:9700".to_string());
+    let secret = std::env::var("NANO_EXPORTER_SECRET")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or("nano-exporter: NANO_EXPORTER_SECRET is required (shared with the nodes' NANOBPMN_EXPORTER_SECRET)")?;
+    let max_concurrency = std::env::var("NANO_EXPORTER_MAX_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(DEFAULT_MAX_CONCURRENCY);
     let target = build_target();
     tracing::info!("nano-exporter: target = {}", target.name());
 
@@ -52,11 +91,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .filter(|&n| n > 0)
         .unwrap_or(64 * 1024 * 1024);
 
-    let app = Router::new()
-        .route("/ingest", post(ingest))
-        .route("/health", get(|| async { "ok" }))
-        .layer(DefaultBodyLimit::max(max_body))
-        .with_state(target);
+    let app = app(
+        AppState {
+            target,
+            secret: Arc::from(secret.into_bytes()),
+            gate: Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
+        },
+        max_body,
+    );
 
     let listener = tokio::net::TcpListener::bind(&bind)
         .await
@@ -87,10 +129,19 @@ fn build_target() -> Arc<dyn RemoteTarget> {
 /// `POST /ingest` handler: parse the batch and hand it to the target. A target
 /// error maps to 503 so the sending node retries (never-drop-a-batch).
 async fn ingest(
-    State(target): State<Arc<dyn RemoteTarget>>,
+    State(state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> StatusCode {
+    let presented = headers.get(EXPORTER_SECRET_HEADER).map(|v| v.as_bytes());
+    if !exporter_secret_ok(presented, &state.secret) {
+        return StatusCode::UNAUTHORIZED;
+    }
+    // Shed, don't queue: a 503 makes the node retry with backoff.
+    let Ok(_permit) = state.gate.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    };
+    let target = &state.target;
     let partition = headers
         .get("x-nano-partition")
         .and_then(|v| v.to_str().ok())
@@ -203,5 +254,63 @@ impl RemoteTarget for StdoutTarget {
 
     fn name(&self) -> &'static str {
         "stdout"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::Request;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    fn state(permits: usize) -> AppState {
+        AppState {
+            target: Arc::new(StdoutTarget),
+            secret: Arc::from(b"s3cret".to_vec()),
+            gate: Arc::new(tokio::sync::Semaphore::new(permits)),
+        }
+    }
+
+    async fn post_ingest(state: AppState, secret: Option<&str>) -> StatusCode {
+        let mut req = Request::post("/ingest").header("x-nano-partition", "1");
+        if let Some(s) = secret {
+            req = req.header(EXPORTER_SECRET_HEADER, s);
+        }
+        app(state, 1024)
+            .oneshot(req.body(Body::from("[]")).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    #[tokio::test]
+    async fn ingest_without_secret_is_unauthorized() {
+        assert_eq!(post_ingest(state(4), None).await, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn ingest_with_wrong_secret_is_unauthorized() {
+        assert_eq!(
+            post_ingest(state(4), Some("s3cre")).await,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn ingest_with_secret_is_accepted() {
+        assert_eq!(
+            post_ingest(state(4), Some("s3cret")).await,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    #[tokio::test]
+    async fn ingest_over_concurrency_cap_is_shed_with_503() {
+        assert_eq!(
+            post_ingest(state(0), Some("s3cret")).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 }

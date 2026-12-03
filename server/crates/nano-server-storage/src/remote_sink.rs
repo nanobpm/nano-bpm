@@ -27,6 +27,58 @@ use nanobpmn_engine_core::{Event, Key};
 
 use crate::readstore::{ExportOutcome, ProjectionSink, ReadStore};
 
+/// Request header carrying the shared exporter secret on `POST /ingest`. The
+/// single source of truth for both the node-side [`HttpBatchTransport`] and the
+/// `nano-exporter` service (issue #2302 item 5).
+pub const EXPORTER_SECRET_HEADER: &str = "x-nano-exporter-secret";
+
+/// Checks a presented exporter secret against the configured one. A missing
+/// header is rejected. The comparison is length-independent: it always walks
+/// the longer of the two inputs and folds the length difference into the
+/// result, so neither the content nor the length of the secret is a timing
+/// oracle.
+pub fn exporter_secret_ok(presented: Option<&[u8]>, expected: &[u8]) -> bool {
+    let Some(presented) = presented else {
+        return false;
+    };
+    let n = presented.len().max(expected.len());
+    let mut diff = u8::from(presented.len() != expected.len());
+    let mut i = 0;
+    while i < n {
+        let a = presented.get(i).copied().unwrap_or(0);
+        let b = expected.get(i).copied().unwrap_or(0);
+        diff |= a ^ b;
+        i += 1;
+    }
+    diff == 0 && !expected.is_empty()
+}
+
+/// True when `endpoint` would carry export batches (and the shared secret) in
+/// clear text over a network: an `http://` URL whose host is not loopback.
+/// `https://` and loopback `http://` endpoints are not flagged.
+pub fn endpoint_is_insecure(endpoint: &str) -> bool {
+    let trimmed = endpoint.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("http://") else {
+        // https:// (or an unparseable scheme reqwest will reject) is not flagged.
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split(']').next().unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host == "localhost" {
+        return false;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        Err(_) => true,
+    }
+}
+
 /// Max serialized size (bytes) of a single outbound export POST body. A drained
 /// batch is split into as many order-preserving JSON-array chunks as needed to
 /// keep each POST under this budget, so a large batch is delivered as several
@@ -226,7 +278,13 @@ impl HttpBatchTransport {
         clippy::expect_used,
         reason = "thread spawn failure is a fatal OS resource error at transport construction"
     )]
-    pub fn new(endpoint: String, capacity: usize, concurrency: usize) -> Self {
+    pub fn new(
+        endpoint: String,
+        secret: Option<String>,
+        capacity: usize,
+        concurrency: usize,
+    ) -> Self {
+        let secret: Option<Arc<str>> = secret.map(Arc::from);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<HttpBatch>(capacity.max(1));
         let depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let depth_bg = depth.clone();
@@ -256,9 +314,10 @@ impl HttpBatchTransport {
                         };
                         let client = client.clone();
                         let endpoint = endpoint.clone();
+                        let secret = secret.clone();
                         let depth_task = depth_bg.clone();
                         tokio::spawn(async move {
-                            deliver_batch(&client, &endpoint, &batch).await;
+                            deliver_batch(&client, &endpoint, secret.as_deref(), &batch).await;
                             depth_task.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                             drop(permit);
                         });
@@ -273,16 +332,22 @@ impl HttpBatchTransport {
 /// Delivers one batch, retrying transient failures with a capped backoff and
 /// dropping a permanent 4xx (so it cannot head-of-line-block). Returns once the
 /// batch is either acked (2xx) or permanently dropped.
-async fn deliver_batch(client: &reqwest::Client, endpoint: &str, batch: &HttpBatch) {
+async fn deliver_batch(
+    client: &reqwest::Client,
+    endpoint: &str,
+    secret: Option<&str>,
+    batch: &HttpBatch,
+) {
     let mut backoff = std::time::Duration::from_millis(50);
     loop {
-        let res = client
+        let mut req = client
             .post(endpoint)
             .header("x-nano-partition", batch.partition)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(batch.payload.clone())
-            .send()
-            .await;
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if let Some(secret) = secret {
+            req = req.header(EXPORTER_SECRET_HEADER, secret);
+        }
+        let res = req.body(batch.payload.clone()).send().await;
         match res {
             Ok(r) if r.status().is_success() => return,
             Ok(r) if r.status().is_client_error() => {
@@ -722,7 +787,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let (addr, peak, delivered) = spawn_mock_exporter(std::time::Duration::from_millis(150));
         let endpoint = format!("http://{addr}/ingest");
-        let transport = HttpBatchTransport::new(endpoint, 64, 4);
+        let transport = HttpBatchTransport::new(endpoint, None, 64, 4);
         for i in 0..8u64 {
             transport.send(i, format!("[{{\"n\":{i}}}]").into_bytes());
         }
@@ -754,7 +819,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let (addr, peak, delivered) = spawn_mock_exporter(std::time::Duration::from_millis(40));
         let endpoint = format!("http://{addr}/ingest");
-        let transport = HttpBatchTransport::new(endpoint, 64, 1);
+        let transport = HttpBatchTransport::new(endpoint, None, 64, 1);
         for i in 0..5u64 {
             transport.send(i, format!("[{{\"n\":{i}}}]").into_bytes());
         }
@@ -767,6 +832,58 @@ mod tests {
             peak.load(Ordering::SeqCst),
             1,
             "concurrency=1 must never have two POSTs in flight (ordered delivery)"
+        );
+    }
+
+    #[test]
+    fn exporter_secret_check_rejects_missing_wrong_and_prefix() {
+        assert!(exporter_secret_ok(Some(b"s3cret"), b"s3cret"));
+        assert!(!exporter_secret_ok(None, b"s3cret"));
+        assert!(!exporter_secret_ok(Some(b"s3cres"), b"s3cret"));
+        assert!(!exporter_secret_ok(Some(b"s3cre"), b"s3cret"));
+        assert!(!exporter_secret_ok(Some(b"s3cret!"), b"s3cret"));
+        assert!(!exporter_secret_ok(Some(b""), b"s3cret"));
+        // An empty configured secret never authenticates anything.
+        assert!(!exporter_secret_ok(Some(b""), b""));
+    }
+
+    #[test]
+    fn insecure_endpoint_detection() {
+        assert!(endpoint_is_insecure("http://10.0.0.5:9700/ingest"));
+        assert!(endpoint_is_insecure("HTTP://exporter.internal/ingest"));
+        assert!(endpoint_is_insecure("http://user@exporter:9700/ingest"));
+        assert!(!endpoint_is_insecure("https://10.0.0.5:9700/ingest"));
+        assert!(!endpoint_is_insecure("http://127.0.0.1:9700/ingest"));
+        assert!(!endpoint_is_insecure("http://localhost:9700/ingest"));
+        assert!(!endpoint_is_insecure("http://[::1]:9700/ingest"));
+        assert!(endpoint_is_insecure("http://[fd00::1]:9700/ingest"));
+    }
+
+    #[test]
+    fn http_transport_sends_shared_secret_header() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            let n = sock.read(&mut buf).unwrap();
+            tx.send(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase())
+                .unwrap();
+            let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n");
+        });
+        let transport = HttpBatchTransport::new(
+            format!("http://{addr}/ingest"),
+            Some("topsecret".into()),
+            4,
+            1,
+        );
+        transport.send(7, b"[]".to_vec());
+        let req = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(
+            req.contains(&format!("{EXPORTER_SECRET_HEADER}: topsecret")),
+            "secret header missing from request: {req}"
         );
     }
 }

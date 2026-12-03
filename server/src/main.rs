@@ -6451,10 +6451,33 @@ impl ReadExporterCfg {
             .max(1)
     }
 
+    /// Shared secret sent on every export POST (`NANOBPMN_EXPORTER_SECRET`,
+    /// matching the exporter's `NANO_EXPORTER_SECRET`; issue #2302). The
+    /// exporter refuses unauthenticated batches, so a missing secret is logged
+    /// as an error. A clear-text `http://` endpoint off loopback is warned
+    /// about: batches and the secret would cross the network unencrypted.
+    fn transport_secret(endpoint: &str) -> Option<String> {
+        if remote_sink::endpoint_is_insecure(endpoint) {
+            tracing::warn!(
+                "read-model exporter: NANOBPMN_EXPORTER_ENDPOINT {endpoint} is plain http to a non-loopback host; export batches and the exporter secret travel unencrypted — use https://"
+            );
+        }
+        let secret = std::env::var("NANOBPMN_EXPORTER_SECRET")
+            .ok()
+            .filter(|s| !s.trim().is_empty());
+        if secret.is_none() {
+            tracing::error!(
+                "read-model exporter: NANOBPMN_EXPORTER_SECRET unset; nano-exporter will reject every batch (401)"
+            );
+        }
+        secret
+    }
+
     fn transport(endpoint: &Option<String>) -> std::sync::Arc<dyn remote_sink::BatchTransport> {
         match endpoint {
             Some(ep) => std::sync::Arc::new(remote_sink::HttpBatchTransport::new(
                 ep.clone(),
+                Self::transport_secret(ep),
                 Self::transport_capacity(),
                 Self::transport_concurrency(),
             )),
