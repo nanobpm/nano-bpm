@@ -36,6 +36,7 @@ hyper = { version = "1", features = ["client", "http1"] }
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
 mime_guess = "2"
 portable-pty = "0.9"
+getrandom = "0.3"
 reqwest = { version = "0.12", default-features = false, features = ["multipart", "rustls-tls", "http2", "stream"] }
 rust-embed = "8"
 serde = { version = "1", features = ["derive"] }
@@ -67,3 +68,6 @@ nano-version-stamp = { path = "../nano-version-stamp" }
 # `clippy.toml` (`allow-unwrap-in-tests` / `allow-expect-in-tests`).
 unwrap_used = "deny"
 expect_used = "deny"
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

@@ -46,7 +46,7 @@ fi
 SEC_ARG=(--setenv=NANOBPMN_CLUSTER_SECRET="$CLUSTER_SECRET")
 sudo systemd-run --unit=nano --collect \
   --uid=$(id -u) --gid=$(id -g) \
-  --setenv=HOME=$HOME --setenv=PORT=8080 \
+  --setenv=HOME=$HOME --setenv=PORT=8080 --setenv=NANOBPM_LISTEN=0.0.0.0 --setenv=NANOBPM_API_TOKEN="${NANO_API_TOKEN:?set NANO_API_TOKEN (>= 32 chars): a non-loopback listen requires NANOBPM_API_TOKEN}" \
   --setenv=NANOBPMN_NODES="$NODES" --setenv=NANOBPMN_NODE_ID="$NID" \
   --setenv=NANOBPMN_RF=3 --setenv=NANOBPMN_PARTITIONS=12 \
   --setenv=NANOBPMN_JOURNAL=segmented --setenv=NANOBPMN_LEAN_SNAPSHOT=1 \
