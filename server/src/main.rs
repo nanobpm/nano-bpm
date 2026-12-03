@@ -21457,23 +21457,8 @@ impl ServerImpl {
         // to every node, so every peer must decode it (and the forward frame),
         // and the cross-partition start fence (#2279) is proposed on every
         // partition, so every peer must decode that too.
-        let all_support = self
-            .peers
-            .all_peers_support(nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION)
-            .await
-            && self
-                .peers
-                .all_peers_support(
-                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
-                )
-                .await;
-        if !all_support {
-            return Ok(fail((
-                503,
-                "resource deletion unavailable: a peer does not support it yet \
-                 (rolling upgrade in progress) or is unreachable"
-                    .to_string(),
-            )));
+        if let Err(e) = self.resource_deletion_cluster_ready().await {
+            return Ok(fail(e));
         }
         // Fast-path preflight over the read model: a definition with live
         // instances anywhere is rejected 409 before any partition is fenced.
@@ -21685,6 +21670,36 @@ impl ServerImpl {
     /// deployment; never forwards (the peer-frame handler calls this, so two
     /// nodes that disagree on the owner cannot loop the frame). Serialized
     /// with deployments through `deploy_pipeline`.
+    /// Rolling-upgrade gate for resource deletion (ADR 0066, #2279): every
+    /// peer must decode `ResourceDeleted`, the forward frame and the
+    /// cross-partition start fence. The single source of truth for both the
+    /// gateway preflight and the owner (which an older gateway may reach
+    /// directly, bypassing the preflight), so the owner never latches the
+    /// sticky requirements — dropping links to older peers — for a deletion
+    /// the cluster cannot carry.
+    async fn resource_deletion_cluster_ready(&self) -> Result<(), (u16, String)> {
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_FENCE,
+        };
+        if self
+            .peers
+            .all_peers_support(FEATURE_RESOURCE_DELETION)
+            .await
+            && self
+                .peers
+                .all_peers_support(FEATURE_RESOURCE_DELETION_FENCE)
+                .await
+        {
+            return Ok(());
+        }
+        Err((
+            503,
+            "resource deletion unavailable: a peer does not support it yet \
+             (rolling upgrade in progress) or is unreachable"
+                .to_string(),
+        ))
+    }
+
     pub(crate) async fn delete_resource_local(
         &self,
         resource_key: u64,
@@ -21720,6 +21735,9 @@ impl ServerImpl {
             if delete_history && owner.is_decision_requirements_key(resource_key).await {
                 return Err(drd_delete_history_rejection(resource_key));
             }
+            // Re-checked on the owner BEFORE latching (#2279 review): an older
+            // gateway forwards straight here, skipping the gateway preflight.
+            owner.resource_deletion_cluster_ready().await?;
             // Sticky (#1954), latched BEFORE the command is proposed or
             // applied: once committed, `ResourceDeleted` replicates through
             // Raft and the tombstone rides every deployment seed, so no peer
@@ -40384,6 +40402,34 @@ mod clustered_startup_tests {
         let _transport = server.raft_transport_for_start().await;
         assert!(server.peers.requires_feature(F));
         assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+    }
+
+    /// #2279 review: the owner re-checks peer support before latching the
+    /// sticky resource-deletion requirements, so a deletion forwarded by an
+    /// older gateway (bypassing the gateway preflight) is refused 503 and
+    /// never drops links to peers that cannot decode it.
+    #[tokio::test]
+    async fn delete_resource_local_checks_peer_support_before_latching() {
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_FENCE as FF,
+        };
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![Journal::in_memory()], topology);
+        let err = server
+            .delete_resource_local(7, None, false)
+            .await
+            .expect_err("unsupported cluster must refuse");
+        assert_eq!(err.0, 503, "{err:?}");
+        assert!(!server.peers.requires_feature(F));
+        assert!(!server.peers.requires_feature(FF));
     }
 
     /// #1954 review: a node recovering persisted resource-deletion tombstones
