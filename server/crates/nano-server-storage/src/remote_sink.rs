@@ -398,8 +398,6 @@ async fn deliver_batch(
     }
 }
 
-/// Whether a response status is an authentication/authorization rejection,
-/// which is retried (fixable config) rather than dropped as a permanent 4xx.
 /// The exporter HTTP client: redirects disabled so the batch and the
 /// [`EXPORTER_SECRET_HEADER`] can never be forwarded to another origin.
 fn build_exporter_client() -> reqwest::Result<reqwest::Client> {
@@ -408,6 +406,8 @@ fn build_exporter_client() -> reqwest::Result<reqwest::Client> {
         .build()
 }
 
+/// Whether a response status is an authentication/authorization rejection,
+/// which is retried (fixable config) rather than dropped as a permanent 4xx.
 fn is_auth_rejection(status: reqwest::StatusCode) -> bool {
     status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
 }
