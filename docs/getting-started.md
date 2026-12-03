@@ -77,6 +77,32 @@ This starts a single-node cluster on port `8080`. Open the web console at
 > (`localhost`, `127.0.0.1`, `[::1]`), which stops DNS-rebinding pages; list
 > any other local host name you use in `NANOBPM_ALLOWED_HOSTS`
 > (comma-separated, e.g. `nano.internal`).
+>
+> **Webhook exemptions: trust boundaries.** The two webhook ingresses are the
+> only console paths exempt from the local-operator check and the bearer token.
+> The exemption is safe because:
+>
+> 1. **Each exempt route authenticates its caller itself, and fails closed.**
+>    The console ingress requires the trigger's own secret (`X-Webhook-Token`
+>    or `Authorization: Bearer <secret>`, compared in constant time). A
+>    `webhook` trigger without `auth`, or whose `env:NANO_WEBHOOK_…` secret is
+>    unset, refuses every event. An app's `…/api/hooks/{id}` route must be
+>    authenticated by the app; the proxy marks it `x-nanobpm-proxied`, so the
+>    app never sees it as local.
+> 2. **Forwarded headers cannot widen the exemption.** The exemption depends on
+>    the request path only, never on `X-Forwarded-*`, `Forwarded`,
+>    `X-Real-IP`, `X-Original-URL` or similar. A path with a dot segment
+>    (`..`, `.`), a percent-escape or a backslash is never exempt, so a reverse
+>    proxy that normalizes paths differently cannot map an exempt-looking path
+>    onto another route. Forwarding headers only ever make a request *less*
+>    trusted.
+> 3. **In a multi-node cluster, a forwarded webhook keeps its verification.**
+>    The node that receives the webhook checks the trigger secret before it
+>    persists the event; only then does the resulting engine command go to the
+>    partition leader. Neither the cluster secret (`x-nano-cluster-secret`),
+>    nor the API token, nor the proxied marker stands in for the trigger
+>    secret. A webhook relayed through a load balancer or another node must
+>    still carry its own secret.
 
 ### 3. Install the Nano Workforce extension
 

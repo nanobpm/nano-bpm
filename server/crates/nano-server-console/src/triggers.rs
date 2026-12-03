@@ -3036,6 +3036,135 @@ for (let i = 0; i < 100; i++) {
         }
     }
 
+    // --- issue #2386: webhook auth-exemption trust boundaries --------------
+
+    /// POST `path` through the real ingress handler with `headers`.
+    async fn post_hook(path: &str, headers: &[(&str, &str)]) -> axum::http::StatusCode {
+        use tower::ServiceExt;
+        let mut req = axum::http::Request::builder()
+            .method(axum::http::Method::POST)
+            .uri(path);
+        for (h, v) in headers {
+            req = req.header(*h, *v);
+        }
+        crate::test_ingress_router()
+            .oneshot(req.body(axum::body::Body::from("{}")).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// Headers a reverse proxy, our own app-view / gateway proxies, or a peer
+    /// node may attach to a forwarded request. None of them is a webhook
+    /// credential.
+    const FORWARD_HEADERS: [(&str, &str); 6] = [
+        ("x-forwarded-for", "127.0.0.1"),
+        ("x-forwarded-host", "localhost"),
+        ("forwarded", "for=127.0.0.1"),
+        ("x-real-ip", "127.0.0.1"),
+        (crate::local_operator::PROXIED_HEADER, "1"),
+        ("x-nano-cluster-secret", "cluster-s3cret"),
+    ];
+
+    /// (1) The exempt console ingress authenticates its caller itself, over
+    /// HTTP, and fails closed: no token, a wrong token, a webhook with no
+    /// `auth`, and a declared secret that is unavailable are all refused.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn exempt_ingress_authenticates_and_fails_closed_over_http() {
+        let _g = lock();
+        let var = "NANO_WEBHOOK_TEST_2386_SECRET";
+        unsafe {
+            std::env::set_var(var, "letmein");
+            std::env::remove_var("NANO_WEBHOOK_TEST_2386_UNSET");
+        }
+        let name = setup_app(
+            r#", "triggers": [
+                { "id": "hook", "type": "webhook", "auth": "env:NANO_WEBHOOK_TEST_2386_SECRET", "action": { "start": "p" } },
+                { "id": "open", "type": "webhook", "action": { "start": "p" } },
+                { "id": "unset", "type": "webhook", "auth": "env:NANO_WEBHOOK_TEST_2386_UNSET", "action": { "start": "p" } }
+            ]"#,
+        );
+        let hook = format!("/console/api/projects/{name}/hooks/hook");
+        let unauthorized = axum::http::StatusCode::UNAUTHORIZED;
+        assert_eq!(post_hook(&hook, &[]).await, unauthorized, "no token");
+        assert_eq!(
+            post_hook(&hook, &[("x-webhook-token", "wrong")]).await,
+            unauthorized,
+            "wrong token"
+        );
+        assert_eq!(
+            post_hook(&hook, &[("authorization", "Bearer wrong")]).await,
+            unauthorized,
+            "wrong bearer"
+        );
+        let open = format!("/console/api/projects/{name}/hooks/open");
+        assert_eq!(
+            post_hook(&open, &[("x-webhook-token", "anything")]).await,
+            unauthorized,
+            "a webhook without `auth` is never an open ingress"
+        );
+        let unset = format!("/console/api/projects/{name}/hooks/unset");
+        assert!(
+            !post_hook(&unset, &[("x-webhook-token", "")])
+                .await
+                .is_success(),
+            "an unavailable secret refuses every event"
+        );
+        unsafe {
+            std::env::remove_var(var);
+        }
+    }
+
+    /// (2)+(3) A webhook forwarded by a reverse proxy, by our own proxies, or
+    /// by a peer node keeps its verification: forwarding headers, the
+    /// proxied marker and the intra-cluster secret never stand in for the
+    /// per-trigger secret, and the right secret still works when forwarded.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn forwarded_ingress_keeps_its_verification() {
+        let _g = lock();
+        let var = "NANO_WEBHOOK_TEST_2386_FWD";
+        unsafe {
+            std::env::set_var(var, "letmein");
+        }
+        let name = setup_app(
+            r#", "triggers": [
+                { "id": "hook", "type": "webhook", "auth": "env:NANO_WEBHOOK_TEST_2386_FWD", "action": { "start": "p" } }
+            ]"#,
+        );
+        let hook = format!("/console/api/projects/{name}/hooks/hook");
+        // Every forwarding header alone, then all of them together.
+        let mut sets: Vec<Vec<(&str, &str)>> = FORWARD_HEADERS.iter().map(|h| vec![*h]).collect();
+        sets.push(FORWARD_HEADERS.to_vec());
+        for set in &sets {
+            assert_eq!(
+                post_hook(&hook, set).await,
+                axum::http::StatusCode::UNAUTHORIZED,
+                "forwarded without the trigger secret: {set:?}"
+            );
+            let mut wrong = set.clone();
+            wrong.push(("authorization", "Bearer cluster-s3cret"));
+            assert_eq!(
+                post_hook(&hook, &wrong).await,
+                axum::http::StatusCode::UNAUTHORIZED,
+                "a cluster/API bearer is not the trigger secret: {set:?}"
+            );
+        }
+        if runtime_available() {
+            let mut all = FORWARD_HEADERS.to_vec();
+            all.push(("x-webhook-token", "letmein"));
+            assert_eq!(
+                post_hook(&hook, &all).await,
+                axum::http::StatusCode::ACCEPTED,
+                "a forwarded webhook with its own secret is accepted"
+            );
+        }
+        unsafe {
+            std::env::remove_var(var);
+        }
+    }
+
     // --- issue #2299: remote pack-trigger ingress is authenticated --------
 
     /// Install a throwaway pack contributing trigger kind `testpackkind`;
