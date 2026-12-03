@@ -3613,7 +3613,8 @@ pub fn replicated_command_limit_bytes() -> u64 {
 /// [`Command::InstallDeployment`] batches whose replicated entry each fits
 /// `limit` as [`admit_submission`] measures it (#2284).
 ///
-/// **A deployment is never split across batches** (#2284 round 8): each
+/// **A deployment is not split across batches** (#2284 round 8) unless it
+/// interleaves with another in a unit too large for one batch: each
 /// batch applies — and publishes — atomically, so a deployment spread over
 /// two batches would let a create observe its process before the co-deployed
 /// form / resource / DRG of the same deployment arrives. Records are grouped
@@ -3625,7 +3626,8 @@ pub fn replicated_command_limit_bytes() -> u64 {
 /// are merged into one unit kept in seed order (#2284 round 10), so a batch
 /// boundary never publishes a record ahead of one the seed placed before it
 /// (e.g. a caller ahead of its callee); a merged unit too large for one batch
-/// falls back to its groups. Whole units are packed greedily.
+/// is cut record by record in seed order (#2284 round 13), never reordered.
+/// Whole units are packed greedily.
 /// Only a group that ALONE exceeds the limit — which deploy admission
 /// ([`oversized_install_record`]) refuses for every new deployment, so only a
 /// legacy one can — is split per record, since it could otherwise never be
@@ -3659,8 +3661,8 @@ pub fn chunk_install_deployment(
     // would publish the caller before its callee). Merging overlapping spans
     // and keeping seed order inside each unit means every batch boundary is a
     // prefix cut of the seed, so the seed's dependency order is preserved.
-    // A merged unit that cannot fit one batch falls back to its constituent
-    // groups (first-appearance order), so a deployment is still never split.
+    // A merged unit that cannot fit one batch is cut per record in seed
+    // order: dependency order outranks keeping its deployments whole.
     type Rec = (usize, nanobpmn_engine_core::Event, u64, u64);
     let mut units: Vec<Vec<Vec<Rec>>> = Vec::new();
     let mut unit_last = 0usize;
@@ -3686,6 +3688,17 @@ pub fn chunk_install_deployment(
             let mut merged: Vec<Rec> = unit.into_iter().flatten().collect();
             merged.sort_by_key(|r| r.0);
             groups.push(strip(merged));
+        } else if unit.len() > 1 {
+            // Too large for one batch (#2284 round 13): cut the unit in SEED
+            // order, record by record, so every batch boundary is still a
+            // prefix cut of the seed. Falling back to whole groups instead
+            // would publish e.g. a caller's deployment before its callee. The
+            // seed emits every form / resource / DRG before any process, so a
+            // seed-order cut never exposes a process ahead of the records of
+            // its own deployment either.
+            let mut merged: Vec<Rec> = unit.into_iter().flatten().collect();
+            merged.sort_by_key(|r| r.0);
+            groups.extend(merged.into_iter().map(|r| strip(vec![r])));
         } else {
             groups.extend(unit.into_iter().map(strip));
         }
@@ -6103,12 +6116,13 @@ mod tests {
         assert!(chunk_install_deployment(Vec::new(), limit).is_empty());
     }
 
-    /// #2284 round 8: a deployment is the atomic install unit. Records of one
-    /// deployment — even interleaved with another's, as the reconciliation
-    /// seed emits every process before every form — always land in ONE batch,
-    /// in their relative order; a DRG stays with its decisions.
+    /// #2284 round 8 / 13: records of one deployment, interleaved with
+    /// another's in the seed, are never published AHEAD of what the seed
+    /// placed before them: a too-large interleaved unit is cut in seed order,
+    /// and since the seed emits every form / DRG before any process, a
+    /// process never lands before its own deployment's records.
     #[test]
-    fn install_batches_never_split_a_deployment() {
+    fn install_batches_never_publish_a_process_before_its_deployment() {
         use nanobpmn_engine_core::Event as E;
         let process = |dk: u64, id: &str| E::ProcessDeployed {
             deployment_key: dk,
@@ -6150,14 +6164,14 @@ mod tests {
             decision_name: "d".to_string(),
             version: 1,
         };
-        // Reconciler shape: all processes, then DRGs (+decisions), then forms.
+        // Reconciler shape: DRGs (+decisions) and forms, then every process.
         let events = vec![
-            process(1, "a"),
-            process(2, "b"),
             drg(100),
             decision(100),
             form(1),
             form(2),
+            process(1, "a"),
+            process(2, "b"),
         ];
         let one = |evs: Vec<E>| {
             submission_bytes(&ReplicatedCommand::new(
@@ -6169,6 +6183,8 @@ mod tests {
         let limit = one(vec![process(1, "a"), form(1)]) + 2_000;
         let batches = chunk_install_deployment(events.clone(), limit);
         assert!(batches.len() >= 2, "{} batches", batches.len());
+        let flat: Vec<E> = batches.iter().flatten().cloned().collect();
+        assert_eq!(flat, events, "seed order must be preserved");
         let batch_of =
             |pred: &dyn Fn(&E) -> bool| batches.iter().position(|b| b.iter().any(pred)).unwrap();
         for dk in [1u64, 2] {
@@ -6178,21 +6194,14 @@ mod tests {
             let f = batch_of(
                 &|e| matches!(e, E::FormDeployed { deployment_key, .. } if *deployment_key == dk),
             );
-            assert_eq!(p, f, "deployment {dk} split across batches: {batches:?}");
-            let b = &batches[p];
-            let pi = b
-                .iter()
-                .position(|e| matches!(e, E::ProcessDeployed { .. }))
-                .unwrap();
-            let fi = b
-                .iter()
-                .position(|e| matches!(e, E::FormDeployed { .. }))
-                .unwrap();
-            assert!(pi < fi, "order within a deployment is preserved");
+            assert!(
+                f <= p,
+                "deployment {dk}'s process published before its form"
+            );
         }
         let d = batch_of(&|e| matches!(e, E::DecisionRequirementsDeployed { .. }));
         let c = batch_of(&|e| matches!(e, E::DecisionDeployed { .. }));
-        assert_eq!(d, c, "a DRG stays with its decisions");
+        assert!(d <= c, "a DRG lands no later than its decisions");
         // Nothing lost or duplicated, and every batch passes admission.
         assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), events.len());
         for batch in &batches {
@@ -6247,6 +6256,17 @@ mod tests {
         assert_eq!(flat, events, "seed order must be preserved");
         for batch in &batches {
             assert!(one(batch.clone()) <= limit);
+        }
+        // #2284 round 13: an interleaved unit too large for ONE batch must
+        // still be cut in seed order — falling back to whole groups would
+        // publish the caller's deployment (form + caller) before its callee.
+        let tight = one(events[..2].to_vec()) + 100;
+        assert!(one(events[..3].to_vec()) > tight);
+        let batches = chunk_install_deployment(events.clone(), tight);
+        let flat: Vec<E> = batches.iter().flatten().cloned().collect();
+        assert_eq!(flat, events, "over-limit unit must keep seed order");
+        for batch in &batches {
+            assert!(one(batch.clone()) <= tight);
         }
     }
 
