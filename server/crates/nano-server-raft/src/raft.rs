@@ -3838,21 +3838,7 @@ pub fn chunk_install_deployment(
 ) -> Vec<InstallBatch> {
     use nanobpmn_engine_core::InstallStage;
     let (env_exact, env_approx) = install_envelope_bytes(InstallStage::Publish);
-    // A staged batch's envelope also carries its stage: measure the widest.
-    let staged_env = [
-        InstallStage::Begin { unit: u64::MAX },
-        InstallStage::Continue {
-            unit: u64::MAX,
-            seq: u64::MAX,
-        },
-        InstallStage::Commit {
-            unit: u64::MAX,
-            seq: u64::MAX,
-        },
-    ]
-    .into_iter()
-    .map(install_envelope_bytes)
-    .fold((0u64, 0u64), |(x, a), (ex, ea)| (x.max(ex), a.max(ea)));
+    let staged_env = staged_install_envelope_bytes();
     // Group by deployment, in first-appearance order.
     let mut index: std::collections::HashMap<InstallGroup, usize> =
         std::collections::HashMap::new();
@@ -4102,6 +4088,29 @@ fn install_envelope_bytes(stage: nanobpmn_engine_core::InstallStage) -> (u64, u6
     (serialized_len(&empty), empty.approx_bytes())
 }
 
+/// The widest empty envelope of a STAGED install batch (#2387), in both
+/// admission measures: a staged batch's envelope also carries its stage, so
+/// measure the widest (`u64::MAX` unit and position). The single source of
+/// truth for the chunker's staged bound and deploy admission's per-record
+/// check ([`oversized_install_record`]).
+fn staged_install_envelope_bytes() -> (u64, u64) {
+    use nanobpmn_engine_core::InstallStage;
+    [
+        InstallStage::Begin { unit: u64::MAX },
+        InstallStage::Continue {
+            unit: u64::MAX,
+            seq: u64::MAX,
+        },
+        InstallStage::Commit {
+            unit: u64::MAX,
+            seq: u64::MAX,
+        },
+    ]
+    .into_iter()
+    .map(install_envelope_bytes)
+    .fold((0u64, 0u64), |(x, a), (ex, ea)| (x.max(ex), a.max(ea)))
+}
+
 /// One record's contribution to an install batch, in both admission measures.
 fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
     // `+ 1` for the array separator.
@@ -4138,6 +4147,20 @@ pub fn oversized_install_record(
         return None;
     }
     let count = records.len() as u64;
+    let mut staged_need = 0u64;
+    // Each record must ALSO fit a staged batch on its own (#2387): a unit
+    // that is interleaved with another or re-cut by the chunker may stage any
+    // record alone, and a record that fits a `Publish` envelope but not the
+    // wider staged one would leave its unit stuck staged forever.
+    let (sx, sa) = staged_install_envelope_bytes();
+    for event in &records {
+        let (e_exact, e_approx) = install_record_bytes(event);
+        let one = sx
+            .saturating_add(e_exact)
+            .max(sa.saturating_add(e_approx))
+            .saturating_add(headroom);
+        staged_need = staged_need.max(one);
+    }
     // Measure exactly as admission does.
     let item = ReplicatedCommand::new(
         Command::InstallDeployment {
@@ -4146,7 +4169,9 @@ pub fn oversized_install_record(
         },
         u64::MAX,
     );
-    let need = submission_bytes(&item).saturating_add(headroom.saturating_mul(count));
+    let need = submission_bytes(&item)
+        .saturating_add(headroom.saturating_mul(count))
+        .max(staged_need);
     (need > limit).then_some(need)
 }
 
@@ -6781,6 +6806,79 @@ mod tests {
         assert!(oversized_install_record(&both, limit, 0).is_some());
     }
 
+    /// #2387: a record that fits a `Publish` batch but not the wider staged
+    /// envelope could be cut alone into a staged batch that admission then
+    /// rejects, leaving its unit stuck staged forever. Deploy admission must
+    /// refuse it: the check's bound is the staged single-record batch, and
+    /// at that bound a staged batch carrying the record is admitted.
+    #[test]
+    fn oversized_install_record_refuses_a_record_that_fits_publish_but_not_staged() {
+        use nanobpmn_engine_core::InstallStage;
+        let ev = nanobpmn_engine_core::Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 2,
+            version: 1,
+            process: ProcessBuilder::new(format!("p{}", "x".repeat(4_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let item = |stage: InstallStage| {
+            ReplicatedCommand::new(
+                Command::InstallDeployment {
+                    events: vec![ev.clone()],
+                    stage,
+                },
+                u64::MAX,
+            )
+        };
+        let admits = |stage: InstallStage, limit: u64| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            admit_submission(
+                Submission {
+                    item: item(stage),
+                    resp: tx,
+                },
+                limit,
+                &mut Vec::new(),
+            ) > 0
+        };
+        let widest = [
+            InstallStage::Begin { unit: u64::MAX },
+            InstallStage::Continue {
+                unit: u64::MAX,
+                seq: u64::MAX,
+            },
+            InstallStage::Commit {
+                unit: u64::MAX,
+                seq: u64::MAX,
+            },
+        ];
+        let publish_need = submission_bytes(&item(InstallStage::Publish));
+        let staged_need = widest
+            .iter()
+            .map(|s| submission_bytes(&item(*s)))
+            .max()
+            .unwrap();
+        assert!(staged_need > publish_need, "the staged envelope is wider");
+        // The gap: Publish admits it, a staged batch of it alone does not.
+        let limit = staged_need - 1;
+        assert!(admits(InstallStage::Publish, limit));
+        assert!(widest.iter().any(|s| !admits(*s, limit)));
+        let flagged = oversized_install_record(std::slice::from_ref(&ev), limit, 0);
+        assert!(
+            flagged.is_some(),
+            "a record that fits Publish but not staged must be refused"
+        );
+        // Once it fits every staged envelope it is accepted, and every staged
+        // batch carrying it alone is admitted.
+        let bound = oversized_install_record(std::slice::from_ref(&ev), 0, 0).unwrap();
+        assert!(oversized_install_record(std::slice::from_ref(&ev), bound, 0).is_none());
+        assert!(widest.iter().all(|s| admits(*s, bound)));
+    }
+
     /// #2284 (round 6): an indivisible deployment record whose install
     /// envelope exceeds the limit is detected exactly at the admission
     /// boundary, so deploy can refuse it before partition 0 commits.
@@ -6816,11 +6914,15 @@ mod tests {
             );
             admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
         };
-        // Without headroom the check agrees with admission on both sides.
+        // Below the Publish bound the check agrees with admission; it is
+        // never laxer than admission anywhere.
         for limit in [need.saturating_sub(64), need - 1, need, need + 64] {
             let flagged = oversized_install_record(std::slice::from_ref(&ev), limit, 0).is_some();
-            assert_eq!(flagged, !admits(limit), "limit {limit} (need {need})");
+            if !admits(limit) {
+                assert!(flagged, "limit {limit} (need {need})");
+            }
         }
+        assert!(oversized_install_record(std::slice::from_ref(&ev), need - 1, 0).is_some());
         // Headroom only makes the check stricter.
         assert!(oversized_install_record(std::slice::from_ref(&ev), need, 1).is_some());
         // Non-deployment records are ignored.
