@@ -34,6 +34,7 @@ import { readFileSync, readdirSync, realpathSync, statfsSync } from 'node:fs';
 import { constants as osConstants, tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 
+export const CANCEL_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
 export const WATCHDOG_EXIT = 125;
 
 export const DEFAULTS = Object.freeze({
@@ -319,8 +320,9 @@ function main() {
       killTree(child.pid, token);
     }, opts.killGrace * 1000);
   };
-  process.on('SIGTERM', () => forward('SIGTERM'));
-  process.on('SIGINT', () => forward('SIGINT'));
+  // One list for every cancellation signal the header documents: a signal
+  // without a handler kills only the wrapper and orphans the command (#2425).
+  for (const sig of CANCEL_SIGNALS) process.on(sig, () => forward(sig));
   child.on('error', (err) => {
     clearInterval(tick);
     log(`failed to start \`${command.join(' ')}\`: ${err.message}`);
