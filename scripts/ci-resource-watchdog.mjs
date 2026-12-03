@@ -1,0 +1,208 @@
+#!/usr/bin/env node
+// Runs a command under a host-resource watchdog (issue #2425).
+//
+// `server (clippy + test)` runs were lost with "The hosted runner lost
+// communication with the server" during the Test step and left NO log: the
+// runner was starved (memory, disk, process table) rather than a test failing,
+// and a per-test nextest timeout cannot see that. This wrapper turns that
+// failure mode into a named, logged failure:
+//
+// * every `--heartbeat` seconds it prints one line of host state
+//   (MemAvailable, swap used, free disk on the work dir and on the temp dir,
+//   process and thread counts), so a creeping exhaustion is visible in the log;
+// * when a floor is breached (MemAvailable, free disk, or a ceiling on the
+//   process/thread count) it prints a diagnostic dump — the top processes by
+//   RSS with their command lines, `df`, `free` — then kills the command's whole
+//   process group and exits 125, while the runner is still alive to upload the
+//   log.
+//
+// Usage:
+//   node scripts/ci-resource-watchdog.mjs [--min-mem-mb N] [--min-disk-mb N]
+//     [--max-tasks N] [--interval S] [--heartbeat S] -- <command> [args...]
+//
+// Exit status: the command's own status, or 125 when the watchdog killed it.
+// Linux only (reads /proc).
+
+import { spawn, spawnSync } from 'node:child_process';
+import { readFileSync, readdirSync, statfsSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+
+export const WATCHDOG_EXIT = 125;
+
+export const DEFAULTS = Object.freeze({
+  minMemMb: 1024,
+  minDiskMb: 2048,
+  maxTasks: 20000,
+  interval: 2,
+  heartbeat: 30,
+});
+
+export function parseArgs(argv) {
+  const opts = { ...DEFAULTS };
+  const flags = {
+    '--min-mem-mb': 'minMemMb',
+    '--min-disk-mb': 'minDiskMb',
+    '--max-tasks': 'maxTasks',
+    '--interval': 'interval',
+    '--heartbeat': 'heartbeat',
+  };
+  let i = 0;
+  while (i < argv.length && argv[i] !== '--') {
+    const key = flags[argv[i]];
+    const value = Number(argv[i + 1]);
+    if (!key || !Number.isFinite(value) || value <= 0) {
+      throw new Error(`invalid watchdog option: ${argv[i]} ${argv[i + 1] ?? ''}`);
+    }
+    opts[key] = value;
+    i += 2;
+  }
+  const command = argv.slice(i + 1);
+  if (argv[i] !== '--' || command.length === 0) {
+    throw new Error('usage: ci-resource-watchdog.mjs [options] -- <command> [args...]');
+  }
+  return { opts, command };
+}
+
+/** Parses /proc/meminfo text into MB values. */
+export function parseMeminfo(text) {
+  const kb = (name) => {
+    const m = text.match(new RegExp(`^${name}:\\s+(\\d+)`, 'm'));
+    return m ? Number(m[1]) : 0;
+  };
+  return {
+    availMb: Math.floor(kb('MemAvailable') / 1024),
+    swapUsedMb: Math.floor((kb('SwapTotal') - kb('SwapFree')) / 1024),
+  };
+}
+
+function freeDiskMb(path) {
+  try {
+    const s = statfsSync(path);
+    return Math.floor((s.bavail * s.bsize) / (1024 * 1024));
+  } catch {
+    return Number.POSITIVE_INFINITY;
+  }
+}
+
+/** Counts processes and threads (tasks) on the host from /proc. */
+function taskCounts() {
+  let procs = 0;
+  let threads = 0;
+  for (const name of readdirSync('/proc')) {
+    if (!/^\d+$/.test(name)) continue;
+    procs += 1;
+    try {
+      const status = readFileSync(`/proc/${name}/status`, 'utf8');
+      const m = status.match(/^Threads:\s+(\d+)/m);
+      threads += m ? Number(m[1]) : 1;
+    } catch {
+      // The process exited between readdir and read.
+    }
+  }
+  return { procs, threads };
+}
+
+export function sample(workDir = process.cwd()) {
+  const mem = parseMeminfo(readFileSync('/proc/meminfo', 'utf8'));
+  return {
+    ...mem,
+    diskMb: freeDiskMb(workDir),
+    tmpDiskMb: freeDiskMb(tmpdir()),
+    ...taskCounts(),
+  };
+}
+
+/** Returns the breached floor as a message, or null when the host is healthy. */
+export function breach(s, opts) {
+  if (s.availMb < opts.minMemMb) {
+    return `MemAvailable ${s.availMb} MB < ${opts.minMemMb} MB`;
+  }
+  const disk = Math.min(s.diskMb, s.tmpDiskMb);
+  if (disk < opts.minDiskMb) {
+    return `free disk ${disk} MB < ${opts.minDiskMb} MB`;
+  }
+  if (s.threads > opts.maxTasks) {
+    return `${s.threads} host threads > ${opts.maxTasks}`;
+  }
+  return null;
+}
+
+export function formatSample(s) {
+  return (
+    `mem_avail=${s.availMb}MB swap_used=${s.swapUsedMb}MB disk_free=${s.diskMb}MB ` +
+    `tmp_free=${s.tmpDiskMb}MB procs=${s.procs} threads=${s.threads}`
+  );
+}
+
+function dump() {
+  const run = (cmd, args) => {
+    const r = spawnSync(cmd, args, { encoding: 'utf8' });
+    return (r.stdout || '') + (r.stderr || '');
+  };
+  const ps = run('ps', ['-eo', 'pid,ppid,pgid,etimes,rss,nlwp,pcpu,args', '--sort=-rss']);
+  return [
+    '--- top processes by RSS ---',
+    ps.split('\n').slice(0, 30).map((l) => l.slice(0, 300)).join('\n'),
+    '--- top processes by thread count ---',
+    run('ps', ['-eo', 'pid,nlwp,rss,args', '--sort=-nlwp'])
+      .split('\n')
+      .slice(0, 10)
+      .map((l) => l.slice(0, 300))
+      .join('\n'),
+    '--- df -h ---',
+    run('df', ['-h']),
+    '--- free -m ---',
+    run('free', ['-m']),
+  ].join('\n');
+}
+
+function main() {
+  const { opts, command } = parseArgs(process.argv.slice(2));
+  const log = (m) => console.error(`[resource-watchdog] ${m}`);
+  const child = spawn(command[0], command.slice(1), { stdio: 'inherit', detached: true });
+  let killed = false;
+  let last = 0;
+  const tick = setInterval(() => {
+    const s = sample();
+    const why = breach(s, opts);
+    const now = Date.now();
+    if (why) {
+      clearInterval(tick);
+      killed = true;
+      log(`BREACH: ${why} — killing \`${command.join(' ')}\``);
+      log(formatSample(s));
+      console.error(dump());
+      try {
+        process.kill(-child.pid, 'SIGKILL');
+      } catch {
+        child.kill('SIGKILL');
+      }
+      return;
+    }
+    if (now - last >= opts.heartbeat * 1000) {
+      last = now;
+      log(formatSample(s));
+    }
+  }, opts.interval * 1000);
+  const forward = (sig) => {
+    try {
+      process.kill(-child.pid, sig);
+    } catch {
+      // Already gone.
+    }
+  };
+  process.on('SIGTERM', () => forward('SIGTERM'));
+  process.on('SIGINT', () => forward('SIGINT'));
+  child.on('exit', (code, signal) => {
+    clearInterval(tick);
+    if (killed) {
+      process.exit(WATCHDOG_EXIT);
+    }
+    log(`final: ${formatSample(sample())}`);
+    process.exit(code ?? (signal ? 128 : 1));
+  });
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  main();
+}
