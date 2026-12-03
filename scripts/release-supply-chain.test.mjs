@@ -253,7 +253,8 @@ export function binaryViolations(text) {
       // provenance-verified before it is published, and the PUBLISHED release (never a
       // draft) is re-verified as downloaded before any pointer (plugin marker, S3 mirror)
       // selects it; the mirror redistributes only that verified copy.
-      const ghPubAt = first(/\bgh release (?:upload|create)\b|scripts\/publish-release-assets\.sh\b/);
+      const GH_WRITE = /\bgh release (?:upload|create|edit)\b|scripts\/publish-release-assets\.sh\b/;
+      const ghPubAt = steps.findLastIndex((t) => GH_WRITE.test(t));
       const preAt = first(/\bscripts\/verify-release-dir\.sh\b/);
       const postAt = first(/\bscripts\/verify-published-release\.sh\b/);
       const ptrAt = first(POINTER);
@@ -911,6 +912,8 @@ test('binaryViolations: every downloadable copy is verified before it is publish
   }
   assert.match(why(G.replace(mirror, '      - run: aws s3 cp dist/x s3://b/x\n')), /never the local `dist`/);
   assert.match(why(G.replace(post, post.replace(' dist/SHA256SUMS', ''))), /pass the locally verified SHA256SUMS/);
+  // A second GitHub release write after verification: verification no longer sees the final set.
+  assert.match(why(G.replace(post, post + '      - run: gh release upload v1 extra.bin\n')), /verify-published-release\.sh after the release is published/);
 });
 
 test('binaryViolations: a marker bump overriding the success() gate is flagged', () => {
@@ -940,7 +943,9 @@ function runVerifyPublished(rel, { draft = false, unattested = [], sums, expecte
 case "$1 $2" in
   "release view") echo ${draft};;
   "release download") d=""; while [ $# -gt 0 ]; do [ "$1" = --dir ] && d="$2"; shift; done; mkdir -p "$d"; cp ${JSON.stringify(relDir)}/* "$d/";;
-  "attestation verify") [ "$GH_TOKEN" = attest ] || exit 3; case " ${unattested.join(' ')} " in *" $(basename "$3") "*) exit 1;; esac;;
+  "attestation verify") [ "$GH_TOKEN" = attest ] || exit 3
+    [ "$4 $5 $6 $7 $8 $9" = "--repo o/r --source-ref refs/tags/v1 --signer-workflow o/r/.github/workflows/w.yml" ] || { echo "fake gh: unexpected attestation args: $*" >&2; exit 4; }
+    case " ${unattested.join(' ')} " in *" $(basename "$3") "*) exit 1;; esac;;
   *) exit 2;;
 esac
 `, { mode: 0o755 });
