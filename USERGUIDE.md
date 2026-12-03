@@ -712,30 +712,6 @@ The mixed-binary upgrade harness (`scripts/upgrade-harness.sh run <dir>`, nightl
 workflow `upgrade-harness-nightly.yml`) checks this contract with a real 3-node
 cluster that mixes the previous release and the current build.
 
-#### Shared call-tree activation budget (`call-tree-budget-v1`)
-
-The per-command activation budget is shared by a whole call tree (a process
-and every process it calls), so a process that forks into calls to itself
-parks under a `STEP_BUDGET_EXCEEDED` incident instead of growing without
-bound. This changes the events of such a command, so it is an upgrade
-boundary that rolls:
-
-- While any member runs an older binary, upgraded leaders keep writing the
-  previous release's Raft entry format (per-instance budgets), and every
-  member applies it identically.
-- Once every member reports `call-tree-budget-v1`, the leader proposes the
-  **cluster-version transition**, a Raft entry that every replica commits and
-  journals (`CallTreeBudgetActivated`). Only entries after it carry the
-  call-tree budget, under a stamp in the entry itself, so each replica applies
-  each entry under the semantics the leader stamped into it.
-- **Rollback before the transition commits is safe by construction:** until
-  then, the log holds only previous-format entries, which the previous
-  release decodes and applies with the same events. Stop the upgraded member,
-  start the previous binary on the same data dir.
-- After the transition, the usual latch rules above apply: older binaries are
-  refused at join and refuse the data. Restore a pre-upgrade backup to roll
-  back.
-
 #### Stranded-completion repair during an upgrade
 
 The automatic repair of call-activity children stuck at their end event

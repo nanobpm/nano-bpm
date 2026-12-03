@@ -833,7 +833,7 @@ impl RaftTransport for PeerTransport {
 /// (#1661). Single canonical mapping from log content to wire requirement.
 pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_CALL_TREE_BUDGET, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
+        FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_TERMINAL_DEADLINES,
@@ -876,14 +876,6 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                     ..
                 }
             );
-            // #2370: the cluster-version transition, or a call-tree stamped
-            // entry after it, must never reach a member that predates it.
-            if (item.call_tree_budget_transition
-                || item.budget_semantics != crate::raft::BUDGET_SEMANTICS_PER_INSTANCE)
-                && !required.contains(&FEATURE_CALL_TREE_BUDGET)
-            {
-                required.push(FEATURE_CALL_TREE_BUDGET);
-            }
             if (item.message_correlation_ack_v2 || v2_ack)
                 && !required.contains(&FEATURE_MESSAGE_CORRELATION_ACK_V2)
             {
@@ -1014,8 +1006,7 @@ mod codec_tests {
                     remote_buffered_delivery: false,
                     event_gateway_runtime: false,
                     message_correlation_ack_v2: false,
-                    budget_semantics: crate::raft::BUDGET_SEMANTICS_PER_INSTANCE,
-                    call_tree_budget_transition: false,
+                    budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
             ])),
@@ -1410,8 +1401,7 @@ mod codec_tests {
                         remote_buffered_delivery: false,
                         event_gateway_runtime: false,
                         message_correlation_ack_v2: false,
-                        budget_semantics: crate::raft::BUDGET_SEMANTICS_PER_INSTANCE,
-                        call_tree_budget_transition: false,
+                        budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },
                 ])),

@@ -148,14 +148,6 @@ pub const FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD: &str =
 /// peer does not advertise this, rather than silently skipping its instances.
 pub const FEATURE_DEFINITION_INSTANCE_LISTING: &str = "definition-instance-listing-v1";
 
-/// Shared call-tree activation budget (#2370): this binary decodes and
-/// applies entries stamped with call-tree budget semantics (the command under
-/// `call_tree_command`) and records the `CallTreeBudgetActivated`
-/// cluster-version transition. The leader proposes the transition only once
-/// every member advertises this, and emits call-tree entries only after the
-/// transition committed, so a rolling upgrade never mixes semantics.
-pub const FEATURE_CALL_TREE_BUDGET: &str = "call-tree-budget-v1";
-
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -174,7 +166,6 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_EVENT_GATEWAY_RUNTIME,
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
     FEATURE_DEFINITION_INSTANCE_LISTING,
-    FEATURE_CALL_TREE_BUDGET,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

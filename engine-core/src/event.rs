@@ -2408,13 +2408,6 @@ pub enum Event {
     /// element. One-way latch, recorded in the journal so replay restores it.
     /// Partition-level; names no instance.
     MessageCorrelationAckV2Activated { partition: u64 },
-    /// The committed cluster-version transition of the shared call-tree
-    /// activation budget (#2370): every cluster member advertised
-    /// `call-tree-budget-v1`, so from the next entry on the leader stamps
-    /// [`crate::BudgetScope::CallTree`] into the Raft entries it proposes.
-    /// One-way, recorded in the journal so replay restores it. Partition-level;
-    /// names no instance.
-    CallTreeBudgetActivated { partition: u64 },
     /// A process-level message start subscription was opened at deploy time: a
     /// later [`Event::MessagePublished`] with a matching `message_name` creates a
     /// new instance of `process_id`. Carried on the log so replay reconstructs
@@ -2819,7 +2812,6 @@ impl Event {
             | Event::RemoteBufferedDeliveryActivated { .. }
             | Event::EventGatewayRuntimeActivated { .. }
             | Event::MessageCorrelationAckV2Activated { .. }
-            | Event::CallTreeBudgetActivated { .. }
             | Event::SignalBroadcast { .. }
             | Event::MessageStartSubscriptionCreated { .. }
             | Event::ProcessStartTimerArmed { .. }
@@ -3026,8 +3018,7 @@ impl Event {
             | Event::MessageCorrelationSettled { partition, .. }
             | Event::RemoteBufferedDeliveryActivated { partition }
             | Event::EventGatewayRuntimeActivated { partition }
-            | Event::MessageCorrelationAckV2Activated { partition }
-            | Event::CallTreeBudgetActivated { partition } => *partition,
+            | Event::MessageCorrelationAckV2Activated { partition } => *partition,
             // A message key is a PUBLICATION identity shared by every partition
             // the publish fans out to (#1434): it may have been minted on another
             // partition, so it never identifies the record's owner. Route by the
