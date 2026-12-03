@@ -33,8 +33,16 @@ pub(crate) fn try_next_replica(status: u16) -> bool {
     status == 503
 }
 
+/// Prefix of the 503 detail a non-leader replica answers. Shared with the
+/// handlers in `main.rs` so the probe can tell "not here" from a more
+/// informative 503 (shed, unreachable).
+pub(crate) const NOT_OWNER_DETAIL_PREFIX: &str = "this node does not own the deploy partition";
+
 /// Drives `forward` over `order`, one attempt per node, returning the first
-/// final outcome (see [`try_next_replica`]) or the last 503. An empty order
+/// final outcome (see [`try_next_replica`]) or a 503. The 503's detail is the
+/// first one that is not a plain "not the owner" answer (e.g. the leader
+/// shedding load), so a retryable reason is never masked by a later
+/// follower's redirect; otherwise the last 503. An empty order
 /// answers 503. The peer side never re-forwards, so the total number of hops
 /// is bounded by `order.len()`.
 pub(crate) async fn probe_forward<T, F, Fut>(
@@ -46,13 +54,20 @@ where
     Fut: std::future::Future<Output = Result<T, (u16, String)>>,
 {
     let mut last = (503u16, "partition 0 has no reachable replica".to_string());
+    let mut informative: Option<(u16, String)> = None;
     for &node in order {
         match forward(node).await {
-            Err((status, detail)) if try_next_replica(status) => last = (status, detail),
+            Err((status, detail)) if try_next_replica(status) => {
+                if informative.is_none() && !detail.starts_with(NOT_OWNER_DETAIL_PREFIX) {
+                    informative = Some((status, detail));
+                } else {
+                    last = (status, detail);
+                }
+            }
             outcome => return outcome,
         }
     }
-    Err(last)
+    Err(informative.unwrap_or(last))
 }
 
 #[cfg(test)]
@@ -104,6 +119,34 @@ mod tests {
         .await;
         assert_eq!(out, Err((400, "invalid".to_string())));
         assert_eq!(hops, 1);
+    }
+
+    /// The leader sheds (retryable overload) and a follower answers "not the
+    /// owner": the client must see the shed reason, not the redirect.
+    #[tokio::test]
+    async fn a_shed_detail_is_not_masked_by_a_later_not_owner() {
+        let order = probe_order(1, &[1, 2]);
+        let out: Result<(), _> = probe_forward(&order, |n| async move {
+            if n == 1 {
+                Err((
+                    503,
+                    "Too many deployments are in flight; retry later".to_string(),
+                ))
+            } else {
+                Err((
+                    503,
+                    format!("{NOT_OWNER_DETAIL_PREFIX}; the owner is node 1"),
+                ))
+            }
+        })
+        .await;
+        assert_eq!(
+            out,
+            Err((
+                503,
+                "Too many deployments are in flight; retry later".to_string()
+            ))
+        );
     }
 
     #[test]

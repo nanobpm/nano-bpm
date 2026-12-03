@@ -21033,7 +21033,7 @@ impl ServerImpl {
         if owner != self.engine.topology().node_id {
             return Err((
                 503,
-                format!("this node does not own the deploy partition; the owner is node {owner}"),
+                format!("{}; the owner is node {owner}", crate::deploy_leader_probe::NOT_OWNER_DETAIL_PREFIX),
             ));
         }
         // Admission (#1932): the detached owner task below is bounded by the
@@ -21662,7 +21662,7 @@ impl ServerImpl {
         if owner != self.engine.topology().node_id {
             return Err((
                 503,
-                format!("this node does not own the deploy partition; the owner is node {owner}"),
+                format!("{}; the owner is node {owner}", crate::deploy_leader_probe::NOT_OWNER_DETAIL_PREFIX),
             ));
         }
         let Ok(owner_permit) = self.deploy_owners.clone().try_acquire_owned() else {
