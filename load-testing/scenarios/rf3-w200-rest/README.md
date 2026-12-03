@@ -20,7 +20,32 @@ deploys `test-job.bpmn` (start → one service task → end), runs one
 `TRANSPORT=rest WORKERS=200` loadgen per node, and writes to
 `$OUT/<label>/` (default `/tmp/rf3-w200`): `summary.txt` (throughput and the
 count of `timeout after 1s when AppendEntries` per node), `rpc-metrics-<n>.txt`
-(the RPC series, empty on binaries before #2256) and the node and loadgen logs.
+(the RPC series, empty on binaries before #2256), `raft-progress.txt` and the
+node and loadgen logs.
+
+### Per-replica Raft progress (#2296)
+
+HTTP readiness and positive aggregate throughput do not prove every replica is
+keeping up: leaders commit on a majority, so a stalled follower is invisible to
+both. Each node exposes the scrape-computed gauges
+`nanobpm_raft_last_applied_index{partition}` and
+`nanobpm_raft_last_log_index{partition}` for every Raft replica it hosts, and
+the partition leader also exposes `nanobpm_raft_committed_index{partition}`
+(openraft's committed index).
+`local-rf3.sh` samples the applied index on every node every `RAFT_SAMPLE_S`
+(default 5) seconds across the measurement window, then once more after the
+load stops (waiting up to `RAFT_SETTLE_S`, default 30, for convergence), into
+`raft-progress.txt`. The post-load catch-up target is each partition's
+committed index (not applied index), so a committed-but-unapplied tail fails
+the run, while an uncommitted suffix a new leader discards does not. `raft-progress.awk` fails the run when a replica:
+
+- stops advancing (its applied total does not grow between two in-window samples),
+- trails its partition's most advanced replica by more than `RAFT_LAG_DURING`
+  (default 5000) entries during the run, or by more than `RAFT_LAG_AFTER`
+  (default 0) after it,
+- or is missing (failed scrape, absent partition, or a binary without the gauge).
+
+`./raft-progress.test.sh` exercises the checker against fixture samples.
 
 ## Results (2026-12-02, one 14-core Apple-silicon laptop, `DURABILITY=async`, 90 s)
 

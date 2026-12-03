@@ -93,6 +93,27 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
         "auto",
         "Per-connection falcon submission-credit window (create intake metering).",
     ),
+    (
+        "NANOBPMN_FALCON_MAX_CONNECTIONS",
+        "Admission & SLA",
+        "Falcon connection cap",
+        "4096",
+        "Global cap on open public /falcon connections; further upgrades get 503.",
+    ),
+    (
+        "NANOBPMN_FALCON_MAX_SUBSCRIPTIONS",
+        "Admission & SLA",
+        "Falcon subscriptions per connection",
+        "256",
+        "Per-connection cap on distinct job-type subscriptions.",
+    ),
+    (
+        "NANOBPMN_FALCON_MAX_AWAITS",
+        "Admission & SLA",
+        "Falcon in-flight awaits per connection",
+        "1024",
+        "Per-connection cap on in-flight awaitInstance / awaitCompletion waits.",
+    ),
     // --- Memory & spill ------------------------------------------------------
     (
         "NANOBPMN_MEM_WATERMARK",

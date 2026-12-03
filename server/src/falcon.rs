@@ -33,7 +33,7 @@
 //! command path and a new consumer of `activate_jobs`.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -86,6 +86,124 @@ const REAPER_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_JOB_LOCK_MS: u64 = 60_000;
 /// Bound on the per-connection outbound frame buffer (slow-consumer guard).
 const OUTBOUND_CHANNEL_CAP: usize = 1024;
+/// Default global cap on concurrently open public `/falcon` connections
+/// (#2302). Overridable via `NANOBPMN_FALCON_MAX_CONNECTIONS`.
+const DEFAULT_MAX_CONNECTIONS: usize = 4096;
+/// Default per-connection cap on distinct job-type subscriptions (#2302).
+/// Overridable via `NANOBPMN_FALCON_MAX_SUBSCRIPTIONS`.
+const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
+/// Default per-connection cap on in-flight `AwaitInstance` /
+/// `awaitCompletion` wait tasks (#2302). Overridable via
+/// `NANOBPMN_FALCON_MAX_AWAITS`.
+const DEFAULT_MAX_AWAITS: usize = 1024;
+
+/// Resource limits applied to one Falcon channel (#2302).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FalconLimits {
+    /// Global cap on concurrently open connections on this channel.
+    max_connections: usize,
+    /// Per-connection cap on distinct job-type subscriptions.
+    max_subscriptions: usize,
+    /// Per-connection cap on in-flight completion-wait tasks.
+    max_awaits: usize,
+    /// Reject a `CreateInstance` sent without a held submission credit.
+    enforce_submission_window: bool,
+}
+
+impl FalconLimits {
+    /// Limits for the public client channel, read from the environment.
+    fn client_from_env() -> Self {
+        Self {
+            max_connections: usize_from_env(
+                "NANOBPMN_FALCON_MAX_CONNECTIONS",
+                DEFAULT_MAX_CONNECTIONS,
+            ),
+            max_subscriptions: usize_from_env(
+                "NANOBPMN_FALCON_MAX_SUBSCRIPTIONS",
+                DEFAULT_MAX_SUBSCRIPTIONS,
+            ),
+            max_awaits: usize_from_env("NANOBPMN_FALCON_MAX_AWAITS", DEFAULT_MAX_AWAITS),
+            enforce_submission_window: true,
+        }
+    }
+
+    /// Limits for the authenticated intra-cluster channel: a forwarding gateway
+    /// multiplexes many clients' traffic over one peer socket, so per-connection
+    /// caps would throttle the whole cluster. Peers are trusted (shared secret).
+    fn cluster() -> Self {
+        Self {
+            max_connections: usize::MAX,
+            max_subscriptions: usize::MAX,
+            max_awaits: tokio::sync::Semaphore::MAX_PERMITS,
+            enforce_submission_window: false,
+        }
+    }
+}
+
+fn usize_from_env(name: &str, default: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default)
+}
+
+/// Saturating credit addition (#2302): a hostile `JobCredits { n: i64::MAX }`
+/// (or repeated grants) must never wrap the counter negative or positive.
+fn saturating_credit_add(counter: &AtomicI64, n: i64) {
+    counter.update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        cur.saturating_add(n)
+    });
+}
+
+/// Saturating credit subtraction; returns the value before the subtraction.
+fn saturating_credit_sub(counter: &AtomicI64, n: i64) -> i64 {
+    counter.update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+        cur.saturating_sub(n)
+    })
+}
+
+/// Whether a `Subscribe` may be admitted: replacing an existing job type's
+/// subscription is always allowed; a new type only below the cap.
+fn admit_subscription(existing: usize, replaces: bool, cap: usize) -> bool {
+    replaces || existing < cap
+}
+
+/// Whether a `CreateInstance` may be admitted against the submission window:
+/// `before` is the outstanding credit count prior to consuming one.
+fn admit_submission(enforced: bool, before: i64) -> bool {
+    !enforced || before > 0
+}
+
+/// Consumes one submission credit, atomically with the admission check (#2302).
+/// Returns the pre-consume count when admitted, or `None` when the enforced
+/// window refuses the create. A refused create leaves the counter untouched, so
+/// the top-up pass can never observe a transient negative balance and overgrant.
+fn consume_submission_credit(counter: &AtomicI64, enforced: bool) -> Option<i64> {
+    counter
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            if admit_submission(enforced, cur) {
+                Some(cur.saturating_sub(1))
+            } else {
+                None
+            }
+        })
+        .ok()
+}
+
+/// Whether a new connection may be admitted under the global cap.
+fn admit_connection(open: usize, cap: usize) -> bool {
+    open < cap
+}
+
+/// The connect handshake's frames. The single source of the initial
+/// submission grant: exactly `window` credits, carried by `Welcome` alone.
+fn welcome_frame(window: i64) -> ServerFrame {
+    ServerFrame::Welcome {
+        submission_credits: window,
+        heartbeat_ms: HEARTBEAT_MS,
+    }
+}
 
 type ConnId = u64;
 
@@ -141,7 +259,14 @@ struct Connection {
     /// producer+worker socket never head-of-line-blocks its own job completions
     /// behind a credit-starved create awaiting a Raft commit.
     create_slots: Arc<tokio::sync::Semaphore>,
+    /// Bounds in-flight completion-wait tasks on this connection (#2302).
+    await_slots: Arc<tokio::sync::Semaphore>,
+    /// Channel limits this connection was admitted under (#2302).
+    limits: FalconLimits,
     closed: AtomicBool,
+    /// Flipped to `true` on teardown (unregister); cancels the connection's
+    /// detached completion waits (#2302).
+    disconnected: tokio::sync::watch::Sender<bool>,
     /// Set by the dispatcher when it had credited demand but the outbound socket
     /// buffer was full; the writer task clears it and wakes the dispatcher once a
     /// frame drains, so re-dispatch is push-driven instead of waiting for the
@@ -174,11 +299,27 @@ impl Connection {
     /// submission window never reopens — the producer wedges. Accounting on the
     /// send result makes a dropped grant self-heal on the next top-up pass.
     /// Returns whether the grant was enqueued.
+    ///
+    /// Ordering: outbound capacity is reserved first, then the counter is
+    /// credited, then the frame is sent through the permit. Crediting before the
+    /// send matters: with the window enforced, a client that receives the frame
+    /// may send a create that the reader processes before a post-send add lands
+    /// (multi-threaded runtime), which would be a spurious 429. There is no
+    /// rollback: a full buffer fails the reservation before any credit.
+    ///
+    /// Outbound capacity is reserved (`try_reserve`) *before* the counter is
+    /// credited (#2302): crediting first and rolling back on a full buffer lets
+    /// the reader consume the temporary increment in between, leaving a
+    /// negative balance after the rollback that a later top-up over-grants.
     fn grant_submission_credits(&self, n: i64) -> bool {
-        if !self.send(ServerFrame::SubmissionCredits { n }) {
+        if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        self.submission_outstanding.fetch_add(n, Ordering::Relaxed);
+        let Ok(permit) = self.tx.try_reserve() else {
+            return false;
+        };
+        saturating_credit_add(&self.submission_outstanding, n);
+        permit.send(ServerFrame::SubmissionCredits { n });
         true
     }
 }
@@ -193,6 +334,19 @@ pub struct Registry {
     /// Round-robin cursor per job type, for fair credit spreading.
     rr: Mutex<HashMap<String, usize>>,
     next_id: AtomicU64,
+    /// Admission slots held (#2302): reserved atomically at upgrade time and
+    /// released when the connection's handler ends, so concurrent upgrades
+    /// cannot all pass a `len() < cap` check and overshoot `max_connections`.
+    admitted: AtomicUsize,
+}
+
+/// An admission slot reserved by [`Registry::try_admit`]; released on drop.
+struct AdmissionSlot(Arc<Registry>);
+
+impl Drop for AdmissionSlot {
+    fn drop(&mut self) {
+        self.0.admitted.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 impl Registry {
@@ -202,7 +356,27 @@ impl Registry {
             by_type: Mutex::new(HashMap::new()),
             rr: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
+            admitted: AtomicUsize::new(0),
         })
+    }
+
+    /// Atomically reserves one connection slot under `cap`, or `None` when full.
+    fn try_admit(self: &Arc<Self>, cap: usize) -> Option<AdmissionSlot> {
+        let mut open = self.admitted.load(Ordering::Acquire);
+        loop {
+            if !admit_connection(open, cap) {
+                return None;
+            }
+            match self.admitted.compare_exchange_weak(
+                open,
+                open.saturating_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(AdmissionSlot(self.clone())),
+                Err(seen) => open = seen,
+            }
+        }
     }
 
     fn register(&self, conn: Arc<Connection>) {
@@ -229,6 +403,7 @@ impl Registry {
             return false;
         };
         conn.closed.store(true, Ordering::Relaxed);
+        conn.disconnected.send_replace(true);
         crate::metrics::stream_connection_dec();
         let mut by_type = self.by_type.lock().unwrap_or_else(|e| e.into_inner());
         for ids in by_type.values_mut() {
@@ -449,6 +624,8 @@ struct CsState {
     server: ServerImpl,
     registry: Arc<Registry>,
     submission_window: i64,
+    /// Resource limits for this channel (#2302).
+    limits: FalconLimits,
     /// Which channel this state serves. `/falcon` is [`Channel::Client`] (public,
     /// gated to [`ClientFrame::is_public`]); `/cluster` is [`Channel::Cluster`].
     channel: Channel,
@@ -477,6 +654,7 @@ pub fn router(server: ServerImpl, registry: Arc<Registry>) -> Router {
         server,
         registry,
         submission_window: submission_window_from_env(),
+        limits: FalconLimits::client_from_env(),
         channel: Channel::Client,
         cluster_secret: None,
     };
@@ -505,6 +683,7 @@ pub fn cluster_router(
         server,
         registry,
         submission_window: submission_window_from_env(),
+        limits: FalconLimits::cluster(),
         channel: Channel::Cluster,
         cluster_secret: secret.map(Arc::from),
     };
@@ -614,8 +793,23 @@ async fn ws_handler(
     Query(params): Query<ConnectParams>,
     ws: WebSocketUpgrade,
 ) -> Response {
+    // Global connection cap (#2302): refuse the upgrade before allocating
+    // per-connection state once the channel is full.
+    let Some(slot) = state.registry.try_admit(state.limits.max_connections) else {
+        use axum::response::IntoResponse as _;
+        crate::metrics::record_stream_frame("rejected_connection_cap");
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "falcon connection limit reached; retry later",
+        )
+            .into_response();
+    };
     let worker = params.worker.unwrap_or_default();
-    ws.on_upgrade(move |socket| handle_socket(socket, state, worker))
+    ws.on_upgrade(move |socket| async move {
+        // The slot lives for the whole connection and is released on return.
+        let _slot = slot;
+        handle_socket(socket, state, worker).await
+    })
 }
 
 /// Upgrade handler for the authenticated intra-cluster `/cluster` channel. When
@@ -730,6 +924,7 @@ async fn handle_socket(socket: WebSocket, state: CsState, default_worker: String
         server,
         registry,
         submission_window,
+        limits,
         channel,
         cluster_secret: _,
     } = state;
@@ -740,12 +935,21 @@ async fn handle_socket(socket: WebSocket, state: CsState, default_worker: String
         id,
         tx,
         subs: Mutex::new(HashMap::new()),
-        submission_outstanding: AtomicI64::new(0),
+        // Open the submission window before the connection is registered: a
+        // dispatcher top-up pass in between must already see the full window
+        // outstanding, or it would grant a second window that a later store
+        // would then hide from the server's count.
+        submission_outstanding: AtomicI64::new(submission_window),
         submission_window,
         create_slots: Arc::new(tokio::sync::Semaphore::new(
             submission_window.max(0) as usize
         )),
+        await_slots: Arc::new(tokio::sync::Semaphore::new(
+            limits.max_awaits.min(tokio::sync::Semaphore::MAX_PERMITS),
+        )),
+        limits,
         closed: AtomicBool::new(false),
+        disconnected: tokio::sync::watch::channel(false).0,
         wants_redispatch: Arc::new(AtomicBool::new(false)),
         last_seen_ms: AtomicU64::new(now_millis()),
         shutdown: Notify::new(),
@@ -760,17 +964,11 @@ async fn handle_socket(socket: WebSocket, state: CsState, default_worker: String
         server.dispatch_wake_handle(),
     ));
 
-    // Open the submission window so the client may start sending creates, and
-    // announce the connection parameters.
-    conn.submission_outstanding
-        .store(submission_window, Ordering::Relaxed);
-    conn.send(ServerFrame::Welcome {
-        submission_credits: submission_window,
-        heartbeat_ms: HEARTBEAT_MS,
-    });
-    conn.send(ServerFrame::SubmissionCredits {
-        n: submission_window,
-    });
+    // Announce the connection parameters. `Welcome.submission_credits` IS the
+    // initial grant (already counted in `submission_outstanding`); no separate
+    // `SubmissionCredits` frame follows, or clients that add it to the Welcome
+    // grant would believe they hold twice the window the server enforces.
+    conn.send(welcome_frame(submission_window));
 
     reader_loop(stream, &server, &registry, &conn, &default_worker, channel).await;
 
@@ -992,10 +1190,32 @@ async fn handle_client_frame(
                 fetch_variable: fetch_variable.filter(|names| !names.is_empty()),
                 credits: AtomicI64::new(job_credits.max(0)),
             });
-            conn.subs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(job_type.clone(), sub);
+            {
+                let mut subs = conn.subs.lock().unwrap_or_else(|e| e.into_inner());
+                if !admit_subscription(
+                    subs.len(),
+                    subs.contains_key(&job_type),
+                    conn.limits.max_subscriptions,
+                ) {
+                    drop(subs);
+                    crate::metrics::record_stream_frame("rejected_subscription_cap");
+                    conn.send(ServerFrame::CommandResult {
+                        corr: 0,
+                        status: 429,
+                        // Uncorrelated (corr 0): the body names the refused
+                        // job type so the client can surface and unrecord it.
+                        body: Some(serde_json::json!({
+                            "error": format!(
+                                "subscription limit of {} job types per connection reached",
+                                conn.limits.max_subscriptions
+                            ),
+                            "jobType": job_type,
+                        })),
+                    });
+                    return;
+                }
+                subs.insert(job_type.clone(), sub);
+            }
             registry.index(&job_type, conn.id);
             // A new subscription may have a backlog waiting: wake the dispatcher.
             server.dispatch_wake_handle().notify_one();
@@ -1007,7 +1227,7 @@ async fn handle_client_frame(
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&job_type)
             {
-                sub.credits.fetch_add(n, Ordering::Relaxed);
+                saturating_credit_add(&sub.credits, n);
             }
             server.dispatch_wake_handle().notify_one();
         }
@@ -1022,7 +1242,23 @@ async fn handle_client_frame(
         } => {
             // Consume a submission credit (intake metering). The client is
             // expected to hold one; we still account so the top-up pass refills.
-            let before = conn.submission_outstanding.fetch_sub(1, Ordering::Relaxed);
+            // Enforced window (#2302): a create sent without a held credit is
+            // refused rather than admitted, so the window is a real bound. The
+            // check and decrement are one atomic step (no rollback window).
+            let Some(before) = consume_submission_credit(
+                &conn.submission_outstanding,
+                conn.limits.enforce_submission_window,
+            ) else {
+                crate::metrics::record_stream_frame("rejected_submission_window");
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status: 429,
+                    body: Some(Value::String(
+                        "submission window exhausted; wait for SubmissionCredits".to_string(),
+                    )),
+                });
+                return;
+            };
             // If we just consumed the last credit (or went negative), the client
             // is about to stall waiting for top-up.
             if before <= 1 {
@@ -1040,6 +1276,22 @@ async fn handle_client_frame(
             // create below. The forwarded create is counted on the owner (its
             // `create_forwarded`), so per-node metrics reflect the real placement.
             let awaiting = await_completion.unwrap_or(false);
+            // Reserve the completion-wait permit BEFORE creating or acknowledging
+            // the instance (#2302): rejecting after a 200 would send a second,
+            // ignored result and leave the client's await pending forever.
+            let await_permit = if awaiting {
+                match reserve_await_slot(conn, corr) {
+                    Some(permit) => Some(permit),
+                    None => {
+                        // The consumed submission credit produced no create: hand
+                        // it back so the window does not shrink.
+                        grant_submission_credit_if_clear(server, conn, 1);
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
             let raft_active = server.raft_replicated();
             // Acquire an in-flight-create slot if this create is eligible for the
             // spawn path (non-await, under Raft). The permit is moved into the
@@ -1234,10 +1486,11 @@ async fn handle_client_frame(
                             "processCompleted": sync_completed,
                         })),
                     });
-                    if await_completion.unwrap_or(false) {
+                    if let Some(permit) = await_permit {
                         // Emit completion asynchronously (the task returns
                         // immediately if the instance is already terminal).
                         spawn_await_completion(
+                            permit,
                             server.clone(),
                             conn.clone(),
                             corr,
@@ -1486,7 +1739,11 @@ async fn handle_client_frame(
                 // Reuse the same async await path as `CreateInstance{awaitCompletion}`:
                 // it resolves immediately for an already-terminal (possibly evicted)
                 // instance, since the read model is durable history.
+                let Some(permit) = reserve_await_slot(conn, corr) else {
+                    return;
+                };
                 spawn_await_completion(
+                    permit,
                     server.clone(),
                     conn.clone(),
                     corr,
@@ -2546,6 +2803,7 @@ pub(crate) fn to_engine_vars(
 /// and emits an `InstanceCompleted` frame correlated by `corr`. Far cheaper than
 /// holding an HTTP request: just a `Notify` await plus a read-model lookup.
 fn spawn_await_completion(
+    permit: tokio::sync::OwnedSemaphorePermit,
     server: ServerImpl,
     conn: Arc<Connection>,
     corr: u64,
@@ -2553,10 +2811,21 @@ fn spawn_await_completion(
     fetch_variables: Option<Vec<String>>,
     request_timeout: Option<i64>,
 ) {
+    let mut disconnected = conn.disconnected.subscribe();
     tokio::spawn(async move {
-        let (variables, completed) = server
-            .await_completion_for_stream(instance_key, fetch_variables.as_ref(), request_timeout)
-            .await;
+        let _permit = permit;
+        // Connection-owned (#2302): a disconnect cancels the wait, so a client
+        // cannot park waits past its own lifetime and accumulate tasks by
+        // reconnecting.
+        let wait = server.await_completion_for_stream(
+            instance_key,
+            fetch_variables.as_ref(),
+            request_timeout,
+        );
+        let (variables, completed) = tokio::select! {
+            out = wait => out,
+            _ = disconnected.wait_for(|gone| *gone) => return,
+        };
         let variables = serde_json::to_value(&variables).unwrap_or(Value::Null);
         conn.send(ServerFrame::InstanceCompleted {
             corr,
@@ -2565,6 +2834,25 @@ fn spawn_await_completion(
             variables,
         });
     });
+}
+
+/// Reserves one per-connection in-flight wait slot (#2302), or sends the single
+/// 429 result for `corr` and returns `None` when the cap is reached.
+fn reserve_await_slot(conn: &Connection, corr: u64) -> Option<tokio::sync::OwnedSemaphorePermit> {
+    match conn.await_slots.clone().try_acquire_owned() {
+        Ok(permit) => Some(permit),
+        Err(_) => {
+            crate::metrics::record_stream_frame("rejected_await_cap");
+            conn.send(ServerFrame::CommandResult {
+                corr,
+                status: 429,
+                body: Some(Value::String(
+                    "in-flight await limit per connection reached".to_string(),
+                )),
+            });
+            None
+        }
+    }
 }
 
 /// Grants `n` submission credits to a connection unless intake is hard-blocked,
@@ -2964,7 +3252,7 @@ async fn dispatch_to_connection(
         }
 
         if pushed > 0 {
-            sub.credits.fetch_sub(pushed, Ordering::Relaxed);
+            saturating_credit_sub(&sub.credits, pushed);
             crate::metrics::record_jobs_dispatched(&job_type, pushed as u64);
         }
     }
@@ -3356,7 +3644,10 @@ mod registry_tests {
             submission_outstanding: AtomicI64::new(0),
             submission_window: 0,
             create_slots: Arc::new(tokio::sync::Semaphore::new(0)),
+            await_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            limits: FalconLimits::client_from_env(),
             closed: AtomicBool::new(false),
+            disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             shutdown: Notify::new(),
@@ -3381,7 +3672,10 @@ mod registry_tests {
             submission_outstanding: AtomicI64::new(0),
             submission_window: 0,
             create_slots: Arc::new(tokio::sync::Semaphore::new(0)),
+            await_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            limits: FalconLimits::client_from_env(),
             closed: AtomicBool::new(false),
+            disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             shutdown: Notify::new(),
@@ -3673,7 +3967,10 @@ mod registry_tests {
             submission_outstanding: AtomicI64::new(0),
             submission_window: 0,
             create_slots: Arc::new(tokio::sync::Semaphore::new(0)),
+            await_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            limits: FalconLimits::client_from_env(),
             closed: AtomicBool::new(false),
+            disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
             shutdown: Notify::new(),
@@ -3845,6 +4142,84 @@ mod registry_tests {
             0,
             "a dropped grant must NOT inflate outstanding"
         );
+    }
+
+    #[test]
+    fn a_refused_credit_grant_never_exposes_a_transient_credit() {
+        // Regression (#2302): the counter was credited before a full-buffer send
+        // failed and then rolled back, so a concurrent reader could consume the
+        // transient credit and leave a negative balance that a later top-up
+        // over-grants. Capacity must be reserved before the counter moves.
+        let (conn, _rx) = test_connection_with_rx(1, 1);
+        assert!(conn.send(ServerFrame::SubmissionCredits { n: 1 }));
+        let stop = AtomicBool::new(false);
+        let stolen = std::thread::scope(|s| {
+            let reader = s.spawn(|| {
+                let mut stolen = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    if consume_submission_credit(&conn.submission_outstanding, true).is_some() {
+                        stolen += 1;
+                    }
+                }
+                stolen
+            });
+            for _ in 0..200_000 {
+                assert!(!conn.grant_submission_credits(1));
+            }
+            stop.store(true, Ordering::Relaxed);
+            reader.join().unwrap_or(u32::MAX)
+        });
+        assert_eq!(stolen, 0, "no create may be admitted on a refused grant");
+        assert_eq!(conn.submission_outstanding.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn connection_admission_reserves_slots_atomically_and_releases_on_drop() {
+        // Regression (#2302): the cap was a `len() < cap` check before the
+        // upgrade with registration later, so concurrent upgrades could all pass.
+        let registry = Registry::new();
+        let cap = 3;
+        let slots: Vec<_> = std::thread::scope(|s| {
+            let hs: Vec<_> = (0..16)
+                .map(|_| s.spawn(|| registry.try_admit(cap)))
+                .collect();
+            hs.into_iter()
+                .filter_map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        assert_eq!(slots.len(), cap, "exactly `cap` concurrent admissions win");
+        assert!(registry.try_admit(cap).is_none(), "full channel refuses");
+        drop(slots);
+        assert!(
+            registry.try_admit(cap).is_some(),
+            "dropping slots frees them"
+        );
+    }
+
+    #[test]
+    fn the_handshake_grants_exactly_one_window() {
+        // Regression (#2302): the server sent Welcome{window} AND
+        // SubmissionCredits{window}; clients adding both held 2x the window the
+        // server enforces. The Welcome alone carries the initial grant.
+        match welcome_frame(256) {
+            ServerFrame::Welcome {
+                submission_credits, ..
+            } => assert_eq!(submission_credits, 256),
+            other => panic!("expected Welcome, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_credit_grant_is_counted_before_the_frame_is_observable() {
+        // Regression (#2302): the counter was credited after the send, so a
+        // client acting on the frame could race the add and get a spurious 429.
+        let (conn, mut rx) = test_connection_with_rx(1, 4);
+        assert!(conn.grant_submission_credits(3));
+        assert!(matches!(
+            rx.try_recv().ok(),
+            Some(ServerFrame::SubmissionCredits { n: 3 })
+        ));
+        assert_eq!(conn.submission_outstanding.load(Ordering::Relaxed), 3);
     }
 
     #[test]
@@ -4624,6 +4999,308 @@ mod cluster_channel_plan_tests {
                     );
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod limits_tests {
+    //! #2302: `/falcon` resource limits — subscription/await/connection caps,
+    //! an enforced submission window, and saturating credit arithmetic.
+    use super::*;
+
+    fn conn_with(
+        limits: FalconLimits,
+        awaits: usize,
+    ) -> (Arc<Connection>, mpsc::Receiver<ServerFrame>) {
+        let (tx, rx) = mpsc::channel::<ServerFrame>(16);
+        let conn = Arc::new(Connection {
+            id: 1,
+            tx,
+            subs: Mutex::new(HashMap::new()),
+            submission_outstanding: AtomicI64::new(0),
+            submission_window: 0,
+            create_slots: Arc::new(tokio::sync::Semaphore::new(0)),
+            await_slots: Arc::new(tokio::sync::Semaphore::new(awaits)),
+            limits,
+            closed: AtomicBool::new(false),
+            disconnected: tokio::sync::watch::channel(false).0,
+            wants_redispatch: Arc::new(AtomicBool::new(false)),
+            last_seen_ms: AtomicU64::new(0),
+            shutdown: Notify::new(),
+        });
+        (conn, rx)
+    }
+
+    fn limits(max_subscriptions: usize) -> FalconLimits {
+        FalconLimits {
+            max_connections: 2,
+            max_subscriptions,
+            max_awaits: 1,
+            enforce_submission_window: true,
+        }
+    }
+
+    fn status(frame: Option<ServerFrame>) -> u16 {
+        match frame {
+            Some(ServerFrame::CommandResult { status, .. }) => status,
+            other => panic!("expected CommandResult, got {other:?}"),
+        }
+    }
+
+    fn subscribe(job_type: &str) -> ClientFrame {
+        ClientFrame::Subscribe {
+            job_type: job_type.into(),
+            with_lease: false,
+            job_credits: 1,
+            fetch_variable: None,
+            timeout: None,
+            worker: None,
+        }
+    }
+
+    #[test]
+    fn credit_arithmetic_saturates() {
+        let c = AtomicI64::new(i64::MAX - 1);
+        saturating_credit_add(&c, i64::MAX);
+        assert_eq!(c.load(Ordering::Relaxed), i64::MAX);
+        let c = AtomicI64::new(i64::MIN + 1);
+        assert_eq!(saturating_credit_sub(&c, i64::MAX), i64::MIN + 1);
+        assert_eq!(c.load(Ordering::Relaxed), i64::MIN);
+    }
+
+    #[test]
+    fn admission_kernels() {
+        assert!(admit_connection(1, 2));
+        assert!(!admit_connection(2, 2));
+        assert!(admit_subscription(1, false, 2));
+        assert!(!admit_subscription(2, false, 2));
+        assert!(admit_subscription(2, true, 2));
+        assert!(admit_submission(true, 1));
+        assert!(!admit_submission(true, 0));
+        assert!(admit_submission(false, -5));
+        // A refused create never touches the counter (no transient negative
+        // the top-up pass could read and overgrant from).
+        let c = AtomicI64::new(0);
+        assert_eq!(consume_submission_credit(&c, true), None);
+        assert_eq!(c.load(Ordering::Relaxed), 0);
+        let c = AtomicI64::new(1);
+        assert_eq!(consume_submission_credit(&c, true), Some(1));
+        assert_eq!(c.load(Ordering::Relaxed), 0);
+        assert_eq!(consume_submission_credit(&c, false), Some(0));
+        assert_eq!(c.load(Ordering::Relaxed), -1);
+    }
+
+    #[test]
+    fn cluster_limits_are_unbounded_and_unenforced() {
+        let l = FalconLimits::cluster();
+        assert!(!l.enforce_submission_window);
+        assert_eq!(l.max_subscriptions, usize::MAX);
+    }
+
+    #[tokio::test]
+    async fn subscriptions_past_the_cap_are_refused() {
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, mut rx) = conn_with(limits(1), 1);
+        handle_client_frame(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            subscribe("a"),
+            Channel::Client,
+        )
+        .await;
+        assert!(rx.try_recv().is_err(), "first subscription admitted");
+        // Re-subscribing the same type replaces, so it is admitted.
+        handle_client_frame(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            subscribe("a"),
+            Channel::Client,
+        )
+        .await;
+        assert!(rx.try_recv().is_err());
+        handle_client_frame(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            subscribe("b"),
+            Channel::Client,
+        )
+        .await;
+        let refused = rx.try_recv().ok();
+        if let Some(ServerFrame::CommandResult { body, .. }) = &refused {
+            assert_eq!(
+                body.as_ref().and_then(|b| b.get("jobType")),
+                Some(&Value::String("b".into()))
+            );
+        }
+        assert_eq!(status(refused), 429);
+        assert_eq!(conn.subs.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn job_credits_saturate_instead_of_wrapping() {
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, _rx) = conn_with(limits(4), 1);
+        handle_client_frame(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            subscribe("a"),
+            Channel::Client,
+        )
+        .await;
+        for _ in 0..2 {
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                ClientFrame::JobCredits {
+                    job_type: "a".into(),
+                    n: i64::MAX,
+                },
+                Channel::Client,
+            )
+            .await;
+        }
+        let credits = conn.subs.lock().unwrap()["a"]
+            .credits
+            .load(Ordering::Relaxed);
+        assert_eq!(credits, i64::MAX);
+    }
+
+    #[tokio::test]
+    async fn a_create_without_a_held_credit_is_refused() {
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, mut rx) = conn_with(limits(4), 1);
+        handle_client_frame(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            ClientFrame::CreateInstance {
+                corr: 9,
+                process_definition_id: Some("nope".into()),
+                process_definition_key: None,
+                variables: None,
+                await_completion: None,
+                fetch_variables: None,
+                request_timeout: None,
+            },
+            Channel::Client,
+        )
+        .await;
+        assert_eq!(status(rx.try_recv().ok()), 429);
+        assert_eq!(
+            conn.submission_outstanding.load(Ordering::Relaxed),
+            0,
+            "refusal does not consume"
+        );
+    }
+
+    #[tokio::test]
+    async fn awaits_past_the_cap_are_refused() {
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, mut rx) = conn_with(limits(4), 0);
+        handle_client_frame(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            ClientFrame::AwaitInstance {
+                corr: 3,
+                process_instance_key: "123".into(),
+                fetch_variables: None,
+                request_timeout: None,
+            },
+            Channel::Client,
+        )
+        .await;
+        assert_eq!(status(rx.try_recv().ok()), 429);
+    }
+
+    #[tokio::test]
+    async fn an_awaiting_create_at_the_await_cap_is_refused_once_before_creating() {
+        // Review on #2379: the cap was checked after the 200, so the client got
+        // a second (ignored) result and its await hung. Now exactly one 429.
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, mut rx) = conn_with(limits(4), 0);
+        conn.submission_outstanding.store(1, Ordering::Relaxed);
+        handle_client_frame(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            ClientFrame::CreateInstance {
+                corr: 5,
+                process_definition_id: Some("nope".into()),
+                process_definition_key: None,
+                variables: None,
+                await_completion: Some(true),
+                fetch_variables: None,
+                request_timeout: None,
+            },
+            Channel::Client,
+        )
+        .await;
+        match rx.try_recv().ok() {
+            Some(ServerFrame::CommandResult {
+                corr: 5,
+                status: 429,
+                body: Some(Value::String(msg)),
+            }) => assert!(msg.contains("await"), "{msg}"),
+            other => panic!("expected one await-cap 429, got {other:?}"),
+        }
+        assert!(
+            !matches!(rx.try_recv().ok(), Some(ServerFrame::CommandResult { .. })),
+            "no second result for the same corr"
+        );
+    }
+
+    #[tokio::test]
+    async fn disconnect_cancels_connection_owned_waits() {
+        // Review on #2379: detached waits outlived their connection, so
+        // connect/await/disconnect cycles accumulated tasks without bound.
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        for _ in 0..3 {
+            let (conn, _rx) = conn_with(limits(4), 1);
+            registry.register(conn.clone());
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                ClientFrame::AwaitInstance {
+                    corr: 1,
+                    process_instance_key: "123".into(),
+                    fetch_variables: None,
+                    request_timeout: Some(600_000),
+                },
+                Channel::Client,
+            )
+            .await;
+            assert_eq!(conn.await_slots.available_permits(), 0, "wait in flight");
+            assert!(registry.unregister(conn.id));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while conn.await_slots.available_permits() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("disconnect must cancel the wait and free its permit");
         }
     }
 }
