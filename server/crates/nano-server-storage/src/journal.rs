@@ -751,6 +751,12 @@ fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool 
             .iter()
             .find(|i| i.key == *incident_key)
             .is_none_or(|i| i.state == IncidentState::Active),
+        // #1954 review: a resource deletion never advances the witness
+        // instance, so it takes no completion cascade. Its ancestor chain need
+        // not be readable: the live-instance gate must reject it with
+        // `ResourceHasLiveInstances` on every replica, not fail one replica
+        // with `InstanceUnavailable` (a committed entry failing to apply).
+        Command::DeleteResource { .. } => false,
         _ => true,
     }
 }
@@ -8630,6 +8636,26 @@ mod tests {
             "{hot_err:?}"
         );
         assert_eq!(format!("{cold_err:?}"), format!("{hot_err:?}"));
+    }
+
+    /// #1954 review: a `DeleteResource` witnessed by a live (cold) child must
+    /// not request ancestor-chain preparation — the deletion takes no
+    /// completion cascade, so an unreadable ancestor must not turn the
+    /// deterministic `ResourceHasLiveInstances` rejection into a
+    /// replica-local `InstanceUnavailable`.
+    #[test]
+    fn resource_deletion_snapshot_takes_no_completion_cascade() {
+        let mut journal = cold_journal();
+        let key = deploy_and_create(&mut journal);
+        let definition = journal.instance(key).unwrap().process_definition_key;
+        let snapshot = journal.engine.snapshot_instance(key).unwrap();
+        assert!(!snapshot_can_cascade(
+            &Command::DeleteResource {
+                resource_key: definition,
+                distributed: None,
+            },
+            &snapshot
+        ));
     }
 
     /// #1954 (review): a cold live instance whose spill row is MISSING is still
