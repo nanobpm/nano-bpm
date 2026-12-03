@@ -246,6 +246,13 @@
       "trackedIn": null
     },
     {
+      "file": "engine-core/src/engine/install_stage.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the staged-install Kani harnesses (install_stage/kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 2387
+    },
+    {
       "file": "engine-core/src/state/mod.rs",
       "pred": "kani",
       "count": 1,

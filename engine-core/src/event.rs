@@ -2723,12 +2723,10 @@ impl Event {
     /// framing. Deterministic, so every replica tracks the same staged
     /// total.
     pub fn install_record_frame_bytes(&self) -> u64 {
+        let bytes = self.install_record_approx_bytes();
         #[cfg(feature = "serde")]
-        let exact = serde_json::to_vec(self).map_or(u64::MAX, |v| v.len() as u64);
-        #[cfg(not(feature = "serde"))]
-        let exact = 0u64;
-        exact
-            .max(self.install_record_approx_bytes())
+        let bytes = bytes.max(serde_json::to_vec(self).map_or(u64::MAX, |v| v.len() as u64));
+        bytes
             .saturating_add(crate::engine::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES)
     }
 
