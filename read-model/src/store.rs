@@ -9167,6 +9167,11 @@ fn project_event(
         // A call-activity child's inline seed marker (#2114): the child and
         // its variables are projected from its `ProcessInstanceCreated`.
         | Event::CalledProcessSeeded { .. }
+        // Staged install records (#2387) are invisible until their unit's
+        // commit batch journals them as ordinary deployment records, which
+        // project then.
+        | Event::DeploymentInstallStaged { .. }
+        | Event::DeploymentInstallStagingCleared {}
         // Engine-internal routed-delivery dedup / close-tombstone ledger
         // (#1497): no read-model projection.
         | Event::RoutedDeliveryRecorded { .. }

@@ -26225,9 +26225,13 @@ impl ServerImpl {
         for p in 1..partition_count {
             // Batches go in order; a later batch may depend on an earlier one
             // (a DRG before its decisions), so a failure stops this partition.
+            // A staged unit (#2387) publishes only on its commit batch, so a
+            // failure mid-unit leaves nothing published; the reconciler's
+            // next pass begins the unit afresh (discarding the stale stage).
             for batch in &batches {
-                if let Err((status, detail)) =
-                    self.install_through_partition_log(p, batch.clone()).await
+                if let Err((status, detail)) = self
+                    .install_through_partition_log(p, batch.events.clone(), batch.stage)
+                    .await
                 {
                     tracing::warn!(
                         partition = p,
@@ -26255,6 +26259,7 @@ impl ServerImpl {
         &self,
         p: u64,
         events: Vec<Event>,
+        stage: nanobpmn_engine_core::InstallStage,
     ) -> Result<(), (u16, String)> {
         let topology = self.engine.topology();
         let me = topology.node_id;
@@ -26270,7 +26275,7 @@ impl ServerImpl {
         for target in candidates {
             let outcome = match target {
                 InstallRoute::Local => {
-                    self.propose_deployment_install_local(p, events.clone())
+                    self.propose_deployment_install_local(p, events.clone(), stage)
                         .await
                 }
                 // The peer bounds its own proposal; this outer bound also
@@ -26279,7 +26284,7 @@ impl ServerImpl {
                     bounded_install(DEPLOYMENT_INSTALL_TIMEOUT * 2, p, async {
                         match self.peer_link(node).await {
                             Ok(link) => match link
-                                .install_deployment_into_partition(events.clone(), p)
+                                .install_deployment_into_partition(events.clone(), stage, p)
                                 .await
                             {
                                 Ok(r) if r.status == 200 => Ok(()),
@@ -26307,6 +26312,7 @@ impl ServerImpl {
         &self,
         p: u64,
         events: Vec<Event>,
+        stage: nanobpmn_engine_core::InstallStage,
     ) -> Result<(), (u16, String)> {
         if self.raft.get(p).is_none() {
             return Err((503, format!("this node hosts no member of partition {p}")));
@@ -26314,7 +26320,7 @@ impl ServerImpl {
         let key = nanobpmn_engine_core::compose_key(p, 0);
         bounded_install(DEPLOYMENT_INSTALL_TIMEOUT, p, async {
             let (_events, commit) = self
-                .propose_partition_command(key, Command::InstallDeployment { events }, false)
+                .propose_partition_command(key, Command::InstallDeployment { events, stage }, false)
                 .await?;
             commit.wait().await;
             Ok(())
@@ -38985,7 +38991,7 @@ mod clustered_startup_tests {
         let batch_of = |f: &dyn Fn(&Event) -> bool| {
             batches
                 .iter()
-                .position(|b| b.iter().any(f))
+                .position(|b| b.events.iter().any(f))
                 .expect("present")
         };
         let s = batch_of(&|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. }));
@@ -54397,12 +54403,12 @@ mod clustered_startup_tests {
             .expect("RF3 has a follower");
         assert!(
             follower
-                .propose_deployment_install_local(1, carried.clone())
+                .propose_deployment_install_local(1, carried.clone(), Default::default())
                 .await
                 .is_err()
         );
         follower
-            .install_through_partition_log(1, carried)
+            .install_through_partition_log(1, carried, Default::default())
             .await
             .expect("the install reaches partition 1's leader");
         assert_deployment_parity(nodes).await;
@@ -54432,7 +54438,7 @@ mod clustered_startup_tests {
         // Late, older: re-deliver v1's records into partitions 1 and 2 AFTER v2.
         for p in [1u64, 2] {
             nodes[p as usize]
-                .propose_deployment_install_local(p, v1.iter().cloned().collect())
+                .propose_deployment_install_local(p, v1.iter().cloned().collect(), Default::default())
                 .await
                 .unwrap_or_else(|e| panic!("late install on partition {p}: {e:?}"));
         }
