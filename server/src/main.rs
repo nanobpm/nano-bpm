@@ -14986,7 +14986,7 @@ impl ServerImpl {
             let Some(handle) = self.engine_handle_for(p) else {
                 continue;
             };
-            if let Some(events) = handle
+            if let Some((events, commit)) = handle
                 .try_with(|journal| {
                     let engine = journal.engine();
                     let mut events = engine.pending_buffered_deliveries();
@@ -15000,11 +15000,24 @@ impl ServerImpl {
                     // …and the receipts of delivered ones whose sender has
                     // not yet acknowledged them, pinning their dedup entry.
                     events.extend(engine.pending_start_dispatch_receipts());
-                    events
+                    // The live state may include writes still in flight to
+                    // this journal's writer: capture a durability barrier
+                    // with the read so nothing derived from it (a receipt
+                    // that clears the sender's pending dispatch, a re-drive)
+                    // outruns the write it restates (#2404, Copilot
+                    // r4789934964).
+                    (events, journal.barrier())
                 })
                 .await
             {
-                in_flight.extend(events);
+                if commit.wait_durable().await {
+                    in_flight.extend(events);
+                } else {
+                    tracing::warn!(
+                        partition = p,
+                        "in-flight re-drive skipped: the partition's journal writes are not durable"
+                    );
+                }
             }
         }
         in_flight
@@ -66328,14 +66341,9 @@ mod subscription_placement_tests {
         );
     }
 
-    /// #1949 (Copilot r4693719423): an ack-paced buffered delivery lost to
-    /// exhausted routing retries must not leave the subscription awaiting an
-    /// ack forever. The in-flight delivery is durable message-partition state;
-    /// the background re-drive re-sends it (same delivery key) once it has
-    /// been in flight for a full pass, and the instance completes.
-    #[tokio::test]
-    async fn lost_buffered_delivery_is_redriven_in_the_background() {
-        let server = single_node_multi_partition();
+    /// Stages one ack-paced buffered delivery left in flight on the message
+    /// partition (its send lost), returning `(instance, message_partition)`.
+    async fn stage_lost_buffered_delivery(server: &ServerImpl) -> (u64, u64) {
         server
             .deploy_centralized(
                 vec![("await-payment.bpmn".into(), MESSAGE_CATCH_BPMN.into())],
@@ -66380,7 +66388,7 @@ mod subscription_placement_tests {
         server
             .fail_routing_pump_for_test
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let instance = create_await_payment_detached(&server, &order).await;
+        let instance = create_await_payment_detached(server, &order).await;
         for _ in 0..100 {
             if server.failed_opens.len() == 1 {
                 break;
@@ -66410,6 +66418,59 @@ mod subscription_placement_tests {
             "the open sends the buffered message: {produced:?}"
         );
         assert_eq!(server.in_flight_buffered_deliveries().await.len(), 1);
+        (instance, message_partition)
+    }
+
+    /// #2404 (Copilot r4789934964): the re-drive scan reads live engine
+    /// state, which may run ahead of its journal write. Nothing it yields may
+    /// be exposed before that write is durable: with the partition's writer
+    /// gone (the write can never persist) the scan exposes nothing.
+    #[tokio::test]
+    async fn in_flight_scan_exposes_nothing_before_its_journal_write_is_durable() {
+        let dir = std::env::temp_dir().join(format!(
+            "nano-2404-durable-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://n0".into()],
+            num_partitions: 4,
+            replication_factor: 1,
+        };
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| {
+                Journal::open_partition(dir.join(format!("p{p}.log")), *p).expect("durable journal")
+            })
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        let (_instance, message_partition) = stage_lost_buffered_delivery(&server).await;
+        server
+            .engine_handle_for(message_partition)
+            .expect("message partition")
+            .with(|journal| journal.kill_writer())
+            .await;
+        assert!(
+            server.in_flight_buffered_deliveries().await.is_empty(),
+            "a scan whose journal write cannot become durable must expose nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1949 (Copilot r4693719423): an ack-paced buffered delivery lost to
+    /// exhausted routing retries must not leave the subscription awaiting an
+    /// ack forever. The in-flight delivery is durable message-partition state;
+    /// the background re-drive re-sends it (same delivery key) once it has
+    /// been in flight for a full pass, and the instance completes.
+    #[tokio::test]
+    async fn lost_buffered_delivery_is_redriven_in_the_background() {
+        let server = single_node_multi_partition();
+        let (instance, message_partition) = stage_lost_buffered_delivery(&server).await;
 
         // A fresh in-flight delivery is not re-sent on the first pass…
         server.redrive_stalled_buffered_deliveries().await;
