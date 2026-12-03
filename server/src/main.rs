@@ -34029,6 +34029,8 @@ const CONSOLE_AUTHORING_PREFIXES: &[&str] = &[
     "/console/api/worker-sdk",
     "/console/api/urban-types",
     "/console/api/config/ide",
+    // Server-side HTTP client to arbitrary gateways (issue #2299).
+    "/console/api/gateway-proxy",
 ];
 
 /// True when `path` is (or is nested under) an authoring prefix. Matches on a
@@ -34178,6 +34180,10 @@ mod console_observe_guard_tests {
         // config/server is observability; config/ide is authoring
         assert!(!is_console_authoring_path("/console/api/config/server"));
         assert!(is_console_authoring_path("/console/api/config/ide"));
+        // the server-side HTTP client (issue #2299) is refused in observe mode
+        assert!(is_console_authoring_path(
+            "/console/api/gateway-proxy/v2/topology"
+        ));
     }
 }
 
@@ -35218,6 +35224,34 @@ fn handle_cli_flags() {
     }
 }
 
+/// The bind IP (issue #2299): loopback unless `--listen-all`, `--listen <ip>`
+/// or `NANOBPM_LISTEN` opts in. An invalid value exits rather than guessing.
+fn listen_ip_or_exit() -> std::net::IpAddr {
+    use nano_server_runtime::net_exposure::{LISTEN_ENV, resolve_listen_ip};
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match resolve_listen_ip(std::env::var(LISTEN_ENV).ok().as_deref(), &args) {
+        Ok(ip) => ip,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Paths the remote-peer bearer layer exempts (issue #2299): the liveness
+/// probe, and the webhook ingresses, which authenticate producers with their
+/// own per-trigger secret.
+fn remote_auth_exempt(path: &str) -> bool {
+    if path == "/health" {
+        return true;
+    }
+    #[cfg(feature = "console")]
+    if nano_server_console::local_operator::is_webhook_ingress_path(path) {
+        return true;
+    }
+    false
+}
+
 /// Help text. The gateway is a long-running server configured entirely through
 /// environment variables; this lists the most common ones and points at the
 /// docs for the full set.
@@ -35232,6 +35266,8 @@ fn gateway_usage() -> String {
          OPTIONS:\n  \
          -h, --help       Print this help\n  \
          -V, --version    Print version\n  \
+         --listen <ip>    IP address to listen on (default 127.0.0.1; also NANOBPM_LISTEN)\n  \
+         --listen-all     Listen on all interfaces (0.0.0.0)\n  \
          --config <path>  Path to a YAML config file (also NANOBPMN_CONFIG)\n  \
          --metrics <on|off>  Serve the Prometheus /metrics endpoint (default on)\n  \
          --no-metrics     Disable the Prometheus /metrics endpoint\n  \
@@ -35242,6 +35278,13 @@ fn gateway_usage() -> String {
          observability | full studio IDE (default studio; ADR 0035 §C)\n\n\
          COMMON ENVIRONMENT VARIABLES:\n  \
          PORT                  TCP port to listen on (default 8080)\n  \
+         NANOBPM_LISTEN        IP address to listen on (default 127.0.0.1, loopback)\n  \
+         NANOBPM_API_TOKEN     Bearer token remote peers must send (>= 32 chars);\n                        \
+         required to listen on a non-loopback address\n  \
+         NANOBPM_CORS_ORIGINS  Comma-separated browser origins allowed cross-origin\n                        \
+         (default: CORS off; `*` = any origin)\n  \
+         NANOBPM_CONSOLE_REMOTE  on — let non-local peers use the console API\n                        \
+         (default off: the console API is local-operator only)\n  \
          NANOBPMN_METRICS      on (default) | off — serve the /metrics endpoint\n  \
          NANOBPMN_CONSOLE      off | observe | studio (default) — console run mode\n  \
          NANOBPMN_CONSOLE_STANDALONE  Comma-separated peer URLs — run as a standalone\n                        \
@@ -36555,6 +36598,11 @@ async fn main() {
             } else {
                 tracing::info!("console enabled: web UI at /console, API under /console/api");
             }
+            // Local-operator boundary (issue #2299): one layer over the whole
+            // `/console/api/**` surface (except the webhook ingress, which has
+            // its own secret), so every current and future route is covered.
+            // Outermost, so a remote peer learns nothing from inner guards.
+            console = nano_server_console::local_operator::apply_console_access_policy(console);
             app = app.merge(console);
         }
     }
@@ -36585,28 +36633,86 @@ async fn main() {
         tracing::info!("DEBUG_REST enabled: logging every REST request and response");
     }
 
-    // CORS: the gateway is often addressed cross-origin (Nano IDE GUI on
-    // its own port, vite dev at :5173, a hosted console). The REST /v2 surface
-    // is a *dev-target* API — the same-origin restriction browsers apply by
-    // default is more friction than protection here (the alternative is asking
-    // every consumer to run its own proxy). Permissive by default; disable
-    // with NANOBPM_CORS=off if you're deploying to an untrusted origin.
-    if std::env::var("NANOBPM_CORS")
-        .map(|v| v.to_ascii_lowercase())
-        .ok()
-        .as_deref()
-        != Some("off")
+    // Remote-peer authentication (issue #2299): loopback is the default bind;
+    // a non-loopback bind refuses to start without NANOBPM_API_TOKEN, and any
+    // request not straight from a loopback peer must send that bearer token.
+    // Inside CORS (added below, so outer) so a browser preflight still gets
+    // its CORS answer; outside every route, so no current or future route is
+    // reachable from the network unauthenticated.
+    let listen_ip = listen_ip_or_exit();
     {
-        use tower_http::cors::{Any, CorsLayer};
-        let cors = CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any)
-            .expose_headers(Any);
-        app = app.layer(cors);
-        tracing::info!(
-            "CORS enabled on all routes (Access-Control-Allow-Origin: *). Set NANOBPM_CORS=off to disable."
+        use nano_server_net::remote_auth::{API_TOKEN_ENV, RemoteAuth, resolve_api_token};
+        let token = match resolve_api_token(listen_ip, std::env::var(API_TOKEN_ENV).ok().as_deref())
+        {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        };
+        app = nano_server_net::remote_auth::apply_remote_auth(
+            app,
+            RemoteAuth {
+                token: token.map(std::sync::Arc::from),
+                cluster_secret: falcon::cluster_secret_from_env()
+                    .map(|s| (falcon::CLUSTER_SECRET_HEADER, std::sync::Arc::from(s))),
+                exempt: remote_auth_exempt,
+                allowed_origins: {
+                    use nano_server_runtime::net_exposure::{
+                        CORS_ORIGINS_ENV, CorsPolicy, resolve_cors,
+                    };
+                    match resolve_cors(std::env::var(CORS_ORIGINS_ENV).ok().as_deref()) {
+                        CorsPolicy::Off => Vec::new(),
+                        CorsPolicy::Any => vec!["*".to_string()],
+                        CorsPolicy::Origins(list) => list,
+                    }
+                },
+                allowed_hosts: nano_server_net::remote_auth::parse_allowed_hosts(
+                    std::env::var(nano_server_net::remote_auth::ALLOWED_HOSTS_ENV)
+                        .ok()
+                        .as_deref(),
+                ),
+            },
         );
+    }
+
+    // CORS (issue #2299): OFF by default — browsers apply the same-origin
+    // policy, so a page on another origin cannot drive this gateway from a
+    // victim's browser. Allow specific origins (the Nano IDE GUI on its own
+    // port, vite dev at :5173, a hosted console) with
+    // `NANOBPM_CORS_ORIGINS=<origin,origin>`; `*` allows any origin.
+    {
+        use nano_server_runtime::net_exposure::{CORS_ORIGINS_ENV, CorsPolicy, resolve_cors};
+        use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+        let base = || {
+            CorsLayer::new()
+                .allow_methods(Any)
+                .allow_headers(Any)
+                .expose_headers(Any)
+        };
+        match resolve_cors(std::env::var(CORS_ORIGINS_ENV).ok().as_deref()) {
+            CorsPolicy::Off => {
+                tracing::info!("CORS off (set {CORS_ORIGINS_ENV}=<origin,...> to allow origins)");
+            }
+            CorsPolicy::Any => {
+                app = app.layer(base().allow_origin(Any));
+                tracing::warn!("CORS enabled for ANY origin ({CORS_ORIGINS_ENV}=*)");
+            }
+            CorsPolicy::Origins(list) => {
+                let values: Vec<axum::http::HeaderValue> = list
+                    .iter()
+                    .filter_map(|o| match o.parse() {
+                        Ok(v) => Some(v),
+                        Err(_) => {
+                            tracing::warn!("ignoring invalid CORS origin '{o}'");
+                            None
+                        }
+                    })
+                    .collect();
+                app = app.layer(base().allow_origin(AllowOrigin::list(values)));
+                tracing::info!("CORS enabled for origins: {}", list.join(", "));
+            }
+        }
     }
 
     // Background "tick": drives the host clock into the engine so timers fire and
@@ -37341,7 +37447,7 @@ async fn main() {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(8080);
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let addr = SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|e| panic!("failed to bind {addr}: {e}"));
@@ -37350,6 +37456,9 @@ async fn main() {
     // assigns a free one). Print it on stdout so a supervising process (the e2e
     // harness) can learn it without racing on a pre-reserved port.
     let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    // The proxies refuse to forward to this server itself (issue #2299).
+    #[cfg(feature = "console")]
+    nano_server_console::local_operator::register_self_port(local_port);
     println!("LISTENING_PORT={local_port}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
@@ -37365,6 +37474,10 @@ async fn main() {
             .unwrap_or_else(|e| {
                 panic!("failed to bind internal cluster addr {internal_addr}: {e}")
             });
+        #[cfg(feature = "console")]
+        if let Ok(a) = internal_listener.local_addr() {
+            nano_server_console::local_operator::register_self_port(a.port());
+        }
         let bound = internal_listener
             .local_addr()
             .map(|a| a.to_string())
@@ -37411,6 +37524,49 @@ async fn main() {
         }
         println!();
         let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+
+    // Internal clients (workers, trigger drivers, the console proxies) dial
+    // `127.0.0.1:<port>`. When the operator bound `::1` or one specific
+    // interface, keep that reachable with a loopback-only companion listener
+    // on the same port (issue #2299) rather than stranding them. An IPv6
+    // wildcard bind may be IPv6-only, so probe it: the bound socket already
+    // accepts into its backlog, so a dual-stack `::` answers the connect.
+    let loopback = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), local_port);
+    let companion_needed =
+        match nano_server_runtime::net_exposure::needs_loopback_companion(listen_ip) {
+            nano_server_runtime::net_exposure::LoopbackCompanion::No => false,
+            nano_server_runtime::net_exposure::LoopbackCompanion::Yes => true,
+            nano_server_runtime::net_exposure::LoopbackCompanion::IfUnreachable => !matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    tokio::net::TcpStream::connect(loopback),
+                )
+                .await,
+                Ok(Ok(_))
+            ),
+        };
+    if companion_needed {
+        match tokio::net::TcpListener::bind(loopback).await {
+            Ok(companion) => {
+                let companion_app = app.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(
+                        NoDelayListener(companion),
+                        companion_app.into_make_service_with_connect_info::<PeerAddr>(),
+                    )
+                    .await
+                    {
+                        tracing::error!("loopback companion listener {loopback} failed: {e}");
+                    }
+                });
+                tracing::info!("internal clients reach the gateway on {loopback}");
+            }
+            Err(e) => tracing::warn!(
+                "could not bind loopback companion {loopback} ({e}); workers and \
+                 trigger drivers dial 127.0.0.1 and will not reach this gateway"
+            ),
+        }
     }
 
     #[allow(

@@ -1,0 +1,75 @@
+// Guard (#2299): load-testing/scripts/deploy.sh stops and WIPES every node.
+// Every precondition the nodes enforce at startup (cluster secret, an API token
+// of >= 32 chars for the 0.0.0.0 listen) must be validated BEFORE that loop, so a
+// bad invocation never wipes the cluster. `ssh` is stubbed on PATH and records
+// each call; a rejected invocation must make no ssh call at all.
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync, readFileSync, existsSync, rmSync, chmodSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const deploy = join(root, 'load-testing', 'scripts', 'deploy.sh');
+
+function run(env) {
+  const dir = mkdtempSync(join(tmpdir(), 'deploy-guard-'));
+  try {
+    const log = join(dir, 'ssh.log');
+    const stub = join(dir, 'ssh');
+    writeFileSync(stub, `#!/bin/sh\necho "$@" >> "${log}"\n`);
+    chmodSync(stub, 0o755);
+    const r = spawnSync('bash', [deploy, 'default'], {
+      env: { PATH: `${dir}:/usr/bin:/bin`, ...env },
+      encoding: 'utf8',
+    });
+    return { status: r.status, stderr: r.stderr, sshCalled: existsSync(log) && readFileSync(log, 'utf8').length > 0 };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const SECRET = { NANO_CLUSTER_SECRET: 's'.repeat(40) };
+
+test('missing cluster secret: exit 2, nothing wiped', () => {
+  const r = run({ NANO_API_TOKEN: 't'.repeat(40) });
+  assert.equal(r.status, 2);
+  assert.equal(r.sshCalled, false);
+});
+
+test('missing API token: exit 2, nothing wiped', () => {
+  const r = run({ ...SECRET });
+  assert.equal(r.status, 2);
+  assert.equal(r.sshCalled, false);
+  assert.match(r.stderr, /nothing was stopped or wiped/);
+});
+
+test('short API token (31 chars): exit 2, nothing wiped, token not echoed', () => {
+  const tok = 'x'.repeat(31);
+  const r = run({ ...SECRET, NANO_API_TOKEN: tok });
+  assert.equal(r.status, 2);
+  assert.equal(r.sshCalled, false);
+  assert.ok(!r.stderr.includes(tok));
+});
+
+test('API token with a single quote: exit 2, nothing wiped', () => {
+  const r = run({ ...SECRET, NANO_API_TOKEN: "a'".repeat(20) });
+  assert.equal(r.status, 2);
+  assert.equal(r.sshCalled, false);
+});
+
+for (const [name, tok] of [
+  ['leading-padded', ' '.repeat(31) + 'x'],
+  ['trailing-padded', 'x' + ' '.repeat(31)],
+  ['tab-padded', '\t'.repeat(31) + 'x'],
+  ['newline-padded', 'x'.repeat(16) + '\n' + 'x'.repeat(16)],
+]) {
+  test(`API token with whitespace (${name}): exit 2, nothing wiped`, () => {
+    const r = run({ ...SECRET, NANO_API_TOKEN: tok });
+    assert.equal(r.status, 2);
+    assert.equal(r.sshCalled, false);
+    assert.match(r.stderr, /whitespace/);
+  });
+}

@@ -485,6 +485,10 @@ jobs:
         # A failing emit/replay inside a `cell` command substitution must fail
         # the cell, not be masked by the digest printf.
         run: node --test scripts/determinism-ci.test.mjs
+      - name: deploy.sh validates node preconditions before the wipe (#2299)
+        # A missing/short API token or missing cluster secret must exit before
+        # any ssh stop+wipe, never after every node's journal is gone.
+        run: node --test scripts/deploy-guards.test.mjs
       - name: make fmt works in a fresh clone and leaves the tree clean (#2222)
         # with-fmt-stubs.sh must provide the codegen stubs, remove only the ones
         # it created (even on failure), and defer to an outer owner.

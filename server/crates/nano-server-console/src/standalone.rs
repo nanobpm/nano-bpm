@@ -410,17 +410,61 @@ pub fn router(cluster: Arc<RemoteCluster>) -> Router {
 pub async fn run(peers: Vec<String>) {
     let cluster = Arc::new(RemoteCluster::new(peers));
     let peer_list = cluster.seeds.join(", ");
-    let app = router(cluster);
+    // Same local-operator boundary as the gateway console (issue #2299).
+    let app = crate::local_operator::apply_console_access_policy(router(cluster));
 
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(8080);
-    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+    // Loopback by default (issue #2299); same opt-in as the gateway.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let listen_ip = match nano_server_runtime::net_exposure::resolve_listen_ip(
+        std::env::var(nano_server_runtime::net_exposure::LISTEN_ENV)
+            .ok()
+            .as_deref(),
+        &args,
+    ) {
+        Ok(ip) => ip,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    // Non-loopback exposure needs NANOBPM_API_TOKEN, and remote peers must
+    // present it (issue #2299) — the same layer as the gateway.
+    let token = match nano_server_net::remote_auth::resolve_api_token(
+        listen_ip,
+        std::env::var(nano_server_net::remote_auth::API_TOKEN_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let app = nano_server_net::remote_auth::apply_remote_auth(
+        app,
+        nano_server_net::remote_auth::RemoteAuth {
+            token: token.map(Arc::from),
+            cluster_secret: None,
+            exempt: crate::local_operator::is_webhook_ingress_path,
+            allowed_origins: Vec::new(),
+            allowed_hosts: nano_server_net::remote_auth::parse_allowed_hosts(
+                std::env::var(nano_server_net::remote_auth::ALLOWED_HOSTS_ENV)
+                    .ok()
+                    .as_deref(),
+            ),
+        },
+    );
+    let addr = std::net::SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|e| panic!("failed to bind {addr}: {e}"));
     let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    crate::local_operator::register_self_port(local_port);
     println!("LISTENING_PORT={local_port}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
@@ -441,7 +485,12 @@ pub async fn run(peers: Vec<String>) {
                   process's terminal task, so an unexpected serve error is fatal"
     )]
     {
-        axum::serve(listener, app).await.expect("server error");
+        axum::serve(
+            nano_server_net::NoDelayListener(listener),
+            app.into_make_service_with_connect_info::<nano_server_net::PeerAddr>(),
+        )
+        .await
+        .expect("server error");
     }
 }
 
