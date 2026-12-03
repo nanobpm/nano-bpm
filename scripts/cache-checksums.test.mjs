@@ -6,7 +6,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -225,7 +225,7 @@ test('verify-tree: pinned digest, exclusions, tampering fails', () => {
   const d = scratch();
   put(d, 'xwin/crt/a.h', 'a');
   put(d, 'xwin/DONE', 'x86_64\nb\na\n');
-  symlinkSync('a.h', join(d, 'xwin/crt/A.h'));
+  symlinkSync('a.h', join(d, 'xwin/crt/alias.h'));
   const digest = treeDigest(d, ['xwin/DONE']).digest;
   const pins = [{ exclude: 'xwin/DONE' }, { sha: digest, pattern: 'tree' }];
   assert.deepEqual(verifyTree(d, pins), []);
@@ -233,7 +233,16 @@ test('verify-tree: pinned digest, exclusions, tampering fails', () => {
   assert.deepEqual(verifyTree(d, pins), [], 'excluded marker may change');
   put(d, 'xwin/crt/a.h', 'evil');
   assert.equal(verifyTree(d, pins).length, 1, 'tampered');
-  assert.deepEqual(verifyTree(join(d, 'absent'), pins), [], 'cold cache passes');
+  assert.match(verifyTree(join(d, 'absent'), pins)[0], /empty or missing/, 'missing tree fails');
+  const empty = scratch();
+  assert.match(verifyTree(empty, pins)[0], /empty or missing/, 'empty tree fails');
+  put(d, 'xwin/crt/a.h', 'a');
+  put(d, 'xwin/DONE', '');
+  assert.match(verifyTree(d, pins)[0], /marker missing or empty/, 'empty marker');
+  rmSync(join(d, 'xwin/DONE'));
+  assert.match(verifyTree(d, pins)[0], /marker missing or empty/, 'missing marker');
+  symlinkSync('/nonexistent/DONE', join(d, 'xwin/DONE'));
+  assert.ok(verifyTree(d, pins).some((b) => /excluded path is a symlink/.test(b)), 'excluded symlink marker');
   assert.equal(verifyTree(d, [pins[0]]).length, 1, 'needs exactly one tree pin');
 });
 

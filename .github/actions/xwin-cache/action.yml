@@ -59,7 +59,7 @@ runs:
         } >> "$GITHUB_ENV"
     - name: Verify the CRT/SDK against its pinned digest (#2375)
       shell: bash
-      # lld-link (a symlink to the runner's rust-lld) and cmake/ (toolchain
+      # lld-link / clang-cl (absolute symlinks to runner tools) and cmake/ (toolchain
       # files) are executable surfaces cargo-xwin regenerates on every run, so
       # a restored copy is discarded rather than trusted; the rest of the tree
       # must match the digest pinned per cargo-xwin version. On a cold cache
@@ -71,9 +71,9 @@ runs:
       run: |
         set -euo pipefail
         dir="$HOME/.cache/cargo-xwin"
-        rm -rf "$dir/lld-link" "$dir/cmake"
+        rm -rf "$dir/lld-link" "$dir/clang-cl" "$dir/cmake"
         if [ "$HIT" != true ]; then
           cargo xwin cache xwin
-          rm -rf "$dir/lld-link" "$dir/cmake"
+          rm -rf "$dir/lld-link" "$dir/clang-cl" "$dir/cmake"
         fi
         node scripts/cache-checksums.mjs verify-tree "$dir" "$PIN"

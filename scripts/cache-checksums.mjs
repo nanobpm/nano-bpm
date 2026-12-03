@@ -19,7 +19,8 @@
 //       path. Symlinks must stay inside <dir>; any other entry fails.
 //   node scripts/cache-checksums.mjs verify-tree <dir> <manifest>
 //       The whole tree's digest (see treeDigest) must equal the single pinned
-//       `tree` line. A missing/empty dir passes. For large data trees (xwin).
+//       `tree` line. A missing/empty dir fails, as does an
+//       excluded marker that is missing, empty or a symlink. For large data trees (xwin).
 //   node scripts/cache-checksums.mjs locked <Cargo.lock> <crate>  print its locked version
 //   node scripts/cache-checksums.mjs record <dir>      print pin lines
 //   node scripts/cache-checksums.mjs record-tree <dir> [exclude-pattern...]  print the tree pin line
@@ -229,6 +230,10 @@ export function treeDigest(root, excludes = []) {
   const links = w.links.filter(skip);
   const other = w.other;
   const bad = [...other.map((rel) => `${rel}: not a regular file, directory or symlink`)];
+  // An excluded path is left out of the digest only as a REGULAR file: an
+  // excluded symlink would let a writer of that marker (cargo-xwin's DONE)
+  // follow it outside the tree unverified.
+  for (const l of w.links.filter((l) => !skip(l))) bad.push(`${l.rel}: excluded path is a symlink (${l.target}); only regular files may be excluded`);
   for (const l of links) {
     const p = linkProblem(root, l, excludes);
     if (p) bad.push(p);
@@ -246,13 +251,23 @@ export function verifyTree(root, pins) {
   const tree = pins.filter((p) => p.pattern === 'tree');
   const excludes = pins.filter((p) => p.exclude).map((p) => p.exclude);
   if (tree.length !== 1) return ['manifest must pin exactly one `tree` line'];
-  if (walk(root).files.length === 0 && walk(root).links.length === 0) return [];
+  const w = walk(root);
+  // Fail closed on an empty/missing tree: callers fetch on a cold cache BEFORE
+  // verifying, so an empty tree here means the later consumer would download
+  // unverified content after this, the only check.
+  if (w.files.length === 0 && w.links.length === 0) return [`${root}: empty or missing tree`];
+  // Every excluded marker must be present as a non-empty regular file: a
+  // missing/empty marker makes the consumer (cargo-xwin's DONE) re-download.
+  const missing = excludes
+    .filter((e) => !w.files.some((f) => matches(e, f.rel) && statSync(f.path).size > 0))
+    .map((e) => `${e}: excluded marker missing or empty`);
   let got;
   try {
     got = treeDigest(root, excludes).digest;
   } catch (e) {
-    return e.message.split('\n');
+    return [...missing, ...e.message.split('\n')];
   }
+  if (missing.length) return missing;
   return got === tree[0].sha ? [] : [`${root}: tree digest ${got} != pinned ${tree[0].sha}`];
 }
 
