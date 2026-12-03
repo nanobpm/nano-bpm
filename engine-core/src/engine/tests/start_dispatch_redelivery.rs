@@ -33,12 +33,19 @@ fn publish(key: &str) -> Command {
 /// with the deployment replicated to the target, and the first keyed
 /// dispatch the sender routed to partition 1 (with all sender events).
 fn dispatched() -> (Engine, Engine, Vec<Event>, Event) {
+    let (sender, target, log, _, dispatch) = dispatched_with_target_log();
+    (sender, target, log, dispatch)
+}
+
+/// [`dispatched`], plus the target's committed log (the deployment install),
+/// so a test can rebuild the target as a new leader would.
+fn dispatched_with_target_log() -> (Engine, Engine, Vec<Event>, Vec<Event>, Event) {
     let mut sender = Engine::with_partition(0);
     sender.set_num_partitions(2);
     let mut log = sender.apply_command(Command::DeployProcess(def())).unwrap();
     let mut target = Engine::with_partition(1);
     target.set_num_partitions(2);
-    target
+    let target_log = target
         .apply_command(Command::InstallDeployment {
             events: log.clone(),
         })
@@ -52,7 +59,7 @@ fn dispatched() -> (Engine, Engine, Vec<Event>, Event) {
             matches!(e, Event::StartInstanceDispatched { target_partition: 1, delivery_key, .. } if *delivery_key != 0)
         }) {
             let e = e.clone();
-            return (sender, target, log, e);
+            return (sender, target, log, target_log, e);
         }
     }
     panic!("no publish dispatched a keyed start to partition 1");
@@ -377,4 +384,71 @@ fn dispatch_is_owned_by_a_nonzero_sender() {
         ack_protocol: true,
     };
     assert_eq!(dispatched.owning_partition(), 1);
+}
+
+/// Failover (#2404 review): the sender's leader is lost after the dispatch
+/// committed but before any acknowledgement arrived (the receipt was in
+/// flight, or delivery never happened). A new leader rebuilt from the
+/// replicated log re-drives the dispatch, and the target mints exactly one
+/// instance whether or not the first delivery landed.
+#[test]
+fn sender_leader_loss_between_dispatch_and_ack_neither_loses_nor_duplicates() {
+    for first_delivery_landed in [false, true] {
+        let (old_leader, mut target, log, dispatch) = dispatched();
+        let dk = delivery_key_of(&dispatch);
+        if first_delivery_landed {
+            // Delivered, but the receipt dies with the old leader.
+            target.apply_command(routed(&dispatch)).unwrap();
+        }
+        drop(old_leader);
+
+        // The new leader holds only the committed log.
+        let mut new_leader = Engine::replay(log);
+        new_leader.set_num_partitions(2);
+        let pending = new_leader.pending_start_dispatches();
+        assert_eq!(pending, vec![dispatch.clone()], "the start is not lost");
+
+        let delivered = target.apply_command(routed(&pending[0])).unwrap();
+        assert_eq!(
+            instances(&target),
+            1,
+            "exactly one instance (first delivery landed: {first_delivery_landed})"
+        );
+        let receipt = delivered
+            .iter()
+            .find(|e| matches!(e, Event::StartInstanceDispatchDelivered { .. }))
+            .expect("the target acknowledges");
+        new_leader.apply_command(routed(receipt)).unwrap();
+        assert!(new_leader.pending_start_dispatches().is_empty());
+        assert_eq!(crate::partition_of(dk), 0);
+    }
+}
+
+/// Failover on the target (#2404 review): the target applied the start, then
+/// lost its leader before the receipt reached the sender. The sender re-drives
+/// to the target's new leader, rebuilt from the target's committed log, and
+/// the dedup by delivery key is durable there: no second instance.
+#[test]
+fn redelivery_after_target_already_applied_and_failed_over_is_not_duplicated() {
+    let (mut sender, mut target, _, mut target_log, dispatch) = dispatched_with_target_log();
+    // The target's committed log: deployment install + delivery.
+    let applied = target.apply_command(routed(&dispatch)).unwrap();
+    target_log.extend(applied.iter().cloned());
+    assert_eq!(instances(&target), 1);
+    drop(target);
+
+    let mut new_target = Engine::replay(target_log);
+    new_target.set_num_partitions(2);
+    assert_eq!(instances(&new_target), 1);
+    // The receipt was lost: the sender still re-drives.
+    let redriven = sender.pending_start_dispatches();
+    assert_eq!(redriven, vec![dispatch.clone()]);
+    let again = new_target.apply_command(routed(&redriven[0])).unwrap();
+    assert_eq!(instances(&new_target), 1, "no duplicate: {again:?}");
+    let receipt = again
+        .iter()
+        .find(|e| matches!(e, Event::StartInstanceDispatchDelivered { .. }))
+        .expect("the re-delivery is re-acknowledged");
+    sender.apply_command(routed(receipt)).unwrap();
+    assert!(sender.pending_start_dispatches().is_empty());
 }
