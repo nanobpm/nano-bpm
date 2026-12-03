@@ -27,6 +27,10 @@
 //      `${{ false }}`, `--provenance=false` or `--no-provenance`), and every
 //      npm publish step has it effectively on (command flag, else the nearest
 //      env: step, job, workflow). The repository is public.
+//   6. A publishing job downloads build artifacts with download-artifact v8.0.2+
+//      (fails on a digest mismatch) and checks a pattern download against the
+//      run's build legs (scripts/verify-release-artifacts.sh) before signing;
+//      only publishing jobs hold `contents: write`.
 //   Rule 1 is ordered: SHA256SUMS is written, then attested, before the first
 //   publishing step of the job.
 //
@@ -162,6 +166,39 @@ function jobSteps(job) {
   return out;
 }
 
+const DOWNLOAD = /uses:\s*actions\/download-artifact@(\S+)/;
+/** download-artifact refs that FAIL on a digest mismatch (v8+; v7 only warns). Pin comments are stripped, so pins are listed by SHA. */
+const DOWNLOAD_FAILS_ON_MISMATCH = /^(?:9000827ccba6bdab643e8b6fd33ac0654aef8333|v(?:[89]|[1-9]\d+)(?:\.\d+)*)$/;
+const VERIFY_SET = /\bscripts\/verify-release-artifacts\.sh\b/;
+
+/**
+ * Why a publishing job's artifact downloads are unsafe: download-artifact must be a ref that
+ * fails on a digest mismatch (v8.0.2+), `digest-mismatch` unset or `error`, and a `pattern:`
+ * download must be followed by verify-release-artifacts.sh before SHA256SUMS is written.
+ */
+export function downloadArtifactViolations(steps, sumAt) {
+  const why = [];
+  steps.forEach((t, i) => {
+    const m = DOWNLOAD.exec(t);
+    if (!m) return;
+    if (!DOWNLOAD_FAILS_ON_MISMATCH.test(m[1])) why.push('downloads artifacts with an actions/download-artifact ref that does not fail on a digest mismatch (pin v8.0.2+)');
+    const dm = stepWithValue(t, 'digest-mismatch');
+    if (dm !== undefined && dm.toLowerCase() !== 'error') why.push('download-artifact must keep `digest-mismatch: error`');
+    if (stepWithValue(t, 'pattern') !== undefined) {
+      const v = steps.findIndex((u, j) => j > i && VERIFY_SET.test(u));
+      if (v < 0 || (sumAt >= 0 && v > sumAt))
+        why.push('a pattern download must be verified complete (verify-release-artifacts.sh) before SHA256SUMS is written');
+    }
+  });
+  return why;
+}
+
+/** A `with:` input's value on a step (quotes stripped), or undefined when unset. */
+function stepWithValue(step, key) {
+  const m = new RegExp(`^ {10}${key}:\\s*([^\\n]*)`, 'm').exec(step);
+  return m ? m[1].trim().replace(/^["']|["']$/g, '') : undefined;
+}
+
 /** Why a workflow breaks rules 1-4 (empty when it is clean). */
 export function binaryViolations(text) {
   const why = [];
@@ -189,12 +226,18 @@ export function binaryViolations(text) {
       for (const t of steps.filter((s) => PUBLISH_STEP.test(s)))
         if (!keepsSuccessGate(stepKeyValue(t, 'if')))
           why.push(`${name}: a publishing step may only use \`success()\` as its status check`);
+      // Downloaded build artifacts: digest-checked (download-artifact v8+, mismatch = error) and,
+      // for a pattern download, verified complete against the build matrix before signing.
+      for (const d of downloadArtifactViolations(steps, sumAt)) why.push(`${name}: ${d}`);
       if (!grants(perms, 'id-token') || !grants(perms, 'attestations'))
         why.push(`${name}: attestation needs \`id-token: write\` and \`attestations: write\` on this job`);
     }
-    // Release write access belongs to the publishing job, never inherited by build legs.
-    if (!/^ {4}permissions:/m.test(job) && grants(effectivePermissions(preamble, ''), 'contents') && publishesBinaryAssets(text))
-      why.push(`${name}: inherits workflow-level \`contents: write\`; grant it only on the publishing job`);
+    // Release write access belongs to the publishing job: a build leg must not hold it,
+    // whether inherited from the workflow or granted in its own block.
+    if (!publishesBinaryAssets(job) && publishesBinaryAssets(text) && grants(perms, 'contents'))
+      why.push(/^ {4}permissions:/m.test(job)
+        ? `${name}: grants \`contents: write\` but does not publish; grant it only on the publishing job`
+        : `${name}: inherits workflow-level \`contents: write\`; grant it only on the publishing job`);
     if (/\baws s3\b/.test(job)) {
       const creds = /uses:\s*aws-actions\/configure-aws-credentials@[^\n]*\n((?:\s{8,}[^\n]*\n?)*)/.exec(job);
       if (!creds || !/role-to-assume:/.test(creds[1]))
@@ -252,6 +295,8 @@ function npmManifests() {
 
 const NPM_PUBLISH = /\bnpm publish\b|scripts\/bojtos-release\.mjs/;
 /** Explicit npm provenance flags on a command: last one wins, like npm's parser. */
+/** One npm publish invocation: the command up to the next shell separator or line end. */
+const PUBLISH_INVOCATION = /(?:\bnpm publish\b|scripts\/bojtos-release\.mjs)[^\n;|&]*/g;
 const PROVENANCE_FLAG = /--(no-)?provenance(?:=(\S+))?(?=\s|$)/g;
 
 /** The NPM_CONFIG_PROVENANCE value set in an env block, or undefined when unset. */
@@ -262,18 +307,26 @@ export function envProvenance(block) {
   return v === 'true';
 }
 
-/** Is provenance effectively on for a step? A flag on the command overrides the env; the env is step, then job, then workflow (first defined wins). */
+/**
+ * Is provenance effectively on for EVERY npm publish invocation in a step? Each invocation is
+ * judged on its own flags (last wins), falling back to the env: step, then job, then workflow
+ * (first defined wins). A flag on one publish never covers a sibling publish in the same step.
+ */
 export function stepProvenance(step) {
-  let flag;
-  for (const m of step.text.matchAll(PROVENANCE_FLAG)) flag = !m[1] && (m[2] === undefined || m[2].toLowerCase() === 'true');
-  if (flag !== undefined) return flag;
   const stepEnv = /^ {8}env:[^\n]*\n((?: {10,}[^\n]*\n?)*)/m.exec(step.text)?.[0] ?? '';
   const inlineEnv = /^ {6}- env:[^\n]*\n((?: {10,}[^\n]*\n?)*)/m.exec(step.text)?.[0] ?? '';
+  let env = false;
   for (const b of [stepEnv || inlineEnv, step.jobEnv, step.wfEnv]) {
     const v = envProvenance(b);
-    if (v !== undefined) return v;
+    if (v !== undefined) { env = v; break; }
   }
-  return false;
+  const cmds = [...step.text.matchAll(PUBLISH_INVOCATION)].map((m) => m[0]);
+  if (!cmds.length) return env;
+  return cmds.every((cmd) => {
+    let flag;
+    for (const m of cmd.matchAll(PROVENANCE_FLAG)) flag = !m[1] && (m[2] === undefined || m[2].toLowerCase() === 'true');
+    return flag ?? env;
+  });
 }
 
 /** Every step of every job: {job, text, jobEnv, preamble}. */
@@ -471,6 +524,61 @@ test('binaryViolations: build legs must not inherit workflow-level contents: wri
   const bad = GOOD.replace('  contents: read', '  contents: write')
     .replace('jobs:\n', 'jobs:\n  build:\n    steps:\n      - run: make\n');
   assert.match(binaryViolations(bad).join('\n'), /build: inherits workflow-level `contents: write`/);
+});
+
+test('npmPublishViolations: each publish in a step is judged on its own flags', () => {
+  const wf = (run) => ['jobs:', '  publish:', '    steps:', '      - name: Publish', '        run: |',
+    ...run.map((r) => `          ${r}`)].join('\n');
+  assert.equal(npmPublishViolations(wf(['npm publish ./a', 'npm publish ./b --provenance'])).length, 1);
+  assert.equal(npmPublishViolations(wf(['npm publish ./a && npm publish ./b --provenance'])).length, 1);
+  assert.deepEqual(npmPublishViolations(wf(['npm publish ./a --provenance', 'npm publish ./b --provenance'])), []);
+  const envOn = ['env:', "  NPM_CONFIG_PROVENANCE: 'true'", wf(['npm publish ./a', 'npm publish ./b --no-provenance'])].join('\n');
+  assert.equal(npmPublishViolations(envOn).length, 1);
+});
+
+test('binaryViolations: a build job granting itself contents: write is flagged', () => {
+  const bad = GOOD.replace('jobs:\n', 'jobs:\n  build:\n    permissions:\n      contents: write\n    steps:\n      - run: make\n');
+  assert.match(binaryViolations(bad).join('\n'), /build: grants `contents: write` but does not publish/);
+  const allWrite = GOOD.replace('jobs:\n', 'jobs:\n  build:\n    permissions: write-all\n    steps:\n      - run: make\n');
+  assert.match(binaryViolations(allWrite).join('\n'), /build: grants `contents: write` but does not publish/);
+  const readOnly = GOOD.replace('jobs:\n', 'jobs:\n  build:\n    permissions:\n      contents: read\n    steps:\n      - run: make\n');
+  assert.deepEqual(binaryViolations(readOnly), []);
+});
+
+test('binaryViolations: artifact downloads must fail on digest mismatch and be verified complete', () => {
+  const sums = '      - run: (cd dist && sha256sum -- * > SHA256SUMS)\n';
+  const dl = (ref, extra = []) => ['      - uses: actions/download-artifact@' + ref, '        with:', '          path: dist',
+    '          pattern: x-*', ...extra].join('\n') + '\n';
+  const verify = '      - run: scripts/verify-release-artifacts.sh dist\n';
+  const v8 = '9000827ccba6bdab643e8b6fd33ac0654aef8333';
+  assert.deepEqual(binaryViolations(GOOD.replace(sums, dl(v8) + verify + sums)), []);
+  assert.deepEqual(binaryViolations(GOOD.replace(sums, dl('v8', ['          digest-mismatch: error']) + verify + sums)), []);
+  assert.match(binaryViolations(GOOD.replace(sums, dl('37930b1c2abaa49bbe596cd826c3c89aef350131') + verify + sums)).join('\n'), /does not fail on a digest mismatch/);
+  assert.match(binaryViolations(GOOD.replace(sums, dl('v7') + verify + sums)).join('\n'), /does not fail on a digest mismatch/);
+  for (const mode of ['warn', "'ignore'", 'info'])
+    assert.match(binaryViolations(GOOD.replace(sums, dl(v8, [`          digest-mismatch: ${mode}`]) + verify + sums)).join('\n'), /digest-mismatch: error/, mode);
+  assert.match(binaryViolations(GOOD.replace(sums, dl(v8) + sums)).join('\n'), /verified complete/);
+  assert.match(binaryViolations(GOOD.replace(sums, dl(v8) + sums + verify)).join('\n'), /verified complete/);
+});
+
+test('verify-release-artifacts: the downloaded set must equal the run\'s Build legs', () => {
+  const run = (jobs, files) => {
+    const tmp = mkdtempSync(join(tmpdir(), 'vra-'));
+    const bin = join(tmp, 'bin'), dist = join(tmp, 'dist');
+    mkdirSync(bin); mkdirSync(dist);
+    writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash\nprintf '%s\\n' ${jobs.map((j) => JSON.stringify(j)).join(' ')} | sed -n 's/^Build //p'\n`, { mode: 0o755 });
+    for (const f of files) writeFileSync(join(dist, f), f);
+    const r = spawnSync('bash', [join(dirname(fileURLToPath(import.meta.url)), 'verify-release-artifacts.sh'), dist],
+      { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '1' }, encoding: 'utf8' });
+    rmSync(tmp, { recursive: true, force: true });
+    return r.status;
+  };
+  const jobs = ['Generate', 'Build a', 'Build b.exe', 'Attach'];
+  assert.equal(run(jobs, ['a', 'b.exe']), 0);
+  assert.equal(run(jobs, ['a', 'b.exe', 'SHA256SUMS']), 0);
+  assert.equal(run(jobs, ['a']), 1, 'a missing platform fails');
+  assert.equal(run(jobs, ['a', 'b.exe', 'c']), 1, 'an unexpected file fails');
+  assert.equal(run(['Attach'], []), 1, 'no build legs fails closed');
 });
 
 test('binaryViolations: attestation after the upload is flagged', () => {

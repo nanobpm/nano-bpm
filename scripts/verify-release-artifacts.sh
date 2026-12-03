@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Fail unless <dir> holds exactly one file per build-matrix leg (#2288).
+#
+# A pattern download (actions/download-artifact `pattern:`) succeeds with only
+# the artifacts still available, so an expired or deleted artifact would let a
+# release ship without that platform. The expected set is DERIVED from the run
+# itself, not restated: every build leg is named `Build <asset>` (the workflow's
+# `name: Build ${{ matrix.asset }}`), so the run's `Build ` jobs are the matrix.
+#
+# Usage: verify-release-artifacts.sh <dir>
+# Env:   GH_TOKEN (actions: read), GITHUB_REPOSITORY, GITHUB_RUN_ID
+set -euo pipefail
+
+dir="${1:?usage: verify-release-artifacts.sh <dir>}"
+: "${GITHUB_REPOSITORY:?}" "${GITHUB_RUN_ID:?}"
+
+expected="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=all&per_page=100" \
+  --jq '.jobs[].name | select(startswith("Build ")) | sub("^Build "; "")' | LC_ALL=C sort -u)"
+if [ -z "$expected" ]; then
+  echo "::error::no 'Build <asset>' jobs found in run $GITHUB_RUN_ID; cannot verify the artifact set" >&2
+  exit 1
+fi
+actual="$(cd "$dir" && ls -A | grep -vx 'SHA256SUMS' | LC_ALL=C sort || true)"
+
+if [ "$expected" != "$actual" ]; then
+  echo "::error::downloaded artifacts do not match the build matrix" >&2
+  diff <(printf '%s\n' "$expected") <(printf '%s\n' "$actual") >&2 || true
+  exit 1
+fi
+echo "verified $(printf '%s\n' "$expected" | wc -l | tr -d ' ') artifacts against the build matrix"

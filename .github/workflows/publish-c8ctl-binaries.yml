@@ -532,6 +532,7 @@ jobs:
     permissions:
       contents: read
       id-token: write      # OIDC: Sigstore signing of the build provenance
+      actions: read        # list this run's build legs (verify-release-artifacts.sh)
       attestations: write  # store the build-provenance attestation (this repo)
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -541,12 +542,22 @@ jobs:
         with:
           tag-pattern: '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
+      # v8 fails the download on an artifact digest mismatch (v7 only warned),
+      # so a bytes-changed artifact never reaches the signing step (#2288).
       - name: Download built binaries
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           pattern: nanobpm-gateway-rest-server-*
           merge-multiple: true
+          digest-mismatch: error
+
+      # A pattern download succeeds with whatever artifacts remain; fail unless
+      # every build-matrix leg's binary is present (#2288).
+      - name: Verify every platform was downloaded
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: scripts/verify-release-artifacts.sh dist
 
       # SHA256SUMS ships with every release (#2288) so the plugin's release can
       # detect a replaced binary: `sha256sum --check --strict SHA256SUMS`.
