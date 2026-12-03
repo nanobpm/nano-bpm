@@ -98,8 +98,8 @@ const DECISION_VERSIONS_SCHEMA_VERSION: i64 = 29;
 /// The schema version that added `deleted_resources`, the read model's
 /// persisted deletion tombstones (#2278). A store migrated across it has
 /// already projected its deletions without tombstones, so the migration flags
-/// the additive engine-snapshot backfill ([`DEFINITION_VERSIONS_BACKFILL_KEY`],
-/// which also copies the engine's `deleted_resources`).
+/// a post-catch-up reconciliation from the engine snapshot
+/// ([`DELETION_RECONCILE_KEY`]).
 const DELETION_TOMBSTONES_SCHEMA_VERSION: i64 = 30;
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
@@ -108,6 +108,16 @@ const DELETION_TOMBSTONES_SCHEMA_VERSION: i64 = 30;
 /// [`ReadStore::backfill_retained_definition_versions`]). The backfill clears
 /// it; so does a reset's schema rebuild (a reseed projects every version).
 const DEFINITION_VERSIONS_BACKFILL_KEY: &str = "definition_versions_backfill_pending";
+/// `meta` key flagging that this store, migrated across
+/// [`DELETION_TOMBSTONES_SCHEMA_VERSION`], must reconcile the engine's
+/// deletions (remove resurrected rows, record tombstones) once its journal
+/// catch-up has finished (#2278). It is deliberately separate from
+/// [`DEFINITION_VERSIONS_BACKFILL_KEY`]: that backfill runs BEFORE the pending
+/// journal suffix replays, but the engine `state` already reflects that
+/// suffix, so applying its deletions early could remove a row a replayed
+/// event still needs (e.g. a `ProcessInstanceMigrated` target deleted later
+/// in the suffix). See [`ReadStore::reconcile_engine_deletions`].
+const DELETION_RECONCILE_KEY: &str = "deletion_reconcile_pending";
 /// `meta` key flagging that `message_start_subscriptions` awaits an
 /// engine-state backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
@@ -3159,12 +3169,19 @@ impl ReadStore {
         }
         // The backfill restores only the latest version of each id; every
         // older version the engine still retains is added from the engine
-        // snapshot at boot (#1954), without resetting any other table. The same
-        // backfill copies the engine's deletion tombstones (#2278).
-        if stored_version.is_none_or(|v| v < DELETION_TOMBSTONES_SCHEMA_VERSION) {
+        // snapshot at boot (#1954), without resetting any other table.
+        if stored_version.is_none_or(|v| v < DECISION_VERSIONS_SCHEMA_VERSION) {
             conn.execute(
                 "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
                 params![DEFINITION_VERSIONS_BACKFILL_KEY],
+            )?;
+        }
+        // A pre-tombstone store reconciles the engine's deletions after its
+        // journal catch-up (#2278, see [`DELETION_RECONCILE_KEY`]).
+        if stored_version.is_none_or(|v| v < DELETION_TOMBSTONES_SCHEMA_VERSION) {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+                params![DELETION_RECONCILE_KEY],
             )?;
         }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
@@ -3634,17 +3651,49 @@ impl ReadStore {
                 ],
             )?;
         }
-        // #2278: a pre-tombstone store may already have re-projected a stale
-        // deploy record after its deletion. The engine's final state is
-        // authoritative, so apply each engine deletion (idempotent: a row the
-        // store never held deletes nothing) before recording its tombstone.
+        tx.execute(
+            "DELETE FROM meta WHERE k = ?1",
+            params![DEFINITION_VERSIONS_BACKFILL_KEY],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Reconciles the engine's resource deletions into a store migrated
+    /// across [`DELETION_TOMBSTONES_SCHEMA_VERSION`] (#2278), then clears the
+    /// pending flag. Call it AFTER the journal catch-up has replayed every
+    /// event `state` reflects: a pre-tombstone store may have re-projected a
+    /// stale deploy record after its deletion, and only the engine's final
+    /// state is authoritative about that — but applying it before the replay
+    /// would remove rows the replayed suffix still reads (a migration target
+    /// deleted later in the suffix). Each deletion is idempotent (a row the
+    /// store never held deletes nothing). No-op returning `false` when no
+    /// reconciliation is pending.
+    pub fn reconcile_engine_deletions(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<bool> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let pending = tx
+            .query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![DELETION_RECONCILE_KEY],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
+        if !pending {
+            return Ok(false);
+        }
         for (key, kind) in &state.deleted_resources {
             project_resource_deleted(&tx, *key, *kind)?;
         }
         insert_deletion_tombstones(&tx, state)?;
         tx.execute(
             "DELETE FROM meta WHERE k = ?1",
-            params![DEFINITION_VERSIONS_BACKFILL_KEY],
+            params![DELETION_RECONCILE_KEY],
         )?;
         tx.commit()?;
         Ok(true)
@@ -11140,8 +11189,13 @@ mod definition_xml_tests {
         assert!(store.process_definition_by_key(42).is_some());
         let mut state = nanobpmn_engine_core::State::default();
         state.deleted_resources.insert(42, K::Process);
-        assert!(store.backfill_retained_definition_versions(&state).unwrap());
+        // The pre-replay backfill must NOT remove it: the pending journal
+        // suffix may still read the row (e.g. a migration target).
+        store.backfill_retained_definition_versions(&state).unwrap();
+        assert!(store.process_definition_by_key(42).is_some());
+        assert!(store.reconcile_engine_deletions(&state).unwrap());
         assert!(store.process_definition_by_key(42).is_none());
+        assert!(!store.reconcile_engine_deletions(&state).unwrap());
         store.export(&[&process]).unwrap();
         assert!(store.process_definition_by_key(42).is_none());
     }
