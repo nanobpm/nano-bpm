@@ -32,6 +32,7 @@ fn order_v2() -> ProcessDefinition {
 fn install(engine: &mut Engine, events: &[Event]) -> Vec<Event> {
     engine
         .apply_command(Command::InstallDeployment {
+            stage: Default::default(),
             events: events.to_vec(),
         })
         .expect("an install is never rejected")
@@ -197,4 +198,153 @@ fn an_empty_or_foreign_install_is_accepted_and_emits_nothing() {
         instance_key: crate::compose_key(0, 7),
     }];
     assert!(install(&mut p1, &foreign).is_empty());
+}
+
+// ---- Staged publication of an over-limit install unit (#2387) -------------
+
+fn staged(engine: &mut Engine, events: &[Event], stage: crate::InstallStage) -> Vec<Event> {
+    engine
+        .apply_command(Command::InstallDeployment {
+            events: events.to_vec(),
+            stage,
+        })
+        .expect("an install is never rejected")
+}
+
+fn caller() -> ProcessDefinition {
+    ProcessBuilder::new("caller")
+        .start_event("start")
+        .call_activity("call", "callee")
+        .end_event("end")
+        .connect("start", "call")
+        .connect("call", "end")
+        .build()
+        .unwrap()
+}
+
+fn callee() -> ProcessDefinition {
+    ProcessBuilder::new("callee")
+        .start_event("s")
+        .end_event("e")
+        .connect("s", "e")
+        .build()
+        .unwrap()
+}
+
+/// The interleaved unit of the #2364 review, cut between the caller and its
+/// callee: the caller (deployed FIRST, so its key — and its seed position —
+/// precedes the callee's) lands in batch 1, the callee in batch 2.
+fn caller_then_callee() -> (Vec<Event>, Vec<Event>) {
+    let mut p0 = Engine::new();
+    let first: Vec<Event> = p0
+        .apply_command(Command::DeployProcess(caller()))
+        .unwrap()
+        .into_iter()
+        .filter(Event::is_deployment)
+        .collect();
+    let second: Vec<Event> = p0
+        .apply_command(Command::DeployProcess(callee()))
+        .unwrap()
+        .into_iter()
+        .filter(Event::is_deployment)
+        .collect();
+    (first, second)
+}
+
+/// Regression (#2387): a create landing BETWEEN two batches of a staged unit
+/// sees none of it, and after the commit batch the caller resolves its callee.
+/// Published batch by batch (the pre-#2387 cut), the same create would start
+/// the caller and fail its call activity on the not-yet-installed callee.
+#[test]
+fn a_create_between_staged_batches_never_observes_a_partial_unit() {
+    let (batch1, batch2) = caller_then_callee();
+
+    // The hazard being removed: published per batch, the caller is creatable
+    // while its callee is absent.
+    let mut unstaged = Engine::with_partition(1);
+    install(&mut unstaged, &batch1);
+    let early = unstaged.apply_command(Command::create_instance("caller"));
+    let clean = early.as_ref().is_ok_and(|events| {
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::IncidentRaised { .. }))
+    });
+    assert!(
+        !clean,
+        "pre-#2387 cut: the caller fails on its missing callee: {early:?}"
+    );
+
+    // Staged: the first batch is journaled but invisible.
+    let mut p1 = Engine::with_partition(1);
+    let begun = staged(&mut p1, &batch1, crate::InstallStage::Begin);
+    assert!(matches!(begun.as_slice(), [Event::DeploymentInstallStaged { .. }]));
+    assert!(
+        p1.apply_command(Command::create_instance("caller")).is_err(),
+        "a create between batches must not see the staged caller"
+    );
+    assert!(p1.state().process_versions.is_empty());
+
+    // The commit batch publishes the whole unit, in seed order.
+    let committed = staged(&mut p1, &batch2, crate::InstallStage::Commit);
+    let mut expected = vec![Event::DeploymentInstallStagingCleared {}];
+    expected.extend(batch1.iter().cloned());
+    expected.extend(batch2.iter().cloned());
+    assert_eq!(committed, expected);
+    assert!(p1.state().staged_deployment_install.is_empty());
+    let created = p1.apply_command(Command::create_instance("caller")).unwrap();
+    assert!(
+        !created
+            .iter()
+            .any(|e| matches!(e, Event::IncidentRaised { .. })),
+        "after the commit the caller resolves its callee: {created:?}"
+    );
+}
+
+/// A unit whose proposer stopped mid-way leaves staged records behind; the
+/// next unit's `Begin` discards them, so they are never published as a
+/// partial unit, and a plain `Publish` never touches the buffer.
+#[test]
+fn begin_discards_a_stale_partial_unit_and_publish_leaves_the_buffer_alone() {
+    let (batch1, batch2) = caller_then_callee();
+    let mut p1 = Engine::with_partition(1);
+    staged(&mut p1, &batch1, crate::InstallStage::Begin);
+    // An unrelated single-batch install neither publishes nor clears it.
+    let plain = install(&mut p1, &batch2);
+    assert!(!plain
+        .iter()
+        .any(|e| matches!(e, Event::DeploymentInstallStagingCleared {})));
+    assert_eq!(p1.state().staged_deployment_install, batch1);
+    // A new unit begins: the stale caller is discarded, never published.
+    let begun = staged(&mut p1, &batch2, crate::InstallStage::Begin);
+    assert!(matches!(
+        begun.as_slice(),
+        [
+            Event::DeploymentInstallStagingCleared {},
+            Event::DeploymentInstallStaged { .. }
+        ]
+    ));
+    assert_eq!(p1.state().staged_deployment_install, batch2);
+    assert!(p1.apply_command(Command::create_instance("caller")).is_err());
+}
+
+/// The staging buffer is log-derived: replaying the journal rebuilds it, so
+/// every replica (and a replay-migrated node) publishes the same unit.
+#[test]
+fn the_staging_buffer_is_rebuilt_by_replay() {
+    let (batch1, batch2) = caller_then_callee();
+    let mut p1 = Engine::with_partition(1);
+    let mut journal = staged(&mut p1, &batch1, crate::InstallStage::Begin);
+    journal.extend(staged(&mut p1, &[], crate::InstallStage::Continue));
+    let replayed = Engine::replay_partition(1, journal.clone());
+    assert_eq!(
+        replayed.state().staged_deployment_install,
+        p1.state().staged_deployment_install
+    );
+    journal.extend(staged(&mut p1, &batch2, crate::InstallStage::Commit));
+    let replayed = Engine::replay_partition(1, journal);
+    assert!(replayed.state().staged_deployment_install.is_empty());
+    assert_eq!(
+        replayed.state().process_versions.len(),
+        p1.state().process_versions.len()
+    );
 }

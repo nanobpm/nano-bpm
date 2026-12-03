@@ -874,7 +874,17 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // definition suspension records) as an idempotent, never-rejected install.
     let late_install = g.engine.state().definition_suspension_seed();
     g.push(Command::InstallDeployment {
+        events: late_install.clone(),
+        stage: nanobpmn_engine_core::InstallStage::Publish,
+    });
+    // #2387: an over-limit unit stages its batches and publishes on commit.
+    g.push(Command::InstallDeployment {
         events: late_install,
+        stage: nanobpmn_engine_core::InstallStage::Begin,
+    });
+    g.push(Command::InstallDeployment {
+        events: Vec::new(),
+        stage: nanobpmn_engine_core::InstallStage::Commit,
     });
     let to_cancel = g.push(create(
         "messaging",

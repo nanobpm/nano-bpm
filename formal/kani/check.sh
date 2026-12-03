@@ -46,6 +46,7 @@ ALL_HARNESSES=(
   definition_suspension_step_total_and_exact
   definition_suspension_revision_monotonic
   definition_suspension_seed_never_drops_state
+  install_stage_step_total_and_exact
   inclusive_join_ready_iff_no_active_path
   gateway_route_exclusive_total_and_sound
   gateway_route_inclusive_total_and_sound

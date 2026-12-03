@@ -7,7 +7,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
-    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
+    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated, install_stage,
     limit_error_message, message_start_lock, migration, opens_start_chain, publication_decision,
     start_message_guard, step_guard, Drive, Engine, EngineError, Paused, RunToCompletion, Step,
     StepDriver,
@@ -3787,12 +3787,36 @@ impl Engine {
                 }
             }
 
-            Command::InstallDeployment { events } => {
+            Command::InstallDeployment { events, stage } => {
                 // Every carried deployment record, unconditionally (#2284): the
-                // emitted events depend on the command alone, so every replica
-                // journals the same records whatever it already holds.
-                for event in events {
-                    if event.is_deployment() {
+                // emitted events depend on the command and the log-derived
+                // staging buffer alone, so every replica journals the same
+                // records whatever definitions it already holds.
+                let carried: Vec<Event> =
+                    events.into_iter().filter(Event::is_deployment).collect();
+                // Gather (the staging buffer), then decide: the pure kernel.
+                let step = install_stage::install_step(
+                    stage,
+                    !self.state.staged_deployment_install.is_empty(),
+                );
+                if step.discard_staged {
+                    self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
+                }
+                if step.stage_carried {
+                    // A staged unit publishes only on its commit batch (#2387),
+                    // so a create between batches never sees part of it.
+                    if !carried.is_empty() {
+                        self.emit(&mut log, Event::DeploymentInstallStaged { records: carried });
+                    }
+                } else {
+                    if step.publish_staged {
+                        let staged = self.state.staged_deployment_install.clone();
+                        self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
+                        for event in staged {
+                            self.emit(&mut log, event);
+                        }
+                    }
+                    for event in carried {
                         self.emit(&mut log, event);
                     }
                 }

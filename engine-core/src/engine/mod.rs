@@ -30,6 +30,7 @@ mod compensation_escalation;
 pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;
+pub mod install_stage;
 mod deploy;
 mod event_gateway_trigger;
 mod event_subprocess;

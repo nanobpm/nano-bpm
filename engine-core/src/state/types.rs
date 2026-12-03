@@ -2958,6 +2958,18 @@ pub struct State {
     /// (#2186).
     #[cfg_attr(feature = "serde", serde(default))]
     pub process_definition_suspension_revisions: BTreeMap<Key, u64>,
+    /// Deployment records staged by an install unit too large for one
+    /// replicated command (#2387), in seed order: invisible to definition
+    /// resolution until the unit's `Commit` batch publishes them. Maintained
+    /// by `DeploymentInstallStaged` / `DeploymentInstallStagingCleared`.
+    /// `serde(default)` so older snapshots deserialize with nothing staged;
+    /// omitted when empty so a snapshot without a unit in flight keeps its
+    /// pre-#2387 encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub staged_deployment_install: Vec<crate::event::Event>,
     pub instances: BTreeMap<Key, ProcessInstance>,
     pub jobs: BTreeMap<Key, Job>,
     /// The **settlement ledger** (#1181): for each *leased* job, every recorded

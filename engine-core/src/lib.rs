@@ -139,6 +139,7 @@ pub use engine::{BreakCondition, DebugSession};
 pub use engine::{ColdTopology, NoColdTopology};
 #[cfg(feature = "serde")]
 pub use event::decode_event_json;
+pub use engine::install_stage::InstallStage;
 pub use event::Event;
 pub use event::EventDecodeError;
 pub use event::Record;

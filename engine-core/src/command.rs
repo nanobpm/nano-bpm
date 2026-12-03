@@ -800,7 +800,23 @@ pub enum Command {
     /// its revision). A late, OLDER deployment therefore installs in log order
     /// without regressing a newer one. Never rejected, so it can never wedge
     /// replay.
-    InstallDeployment { events: Vec<crate::event::Event> },
+    ///
+    /// `stage` (#2387) lets an install unit too large for one command publish
+    /// atomically: `Begin`/`Continue` batches stage their records (journaled
+    /// as [`crate::Event::DeploymentInstallStaged`], invisible to
+    /// resolution) and the `Commit` batch publishes every staged record and
+    /// its own in order. The staging buffer is itself log-derived state, so
+    /// the outcome is still identical on every replica at every index.
+    /// Additive: absent decodes as [`crate::InstallStage::Publish`] (the
+    /// pre-#2387 behaviour) and is omitted when `Publish`.
+    InstallDeployment {
+        events: Vec<crate::event::Event>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::InstallStage::is_publish")
+        )]
+        stage: crate::InstallStage,
+    },
     /// Migrate a running process instance to a target process definition
     /// (Zeebe process-instance migration). Each active element instance whose
     /// element id appears as a `source_element_id` in `mapping_instructions` is
@@ -1562,7 +1578,15 @@ impl Command {
                 h.key(*process_definition_key);
                 h.str(if *suspended { "1" } else { "0" });
             }
-            Command::InstallDeployment { events } => {
+            Command::InstallDeployment { events, stage } => {
+                // #2387: only hashed when staged, so a pre-#2387 command
+                // keeps its identity.
+                match stage {
+                    crate::InstallStage::Publish => {}
+                    crate::InstallStage::Begin => h.str("stage:begin"),
+                    crate::InstallStage::Continue => h.str("stage:continue"),
+                    crate::InstallStage::Commit => h.str("stage:commit"),
+                }
                 for event in events {
                     h.key(event.max_key());
                 }
@@ -1806,7 +1830,7 @@ impl Command {
             }
             // A deployment install carries whole definitions (#2284): count
             // their verbatim sources so the batcher's byte budget sees them.
-            Command::InstallDeployment { events } => events
+            Command::InstallDeployment { events, .. } => events
                 .iter()
                 .map(|event| match event {
                     crate::event::Event::ProcessDeployed { process, .. } => {

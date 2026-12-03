@@ -1354,6 +1354,21 @@ pub enum Event {
         revision: u64,
     },
 
+    /// Deployment records of an install unit too large for one replicated
+    /// command, STAGED on this partition (#2387,
+    /// [`crate::Command::InstallDeployment`] with a `Begin`/`Continue`
+    /// stage): appended to the staging buffer, invisible to definition
+    /// resolution until the unit's `Commit` batch publishes them, so a
+    /// create landing between two batches never sees a partial unit.
+    /// Additive, replay-safe new variant.
+    DeploymentInstallStaged { records: Vec<Event> },
+
+    /// The install staging buffer was emptied (#2387): by a `Begin` batch
+    /// discarding a stale partial unit, or by a `Commit` batch immediately
+    /// before it publishes the staged records. Additive, replay-safe new
+    /// variant.
+    DeploymentInstallStagingCleared {},
+
     /// A business id was assigned to a root process instance as part of a job
     /// completion (Camunda 8.10 `JobCompletionRequest.businessId`). Emitted at
     /// most once per instance, immediately before the completing
@@ -2824,6 +2839,8 @@ impl Event {
             | Event::ClusterVariableDeleted { .. }
             | Event::StartInstanceDispatched { .. }
             | Event::ProcessDefinitionSuspensionChanged { .. }
+            | Event::DeploymentInstallStaged { .. }
+            | Event::DeploymentInstallStagingCleared {}
             | Event::MessageStartLockAcquired { .. }
             | Event::MessageStartDeferred { .. }
             | Event::MessageStartDeferredRemoved { .. }
@@ -3118,6 +3135,13 @@ impl Event {
                 process_definition_key,
                 ..
             } => m = m.max(*process_definition_key),
+            // Staged install records (#2387) carry the keys of the records
+            // they stage, exactly as the published records will.
+            Event::DeploymentInstallStaged { records } => {
+                for record in records {
+                    m = m.max(record.max_key());
+                }
+            }
             Event::DecisionRequirementsDeployed {
                 deployment_key,
                 decision_requirements_key,
