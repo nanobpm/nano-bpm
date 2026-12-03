@@ -403,7 +403,7 @@ fn sender_leader_loss_between_dispatch_and_ack_neither_loses_nor_duplicates() {
         drop(old_leader);
 
         // The new leader holds only the committed log.
-        let mut new_leader = Engine::replay(log);
+        let mut new_leader = Engine::replay_partition(0, log);
         new_leader.set_num_partitions(2);
         let pending = new_leader.pending_start_dispatches();
         assert_eq!(pending, vec![dispatch.clone()], "the start is not lost");
@@ -437,7 +437,7 @@ fn redelivery_after_target_already_applied_and_failed_over_is_not_duplicated() {
     assert_eq!(instances(&target), 1);
     drop(target);
 
-    let mut new_target = Engine::replay(target_log);
+    let mut new_target = Engine::replay_partition(1, target_log);
     new_target.set_num_partitions(2);
     assert_eq!(instances(&new_target), 1);
     // The receipt was lost: the sender still re-drives.
