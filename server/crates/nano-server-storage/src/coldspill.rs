@@ -461,6 +461,17 @@ impl ColdIndex {
             .copied()
     }
 
+    /// The definition facets `DeleteResource`'s live-instance gate reads for
+    /// the cold instance `key` (#2380): its pinned definition key and, for a
+    /// legacy (unpinned) instance, its process id. Captured before a lost
+    /// row's routing entry is dropped so the deletion gate can still see it
+    /// until the loss is resolved through replication.
+    pub fn deletion_facets(&self, key: Key) -> Option<(Key, Option<String>)> {
+        self.instances
+            .get(&key)
+            .map(|facets| (facets.definition, facets.legacy_process.clone()))
+    }
+
     /// Whether any cold instance has a calling parent — i.e. whether a
     /// cascade could reach a cold call-activity child at all (#2104).
     pub(crate) fn has_cold_children(&self) -> bool {
