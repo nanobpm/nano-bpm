@@ -1,8 +1,8 @@
 //! Drift guard (issue #2302): `nano_server_net::secret_eq` is the only
-//! shared-secret comparison in the gateway (cluster secret, remote bearer, console triggers, exporter
-//! `/ingest`). Hand-rolled hand-rolled copies once
-//! existed, each returning early on a length mismatch; a fix to one never
-//! reached the others. This fails if a local copy reappears.
+//! shared-secret comparison in the gateway (cluster secret, remote bearer,
+//! console triggers, exporter `/ingest`). Hand-rolled copies once existed,
+//! each returning early on a length mismatch; a fix to one never reached the
+//! others. This fails if a local copy reappears.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
