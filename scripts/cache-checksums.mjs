@@ -119,8 +119,10 @@ export function walk(root) {
  * every intermediate link, e.g. `alias -> .` then `x -> alias/../payload`)
  * stays inside the root and lands on a regular file or directory of the
  * walked tree -- so whatever a consumer opens through it was itself verified.
+ * With `excludes` (verify-tree), the resolution must also not land on, under,
+ * or (for a directory) above an excluded, never-hashed path.
  */
-function linkProblem(root, { rel, target }) {
+function linkProblem(root, { rel, target }, excludes = []) {
   if (isAbsolute(target)) return `${rel}: symlink to an absolute path (${target})`;
   const lexical = normalize(join(dirname(rel), target));
   if (lexical === '..' || lexical.startsWith(`..${sep}`) || lexical.startsWith('../')) {
@@ -138,6 +140,19 @@ function linkProblem(root, { rel, target }) {
   }
   const st = statSync(real);
   if (!st.isFile() && !st.isDirectory()) return `${rel}: symlink to a special file (${target})`;
+  if (excludes.length) {
+    const realRel = back.split(sep).join('/');
+    const parts = realRel === '' ? [] : realRel.split('/');
+    const onOrUnder = parts.some((_, i) => excludes.some((e) => matches(e, parts.slice(0, i + 1).join('/'))));
+    // A directory link exposes everything beneath it, so it must not contain an excluded path.
+    const above =
+      st.isDirectory() &&
+      excludes.some((e) => {
+        const es = e.split('/');
+        return es.length > parts.length && (parts.length === 0 || matches(es.slice(0, parts.length).join('/'), realRel));
+      });
+    if (onOrUnder || above) return `${rel}: symlink resolves onto an excluded, unverified path (${target})`;
+  }
   return null;
 }
 
@@ -187,7 +202,7 @@ export function treeDigest(root, excludes = []) {
   const other = w.other;
   const bad = [...other.map((rel) => `${rel}: not a regular file, directory or symlink`)];
   for (const l of links) {
-    const p = linkProblem(root, l);
+    const p = linkProblem(root, l, excludes);
     if (p) bad.push(p);
   }
   if (bad.length) throw new Error(bad.join('\n'));

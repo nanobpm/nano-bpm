@@ -220,6 +220,31 @@ test('verify-tree: pinned digest, exclusions, tampering fails', () => {
   assert.equal(verifyTree(d, [pins[0]]).length, 1, 'needs exactly one tree pin');
 });
 
+test('verify-tree: a pinned symlink may not resolve onto an excluded, unhashed path', () => {
+  const pinsFor = (d, ex) => [{ exclude: ex }, { sha: 'x', pattern: 'tree' }];
+  const onto = scratch();
+  put(onto, 'excluded/x', 'tool');
+  mkdirSync(join(onto, 'bin'));
+  symlinkSync('../excluded/x', join(onto, 'bin/tool'));
+  assert.match(verifyTree(onto, pinsFor(onto, 'excluded/x'))[0], /excluded/, 'link onto an excluded file');
+  const under = scratch();
+  put(under, 'excluded/x', 'tool');
+  mkdirSync(join(under, 'bin'));
+  symlinkSync('../excluded/x', join(under, 'bin/tool'));
+  assert.match(verifyTree(under, pinsFor(under, 'excluded'))[0], /excluded/, 'link under an excluded dir');
+  const above = scratch();
+  put(above, 'sub/DONE', 'x');
+  put(above, 'sub/a', 'a');
+  symlinkSync('sub', join(above, 'alias'));
+  assert.match(verifyTree(above, pinsFor(above, 'sub/DONE'))[0], /excluded/, 'dir link containing an excluded file');
+  const fine = scratch();
+  put(fine, 'sub/a', 'a');
+  put(fine, 'DONE', 'x');
+  symlinkSync('sub/a', join(fine, 'b'));
+  const digest = treeDigest(fine, ['DONE']).digest;
+  assert.deepEqual(verifyTree(fine, [{ exclude: 'DONE' }, { sha: digest, pattern: 'tree' }]), [], 'unrelated exclude');
+});
+
 test('CLI fails closed on a missing pin file and on a mismatch', () => {
   const d = scratch();
   put(d, 'tool', 'x');
