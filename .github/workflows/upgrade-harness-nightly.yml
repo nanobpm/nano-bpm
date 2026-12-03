@@ -49,29 +49,31 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0 # the old release is resolved and built from its tag
       - name: Build tools
         uses: ./.github/actions/build-tools
         with:
           mold: 'true'
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: REST codegen (Java + uv, also used for the old tag's build)
         uses: ./.github/actions/rest-codegen
       - name: Resolve the old release tag
         id: old
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
-          tag='${{ github.event.inputs.tag }}'
+          tag="$INPUT_TAG"
           [ -n "$tag" ] || tag=$(scripts/upgrade-harness.sh old-ref)
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Cache the old release binary
         # Empty tag: no release lacking the feature can roll to HEAD across the
         # upgrade-boundaries.json ledger (#2132); the run step then skips.
         if: steps.old.outputs.tag != ''
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/upgrade/bin
           key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}
@@ -85,10 +87,11 @@ jobs:
       - name: Run the upgrade scenarios
         env:
           NANO_UPGRADE_SCRATCH: ${{ runner.temp }}/upgrade/runs
-        run: scripts/upgrade-harness.sh run "$RUNNER_TEMP/upgrade" "${{ steps.old.outputs.tag }}"
+          OLD_TAG: ${{ steps.old.outputs.tag }}
+        run: scripts/upgrade-harness.sh run "$RUNNER_TEMP/upgrade" "$OLD_TAG"
       - name: Upload node logs on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: upgrade-harness-logs
           path: ${{ runner.temp }}/upgrade/runs/**/*.log

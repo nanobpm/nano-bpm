@@ -43,16 +43,47 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # PR validation path: read-only token, small budget, no recording and no
+  # issue filing. Kept separate from `fuzz` so a pull_request run never holds
+  # the write-scoped token (#2286).
+  fuzz-pr:
+    name: parity (differential fuzz, PR smoke)
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Build engine-wasm/pkg (the nano backend's read-model wasm)
+        uses: ./.github/actions/engine-wasm-pkg
+      - name: Start Camunda 8 (version derived from the Zeebe pin)
+        run: formal/parity/runtime/start-camunda.sh "" 8080
+      - name: Differential fuzz (small budget)
+        env:
+          CAMUNDA_REST_ADDRESS: http://localhost:8080
+          SEED: ${{ github.run_number }}
+        run: node formal/corpus/fuzz.mjs --seed "$SEED" --backend both --require-camunda --cases 25
+      - name: Camunda logs
+        if: failure()
+        run: docker logs parity-camunda 2>&1 | tail -300
+
   fuzz:
     name: parity (differential fuzz, nano + live Camunda 8)
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     permissions:
       contents: write
       issues: write
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Build engine-wasm/pkg (the nano backend's read-model wasm)
@@ -67,26 +98,20 @@ jobs:
           SEED: ${{ github.event.inputs.seed || github.run_number }}
           CASES: ${{ github.event.inputs.cases || '400' }}
           MAX_GATEWAYS: ${{ github.event.inputs.max_gateways || '6' }}
-          IS_PR: ${{ github.event_name == 'pull_request' }}
         run: |
           echo "seed=$SEED" >> "$GITHUB_OUTPUT"
-          args=(--seed "$SEED" --backend both --require-camunda)
-          if [[ "$IS_PR" == true ]]; then
-            args+=(--cases 25)
-          else
-            args+=(--cases "$CASES" --max-gateways "$MAX_GATEWAYS" --record --file-issues)
-          fi
-          node formal/corpus/fuzz.mjs "${args[@]}"
+          node formal/corpus/fuzz.mjs --seed "$SEED" --backend both --require-camunda \
+            --cases "$CASES" --max-gateways "$MAX_GATEWAYS" --record --file-issues
       # GITHUB_TOKEN may not create PRs (#1907): use the GitHub App token.
       - name: Mint the release-automation GitHub App token
         id: app-token
-        if: failure() && github.event_name != 'pull_request'
-        uses: actions/create-github-app-token@v3
+        if: failure()
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
       - name: Commit the minimal reproducers (PR)
-        if: failure() && github.event_name != 'pull_request'
+        if: failure()
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           SEED: ${{ steps.fuzz.outputs.seed }}
@@ -110,7 +135,7 @@ jobs:
             --body "Recorded by the nightly differential fuzz (run ${{ github.run_id }}, seed $SEED). Each case links its filed parity issue. Part of #1240."
       - name: Upload the fuzz corpus
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-corpus
           path: formal/corpus/fuzz-corpus.json

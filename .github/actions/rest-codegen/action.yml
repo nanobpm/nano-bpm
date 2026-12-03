@@ -6,16 +6,31 @@ description: >-
   shared nanobpmn-search crate (#1883), so every job that compiles engine-wasm
   with `read-model` (the pkg build, the read-model type-check/tests, clippy)
   runs this first.
+inputs:
+  cache-scope:
+    description: >-
+      Cache policy (#2286). 'ci' (default) restores and saves the shared CI
+      caches. Any other value (release and publish workflows pass 'release')
+      disables every cache restore, so the job starts cold: actions/cache
+      extracts with `tar -P`, so a poisoned entry could overwrite files outside
+      its path (including any verifier), and no post-restore check is safe.
+    default: 'ci'
 runs:
   using: composite
   steps:
-    - uses: actions/setup-java@v5
+    - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
       with:
         distribution: temurin
         java-version: '17'
-    - uses: astral-sh/setup-uv@v7
+    - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      with:
+        # setup-uv caches by default on hosted runners under a key with no
+        # scope prefix, which CI writes; only the 'ci' scope may use it (#2286).
+        enable-cache: ${{ inputs.cache-scope == 'ci' }}
     - name: Restore the cached openapi-generator JAR (#1684)
       uses: ./.github/actions/openapi-generator-cache
+      with:
+        cache-scope: ${{ inputs.cache-scope }}
     - name: Generate the REST models (scripts/generate.sh)
       shell: bash
       run: |

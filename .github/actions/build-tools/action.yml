@@ -12,6 +12,14 @@ description: >-
   path for extra distro packages (`apt` input). Guarded by
   scripts/no-bare-apt.test.mjs: no workflow or other action may call apt-get.
 inputs:
+  cache-scope:
+    description: >-
+      Cache policy (#2286). 'ci' (default) restores and saves the shared CI
+      caches. Any other value (release and publish workflows pass 'release')
+      disables every cache restore, so the job starts cold: actions/cache
+      extracts with `tar -P`, so a poisoned entry could overwrite files outside
+      its path (including any verifier), and no post-restore check is safe.
+    default: 'ci'
   mold:
     description: Install the mold linker (.cargo/config.toml links x86_64 Linux with -fuse-ld=mold).
     default: 'false'
@@ -34,8 +42,8 @@ runs:
     # pins the versions + sha256 (single source of truth); install.sh still
     # verifies the sha256 of every restored archive.
     - name: Cache release archives
-      if: inputs.mold == 'true' || inputs.binaryen == 'true'
-      uses: actions/cache@v4
+      if: inputs.cache-scope == 'ci' && (inputs.mold == 'true' || inputs.binaryen == 'true')
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.cache/nanobpm-build-tools
         key: build-tools-${{ runner.os }}-${{ runner.arch }}-m${{ inputs.mold }}-b${{ inputs.binaryen }}-${{ hashFiles('.github/actions/build-tools/install.sh') }}
