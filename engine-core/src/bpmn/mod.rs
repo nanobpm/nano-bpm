@@ -368,6 +368,19 @@ fn text_field_rule(local: &str, in_extension: bool) -> FeelField {
     }
 }
 
+/// The [`FeelField`] rule for attribute `attr` of an element with local name
+/// `local`, given whether it sits inside `<extensionElements>` (#2377).
+fn attr_field_rule(local: &str, attr: &str, in_extension: bool) -> FeelField {
+    match (local, attr) {
+        // Static metadata copied verbatim: custom headers and properties.
+        ("header" | "property", _) if in_extension => FeelField::Literal,
+        _ if in_extension => FeelField::Marked,
+        // Evaluated when `=`-marked: call targets and message/signal names.
+        ("callActivity", "calledElement") | ("message" | "signal", "name") => FeelField::Marked,
+        _ => FeelField::Literal,
+    }
+}
+
 /// The id of the innermost element carrying an expression-bearing field that
 /// nests deeper than the FEEL parser's maximum depth, if any (#2301). Such an
 /// expression could never evaluate, so deploy rejects it instead of parking
@@ -403,11 +416,13 @@ fn over_deep_expression(xml: &str) -> Option<String> {
             } => {
                 let local = crate::xml::local_name(&name).to_string();
                 let id = crate::xml::attr(&attrs, "id").map(str::to_string);
-                if extension_depth > 0
-                    && attrs
-                        .iter()
-                        .any(|(_, v)| is_over_deep(v, FeelField::Marked))
-                {
+                let in_extension = extension_depth > 0;
+                if attrs.iter().any(|(k, v)| {
+                    is_over_deep(
+                        v,
+                        attr_field_rule(&local, crate::xml::local_name(k), in_extension),
+                    )
+                }) {
                     return Some(id.or_else(|| owner(&open)).unwrap_or_default());
                 }
                 if !self_closing {

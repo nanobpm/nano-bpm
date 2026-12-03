@@ -7044,3 +7044,70 @@ fn rejects_markerless_over_deep_flow_condition_at_deploy() {
         other => panic!("expected InvalidProcess, got {other:?}"),
     }
 }
+
+/// #2377: extension headers and properties are static metadata copied
+/// verbatim, so an over-deep `=`-prefixed value is never evaluated and deploys.
+#[test]
+fn over_deep_literal_header_and_property_still_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let xml = ORDER_BPMN.replace(
+        r#"<zeebe:taskDefinition type="payment" />"#,
+        &format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:taskHeaders><zeebe:header key="k" value="{deep}" /></zeebe:taskHeaders><zeebe:properties><zeebe:property name="p" value="{deep}" /></zeebe:properties>"#
+        ),
+    );
+    assert_ne!(xml, ORDER_BPMN);
+    assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
+}
+
+/// #2377: a call activity's `calledElement` and a message / signal `name` are
+/// evaluated when `=`-marked, so an over-deep one is rejected at deploy.
+#[test]
+fn rejects_over_deep_called_element_and_event_names_at_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let cases = [
+        (
+            ORDER_BPMN.replace(
+                r#"<bpmn:endEvent id="done" />"#,
+                &format!(
+                    r#"<bpmn:endEvent id="done" /><bpmn:callActivity id="call" calledElement="{deep}" />"#
+                ),
+            ),
+            "'call'",
+        ),
+        (
+            ORDER_BPMN.replace(
+                "</bpmn:process>",
+                &format!(r#"</bpmn:process><bpmn:message id="msg" name="{deep}" />"#),
+            ),
+            "'msg'",
+        ),
+        (
+            ORDER_BPMN.replace(
+                "</bpmn:process>",
+                &format!(r#"</bpmn:process><bpmn:signal id="sig" name="{deep}" />"#),
+            ),
+            "'sig'",
+        ),
+    ];
+    for (xml, owner) in cases {
+        assert_ne!(xml, ORDER_BPMN);
+        match parse_bpmn(&xml) {
+            Err(ParseError::InvalidProcess { reason, .. }) => {
+                assert!(
+                    reason.contains(owner) && reason.contains("depth"),
+                    "{reason}"
+                )
+            }
+            other => panic!("expected InvalidProcess for {owner}, got {other:?}"),
+        }
+    }
+}
