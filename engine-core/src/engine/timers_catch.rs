@@ -671,6 +671,24 @@ impl Engine {
             .collect()
     }
 
+    /// The receipts this (target) partition gave to keyed start dispatches
+    /// whose sender has not yet acknowledged them (#2404): every pinned
+    /// start-dispatch ledger entry, rebuilt as the exact
+    /// [`Event::StartInstanceDispatchDelivered`] that answered it. The host
+    /// re-drives these, so a lost receipt or a lost
+    /// [`Event::StartInstanceDispatchAcknowledged`] can never pin an entry
+    /// forever: the sender answers every receipt. Ordered by applied order.
+    pub fn pending_start_dispatch_receipts(&self) -> Vec<Event> {
+        self.state
+            .routed_deliveries
+            .unacknowledged_start_dispatches()
+            .map(|delivery_key| Event::StartInstanceDispatchDelivered {
+                delivery_key,
+                partition: self.partition_id,
+            })
+            .collect()
+    }
+
     /// The answers this (instance) partition gave to ack-paced deliveries
     /// whose settlement it has not yet seen (#1949): every pinned receipt,
     /// rebuilt as the exact [`Event::MessageCorrelationAcknowledging`] that

@@ -548,8 +548,10 @@ impl StalledDeliveries {
     /// `(subscription_key, 0)` (a real delivery key is never `0`), and so is
     /// an unsettled ack (`Engine::pending_unsettled_receipts`), and an
     /// unacknowledged keyed start dispatch (#2404,
-    /// `Engine::pending_start_dispatches`, keyed `(0, delivery_key)`). Any
-    /// other event is ignored.
+    /// `Engine::pending_start_dispatches`, keyed `(0, delivery_key)`), and a
+    /// target's receipt its sender has not yet acknowledged
+    /// (`Engine::pending_start_dispatch_receipts`, keyed
+    /// `(u64::MAX, delivery_key)`). Any other event is ignored.
     pub(crate) fn due(&self, now: Vec<Event>) -> Vec<Event> {
         let identity = |event: &Event| match event {
             Event::RemoteMessageCorrelation {
@@ -575,6 +577,13 @@ impl StalledDeliveries {
             // is never `0`).
             Event::StartInstanceDispatched { delivery_key, .. } if *delivery_key != 0 => {
                 Some((0, *delivery_key))
+            }
+            // A target's start-dispatch receipt its sender has not yet
+            // acknowledged (#2404, `Engine::pending_start_dispatch_receipts`):
+            // keyed `(u64::MAX, delivery_key)`, distinct from the sender's own
+            // pending dispatch of the same key.
+            Event::StartInstanceDispatchDelivered { delivery_key, .. } => {
+                Some((u64::MAX, *delivery_key))
             }
             _ => None,
         };

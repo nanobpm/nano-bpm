@@ -974,8 +974,24 @@ pub enum Command {
     /// partition (routed from [`crate::Event::StartInstanceDispatchDelivered`]),
     /// that it processed the keyed dispatch `delivery_key`: the sender drops
     /// it from [`crate::State::pending_start_dispatches`] so no restart
-    /// re-drives it. Idempotent: a no-op unless the dispatch is still pending.
-    AcknowledgeStartInstanceDispatch { delivery_key: Key },
+    /// re-drives it, and answers with
+    /// [`crate::Event::StartInstanceDispatchAcknowledged`] (routed back to the
+    /// target `partition`) so the target can unpin its dedup entry. Every
+    /// receipt is answered, pending or not: the target re-drives its receipt
+    /// until it sees the answer.
+    AcknowledgeStartInstanceDispatch {
+        delivery_key: Key,
+        /// The target partition that processed the dispatch.
+        #[cfg_attr(feature = "serde", serde(default))]
+        partition: u64,
+    },
+    /// The sender's answer to a start-dispatch receipt (#2404), applied on
+    /// the **target** partition (routed from
+    /// [`crate::Event::StartInstanceDispatchAcknowledged`]): the sender no
+    /// longer re-drives `delivery_key`, so its dedup entry is unpinned and
+    /// becomes an ordinary, cap-bounded ledger entry. Idempotent: a no-op
+    /// unless the entry is still pinned.
+    SettleStartInstanceDispatch { delivery_key: Key },
     /// External "activate ad-hoc activities" command (#614 gap 3, Zeebe
     /// `AdHocSubProcessInstructionActivateProcessor` — REST
     /// `POST /element-instances/ad-hoc-activities/{key}/activation`): activate
@@ -1769,7 +1785,14 @@ impl Command {
                 h.key(*message_key);
                 h.key(*instance_key);
             }
-            Command::AcknowledgeStartInstanceDispatch { delivery_key } => h.key(*delivery_key),
+            Command::AcknowledgeStartInstanceDispatch {
+                delivery_key,
+                partition,
+            } => {
+                h.key(*delivery_key);
+                h.key(*partition);
+            }
+            Command::SettleStartInstanceDispatch { delivery_key } => h.key(*delivery_key),
             Command::ActivateAdHocActivities {
                 ad_hoc_instance_key,
                 ..
@@ -1859,6 +1882,7 @@ impl Command {
             Command::AcknowledgeStartInstanceDispatch { .. } => {
                 "acknowledge_start_instance_dispatch"
             }
+            Command::SettleStartInstanceDispatch { .. } => "settle_start_instance_dispatch",
             Command::ActivateAdHocActivities { .. } => "activate_ad_hoc_sub_process_activities",
             Command::CreateAgentInstance { .. } => "create_agent_instance",
             Command::UpdateAgentInstance { .. } => "update_agent_instance",

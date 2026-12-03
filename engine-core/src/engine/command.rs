@@ -3155,6 +3155,7 @@ impl Engine {
                             recipient_partition: self.partition_id,
                             subscription_key: Some(subscription_key),
                             close_tombstone: false,
+                            awaiting_ack: false,
                         },
                     );
                 }
@@ -3286,6 +3287,7 @@ impl Engine {
                             recipient_partition: self.partition_id,
                             subscription_key: Some(subscription_key),
                             close_tombstone: false,
+                            awaiting_ack: false,
                         },
                     );
                 }
@@ -3561,6 +3563,7 @@ impl Engine {
                             recipient_partition: self.partition_id,
                             subscription_key: Some(subscription_key),
                             close_tombstone: true,
+                            awaiting_ack: false,
                         },
                     );
                 }
@@ -4972,6 +4975,10 @@ impl Engine {
                             recipient_partition: self.partition_id,
                             subscription_key: None,
                             close_tombstone: false,
+                            // Pinned until the sender acknowledges the
+                            // receipt: it re-drives the dispatch until then,
+                            // so the dedup entry must outlive the cap (#2404).
+                            awaiting_ack: true,
                         },
                     );
                     // Tell the sender to stop re-driving it (#2404).
@@ -4985,17 +4992,37 @@ impl Engine {
                 }
             }
 
-            Command::AcknowledgeStartInstanceDispatch { delivery_key } => {
-                // Only a still-pending dispatch is acknowledged: a duplicate
-                // receipt is a no-op.
-                if self
-                    .state
-                    .pending_start_dispatches
-                    .contains_key(&delivery_key)
-                {
+            Command::AcknowledgeStartInstanceDispatch {
+                delivery_key,
+                partition,
+            } => {
+                // Every receipt is answered, pending or not: the target
+                // re-drives its receipt until the answer settles its pinned
+                // dedup entry, so a lost answer must be re-sent. The apply
+                // drops the dispatch from the pending set (a no-op once
+                // already acknowledged). A key not minted here is foreign
+                // and ignored.
+                if delivery_key != 0 && crate::partition_of(delivery_key) == self.partition_id {
                     self.emit(
                         &mut log,
-                        Event::StartInstanceDispatchAcknowledged { delivery_key },
+                        Event::StartInstanceDispatchAcknowledged {
+                            delivery_key,
+                            partition,
+                        },
+                    );
+                }
+            }
+
+            Command::SettleStartInstanceDispatch { delivery_key } => {
+                // Only a still-pinned entry is settled: a duplicate
+                // settlement is a no-op.
+                if self.state.routed_deliveries.is_awaiting_ack(delivery_key) {
+                    self.emit(
+                        &mut log,
+                        Event::StartInstanceDispatchSettled {
+                            delivery_key,
+                            partition: self.partition_id,
+                        },
                     );
                 }
             }

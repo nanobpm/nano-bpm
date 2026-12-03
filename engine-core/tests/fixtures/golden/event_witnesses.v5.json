@@ -98,7 +98,14 @@
   },
   {
     "StartInstanceDispatchAcknowledged": {
-      "delivery_key": 25
+      "delivery_key": 25,
+      "partition": 1
+    }
+  },
+  {
+    "StartInstanceDispatchSettled": {
+      "delivery_key": 25,
+      "partition": 1
     }
   },
   {
@@ -332,6 +339,15 @@
       "delivery_key": 25,
       "recipient_partition": 2,
       "subscription_key": 6
+    }
+  },
+  {
+    "RoutedDeliveryRecorded": {
+      "awaiting_ack": true,
+      "close_tombstone": false,
+      "delivery_key": 25,
+      "recipient_partition": 1,
+      "subscription_key": null
     }
   },
   {

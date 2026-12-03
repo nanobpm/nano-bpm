@@ -8470,6 +8470,7 @@ fn routed_delivery_ledger_evicts_in_applied_order() {
         close_tombstone: close,
         receipt: None,
         settled: false,
+        awaiting_ack: false,
     };
     for i in 1..=cap as u64 {
         ledger.record(entry(state::compose_key(3, i), true));
@@ -8510,6 +8511,7 @@ fn routed_delivery_ledger_round_trips_with_indexes() {
             close_tombstone: close,
             receipt: None,
             settled: false,
+            awaiting_ack: false,
         });
     }
     let json = serde_json::to_string(&ledger).unwrap();
