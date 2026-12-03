@@ -344,6 +344,11 @@ pub struct Engine {
     /// open remote subscription that opened while the gate was closed.
     /// Per-command scratch, consumed by `plan_command_at`.
     remote_backlog_scan_pending: bool,
+    /// Set while planning a [`Command::InstallDeployment`] (#2387): the
+    /// command journals its install records alone, so the gate-opening
+    /// backlog scan and its activation latch wait for the next command.
+    /// Per-command scratch, cleared on every exit.
+    defer_gate_follow_ons: bool,
     /// The CURRENT replicated envelope's remote-buffered-delivery bit (#1949),
     /// as last passed to [`Engine::set_remote_buffered_delivery`]. Drives the
     /// one-time [`Event::RemoteBufferedDeliveryActivated`] record.

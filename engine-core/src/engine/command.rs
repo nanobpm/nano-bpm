@@ -122,7 +122,12 @@ impl Engine {
         // command applied under a v2 envelope already answers in v2.
         self.emit_message_correlation_ack_v2_activation(log);
         self.emit_pending_correlation_ack(log);
-        self.emit_remote_buffered_delivery_activation(log);
+        // An install command's frame carries its records alone (#2387): the
+        // latch is left for the next command, whose envelope then re-arms
+        // the backlog scan the latch would otherwise end.
+        if !self.defer_gate_follow_ons {
+            self.emit_remote_buffered_delivery_activation(log);
+        }
         self.remote_backlog_scan_pending = false;
         // Every engine test exercises the parent -> children index the
         // cascade reads (#1827): a write path that bypassed it fails here.
@@ -138,6 +143,7 @@ impl Engine {
     pub(super) fn clear_command_scratch(&mut self) {
         self.operation_reference = None;
         self.terminal_deadline_stamps.clear();
+        self.defer_gate_follow_ons = false;
         self.buffer_candidates.clear();
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
@@ -213,10 +219,15 @@ impl Engine {
         self.pending_correlation_ack = None;
         self.buffer_candidates.clear();
         self.sweep_from = 0;
+        // A staged install `Commit` re-emits its whole unit into ONE atomic
+        // journal frame sized against `MAX_STAGED_INSTALL_BYTES` (#2387), so
+        // no install command may append unbudgeted follow-on events: the
+        // gate-opening backlog deliveries go to the next command instead.
+        self.defer_gate_follow_ons = matches!(command, Command::InstallDeployment { .. });
         // The gate just opened (#1949): offer every open REMOTE subscription
         // that opened while it was closed its backlog on this command's
         // quiescent pass (the flag is cleared once the command applies).
-        if self.remote_backlog_scan_pending {
+        if self.remote_backlog_scan_pending && !self.defer_gate_follow_ons {
             let partition_id = self.partition_id;
             let remote_open: Vec<Key> = self
                 .state
