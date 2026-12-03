@@ -1102,6 +1102,16 @@ fn should_spawn_fire_and_forget(awaiting: bool, raft_active: bool, has_permit: b
     !awaiting && raft_active && has_permit
 }
 
+/// The 400 detail for an `InstallDeploymentIntoPartition` frame whose format
+/// version this build does not speak (#2284): rejected, never applied with its
+/// semantics guessed.
+fn install_into_partition_version_error(version: u32) -> String {
+    format!(
+        "unsupported installDeploymentIntoPartition version {version} (this build speaks {})",
+        nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION
+    )
+}
+
 /// Dispatches one client frame. Engine-bound writes are awaited inline so a single
 /// connection's commands keep arrival order at the journal; `awaitCompletion`
 /// spawns a detached task so a long wait does not block the connection's intake.
@@ -1128,6 +1138,7 @@ async fn handle_client_frame(
         ClientFrame::Heartbeat => "heartbeat",
         ClientFrame::Deploy { .. } => "deploy",
         ClientFrame::InstallDeployment { .. } => "install_deployment",
+        ClientFrame::InstallDeploymentIntoPartition { .. } => "install_deployment_into_partition",
         ClientFrame::PublishMessage { .. } => "publish_message",
         ClientFrame::BroadcastSignal { .. } => "broadcast_signal",
         ClientFrame::CancelInstance { .. } => "cancel_instance",
@@ -1843,6 +1854,25 @@ async fn handle_client_frame(
                 status: 200,
                 body: Some(Value::from(keys)),
             });
+        }
+        ClientFrame::InstallDeploymentIntoPartition {
+            corr,
+            version,
+            partition: p,
+            events,
+        } => {
+            // Under Raft (#2284): into partition `p`'s own log, never out of
+            // it. An unknown frame version fails closed (the upgrade boundary).
+            let outcome = if version == nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION {
+                server.propose_deployment_install_local(p, events).await
+            } else {
+                Err((400, install_into_partition_version_error(version)))
+            };
+            let (status, body) = match outcome {
+                Ok(()) => (200, None),
+                Err((status, detail)) => (status, Some(Value::from(detail))),
+            };
+            conn.send(ServerFrame::CommandResult { corr, status, body });
         }
         ClientFrame::InstallDeployment {
             corr,
@@ -4901,6 +4931,19 @@ mod asyncapi_spec_guard {
         }
     }
 
+    /// #2284: the versioned partition-install frame names the version it
+    /// refuses and the one this build speaks, so an operator can tell an
+    /// upgrade-boundary mismatch from any other install failure.
+    #[test]
+    fn install_into_partition_version_error_names_both_versions() {
+        let got = super::install_into_partition_version_error(7);
+        assert!(got.contains("version 7"), "{got}");
+        assert!(
+            got.contains(&nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION.to_string()),
+            "{got}"
+        );
+    }
+
     #[test]
     fn is_public_rejects_intra_cluster_frames() {
         // A representative spread of intra-cluster control/data-plane frames must
@@ -4936,6 +4979,12 @@ mod asyncapi_spec_guard {
                 partition: 0,
                 rpc: String::new(),
                 zip: false,
+            },
+            ClientFrame::InstallDeploymentIntoPartition {
+                corr: 1,
+                version: nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION,
+                partition: 1,
+                events: vec![],
             },
         ];
         for frame in &peer_frames {
