@@ -790,6 +790,9 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "process_id": "starters", "correlation_key": "k", "message_key": 1,
         "instance_key": 1
     }}));
+    // A routed start-dispatch receipt (#2404) for a dispatch this partition
+    // does not hold pending: the idempotent no-op path of the sender.
+    g.push_json(json!({"AcknowledgeStartInstanceDispatch": { "delivery_key": 1 }}));
 
     // ---- Scalar-list routing (#1755) ---------------------------------------
     // `list contains` coerces a non-null scalar to a singleton list (DMN: a

@@ -4836,6 +4836,15 @@ impl Engine {
                 // acknowledged WITHOUT minting a second process instance — the
                 // lost-ack duplicate the re-drive would otherwise create.
                 if delivery_key != 0 && self.state.routed_deliveries.contains(delivery_key) {
+                    // Re-acknowledge (#2404): the first receipt may have been
+                    // lost, and the sender re-drives until it sees one.
+                    self.emit(
+                        &mut log,
+                        Event::StartInstanceDispatchDelivered {
+                            delivery_key,
+                            partition: self.partition_id,
+                        },
+                    );
                     return Ok((log, queue));
                 }
                 check_business_id(business_id.as_deref())?;
@@ -4964,6 +4973,29 @@ impl Engine {
                             subscription_key: None,
                             close_tombstone: false,
                         },
+                    );
+                    // Tell the sender to stop re-driving it (#2404).
+                    self.emit(
+                        &mut log,
+                        Event::StartInstanceDispatchDelivered {
+                            delivery_key,
+                            partition: self.partition_id,
+                        },
+                    );
+                }
+            }
+
+            Command::AcknowledgeStartInstanceDispatch { delivery_key } => {
+                // Only a still-pending dispatch is acknowledged: a duplicate
+                // receipt is a no-op.
+                if self
+                    .state
+                    .pending_start_dispatches
+                    .contains_key(&delivery_key)
+                {
+                    self.emit(
+                        &mut log,
+                        Event::StartInstanceDispatchAcknowledged { delivery_key },
                     );
                 }
             }

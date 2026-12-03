@@ -353,9 +353,14 @@ fn delayed_dispatch_to_a_suspended_definition_starts_no_instance() {
         }
     )));
     assert_eq!(instances_of(&engine, key), 0);
-    // Re-delivery after resume is still deduplicated.
+    // Re-delivery after resume is still deduplicated: it mints nothing and
+    // only re-acknowledges the delivery to the sender (#2404).
     set(&mut engine, key, false);
-    assert!(engine.apply_command(dispatch()).unwrap().is_empty());
+    assert!(engine
+        .apply_command(dispatch())
+        .unwrap()
+        .iter()
+        .all(|e| matches!(e, Event::StartInstanceDispatchDelivered { .. })));
     assert_eq!(instances_of(&engine, key), 0);
 }
 

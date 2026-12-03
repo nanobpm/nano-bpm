@@ -9662,6 +9662,8 @@ fn project_event(
         // Receipt settlement (#1949) is ledger bookkeeping.
         | Event::MessageCorrelationSettled { .. }
         | Event::MessageCorrelationReceiptSettled { .. }
+        | Event::StartInstanceDispatchDelivered { .. }
+        | Event::StartInstanceDispatchAcknowledged { .. }
         // The activation latch (#1949) is partition bookkeeping.
         | Event::RemoteBufferedDeliveryActivated { .. }
         // The event-gateway runtime latch (#2004) is partition bookkeeping.

@@ -14972,9 +14972,10 @@ impl ServerImpl {
 
     /// The ack-paced buffered deliveries (#1949) still awaiting their ack on
     /// every partition this node writes (leads under Raft, owns otherwise),
-    /// plus the resume handshakes still owed after a deferral and the
-    /// answers whose settlement is still unseen (pinned receipts), rebuilt
-    /// from durable engine state.
+    /// plus the resume handshakes still owed after a deferral, the
+    /// answers whose settlement is still unseen (pinned receipts) and the
+    /// keyed start dispatches not yet acknowledged (#2404), rebuilt from
+    /// durable engine state.
     async fn in_flight_buffered_deliveries(&self) -> Vec<Event> {
         let topology = self.engine.topology();
         let mut in_flight = Vec::new();
@@ -14991,6 +14992,11 @@ impl ServerImpl {
                     let mut events = engine.pending_buffered_deliveries();
                     events.extend(engine.pending_resume_handshakes());
                     events.extend(engine.pending_unsettled_receipts());
+                    // Keyed start dispatches not yet acknowledged (#2404):
+                    // rebuilt from replicated state, so a dispatch held only
+                    // by a pump that died with a restart or a leader change
+                    // is re-driven, on every node that writes the sender.
+                    events.extend(engine.pending_start_dispatches());
                     events
                 })
                 .await
@@ -15283,6 +15289,15 @@ impl ServerImpl {
                 };
                 Some((*target_partition, command))
             }
+            // The target's receipt of a keyed start dispatch (#2404) goes
+            // back to the sender (the delivery key was minted there), ending
+            // its durable re-drive.
+            Event::StartInstanceDispatchDelivered { delivery_key, .. } => Some((
+                nanobpmn_engine_core::partition_of(*delivery_key),
+                Command::AcknowledgeStartInstanceDispatch {
+                    delivery_key: *delivery_key,
+                },
+            )),
             // A message-start instance ended on this partition while its
             // one-active-instance-per-key lock lives on the publishing
             // partition (#2137): route the release back to it.
@@ -15419,6 +15434,9 @@ impl ServerImpl {
                     | Command::ResumeMessageSubscription { .. }
                     | Command::ConfirmMessageSubscriptionResume { .. }
                     | Command::SettleMessageCorrelationReceipt { .. }
+                    // A start-dispatch receipt (#2404) applies only while
+                    // that dispatch is still pending.
+                    | Command::AcknowledgeStartInstanceDispatch { .. }
                     // A lock release (#2137) applies only while that exact
                     // holder (message AND instance key) holds the lock.
                     | Command::ReleaseMessageStartLock { .. }
@@ -68068,6 +68086,119 @@ mod subscription_placement_tests {
             .await_completion_for_stream(instance_key, None, Some(2000))
             .await;
         assert!(completed, "instance completes after the correlation");
+    }
+
+    /// #2404 regression: a keyed cross-partition `StartInstanceDispatched`
+    /// that was committed on the sender but never routed — its routing pump
+    /// (and any `FailedOpens` entry) lived only in the memory of a process
+    /// that restarted — is not lost. The dispatch is replicated sender state,
+    /// so the background re-drive rebuilds it, the target mints the instance,
+    /// and the target's receipt clears it on the sender.
+    #[tokio::test]
+    async fn unrouted_start_dispatch_is_redriven_from_durable_state() {
+        const START_BPMN: &str = r#"
+          <bpmn:definitions
+              xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+              xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:process id="on-order">
+              <bpmn:startEvent id="s">
+                <bpmn:messageEventDefinition messageRef="Message_1" />
+              </bpmn:startEvent>
+              <bpmn:endEvent id="e" />
+              <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="e" />
+            </bpmn:process>
+            <bpmn:message id="Message_1" name="order-placed" />
+          </bpmn:definitions>"#;
+        let server = single_node_multi_partition();
+        server
+            .deploy_centralized(
+                vec![("on-order.bpmn".into(), START_BPMN.into())],
+                "<default>".into(),
+            )
+            .await
+            .expect("deploy");
+        // Publish on partition 0 (where message starts live) WITHOUT routing
+        // the follow-ups: exactly the state a sender restart leaves behind.
+        let mut dispatch = None;
+        for i in 0..16 {
+            let RoutedApply::Applied(events) = server
+                .apply_routed_command(
+                    0,
+                    Command::CorrelateMessage {
+                        message_name: "order-placed".into(),
+                        correlation_key: format!("k{i}"),
+                        variables: Default::default(),
+                        business_id: None,
+                        message_key: None,
+                        time_to_live: Some(0),
+                        message_id: None,
+                        deadline: None,
+                    },
+                    None,
+                )
+                .await
+            else {
+                panic!("the publish applies on partition 0");
+            };
+            dispatch = events.into_iter().find(|e| {
+                matches!(e, Event::StartInstanceDispatched { delivery_key, .. } if *delivery_key != 0)
+            });
+            if dispatch.is_some() {
+                break;
+            }
+        }
+        let dispatch = dispatch.expect("a publish dispatches a keyed start off partition 0");
+        let Event::StartInstanceDispatched {
+            delivery_key,
+            target_partition,
+            ..
+        } = dispatch.clone()
+        else {
+            unreachable!()
+        };
+        assert!(server.failed_opens.is_empty(), "nothing held in memory");
+        assert!(
+            server
+                .in_flight_buffered_deliveries()
+                .await
+                .contains(&dispatch),
+            "the undelivered dispatch is rebuilt from durable state"
+        );
+        let target = server.engine_handle_for(target_partition).unwrap();
+        let sender = server.engine_handle_for(0).unwrap();
+        let delivered = || {
+            let target = target.clone();
+            async move {
+                target
+                    .with(move |j| j.engine().state().routed_deliveries.contains(delivery_key))
+                    .await
+            }
+        };
+        // A fresh dispatch is not re-sent on the first pass (its pump may
+        // still be routing it)…
+        server.redrive_stalled_buffered_deliveries().await;
+        assert!(!delivered().await, "not re-sent on the first pass");
+        // …but one still pending on the next pass is, and its receipt clears
+        // it on the sender.
+        server.redrive_stalled_buffered_deliveries().await;
+        let mut cleared = false;
+        for _ in 0..500 {
+            cleared = sender
+                .with(|j| j.engine().pending_start_dispatches().is_empty())
+                .await;
+            if cleared {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(delivered().await, "the re-driven start reached its target");
+        assert!(cleared, "the target's receipt cleared the pending dispatch");
+        assert!(
+            !server
+                .in_flight_buffered_deliveries()
+                .await
+                .contains(&dispatch)
+        );
     }
 
     #[tokio::test]

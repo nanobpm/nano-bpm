@@ -653,7 +653,14 @@ fn dispatched_message_start_delivered_after_deletion_starts_nothing() {
             ..
         }
     )));
-    assert!(engine.apply_command(dispatch).unwrap().is_empty());
+    // A re-delivery mints nothing; it only re-acknowledges (#2404).
+    assert_eq!(
+        engine.apply_command(dispatch).unwrap(),
+        vec![Event::StartInstanceDispatchDelivered {
+            delivery_key: 78,
+            partition: engine.partition_id,
+        }]
+    );
 }
 
 /// A plain dispatched start whose process has no surviving definition (its
