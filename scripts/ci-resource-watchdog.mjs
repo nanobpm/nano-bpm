@@ -244,8 +244,11 @@ export function killTree(root, token) {
   for (let round = 0; round < 50; round += 1) {
     const before = victims.size;
     if (token) for (const pid of markedPids(token)) victims.add(pid);
+    // One /proc snapshot per round, shared by every victim walk: rereading
+    // the table per victim makes cleanup quadratic in run size.
+    const table = processTable();
     for (const pid of victims) {
-      for (const d of descendantPids(processTable(), pid)) victims.add(d);
+      for (const d of descendantPids(table, pid)) victims.add(d);
     }
     for (const pid of victims) signal(pid, 'SIGSTOP');
     if (victims.size === before) break;
