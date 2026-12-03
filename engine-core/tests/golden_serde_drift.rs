@@ -1270,7 +1270,14 @@ fn build_event_witnesses() -> Vec<Event> {
             delivery_key: 25,
             partition: 1,
         },
-        Event::StartInstanceDispatchAcknowledged { delivery_key: 25 },
+        Event::StartInstanceDispatchAcknowledged {
+            delivery_key: 25,
+            partition: 1,
+        },
+        Event::StartInstanceDispatchSettled {
+            delivery_key: 25,
+            partition: 1,
+        },
         // The #2137 message-start lock frames (additive variants and an
         // additive `lock_partition` field, no version bump).
         Event::MessageStartEventCorrelated {
@@ -1451,6 +1458,15 @@ fn build_event_witnesses() -> Vec<Event> {
             recipient_partition: 2,
             subscription_key: Some(6),
             close_tombstone: true,
+            awaiting_ack: false,
+        },
+        // The #2404 pinned start-dispatch entry (additive field).
+        Event::RoutedDeliveryRecorded {
+            delivery_key: 25,
+            recipient_partition: 1,
+            subscription_key: None,
+            close_tombstone: false,
+            awaiting_ack: true,
         },
         // The #1402 carried-selection frame: a split gateway journals the
         // outgoing-flow indices it picked while ACTIVATING so completion takes

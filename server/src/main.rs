@@ -14885,6 +14885,9 @@ impl ServerImpl {
                     // by a pump that died with a restart or a leader change
                     // is re-driven, on every node that writes the sender.
                     events.extend(engine.pending_start_dispatches());
+                    // …and the receipts of delivered ones whose sender has
+                    // not yet acknowledged them, pinning their dedup entry.
+                    events.extend(engine.pending_start_dispatch_receipts());
                     events
                 })
                 .await
@@ -15180,9 +15183,24 @@ impl ServerImpl {
             // The target's receipt of a keyed start dispatch (#2404) goes
             // back to the sender (the delivery key was minted there), ending
             // its durable re-drive.
-            Event::StartInstanceDispatchDelivered { delivery_key, .. } => Some((
+            Event::StartInstanceDispatchDelivered {
+                delivery_key,
+                partition,
+            } => Some((
                 nanobpmn_engine_core::partition_of(*delivery_key),
                 Command::AcknowledgeStartInstanceDispatch {
+                    delivery_key: *delivery_key,
+                    partition: *partition,
+                },
+            )),
+            // The sender's answer (#2404) goes back to the target, unpinning
+            // the dispatch's dedup entry there.
+            Event::StartInstanceDispatchAcknowledged {
+                delivery_key,
+                partition,
+            } => Some((
+                *partition,
+                Command::SettleStartInstanceDispatch {
                     delivery_key: *delivery_key,
                 },
             )),
@@ -15322,9 +15340,11 @@ impl ServerImpl {
                     | Command::ResumeMessageSubscription { .. }
                     | Command::ConfirmMessageSubscriptionResume { .. }
                     | Command::SettleMessageCorrelationReceipt { .. }
-                    // A start-dispatch receipt (#2404) applies only while
-                    // that dispatch is still pending.
+                    // A start-dispatch receipt (#2404) only re-answers and
+                    // drops a still-pending dispatch; its settlement only
+                    // unpins a still-pinned dedup entry.
                     | Command::AcknowledgeStartInstanceDispatch { .. }
+                    | Command::SettleStartInstanceDispatch { .. }
                     // A lock release (#2137) applies only while that exact
                     // holder (message AND instance key) holds the lock.
                     | Command::ReleaseMessageStartLock { .. }
@@ -66855,6 +66875,22 @@ mod subscription_placement_tests {
         }
         assert!(delivered().await, "the re-driven start reached its target");
         assert!(cleared, "the target's receipt cleared the pending dispatch");
+        // The sender's answer settles the target's pinned dedup entry, so no
+        // receipt is re-driven any more.
+        let mut settled = false;
+        for _ in 0..500 {
+            settled = target
+                .with(|j| j.engine().pending_start_dispatch_receipts().is_empty())
+                .await;
+            if settled {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            settled,
+            "the sender's acknowledgement unpinned the target's entry"
+        );
         assert!(
             !server
                 .in_flight_buffered_deliveries()

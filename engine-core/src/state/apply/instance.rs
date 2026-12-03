@@ -924,7 +924,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                     .insert(*delivery_key, event.clone());
             }
         }
-        Event::StartInstanceDispatchAcknowledged { delivery_key } => {
+        Event::StartInstanceDispatchAcknowledged { delivery_key, .. } => {
             state.pending_start_dispatches.remove(delivery_key);
         }
         _ => unreachable!(),

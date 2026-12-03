@@ -9484,6 +9484,7 @@ fn project_event(
         | Event::MessageCorrelationReceiptSettled { .. }
         | Event::StartInstanceDispatchDelivered { .. }
         | Event::StartInstanceDispatchAcknowledged { .. }
+        | Event::StartInstanceDispatchSettled { .. }
         // The activation latch (#1949) is partition bookkeeping.
         | Event::RemoteBufferedDeliveryActivated { .. }
         // The event-gateway runtime latch (#2004) is partition bookkeeping.

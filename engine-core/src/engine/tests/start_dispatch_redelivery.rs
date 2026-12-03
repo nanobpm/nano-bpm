@@ -82,9 +82,13 @@ fn routed(event: &Event) -> Command {
             delivery_key,
             source_definition_key,
         },
-        Event::StartInstanceDispatchDelivered { delivery_key, .. } => {
-            Command::AcknowledgeStartInstanceDispatch { delivery_key }
-        }
+        Event::StartInstanceDispatchDelivered {
+            delivery_key,
+            partition,
+        } => Command::AcknowledgeStartInstanceDispatch {
+            delivery_key,
+            partition,
+        },
         other => panic!("not a start-dispatch routing event: {other:?}"),
     }
 }
@@ -153,11 +157,16 @@ fn undelivered_dispatch_survives_a_sender_restart_and_is_redelivered() {
     let acked = sender.apply_command(routed(receipt)).unwrap();
     assert_eq!(
         acked,
-        vec![Event::StartInstanceDispatchAcknowledged { delivery_key: dk }]
+        vec![Event::StartInstanceDispatchAcknowledged {
+            delivery_key: dk,
+            partition: 1,
+        }]
     );
     assert!(sender.pending_start_dispatches().is_empty());
-    // A duplicate receipt is a no-op.
-    assert!(sender.apply_command(routed(receipt)).unwrap().is_empty());
+    // A duplicate receipt is answered again (the target re-drives it until
+    // its pin settles) without changing the sender's state.
+    assert_eq!(sender.apply_command(routed(receipt)).unwrap(), acked);
+    assert!(sender.pending_start_dispatches().is_empty());
 }
 
 /// A re-delivery of an already-delivered dispatch (its receipt was lost)
@@ -192,4 +201,112 @@ fn unkeyed_dispatch_is_not_retained() {
     }
     let replayed = Engine::replay(vec![legacy]);
     assert!(replayed.pending_start_dispatches().is_empty());
+}
+
+/// Routes the sender's acknowledgement back to the target (mirrors the
+/// server's `route_event`).
+fn settle(event: &Event) -> Command {
+    match event {
+        Event::StartInstanceDispatchAcknowledged { delivery_key, .. } => {
+            Command::SettleStartInstanceDispatch {
+                delivery_key: *delivery_key,
+            }
+        }
+        other => panic!("not a start-dispatch acknowledgement: {other:?}"),
+    }
+}
+
+/// Adversarial review of #2404: the sender re-drives a pending dispatch until
+/// it sees the target's receipt, so the target's dedup entry must outlive
+/// ledger eviction until the sender has acknowledged. Otherwise a lost
+/// receipt plus enough later deliveries to evict the settled entry lets the
+/// re-drive mint a second process instance.
+#[test]
+fn unacknowledged_dispatch_dedup_survives_ledger_eviction() {
+    let (_sender, mut target, _, dispatch) = dispatched();
+    target.apply_command(routed(&dispatch)).unwrap();
+    // The receipt is lost and the ledger evicts every settled entry.
+    target.state.routed_deliveries.set_cap(0);
+    let again = target.apply_command(routed(&dispatch)).unwrap();
+    assert_eq!(instances(&target), 1, "no second instance: {again:?}");
+}
+
+/// The full handshake unpins the target's entry: receipt → sender ack →
+/// target settlement. A lost acknowledgement is recovered by the target
+/// re-driving its receipt, which the sender answers even once the dispatch
+/// is no longer pending.
+#[test]
+fn sender_acknowledgement_settles_the_targets_dedup_entry() {
+    let (mut sender, mut target, _, dispatch) = dispatched();
+    let dk = delivery_key_of(&dispatch);
+    let delivered = target.apply_command(routed(&dispatch)).unwrap();
+    let receipt = delivered
+        .iter()
+        .find(|e| matches!(e, Event::StartInstanceDispatchDelivered { .. }))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        target.pending_start_dispatch_receipts(),
+        vec![receipt.clone()]
+    );
+
+    // The first acknowledgement is lost.
+    let lost = sender.apply_command(routed(&receipt)).unwrap();
+    assert_eq!(
+        lost,
+        vec![Event::StartInstanceDispatchAcknowledged {
+            delivery_key: dk,
+            partition: 1,
+        }]
+    );
+    assert!(lost[0].is_routable());
+    assert_eq!(lost[0].owning_partition(), 0);
+    assert!(sender.pending_start_dispatches().is_empty());
+
+    // The target re-drives its receipt; the sender answers again.
+    let redriven = target.pending_start_dispatch_receipts();
+    assert_eq!(redriven, vec![receipt]);
+    let ack = sender.apply_command(routed(&redriven[0])).unwrap();
+    assert_eq!(ack, lost);
+    let settled = target.apply_command(settle(&ack[0])).unwrap();
+    assert_eq!(
+        settled,
+        vec![Event::StartInstanceDispatchSettled {
+            delivery_key: dk,
+            partition: 1,
+        }]
+    );
+    assert_eq!(settled[0].owning_partition(), 1);
+    assert!(target.pending_start_dispatch_receipts().is_empty());
+    // A duplicate settlement is a no-op.
+    assert!(target.apply_command(settle(&ack[0])).unwrap().is_empty());
+    // Settled, the entry is an ordinary, cap-bounded dedup entry again.
+    target.state.routed_deliveries.set_cap(0);
+    assert!(!target.state.routed_deliveries.contains(dk));
+}
+
+/// The pin is replicated state: a replayed or snapshot-restored target still
+/// holds it.
+#[test]
+fn unacknowledged_dispatch_pin_survives_target_restart() {
+    let (_sender, mut target, _, dispatch) = dispatched();
+    let mut log = Vec::new();
+    log.extend(target.apply_command(routed(&dispatch)).unwrap());
+    let receipts = target.pending_start_dispatch_receipts();
+    assert_eq!(receipts.len(), 1);
+    #[cfg(feature = "serde")]
+    {
+        let json = serde_json::to_string(&target.snapshot()).unwrap();
+        let mut decoded = Engine::from_snapshot(serde_json::from_str(&json).unwrap());
+        decoded.state.routed_deliveries.set_cap(0);
+        assert_eq!(decoded.pending_start_dispatch_receipts(), receipts);
+    }
+    let mut replayed = Engine::replay(log);
+    replayed.state.routed_deliveries.set_cap(0);
+    let replayed_receipts: Vec<Key> = replayed
+        .state
+        .routed_deliveries
+        .unacknowledged_start_dispatches()
+        .collect();
+    assert_eq!(replayed_receipts, vec![delivery_key_of(&dispatch)]);
 }

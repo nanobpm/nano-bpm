@@ -187,6 +187,10 @@ pub fn apply(state: &mut State, event: &Event) {
         // The target's delivery receipt (#2404) is a routing record only: the
         // pending dispatch it clears lives on the sender partition.
         Event::StartInstanceDispatchDelivered { .. } => {}
+        // The sender's acknowledgement (#2404) unpins the target's dedup entry.
+        Event::StartInstanceDispatchSettled { delivery_key, .. } => {
+            state.routed_deliveries.settle_start_dispatch(*delivery_key);
+        }
         // A Raft applied-entry record (#1405): state-neutral bookkeeping the
         // replay loop folds into the engine's `raft_applied` (see
         // `Engine::replay_partition` / `apply_replayed_events`); it mutates no

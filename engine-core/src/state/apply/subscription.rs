@@ -264,6 +264,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             delivery_key,
             subscription_key,
             close_tombstone,
+            awaiting_ack,
             ..
         } => {
             record_routed_delivery(
@@ -274,6 +275,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                     close_tombstone: *close_tombstone,
                     receipt: None,
                     settled: false,
+                    awaiting_ack: *awaiting_ack,
                 },
             );
         }
