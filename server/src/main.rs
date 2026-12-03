@@ -8249,6 +8249,17 @@ fn parse_handoff_write_pause(v: Option<&str>) -> std::time::Duration {
 
 /// How often the deployment-log reconciler checks partition 0's leadership
 /// term (#2284).
+/// Bound on one partition's durability barrier in the in-flight re-drive
+/// scan (#2404): past it the partition is withheld for that pass.
+const IN_FLIGHT_SCAN_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Resolves `true` only if `durable` reports durability within `bound`; a
+/// barrier still pending at the bound, or one that failed, is `false`
+/// (fail closed: nothing derived from the unconfirmed state is exposed).
+async fn durable_within(durable: impl std::future::Future<Output = bool>, bound: Duration) -> bool {
+    tokio::time::timeout(bound, durable).await.unwrap_or(false)
+}
+
 const DEPLOYMENT_LOG_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Bound on partition 0's read barrier before a reconcile pass (#2284): a
@@ -14978,7 +14989,7 @@ impl ServerImpl {
     /// durable engine state.
     async fn in_flight_buffered_deliveries(&self) -> Vec<Event> {
         let topology = self.engine.topology();
-        let mut in_flight = Vec::new();
+        let mut scanned = Vec::new();
         for p in 0..topology.num_partitions {
             if self.partition_write_node(p) != topology.node_id {
                 continue;
@@ -15010,17 +15021,30 @@ impl ServerImpl {
                 })
                 .await
             {
-                if commit.wait_durable().await {
-                    in_flight.extend(events);
-                } else {
-                    tracing::warn!(
-                        partition = p,
-                        "in-flight re-drive skipped: the partition's journal writes are not durable"
-                    );
-                }
+                scanned.push((p, events, commit.wait_durable()));
             }
         }
-        in_flight
+        // Await every partition's barrier concurrently, each bounded: a
+        // writer stalled (e.g. in fsync) on one partition must neither stall
+        // the scan of the others nor the shared re-drive loop (#2404,
+        // Copilot r4790466091). A partition whose barrier is not durable in
+        // time is withheld for this pass and retried on the next one.
+        let gated = scanned.into_iter().map(|(p, events, durable)| async move {
+            if durable_within(durable, IN_FLIGHT_SCAN_BARRIER_TIMEOUT).await {
+                events
+            } else {
+                tracing::warn!(
+                    partition = p,
+                    "in-flight re-drive skipped this pass: the partition's journal writes are not durable"
+                );
+                Vec::new()
+            }
+        });
+        futures_util::future::join_all(gated)
+            .await
+            .into_iter()
+            .flatten()
+            .collect()
     }
 
     /// Re-drives every buffered delivery still unacknowledged since the
@@ -66425,6 +66449,30 @@ mod subscription_placement_tests {
     /// state, which may run ahead of its journal write. Nothing it yields may
     /// be exposed before that write is durable: with the partition's writer
     /// gone (the write can never persist) the scan exposes nothing.
+    /// A barrier that never resolves (a writer stalled in fsync) is bounded
+    /// and fails closed, while a durable or failed one passes through (#2404,
+    /// Copilot r4790466091).
+    #[tokio::test(start_paused = true)]
+    async fn durable_within_bounds_a_pending_barrier_and_fails_closed() {
+        let bound = Duration::from_secs(5);
+        assert!(!durable_within(std::future::pending::<bool>(), bound).await);
+        assert!(durable_within(async { true }, bound).await);
+        assert!(!durable_within(async { false }, bound).await);
+    }
+
+    /// A partition whose barrier stalls must not hold back the others: they
+    /// resolve concurrently, so the stalled one costs one bound, not a hang.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_barrier_does_not_block_other_partitions() {
+        let bound = Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
+        let stalled = durable_within(std::future::pending::<bool>(), bound);
+        let healthy = durable_within(async { true }, bound);
+        let (s, h) = tokio::join!(stalled, healthy);
+        assert!(!s && h);
+        assert!(start.elapsed() <= bound + Duration::from_millis(1));
+    }
+
     #[tokio::test]
     async fn in_flight_scan_exposes_nothing_before_its_journal_write_is_durable() {
         let dir = std::env::temp_dir().join(format!(
