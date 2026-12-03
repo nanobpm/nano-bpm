@@ -487,15 +487,7 @@ impl PeerLink {
         }
         let (ws, resp) = match tokio::time::timeout(
             connect_timeout(),
-            tokio_tungstenite::connect_async_with_config(
-                request,
-                Some(
-                    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-                        .max_message_size(Some(crate::raft_net::max_cluster_ws_message_bytes()))
-                        .max_frame_size(Some(crate::raft_net::max_cluster_ws_message_bytes())),
-                ),
-                false,
-            ),
+            connect_cluster_ws(request, cluster_tls_connector(ws_url)?),
         )
         .await
         {
@@ -2031,6 +2023,84 @@ impl PeerSet {
     }
 }
 
+/// The uplink's TLS client configuration, loaded once from the
+/// `NANOBPMN_CLUSTER_TLS_*` environment (issue #2302). `Ok(None)` when no
+/// cluster TLS variable is set.
+fn cluster_tls_client()
+-> Result<Option<Arc<nano_server_net::cluster_tls::rustls::ClientConfig>>, String> {
+    static CONFIG: std::sync::OnceLock<
+        Result<Option<Arc<nano_server_net::cluster_tls::rustls::ClientConfig>>, String>,
+    > = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let paths = nano_server_net::cluster_tls::ClusterTlsPaths::from_env();
+            if !paths.is_configured() {
+                return Ok(None);
+            }
+            nano_server_net::cluster_tls::client_config(&paths)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+}
+
+/// Chooses the connector for one peer URL (issue #2302): `wss://` dials TLS
+/// with the cluster TLS client configuration; `ws://` is refused when cluster
+/// TLS is configured, so a misconfigured `http://` peer URL can never send the
+/// cluster secret in the clear.
+fn cluster_tls_connector(ws_url: &str) -> Result<tokio_tungstenite::Connector, PeerError> {
+    let tls = cluster_tls_client().map_err(PeerError::Connect)?;
+    select_connector(ws_url, tls)
+}
+
+/// Pure connector choice behind [`cluster_tls_connector`].
+fn select_connector(
+    ws_url: &str,
+    tls: Option<Arc<nano_server_net::cluster_tls::rustls::ClientConfig>>,
+) -> Result<tokio_tungstenite::Connector, PeerError> {
+    let secure = ws_url.starts_with("wss://");
+    match (secure, tls) {
+        (true, Some(config)) => Ok(tokio_tungstenite::Connector::Rustls(config)),
+        (true, None) => {
+            let paths = nano_server_net::cluster_tls::ClusterTlsPaths::default();
+            nano_server_net::cluster_tls::client_config(&paths)
+                .map(tokio_tungstenite::Connector::Rustls)
+                .map_err(|e| PeerError::Connect(e.to_string()))
+        }
+        (false, Some(_)) => Err(PeerError::Connect(format!(
+            "refusing plaintext peer link {ws_url}: cluster TLS is configured, use an https:// peer URL"
+        ))),
+        (false, None) => Ok(tokio_tungstenite::Connector::Plain),
+    }
+}
+
+/// Opens one `/cluster` WebSocket with the bounded frame sizes (issue #2302)
+/// over `connector`.
+pub async fn connect_cluster_ws(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    connector: tokio_tungstenite::Connector,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    tokio_tungstenite::tungstenite::Error,
+> {
+    tokio_tungstenite::connect_async_tls_with_config(
+        request,
+        Some(
+            tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                .max_message_size(Some(crate::raft_net::max_cluster_ws_message_bytes()))
+                .max_frame_size(Some(crate::raft_net::max_cluster_ws_message_bytes())),
+        ),
+        false,
+        Some(connector),
+    )
+    .await
+}
+
 /// Maps a peer's HTTP base URL to its intra-cluster falcon WebSocket URL.
 /// `http://h:p` → `ws://h:p/cluster`, `https://…` → `wss://…`.
 ///
@@ -2375,6 +2445,103 @@ mod tests {
             "admission + response must share ONE deadline, took {elapsed:?}"
         );
         drain.abort();
+    }
+
+    fn cluster_tls_fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nano-server-net/tests/fixtures/cluster-tls")
+            .join(name)
+    }
+
+    fn cluster_tls_paths(who: &str) -> nano_server_net::cluster_tls::ClusterTlsPaths {
+        nano_server_net::cluster_tls::ClusterTlsPaths {
+            cert: Some(cluster_tls_fixture(&format!("{who}.pem"))),
+            key: Some(cluster_tls_fixture(&format!("{who}.key"))),
+            ca: Some(cluster_tls_fixture("ca.pem")),
+        }
+    }
+
+    #[test]
+    fn select_connector_refuses_plaintext_when_cluster_tls_is_configured() {
+        let tls =
+            nano_server_net::cluster_tls::client_config(&cluster_tls_paths("client")).unwrap();
+        assert!(matches!(
+            select_connector("ws://10.0.0.2:8080/cluster", Some(tls.clone())),
+            Err(PeerError::Connect(_))
+        ));
+        assert!(matches!(
+            select_connector("wss://node:443/cluster", Some(tls)),
+            Ok(tokio_tungstenite::Connector::Rustls(_))
+        ));
+        assert!(matches!(
+            select_connector("ws://10.0.0.2:8080/cluster", None),
+            Ok(tokio_tungstenite::Connector::Plain)
+        ));
+        assert!(matches!(
+            select_connector("wss://node:443/cluster", None),
+            Ok(tokio_tungstenite::Connector::Rustls(_))
+        ));
+    }
+
+    /// A `wss://` peer link over mutual TLS carries frames end to end, and a
+    /// peer whose certificate is not from the cluster CA never gets a socket
+    /// (issue #2302).
+    #[tokio::test]
+    async fn cluster_ws_dials_over_mutual_tls() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        let server = nano_server_net::cluster_tls::server_config(&cluster_tls_paths("node"))
+            .unwrap()
+            .unwrap();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = tcp.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else {
+                        return;
+                    };
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if msg.is_text() && ws.send(msg).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let url = format!("wss://localhost:{port}/cluster");
+        let good =
+            nano_server_net::cluster_tls::client_config(&cluster_tls_paths("client")).unwrap();
+        let (mut ws, _) = connect_cluster_ws(
+            url.as_str().into_client_request().unwrap(),
+            select_connector(&url, Some(good)).unwrap(),
+        )
+        .await
+        .unwrap();
+        ws.send(Message::Text("ping".into())).await.unwrap();
+        let echoed = ws.next().await.unwrap().unwrap();
+        assert_eq!(echoed.into_text().unwrap().as_str(), "ping");
+
+        let rogue = nano_server_net::cluster_tls::client_config(
+            &nano_server_net::cluster_tls::ClusterTlsPaths {
+                ca: Some(cluster_tls_fixture("ca.pem")),
+                ..cluster_tls_paths("rogue")
+            },
+        )
+        .unwrap();
+        let refused = connect_cluster_ws(
+            url.as_str().into_client_request().unwrap(),
+            select_connector(&url, Some(rogue)).unwrap(),
+        )
+        .await;
+        assert!(
+            refused.is_err(),
+            "a rogue client certificate must not open a peer link"
+        );
     }
 
     #[test]

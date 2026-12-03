@@ -9,13 +9,22 @@ description = "Low-level serve/listener primitives shared by the nanobpm gateway
 # `axum::serve::Listener` + `axum::extract::connect_info::{Connected, IncomingStream}`.
 axum = { version = "0.8" }
 # The wrapped `TcpListener`/`TcpStream` the listener accepts on.
-tokio = { version = "1", features = ["net", "time"] }
+tokio = { version = "1", features = ["net", "time", "rt", "sync"] }
+# Peer TLS on the intra-cluster channel (issue #2302): the `/cluster` internal
+# listener terminates TLS (optionally mutual) and the peer uplink dials `wss://`.
+# `ring` only (no aws-lc C build), matching reqwest's rustls backend.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+webpki-roots = "1"
 # The `401` JSON body of the remote-auth layer (issue #2299).
 serde_json = "1"
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
+tokio = { version = "1", features = ["macros", "rt", "io-util"] }
 tower = { version = "0.5", features = ["util"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 
 [lints.clippy]
 # Epic #1357 ratchet: this crate has no production `.unwrap()`/`.expect()`

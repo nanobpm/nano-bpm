@@ -36223,10 +36223,21 @@ async fn main() {
     // isolation) or merged into the public app behind the shared secret.
     let cluster_secret = falcon::cluster_secret_from_env();
     let internal_addr = falcon::internal_addr_from_env();
+    // Peer TLS (#2302 item 4): optional (mutual) TLS on the internal listener.
+    let cluster_tls_paths = nano_server_net::cluster_tls::ClusterTlsPaths::from_env();
+    let cluster_tls = match nano_server_net::cluster_tls::server_config(&cluster_tls_paths) {
+        Ok(config) => config,
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        }
+    };
     let cluster_mount = match falcon::plan_cluster_channel(
         server.engine.topology().is_single_node(),
         cluster_secret.is_some(),
         internal_addr.is_some(),
+        cluster_tls.is_some(),
     ) {
         Ok(mount) => mount,
         Err(e) => {
@@ -37519,16 +37530,39 @@ async fn main() {
             .local_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| internal_addr.to_string());
-        tracing::info!("intra-cluster /cluster channel on dedicated internal listener {bound}");
-        tokio::spawn(async move {
+        if let Some(tls) = cluster_tls {
+            tracing::info!(
+                mutual = cluster_tls_paths.is_mutual(),
+                "intra-cluster /cluster channel on dedicated internal TLS listener {bound}"
+            );
             #[allow(
                 clippy::expect_used,
-                reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
+                reason = "startup-only: wrapping the freshly bound internal listener; failure is an unrecoverable boot error"
             )]
-            axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
-                .await
-                .expect("internal cluster server error");
-        });
+            let tls_listener =
+                nano_server_net::cluster_tls::TlsListener::new(internal_listener, tls)
+                    .expect("internal cluster TLS listener");
+            tokio::spawn(async move {
+                #[allow(
+                    clippy::expect_used,
+                    reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
+                )]
+                axum::serve(tls_listener, internal_cluster_router)
+                    .await
+                    .expect("internal cluster server error");
+            });
+        } else {
+            tracing::info!("intra-cluster /cluster channel on dedicated internal listener {bound}");
+            tokio::spawn(async move {
+                #[allow(
+                    clippy::expect_used,
+                    reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
+                )]
+                axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
+                    .await
+                    .expect("internal cluster server error");
+            });
+        }
     }
 
     // Tell the console worker supervisor which port to dial for the command
