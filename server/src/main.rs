@@ -8247,8 +8247,6 @@ fn parse_handoff_write_pause(v: Option<&str>) -> std::time::Duration {
     std::time::Duration::from_millis(ms)
 }
 
-/// How often the deployment-log reconciler checks partition 0's leadership
-/// term (#2284).
 /// Bound on one partition's durability barrier in the in-flight re-drive
 /// scan (#2404): past it the partition is withheld for that pass.
 const IN_FLIGHT_SCAN_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
@@ -8260,6 +8258,35 @@ async fn durable_within(durable: impl std::future::Future<Output = bool>, bound:
     tokio::time::timeout(bound, durable).await.unwrap_or(false)
 }
 
+/// Gates each partition's scanned events on its durability barrier: every
+/// barrier is awaited concurrently and bounded by `bound`, so a writer
+/// stalled on one partition neither stalls the others nor the caller
+/// (#2404). A partition not durable in time contributes nothing this pass.
+async fn gate_on_durability<P, E, F>(scanned: Vec<(P, Vec<E>, F)>, bound: Duration) -> Vec<E>
+where
+    P: std::fmt::Debug,
+    F: std::future::Future<Output = bool>,
+{
+    let gated = scanned.into_iter().map(|(p, events, durable)| async move {
+        if durable_within(durable, bound).await {
+            events
+        } else {
+            tracing::warn!(
+                partition = ?p,
+                "in-flight re-drive skipped this pass: the partition's journal writes are not durable"
+            );
+            Vec::new()
+        }
+    });
+    futures_util::future::join_all(gated)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// How often the deployment-log reconciler checks partition 0's leadership
+/// term (#2284).
 const DEPLOYMENT_LOG_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Bound on partition 0's read barrier before a reconcile pass (#2284): a
@@ -15029,22 +15056,7 @@ impl ServerImpl {
         // the scan of the others nor the shared re-drive loop (#2404,
         // Copilot r4790466091). A partition whose barrier is not durable in
         // time is withheld for this pass and retried on the next one.
-        let gated = scanned.into_iter().map(|(p, events, durable)| async move {
-            if durable_within(durable, IN_FLIGHT_SCAN_BARRIER_TIMEOUT).await {
-                events
-            } else {
-                tracing::warn!(
-                    partition = p,
-                    "in-flight re-drive skipped this pass: the partition's journal writes are not durable"
-                );
-                Vec::new()
-            }
-        });
-        futures_util::future::join_all(gated)
-            .await
-            .into_iter()
-            .flatten()
-            .collect()
+        gate_on_durability(scanned, IN_FLIGHT_SCAN_BARRIER_TIMEOUT).await
     }
 
     /// Re-drives every buffered delivery still unacknowledged since the
@@ -66445,10 +66457,6 @@ mod subscription_placement_tests {
         (instance, message_partition)
     }
 
-    /// #2404 (Copilot r4789934964): the re-drive scan reads live engine
-    /// state, which may run ahead of its journal write. Nothing it yields may
-    /// be exposed before that write is durable: with the partition's writer
-    /// gone (the write can never persist) the scan exposes nothing.
     /// A barrier that never resolves (a writer stalled in fsync) is bounded
     /// and fails closed, while a durable or failed one passes through (#2404,
     /// Copilot r4790466091).
@@ -66466,13 +66474,23 @@ mod subscription_placement_tests {
     async fn stalled_barrier_does_not_block_other_partitions() {
         let bound = Duration::from_secs(5);
         let start = tokio::time::Instant::now();
-        let stalled = durable_within(std::future::pending::<bool>(), bound);
-        let healthy = durable_within(async { true }, bound);
-        let (s, h) = tokio::join!(stalled, healthy);
-        assert!(!s && h);
+        let stalled: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> =
+            Box::pin(std::future::pending::<bool>());
+        let healthy: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> =
+            Box::pin(async { true });
+        let events = gate_on_durability(
+            vec![(0u32, vec!["a"], stalled), (1, vec!["b"], healthy)],
+            bound,
+        )
+        .await;
+        assert_eq!(events, vec!["b"]);
         assert!(start.elapsed() <= bound + Duration::from_millis(1));
     }
 
+    /// #2404 (Copilot r4789934964): the re-drive scan reads live engine
+    /// state, which may run ahead of its journal write. Nothing it yields may
+    /// be exposed before that write is durable: with the partition's writer
+    /// gone (the write can never persist) the scan exposes nothing.
     #[tokio::test]
     async fn in_flight_scan_exposes_nothing_before_its_journal_write_is_durable() {
         let dir = std::env::temp_dir().join(format!(
