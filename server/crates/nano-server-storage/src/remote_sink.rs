@@ -51,6 +51,29 @@ pub fn exporter_secret_ok(presented: Option<&[u8]>, expected: &[u8]) -> bool {
     diff == 0 && !expected.is_empty()
 }
 
+/// Validates a configured exporter secret (single source of truth for the
+/// node-side `NANOBPMN_EXPORTER_SECRET` and the service's
+/// `NANO_EXPORTER_SECRET`; issue #2302). Rejects a blank value, surrounding
+/// whitespace (e.g. a trailing newline from a secret file), any control
+/// character, and anything that is not a valid HTTP header value — a secret
+/// that cannot be sent in [`EXPORTER_SECRET_HEADER`] would otherwise fail every
+/// delivery while the process reports healthy.
+pub fn validate_exporter_secret(raw: &str) -> Result<&str, &'static str> {
+    if raw.trim().is_empty() {
+        return Err("secret is blank");
+    }
+    if raw.trim() != raw {
+        return Err("secret has leading or trailing whitespace");
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("secret contains a control character");
+    }
+    if reqwest::header::HeaderValue::from_str(raw).is_err() {
+        return Err("secret is not a valid HTTP header value");
+    }
+    Ok(raw)
+}
+
 /// True when `endpoint` would carry export batches (and the shared secret) in
 /// clear text over a network: an `http://` URL whose host is not loopback.
 /// `https://` and loopback `http://` endpoints are not flagged. The URL is
@@ -560,6 +583,30 @@ mod tests {
     use nanobpmn_engine_core::Event;
 
     use super::*;
+
+    #[test]
+    fn validate_exporter_secret_rejects_header_invalid_values() {
+        for bad in [
+            "",
+            " ",
+            "\n",
+            "secret\n",
+            "secret\r\n",
+            " secret",
+            "secret\t",
+            "se\ncret",
+            "se\rcret",
+            "se\u{7f}cret",
+            "se\0cret",
+            "se\tcret",
+            "s\u{e9}cret\u{85}",
+        ] {
+            assert!(validate_exporter_secret(bad).is_err(), "{bad:?} accepted");
+        }
+        for good in ["topsecret", "a b", "s3cr3t!@#$%^&*()_+-=", "x"] {
+            assert_eq!(validate_exporter_secret(good), Ok(good));
+        }
+    }
 
     fn created(key: Key) -> Event {
         Event::ProcessInstanceCreated {

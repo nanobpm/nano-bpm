@@ -6462,15 +6462,22 @@ impl ReadExporterCfg {
                 "read-model exporter: NANOBPMN_EXPORTER_ENDPOINT {endpoint} is plain http to a non-loopback host; export batches and the exporter secret travel unencrypted — use https://"
             );
         }
-        let secret = std::env::var("NANOBPMN_EXPORTER_SECRET")
-            .ok()
-            .filter(|s| !s.trim().is_empty());
-        if secret.is_none() {
-            tracing::error!(
-                "read-model exporter: NANOBPMN_EXPORTER_SECRET unset; nano-exporter will reject every batch (401)"
-            );
+        let raw = std::env::var("NANOBPMN_EXPORTER_SECRET").ok();
+        match raw.as_deref().map(remote_sink::validate_exporter_secret) {
+            Some(Ok(s)) => Some(s.to_string()),
+            Some(Err(e)) => {
+                tracing::error!(
+                    "read-model exporter: NANOBPMN_EXPORTER_SECRET invalid ({e}); not sending it, nano-exporter will reject every batch (401) — fix the configured value"
+                );
+                None
+            }
+            None => {
+                tracing::error!(
+                    "read-model exporter: NANOBPMN_EXPORTER_SECRET unset; nano-exporter will reject every batch (401)"
+                );
+                None
+            }
         }
-        secret
     }
 
     fn transport(endpoint: &Option<String>) -> std::sync::Arc<dyn remote_sink::BatchTransport> {

@@ -37,7 +37,9 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
-use nano_server_storage::remote_sink::{EXPORTER_SECRET_HEADER, exporter_secret_ok};
+use nano_server_storage::remote_sink::{
+    EXPORTER_SECRET_HEADER, exporter_secret_ok, validate_exporter_secret,
+};
 use serde_json::Value;
 
 /// Default concurrent `/ingest` requests admitted before shedding with 503.
@@ -75,9 +77,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let bind = std::env::var("NANO_EXPORTER_BIND").unwrap_or_else(|_| "127.0.0.1:9700".to_string());
     let secret = std::env::var("NANO_EXPORTER_SECRET")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .ok_or("nano-exporter: NANO_EXPORTER_SECRET is required (shared with the nodes' NANOBPMN_EXPORTER_SECRET)")?;
+        .map_err(|_| "nano-exporter: NANO_EXPORTER_SECRET is required (shared with the nodes' NANOBPMN_EXPORTER_SECRET)".to_string())
+        .and_then(|s| {
+            validate_exporter_secret(&s)
+                .map_err(|e| format!("nano-exporter: NANO_EXPORTER_SECRET invalid: {e}"))?;
+            Ok(s)
+        })?;
     let max_concurrency = std::env::var("NANO_EXPORTER_MAX_CONCURRENCY")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
