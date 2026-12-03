@@ -3620,7 +3620,11 @@ pub fn replicated_command_limit_bytes() -> u64 {
 /// by [`install_group`] (same deployment key, or for a key-less DMN seed the
 /// same DRG), groups keep their first-appearance order and each group keeps
 /// its internal order (a DRG still precedes its decisions; a suspension record
-/// stays after the versions it follows). Whole groups are packed greedily.
+/// stays after the versions it follows). Groups whose seed spans interleave
+/// are merged into one unit kept in seed order (#2284 round 10), so a batch
+/// boundary never publishes a record ahead of one the seed placed before it
+/// (e.g. a caller ahead of its callee); a merged unit too large for one batch
+/// falls back to its groups. Whole units are packed greedily.
 /// Only a group that ALONE exceeds the limit — which deploy admission
 /// ([`oversized_install_record`]) refuses for every new deployment, so only a
 /// legacy one can — is split per record, since it could otherwise never be
@@ -3636,15 +3640,53 @@ pub fn chunk_install_deployment(
     // Group by deployment, in first-appearance order.
     let mut index: std::collections::HashMap<InstallGroup, usize> =
         std::collections::HashMap::new();
-    let mut groups: Vec<Vec<(nanobpmn_engine_core::Event, u64, u64)>> = Vec::new();
+    let mut raw: Vec<Vec<(usize, nanobpmn_engine_core::Event, u64, u64)>> = Vec::new();
     for (i, event) in events.into_iter().enumerate() {
         let (e_exact, e_approx) = install_record_bytes(&event);
         let slot = *index.entry(install_group(&event, i)).or_insert_with(|| {
-            groups.push(Vec::new());
-            groups.len() - 1
+            raw.push(Vec::new());
+            raw.len() - 1
         });
-        if let Some(group) = groups.get_mut(slot) {
-            group.push((event, e_exact, e_approx));
+        if let Some(group) = raw.get_mut(slot) {
+            group.push((i, event, e_exact, e_approx));
+        }
+    }
+    // Interleaved groups merge into one atomic unit (#2284 round 10): if a
+    // group's seed span `[first, last]` overlaps a later group's, publishing
+    // either whole group first would expose a record before something the
+    // seed placed ahead of it (e.g. `[form(D2), callee(D1), caller(D2)]`
+    // would publish the caller before its callee). Merging overlapping spans
+    // and keeping seed order inside each unit means every batch boundary is a
+    // prefix cut of the seed, so the seed's dependency order is preserved.
+    // A merged unit that cannot fit one batch falls back to its constituent
+    // groups (first-appearance order), so a deployment is still never split.
+    type Rec = (usize, nanobpmn_engine_core::Event, u64, u64);
+    let mut units: Vec<Vec<Vec<Rec>>> = Vec::new();
+    let mut unit_last = 0usize;
+    for group in raw {
+        let first = group.first().map_or(0, |r| r.0);
+        let last = group.last().map_or(0, |r| r.0);
+        match units.last_mut() {
+            Some(unit) if first <= unit_last => unit.push(group),
+            _ => units.push(vec![group]),
+        }
+        unit_last = unit_last.max(last);
+    }
+    let mut groups: Vec<Vec<(nanobpmn_engine_core::Event, u64, u64)>> = Vec::new();
+    for unit in units {
+        let (u_exact, u_approx) = unit.iter().flatten().fold((0u64, 0u64), |(x, a), r| {
+            (x.saturating_add(r.2), a.saturating_add(r.3))
+        });
+        let strip = |g: Vec<Rec>| g.into_iter().map(|(_, e, x, a)| (e, x, a)).collect();
+        if unit.len() > 1
+            && env_exact.saturating_add(u_exact) <= limit
+            && env_approx.saturating_add(u_approx) <= limit
+        {
+            let mut merged: Vec<Rec> = unit.into_iter().flatten().collect();
+            merged.sort_by_key(|r| r.0);
+            groups.push(strip(merged));
+        } else {
+            groups.extend(unit.into_iter().map(strip));
         }
     }
     let mut batches = Vec::new();
@@ -6152,6 +6194,56 @@ mod tests {
         assert_eq!(d, c, "a DRG stays with its decisions");
         // Nothing lost or duplicated, and every batch passes admission.
         assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), events.len());
+        for batch in &batches {
+            assert!(one(batch.clone()) <= limit);
+        }
+    }
+
+    /// #2284 round 10: interleaved deployments must not be reordered — a
+    /// caller published before its callee would let a create between batches
+    /// raise a called-element incident.
+    #[test]
+    fn chunk_install_deployment_keeps_seed_order_across_interleaved_deployments() {
+        use nanobpmn_engine_core::Event as E;
+        let process = |dk: u64, id: &str| E::ProcessDeployed {
+            deployment_key: dk,
+            process_definition_key: dk * 10,
+            version: 1,
+            process: ProcessBuilder::new(format!("{id}{}", "x".repeat(3_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let form = |dk: u64| E::FormDeployed {
+            deployment_key: dk,
+            form_key: dk * 10 + 1,
+            version: 1,
+            form_id: format!("f{dk}"),
+            resource_name: "f.form".to_string(),
+            schema: "y".repeat(3_000),
+            version_tag: None,
+        };
+        let events = vec![
+            form(2),
+            process(1, "callee"),
+            process(2, "caller"),
+            process(3, "other"),
+        ];
+        let one = |evs: Vec<E>| {
+            submission_bytes(&ReplicatedCommand::new(
+                Command::InstallDeployment { events: evs },
+                u64::MAX,
+            ))
+        };
+        // Room for the interleaved unit but not for the extra deployment too.
+        let limit = one(events[..3].to_vec()) + 1_000;
+        let batches = chunk_install_deployment(events.clone(), limit);
+        assert!(batches.len() >= 2, "{batches:?}");
+        // Every batch boundary is a prefix cut of the seed.
+        let flat: Vec<E> = batches.iter().flatten().cloned().collect();
+        assert_eq!(flat, events, "seed order must be preserved");
         for batch in &batches {
             assert!(one(batch.clone()) <= limit);
         }
