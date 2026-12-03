@@ -1554,6 +1554,7 @@ dependencies = [
  "anyhow",
  "crc32fast",
  "flate2",
+ "nano-server-net",
  "nanobpmn-engine-core",
  "nanobpmn-read-model",
  "prometheus",

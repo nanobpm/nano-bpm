@@ -1,5 +1,6 @@
 //! Drift guard (issue #2302): `nano_server_net::secret_eq` is the only
-//! shared-secret comparison in the gateway. Three hand-rolled copies once
+//! shared-secret comparison in the gateway (cluster secret, remote bearer, console triggers, exporter
+//! `/ingest`). Hand-rolled hand-rolled copies once
 //! existed, each returning early on a length mismatch; a fix to one never
 //! reached the others. This fails if a local copy reappears.
 #![allow(
@@ -36,6 +37,10 @@ fn no_local_secret_comparison_outside_secret_eq() {
         "fn ct_eq",
         "fn secure_eq",
         "fn timing_safe_eq",
+        // A hand-rolled digest compare (the exporter `/ingest` check once
+        // carried one): hashing the presented credential outside secret.rs.
+        "Sha256::digest(presented)",
+        ".ct_eq(",
     ];
     let mut offenders = Vec::new();
     for file in files {
