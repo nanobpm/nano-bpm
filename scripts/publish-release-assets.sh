@@ -31,23 +31,41 @@ fi
 published="$(gh release view "$tag" --repo "$repo" --json assets -q '.assets[].name')"
 if grep -qx SHA256SUMS <<<"$published"; then
   tmp="$(mktemp -d)"
+  trap 'rm -rf "$tmp"' EXIT
   gh release download "$tag" --repo "$repo" --pattern SHA256SUMS --dir "$tmp"
-  # Every asset present on both sides must carry the same checksum.
-  while read -r sum name; do
-    name="${name#\*}"
-    theirs="$(awk -v n="$name" '{ f = $2; sub(/^\*/, "", f) } f == n { print $1 }' "$tmp/SHA256SUMS")"
-    if [ -n "$theirs" ] && [ "$theirs" != "$sum" ]; then
-      echo "::error::$name on release $tag has sha256 $theirs, this build $sum; refusing to replace a published asset" >&2
-      exit 1
-    fi
-  done <"$dir/SHA256SUMS"
+  theirs_file="$tmp/SHA256SUMS"
+else
+  theirs_file=/dev/null
 fi
+# Fail closed: every one of our assets already on the release must be covered
+# by the published SHA256SUMS with the same checksum. A partial earlier run
+# (binaries uploaded, SHA256SUMS not) leaves assets we cannot verify, so they
+# are refused rather than skipped as "already published".
+while read -r sum name; do
+  name="${name#\*}"
+  grep -qx -- "$name" <<<"$published" || continue
+  theirs="$(awk -v n="$name" '{ f = $2; sub(/^\*/, "", f) } f == n { print $1 }' "$theirs_file")"
+  if [ -z "$theirs" ]; then
+    echo "::error::$name is on release $tag but not covered by its published SHA256SUMS (partial earlier upload?); delete the release to re-cut it" >&2
+    exit 1
+  fi
+  if [ "$theirs" != "$sum" ]; then
+    echo "::error::$name on release $tag has sha256 $theirs, this build $sum; refusing to replace a published asset" >&2
+    exit 1
+  fi
+done <"$dir/SHA256SUMS"
 
-for f in "$dir"/*; do
+# SHA256SUMS goes up first, so any later partial upload stays verifiable.
+upload() {
+  local f="$1" name
   name="$(basename "$f")"
   if grep -qx -- "$name" <<<"$published"; then
     echo "= $name already published"
   else
     gh release upload "$tag" "$f" --repo "$repo"
   fi
+}
+upload "$dir/SHA256SUMS"
+for f in "$dir"/*; do
+  [ "$(basename "$f")" = SHA256SUMS ] || upload "$f"
 done

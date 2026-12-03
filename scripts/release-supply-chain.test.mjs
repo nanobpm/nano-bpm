@@ -25,7 +25,9 @@
 // Run: node --test scripts/release-supply-chain.test.mjs
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -149,4 +151,52 @@ test('no workflow or release script disables npm provenance', () => {
     provenanceViolations(text).map((w) => `${file}: ${w}`),
   );
   assert.deepEqual(offenders, []);
+});
+
+// Behavioural: run publish-release-assets.sh against a fake `gh` backed by a directory.
+function runPublish(setup) {
+  const root = mkdtempSync(join(tmpdir(), 'pra-'));
+  const rel = join(root, 'release'), dist = join(root, 'dist'), bin = join(root, 'bin');
+  mkdirSync(dist); mkdirSync(bin);
+  writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash
+rel=${JSON.stringify(rel)}
+case "$1 $2" in
+  "release view") [ -d "$rel" ] || exit 1; [[ " $* " == *" --json "* ]] && ls -1 "$rel"; exit 0;;
+  "release create") mkdir -p "$rel";;
+  "release upload") cp "$4" "$rel/";;
+  "release download") d=""; while [ $# -gt 0 ]; do [ "$1" = --dir ] && d="$2"; shift; done; cp "$rel/SHA256SUMS" "$d/";;
+  *) exit 2;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(join(dist, 'a.bin'), 'build-2');
+  writeFileSync(join(dist, 'b.bin'), 'b');
+  execFileSync('bash', ['-c', 'sha256sum a.bin b.bin > SHA256SUMS'], { cwd: dist });
+  setup(rel);
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'publish-release-assets.sh');
+  const r = spawnSync('bash', [script, 'o/r', 'v1', dist, 't', 'n'], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8' });
+  const files = existsSync(rel) ? readdirSync(rel).sort() : [];
+  rmSync(root, { recursive: true, force: true });
+  return { status: r.status, files, stderr: r.stderr };
+}
+
+test('publish-release-assets: fresh release uploads everything', () => {
+  const r = runPublish(() => {});
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.files, ['SHA256SUMS', 'a.bin', 'b.bin']);
+});
+
+test('publish-release-assets: partial earlier upload without SHA256SUMS fails closed', () => {
+  const r = runPublish((rel) => { mkdirSync(rel); writeFileSync(join(rel, 'a.bin'), 'build-1'); });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /not covered by its published SHA256SUMS/);
+  assert.deepEqual(r.files, ['a.bin']);
+});
+
+test('publish-release-assets: published asset with a different checksum fails closed', () => {
+  const r = runPublish((rel) => {
+    mkdirSync(rel); writeFileSync(join(rel, 'a.bin'), 'build-1');
+    execFileSync('bash', ['-c', 'sha256sum a.bin > SHA256SUMS'], { cwd: rel });
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /refusing to replace/);
 });
