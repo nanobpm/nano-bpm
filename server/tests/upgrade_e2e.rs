@@ -1186,6 +1186,9 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
         wait_ready(&c, id);
     }
     wait_all_partitions_led(&c);
+    // A replicated cluster starts with no demo process (#2224: deployments go
+    // through the Raft log), so deploy the one `create_instances` starts.
+    deploy_resource(&c, 0, "demo.bpmn", &demo_bpmn());
     let mut keys = create_instances(&c, 0, 6);
     assert_visible_everywhere(&mut c, &keys);
 
@@ -1302,29 +1305,7 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
     // post-latch log with legacy semantics.
     c.kill(2);
     c.start(2, Bin::Old);
-    let deadline = Instant::now() + Duration::from_secs(90);
-    let status = loop {
-        if let Some(status) = c.exited(2) {
-            break status;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the old binary kept running on post-latch data\n{}",
-            tail(&c.log_of_boot(2, c.last_boot(2)))
-        );
-        std::thread::sleep(Duration::from_millis(200));
-    };
-    let old_log = c.log_of_boot(2, c.last_boot(2));
-    assert!(
-        !status.success(),
-        "the old binary exited successfully on post-latch data\n{}",
-        tail(&old_log)
-    );
-    assert!(
-        old_log.contains("cannot replay") && old_log.contains("fail-closed"),
-        "the old binary did not refuse post-latch data with a clear error\n{}",
-        tail(&old_log)
-    );
+    assert_old_binary_refuses_post_latch_data(&mut c, 2);
 
     assert_latch_ordering(&c, &barrier);
 
@@ -1344,6 +1325,89 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
     keys.extend(create_instances(&c, 0, 2));
     c.kill(2);
     c.assert_no_divergence("after the rollback attempts");
+}
+
+/// Phase-4 rollback refusal: the old binary started on member `id`'s
+/// post-latch data must not serve it with legacy semantics.
+///
+/// A latch whose journal carries a record the old binary cannot replay makes
+/// it exit (`cannot replay` … `fail-closed`). The #2370 call-tree budget
+/// changes the Raft ENTRY format instead (a post-transition entry carries its
+/// command under `call_tree_command`), so the old binary's decoder refuses to
+/// host every partition whose log holds one, and it serves none of them.
+fn assert_old_binary_refuses_post_latch_data(c: &mut Cluster, id: usize) {
+    if feature() == "call-tree-budget-v1" {
+        let refused = |log: &str| {
+            (0..PARTITIONS)
+                .filter(|p| {
+                    log.contains(&format!(
+                        "failed to host partition {p}: missing field `command`"
+                    ))
+                })
+                .count()
+        };
+        wait_for(
+            "the old binary to refuse every partition of its post-transition log",
+            Duration::from_secs(90),
+            || refused(&c.log_of_boot(id, c.last_boot(id))) == PARTITIONS as usize,
+            c,
+        );
+        assert!(
+            !c.log_of_boot(id, c.last_boot(id)).contains(DIVERGENCE),
+            "the old binary applied post-transition entries\n{}",
+            tail(&c.log_of_boot(id, c.last_boot(id)))
+        );
+        c.kill(id);
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let status = loop {
+        if let Some(status) = c.exited(id) {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the old binary kept running on post-latch data\n{}",
+            tail(&c.log_of_boot(id, c.last_boot(id)))
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let old_log = c.log_of_boot(id, c.last_boot(id));
+    assert!(
+        !status.success(),
+        "the old binary exited successfully on post-latch data\n{}",
+        tail(&old_log)
+    );
+    assert!(
+        old_log.contains("cannot replay") && old_log.contains("fail-closed"),
+        "the old binary did not refuse post-latch data with a clear error\n{}",
+        tail(&old_log)
+    );
+}
+
+/// The `demo` process (with DI) `create_instances` starts: its instances
+/// wait at a service task, so they stay ACTIVE for `assert_visible_everywhere`.
+fn demo_bpmn() -> String {
+    r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-demo" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="demo" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:serviceTask id="work"><bpmn:extensionElements><zeebe:taskDefinition type="demo-work" /></bpmn:extensionElements><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:serviceTask>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="work" />
+    <bpmn:sequenceFlow id="f2" sourceRef="work" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-demo">
+    <bpmndi:BPMNPlane id="pl-demo" bpmnElement="demo">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="work_di" bpmnElement="work"><dc:Bounds x="180" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="330" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="180" y="118" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="280" y="118" /><di:waypoint x="330" y="118" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+        .to_string()
 }
 
 /// A one-step BPMN process (with DI) whose instances complete on creation.
