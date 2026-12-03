@@ -192,6 +192,35 @@ test('cleans up a separate-group descendant when the watchdog is cancelled', { s
   assert.equal(alive, false, 'a cancelled run must not leak separate-group descendants');
 });
 
+test('escalates to SIGKILL when a cancelled command ignores SIGTERM', { skip: !linux }, () => {
+  // A command that traps SIGTERM never exits, so without a bounded grace the
+  // watchdog (and the setsid'd worker) would outlive the cancelled job.
+  const r = spawnSync(
+    'bash',
+    ['-c', `node '${script}' --kill-grace 1 -- sh -c 'trap "" TERM; (setsid sh -c "trap \\"\\" TERM; echo \\$\\$; exec sleep 60" &); while :; do sleep 0.1; done' & w=$!; sleep 1.5; kill -TERM $w; wait $w; echo "status=$?"`],
+    { encoding: 'utf8', timeout: 20000 },
+  );
+  assert.equal(r.error, undefined, 'the watchdog must exit after the grace period');
+  const [pidLine, statusLine] = r.stdout.trim().split('\n');
+  const pid = Number(pidLine);
+  assert.ok(pid > 0, r.stdout + r.stderr);
+  assert.equal(statusLine, 'status=137', r.stderr);
+  assert.match(r.stderr, /ignored SIGTERM/);
+  let alive = true;
+  const deadline = Date.now() + 5000;
+  while (alive && Date.now() < deadline) {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      alive = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) !== 'Z';
+    } catch {
+      alive = false;
+    }
+    if (alive) spawnSync('sleep', ['0.05']);
+  }
+  if (alive) spawnSync('kill', ['-9', String(pid)]);
+  assert.equal(alive, false, 'a SIGTERM-ignoring run must not leak workers');
+});
+
 test('runs main() from a spaced checkout path (no fail-open entry guard)', { skip: !linux }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'wd spaced %20 '));
   try {

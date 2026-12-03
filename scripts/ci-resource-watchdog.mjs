@@ -37,6 +37,7 @@ export const DEFAULTS = Object.freeze({
   maxTasks: 20000,
   interval: 2,
   heartbeat: 30,
+  killGrace: 10,
 });
 
 export function parseArgs(argv) {
@@ -47,6 +48,7 @@ export function parseArgs(argv) {
     '--max-tasks': 'maxTasks',
     '--interval': 'interval',
     '--heartbeat': 'heartbeat',
+    '--kill-grace': 'killGrace',
   };
   let i = 0;
   while (i < argv.length && argv[i] !== '--') {
@@ -294,9 +296,23 @@ function main() {
     }
   }, opts.interval * 1000);
   let cancelled = false;
+  let grace = null;
   const forward = (sig) => {
     cancelled = true;
     signal(-child.pid, sig);
+    // A command that ignores or hangs on the forwarded signal would never
+    // exit, so the sweep below would never run and the watchdog (plus every
+    // separate-group worker) would linger. Escalate to a full SIGKILL sweep
+    // after a bounded grace period, or at once on a repeated signal (#2425).
+    if (grace) {
+      clearTimeout(grace);
+      killTree(child.pid, token);
+      return;
+    }
+    grace = setTimeout(() => {
+      log(`command ignored ${sig} for ${opts.killGrace}s — killing run`);
+      killTree(child.pid, token);
+    }, opts.killGrace * 1000);
   };
   process.on('SIGTERM', () => forward('SIGTERM'));
   process.on('SIGINT', () => forward('SIGINT'));
@@ -307,6 +323,7 @@ function main() {
   });
   child.on('exit', (code, signal) => {
     clearInterval(tick);
+    if (grace) clearTimeout(grace);
     if (killed) {
       process.exit(WATCHDOG_EXIT);
     }
