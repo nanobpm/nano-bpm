@@ -3786,7 +3786,7 @@ pub fn chunk_install_deployment(
             batches.push(publish(std::mem::take(&mut current)));
         }
         let first = batches.len();
-        let unit = install_unit_id(&group);
+        let unit = install_unit_id(install_attempt_nonce(), &group);
         let (mut sx, mut sa) = staged_env;
         for (event, e_exact, e_approx) in group {
             let over = sx.saturating_add(e_exact) > limit || sa.saturating_add(e_approx) > limit;
@@ -3820,12 +3820,37 @@ pub fn chunk_install_deployment(
     batches
 }
 
-/// The id of a staged install unit (#2387): FNV-1a over the canonical JSON of
-/// every record, so every batch of one unit carries the same id and the
-/// receiving partition refuses a batch of any other (interleaved) unit.
-/// Deterministic across nodes and builds; never `0` (no unit).
-fn install_unit_id(records: &[(nanobpmn_engine_core::Event, u64, u64)]) -> u64 {
+/// A fresh nonce for one staging ATTEMPT (#2387): two reconciler runs of an
+/// identical seed must not share a unit id, or `A.Begin, A.Continue,
+/// B.Begin, A.Commit` would publish A's tail over B's partial buffer. Unique
+/// per process (a counter) and across nodes/restarts (wall clock and pid
+/// mixed in). Only the proposer draws it; the id is replicated in the
+/// command, so apply stays deterministic.
+fn install_attempt_nonce() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or_default();
+    let mut z =
+        nanos ^ (u64::from(std::process::id()) << 32) ^ n.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// The id of a staged install unit (#2387): FNV-1a over the attempt `nonce`
+/// and the canonical JSON of every record, so every batch of one attempt
+/// carries the same id and the receiving partition refuses a batch of any
+/// other unit — or of another attempt at the same unit. Never `0` (no unit).
+fn install_unit_id(nonce: u64, records: &[(nanobpmn_engine_core::Event, u64, u64)]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in nonce.to_le_bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
     for (event, _, _) in records {
         let bytes = serde_json::to_vec(event).unwrap_or_default();
         for b in bytes.iter().chain(b"\n") {
@@ -6445,6 +6470,18 @@ mod tests {
     /// its last batch; so is a single legacy deployment that alone exceeds
     /// the limit. Independent units still publish batch by batch.
     #[test]
+    fn two_attempts_at_an_identical_seed_get_distinct_unit_ids() {
+        // #2387: overlapping reconciler runs of the same seed must be fenced
+        // from each other, so their staged ids must differ.
+        let records = vec![(Event::DeploymentInstallStagingCleared {}, 1, 1)];
+        let a = install_unit_id(install_attempt_nonce(), &records);
+        let b = install_unit_id(install_attempt_nonce(), &records);
+        assert_ne!(a, b);
+        assert_ne!(a, 0);
+        assert_ne!(b, 0);
+    }
+
+    #[test]
     fn an_over_limit_install_unit_is_staged_and_published_by_its_last_batch() {
         use nanobpmn_engine_core::{Event as E, InstallStage as S};
         let process = |dk: u64, pdk: u64, id: &str| E::ProcessDeployed {
@@ -6642,7 +6679,7 @@ mod tests {
             // #2387: a staged install claiming the unstaged version (what a
             // pre-#2387 proposer could never write, and a stripped stage
             // would silently publish).
-            r#"{"command":{"InstallDeployment":{"events":[],"stage":"Begin"}},"now":1,"entry_version":2}"#
+            r#"{"command":{"InstallDeployment":{"events":[],"stage":{"Begin":{"unit":1}}}},"now":1,"entry_version":2}"#
                 .to_string(),
             r#"{"command":{"InstallDeployment":{"events":[]}},"now":1,"entry_version":3}"#
                 .to_string(),
@@ -6651,6 +6688,12 @@ mod tests {
             r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"entry_version":4}"#
                 .to_string(),
         ];
+        // The staged payload above is well-formed: under its own version it
+        // decodes, so its rejection at version 2 is the version guard (and
+        // not a payload decode error).
+        let staged_ok = r#"{"command":{"InstallDeployment":{"events":[],"stage":{"Begin":{"unit":1}}}},"now":1,"entry_version":3}"#;
+        let staged: ReplicatedCommand = serde_json::from_str(staged_ok).unwrap();
+        assert_eq!(staged.entry_version, ENTRY_VERSION_STAGED_INSTALL);
         for line in rejected {
             assert!(
                 serde_json::from_str::<ReplicatedCommand>(&line).is_err(),

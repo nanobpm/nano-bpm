@@ -73838,15 +73838,22 @@ mod read_exporter_cfg_log_tests {
 }
 
 /// The outcome of a committed install batch (#2387). A `Commit` that emitted
-/// nothing was refused by the partition: its unit was not the one staged
-/// (another, interleaved staged run replaced it), so nothing of the unit was
-/// published. That is an error (409), so the caller marks the deployment log
+/// that did not emit `DeploymentInstallStagingCleared` was refused by the
+/// partition: its unit was not the one staged (another, interleaved staged
+/// run replaced it), so nothing of the unit was published. A refused Commit
+/// may still emit unrelated events (e.g. activation markers from draining),
+/// so "emitted something" is not proof of publication; the clear marker,
+/// which every accepted Commit emits, is. That is an error (409), so the caller marks the deployment log
 /// reconciler pending instead of treating the unit as installed.
 fn install_commit_outcome(
     stage: nanobpmn_engine_core::InstallStage,
     emitted: &[Event],
 ) -> Result<(), (u16, String)> {
-    if matches!(stage, nanobpmn_engine_core::InstallStage::Commit { .. }) && emitted.is_empty() {
+    if matches!(stage, nanobpmn_engine_core::InstallStage::Commit { .. })
+        && !emitted
+            .iter()
+            .any(|e| matches!(e, Event::DeploymentInstallStagingCleared {}))
+    {
         return Err((
             409,
             format!(
@@ -73870,6 +73877,14 @@ mod install_commit_outcome_tests {
         assert_eq!(install_commit_outcome(unit, &[]).map_err(|e| e.0), Err(409));
         let cleared = [nanobpmn_engine_core::Event::DeploymentInstallStagingCleared {}];
         assert!(install_commit_outcome(unit, &cleared).is_ok());
+        // A refused Commit that still drained an unrelated event (any event
+        // other than the clear marker) is NOT a published unit.
+        let unrelated =
+            [nanobpmn_engine_core::Event::EventGatewayRuntimeActivated { partition: 1 }];
+        assert_eq!(
+            install_commit_outcome(unit, &unrelated).map_err(|e| e.0),
+            Err(409)
+        );
         assert!(install_commit_outcome(InstallStage::Publish, &[]).is_ok());
         assert!(install_commit_outcome(InstallStage::Continue { unit: 5 }, &[]).is_ok());
     }
