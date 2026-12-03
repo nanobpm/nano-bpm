@@ -8,10 +8,7 @@
 // token scope. Local composites (`uses: ./...`) and `docker://` refs pinned by
 // digest are exempt from the SHA rule.
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -109,11 +106,23 @@ function stepWith(lines, i) {
 
 // setup-uv's own cache key has no scope prefix, so outside 'ci' it is off.
 const UV_CACHE_GATE = "${{ inputs.cache-scope == 'ci' }}";
-const SCOPE_PREFIX = "${{ inputs.cache-scope != 'ci' && format('{0}-', inputs.cache-scope) || '' }}";
+// Every cache step in a composite is gated on this, so release scope restores nothing (#2286).
+const CI_GATE = "inputs.cache-scope == 'ci'";
+
+/** The whole step (from its `- ` line to the next step) containing line index i. */
+function stepAround(lines, i) {
+  let start = i;
+  while (start > 0 && !/^\s*-\s/.test(lines[start])) start--;
+  const indent = lines[start].search(/-/);
+  let end = start + 1;
+  while (end < lines.length && !(lines[end].search(/\S/) <= indent && lines[end].trim())) end++;
+  return lines.slice(start, end).join('\n');
+}
 
 /**
- * Release/publish cache rules (#2286): a release job restores only caches
- * under the release-scoped key prefix, which CI never writes. Flags direct
+ * Release/publish cache rules (#2286): a release job restores no cache at
+ * all (actions/cache extracts with `tar -P`, so a poisoned entry can overwrite
+ * files outside its path, including any verifier). Flags direct
  * cache restores, `cache:` inputs of setup-* actions, an engine-wasm-pkg that
  * runs rust-cache, and any cache-bearing local action without
  * `cache-scope: release`.
@@ -164,16 +173,17 @@ export function releaseCacheUses(text, cacheBearing) {
   return bad;
 }
 
-/** Cache-bearing composite rules: every cache key is scope-prefixed and the scope is forwarded. */
+/** Cache-bearing composite rules: every cache step is gated on the ci scope and the scope is forwarded. */
 export function unscopedActionCaches(name, text, cacheBearing) {
   const bad = [];
   if (!/^\s{2}cache-scope:\s*$/m.test(text) || !/default:\s*'ci'/.test(text)) bad.push(`${name}: no cache-scope input defaulting to 'ci'`);
   const lines = unquoteUses(text).split('\n');
   lines.forEach((line, i) => {
-    if (/^\s*key:\s*/.test(line) && !line.includes(`key: ${SCOPE_PREFIX}`)) bad.push(`${name}:${i + 1}: cache key not scope-prefixed`);
-    if (/^\s*restore-keys:/.test(line)) {
-      for (let j = i + 1; j < lines.length && !/^\s*[\w-]+:/.test(lines[j]) && !/^\s*-\s/.test(lines[j]); j++) {
-        if (lines[j].trim() && !lines[j].trim().startsWith('#') && !lines[j].trim().startsWith(SCOPE_PREFIX)) bad.push(`${name}:${j + 1}: restore key not scope-prefixed`);
+    if (/uses:\s*(actions\/cache(\/restore)?|Swatinem\/rust-cache)@/.test(line.replace(/(^|\s)#.*$/, ''))) {
+      const cond = stepAround(lines, i).match(/^\s*(?:-\s+)?if:\s*(.*)$/m);
+      // The gate must be a top-level conjunct, not hidden behind an `||`.
+      if (!cond || !cond[1].includes(CI_GATE) || /\|\|/.test(cond[1].replace(/\([^()]*\)/g, ''))) {
+        bad.push(`${name}:${i + 1}: cache step not gated on the ci scope`);
       }
     }
     if (/uses:\s*astral-sh\/setup-uv@/.test(line) && !stepWith(lines, i).includes(`enable-cache: ${UV_CACHE_GATE}`)) {
@@ -198,7 +208,7 @@ function loadActions() {
 
 const isRelease = (name) => /\/(release|publish)-[^/]+$/.test(name);
 
-test('release and publish workflows restore only release-scoped caches', () => {
+test('release and publish workflows restore no cache', () => {
   const bearing = cacheBearingActions(loadActions());
   const bad = yamlFiles()
     .filter(({ workflow, name }) => workflow && isRelease(name))
@@ -206,7 +216,7 @@ test('release and publish workflows restore only release-scoped caches', () => {
   assert.deepEqual(bad, []);
 });
 
-test('cache-bearing composite actions prefix every key with the cache scope and forward it', () => {
+test('cache-bearing composite actions gate every cache step on the ci scope and forward it', () => {
   const actions = loadActions();
   const bearing = cacheBearingActions(actions);
   assert.ok(bearing.has('build-tools') && bearing.has('engine-wasm-pkg'), 'cache-bearing detection is not vacuous');
@@ -270,7 +280,7 @@ test('the release-cache guard flags every CI-shared cache shape', () => {
   ]);
 });
 
-test('the action-scope guard flags unprefixed keys, restore keys and unforwarded scope', () => {
+test('the action-scope guard flags ungated cache steps and unforwarded scope', () => {
   const actions = {
     leaf: 'uses: actions/cache@x\n',
     mid: 'uses: ./.github/actions/leaf\n',
@@ -282,13 +292,13 @@ test('the action-scope guard flags unprefixed keys, restore keys and unforwarded
     'inputs:',
     '  cache-scope:',
     "    default: 'ci'",
+    '    - uses: actions/cache@x',
+    `    - if: ${CI_GATE}`,
     '      uses: actions/cache@x',
-    '      with:',
-    '        key: tools-v1',
-    `        key: ${SCOPE_PREFIX}tools-v1`,
-    '        restore-keys: |',
-    '          tools-',
-    `          ${SCOPE_PREFIX}tools-`,
+    "    - if: inputs.x == 'y' || inputs.cache-scope == 'ci'",
+    '      uses: Swatinem/rust-cache@x',
+    `    - if: (inputs.a || inputs.b) && ${CI_GATE}`,
+    '      uses: Swatinem/rust-cache@x',
     '    - uses: ./.github/actions/leaf',
     '    - uses: ./.github/actions/leaf',
     '      with:',
@@ -299,12 +309,15 @@ test('the action-scope guard flags unprefixed keys, restore keys and unforwarded
     `        enable-cache: ${UV_CACHE_GATE}`,
   ].join('\n');
   assert.deepEqual(unscopedActionCaches('a', text, new Set(['leaf'])), [
-    'a:6: cache key not scope-prefixed',
-    'a:9: restore key not scope-prefixed',
+    'a:4: cache step not gated on the ci scope',
+    'a:8: cache step not gated on the ci scope',
     'a:11: leaf does not forward cache-scope',
     'a:15: setup-uv cache not gated on the ci scope',
   ]);
-  assert.deepEqual(unscopedActionCaches('b', 'uses: actions/cache@x\n', new Set()), ["b: no cache-scope input defaulting to 'ci'"]);
+  assert.deepEqual(unscopedActionCaches('b', 'uses: actions/cache@x\n', new Set()), [
+    "b: no cache-scope input defaulting to 'ci'",
+    'b:1: cache step not gated on the ci scope',
+  ]);
 });
 
 test('quoted uses: references are caught by every cache check', () => {
@@ -535,44 +548,6 @@ test('the injection guard flags inputs, laundered outputs, and accepts env-passe
   assert.match(bad[7], /w:35: .*inputs\.multi/);
 });
 
-// Release jobs must not run a cached executable unless its digest is pinned
-// (#2286): a compromised main-branch run cannot write the release scope, but
-// pinning the digests also covers a poisoned release-scoped entry.
-const digestsFile = join(root, '.github', 'cached-tool-digests.txt');
-const verifier = join(root, 'scripts', 'verify-cached-tools.sh');
-
-test('release-scoped tool caches are verified against pinned digests', () => {
-  const cargoTool = readFileSync(join(actionsDir, 'cargo-tool', 'action.yml'), 'utf8');
-  assert.match(cargoTool, /verify-cached-tools\.sh/);
-  assert.match(cargoTool, /if: inputs\.cache-scope != 'ci' && steps\.cache\.outputs\.cache-hit == 'true'/);
-  assert.match(cargoTool, /if: steps\.cache\.outputs\.cache-hit != 'true' \|\| steps\.verify\.outcome == 'failure'/);
-  // Every install/retry/back-off step gated on a cache miss must also run when
-  // verification wiped the restored binary, or a failed first fetch is never retried.
-  const missGated = cargoTool.split('\n').filter((l) => /if:.*cache-hit != 'true'/.test(l));
-  assert.ok(missGated.length >= 3, 'expected first, back-off and retry steps');
-  for (const l of missGated) {
-    assert.match(l, /\(?steps\.cache\.outputs\.cache-hit != 'true' \|\| steps\.verify\.outcome == 'failure'\)?/, `step lacks reinstall-on-verify-failure: ${l.trim()}`);
-    if (/first\.outcome/.test(l)) assert.match(l, /\(steps\.cache\.outputs\.cache-hit != 'true' \|\| steps\.verify\.outcome == 'failure'\) && /, l.trim());
-  }
-  const wasmPack = readFileSync(join(actionsDir, 'wasm-pack-cache', 'action.yml'), 'utf8');
-  assert.match(wasmPack, /Cache the wasm-pack binary\n\s+if: inputs\.cache-scope == 'ci'/);
-  assert.match(wasmPack, /if: inputs\.cache-scope != 'ci'\n[\s\S]*verify-cached-tools\.sh[\s\S]*nanobpm-wasm-pack/);
-});
-
-test('a tolerated verifier failure is always followed by a fail-hard cache removal', () => {
-  for (const name of ['cargo-tool', 'wasm-pack-cache']) {
-    const text = readFileSync(join(actionsDir, name, 'action.yml'), 'utf8');
-    const v = text.indexOf('verify-cached-tools.sh');
-    assert.ok(v > 0, `${name}: no verifier step`);
-    const rest = text.slice(v);
-    const guard = rest.match(/- name: Ensure a rejected cache was removed\n\s+if: steps\.verify\.outcome == 'failure'\n([\s\S]*?)(?=\n    - |$)/);
-    assert.ok(guard, `${name}: verifier failure is not followed by a removal guard`);
-    assert.doesNotMatch(guard[1], /continue-on-error/, `${name}: removal guard must fail the job`);
-    assert.match(guard[1], /rm -rf -- "\$rejected"[\s\S]*exit 1/, `${name}: guard must exit 1 if the cache survives`);
-    assert.ok(rest.indexOf('Ensure a rejected cache was removed') < rest.search(/install-action|make install-wasm-pack/), `${name}: guard must precede install`);
-  }
-});
-
 test('no workflow or action uses malformed ${{{{ expressions or shell eval', () => {
   const bad = yamlFiles().flatMap(({ name, path }) => {
     const text = readFileSync(path, 'utf8');
@@ -582,98 +557,4 @@ test('no workflow or action uses malformed ${{{{ expressions or shell eval', () 
     return hits;
   });
   assert.deepEqual(bad, []);
-});
-
-test('verify-cached-tools discards paths even when mktemp fails', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'verify-cached-tools-'));
-  try {
-    const tool = join(dir, 'tool');
-    writeFileSync(tool, 'x');
-    const r = spawnSync('bash', [verifier, digestsFile, 'scope', tool], {
-      env: { ...process.env, TMPDIR: join(dir, 'does-not-exist') },
-    });
-    assert.notEqual(r.status, 0);
-    assert.ok(!existsSync(tool), 'unverified tool survived a mktemp failure');
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-});
-
-test('every cargo-tool pinned in a release workflow has a digest for each runner it uses', () => {
-  const digests = readFileSync(digestsFile, 'utf8');
-  for (const line of digests.split('\n')) {
-    if (!line.trim() || line.startsWith('#')) continue;
-    assert.match(line, /^\S+ [0-9a-f]{64} \S+$/, `malformed digest line: ${line}`);
-  }
-  const text = readFileSync(join(workflowsDir, 'publish-c8ctl-binaries.yml'), 'utf8');
-  const m = text.match(/uses: \.\/\.github\/actions\/cargo-tool\n\s+with:[\s\S]*?tool: (\S+)\n\s+version: '?([\d.]+)'?/);
-  assert.ok(m, 'publish-c8ctl-binaries.yml cargo-tool step not found');
-  assert.ok(digests.includes(`cargo-tool:${m[1]}@${m[2]}:Linux-X64 `), `no pinned digest for ${m[1]}@${m[2]}`);
-});
-
-function runVerifier(files, { manifest = true, chmodSub = false, fifo = null, env = {} } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'verify-cached-tools-'));
-  try {
-    const tools = join(dir, 'tools');
-    mkdirSync(join(tools, 'sub'), { recursive: true });
-    for (const [name, body] of Object.entries(files)) writeFileSync(join(tools, name), body);
-    const ok = createHash('sha256').update('good').digest('hex');
-    if (manifest) writeFileSync(join(dir, 'm.txt'), `# c\nscope ${ok} tool\nother ${createHash('sha256').update('evil').digest('hex')} tool\n`);
-    if (fifo) spawnSync('mkfifo', [join(tools, fifo)]);
-    if (chmodSub) chmodSync(join(tools, 'sub'), 0o000);
-    const r = spawnSync('bash', [verifier, join(dir, 'm.txt'), 'scope', tools], { encoding: 'utf8', env: { ...process.env, ...env } });
-    return { status: r.status, kept: existsSync(tools) };
-  } finally {
-    if (chmodSub && existsSync(join(dir, 'tools', 'sub'))) chmodSync(join(dir, 'tools', 'sub'), 0o755);
-    rmSync(dir, { recursive: true, force: true });
-  }
-}
-
-test('verify-cached-tools accepts only pinned digests and wipes anything else', () => {
-  assert.deepEqual(runVerifier({ tool: 'good' }), { status: 0, kept: true });
-  // fail closed: nothing restored means nothing verified -> reinstall
-  assert.deepEqual(runVerifier({}), { status: 1, kept: false });
-  // fail closed: missing manifest
-  assert.deepEqual(runVerifier({ tool: 'good' }, { manifest: false }), { status: 1, kept: false });
-  // tampered binary
-  assert.deepEqual(runVerifier({ tool: 'evil' }), { status: 1, kept: false });
-  // pinned digest, but only for a different scope
-  assert.deepEqual(runVerifier({ 'sub/tool': 'evil' }), { status: 1, kept: false });
-  // pinned digest under a different file name
-  assert.deepEqual(runVerifier({ tool: 'good', other: 'good' }), { status: 1, kept: false });
-});
-
-test('verify-cached-tools rejects FIFOs and other non-regular entries', () => {
-  assert.deepEqual(runVerifier({ tool: 'good' }, { fifo: 'wasm-bindgen' }), { status: 1, kept: false });
-});
-
-test('verify-cached-tools drops only empty top-level lock metadata when asked (warm wasm-pack cache)', () => {
-  const drop = { env: { DROP_EMPTY_TOPLEVEL_LOCKS: '1' } };
-  assert.deepEqual(runVerifier({ tool: 'good', '.tool-abc.lock': '' }, drop), { status: 0, kept: true });
-  assert.deepEqual(runVerifier({ tool: 'good', '.tool-abc.lock': '' }), { status: 1, kept: false });
-  assert.deepEqual(runVerifier({ tool: 'good', '.tool-abc.lock': 'x' }, drop), { status: 1, kept: false });
-  assert.deepEqual(runVerifier({ tool: 'good', 'sub/.tool-abc.lock': '' }, drop), { status: 1, kept: false });
-  const wasmPack = readFileSync(join(actionsDir, 'wasm-pack-cache', 'action.yml'), 'utf8');
-  assert.match(wasmPack, /DROP_EMPTY_TOPLEVEL_LOCKS: '1'/);
-});
-
-test('verify-cached-tools fails closed on a missing path and on find errors', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'verify-cached-tools-'));
-  try {
-    const ok = createHash('sha256').update('good').digest('hex');
-    writeFileSync(join(dir, 'm.txt'), `scope ${ok} tool\n`);
-    const r = spawnSync('bash', [verifier, join(dir, 'm.txt'), 'scope', join(dir, 'absent')], { encoding: 'utf8' });
-    assert.equal(r.status, 1);
-    const ln = join(dir, 'link');
-    symlinkSync(join(dir, 'm.txt'), ln);
-    const s = spawnSync('bash', [verifier, join(dir, 'm.txt'), 'scope', ln], { encoding: 'utf8' });
-    assert.equal(s.status, 1);
-    assert.ok(!existsSync(ln));
-  } finally {
-    rmSync(dir, { recursive: true, force: true });
-  }
-  if (process.getuid && process.getuid() !== 0) {
-    // unreadable subdir -> find exits non-zero -> must not pass
-    assert.deepEqual(runVerifier({ tool: 'good' }, { chmodSub: true }), { status: 1, kept: false });
-  }
 });

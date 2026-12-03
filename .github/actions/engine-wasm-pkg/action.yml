@@ -12,10 +12,11 @@ description: >-
 inputs:
   cache-scope:
     description: >-
-      Cache namespace (#2286). 'ci' (default) keeps the shared CI keys. Any
-      other value (release and publish workflows pass 'release') prefixes every
-      cache key with it, so the job only restores entries written under that
-      scope, never ones main-branch or PR CI can write.
+      Cache policy (#2286). 'ci' (default) restores and saves the shared CI
+      caches. Any other value (release and publish workflows pass 'release')
+      disables every cache restore, so the job starts cold: actions/cache
+      extracts with `tar -P`, so a poisoned entry could overwrite files outside
+      its path (including any verifier), and no post-restore check is safe.
     default: 'ci'
   rust-cache:
     description: >-
@@ -29,11 +30,11 @@ runs:
       with:
         toolchain: 1.99.0
         targets: wasm32-unknown-unknown
-    - if: inputs.rust-cache == 'true'
+    - if: inputs.cache-scope == 'ci' && inputs.rust-cache == 'true'
       uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         workspaces: engine-wasm
-        key: ${{ inputs.cache-scope != 'ci' && format('{0}-', inputs.cache-scope) || '' }}engine-wasm-pkg
+        key: engine-wasm-pkg
     - name: Install LLVM clang (wasm backend) + mold
       # The read-model variant compiles a trimmed SQLite C amalgamation to
       # wasm32 (GCC has no wasm backend; LLVM clang does). mold: host build

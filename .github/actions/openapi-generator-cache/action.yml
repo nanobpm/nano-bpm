@@ -11,16 +11,18 @@ description: >-
 inputs:
   cache-scope:
     description: >-
-      Cache namespace (#2286). 'ci' (default) keeps the shared CI keys. Any
-      other value (release and publish workflows pass 'release') prefixes every
-      cache key with it, so the job only restores entries written under that
-      scope, never ones main-branch or PR CI can write.
+      Cache policy (#2286). 'ci' (default) restores and saves the shared CI
+      caches. Any other value (release and publish workflows pass 'release')
+      disables every cache restore, so the job starts cold: actions/cache
+      extracts with `tar -P`, so a poisoned entry could overwrite files outside
+      its path (including any verifier), and no post-restore check is safe.
     default: 'ci'
 runs:
   using: composite
   steps:
     - name: Cache the openapi-generator-cli JAR
+      if: inputs.cache-scope == 'ci'
       uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: build/tools/openapi-generator-cli-*.jar
-        key: ${{ inputs.cache-scope != 'ci' && format('{0}-', inputs.cache-scope) || '' }}openapi-generator-jar-v1-${{ hashFiles('scripts/lib-openapi-generator.sh') }}
+        key: openapi-generator-jar-v1-${{ hashFiles('scripts/lib-openapi-generator.sh') }}
