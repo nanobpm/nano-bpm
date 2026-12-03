@@ -728,6 +728,11 @@ pub enum ClusterChannelError {
     /// A multi-node topology without `NANOBPMN_CLUSTER_SECRET`: the channel
     /// would accept unauthenticated peers, so boot fails closed.
     MissingSecret,
+    /// Cluster TLS (`NANOBPMN_CLUSTER_TLS_*`) is configured but the channel
+    /// would be served on the plaintext public listener: TLS is terminated
+    /// only on the dedicated internal listener, so boot fails closed rather
+    /// than silently serving peers in the clear (#2302 item 4).
+    TlsRequiresInternalListener,
 }
 
 impl std::fmt::Display for ClusterChannelError {
@@ -737,6 +742,11 @@ impl std::fmt::Display for ClusterChannelError {
                 "a multi-node topology requires NANOBPMN_CLUSTER_SECRET: the intra-cluster \
                  /cluster channel would otherwise accept unauthenticated peers (ADR 0039)",
             ),
+            Self::TlsRequiresInternalListener => f.write_str(
+                "NANOBPMN_CLUSTER_TLS_* is set but NANOBPMN_INTERNAL_ADDR is not: cluster TLS \
+                 is served only on the dedicated internal listener, so the /cluster channel \
+                 would otherwise run in plaintext on the public listener",
+            ),
         }
     }
 }
@@ -745,11 +755,13 @@ impl std::fmt::Display for ClusterChannelError {
 /// topology is covered by a unit test: a single node never mounts it, and a
 /// multi-node topology without a shared secret fails closed instead of serving
 /// an unauthenticated channel. With a secret, the internal listener wins when
-/// configured.
+/// configured. When cluster TLS is configured (#2302 item 4) the channel must
+/// be on the internal listener, the only one that terminates TLS.
 pub fn plan_cluster_channel(
     single_node: bool,
     has_secret: bool,
     has_internal_addr: bool,
+    has_cluster_tls: bool,
 ) -> Result<ClusterMount, ClusterChannelError> {
     if single_node {
         return Ok(ClusterMount::None);
@@ -759,6 +771,8 @@ pub fn plan_cluster_channel(
     }
     if has_internal_addr {
         Ok(ClusterMount::Internal)
+    } else if has_cluster_tls {
+        Err(ClusterChannelError::TlsRequiresInternalListener)
     } else {
         Ok(ClusterMount::Public)
     }
@@ -830,7 +844,7 @@ async fn cluster_ws_handler(
             .get(CLUSTER_SECRET_HEADER)
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
-        if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+        if !nano_server_net::secret_eq(presented.as_bytes(), expected.as_bytes()) {
             use axum::response::IntoResponse as _;
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -903,20 +917,6 @@ async fn cluster_ws_handler(
         axum::http::HeaderValue::from(local_partitions),
     );
     response
-}
-
-/// Length-independent byte comparison, so a peer secret mismatch cannot be
-/// timing-probed. Returns `false` immediately on a length difference (the
-/// length of the expected secret is not itself a useful oracle here).
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// Drives one connection: spawns the writer task, registers the connection, then
@@ -1150,6 +1150,7 @@ async fn handle_client_frame(
         ClientFrame::DeleteInstanceHistory { .. } => "delete_instance_history",
         ClientFrame::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
         ClientFrame::ListDefinitionInstances { .. } => "list_definition_instances",
+        ClientFrame::DeleteResource { .. } => "delete_resource",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
         ClientFrame::RouteSubscription { .. } => "route_subscription",
@@ -1160,6 +1161,7 @@ async fn handle_client_frame(
         ClientFrame::ForwardAgentInstance { .. } => "forward_agent_instance",
         ClientFrame::ResolveIncident { .. } => "resolve_incident",
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
+        ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::SetVariables { .. } => "set_variables",
         ClientFrame::ActivateJobs { .. } => "activate_jobs",
         ClientFrame::GetByKey { .. } => "get_by_key",
@@ -1843,10 +1845,14 @@ async fn handle_client_frame(
             corr,
             process_definition_keys,
             suspended,
+            terminating,
         } => {
-            // A gateway collecting a definition suspend/resume batch (#2205):
-            // answer from this node's own read model only, never fan out again.
-            let from = if suspended {
+            // A gateway collecting a definition suspend/resume batch (#2205)
+            // or a resource deletion's live check (#1954): answer from this
+            // node's own read model only, never fan out again.
+            let from = if terminating {
+                nanobpmn_engine_core::ProcessInstanceState::Terminating
+            } else if suspended {
                 nanobpmn_engine_core::ProcessInstanceState::Suspended
             } else {
                 nanobpmn_engine_core::ProcessInstanceState::Active
@@ -1857,6 +1863,32 @@ async fn handle_client_frame(
                 status: 200,
                 body: Some(Value::from(keys)),
             });
+        }
+        ClientFrame::DeleteResource {
+            corr,
+            resource_key,
+            operation_reference,
+            delete_history,
+        } => {
+            // A non-owner gateway forwarded this to the deploy-partition owner
+            // (#1954). Apply it locally only: a node that no longer owns
+            // partition 0 answers 503 and never forwards again.
+            let frame = match server
+                .delete_resource_local(resource_key, operation_reference, delete_history)
+                .await
+            {
+                Ok(kind) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: serde_json::to_value(kind).ok(),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
         }
         ClientFrame::InstallDeploymentIntoPartition {
             corr,
@@ -2231,6 +2263,30 @@ async fn handle_client_frame(
                     corr,
                     status: 200,
                     body: Some(serde_json::to_value(record).unwrap_or(Value::Null)),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(reply);
+        }
+        ClientFrame::ApplyResourceDeletion {
+            corr,
+            partition,
+            resource_key,
+            kind,
+            operation_reference,
+        } => {
+            let reply = match server
+                .apply_resource_deletion_local(partition, resource_key, kind, operation_reference)
+                .await
+            {
+                Ok(()) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: None,
                 },
                 Err((status, message)) => ServerFrame::CommandResult {
                     corr,
@@ -5008,7 +5064,7 @@ mod cluster_channel_plan_tests {
         for secret in [false, true] {
             for internal in [false, true] {
                 assert_eq!(
-                    plan_cluster_channel(true, secret, internal),
+                    plan_cluster_channel(true, secret, internal, false),
                     Ok(ClusterMount::None)
                 );
             }
@@ -5019,7 +5075,7 @@ mod cluster_channel_plan_tests {
     fn multi_node_without_secret_fails_closed() {
         for internal in [false, true] {
             assert_eq!(
-                plan_cluster_channel(false, false, internal),
+                plan_cluster_channel(false, false, internal, false),
                 Err(ClusterChannelError::MissingSecret)
             );
         }
@@ -5028,11 +5084,11 @@ mod cluster_channel_plan_tests {
     #[test]
     fn multi_node_with_secret_prefers_internal_listener() {
         assert_eq!(
-            plan_cluster_channel(false, true, true),
+            plan_cluster_channel(false, true, true, false),
             Ok(ClusterMount::Internal)
         );
         assert_eq!(
-            plan_cluster_channel(false, true, false),
+            plan_cluster_channel(false, true, false, false),
             Ok(ClusterMount::Public)
         );
     }
@@ -5044,12 +5100,49 @@ mod cluster_channel_plan_tests {
         for single in [false, true] {
             for internal in [false, true] {
                 if let Ok(ClusterMount::Internal | ClusterMount::Public) =
-                    plan_cluster_channel(single, false, internal)
+                    plan_cluster_channel(single, false, internal, false)
                 {
                     panic!(
                         "unauthenticated /cluster mounted (single={single}, internal={internal})"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cluster_tls_plan_tests {
+    //! #2302 item 4: cluster TLS is never silently downgraded to plaintext.
+    use super::*;
+
+    #[test]
+    fn cluster_tls_is_served_on_the_internal_listener() {
+        assert_eq!(
+            plan_cluster_channel(false, true, true, true),
+            Ok(ClusterMount::Internal)
+        );
+    }
+
+    #[test]
+    fn cluster_tls_without_internal_listener_fails_closed() {
+        assert_eq!(
+            plan_cluster_channel(false, true, false, true),
+            Err(ClusterChannelError::TlsRequiresInternalListener)
+        );
+    }
+
+    /// The defect class: with cluster TLS configured, no multi-node plan mounts
+    /// `/cluster` on the plaintext public listener.
+    #[test]
+    fn no_plan_with_cluster_tls_mounts_on_the_public_listener() {
+        for secret in [false, true] {
+            for internal in [false, true] {
+                assert_ne!(
+                    plan_cluster_channel(false, secret, internal, true),
+                    Ok(ClusterMount::Public),
+                    "secret={secret}, internal={internal}"
+                );
             }
         }
     }

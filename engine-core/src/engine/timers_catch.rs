@@ -238,10 +238,11 @@ impl Engine {
         } else {
             None
         };
+        let source_definition_key = timer.process_definition_key;
         let definition_suspended = self
             .state
             .suspended_process_definitions
-            .contains(&timer.process_definition_key);
+            .contains(&source_definition_key);
         self.emit(
             log,
             Event::ProcessStartTimerFired {
@@ -263,6 +264,7 @@ impl Engine {
             Vec::new(),
             None,
             None,
+            source_definition_key,
         )
     }
 

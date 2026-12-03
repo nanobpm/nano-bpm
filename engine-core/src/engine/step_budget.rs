@@ -29,6 +29,22 @@
 /// under a second of engine time.
 pub const MAX_ACTIVATIONS_PER_COMMAND: u32 = 1_000_000;
 
+/// Which counter an activation is charged to: the budget *semantics* a
+/// command is applied under (#2370). Replicated, never a host setting: the
+/// Raft leader stamps it into each log entry and every replica applies the
+/// entry under the stamped scope, so members built before and after #2370
+/// produce identical events for the same entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum BudgetScope {
+    /// Pre-#2370: every process instance has its own budget, so a call tree
+    /// forking into several calls to itself is bounded only by the call depth.
+    Instance,
+    /// #2370: the whole call tree (the top-level ancestor and every called
+    /// descendant) shares one budget per drain.
+    #[default]
+    CallTree,
+}
+
 /// What to do with the next activation of an instance.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Admission {

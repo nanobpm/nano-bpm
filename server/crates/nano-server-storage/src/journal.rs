@@ -751,6 +751,12 @@ fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool 
             .iter()
             .find(|i| i.key == *incident_key)
             .is_none_or(|i| i.state == IncidentState::Active),
+        // #1954 review: a resource deletion never advances the witness
+        // instance, so it takes no completion cascade. Its ancestor chain need
+        // not be readable: the live-instance gate must reject it with
+        // `ResourceHasLiveInstances` on every replica, not fail one replica
+        // with `InstanceUnavailable` (a committed entry failing to apply).
+        Command::DeleteResource { .. } => false,
         _ => true,
     }
 }
@@ -2659,7 +2665,8 @@ impl Journal {
             | Command::UnassignUserTask { .. }
             | Command::UpdateUserTask { .. }
             | Command::SuspendInstance { .. }
-            | Command::DeleteProcessInstanceHistory { .. } => false,
+            | Command::DeleteProcessInstanceHistory { .. }
+            | Command::DeleteResource { .. } => false,
             Command::CompleteJob { job_key, .. }
             | Command::FailJob { job_key, .. }
             | Command::ThrowJobError { job_key, .. } => {
@@ -3160,7 +3167,20 @@ impl Journal {
         // Key-targeted routing (single source shared with proposal-time
         // deadline stamping, #1856 review); the batch commands below page in
         // on their own terms.
-        let targets = cold.index.command_targets(command);
+        let mut targets = cold.index.command_targets(command);
+        // #1954 review: with no pinned cold witness, a legacy (unpinned) cold
+        // instance of the definition's PROCESS ID still blocks the deletion
+        // (the resident gate counts it fail-closed); resolve the process id
+        // here, where the deployed definitions are known.
+        if let Command::DeleteResource {
+            resource_key,
+            distributed: None,
+        } = command
+            && targets.is_empty()
+            && let Some(process) = self.engine.state().process_by_key(*resource_key)
+        {
+            targets.extend(cold.index.legacy_deletion_witness(&process.definition.id));
+        }
         match command {
             // Opportunistic batch commands (#1388): locally, an unreadable
             // candidate must not fail the whole poll/tick closed (that would
@@ -3218,9 +3238,20 @@ impl Journal {
             _ => {}
         }
         let mut unavailable = None;
+        // A resource deletion (#1954) is a negative gate: "no live instance of
+        // this definition". A cold row found MISSING is a live instance whose
+        // loss is not yet replicated, not proof of absence — a replica holding
+        // it resident rejects the deletion, so this one must fail closed too.
+        let absent_blocks = matches!(command, Command::DeleteResource { .. });
         for &key in &targets {
-            if self.rehydrate_cold_for(key, command) == ColdRehydration::Unreadable {
-                unavailable.get_or_insert(key);
+            match self.rehydrate_cold_for(key, command) {
+                ColdRehydration::Unreadable => {
+                    unavailable.get_or_insert(key);
+                }
+                ColdRehydration::Absent if absent_blocks => {
+                    unavailable.get_or_insert(key);
+                }
+                _ => {}
             }
         }
         // Commands that cannot advance a token (keyed activation, timeout /
@@ -3501,6 +3532,13 @@ impl Journal {
                 self.engine.shrink();
             }
         }
+    }
+
+    /// Test-only: shrinks the engine's per-drain activation budget so a
+    /// replicated test can exhaust it with a small model (#2370).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_activation_budget_for_test(&mut self, budget: u32) {
+        self.engine.set_activation_budget_for_test(budget);
     }
 
     /// Test hook: whether cold-spill is configured (a cold store is wired). Used
@@ -3985,10 +4023,8 @@ impl Journal {
         // Commands whose eventless success restates an earlier write: a job
         // settlement replay (#1181), or a deduplicated routed redelivery
         // (#1497) whose original delivery may still be in flight.
-        let settles_job = matches!(
-            command,
-            Command::CompleteJob { .. } | Command::FailJob { .. } | Command::ThrowJobError { .. }
-        ) || command.routed_delivery_key().is_some();
+        // A retried per-partition resource-deletion copy (#1954) likewise.
+        let settles_job = command.eventless_success_restates_earlier_write();
         // A STAMPED orphan quarantine (#1447) settles this replica's pending
         // report for the key once it applies — unless it applies SUPERSEDED
         // (#1607 review), in which case the report stays pending for the
@@ -5031,6 +5067,16 @@ impl Journal {
         self.engine.set_event_gateway_runtime(enabled);
     }
 
+    /// Sets, for the NEXT applied command, the activation-budget semantics
+    /// stamped into its replicated entry (#2370; see
+    /// [`Engine::set_budget_scope`]). Not a capability: every replica applies
+    /// the stamp as written, so members built before and after #2370 record
+    /// identical events for the same entry. Reset to the current semantics at
+    /// the entry boundary, so no local command inherits a legacy stamp.
+    pub fn set_budget_scope(&mut self, scope: nanobpmn_engine_core::BudgetScope) {
+        self.engine.set_budget_scope(scope);
+    }
+
     /// Sets, for the NEXT applied command, the replicated
     /// `message-correlation-ack-v2` envelope bit (#2037; see
     /// [`Engine::set_message_correlation_ack_v2`]). Refused outside a Raft
@@ -5055,6 +5101,8 @@ impl Journal {
             self.engine.set_remote_buffered_delivery(false);
             self.engine.set_message_correlation_ack_v2(false);
             self.engine.set_event_gateway_runtime(false);
+            self.engine
+                .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
         }
     }
 
@@ -6848,6 +6896,7 @@ mod tests {
             business_id: None,
             message_start: None,
             delivery_key: 777,
+            source_definition_key: 0,
         };
         let (events, original) = journal.apply_command_at(dispatch.clone(), 1).unwrap();
         assert!(!events.is_empty(), "the first delivery really applies");
@@ -6859,6 +6908,50 @@ mod tests {
         );
         block_on(original.wait());
         block_on(redelivery.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1954 regression: a retried per-partition `DeleteResource` copy that
+    /// finds its tombstone already applied is eventless, but it restates the
+    /// ORIGINAL deletion, whose write may still await fsync. Its ack must ride
+    /// a writer barrier, never a bare ready commit.
+    #[test]
+    fn a_retried_distributed_deletion_commit_is_a_durability_barrier() {
+        let dir =
+            std::env::temp_dir().join(format!("nanobpmn-delete-barrier-{}", std::process::id()));
+        let path = dir.join("test.journal");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut journal = Journal::open(&path).unwrap();
+        let deployed = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let resource_key = deployed
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .expect("deploy mints a definition key");
+        let copy = Command::DeleteResource {
+            resource_key,
+            distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+        };
+        let (events, original) = journal.apply_command_at(copy.clone(), 1).unwrap();
+        assert!(!events.is_empty(), "the first copy really deletes");
+        // The original is still pending in the writer queue here.
+        let (events, retry) = journal.apply_command_at(copy, 2).unwrap();
+        assert!(events.is_empty(), "the retry finds the tombstone");
+        assert!(
+            matches!(retry, Commit(CommitInner::Pending(_))),
+            "a retried deletion copy's ack must wait on the writer barrier"
+        );
+        block_on(original.wait());
+        block_on(retry.wait());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8534,6 +8627,86 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == key)));
+    }
+
+    /// #1954 review: `DeleteResource`'s live-instance gate is residency
+    /// independent. A replica holding the definition's only live instance
+    /// cold-spilled must reject the deletion exactly as one holding it
+    /// resident does, not accept it against replica-local spill state.
+    #[test]
+    fn resource_deletion_rejects_a_cold_spilled_live_instance_like_a_resident_one() {
+        let mut hot = cold_journal();
+        let mut cold = cold_journal();
+        let mut definition = 0;
+        for journal in [&mut hot, &mut cold] {
+            let key = deploy_and_create(journal);
+            definition = journal.instance(key).unwrap().process_definition_key;
+        }
+        assert_eq!(cold.force_cold_spill_all(), 1);
+        assert_eq!(cold.cold_count(), 1);
+
+        let delete = || Command::DeleteResource {
+            resource_key: definition,
+            distributed: None,
+        };
+        let hot_err = hot.apply_synced(delete()).unwrap_err();
+        let cold_err = cold.apply_synced(delete()).unwrap_err();
+        assert!(
+            matches!(hot_err, EngineError::ResourceHasLiveInstances { .. }),
+            "{hot_err:?}"
+        );
+        assert_eq!(format!("{cold_err:?}"), format!("{hot_err:?}"));
+    }
+
+    /// #1954 review: a `DeleteResource` witnessed by a live (cold) child must
+    /// not request ancestor-chain preparation — the deletion takes no
+    /// completion cascade, so an unreadable ancestor must not turn the
+    /// deterministic `ResourceHasLiveInstances` rejection into a
+    /// replica-local `InstanceUnavailable`.
+    #[test]
+    fn resource_deletion_snapshot_takes_no_completion_cascade() {
+        let mut journal = cold_journal();
+        let key = deploy_and_create(&mut journal);
+        let definition = journal.instance(key).unwrap().process_definition_key;
+        let snapshot = journal.engine.snapshot_instance(key).unwrap();
+        assert!(!snapshot_can_cascade(
+            &Command::DeleteResource {
+                resource_key: definition,
+                distributed: None,
+            },
+            &snapshot
+        ));
+    }
+
+    /// #1954 (review): a cold live instance whose spill row is MISSING is still
+    /// a live instance of the definition until its loss is replicated. The
+    /// deletion must fail closed (retryable `InstanceUnavailable`) rather than
+    /// treat the lost row as "no live instance" — a replica holding the same
+    /// instance resident rejects it, so accepting would diverge replicas.
+    #[test]
+    fn resource_deletion_fails_closed_on_a_missing_cold_row() {
+        let mut journal = cold_journal();
+        let key = deploy_and_create(&mut journal);
+        let definition = journal.instance(key).unwrap().process_definition_key;
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        journal
+            .cold
+            .as_ref()
+            .expect("cold spill configured")
+            .store
+            .forget(&[key])
+            .unwrap();
+
+        let err = journal
+            .apply_synced(Command::DeleteResource {
+                resource_key: definition,
+                distributed: None,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::InstanceUnavailable { instance_key } if instance_key == key),
+            "{err:?}"
+        );
     }
 
     /// #933 (review) — cold candidate selection must not let a deferred
