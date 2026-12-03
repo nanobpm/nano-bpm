@@ -87,6 +87,14 @@ enum type.
   gateway does not mount `/cluster` at all. Serving `/cluster` on the public listener logs a warning
   that isolating it needs `NANOBPMN_INTERNAL_ADDR` **plus** routing of the advertised address's
   `/cluster` path to that listener (see the deferral below).
+- **Peer TLS (#2302).** `NANOBPMN_CLUSTER_TLS_CERT`/`_KEY` make the internal listener terminate TLS
+  (and require `NANOBPMN_INTERNAL_ADDR`: a TLS config that would leave `/cluster` on the plaintext
+  public listener exits 2); `NANOBPMN_CLUSTER_TLS_CA` adds mutual TLS (client certificates from that
+  CA only). The peer uplink dials `wss://` with rustls for `https://` peer URLs, presents the node
+  certificate, and refuses `ws://` peers while TLS is configured. The shared secret is a bearer token:
+  on an untrusted network it is only safe inside TLS, and mutual TLS is the actual peer
+  authentication. Secret comparison is length-independent (`nano_server_net::secret_eq`, the single
+  implementation shared by every shared-secret check).
 - **Deferred: peer-dial to the internal address.** `NANOBPMN_INTERNAL_ADDR` changes only *local*
   serving today; peers still dial the node's main advertised address. Dialing the internal address
   requires topology to carry a second per-node address — left for a follow-up.

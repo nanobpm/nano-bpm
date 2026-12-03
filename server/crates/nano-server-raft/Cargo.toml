@@ -28,9 +28,9 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "io-util", "fs"] }
 # WebSocket *client* for the intra-cluster peer uplink (`peer.rs`): a node speaks
-# the same Falcon protocol it serves. `ws://` only — the cluster mesh is a
-# trusted private network.
-tokio-tungstenite = "0.29"
+# the same Falcon protocol it serves. `wss://` (rustls) when the peer URL is
+# `https://` and cluster TLS is configured (issue #2302).
+tokio-tungstenite = { version = "0.29", features = ["__rustls-tls"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc"] }
 tracing = "0.1"
 anyhow = "1.0.102"
@@ -41,6 +41,8 @@ base64 = "0.22.1"
 
 [dev-dependencies]
 proptest = "1"
+# Server side of the `wss://` mutual-TLS peer-link test (issue #2302).
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 # The #1405 fail-closed apply tests corrupt a replica's cold-spill row directly
 # (the #1388 failure shape), which needs raw SQLite access to the store file.
 rusqlite = { version = "0.41", features = ["bundled"] }
