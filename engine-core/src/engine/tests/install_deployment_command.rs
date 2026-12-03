@@ -289,7 +289,11 @@ fn a_create_between_staged_batches_never_observes_a_partial_unit() {
     assert!(p1.state().process_versions.is_empty());
 
     // The commit batch publishes the whole unit, in seed order.
-    let committed = staged(&mut p1, &batch2, crate::InstallStage::Commit { unit: 1 });
+    let committed = staged(
+        &mut p1,
+        &batch2,
+        crate::InstallStage::Commit { unit: 1, seq: 1 },
+    );
     let mut expected = vec![Event::DeploymentInstallStagingCleared {}];
     expected.extend(batch1.iter().cloned());
     expected.extend(batch2.iter().cloned());
@@ -321,7 +325,7 @@ fn begin_discards_a_stale_partial_unit_and_publish_leaves_the_buffer_alone() {
         .any(|e| matches!(e, Event::DeploymentInstallStagingCleared {})));
     assert_eq!(p1.state().staged_deployment_install, batch1);
     // A new unit begins: the stale caller is discarded, never published.
-    let begun = staged(&mut p1, &batch2, crate::InstallStage::Begin { unit: 1 });
+    let begun = staged(&mut p1, &batch2, crate::InstallStage::Begin { unit: 2 });
     assert!(matches!(
         begun.as_slice(),
         [
@@ -345,7 +349,7 @@ fn the_staging_buffer_is_rebuilt_by_replay() {
     journal.extend(staged(
         &mut p1,
         &[],
-        crate::InstallStage::Continue { unit: 1 },
+        crate::InstallStage::Continue { unit: 1, seq: 1 },
     ));
     let replayed = Engine::replay_partition(1, journal.clone());
     assert_eq!(
@@ -355,7 +359,7 @@ fn the_staging_buffer_is_rebuilt_by_replay() {
     journal.extend(staged(
         &mut p1,
         &batch2,
-        crate::InstallStage::Commit { unit: 1 },
+        crate::InstallStage::Commit { unit: 1, seq: 2 },
     ));
     let replayed = Engine::replay_partition(1, journal);
     assert!(replayed.state().staged_deployment_install.is_empty());
@@ -381,7 +385,11 @@ fn an_interleaved_foreign_unit_neither_stages_nor_publishes() {
         &batch2,
         crate::InstallStage::Begin { unit: b },
     ));
-    let stale = staged(&mut p1, &batch1, crate::InstallStage::Continue { unit: a });
+    let stale = staged(
+        &mut p1,
+        &batch1,
+        crate::InstallStage::Continue { unit: a, seq: 1 },
+    );
     assert!(
         stale.is_empty(),
         "a foreign Continue stages nothing: {stale:?}"
@@ -390,7 +398,7 @@ fn an_interleaved_foreign_unit_neither_stages_nor_publishes() {
     journal.extend(staged(
         &mut p1,
         &[],
-        crate::InstallStage::Commit { unit: b },
+        crate::InstallStage::Commit { unit: b, seq: 1 },
     ));
     assert!(p1.state().staged_deployment_install.is_empty());
     assert!(
@@ -399,7 +407,11 @@ fn an_interleaved_foreign_unit_neither_stages_nor_publishes() {
         "none of unit A is published"
     );
     // A's late Commit (carrying A's tail) publishes nothing at all.
-    let late = staged(&mut p1, &batch1, crate::InstallStage::Commit { unit: a });
+    let late = staged(
+        &mut p1,
+        &batch1,
+        crate::InstallStage::Commit { unit: a, seq: 1 },
+    );
     assert!(
         late.is_empty(),
         "a foreign Commit publishes nothing: {late:?}"
@@ -410,4 +422,53 @@ fn an_interleaved_foreign_unit_neither_stages_nor_publishes() {
     // The buffer's unit is log-derived too.
     let replayed = Engine::replay_partition(1, journal);
     assert_eq!(replayed.state().staged_deployment_install_unit, 0);
+}
+
+/// A timed-out `Begin` that commits after its retry and a `Continue`
+/// (Begin(A, caller), Continue(A, callee), delayed Begin(A, caller),
+/// Commit(A, tail)) must not clear the staged callee: the delayed `Begin`
+/// is ignored and the `Commit` publishes the whole unit (#2387). A
+/// duplicated `Continue` likewise stages nothing twice.
+#[test]
+fn a_delayed_duplicate_begin_or_continue_never_publishes_a_partial_unit() {
+    let (batch1, batch2) = caller_then_callee();
+    let mut p1 = Engine::with_partition(1);
+    let mut journal = staged(&mut p1, &batch1, crate::InstallStage::Begin { unit: 9 });
+    journal.extend(staged(
+        &mut p1,
+        &batch2,
+        crate::InstallStage::Continue { unit: 9, seq: 1 },
+    ));
+    let delayed = staged(&mut p1, &batch1, crate::InstallStage::Begin { unit: 9 });
+    assert!(
+        delayed.is_empty(),
+        "a delayed Begin is ignored: {delayed:?}"
+    );
+    let dup = staged(
+        &mut p1,
+        &batch2,
+        crate::InstallStage::Continue { unit: 9, seq: 1 },
+    );
+    assert!(dup.is_empty(), "a duplicate Continue is ignored: {dup:?}");
+    let committed = staged(
+        &mut p1,
+        &[],
+        crate::InstallStage::Commit { unit: 9, seq: 2 },
+    );
+    let mut expected = vec![Event::DeploymentInstallStagingCleared {}];
+    expected.extend(batch1.iter().cloned());
+    expected.extend(batch2.iter().cloned());
+    assert_eq!(committed, expected);
+    journal.extend(committed);
+    let created = p1
+        .apply_command(Command::create_instance("caller"))
+        .unwrap();
+    assert!(
+        !created
+            .iter()
+            .any(|e| matches!(e, Event::IncidentRaised { .. })),
+        "the whole unit is published: {created:?}"
+    );
+    let replayed = Engine::replay_partition(1, journal);
+    assert_eq!(replayed.state().staged_deployment_install_seq, 0);
 }

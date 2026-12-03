@@ -3672,8 +3672,14 @@ pub fn chunk_install_deployment(
     // A staged batch's envelope also carries its stage: measure the widest.
     let staged_env = [
         InstallStage::Begin { unit: u64::MAX },
-        InstallStage::Continue { unit: u64::MAX },
-        InstallStage::Commit { unit: u64::MAX },
+        InstallStage::Continue {
+            unit: u64::MAX,
+            seq: u64::MAX,
+        },
+        InstallStage::Commit {
+            unit: u64::MAX,
+            seq: u64::MAX,
+        },
     ]
     .into_iter()
     .map(install_envelope_bytes)
@@ -3793,7 +3799,8 @@ pub fn chunk_install_deployment(
             if !current.is_empty() && over {
                 batches.push(InstallBatch {
                     events: std::mem::take(&mut current),
-                    stage: InstallStage::Continue { unit },
+                    // Renumbered below, once the run's length is known.
+                    stage: InstallStage::Continue { unit, seq: 0 },
                 });
                 (sx, sa) = staged_env;
             }
@@ -3803,15 +3810,28 @@ pub fn chunk_install_deployment(
         }
         batches.push(InstallBatch {
             events: std::mem::take(&mut current),
-            stage: InstallStage::Commit { unit },
+            stage: InstallStage::Commit { unit, seq: 0 },
         });
         (exact, approx) = (env_exact, env_approx);
         let staged = batches.get_mut(first..).unwrap_or_default();
         if let [only] = staged {
             // One batch after all: nothing to stage.
             only.stage = InstallStage::Publish;
-        } else if let Some(head) = staged.first_mut() {
-            head.stage = InstallStage::Begin { unit };
+        } else {
+            // Each batch carries its position, so the partition accepts only
+            // the unit's next batch: a delayed or duplicated proposal never
+            // publishes a partial unit (#2387).
+            let last = staged.len().saturating_sub(1);
+            for (pos, batch) in staged.iter_mut().enumerate() {
+                let seq = pos as u64;
+                batch.stage = if pos == 0 {
+                    InstallStage::Begin { unit }
+                } else if pos == last {
+                    InstallStage::Commit { unit, seq }
+                } else {
+                    InstallStage::Continue { unit, seq }
+                };
+            }
         }
     }
     if !current.is_empty() {
@@ -6232,6 +6252,11 @@ mod tests {
         let unit_id = stages[begin].unit();
         assert_ne!(unit_id, 0);
         assert!(stages[begin..=commit].iter().all(|s| s.unit() == unit_id));
+        // ...and its consecutive position, so the partition accepts only the
+        // unit's next batch (a delayed or duplicated proposal is refused).
+        for (pos, stage) in stages[begin..=commit].iter().enumerate() {
+            assert_eq!(stage.seq(), pos as u64, "{stages:?}");
+        }
         let mut engine = nanobpmn_engine_core::Engine::with_partition(1);
         for (i, batch) in batches.iter().enumerate() {
             engine

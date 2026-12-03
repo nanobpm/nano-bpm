@@ -3798,26 +3798,27 @@ impl Engine {
                 // stages and publishes nothing (#2387).
                 let step = install_stage::install_step(
                     stage,
-                    !self.state.staged_deployment_install.is_empty(),
+                    !self.state.staged_deployment_install.is_empty()
+                        || self.state.staged_deployment_install_unit != 0,
                     self.state.staged_deployment_install_unit,
+                    self.state.staged_deployment_install_seq,
                 );
                 if step.discard_staged {
                     self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
                 }
                 if step.stage_carried {
                     // A staged unit publishes only on its commit batch (#2387),
-                    // so a create between batches never sees part of it. A
-                    // `Begin` always stages (even empty) so the buffer takes
-                    // its unit id.
-                    if !carried.is_empty() || matches!(stage, crate::InstallStage::Begin { .. }) {
-                        self.emit(
-                            &mut log,
-                            Event::DeploymentInstallStaged {
-                                records: carried,
-                                unit: stage.unit(),
-                            },
-                        );
-                    }
+                    // so a create between batches never sees part of it. Every
+                    // accepted staged batch emits (even empty) so the buffer
+                    // takes its unit id and advances its position.
+                    self.emit(
+                        &mut log,
+                        Event::DeploymentInstallStaged {
+                            records: carried,
+                            unit: stage.unit(),
+                            seq: stage.seq(),
+                        },
+                    );
                 } else if step.publish_carried {
                     if step.publish_staged {
                         let staged = self.state.staged_deployment_install.clone();

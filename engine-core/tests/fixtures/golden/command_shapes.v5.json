@@ -48,6 +48,7 @@
   "CloseMessageSubscription.instance_key",
   "CloseMessageSubscription.subscription_key",
   "Commit",
+  "Commit.seq",
   "Commit.unit",
   "CompleteAgentInstance",
   "CompleteAgentInstance.agent_instance_key",

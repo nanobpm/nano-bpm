@@ -289,6 +289,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ),
     ("staged_deployment_install", FieldRule::Exact),
     ("staged_deployment_install_unit", FieldRule::Exact),
+    ("staged_deployment_install_seq", FieldRule::Exact),
     ("jobs_by_instance", FieldRule::KeyIndex),
     ("inflight_by_process", FieldRule::InflightCount),
     ("created_by_process", FieldRule::CreatedCount),

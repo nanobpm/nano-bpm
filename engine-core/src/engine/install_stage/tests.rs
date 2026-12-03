@@ -1,43 +1,44 @@
 use super::*;
 
-fn stages(unit: u64) -> [InstallStage; 4] {
+fn stages(unit: u64, seq: u64) -> [InstallStage; 4] {
     [
         InstallStage::Publish,
         InstallStage::Begin { unit },
-        InstallStage::Continue { unit },
-        InstallStage::Commit { unit },
+        InstallStage::Continue { unit, seq },
+        InstallStage::Commit { unit, seq },
     ]
 }
 
-/// Exhaustive over every input (two units): only a matching `Commit`
-/// publishes staged records, only `Begin` discards, a mismatched
-/// `Continue`/`Commit` does nothing, and only `Publish`/matching `Commit`
-/// publish the carried records.
+/// Exhaustive over every input (two units, three positions): only the
+/// staged unit's NEXT `Commit` publishes staged records, only a `Begin` of
+/// another unit discards, a `Begin` of the staged unit does nothing, any
+/// other `Continue`/`Commit` does nothing, and only `Publish`/a next
+/// `Commit` publish the carried records.
 #[test]
 fn install_step_is_exact_over_every_input() {
     for unit in [1u64, 2] {
-        for stage in stages(unit) {
-            for has_staged in [false, true] {
-                for staged_unit in [0u64, 1, 2] {
-                    let step = install_step(stage, has_staged, staged_unit);
-                    let matches = has_staged && staged_unit == unit;
-                    let commit = matches!(stage, InstallStage::Commit { .. });
-                    assert_eq!(
-                        step.stage_carried,
-                        matches!(stage, InstallStage::Begin { .. })
-                            || (matches!(stage, InstallStage::Continue { .. }) && matches)
-                    );
-                    assert_eq!(step.publish_staged, commit && matches);
-                    assert_eq!(
-                        step.publish_carried,
-                        stage == InstallStage::Publish || (commit && matches)
-                    );
-                    assert_eq!(
-                        step.discard_staged,
-                        matches!(stage, InstallStage::Begin { .. }) && has_staged
-                    );
-                    assert!(!(step.publish_staged && step.discard_staged));
-                    assert!(!(step.stage_carried && step.publish_carried));
+        for seq in [0u64, 1, 2] {
+            for stage in stages(unit, seq) {
+                for has_staged in [false, true] {
+                    for staged_unit in [0u64, 1, 2] {
+                        for staged_seq in [0u64, 1, u64::MAX] {
+                            let step = install_step(stage, has_staged, staged_unit, staged_seq);
+                            let same = has_staged && staged_unit == unit;
+                            let next = same && staged_seq.checked_add(1) == Some(seq);
+                            let begin = matches!(stage, InstallStage::Begin { .. });
+                            let cont = matches!(stage, InstallStage::Continue { .. });
+                            let commit = matches!(stage, InstallStage::Commit { .. });
+                            assert_eq!(step.stage_carried, (begin && !same) || (cont && next));
+                            assert_eq!(step.publish_staged, commit && next);
+                            assert_eq!(
+                                step.publish_carried,
+                                stage == InstallStage::Publish || (commit && next)
+                            );
+                            assert_eq!(step.discard_staged, begin && has_staged && !same);
+                            assert!(!(step.publish_staged && step.discard_staged));
+                            assert!(!(step.stage_carried && step.publish_carried));
+                        }
+                    }
                 }
             }
         }
@@ -49,17 +50,54 @@ fn install_step_is_exact_over_every_input() {
 #[test]
 fn a_foreign_unit_neither_stages_nor_publishes() {
     let (a, b) = (1, 2);
-    assert!(!install_step(InstallStage::Continue { unit: a }, true, b).stage_carried);
-    let commit_a = install_step(InstallStage::Commit { unit: a }, true, b);
+    assert!(!install_step(InstallStage::Continue { unit: a, seq: 1 }, true, b, 0).stage_carried);
+    let commit_a = install_step(InstallStage::Commit { unit: a, seq: 1 }, true, b, 0);
     assert!(!commit_a.publish_staged && !commit_a.publish_carried);
-    assert!(install_step(InstallStage::Commit { unit: b }, true, b).publish_staged);
+    assert!(install_step(InstallStage::Commit { unit: b, seq: 1 }, true, b, 0).publish_staged);
+}
+
+/// A timed-out `Begin` committing after its retry and a `Continue`
+/// (Begin, Continue, delayed Begin, Commit): the delayed `Begin` must not
+/// discard the staged prefix, so the `Commit` publishes the whole unit.
+#[test]
+fn a_delayed_duplicate_begin_of_the_staged_unit_does_nothing() {
+    let step = install_step(InstallStage::Begin { unit: 1 }, true, 1, 1);
+    assert_eq!(step, NOTHING);
+    assert!(install_step(InstallStage::Commit { unit: 1, seq: 2 }, true, 1, 1).publish_staged);
+}
+
+/// A duplicate, skipped or reordered `Continue`/`Commit` of the staged unit
+/// stages and publishes nothing.
+#[test]
+fn only_the_next_position_of_the_staged_unit_is_accepted() {
+    // Duplicate Continue (position 1 already staged).
+    assert_eq!(
+        install_step(InstallStage::Continue { unit: 1, seq: 1 }, true, 1, 1),
+        NOTHING
+    );
+    // Skipped Continue (position 2 missing) and Commit.
+    assert_eq!(
+        install_step(InstallStage::Continue { unit: 1, seq: 3 }, true, 1, 1),
+        NOTHING
+    );
+    assert_eq!(
+        install_step(InstallStage::Commit { unit: 1, seq: 3 }, true, 1, 1),
+        NOTHING
+    );
+    // Saturated position never wraps.
+    assert_eq!(
+        install_step(InstallStage::Commit { unit: 1, seq: 0 }, true, 1, u64::MAX),
+        NOTHING
+    );
 }
 
 #[test]
 fn publish_is_the_default_stage() {
     assert_eq!(InstallStage::default(), InstallStage::Publish);
     assert!(InstallStage::Publish.is_publish());
-    assert!(!InstallStage::Commit { unit: 1 }.is_publish());
-    assert_eq!(InstallStage::Continue { unit: 7 }.unit(), 7);
+    assert!(!InstallStage::Commit { unit: 1, seq: 1 }.is_publish());
+    assert_eq!(InstallStage::Continue { unit: 7, seq: 3 }.unit(), 7);
+    assert_eq!(InstallStage::Continue { unit: 7, seq: 3 }.seq(), 3);
+    assert_eq!(InstallStage::Begin { unit: 7 }.seq(), 0);
     assert_eq!(InstallStage::Publish.unit(), 0);
 }

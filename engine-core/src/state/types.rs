@@ -2978,6 +2978,14 @@ pub struct State {
         serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
     )]
     pub staged_deployment_install_unit: u64,
+    /// The last batch position staged into the buffer (#2387; `0` after a
+    /// `Begin` or when empty): only position `seq + 1` of the staged unit is
+    /// accepted next. Omitted when `0`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
+    )]
+    pub staged_deployment_install_seq: u64,
     pub instances: BTreeMap<Key, ProcessInstance>,
     pub jobs: BTreeMap<Key, Job>,
     /// The **settlement ledger** (#1181): for each *leased* job, every recorded

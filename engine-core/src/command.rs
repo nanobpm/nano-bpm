@@ -1587,13 +1587,15 @@ impl Command {
                         h.str("stage:begin");
                         h.key(*unit);
                     }
-                    crate::InstallStage::Continue { unit } => {
+                    crate::InstallStage::Continue { unit, seq } => {
                         h.str("stage:continue");
                         h.key(*unit);
+                        h.key(*seq);
                     }
-                    crate::InstallStage::Commit { unit } => {
+                    crate::InstallStage::Commit { unit, seq } => {
                         h.str("stage:commit");
                         h.key(*unit);
+                        h.key(*seq);
                     }
                 }
                 for event in events {

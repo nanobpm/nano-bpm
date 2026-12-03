@@ -73840,7 +73840,7 @@ mod read_exporter_cfg_log_tests {
 /// The outcome of a committed install batch (#2387). A `Commit` that emitted
 /// that did not emit `DeploymentInstallStagingCleared` was refused by the
 /// partition: its unit was not the one staged (another, interleaved staged
-/// run replaced it), so nothing of the unit was published. A refused Commit
+/// run replaced it) or it was not the unit's next batch, so nothing of the unit was published. A refused Commit
 /// may still emit unrelated events (e.g. activation markers from draining),
 /// so "emitted something" is not proof of publication; the clear marker,
 /// which every accepted Commit emits, is. That is an error (409), so the caller marks the deployment log
@@ -73857,7 +73857,7 @@ fn install_commit_outcome(
         return Err((
             409,
             format!(
-                "staged install unit {} was superseded on the partition; nothing was published",
+                "staged install unit {} was superseded or out of order on the partition; nothing was published",
                 stage.unit()
             ),
         ));
@@ -73873,7 +73873,7 @@ mod install_commit_outcome_tests {
 
     #[test]
     fn a_commit_that_published_nothing_is_a_superseded_unit() {
-        let unit = InstallStage::Commit { unit: 5 };
+        let unit = InstallStage::Commit { unit: 5, seq: 1 };
         assert_eq!(install_commit_outcome(unit, &[]).map_err(|e| e.0), Err(409));
         let cleared = [nanobpmn_engine_core::Event::DeploymentInstallStagingCleared {}];
         assert!(install_commit_outcome(unit, &cleared).is_ok());
@@ -73886,6 +73886,6 @@ mod install_commit_outcome_tests {
             Err(409)
         );
         assert!(install_commit_outcome(InstallStage::Publish, &[]).is_ok());
-        assert!(install_commit_outcome(InstallStage::Continue { unit: 5 }, &[]).is_ok());
+        assert!(install_commit_outcome(InstallStage::Continue { unit: 5, seq: 1 }, &[]).is_ok());
     }
 }

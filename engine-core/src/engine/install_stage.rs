@@ -14,6 +14,16 @@
 //! late), so a `Continue`/`Commit` whose unit is not the one staged stages
 //! and publishes NOTHING: a unit is published whole or not at all.
 //!
+//! Every staged batch also carries its position in the unit (`Begin` is
+//! `0`, then `1, 2, …`), and the buffer records the last position staged. A
+//! proposal can time out, be retried, and still commit late, so a batch
+//! can reach the log twice or out of order (`Begin, Continue, Begin,
+//! Commit`). Only the NEXT position of the staged unit is accepted: a
+//! duplicate or delayed `Begin` of the unit already staged is ignored
+//! (it would otherwise discard the staged prefix and let the `Commit`
+//! publish a partial unit), and a duplicate, skipped or reordered
+//! `Continue`/`Commit` stages and publishes nothing.
+//!
 //! This module is the *decision* half; the engine's `InstallDeployment`
 //! handler gathers the staged buffer and emits the events. Dependency-free
 //! and in the subset Aeneas extracts (see AGENTS.md, "Write Provable Code").
@@ -32,13 +42,23 @@ pub enum InstallStage {
     /// (from a unit whose proposer stopped mid-way) and stage the carried
     /// ones under `unit`.
     Begin { unit: u64 },
-    /// A middle batch of staged unit `unit`: stage the carried records, but
-    /// only if `unit` is the unit staged.
-    Continue { unit: u64 },
-    /// The last batch of staged unit `unit`: if `unit` is the unit staged,
-    /// publish every staged record, then the carried ones, in order, and
-    /// empty the buffer; otherwise publish nothing.
-    Commit { unit: u64 },
+    /// Batch `seq` (`>= 1`) of staged unit `unit`: stage the carried
+    /// records, but only if `unit` is the unit staged and `seq` follows the
+    /// last staged position.
+    Continue {
+        unit: u64,
+        #[cfg_attr(feature = "serde", serde(default))]
+        seq: u64,
+    },
+    /// The last batch (`seq`) of staged unit `unit`: if `unit` is the unit
+    /// staged and `seq` follows the last staged position, publish every
+    /// staged record, then the carried ones, in order, and empty the
+    /// buffer; otherwise publish nothing.
+    Commit {
+        unit: u64,
+        #[cfg_attr(feature = "serde", serde(default))]
+        seq: u64,
+    },
 }
 
 impl InstallStage {
@@ -53,8 +73,16 @@ impl InstallStage {
         match *self {
             InstallStage::Publish => 0,
             InstallStage::Begin { unit }
-            | InstallStage::Continue { unit }
-            | InstallStage::Commit { unit } => unit,
+            | InstallStage::Continue { unit, .. }
+            | InstallStage::Commit { unit, .. } => unit,
+        }
+    }
+
+    /// This batch's position in its staged unit (`0` for `Publish`/`Begin`).
+    pub fn seq(&self) -> u64 {
+        match *self {
+            InstallStage::Publish | InstallStage::Begin { .. } => 0,
+            InstallStage::Continue { seq, .. } | InstallStage::Commit { seq, .. } => seq,
         }
     }
 }
@@ -80,24 +108,46 @@ const NOTHING: InstallStep = InstallStep {
     publish_carried: false,
 };
 
+/// `true` iff a `Continue`/`Commit` at (`unit`, `seq`) is the next batch of
+/// the staged unit: same unit, and `seq` is exactly one past `staged_seq`.
+fn is_next(has_staged: bool, staged_unit: u64, staged_seq: u64, unit: u64, seq: u64) -> bool {
+    match staged_seq.checked_add(1) {
+        Some(next) => has_staged && unit == staged_unit && seq == next,
+        None => false,
+    }
+}
+
 /// The single canonical derivation of an install batch's step. `has_staged`
 /// is whether the buffer holds any record; `staged_unit` is the unit the
-/// buffer was staged under. Discarding or publishing an empty buffer is a
-/// no-op, so the engine emits nothing for it. A `Continue`/`Commit` of a
-/// unit other than the staged one does nothing at all.
-pub fn install_step(stage: InstallStage, has_staged: bool, staged_unit: u64) -> InstallStep {
+/// buffer was staged under and `staged_seq` the last position staged.
+/// Discarding or publishing an empty buffer is a no-op, so the engine emits
+/// nothing for it. A `Begin` of the unit already staged (a duplicate or a
+/// delayed retry) does nothing, and so does a `Continue`/`Commit` that is
+/// not the staged unit's next batch.
+pub fn install_step(
+    stage: InstallStage,
+    has_staged: bool,
+    staged_unit: u64,
+    staged_seq: u64,
+) -> InstallStep {
     match stage {
         InstallStage::Publish => InstallStep {
             publish_carried: true,
             ..NOTHING
         },
-        InstallStage::Begin { .. } => InstallStep {
-            discard_staged: has_staged,
-            stage_carried: true,
-            ..NOTHING
-        },
-        InstallStage::Continue { unit } => {
+        InstallStage::Begin { unit } => {
             if has_staged && unit == staged_unit {
+                NOTHING
+            } else {
+                InstallStep {
+                    discard_staged: has_staged,
+                    stage_carried: true,
+                    ..NOTHING
+                }
+            }
+        }
+        InstallStage::Continue { unit, seq } => {
+            if is_next(has_staged, staged_unit, staged_seq, unit, seq) {
                 InstallStep {
                     stage_carried: true,
                     ..NOTHING
@@ -106,8 +156,8 @@ pub fn install_step(stage: InstallStage, has_staged: bool, staged_unit: u64) -> 
                 NOTHING
             }
         }
-        InstallStage::Commit { unit } => {
-            if has_staged && unit == staged_unit {
+        InstallStage::Commit { unit, seq } => {
+            if is_next(has_staged, staged_unit, staged_seq, unit, seq) {
                 InstallStep {
                     publish_staged: true,
                     publish_carried: true,

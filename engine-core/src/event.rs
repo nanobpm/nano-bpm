@@ -1367,6 +1367,10 @@ pub enum Event {
         records: Vec<Event>,
         #[cfg_attr(feature = "serde", serde(default))]
         unit: u64,
+        /// The batch's position in its unit (`0` for `Begin`): the buffer
+        /// adopts it, so only the unit's next batch is accepted.
+        #[cfg_attr(feature = "serde", serde(default))]
+        seq: u64,
     },
 
     /// The install staging buffer was emptied (#2387): by a `Begin` batch

@@ -230,6 +230,7 @@
   "DeploymentCreated.deployment_key",
   "DeploymentInstallStaged",
   "DeploymentInstallStaged.records",
+  "DeploymentInstallStaged.seq",
   "DeploymentInstallStaged.unit",
   "DeploymentInstallStagingCleared",
   "ElementActivated",

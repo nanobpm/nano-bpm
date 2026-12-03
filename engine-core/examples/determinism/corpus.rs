@@ -884,7 +884,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     });
     g.push(Command::InstallDeployment {
         events: Vec::new(),
-        stage: nanobpmn_engine_core::InstallStage::Commit { unit: 1 },
+        stage: nanobpmn_engine_core::InstallStage::Commit { unit: 1, seq: 1 },
     });
     let to_cancel = g.push(create(
         "messaging",
