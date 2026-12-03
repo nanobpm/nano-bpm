@@ -794,24 +794,11 @@ fn check_webhook_secret(auth: &str, provided: Option<&str>) -> Result<(), Trigge
 /// Constant-time comparison of a presented token against the expected secret.
 fn check_token(expected: &str, provided: Option<&str>) -> Result<(), TriggerError> {
     match provided {
-        Some(tok) if constant_time_eq(tok.as_bytes(), expected.as_bytes()) => Ok(()),
+        Some(tok) if nano_server_net::secret_eq(tok.as_bytes(), expected.as_bytes()) => Ok(()),
         _ => Err(TriggerError::Unauthorized(
             "invalid or missing webhook token".to_string(),
         )),
     }
-}
-
-/// Length-independent-leaking constant-time byte comparison (avoids an
-/// early-return timing side channel on the shared secret).
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// A `pending` inbox row that is due for dispatch.
@@ -2907,10 +2894,10 @@ for (let i = 0; i < 100; i++) {
     }
 
     #[test]
-    fn constant_time_eq_matches_bytewise() {
-        assert!(constant_time_eq(b"abc", b"abc"));
-        assert!(!constant_time_eq(b"abc", b"abd"));
-        assert!(!constant_time_eq(b"abc", b"abcd"));
+    fn webhook_token_compare_matches_bytewise() {
+        assert!(nano_server_net::secret_eq(b"abc", b"abc"));
+        assert!(!nano_server_net::secret_eq(b"abc", b"abd"));
+        assert!(!nano_server_net::secret_eq(b"abc", b"abcd"));
     }
 
     // --- triggers_overview (manifest read; no runtime) --------------------

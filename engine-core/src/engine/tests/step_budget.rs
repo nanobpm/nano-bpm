@@ -545,3 +545,135 @@ fn a_join_fires_despite_a_budget_incident_on_a_sibling_branch() {
     assert!(fired, "the join fired despite only a sibling's incident");
     assert_eq!(budget_incident(&engine).key, incident.key);
 }
+
+/// #2370: a process forking into two calls to itself gives every child its own
+/// instance key. Charged per instance, each child stays well within budget, so
+/// one command grows the call tree exponentially (the depth cap of 1000 does
+/// not bound fan-out). The budget is shared by the whole call tree: the drain
+/// parks once the tree has run `budget` activations in total.
+#[test]
+fn branching_recursive_call_graph_shares_one_budget() {
+    let xml = format!(
+        r#"<bpmn:definitions {NS} xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"><bpmn:process id="fork" isExecutable="true">
+          <bpmn:startEvent id="s" />
+          <bpmn:parallelGateway id="split" />
+          <bpmn:callActivity id="a"><bpmn:extensionElements><zeebe:calledElement processId="fork" /></bpmn:extensionElements></bpmn:callActivity>
+          <bpmn:callActivity id="b"><bpmn:extensionElements><zeebe:calledElement processId="fork" /></bpmn:extensionElements></bpmn:callActivity>
+          <bpmn:parallelGateway id="join" />
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="split" />
+          <bpmn:sequenceFlow id="f2" sourceRef="split" targetRef="a" />
+          <bpmn:sequenceFlow id="f3" sourceRef="split" targetRef="b" />
+          <bpmn:sequenceFlow id="f4" sourceRef="a" targetRef="join" />
+          <bpmn:sequenceFlow id="f5" sourceRef="b" targetRef="join" />
+          <bpmn:sequenceFlow id="f6" sourceRef="join" targetRef="e" />
+        </bpmn:process></bpmn:definitions>"#
+    );
+    const BUDGET: u32 = 200;
+    let mut engine = Engine::new();
+    engine.set_activation_budget_for_test(BUDGET);
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(&xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    let events = engine
+        .apply_command(Command::create_instance_with("fork", vars(&[])))
+        .unwrap();
+    let activations = events
+        .iter()
+        .filter(|e| matches!(e, Event::ElementActivated { .. }))
+        .count();
+    assert!(
+        activations <= BUDGET as usize + 1,
+        "the call tree ran {activations} activations past a budget of {BUDGET}"
+    );
+    let incidents = engine.active_incidents();
+    assert!(!incidents.is_empty(), "the fan-out must exhaust the budget");
+    assert!(incidents
+        .iter()
+        .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded));
+    // Each resolution re-runs one parked activation under a fresh budget,
+    // which again bounds the whole subtree it grows.
+    let key = incidents[0].key;
+    let events = engine
+        .apply_command(Command::resolve_incident(key))
+        .unwrap();
+    let activations = events
+        .iter()
+        .filter(|e| matches!(e, Event::ElementActivated { .. }))
+        .count();
+    assert!(activations <= BUDGET as usize + 1, "{activations}");
+}
+
+/// `parent` calls `child` once; `child` runs a chain of `len` pass-through
+/// tasks. Each instance stays within a budget the call tree as a whole spends.
+fn call_chain(len: usize) -> (ProcessDefinition, ProcessDefinition) {
+    let mut child = ProcessBuilder::new("chain-child").start_event("cs");
+    let mut prev = "cs".to_string();
+    for i in 0..len {
+        let id = format!("t{i}");
+        child = child.exclusive_gateway(&id).connect(&prev, &id);
+        prev = id;
+    }
+    let child = child.end_event("ce").connect(&prev, "ce").build().unwrap();
+    let parent = ProcessBuilder::new("chain-parent")
+        .start_event("ps")
+        .call_activity("call", "chain-child")
+        .end_event("pe")
+        .connect("ps", "call")
+        .connect("call", "pe")
+        .build()
+        .unwrap();
+    (parent, child)
+}
+
+/// #2370: the budget semantics a command runs under are the scope set for
+/// it (the stamp of its replicated entry), never a stale engine default: the
+/// starting default is overwritten before every command, and the two scopes
+/// really produce different events for the same command. This is an
+/// engine-level property only, NOT a cross-release test: all engines here are
+/// HEAD code. The cross-release (previous release <-> HEAD) RF3 test is
+/// `budget_semantics_stamp_yields_identical_events_on_every_replica` in
+/// `nano-server-raft`, with the previous release's real decoder.
+#[test]
+fn the_scope_set_per_command_overrides_the_engine_default() {
+    const BUDGET: u32 = 12;
+    let (parent, child) = call_chain(8);
+    let log: Vec<(BudgetScope, Command)> = vec![
+        (BudgetScope::Instance, Command::DeployProcess(child)),
+        (BudgetScope::Instance, Command::DeployProcess(parent)),
+        (
+            BudgetScope::Instance,
+            Command::create_instance_with("chain-parent", vars(&[])),
+        ),
+        (
+            BudgetScope::CallTree,
+            Command::create_instance_with("chain-parent", vars(&[])),
+        ),
+    ];
+    let replica = |default: BudgetScope| {
+        let mut engine = Engine::new();
+        engine.set_activation_budget_for_test(BUDGET);
+        engine.set_budget_scope(default);
+        let mut out = Vec::new();
+        for (scope, command) in &log {
+            engine.set_budget_scope(*scope);
+            out.push(engine.apply_command(command.clone()).unwrap());
+        }
+        out
+    };
+    let instance_default = replica(BudgetScope::Instance);
+    let head_a = replica(BudgetScope::CallTree);
+    assert_eq!(instance_default, head_a);
+
+    let incident = |events: &Vec<Event>| {
+        events
+            .iter()
+            .any(|e| matches!(e, Event::IncidentRaised { .. }))
+    };
+    // Per-instance: each of the two instances stays within its own budget.
+    assert!(!incident(&head_a[2]), "{:?}", head_a[2]);
+    // Shared: the call tree as a whole exceeds it and parks.
+    assert!(incident(&head_a[3]), "{:?}", head_a[3]);
+}

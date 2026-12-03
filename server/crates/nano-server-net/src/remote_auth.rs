@@ -246,14 +246,14 @@ pub fn decide_with_authority(
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
             .and_then(bearer)
-        && ct_eq(presented.as_bytes(), token.as_bytes())
+        && crate::secret_eq(presented.as_bytes(), token.as_bytes())
     {
         return Decision::Allow;
     }
     if path == CLUSTER_PATH
         && let Some((name, secret)) = auth.cluster_secret.as_ref()
         && let Some(presented) = headers.get(*name).and_then(|v| v.to_str().ok())
-        && ct_eq(presented.as_bytes(), secret.as_bytes())
+        && crate::secret_eq(presented.as_bytes(), secret.as_bytes())
     {
         return Decision::Allow;
     }
@@ -265,18 +265,6 @@ pub fn decide_with_authority(
 fn bearer(value: &str) -> Option<&str> {
     let (scheme, rest) = value.split_once(' ')?;
     scheme.eq_ignore_ascii_case("bearer").then(|| rest.trim())
-}
-
-/// Constant-time byte comparison (length is not secret).
-fn ct_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// The `401` body. Fixed text: it never echoes what was presented.

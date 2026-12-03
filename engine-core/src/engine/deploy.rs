@@ -566,11 +566,15 @@ impl Engine {
 
     /// The version that the next deployment of `process_id` will receive.
     pub(super) fn next_version(&self, process_id: &str) -> i32 {
-        self.state
-            .processes
-            .get(process_id)
-            .map(|p| p.version + 1)
-            .unwrap_or(1)
+        next_version_above(
+            self.state.processes.get(process_id).map(|p| p.version),
+            self.state
+                .deleted_resource_archive
+                .processes
+                .values()
+                .filter(|p| p.definition.id == process_id)
+                .map(|p| p.version),
+        )
     }
 
     /// Registers decision requirements graphs under `deployment_key` (minted by
@@ -590,12 +594,18 @@ impl Engine {
                 // Idempotent redeploy of the identical latest DRG: skip.
                 continue;
             }
-            let version = self
-                .state
-                .decision_requirements
-                .get(&drg.id)
-                .map(|d| d.version + 1)
-                .unwrap_or(1);
+            let version = next_version_above(
+                self.state
+                    .decision_requirements
+                    .get(&drg.id)
+                    .map(|d| d.version),
+                self.state
+                    .deleted_resource_archive
+                    .drgs
+                    .values()
+                    .filter(|d| d.drg.id == drg.id)
+                    .map(|d| d.version),
+            );
             let decision_requirements_key = self.mint_key();
 
             // Emit the DRG registration first so the DecisionDeployed applier can
@@ -612,12 +622,15 @@ impl Engine {
             );
 
             for decision in &decisions {
-                let decision_version = self
-                    .state
-                    .decisions
-                    .get(&decision.id)
-                    .map(|d| d.version + 1)
-                    .unwrap_or(1);
+                let decision_version = next_version_above(
+                    self.state.decisions.get(&decision.id).map(|d| d.version),
+                    self.state
+                        .deleted_resource_archive
+                        .decisions
+                        .values()
+                        .filter(|d| d.decision_id == decision.id)
+                        .map(|d| d.version),
+                );
                 let decision_key = self.mint_key();
                 self.emit(
                     log,
@@ -650,12 +663,15 @@ impl Engine {
                 // Idempotent redeploy of the identical latest form: skip.
                 continue;
             }
-            let version = self
-                .state
-                .forms
-                .get(&form.id)
-                .map(|f| f.version + 1)
-                .unwrap_or(1);
+            let version = next_version_above(
+                self.state.forms.get(&form.id).map(|f| f.version),
+                self.state
+                    .deleted_resource_archive
+                    .forms
+                    .values()
+                    .filter(|f| f.form_id == form.id)
+                    .map(|f| f.version),
+            );
             let form_key = self.mint_key();
             self.emit(
                 log,
@@ -688,12 +704,18 @@ impl Engine {
                 // Idempotent redeploy of the identical latest resource: skip.
                 continue;
             }
-            let version = self
-                .state
-                .resources
-                .get(&resource.resource_id)
-                .map(|r| r.version + 1)
-                .unwrap_or(1);
+            let version = next_version_above(
+                self.state
+                    .resources
+                    .get(&resource.resource_id)
+                    .map(|r| r.version),
+                self.state
+                    .deleted_resource_archive
+                    .resources
+                    .values()
+                    .filter(|r| r.resource_id == resource.resource_id)
+                    .map(|r| r.version),
+            );
             let resource_key = self.mint_key();
             self.emit(
                 log,
@@ -771,4 +793,14 @@ pub(super) enum ResolvedStart {
         /// A bounded `Rn/…` cycle's fire count (#1596).
         repetitions: Option<u32>,
     },
+}
+
+/// The version the next deployment of an id receives (#1954): one above the
+/// highest version it EVER held — the live latest and every deleted version
+/// in the deletion archive (the high-water mark) — so a deleted version number
+/// is never reused and a version-pinned request never resolves different
+/// content under the same `(id, version)`. Saturates instead of overflowing.
+fn next_version_above(latest: Option<i32>, deleted: impl Iterator<Item = i32>) -> i32 {
+    let high = deleted.fold(latest.unwrap_or(0), i32::max);
+    high.saturating_add(1)
 }

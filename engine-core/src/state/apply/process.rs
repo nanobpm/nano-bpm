@@ -29,6 +29,18 @@ pub(super) fn apply_process(state: &mut State, event: &Event) {
                 deployment_key: *deployment_key,
                 definition,
             };
+            // A deleted version (#1954) never comes back from an out-of-order
+            // durable copy or a re-seed — but it is archived, so a replica
+            // that saw the deletion BEFORE the deployment holds the same
+            // deletion archive as one that saw them in deploy order.
+            if state.deleted_resources.contains_key(process_definition_key) {
+                state
+                    .deleted_resource_archive
+                    .processes
+                    .entry(*process_definition_key)
+                    .or_insert(deployed);
+                return;
+            }
             // Retain every version, keyed by its unique definition key, so a
             // running instance can always resolve the version it was created on.
             state
@@ -69,6 +81,12 @@ pub(super) fn apply_process(state: &mut State, event: &Event) {
             // Only a strictly newer revision applies (#2177), so a reordered,
             // duplicated or re-seeded older transition never undoes a newer
             // one and every replica converges on the same state.
+            // A transition for a deleted version (#1954) is a no-op in every
+            // delivery order: deletion clears its suspension state, so a late
+            // or replayed transition must not re-create it.
+            if state.deleted_resources.contains_key(process_definition_key) {
+                return;
+            }
             let stored = state.definition_suspension_revision(*process_definition_key);
             if !crate::engine::definition_suspension::revision_applies(stored, *revision) {
                 return;

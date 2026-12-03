@@ -87,6 +87,7 @@ impl Engine {
         tags: Vec<String>,
         business_id: Option<String>,
         message_start: Option<MessageStartCorrelation>,
+        source_definition_key: Key,
     ) {
         let target = if self.num_partitions <= 1 {
             self.partition_id
@@ -122,6 +123,7 @@ impl Engine {
                     target_partition: target,
                     message_start,
                     delivery_key,
+                    source_definition_key,
                 },
             );
         }
@@ -301,11 +303,18 @@ impl Engine {
         // deferred is dropped like an expired one (r4749974818): a publish to
         // a suspended definition starts no instance either.
         let now = self.now;
+        // Likewise a start pinned to a version deleted since (#1954): it is
+        // dropped, never released onto the latest remaining version.
         let suspended = &self.state.suspended_process_definitions;
+        let deleted = &self.state.deleted_resources;
         let next = message_start_lock::next_startable_deferred(
-            deferred
-                .iter()
-                .map(|d| (d.deadline, suspended.contains(&d.process_definition_key))),
+            deferred.iter().map(|d| {
+                let k = d.process_definition_key;
+                (
+                    d.deadline,
+                    suspended.contains(&k) || deleted.contains_key(&k),
+                )
+            }),
             now,
         );
         let drop_until = next.unwrap_or(deferred.len());
@@ -362,6 +371,7 @@ impl Engine {
                 correlation_key,
                 lock_partition: Some(self.partition_id),
             }),
+            d.process_definition_key,
         );
     }
 

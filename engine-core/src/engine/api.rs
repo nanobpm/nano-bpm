@@ -159,6 +159,7 @@ impl Engine {
             | Command::DeployBundle(_)
             | Command::DeleteDecisionInstance { .. }
             | Command::DeleteProcessInstanceHistory { .. }
+            | Command::DeleteResource { .. }
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }
