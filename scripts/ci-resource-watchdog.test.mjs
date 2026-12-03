@@ -162,6 +162,36 @@ test('kills a separate-group descendant whose launcher already exited', { skip: 
   assert.equal(alive, false, 'a reparented descendant must be killed too');
 });
 
+test('cleans up a separate-group descendant when the watchdog is cancelled', { skip: !linux }, () => {
+  // SIGTERM to the watchdog reaches only the command's own process group; the
+  // setsid'd server would outlive the command and the watchdog unless the
+  // token-aware sweep runs before exit. The command's status is preserved.
+  const r = spawnSync(
+    'bash',
+    ['-c', `node '${script}' -- sh -c '(setsid sh -c "echo \\$\\$; exec sleep 60" &); exec sleep 60' & w=$!; sleep 1.5; kill -TERM $w; wait $w; echo "status=$?"`],
+    { encoding: 'utf8', timeout: 20000 },
+  );
+  const [pidLine, statusLine] = r.stdout.trim().split('\n');
+  const pid = Number(pidLine);
+  assert.ok(pid > 0, r.stdout + r.stderr);
+  assert.equal(statusLine, 'status=143', r.stderr);
+  const gone = () => {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+    } catch {
+      return true;
+    }
+  };
+  const deadline = Date.now() + 5000;
+  while (!gone() && Date.now() < deadline) {
+    spawnSync('sleep', ['0.05']);
+  }
+  const alive = !gone();
+  if (alive) spawnSync('kill', ['-9', String(pid)]);
+  assert.equal(alive, false, 'a cancelled run must not leak separate-group descendants');
+});
+
 test('runs main() from a spaced checkout path (no fail-open entry guard)', { skip: !linux }, () => {
   const dir = mkdtempSync(join(tmpdir(), 'wd spaced %20 '));
   try {

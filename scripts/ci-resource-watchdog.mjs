@@ -254,6 +254,13 @@ export function killTree(root, token) {
   for (const pid of victims) signal(pid, 'SIGKILL');
 }
 
+/** Kills every process still carrying the run `token` (and its descendants),
+ * after the command itself has exited. */
+export function sweepRun(token) {
+  const [first] = markedPids(token);
+  if (first !== undefined) killTree(first, token);
+}
+
 function main() {
   const { opts, command } = parseArgs(process.argv.slice(2));
   const log = (m) => console.error(`[resource-watchdog] ${m}`);
@@ -283,12 +290,10 @@ function main() {
       log(formatSample(s));
     }
   }, opts.interval * 1000);
+  let cancelled = false;
   const forward = (sig) => {
-    try {
-      process.kill(-child.pid, sig);
-    } catch {
-      // Already gone.
-    }
+    cancelled = true;
+    signal(-child.pid, sig);
   };
   process.on('SIGTERM', () => forward('SIGTERM'));
   process.on('SIGINT', () => forward('SIGINT'));
@@ -301,6 +306,12 @@ function main() {
     clearInterval(tick);
     if (killed) {
       process.exit(WATCHDOG_EXIT);
+    }
+    if (cancelled) {
+      // The forwarded signal reached only the command's process group; sweep
+      // every run-owned process (separate groups, reparented) before exiting
+      // so a cancelled run leaks nothing (#2425).
+      sweepRun(token);
     }
     log(`final: ${formatSample(sample())}`);
     process.exit(code ?? (signal ? 128 + (osConstants.signals[signal] ?? 0) : 1));
