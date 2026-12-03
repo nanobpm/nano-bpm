@@ -4670,7 +4670,13 @@ impl Engine {
                 // pin it: reject retryably, recording nothing, so the
                 // sender's re-drive delivers it once the protocol activates
                 // here rather than a later eviction minting a duplicate.
-                if ack_protocol && delivery_key != 0 && !self.start_dispatch_ack_active(&mut log) {
+                // Checked WITHOUT recording the latch: a later validation
+                // error discards this command's events, so a latch applied
+                // here would stay set live with no journaled activation
+                // (r4792555115). The success path below records it.
+                let will_latch =
+                    self.start_dispatch_ack_envelope || self.state.start_dispatch_ack_latched;
+                if ack_protocol && delivery_key != 0 && !will_latch {
                     return Err(EngineError::StartDispatchAckPending { delivery_key });
                 }
                 check_business_id(business_id.as_deref())?;

@@ -608,3 +608,32 @@ fn ack_protocol_dispatch_to_an_unlatched_target_is_deferred_not_recorded_unpinne
         Event::StartInstanceDispatchDelivered { delivery_key: k, .. } if *k == delivery_key
     )));
 }
+
+/// A rejected dispatch mutates nothing (#2404 review r4792555115): an
+/// `ack_protocol` dispatch reaching an unlatched target whose envelope enables
+/// the protocol, but which has not installed the definition yet, is rejected
+/// retryably. The rejection discards the command's events, so it must not
+/// leave the latch set live either: otherwise later commands would omit the
+/// activation record and replay would restore different protocol state.
+#[test]
+fn a_rejected_ack_protocol_dispatch_does_not_set_the_latch() {
+    let (_sender, _target, _log, _tlog, dispatch) = dispatched_under_each(true, true);
+    // A fresh target: envelope enabled, nothing applied, no definition yet.
+    let mut target = Engine::with_partition(1);
+    target.set_num_partitions(2);
+    target.set_start_dispatch_ack(true);
+    let err = target.apply_command(routed(&dispatch)).unwrap_err();
+    assert!(
+        !matches!(err, EngineError::StartDispatchAckPending { .. }),
+        "an enabling envelope is not a pending latch: {err:?}"
+    );
+    assert!(
+        !target.start_dispatch_ack_required(),
+        "a rejected command left the latch set: {err:?}"
+    );
+    let replayed = Engine::replay_partition(1, Vec::new());
+    assert_eq!(
+        replayed.start_dispatch_ack_required(),
+        target.start_dispatch_ack_required()
+    );
+}
