@@ -52,11 +52,21 @@ pub fn server_command() -> Command {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::process::CommandExt;
-        // SAFETY: `prctl` is async-signal-safe and touches no shared state.
+        // Captured before the fork: if the parent dies between fork and
+        // `prctl`, the child is already reparented and the death signal never
+        // fires, so re-check `getppid()` after arming it and refuse to exec.
+        // SAFETY: `getpid` cannot fail and touches no shared state.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: `prctl` and `getppid` are async-signal-safe and touch no
+        // shared state.
         unsafe {
-            command.pre_exec(|| {
+            command.pre_exec(move || {
                 if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
                     return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    // No allocation after fork: use a raw errno.
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
                 }
                 Ok(())
             });
