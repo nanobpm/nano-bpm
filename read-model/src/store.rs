@@ -10944,7 +10944,7 @@ mod definition_xml_tests {
         assert!(store.decision_definitions().is_empty());
     }
 
-    /// A pre-v28 store held only latest-by-id DRG rows; the migration backfills
+    /// A pre-v29 store held only latest-by-id DRG rows; the migration backfills
     /// them into the version tables, so a v2 deployed after the upgrade and
     /// then deleted restores that legacy v1 rather than leaving no DRG.
     #[test]
@@ -10986,7 +10986,7 @@ mod definition_xml_tests {
         assert_eq!(drgs[0].drg_key, 10);
     }
 
-    /// #1954 upgrade boundary: migrating a pre-v28 store flags an additive
+    /// #1954 upgrade boundary: migrating a pre-v29 store flags an additive
     /// version backfill from the engine snapshot (the only source of an older
     /// retained DRG version); the backfill clears the flag, and so does a
     /// reseed's schema rebuild.

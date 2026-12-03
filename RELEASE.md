@@ -149,13 +149,13 @@ cluster feature). The determinism gate pins the new events as a ratified
 upgrade-boundary divergence (`call-release-output-retained` in
 `engine-core/examples/determinism/divergence-allowlist.json`).
 
-### 1e. Upgrade note: read-model reseed on schema 28, resource deletion (#1954)
+### 1e. Upgrade note: read-model backfill on schema 29, resource deletion (#1954)
 
 Call this out in the release notes of the release that ships resource deletion
-(https://github.com/nanobpm/nano-bpm/issues/1954). Read-model schema 28 keeps
+(https://github.com/nanobpm/nano-bpm/issues/1954). Read-model schema 29 keeps
 every retained decision-requirements version in its version tables, but the
 in-place migration from an older schema can only copy the latest DRG per id.
-So the first start on schema 28 flags a one-time, strictly additive backfill:
+So the first start on schema 29 flags a one-time, strictly additive backfill:
 at boot each read-model shard inserts every DRG/decision version the engine
 snapshot retains into the two version tables only (`INSERT OR IGNORE`), then
 clears the flag. It is not a full reseed: every other projection (decision

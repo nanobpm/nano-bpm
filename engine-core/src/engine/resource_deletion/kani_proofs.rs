@@ -69,3 +69,32 @@ fn resource_deletion_successor_latest_is_max_of_rest() {
         }
     }
 }
+
+/// The receiving-side dispatched-start decision: retryable exactly when no
+/// target survives and no tombstone proves the start final; it starts exactly
+/// on a surviving, active target not deleted by key; a process-id tombstone
+/// never suppresses a surviving version.
+#[kani::proof]
+fn resource_deletion_dispatched_start_exact() {
+    let i = DispatchedStartInputs {
+        target_present: kani::any(),
+        pinned_tombstoned: kani::any(),
+        source_tombstoned: kani::any(),
+        keyless: kani::any(),
+        id_tombstoned: kani::any(),
+        target_suspended: kani::any(),
+    };
+    let step = dispatched_start_step(i);
+    let by_key = i.pinned_tombstoned || i.source_tombstoned;
+    assert!(
+        (step == DispatchedStartStep::NotYetInstalled)
+            == (!i.target_present && !by_key && !(i.keyless && i.id_tombstoned))
+    );
+    assert!(
+        (step == DispatchedStartStep::Start)
+            == (i.target_present && !by_key && !i.target_suspended)
+    );
+    kani::cover!(step == DispatchedStartStep::NotYetInstalled);
+    kani::cover!(step == DispatchedStartStep::Suppress);
+    kani::cover!(step == DispatchedStartStep::Start);
+}

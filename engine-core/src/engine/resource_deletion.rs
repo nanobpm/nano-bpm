@@ -85,6 +85,54 @@ pub fn successor_latest(versions: &[i32], deleted: usize) -> Option<usize> {
     best
 }
 
+/// What a routed `DispatchStartInstance` does at the receiving partition.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DispatchedStartStep {
+    /// No surviving target and no tombstone proves the start final: the
+    /// deployment may not have reached this partition yet. Reject retryably
+    /// (the delivery is NOT recorded, so the sender re-delivers).
+    NotYetInstalled,
+    /// The start is final but mints nothing (deleted or suspended target):
+    /// release any message-start lock and record the delivery.
+    Suppress,
+    /// Mint the instance on the surviving, active target.
+    Start,
+}
+
+/// Plain inputs to [`dispatched_start_step`], gathered by the engine.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct DispatchedStartInputs {
+    /// A surviving definition resolves (pinned version, else latest by id).
+    pub target_present: bool,
+    /// The pinned message-start key is non-zero and tombstoned.
+    pub pinned_tombstoned: bool,
+    /// The originating definition key is non-zero and tombstoned.
+    pub source_tombstoned: bool,
+    /// The dispatch pins no key at all (pinned and source keys both zero).
+    pub keyless: bool,
+    /// Some deleted version of this process id is archived.
+    pub id_tombstoned: bool,
+    /// The resolved target is suspended.
+    pub target_suspended: bool,
+}
+
+/// The single canonical receiving-side decision for a dispatched start
+/// (#1954, #2177). A key-less dispatch with no surviving target is judged by
+/// its process id's tombstones; a keyed dispatch only by its own keys; a
+/// surviving target of a key-less dispatch always runs unless suspended.
+pub fn dispatched_start_step(i: DispatchedStartInputs) -> DispatchedStartStep {
+    let id_final = i.keyless && !i.target_present && i.id_tombstoned;
+    let deleted = i.pinned_tombstoned || i.source_tombstoned || id_final;
+    if !i.target_present && !deleted {
+        return DispatchedStartStep::NotYetInstalled;
+    }
+    if deleted || !i.target_present || i.target_suspended {
+        DispatchedStartStep::Suppress
+    } else {
+        DispatchedStartStep::Start
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

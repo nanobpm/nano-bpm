@@ -4680,7 +4680,9 @@ impl Engine {
                 // key-less dispatches with NO surviving target: a keyed
                 // dispatch is judged by its own tombstones, and a surviving
                 // (or redeployed) version still runs (r4781698695).
-                let process_deleted = pinned == 0
+                // Only gathered when the kernel can use it (key-less, no
+                // surviving target): the archive scan is linear.
+                let id_tombstoned = pinned == 0
                     && source_definition_key == 0
                     && target.is_none()
                     && self
@@ -4689,27 +4691,31 @@ impl Engine {
                         .processes
                         .values()
                         .any(|d| d.definition.id == process_id);
-                let pinned_deleted =
-                    deleted(pinned) || deleted(source_definition_key) || process_deleted;
+                let step = resource_deletion::dispatched_start_step(
+                    resource_deletion::DispatchedStartInputs {
+                        target_present: target.is_some(),
+                        pinned_tombstoned: deleted(pinned),
+                        source_tombstoned: deleted(source_definition_key),
+                        keyless: pinned == 0 && source_definition_key == 0,
+                        id_tombstoned,
+                        target_suspended: self
+                            .state
+                            .suspended_process_definitions
+                            .contains(&target_key),
+                    },
+                );
                 // A definition this partition has never installed (no
                 // surviving version, no deletion tombstone) is not final: the
                 // deployment may simply not have reached this partition yet.
                 // Reject retryably so the delivery is NOT recorded and the
                 // sender re-delivers, rather than losing the start (#1954).
-                // A tombstoned definition is final and suppressed below.
-                if target.is_none() && !pinned_deleted {
+                if step == resource_deletion::DispatchedStartStep::NotYetInstalled {
                     return Err(EngineError::DefinitionNotYetInstalled { process_id });
                 }
-                let target_suspended = pinned_deleted
-                    || target.is_none()
-                    || self
-                        .state
-                        .suspended_process_definitions
-                        .contains(&target_key);
                 // Routed from the deploy partition's StartInstanceDispatched: mint
                 // the start-triggered instance here, in this partition's namespace,
                 // so start-triggered load spreads across the cluster.
-                if !definition_suspension::creation_allowed(target_suspended) {
+                if step == resource_deletion::DispatchedStartStep::Suppress {
                     // The suppressed start mints no holder, so release the
                     // message-start lock it carries (r4749974872); otherwise
                     // the key stays locked forever.

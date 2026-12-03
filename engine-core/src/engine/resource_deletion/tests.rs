@@ -63,3 +63,51 @@ fn successor_latest_matches_reference_exhaustively() {
         }
     }
 }
+
+/// The pre-kernel inline decision of `DispatchStartInstance`, kept verbatim
+/// as the oracle the extracted kernel must match over every input.
+fn legacy_dispatched_start(i: DispatchedStartInputs) -> DispatchedStartStep {
+    let process_deleted = i.keyless && !i.target_present && i.id_tombstoned;
+    let pinned_deleted = i.pinned_tombstoned || i.source_tombstoned || process_deleted;
+    if !i.target_present && !pinned_deleted {
+        return DispatchedStartStep::NotYetInstalled;
+    }
+    let target_suspended = pinned_deleted || !i.target_present || i.target_suspended;
+    if crate::engine::definition_suspension::creation_allowed(target_suspended) {
+        DispatchedStartStep::Start
+    } else {
+        DispatchedStartStep::Suppress
+    }
+}
+
+#[test]
+fn dispatched_start_step_matches_legacy_over_all_inputs() {
+    for bits in 0u8..64 {
+        let b = |n: u8| bits & (1 << n) != 0;
+        let i = DispatchedStartInputs {
+            target_present: b(0),
+            pinned_tombstoned: b(1),
+            source_tombstoned: b(2),
+            keyless: b(3),
+            id_tombstoned: b(4),
+            target_suspended: b(5),
+        };
+        let step = dispatched_start_step(i);
+        assert_eq!(step, legacy_dispatched_start(i), "{i:?}");
+        // Exactness: retryable only with no target and no tombstone proof.
+        let final_by_key = i.pinned_tombstoned || i.source_tombstoned;
+        let final_by_id = i.keyless && i.id_tombstoned;
+        assert_eq!(
+            step == DispatchedStartStep::NotYetInstalled,
+            !i.target_present && !final_by_key && !final_by_id,
+            "{i:?}"
+        );
+        // A start runs only on a live, active, un-tombstoned target; an id
+        // tombstone never suppresses a surviving target.
+        assert_eq!(
+            step == DispatchedStartStep::Start,
+            i.target_present && !final_by_key && !i.target_suspended,
+            "{i:?}"
+        );
+    }
+}
