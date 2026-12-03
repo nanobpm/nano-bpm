@@ -6625,12 +6625,29 @@ mod tests {
 
         // An idempotent redeploy emits no definition event yet still resolves
         // to the existing (latest) metadata, atomically.
-        let again = part
-            .propose_result(bundle(N - 1), 200)
+        // Concurrent proposals need not apply in task-index order, so first
+        // establish a known latest bundle sequentially, then redeploy it.
+        let known = part
+            .propose_result(bundle(N), 150)
             .await
             .expect("propose");
-        let resolution = again.deployment.expect("resolution");
-        assert_eq!(resolution.processes.len(), 1);
+        let known_resolution = known.deployment.expect("resolution");
+        assert!(known
+            .events
+            .iter()
+            .any(|e| matches!(e, Event::ProcessDeployed { .. })));
+        let again = part
+            .propose_result(bundle(N), 200)
+            .await
+            .expect("propose");
+        assert!(
+            !again
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::ProcessDeployed { .. })),
+            "identical redeploy must be idempotent"
+        );
+        assert_eq!(again.deployment.expect("resolution"), known_resolution);
         // A non-deployment command carries no resolution.
         let other = part
             .propose_result(Command::create_instance("p"), 300)
