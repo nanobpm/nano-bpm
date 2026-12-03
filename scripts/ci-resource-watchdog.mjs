@@ -13,7 +13,7 @@
 // * when a floor is breached (MemAvailable, free disk, or a ceiling on the
 //   process/thread count) it prints a diagnostic dump — the top processes by
 //   RSS with their command lines, `df`, `free` — then kills the command's whole
-//   process group and exits 125, while the runner is still alive to upload the
+//   process tree (every descendant, across process groups) and exits 125, while the runner is still alive to upload the
 //   log.
 //
 // Usage:
@@ -157,6 +157,72 @@ function dump() {
   ].join('\n');
 }
 
+/** Every descendant pid of `root` (excluding root) in a `[pid, ppid]` process
+ * table, regardless of process group or session — suite servers call
+ * `process_group(0)`, so a group kill alone misses them (#2425). */
+export function descendantPids(table, root) {
+  const children = new Map();
+  for (const [pid, ppid] of table) {
+    if (!children.has(ppid)) children.set(ppid, []);
+    children.get(ppid).push(pid);
+  }
+  const out = [];
+  const seen = new Set([root]);
+  const queue = [root];
+  while (queue.length > 0) {
+    const kids = children.get(queue.shift()) ?? [];
+    for (const k of kids) {
+      if (seen.has(k)) continue;
+      seen.add(k);
+      out.push(k);
+      queue.push(k);
+    }
+  }
+  return out;
+}
+
+/** Reads the live `[pid, ppid]` table from /proc. */
+function processTable() {
+  const table = [];
+  for (const name of readdirSync('/proc')) {
+    if (!/^\d+$/.test(name)) continue;
+    try {
+      const stat = readFileSync(`/proc/${name}/stat`, 'utf8');
+      const fields = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
+      table.push([Number(name), Number(fields[1])]);
+    } catch {
+      // Exited between readdir and read.
+    }
+  }
+  return table;
+}
+
+function signal(pid, sig) {
+  try {
+    process.kill(pid, sig);
+  } catch {
+    // Already gone.
+  }
+}
+
+/** Kills `root` and every run-owned descendant across process groups. The tree
+ * is frozen with SIGSTOP first (until no new descendant appears), so nothing
+ * forks or gets reparented away from us before the SIGKILL sweep. */
+export function killTree(root) {
+  const victims = new Set([root]);
+  signal(root, 'SIGSTOP');
+  for (let round = 0; round < 50; round += 1) {
+    const before = victims.size;
+    for (const pid of victims) {
+      for (const d of descendantPids(processTable(), pid)) victims.add(d);
+    }
+    for (const pid of victims) signal(pid, 'SIGSTOP');
+    if (victims.size === before) break;
+  }
+  signal(-root, 'SIGKILL');
+  for (const pid of victims) signal(pid, 'SIGKILL');
+}
+
 function main() {
   const { opts, command } = parseArgs(process.argv.slice(2));
   const log = (m) => console.error(`[resource-watchdog] ${m}`);
@@ -173,11 +239,7 @@ function main() {
       log(`BREACH: ${why} — killing \`${command.join(' ')}\``);
       log(formatSample(s));
       console.error(dump());
-      try {
-        process.kill(-child.pid, 'SIGKILL');
-      } catch {
-        child.kill('SIGKILL');
-      }
+      killTree(child.pid);
       return;
     }
     if (now - last >= opts.heartbeat * 1000) {

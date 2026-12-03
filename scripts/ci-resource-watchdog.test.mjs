@@ -12,6 +12,7 @@ import { fileURLToPath } from 'node:url';
 import {
   WATCHDOG_EXIT,
   breach,
+  descendantPids,
   parseArgs,
   parseMeminfo,
   sample,
@@ -84,6 +85,41 @@ test('kills the whole command process group on a breach and dumps diagnostics', 
     spawnSync('sleep', ['0.05']);
   }
   assert.equal(gone(), true, 'the grandchild must be killed with the process group');
+});
+
+test('descendantPids walks the tree across process groups', () => {
+  const table = [[1, 0], [10, 1], [11, 10], [12, 11], [13, 10], [20, 1]];
+  assert.deepEqual(descendantPids(table, 10).sort(), [11, 12, 13]);
+  assert.deepEqual(descendantPids(table, 99), []);
+});
+
+test('kills a grandchild in a separate process group on a breach', { skip: !linux }, () => {
+  // `setsid` moves the grandchild into its own session/group, as the suite
+  // servers do with process_group(0); a group kill alone would miss it. It
+  // sleeps 1s before reporting so it is surely in its new group before the
+  // first breach sample.
+  const r = spawnSync(
+    'node',
+    [script, '--min-mem-mb', '1000000000', '--interval', '1.5', '--', 'sh', '-c',
+      'setsid sh -c \'echo $$; exec sleep 60\' & wait'],
+    { encoding: 'utf8', timeout: 20000 },
+  );
+  assert.equal(r.status, WATCHDOG_EXIT, r.stderr);
+  const pid = Number(r.stdout.trim());
+  assert.ok(pid > 0, r.stdout);
+  const gone = () => {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+    } catch {
+      return true;
+    }
+  };
+  const deadline = Date.now() + 10000;
+  while (!gone() && Date.now() < deadline) {
+    spawnSync('sleep', ['0.05']);
+  }
+  assert.equal(gone(), true, 'a separate-group descendant must be killed too');
 });
 
 test('runs main() from a spaced checkout path (no fail-open entry guard)', { skip: !linux }, () => {
