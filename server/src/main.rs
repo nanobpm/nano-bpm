@@ -32809,6 +32809,129 @@ pub(crate) fn recovery_counts(server: &ServerImpl) -> RecoveryCounts {
     c
 }
 
+/// One local Raft replica's progress, as read from openraft's metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RaftProgressRow {
+    partition: u64,
+    last_applied: u64,
+    last_log: u64,
+    /// openraft's committed index, reported only by the partition's leader
+    /// (`None` on followers). Committed entries are never
+    /// truncated, so this is a safe post-load catch-up target, unlike the
+    /// longest `last_log`, whose uncommitted suffix a new leader may discard.
+    committed: Option<u64>,
+}
+
+/// Upper bound on the `/metrics` scrape's round-trip to the openraft core for
+/// the leader's committed index (#2296 review). This is ONE deadline shared by
+/// every locally led partition, not a per-partition budget: N wedged cores must
+/// not add N timeouts and overrun the console's 1.5 s peer-scrape timeout.
+const RAFT_PROGRESS_COMMITTED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Collects [`RaftProgressRow`]s for every Raft partition replica hosted on
+/// this node. The Raft registry is the single source of truth: a group
+/// registered without `NANOBPMN_RAFT` (e.g. RF>1) is still reported, and a
+/// node with no registered group reports nothing.
+///
+/// The leader's `committed` is read from openraft's own committed state
+/// (`with_raft_state`, as `compact_to_applied` does), never re-derived from the
+/// replication matches: openraft's commit rule also requires the entry to be
+/// from the leader's term and separate majorities for joint voter sets, so a
+/// match-majority can name a discardable suffix (#2296 review).
+async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
+    let mut rows = Vec::new();
+    let deadline = tokio::time::Instant::now() + RAFT_PROGRESS_COMMITTED_TIMEOUT;
+    for p in 0..server.engine.topology().num_partitions {
+        let Some(part) = server.raft_registry().get(p) else {
+            continue;
+        };
+        let (last_applied, last_log, is_leader) = {
+            let metrics = part.raft.metrics();
+            let m = metrics.borrow();
+            (
+                m.last_applied.map(|l| l.index).unwrap_or(0),
+                m.last_log_index.unwrap_or(0),
+                m.current_leader == Some(m.id),
+            )
+        };
+        let committed = if is_leader && tokio::time::Instant::now() < deadline {
+            // Bounded by the scrape-wide deadline: a saturated or wedged Raft
+            // core (the stalled-replica case these gauges expose) must never
+            // block the whole scrape. On timeout, an expired deadline or Fatal
+            // we emit no `committed` row; applied/log rows are always kept.
+            tokio::time::timeout_at(
+                deadline,
+                part.raft
+                    .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        };
+        rows.push(RaftProgressRow {
+            partition: p,
+            last_applied,
+            last_log,
+            committed,
+        });
+    }
+    rows
+}
+
+/// Renders the per-replica Raft progress gauges (#2296). Empty input renders
+/// nothing, so a non-Raft node exposes no series.
+fn render_raft_progress(rows: &[RaftProgressRow]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if rows.is_empty() {
+        return out;
+    }
+    out.push_str(
+        "# HELP nanobpm_raft_last_applied_index Raft log index applied to this \
+         replica's state machine, per partition (computed on scrape).\n\
+         # TYPE nanobpm_raft_last_applied_index gauge\n",
+    );
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "nanobpm_raft_last_applied_index{{partition=\"{}\"}} {}",
+            r.partition, r.last_applied
+        );
+    }
+    out.push_str(
+        "# HELP nanobpm_raft_last_log_index Last Raft log index appended to this \
+         replica's log, per partition (computed on scrape).\n\
+         # TYPE nanobpm_raft_last_log_index gauge\n",
+    );
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "nanobpm_raft_last_log_index{{partition=\"{}\"}} {}",
+            r.partition, r.last_log
+        );
+    }
+    if rows.iter().any(|r| r.committed.is_some()) {
+        out.push_str(
+            "# HELP nanobpm_raft_committed_index Raft committed log index (openraft's \
+             commit state), per partition, reported by the partition leader only \
+             (computed on scrape).\n\
+             # TYPE nanobpm_raft_committed_index gauge\n",
+        );
+        for r in rows {
+            if let Some(c) = r.committed {
+                let _ = writeln!(
+                    out,
+                    "nanobpm_raft_committed_index{{partition=\"{}\"}} {}",
+                    r.partition, c
+                );
+            }
+        }
+    }
+    out
+}
+
 /// Builds the Prometheus text-exposition body for `GET /metrics`, including the
 /// base registry, jemalloc gauges, and two **scrape-computed** gauges promoted
 /// so console-less nodes report full fidelity (ADR 0035): the live active
@@ -32816,7 +32939,7 @@ pub(crate) fn recovery_counts(server: &ServerImpl) -> RecoveryCounts {
 /// computed here, on scrape — never in the engine tick loop — so a scrape is
 /// full-fidelity yet imposes zero steady-state cost and never perturbs a running
 /// perf demo.
-fn metrics_body(server: &ServerImpl) -> String {
+async fn metrics_body(server: &ServerImpl) -> String {
     use std::fmt::Write as _;
     let mut body = metrics::gather();
     // jemalloc memory decomposition: resident (≈RSS) vs allocated (true live
@@ -32876,6 +32999,13 @@ fn metrics_body(server: &ServerImpl) -> String {
              nanobpm_handoff_lag_entries {lag}\n",
         );
     }
+
+    // Per-replica Raft progress (#2296): every local partition replica's
+    // applied and last-log index, computed on scrape. HTTP readiness and
+    // aggregate throughput can mask a stalled replica; comparing these across
+    // nodes (and over time) exposes it.
+    let progress = raft_progress_rows(server).await;
+    body.push_str(&render_raft_progress(&progress));
 
     // Deprecation-window (#1283) observability. Count of requests that supplied a
     // job lease token under a pre-8.10 legacy field name (`leaseToken` /
@@ -33690,7 +33820,7 @@ fn apply_snapshot_health_tick(
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
 )]
 async fn metrics_handler(server: ServerImpl) -> Response {
-    let body = metrics_body(&server);
+    let body = metrics_body(&server).await;
     Response::builder()
         .status(StatusCode::OK)
         .header(
@@ -69478,7 +69608,7 @@ mod call_activity_hierarchy_read_model_tests {
         //    operators can watch legacy-name usage drain to zero across the
         //    fleet before the aliases are dropped. Step 2 above recorded at
         //    least one legacy use.
-        let scraped = metrics_body(&srv);
+        let scraped = metrics_body(&srv).await;
         assert!(
             scraped.contains("# TYPE nanobpm_legacy_lease_name_uses counter"),
             "the legacy-lease-name metric is exposed as a Prometheus counter"
@@ -69490,6 +69620,43 @@ mod call_activity_hierarchy_read_model_tests {
             )),
             "the /metrics counter reflects the recorded legacy-name uses"
         );
+    }
+
+    /// The per-replica Raft progress gauges (#2296) render one labelled series
+    /// per partition for applied and last-log index, and nothing without Raft.
+    #[test]
+    fn render_raft_progress_emits_per_partition_gauges() {
+        assert_eq!(render_raft_progress(&[]), "");
+        let body = render_raft_progress(&[
+            RaftProgressRow {
+                partition: 0,
+                last_applied: 7,
+                last_log: 9,
+                committed: Some(8),
+            },
+            RaftProgressRow {
+                partition: 11,
+                last_applied: 0,
+                last_log: 0,
+                committed: None,
+            },
+        ]);
+        assert!(body.contains("# TYPE nanobpm_raft_committed_index gauge\n"));
+        assert!(body.contains("nanobpm_raft_committed_index{partition=\"0\"} 8\n"));
+        assert!(!body.contains("nanobpm_raft_committed_index{partition=\"11\"}"));
+        let follower_only = render_raft_progress(&[RaftProgressRow {
+            partition: 0,
+            last_applied: 1,
+            last_log: 1,
+            committed: None,
+        }]);
+        assert!(!follower_only.contains("nanobpm_raft_committed_index"));
+        assert!(body.contains("# TYPE nanobpm_raft_last_applied_index gauge\n"));
+        assert!(body.contains("# TYPE nanobpm_raft_last_log_index gauge\n"));
+        assert!(body.contains("nanobpm_raft_last_applied_index{partition=\"0\"} 7\n"));
+        assert!(body.contains("nanobpm_raft_last_applied_index{partition=\"11\"} 0\n"));
+        assert!(body.contains("nanobpm_raft_last_log_index{partition=\"0\"} 9\n"));
+        assert!(body.contains("nanobpm_raft_last_log_index{partition=\"11\"} 0\n"));
     }
 
     /// The deprecation-window counter must reflect *every* accepted request that
