@@ -688,7 +688,10 @@ pub fn cluster_router(
         cluster_secret: secret.map(Arc::from),
     };
     Router::new()
-        .route("/cluster", get(cluster_ws_handler))
+        .route(
+            nano_server_net::remote_auth::CLUSTER_PATH,
+            get(cluster_ws_handler),
+        )
         .with_state(state)
 }
 
