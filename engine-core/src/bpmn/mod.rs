@@ -367,9 +367,34 @@ fn text_field_rule(local: &str, in_extension: bool) -> FeelField {
             FeelField::Always
         }
         "timeDuration" | "timeDate" | "timeCycle" => FeelField::Marked,
-        _ if in_extension => FeelField::Marked,
+        _ if in_extension && is_read_extension(local) => FeelField::Marked,
         _ => FeelField::Literal,
     }
+}
+
+/// Whether the walker reads extension element `local` at all; any other
+/// extension element is ignored vendor metadata, never evaluated (#2377).
+fn is_read_extension(local: &str) -> bool {
+    matches!(
+        local,
+        "subscription"
+            | "calledDecision"
+            | "calledElement"
+            | "agentDefinition"
+            | "taskDefinition"
+            | "script"
+            | "assignmentDefinition"
+            | "taskSchedule"
+            | "priorityDefinition"
+            | "formDefinition"
+            | "adHoc"
+            | "loopCharacteristics"
+            | "input"
+            | "output"
+            | "linkedResource"
+            | "executionListener"
+            | "taskListener"
+    )
 }
 
 /// The [`FeelField`] rule for attribute `attr` of an element with local name
@@ -380,14 +405,25 @@ fn attr_field_rule(local: &str, attr: &str, in_extension: bool) -> FeelField {
         ("header" | "property", _) if in_extension => FeelField::Literal,
         // Mapping targets are literal variable paths (`resolve.rs`).
         ("input" | "output", "target") if in_extension => FeelField::Literal,
+        // Result / element variable names are literal paths.
+        (_, "resultVariable")
+        | ("loopCharacteristics", "inputElement" | "outputCollection")
+        | ("adHoc", "outputCollection")
+            if in_extension =>
+        {
+            FeelField::Literal
+        }
         // Always FEEL, `=` optional (`expression::evaluate_feel`).
         ("loopCharacteristics", "inputCollection" | "outputElement")
         | ("adHoc", "activeElementsCollection" | "outputElement")
+        | ("script", "expression")
+        | ("subscription", "correlationKey")
             if in_extension =>
         {
             FeelField::Always
         }
-        _ if in_extension => FeelField::Marked,
+        _ if in_extension && is_read_extension(local) => FeelField::Marked,
+        _ if in_extension => FeelField::Literal,
         // Evaluated when `=`-marked: call targets and message/signal names.
         ("callActivity", "calledElement") | ("message" | "signal", "name") => FeelField::Marked,
         _ => FeelField::Literal,

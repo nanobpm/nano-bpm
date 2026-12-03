@@ -7129,6 +7129,18 @@ fn over_deep_ignored_extension_condition_and_mapping_target_still_deploy() {
         format!(
             r#"<zeebe:taskDefinition type="payment" /><zeebe:ioMapping><zeebe:input source="=1" target="{deep}" /><zeebe:output source="=1" target="{deep}" /></zeebe:ioMapping>"#
         ),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:script expression="=1" resultVariable="{deep}" />"#
+        ),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:loopCharacteristics inputCollection="=xs" inputElement="{deep}" outputCollection="{deep}" />"#
+        ),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:adHoc outputCollection="{deep}" />"#
+        ),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><vendor:meta xmlns:vendor="urn:v" note="{deep}">{deep}</vendor:meta>"#
+        ),
     ];
     for ext in cases {
         let xml = ORDER_BPMN.replace(r#"<zeebe:taskDefinition type="payment" />"#, &ext);
@@ -7151,6 +7163,8 @@ fn rejects_markerless_over_deep_collection_attributes_at_deploy() {
         format!(r#"<zeebe:loopCharacteristics inputCollection="=xs" outputElement="{deep}" />"#),
         format!(r#"<zeebe:adHoc activeElementsCollection="{deep}" />"#),
         format!(r#"<zeebe:adHoc outputElement="{deep}" />"#),
+        format!(r#"<zeebe:script expression="{deep}" resultVariable="r" />"#),
+        format!(r#"<zeebe:subscription correlationKey="{deep}" />"#),
     ];
     for ext in cases {
         let xml = ORDER_BPMN.replace(
