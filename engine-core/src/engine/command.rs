@@ -3989,6 +3989,18 @@ impl Engine {
                         process_definition_key: target_process_definition_key,
                     })?;
                 let target_process_id = target.definition.id.clone();
+                // A migration lands a live instance on the target exactly like a
+                // create does, so a target fenced by an in-flight deletion
+                // refuses it retryably (#2279).
+                if resource_deletion::creation_fenced(
+                    self.state
+                        .deletion_fenced_resources
+                        .contains(&target_process_definition_key),
+                ) {
+                    return Err(EngineError::ResourceDeletionInProgress {
+                        resource_key: target_process_definition_key,
+                    });
+                }
 
                 // The instance's current definition is the source of truth for its
                 // active elements' types (only the latest version is retained).

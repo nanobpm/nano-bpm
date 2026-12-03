@@ -1107,3 +1107,36 @@ fn call_activity_child_of_a_fenced_definition_is_held_back() {
         Event::ProcessInstanceCreated { process_definition_key, .. } if *process_definition_key == callee
     )));
 }
+
+/// #2279: a migration is a second way for a live instance to land on a
+/// definition. Once the fence is installed, a migration into the fenced
+/// definition is refused retryably and emits nothing, so the deletion's
+/// live-instance check cannot be bypassed after the fence was acknowledged.
+#[test]
+fn migration_into_a_fenced_definition_is_refused() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let pi = create(&mut engine, Some(v1))
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .unwrap();
+    let v2 = deploy(&mut engine, orders("b"));
+    fence(&mut engine, v2, false).unwrap();
+    let migrate = Command::MigrateInstance {
+        instance_key: pi,
+        target_process_definition_key: v2,
+        mapping_instructions: vec![("work".to_string(), "work".to_string())],
+    };
+    let err = engine.apply_command(migrate.clone()).unwrap_err();
+    assert_eq!(
+        err,
+        EngineError::ResourceDeletionInProgress { resource_key: v2 }
+    );
+    assert!(err.problem().retryable);
+    fence(&mut engine, v2, true).unwrap();
+    engine.apply_command(migrate).unwrap();
+}
