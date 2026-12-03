@@ -185,6 +185,8 @@ impl Engine {
             ^ self.peek_next_key();
         self.feel_env = crate::feel::EvalEnv::new(now, seed);
         let mut env = self.feel_env;
+        // Each drain starts a fresh activation budget (#2301).
+        self.activations_this_run.clear();
         let result = crate::feel::with_env(&mut env, || self.plan_command_inner(command));
         self.feel_env = env;
         result
@@ -2100,7 +2102,31 @@ impl Engine {
                     // its correct context-preserving step (Zeebe parity: ioMapping
                     // failures re-drive uniformly by lifecycle phase — `ACTIVATING`
                     // re-applies inputs, `COMPLETING` re-applies outputs).
-                    state::IncidentKind::IoMapping | state::IncidentKind::ExtractValueError => {
+                    // A join the activation budget refused to fire (#2301):
+                    // its arrivals wait on the parked join; re-evaluate it
+                    // without adding a token (a flow-borne activation).
+                    state::IncidentKind::StepBudgetExceeded if redrive.is_none() => {
+                        let scope = self.state.instances.get(&instance_key).and_then(|i| {
+                            i.join_instances
+                                .iter()
+                                .find(|(_, eik)| **eik == element_instance_key)
+                                .map(|(key, _)| key.scope)
+                        });
+                        if let Some(scope) = scope {
+                            queue.push_back(Step::Activate {
+                                instance_key,
+                                element_id,
+                                scope,
+                                via: Some(IncomingFlow {
+                                    from: String::new(),
+                                    ordinal: 0,
+                                }),
+                            });
+                        }
+                    }
+                    state::IncidentKind::IoMapping
+                    | state::IncidentKind::ExtractValueError
+                    | state::IncidentKind::StepBudgetExceeded => {
                         // A listener job-type failure (#1390) restarts its
                         // chain at listener 0 (Zeebe parity, #1406 finding 7)
                         // — see `restart_listener_chain_step`.

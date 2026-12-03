@@ -15,6 +15,9 @@ pub struct Date {
     pub day: u32,
 }
 
+/// Longest accepted zone id (`@Zone` suffix) in bytes (#2301).
+pub const MAX_ZONE_ID_LEN: usize = 64;
+
 /// A wall-clock time, optionally carrying a UTC offset (seconds) and/or a zone
 /// id (only the offset participates in arithmetic; the zone id round-trips for
 /// rendering — we do not embed a timezone database).
@@ -53,8 +56,13 @@ const SECS_PER_DAY: i128 = 86_400;
 // --- Day-number conversions -------------------------------------------------
 
 /// Days since 1970-01-01 for a proleptic Gregorian (y, m, d). Valid for any y.
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "i32/u32 inputs: every intermediate stays below 2^45, far inside i64 (#2301)"
+)]
 pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y } as i64;
+    let y = i64::from(y);
+    let y = if m <= 2 { y - 1 } else { y };
     let era = if y >= 0 { y } else { y - 399 } / 400;
     let yoe = y - era * 400; // [0, 399]
     let m = m as i64;
@@ -64,9 +72,20 @@ pub fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     era * 146097 + doe - 719468
 }
 
+/// The epoch-day range whose year fits `i32`: `i32::MIN-01-01` ..=
+/// `i32::MAX-12-31`, as computed by [`days_from_civil`]. [`civil_from_days`]
+/// saturates its input to this range, so every representable date round-trips
+/// and nothing beyond it overflows (#2301).
+const MIN_EPOCH_DAY: i64 = -784_353_015_833;
+const MAX_EPOCH_DAY: i64 = 784_351_576_776;
+
 /// Inverse of [`days_from_civil`].
+#[expect(
+    clippy::arithmetic_side_effects,
+    reason = "z is clamped to [MIN_EPOCH_DAY, MAX_EPOCH_DAY] first, so every intermediate fits i64 (#2301)"
+)]
 pub fn civil_from_days(z: i64) -> (i32, u32, u32) {
-    let z = z + 719468;
+    let z = z.clamp(MIN_EPOCH_DAY, MAX_EPOCH_DAY) + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
     let doe = z - era * 146097; // [0, 146096]
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365; // [0, 399]
@@ -125,14 +144,17 @@ impl Date {
         if parts.next().is_some() {
             return None;
         }
-        Date::new(if neg { -y } else { y }, m, d)
+        Date::new(if neg { y.checked_neg()? } else { y }, m, d)
     }
 
     /// Add a (signed) number of whole months, clamping the day-of-month.
     pub fn add_months(&self, months: i64) -> Date {
-        let total = (self.year as i64) * 12 + (self.month as i64 - 1) + months;
-        let year = total.div_euclid(12) as i32;
-        let month = total.rem_euclid(12) as u32 + 1;
+        let total = i64::from(self.year)
+            .saturating_mul(12)
+            .saturating_add(i64::from(self.month).saturating_sub(1))
+            .saturating_add(months);
+        let year = total.div_euclid(12).clamp(i32::MIN.into(), i32::MAX.into()) as i32;
+        let month = (total.rem_euclid(12) as u32).saturating_add(1);
         let day = self.day.min(days_in_month(year, month));
         Date { year, month, day }
     }
@@ -140,25 +162,38 @@ impl Date {
     pub fn weekday(&self) -> u32 {
         // ISO: Monday = 1 ..= Sunday = 7. 1970-01-01 was a Thursday (=4).
         let d = self.epoch_day();
-        (((d % 7) + 3).rem_euclid(7)) as u32 + 1
+        (d.rem_euclid(7).saturating_add(3).rem_euclid(7) as u32).saturating_add(1)
     }
 
     pub fn day_of_year(&self) -> u32 {
-        (self.epoch_day() - days_from_civil(self.year, 1, 1) + 1) as u32
+        self.epoch_day()
+            .saturating_sub(days_from_civil(self.year, 1, 1))
+            .saturating_add(1) as u32
     }
 
     /// ISO-8601 week-of-year number.
     pub fn week_of_year(&self) -> u32 {
-        let wd = self.weekday() as i64;
-        let thursday = self.epoch_day() - (wd - 1) + 3;
+        let wd = i64::from(self.weekday());
+        let thursday = self
+            .epoch_day()
+            .saturating_sub(wd.saturating_sub(1))
+            .saturating_add(3);
         let (ty, _, _) = civil_from_days(thursday);
         let jan1 = days_from_civil(ty, 1, 1);
-        ((thursday - jan1) / 7 + 1) as u32
+        thursday
+            .saturating_sub(jan1)
+            .div_euclid(7)
+            .saturating_add(1) as u32
     }
 
     pub fn format(&self) -> String {
         if self.year < 0 {
-            format!("-{:04}-{:02}-{:02}", -self.year, self.month, self.day)
+            format!(
+                "-{:04}-{:02}-{:02}",
+                self.year.unsigned_abs(),
+                self.month,
+                self.day
+            )
         } else {
             format!("{:04}-{:02}-{:02}", self.year, self.month, self.day)
         }
@@ -180,6 +215,10 @@ impl Time {
     }
 
     /// Nanoseconds since local midnight (ignores any offset).
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "u32 fields widened to i128: the result is below 2^100 (#2301)"
+    )]
     pub fn nano_of_day(&self) -> i128 {
         (((self.hour as i128 * 60 + self.minute as i128) * 60 + self.second as i128)
             * NANOS_PER_SEC)
@@ -210,8 +249,12 @@ impl Time {
 
     /// Parse `HH:MM:SS[.fff][Z|±HH:MM][@Zone]`.
     pub fn parse(s: &str) -> Option<Time> {
-        let (body, zone) = match s.find('@') {
-            Some(idx) => (&s[..idx], Some(s[idx + 1..].to_string())),
+        let (body, zone) = match s.split_once('@') {
+            // A zone id is copied into every derived time value, so bound its
+            // length at the only place one is created (#2301). IANA ids are
+            // well under this limit.
+            Some((_, zone)) if zone.is_empty() || zone.len() > MAX_ZONE_ID_LEN => return None,
+            Some((body, zone)) => (body, Some(zone.to_string())),
             None => (s, None),
         };
         let (clock, offset) = split_offset(body);
@@ -259,16 +302,18 @@ impl Time {
 impl DateTime {
     /// Total nanoseconds since the Unix epoch, accounting for any UTC offset.
     pub fn epoch_nanos(&self) -> i128 {
-        let day_secs = self.date.epoch_day() as i128 * SECS_PER_DAY;
-        let local = day_secs * NANOS_PER_SEC + self.time.nano_of_day();
-        let off = self.time.offset_seconds.unwrap_or(0) as i128 * NANOS_PER_SEC;
-        local - off
+        let day_secs = i128::from(self.date.epoch_day()).saturating_mul(SECS_PER_DAY);
+        let local = day_secs
+            .saturating_mul(NANOS_PER_SEC)
+            .saturating_add(self.time.nano_of_day());
+        let off = i128::from(self.time.offset_seconds.unwrap_or(0)).saturating_mul(NANOS_PER_SEC);
+        local.saturating_sub(off)
     }
 
     pub fn parse(s: &str) -> Option<DateTime> {
         let sep = s.find('T').or_else(|| s.find('t'))?;
-        let date = Date::parse(&s[..sep])?;
-        let time = Time::parse(&s[sep + 1..])?;
+        let date = Date::parse(s.get(..sep)?)?;
+        let time = Time::parse(s.get(sep.saturating_add(1)..)?)?;
         Some(DateTime { date, time })
     }
 
@@ -278,9 +323,16 @@ impl DateTime {
 
     /// Add a days-time duration, rolling the date over as needed.
     pub fn add_dt(&self, dur: DtDuration) -> DateTime {
-        let day = SECS_PER_DAY * NANOS_PER_SEC;
-        let total = self.date.epoch_day() as i128 * day + self.time.nano_of_day() + dur.nanos;
-        let epoch_day = total.div_euclid(day) as i64;
+        let day = SECS_PER_DAY.saturating_mul(NANOS_PER_SEC);
+        let total = i128::from(self.date.epoch_day())
+            .saturating_mul(day)
+            .saturating_add(self.time.nano_of_day())
+            .saturating_add(dur.nanos);
+        let epoch_day = i64::try_from(total.div_euclid(day)).unwrap_or(if total < 0 {
+            i64::MIN
+        } else {
+            i64::MAX
+        });
         let nanos = total.rem_euclid(day);
         DateTime {
             date: Date::from_epoch_day(epoch_day),
@@ -310,12 +362,12 @@ impl YmDuration {
             match c {
                 '0'..='9' => num.push(c),
                 'Y' => {
-                    months += num.parse::<i64>().ok()? * 12;
+                    months = months.checked_add(num.parse::<i64>().ok()?.checked_mul(12)?)?;
                     num.clear();
                     saw = true;
                 }
                 'M' => {
-                    months += num.parse::<i64>().ok()?;
+                    months = months.checked_add(num.parse::<i64>().ok()?)?;
                     num.clear();
                     saw = true;
                 }
@@ -326,7 +378,7 @@ impl YmDuration {
             return None;
         }
         Some(YmDuration {
-            months: if neg { -months } else { months },
+            months: if neg { months.checked_neg()? } else { months },
         })
     }
 
@@ -357,7 +409,7 @@ impl DtDuration {
 
     pub fn from_seconds(seconds: i64) -> DtDuration {
         DtDuration {
-            nanos: seconds as i128 * NANOS_PER_SEC,
+            nanos: i128::from(seconds).saturating_mul(NANOS_PER_SEC),
         }
     }
 
@@ -371,6 +423,10 @@ impl DtDuration {
             .map(|nanos| DtDuration { nanos })
     }
 
+    #[expect(
+        clippy::arithmetic_side_effects,
+        reason = "only unsigned division/remainder by positive constants (#2301)"
+    )]
     pub fn format(&self) -> String {
         let neg = self.nanos < 0;
         let mut rem = self.nanos.unsigned_abs();
@@ -432,9 +488,11 @@ fn split_offset(clock: &str) -> (&str, Option<i32>) {
     let bytes = clock.as_bytes();
     for (i, &b) in bytes.iter().enumerate().skip(1) {
         if b == b'+' || b == b'-' {
-            let off = parse_offset(&clock[i..]);
-            if let Some(seconds) = off {
-                return (&clock[..i], Some(seconds));
+            let (Some(head), Some(tail)) = (clock.get(..i), clock.get(i..)) else {
+                continue;
+            };
+            if let Some(seconds) = parse_offset(tail) {
+                return (head, Some(seconds));
             }
         }
     }
@@ -449,8 +507,8 @@ fn parse_offset(s: &str) -> Option<i32> {
     let mut it = rest.split(':');
     let h: i32 = it.next()?.parse().ok()?;
     let m: i32 = it.next().unwrap_or("0").parse().ok()?;
-    let secs = h * 3600 + m * 60;
-    Some(if neg { -secs } else { secs })
+    let secs = h.checked_mul(3600)?.checked_add(m.checked_mul(60)?)?;
+    Some(if neg { secs.checked_neg()? } else { secs })
 }
 
 fn format_offset(off: i32) -> String {
@@ -488,8 +546,12 @@ impl Date {
 
 impl Time {
     pub fn cmp(&self, other: &Time) -> Ordering {
-        let a = self.nano_of_day() - self.offset_seconds.unwrap_or(0) as i128 * NANOS_PER_SEC;
-        let b = other.nano_of_day() - other.offset_seconds.unwrap_or(0) as i128 * NANOS_PER_SEC;
+        let utc = |t: &Time| {
+            t.nano_of_day().saturating_sub(
+                i128::from(t.offset_seconds.unwrap_or(0)).saturating_mul(NANOS_PER_SEC),
+            )
+        };
+        let (a, b) = (utc(self), utc(other));
         a.cmp(&b)
     }
 }
@@ -524,6 +586,28 @@ mod tests {
         let a = Date::parse("2024-01-01").unwrap();
         let b = Date::parse("2024-12-31").unwrap();
         assert_eq!(b.epoch_day() - a.epoch_day(), 365);
+    }
+
+    /// Every representable `i32` year round-trips through the epoch-day
+    /// conversions, including the extremes; out-of-range days saturate to them (#2301).
+    #[test]
+    fn civil_days_round_trip_at_year_extremes() {
+        for (y, m, d) in [
+            (i32::MAX, 12, 31),
+            (i32::MAX, 1, 1),
+            (i32::MAX - 1, 6, 15),
+            (2_146_500_000, 3, 1),
+            (i32::MIN, 1, 1),
+            (i32::MIN, 12, 31),
+            (i32::MIN + 1, 2, 28),
+        ] {
+            assert_eq!(civil_from_days(days_from_civil(y, m, d)), (y, m, d));
+        }
+        assert_eq!(civil_from_days(i64::MAX), (i32::MAX, 12, 31));
+        assert_eq!(civil_from_days(i64::MIN), (i32::MIN, 1, 1));
+        // The saturation bounds are derived from, not drifted from, days_from_civil.
+        assert_eq!(MAX_EPOCH_DAY, days_from_civil(i32::MAX, 12, 31));
+        assert_eq!(MIN_EPOCH_DAY, days_from_civil(i32::MIN, 1, 1));
     }
 
     #[test]
