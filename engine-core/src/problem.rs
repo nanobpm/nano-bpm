@@ -105,7 +105,8 @@ impl EngineError {
             // (#2279): retryable once the deletion resolves.
             E::InstanceUnavailable { .. }
             | E::DefinitionNotYetInstalled { .. }
-            | E::ResourceDeletionInProgress { .. } => K::Unavailable,
+            | E::ResourceDeletionInProgress { .. }
+            | E::StartDispatchAckPending { .. } => K::Unavailable,
 
             E::DecisionNotFound { .. }
             | E::ResourceNotFound { .. }
@@ -460,7 +461,8 @@ mod tests {
             [
                 "DefinitionNotYetInstalled",
                 "InstanceUnavailable",
-                "ResourceDeletionInProgress"
+                "ResourceDeletionInProgress",
+                "StartDispatchAckPending"
             ]
         );
         assert_eq!(environmental, ["InstanceUnavailable"]);

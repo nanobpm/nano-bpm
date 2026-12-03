@@ -1293,6 +1293,13 @@ pub enum EngineError {
     /// (not environmental): every replica rejects it alike, the delivery is not
     /// recorded, and the sender re-delivers.
     DefinitionNotYetInstalled { process_id: String },
+    /// A routed start dispatch whose sender requires the `start-dispatch-ack-v1`
+    /// receipt protocol (#2404) reached a partition whose own latch is not
+    /// active: recording it unpinned would let the dedup entry be evicted while
+    /// the sender still re-drives it, minting a duplicate instance. Retryable
+    /// (503) and deterministic: the delivery is not recorded and the sender
+    /// re-drives it until this partition activates the protocol.
+    StartDispatchAckPending { delivery_key: Key },
 }
 
 impl std::fmt::Display for EngineError {
@@ -1504,6 +1511,13 @@ impl std::fmt::Display for EngineError {
                 write!(
                     f,
                     "process definition {resource_key} is being deleted; retry"
+                )
+            }
+            EngineError::StartDispatchAckPending { delivery_key } => {
+                write!(
+                    f,
+                    "start dispatch {delivery_key} requires the start-dispatch-ack \
+                     protocol, not yet active on this partition; retry"
                 )
             }
             EngineError::DefinitionNotYetInstalled { process_id } => {
@@ -1864,6 +1878,7 @@ impl EngineError {
             EngineError::ProcessNotFound { .. }
             | EngineError::DefinitionNotYetInstalled { .. }
             | EngineError::ResourceDeletionInProgress { .. }
+            | EngineError::StartDispatchAckPending { .. }
             | EngineError::ProcessDefinitionSuspended { .. }
             | EngineError::DecisionNotFound { .. }
             | EngineError::ResourceNotFound { .. }

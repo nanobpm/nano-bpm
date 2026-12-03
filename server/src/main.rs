@@ -15366,7 +15366,7 @@ impl ServerImpl {
                 message_start,
                 delivery_key,
                 source_definition_key,
-                ack_protocol: _,
+                ack_protocol,
             } => {
                 let command = Command::DispatchStartInstance {
                     process_id: process_id.clone(),
@@ -15377,6 +15377,7 @@ impl ServerImpl {
                     message_start: message_start.clone(),
                     delivery_key: *delivery_key,
                     source_definition_key: *source_definition_key,
+                    ack_protocol: *ack_protocol,
                 };
                 Some((*target_partition, command))
             }

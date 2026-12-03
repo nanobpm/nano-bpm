@@ -4836,6 +4836,7 @@ impl Engine {
                 message_start,
                 delivery_key,
                 source_definition_key,
+                ack_protocol,
             } => {
                 // At-least-once ⇒ exactly-once (#1497): a re-delivered dispatch
                 // whose `delivery_key` this partition already recorded is
@@ -4856,6 +4857,15 @@ impl Engine {
                         );
                     }
                     return Ok((log, queue));
+                }
+                // The sender re-drives an `ack_protocol` dispatch until it
+                // sees a receipt, so its dedup entry here must be pinned
+                // (#2404). A partition whose own latch is not active cannot
+                // pin it: reject retryably, recording nothing, so the
+                // sender's re-drive delivers it once the protocol activates
+                // here rather than a later eviction minting a duplicate.
+                if ack_protocol && delivery_key != 0 && !self.start_dispatch_ack_active(&mut log) {
+                    return Err(EngineError::StartDispatchAckPending { delivery_key });
                 }
                 check_business_id(business_id.as_deref())?;
                 // Recheck suspension at the RECEIVING creation boundary (#2177):
