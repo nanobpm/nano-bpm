@@ -15,6 +15,7 @@ mod console_api;
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
 mod consumers;
+mod deploy_leader_probe;
 mod error_parity;
 mod falcon;
 mod mcp;
@@ -21188,7 +21189,20 @@ impl ServerImpl {
         selection: DefinitionSelection,
         suspend: bool,
     ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
-        let owner = self.deploy_target_node();
+        let order = self.deploy_forward_order();
+        deploy_leader_probe::probe_forward(&order, |owner| {
+            self.forward_definition_suspension_to(owner, selection.clone(), suspend)
+        })
+        .await
+    }
+
+    /// One suspension forward attempt to `owner` (#2179, #2245).
+    async fn forward_definition_suspension_to(
+        &self,
+        owner: u32,
+        selection: DefinitionSelection,
+        suspend: bool,
+    ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
         let link = self.peers.link(owner).await.map_err(|e| {
             (
                 503,
@@ -21583,6 +21597,26 @@ impl ServerImpl {
                 .delete_resource_local(resource_key, operation_reference, delete_history)
                 .await;
         }
+        let order = self.deploy_forward_order();
+        deploy_leader_probe::probe_forward(&order, |owner| {
+            self.forward_resource_deletion_to(
+                owner,
+                resource_key,
+                operation_reference,
+                delete_history,
+            )
+        })
+        .await
+    }
+
+    /// One resource-deletion forward attempt to `owner` (#1954, #2245).
+    async fn forward_resource_deletion_to(
+        &self,
+        owner: u32,
+        resource_key: u64,
+        operation_reference: Option<i64>,
+        delete_history: bool,
+    ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
         let link = self.peers.link(owner).await.map_err(|e| {
             (
                 503,
@@ -22361,8 +22395,12 @@ impl ServerImpl {
                 )))),
             }
         } else {
+            let order = self.deploy_forward_order();
             Ok(forward_deploy_response(
-                self.forward_deploy(target, resources, tenant_id).await,
+                deploy_leader_probe::probe_forward(&order, |node| {
+                    self.forward_deploy(node, resources.clone(), tenant_id.clone())
+                })
+                .await,
             ))
         }
     }
@@ -23059,6 +23097,21 @@ impl ServerImpl {
             return leader;
         }
         topology.owner_of(0)
+    }
+
+    /// The nodes a forwarded deploy-partition request is tried on, in order
+    /// (#2245). A node hosting a Raft member of partition 0 knows its leader,
+    /// so it forwards to [`deploy_target_node`](Self::deploy_target_node)
+    /// only. A Raft-replicated gateway outside partition 0's replica set
+    /// cannot see the leader: it probes the static owner first, then the rest
+    /// of the replica set, each at most once — the peers never re-forward, so
+    /// the probe is bounded and cannot loop.
+    fn deploy_forward_order(&self) -> Vec<u32> {
+        let preferred = self.deploy_target_node();
+        if self.raft.get(0).is_some() || !self.raft_replicated() {
+            return vec![preferred];
+        }
+        deploy_leader_probe::probe_order(preferred, &self.engine.topology().replicas_of(0))
     }
 
     /// Broadcasts an already-minted deployment's `ProcessDeployed` events to every
