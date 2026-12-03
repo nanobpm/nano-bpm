@@ -570,16 +570,30 @@ mod tests {
                     let addr: SocketAddr = format!("{peer}:40000").parse().unwrap();
                     req.extensions_mut()
                         .insert(ConnectInfo(nano_server_net::PeerAddr(addr)));
-                    let got = app.oneshot(req).await.unwrap().status();
                     // A loopback peer sending only a path-rewrite header
                     // (not a forwarding header) is still the local operator.
                     let marks_remote = nano_server_net::remote_auth::FORWARDING_HEADERS.contains(h)
                         || *h == PROXIED_HEADER;
-                    let want = if exempt || (peer == "127.0.0.1" && !marks_remote) {
+                    // The non-exempt verdict honours the process's
+                    // `NANOBPM_TRUSTED_PROXIES` (cached in a `OnceLock`, so
+                    // the test cannot clear it): under a trusted `127.0.0.1`
+                    // a forwarded loopback client is legitimately local. With
+                    // no trusted proxy (the default) the verdict is pinned.
+                    let trust_configured = !crate::parse_trusted_proxies(
+                        &std::env::var(crate::TRUSTED_PROXIES_ENV).unwrap_or_default(),
+                    )
+                    .is_empty();
+                    let local = if trust_configured {
+                        crate::request_is_loopback(&nano_server_net::PeerAddr(addr), req.headers())
+                    } else {
+                        peer == "127.0.0.1" && !marks_remote
+                    };
+                    let want = if exempt || local {
                         StatusCode::OK
                     } else {
                         StatusCode::FORBIDDEN
                     };
+                    let got = app.oneshot(req).await.unwrap().status();
                     assert_eq!(got, want, "{peer} {h}: {v} -> {path}");
                 }
             }

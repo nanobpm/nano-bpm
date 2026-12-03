@@ -87,8 +87,11 @@ This starts a single-node cluster on port `8080`. Open the web console at
 >    or `Authorization: Bearer <secret>`, compared in constant time). A
 >    `webhook` trigger without `auth`, or whose `env:NANO_WEBHOOK_…` secret is
 >    unset, refuses every event. An app's `…/api/hooks/{id}` route must be
->    authenticated by the app; the proxy marks it `x-nanobpm-proxied`, so the
->    app never sees it as local.
+>    authenticated by the app, and that authentication must fail closed even
+>    for loopback connections: the proxy connects to the app from `127.0.0.1`
+>    and marks the request `x-nanobpm-proxied`, but the marker is advisory, not
+>    enforced. An app that ignores it and trusts loopback callers would accept
+>    unauthenticated external webhooks.
 > 2. **Forwarded headers cannot widen the exemption.** The exemption depends on
 >    the request path only, never on `X-Forwarded-*`, `Forwarded`,
 >    `X-Real-IP`, `X-Original-URL` or similar. A path with a dot segment
