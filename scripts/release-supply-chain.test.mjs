@@ -23,8 +23,12 @@
 //      writes take GH_TOKEN from a create-github-app-token output scoped to
 //      c8ctl-plugin-nano.
 //   4. No `--clobber` on a release upload: published assets are immutable.
-//   5. npm provenance is never disabled (`NPM_CONFIG_PROVENANCE: 'false'` or
-//      `--provenance=false`): the repository is public.
+//   5. npm provenance is never disabled (`NPM_CONFIG_PROVENANCE: 'false'`,
+//      `${{ false }}`, `--provenance=false` or `--no-provenance`), and every
+//      npm publish step has it effectively on (command flag, else the nearest
+//      env: step, job, workflow). The repository is public.
+//   Rule 1 is ordered: SHA256SUMS is written, then attested, before the first
+//   publishing step of the job.
 //
 // Run: node --test scripts/release-supply-chain.test.mjs
 import { test } from 'node:test';
@@ -117,6 +121,21 @@ function effectivePermissions(preamble, job) {
 
 const grants = (perms, scope) => new RegExp(`\\b${scope}:\\s*write\\b|permissions:\\s*write-all\\b`).test(perms);
 
+const SUMS_WRITER = /\bsha256sum\b(?![^\n]*--check)[^\n]*>\s*SHA256SUMS\b/;
+const PUBLISH_STEP = { test: (t) => publishesBinaryAssets(t) };
+
+/** A job's steps in order (texts), split on `      - ` items under `    steps:`. */
+function jobSteps(job) {
+  const lines = job.split('\n');
+  const at = lines.findIndex((l) => /^ {4}steps:\s*$/.test(l));
+  const out = [];
+  for (const l of at < 0 ? [] : lines.slice(at + 1)) {
+    if (/^ {6}- /.test(l)) out.push(`${l}\n`);
+    else if (out.length) out[out.length - 1] += `${l}\n`;
+  }
+  return out;
+}
+
 /** Why a workflow breaks rules 1-4 (empty when it is clean). */
 export function binaryViolations(text) {
   const why = [];
@@ -125,12 +144,18 @@ export function binaryViolations(text) {
     const perms = effectivePermissions(preamble, job);
     if (publishesBinaryAssets(job)) {
       // A writer, not a `sha256sum --check` of an existing manifest.
-      if (!/\bsha256sum\b(?![^\n]*--check)[^\n]*>\s*SHA256SUMS\b/.test(job))
+      if (!SUMS_WRITER.test(job))
         why.push(`${name}: publishes binaries without writing a SHA256SUMS file`);
       const attest = /uses:\s*actions\/attest-build-provenance@[^\n]*\n((?:\s{8,}[^\n]*\n?)*)/.exec(job);
       if (!attest) why.push(`${name}: publishes binaries without actions/attest-build-provenance`);
       else if (!/subject-checksums:\s*\S*SHA256SUMS\b/.test(attest[1]))
         why.push(`${name}: attestation does not cover the files listed in SHA256SUMS (subject-checksums)`);
+      // Ordered: manifest written, then attested, then the first publish.
+      const steps = jobSteps(job);
+      const first = (re) => steps.findIndex((t) => re.test(t));
+      const sumAt = first(SUMS_WRITER), attAt = first(/uses:\s*actions\/attest-build-provenance@/), pubAt = first(PUBLISH_STEP);
+      if (sumAt >= 0 && attAt >= 0 && pubAt >= 0 && !(sumAt < attAt && attAt < pubAt))
+        why.push(`${name}: SHA256SUMS must be written, then attested, before any asset is published`);
       if (!grants(perms, 'id-token') || !grants(perms, 'attestations'))
         why.push(`${name}: attestation needs \`id-token: write\` and \`attestations: write\` on this job`);
     }
@@ -168,7 +193,7 @@ export function binaryViolations(text) {
 
 /** Why a text disables npm provenance (empty when it does not). */
 export function provenanceViolations(text) {
-  return /NPM_CONFIG_PROVENANCE\s*[:=]\s*["']?false\b|--provenance=false\b|"provenance"\s*:\s*false\b/.test(text)
+  return /NPM_CONFIG_PROVENANCE\s*[:=]\s*["']?(?:\$\{\{\s*)?false\b|--provenance=false\b|--no-provenance\b|"provenance"\s*:\s*false\b/.test(text)
     ? ['disables npm provenance']
     : [];
 }
@@ -190,7 +215,30 @@ function npmManifests() {
 }
 
 const NPM_PUBLISH = /\bnpm publish\b|scripts\/bojtos-release\.mjs/;
-const PROVENANCE_ON = /NPM_CONFIG_PROVENANCE:\s*["']?true\b|--provenance\b(?!=false)/;
+/** Explicit npm provenance flags on a command: last one wins, like npm's parser. */
+const PROVENANCE_FLAG = /--(no-)?provenance(?:=(\S+))?(?=\s|$)/g;
+
+/** The NPM_CONFIG_PROVENANCE value set in an env block, or undefined when unset. */
+export function envProvenance(block) {
+  const m = /NPM_CONFIG_PROVENANCE\s*:\s*([^\n]*)/.exec(block);
+  if (!m) return undefined;
+  const v = m[1].trim().replace(/^\$\{\{\s*(.*?)\s*\}\}$/, '$1').replace(/^["']|["']$/g, '').toLowerCase();
+  return v === 'true';
+}
+
+/** Is provenance effectively on for a step? A flag on the command overrides the env; the env is step, then job, then workflow (first defined wins). */
+export function stepProvenance(step) {
+  let flag;
+  for (const m of step.text.matchAll(PROVENANCE_FLAG)) flag = !m[1] && (m[2] === undefined || m[2].toLowerCase() === 'true');
+  if (flag !== undefined) return flag;
+  const stepEnv = /^ {8}env:[^\n]*\n((?: {10,}[^\n]*\n?)*)/m.exec(step.text)?.[0] ?? '';
+  const inlineEnv = /^ {6}- env:[^\n]*\n((?: {10,}[^\n]*\n?)*)/m.exec(step.text)?.[0] ?? '';
+  for (const b of [stepEnv || inlineEnv, step.jobEnv, step.wfEnv]) {
+    const v = envProvenance(b);
+    if (v !== undefined) return v;
+  }
+  return false;
+}
 
 /** Every step of every job: {job, text, jobEnv, preamble}. */
 export function splitSteps(text) {
@@ -216,7 +264,7 @@ export function npmPublishViolations(text) {
   const why = [];
   for (const s of splitSteps(text)) {
     if (!NPM_PUBLISH.test(s.text)) continue;
-    if (![s.text, s.jobEnv, s.wfEnv].some((t) => PROVENANCE_ON.test(t)))
+    if (!stepProvenance(s))
       why.push(`${s.job}: npm publish step does not enable provenance`);
   }
   return why;
@@ -333,6 +381,27 @@ test('npmPublishViolations: provenance on a sibling step does not cover the publ
   assert.deepEqual(npmPublishViolations(`env:\n  NPM_CONFIG_PROVENANCE: 'true'\n${wf([])}`), []);
 });
 
+test('npmPublishViolations: the nearest setting wins and command flags override env', () => {
+  const wf = (stepEnv, run) => ["env:", "  NPM_CONFIG_PROVENANCE: 'true'", 'jobs:', '  publish:', '    steps:',
+    '      - name: Publish', ...stepEnv, `        run: ${run}`].join('\n');
+  assert.deepEqual(npmPublishViolations(wf([], 'npm publish')), []);
+  for (const v of ['${{ false }}', "'false'", 'false'])
+    assert.equal(npmPublishViolations(wf(['        env:', `          NPM_CONFIG_PROVENANCE: ${v}`], 'npm publish')).length, 1, v);
+  assert.equal(npmPublishViolations(wf([], 'npm publish --no-provenance')).length, 1);
+  assert.equal(npmPublishViolations(wf([], 'npm publish --provenance=false')).length, 1);
+  assert.deepEqual(npmPublishViolations(wf(['        env:', "          NPM_CONFIG_PROVENANCE: 'false'"], 'npm publish --provenance')), []);
+  const jobOff = ["env:", "  NPM_CONFIG_PROVENANCE: 'true'", 'jobs:', '  publish:', '    env:',
+    '      NPM_CONFIG_PROVENANCE: ${{ false }}', '    steps:', '      - run: npm publish'].join('\n');
+  assert.equal(npmPublishViolations(jobOff).length, 1);
+});
+
+test('binaryViolations: attestation after the upload is flagged', () => {
+  const reordered = GOOD.replace(
+    "      - uses: actions/attest-build-provenance@v3\n        with:\n          subject-checksums: dist/SHA256SUMS\n", '')
+    .replace("      - run: aws s3 cp", "      - uses: actions/attest-build-provenance@v3\n        with:\n          subject-checksums: dist/SHA256SUMS\n      - run: aws s3 cp");
+  assert.match(binaryViolations(reordered).join('\n'), /written, then attested, before any asset is published/);
+});
+
 test('binaryViolations: gh release create with files counts as a publish', () => {
   assert.equal(releaseCreateAttachesAssets('gh release create v1 dist/a.bin --repo o/r --title t'), true);
   assert.equal(releaseCreateAttachesAssets('gh release create "$tag" --repo o/r --draft --title "a b" --notes n'), false);
@@ -353,6 +422,8 @@ test('provenanceViolations: disabling provenance is flagged', () => {
   assert.equal(provenanceViolations("NPM_CONFIG_PROVENANCE: 'false'").length, 1);
   assert.equal(provenanceViolations('env: { ...process.env, NPM_CONFIG_PROVENANCE: "false" }').length, 1);
   assert.equal(provenanceViolations('"publishConfig": { "provenance": false }').length, 1);
+  assert.equal(provenanceViolations('run: npm publish --no-provenance').length, 1);
+  assert.equal(provenanceViolations('NPM_CONFIG_PROVENANCE: ${{ false }}').length, 1);
   assert.deepEqual(provenanceViolations("NPM_CONFIG_PROVENANCE: 'true'"), []);
 });
 
@@ -388,7 +459,8 @@ test('no workflow or release script disables npm provenance', () => {
 
 // Behavioural: run publish-release-assets.sh against a fake `gh` backed by a
 // directory. `release/.draft` marks a draft; `release/.state.<name>` overrides
-// an asset's upload state; `release/.nodigest` hides digests (older GitHub).
+// an asset's upload state; `release/.nodigest` hides digests (older GitHub);
+// `release/.corrupt` makes every upload "succeed" while storing other bytes.
 function runPublish(setup) {
   const root = mkdtempSync(join(tmpdir(), 'pra-'));
   const rel = join(root, 'release'), dist = join(root, 'dist'), bin = join(root, 'bin');
@@ -409,7 +481,7 @@ case "$1 $2" in
     done
     printf ']}\\n';;
   "release create") mkdir -p "$rel"; [[ " $* " == *" --draft "* ]] && touch "$rel/.draft"; echo "$*" > "$rel/.create";;
-  "release upload") cp "$4" "$rel/";;
+  "release upload") cp "$4" "$rel/"; [ -f "$rel/.corrupt" ] && echo corrupt >> "$rel/$(basename "$4")"; :;;
   "release edit") [[ " $* " == *" --draft=false "* ]] && rm -f "$rel/.draft";;
   "release download")
     d="" p=""; while [ $# -gt 0 ]; do [ "$1" = --dir ] && d="$2"; [ "$1" = --pattern ] && p="$2"; shift; done
@@ -515,6 +587,14 @@ test('publish-release-assets: a local file outside SHA256SUMS fails before any r
   assert.notEqual(r.status, 0);
   assert.match(r.stderr, /exactly SHA256SUMS and the files it lists/);
   assert.deepEqual(r.files, []);
+  assert.equal(r.created, '', 'no draft may be created when local validation fails');
+});
+
+test('publish-release-assets: an upload that stores different bytes is never published', () => {
+  const r = runPublish((rel) => seed(rel, { '.draft': '', '.corrupt': '' }));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /differs|refusing to replace/);
+  assert.equal(r.draft, true);
 });
 
 test('publish-release-assets: an extra asset already on the release fails closed', () => {

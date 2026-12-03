@@ -24,8 +24,9 @@
 #   * missing assets are uploaded (SHA256SUMS first) ONLY to a draft; an
 #     already-public release is a no-op when complete and fails before any
 #     upload when incomplete,
-#   * the final asset set must be exactly SHA256SUMS and its entries before
-#     the draft is published.
+#   * before the draft is published, the final asset set must be exactly
+#     SHA256SUMS and its entries, re-verified (state, digest, manifest bytes).
+# All local checks run before the release is created or touched.
 # Authenticates through GH_TOKEN. Needs gh, jq and sha256sum.
 set -euo pipefail
 
@@ -39,13 +40,6 @@ fail() { echo "::error::$*" >&2; exit 1; }
 [ -f "$dir/SHA256SUMS" ] || fail "$dir/SHA256SUMS is missing"
 (cd "$dir" && sha256sum --check --strict SHA256SUMS)
 
-if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
-  gh release create "$tag" --repo "$repo" --draft --title "$title" --notes "$notes" "${create_flags[@]}"
-fi
-
-tmp="$(mktemp -d)"
-trap 'rm -rf "$tmp"' EXIT
-
 # Names listed in our manifest (`*` binary markers dropped), plus SHA256SUMS.
 manifest() { awk '{ f = $2; sub(/^\*/, "", f); print $1, f }' "$1" | LC_ALL=C sort; }
 expected="$( { echo SHA256SUMS; manifest "$dir/SHA256SUMS" | awk '{ print $2 }'; } | LC_ALL=C sort -u)"
@@ -53,36 +47,49 @@ local_files="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_A
 [ "$local_files" = "$expected" ] \
   || fail "$dir must hold exactly SHA256SUMS and the files it lists; extra: $(comm -23 <(echo "$local_files") <(echo "$expected") | tr '\n' ' ')"
 
-release="$(gh release view "$tag" --repo "$repo" --json isDraft,assets)"
-published="$(jq -r '.assets[].name' <<<"$release" | LC_ALL=C sort)"
-draft="$(jq -r '.isDraft' <<<"$release")"
-
-extra="$(comm -23 <(echo "$published" | sed '/^$/d') <(echo "$expected"))"
-[ -z "$extra" ] \
-  || fail "release $tag carries assets not listed in this build's SHA256SUMS: $(tr '\n' ' ' <<<"$extra"); delete the release to re-cut it"
-
-if grep -qx SHA256SUMS <<<"$published"; then
-  gh release download "$tag" --repo "$repo" --pattern SHA256SUMS --dir "$tmp"
-  cmp -s "$tmp/SHA256SUMS" "$dir/SHA256SUMS" \
-    || fail "release $tag already carries a SHA256SUMS that differs from this build's; refusing to mix builds (delete the release to re-cut it)"
+# Local manifest checks run before ANY release change (no stray draft on failure).
+if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+  gh release create "$tag" --repo "$repo" --draft --title "$title" --notes "$notes" "${create_flags[@]}"
 fi
 
-while read -r sum name; do
-  grep -qx -- "$name" <<<"$published" || continue
-  grep -qx SHA256SUMS <<<"$published" \
-    || fail "$name is on release $tag but not covered by its published SHA256SUMS (partial earlier upload?); delete the release to re-cut it"
-  state="$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .state // ""' <<<"$release")"
-  [ "$state" = uploaded ] \
-    || fail "$name on release $tag is in state '${state:-unknown}', not fully uploaded; delete the release to re-cut it"
-  digest="$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .digest // ""' <<<"$release")"
-  if [ -z "$digest" ]; then
-    mkdir -p "$tmp/dl"
-    gh release download "$tag" --repo "$repo" --pattern "$name" --dir "$tmp/dl"
-    digest="sha256:$(sha256sum "$tmp/dl/$name" | awk '{ print $1 }')"
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+
+# Verify every asset present on the release: no extras, SHA256SUMS byte-exact,
+# each listed asset fully uploaded with our digest. Sets $release/$published.
+verify_remote() {
+  release="$(gh release view "$tag" --repo "$repo" --json isDraft,assets)"
+  published="$(jq -r '.assets[].name' <<<"$release" | LC_ALL=C sort)"
+  local extra sum name state digest
+  extra="$(comm -23 <(echo "$published" | sed '/^$/d') <(echo "$expected"))"
+  [ -z "$extra" ] \
+    || fail "release $tag carries assets not listed in this build's SHA256SUMS: $(tr '\n' ' ' <<<"$extra"); delete the release to re-cut it"
+  if grep -qx SHA256SUMS <<<"$published"; then
+    rm -f "$tmp/SHA256SUMS"
+    gh release download "$tag" --repo "$repo" --pattern SHA256SUMS --dir "$tmp"
+    cmp -s "$tmp/SHA256SUMS" "$dir/SHA256SUMS" \
+      || fail "release $tag carries a SHA256SUMS that differs from this build's; refusing to mix builds (delete the release to re-cut it)"
   fi
-  [ "$digest" = "sha256:$sum" ] \
-    || fail "$name on release $tag has digest $digest, this build sha256:$sum; refusing to replace a published asset"
-done < <(manifest "$dir/SHA256SUMS")
+  while read -r sum name; do
+    grep -qx -- "$name" <<<"$published" || continue
+    grep -qx SHA256SUMS <<<"$published" \
+      || fail "$name is on release $tag but not covered by its published SHA256SUMS (partial earlier upload?); delete the release to re-cut it"
+    state="$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .state // ""' <<<"$release")"
+    [ "$state" = uploaded ] \
+      || fail "$name on release $tag is in state '${state:-unknown}', not fully uploaded; delete the release to re-cut it"
+    digest="$(jq -r --arg n "$name" '.assets[] | select(.name == $n) | .digest // ""' <<<"$release")"
+    if [ -z "$digest" ]; then
+      rm -rf "$tmp/dl"; mkdir -p "$tmp/dl"
+      gh release download "$tag" --repo "$repo" --pattern "$name" --dir "$tmp/dl"
+      digest="sha256:$(sha256sum "$tmp/dl/$name" | awk '{ print $1 }')"
+    fi
+    [ "$digest" = "sha256:$sum" ] \
+      || fail "$name on release $tag has digest $digest, this build sha256:$sum; refusing to replace a published asset"
+  done < <(manifest "$dir/SHA256SUMS")
+}
+
+verify_remote
+draft="$(jq -r '.isDraft' <<<"$release")"
 
 missing="$(comm -13 <(echo "$published" | sed '/^$/d') <(echo "$expected"))"
 if [ -n "$missing" ] && [ "$draft" != true ]; then
@@ -95,8 +102,9 @@ while read -r name; do
   gh release upload "$tag" "$dir/$name" --repo "$repo"
 done <<<"$missing"
 
-final="$(gh release view "$tag" --repo "$repo" --json assets | jq -r '.assets[].name' | LC_ALL=C sort)"
-[ "$final" = "$expected" ] \
+# Re-verify states, digests and the manifest bytes of what was actually stored.
+verify_remote
+[ "$published" = "$expected" ] \
   || fail "release $tag assets after upload do not match SHA256SUMS exactly; not publishing"
 
 if [ "$draft" = true ]; then
