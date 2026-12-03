@@ -2726,8 +2726,7 @@ impl Event {
         let bytes = self.install_record_approx_bytes();
         #[cfg(feature = "serde")]
         let bytes = bytes.max(serde_json::to_vec(self).map_or(u64::MAX, |v| v.len() as u64));
-        bytes
-            .saturating_add(crate::engine::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES)
+        bytes.saturating_add(crate::engine::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES)
     }
 
     /// Whether this event is one of the loss-lifecycle variants the #1608
