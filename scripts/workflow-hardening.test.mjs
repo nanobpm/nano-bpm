@@ -173,6 +173,32 @@ export function releaseCacheUses(text, cacheBearing) {
   return bad;
 }
 
+/**
+ * Split an `if:` expression into its top-level `&&` conjuncts (whitespace-trimmed).
+ * Returns [] (fail closed) for a top-level `||`, unbalanced parentheses, or a
+ * conjunct wrapped in parentheses that itself contains `||`, so a gate hidden
+ * behind any disjunction — `(gate || x)`, `gate || x`, nested — never counts.
+ */
+export function topLevelConjuncts(expr) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < expr.length; i++) {
+    const c = expr[i];
+    if (c === '(') depth++;
+    else if (c === ')' && --depth < 0) return [];
+    else if (depth === 0 && expr.startsWith('||', i)) return [];
+    else if (depth === 0 && expr.startsWith('&&', i)) {
+      parts.push(expr.slice(start, i).trim());
+      start = i + 2;
+      i++;
+    }
+  }
+  if (depth !== 0) return [];
+  parts.push(expr.slice(start).trim());
+  return parts;
+}
+
 /** Cache-bearing composite rules: every cache step is gated on the ci scope and the scope is forwarded. */
 export function unscopedActionCaches(name, text, cacheBearing) {
   const bad = [];
@@ -182,7 +208,7 @@ export function unscopedActionCaches(name, text, cacheBearing) {
     if (/uses:\s*(actions\/cache(\/restore)?|Swatinem\/rust-cache)@/.test(line.replace(/(^|\s)#.*$/, ''))) {
       const cond = stepAround(lines, i).match(/^\s*(?:-\s+)?if:\s*(.*)$/m);
       // The gate must be a top-level conjunct, not hidden behind an `||`.
-      if (!cond || !cond[1].includes(CI_GATE) || /\|\|/.test(cond[1].replace(/\([^()]*\)/g, ''))) {
+      if (!cond || !topLevelConjuncts(cond[1]).includes(CI_GATE)) {
         bad.push(`${name}:${i + 1}: cache step not gated on the ci scope`);
       }
     }
@@ -299,6 +325,14 @@ test('the action-scope guard flags ungated cache steps and unforwarded scope', (
     '      uses: Swatinem/rust-cache@x',
     `    - if: (inputs.a || inputs.b) && ${CI_GATE}`,
     '      uses: Swatinem/rust-cache@x',
+    `    - if: (${CI_GATE} || inputs.mold == 'true')`,
+    '      uses: actions/cache@x',
+    `    - if: ${CI_GATE} && (inputs.a) || inputs.b`,
+    '      uses: actions/cache@x',
+    `    - if: ((${CI_GATE}) || inputs.b) && inputs.c`,
+    '      uses: actions/cache@x',
+    `    - if: ${CI_GATE}) || (inputs.b`,
+    '      uses: actions/cache@x',
     '    - uses: ./.github/actions/leaf',
     '    - uses: ./.github/actions/leaf',
     '      with:',
@@ -311,8 +345,12 @@ test('the action-scope guard flags ungated cache steps and unforwarded scope', (
   assert.deepEqual(unscopedActionCaches('a', text, new Set(['leaf'])), [
     'a:4: cache step not gated on the ci scope',
     'a:8: cache step not gated on the ci scope',
-    'a:11: leaf does not forward cache-scope',
-    'a:15: setup-uv cache not gated on the ci scope',
+    'a:12: cache step not gated on the ci scope',
+    'a:14: cache step not gated on the ci scope',
+    'a:16: cache step not gated on the ci scope',
+    'a:18: cache step not gated on the ci scope',
+    'a:19: leaf does not forward cache-scope',
+    'a:23: setup-uv cache not gated on the ci scope',
   ]);
   assert.deepEqual(unscopedActionCaches('b', 'uses: actions/cache@x\n', new Set()), [
     "b: no cache-scope input defaulting to 'ci'",
