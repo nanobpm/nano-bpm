@@ -187,3 +187,24 @@ fn replace_zero_width_match_ahead_of_cursor_once() {
         assert_eq!(got, want, "pattern {pat:?}");
     }
 }
+
+/// Each search allocates a per-instruction mark table and a slot vector,
+/// so a pattern with a large program matched many times must pay for that
+/// setup per search, not only per VM step (#2301 review).
+#[test]
+fn per_search_setup_is_charged() {
+    let r = re(
+        "a|bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "",
+    );
+    let input = "a".repeat(50);
+    let mut s = steps();
+    let found = r.find_all(&input, &mut s).unwrap();
+    assert_eq!(found.len(), 50);
+    let spent = STEP_BUDGET - s;
+    let floor = u64::try_from(50 * r.program_len()).unwrap();
+    assert!(
+        spent >= floor,
+        "spent {spent} < per-search setup floor {floor}"
+    );
+}

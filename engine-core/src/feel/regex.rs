@@ -193,6 +193,10 @@ impl Regex {
         from: usize,
         budget: &mut Budget,
     ) -> Result<Option<Caps>, RegexError> {
+        // Each search allocates a per-instruction mark table and a slot
+        // vector; charge that setup so repeated searches (find_all, split,
+        // replace_all) cannot do unbudgeted work per match (#2301 review).
+        budget.charge(self.prog.len().saturating_add(self.slots))?;
         let mut vm = Vm {
             input,
             mark: vec![usize::MAX; self.prog.len()],
