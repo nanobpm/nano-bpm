@@ -577,6 +577,13 @@ jobs:
         with:
           subject-checksums: dist/SHA256SUMS
 
+      # Fail closed before anything is published (#2288): the exact set, its
+      # checksums, and a pinned provenance attestation for every binary.
+      - name: Verify checksums + provenance before publishing
+        env:
+          ATTEST_GH_TOKEN: ${{ github.token }}
+        run: scripts/verify-release-dir.sh dist .github/workflows/publish-c8ctl-binaries.yml
+
       # No personal access token (#2288): a short-lived installation token of
       # the DEDICATED plugin-release GitHub App (installed only on
       # jwulf/c8ctl-plugin-nano), scoped to that repo and to the two
@@ -607,6 +614,15 @@ jobs:
             "nanobpmn binaries ${GITHUB_REF_NAME}" \
             "Prebuilt gateway binaries for nanobpmn ${GITHUB_REF_NAME}, consumed by the release workflow. Immutable. Verify with SHA256SUMS or \`gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/${GITHUB_REF_NAME} --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-c8ctl-binaries.yml\`." \
             --target main --latest=false --prerelease
+
+      # Verify the release as users download it: published (never a draft),
+      # exact SHA256SUMS set, checksums and pinned provenance (#2288). Nothing
+      # below (pointer / mirror) runs unless this passes.
+      - name: Verify the published release
+        env:
+          RELEASE_GH_TOKEN: ${{ steps.plugin-token.outputs.token }}
+          ATTEST_GH_TOKEN: ${{ github.token }}
+        run: scripts/verify-published-release.sh "$PLUGIN_REPO" "nanobpmn-$GITHUB_REF_NAME" "$RUNNER_TEMP/published" .github/workflows/publish-c8ctl-binaries.yml
 
       # Bump the bundled-binary marker in the plugin repo. Because the plugin's
       # npm version is decoupled from the nanobpmn version, landing this commit on

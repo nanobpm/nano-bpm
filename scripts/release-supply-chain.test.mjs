@@ -127,6 +127,8 @@ const grants = (perms, scope) => new RegExp(`\\b${scope}:\\s*write\\b|permission
 
 const SUMS_WRITER = /\bsha256sum\b(?![^\n]*--check)[^\n]*>\s*SHA256SUMS\b/;
 const PUBLISH_STEP = { test: (t) => publishesBinaryAssets(t) };
+/** Steps that point consumers at a release: the plugin marker bump or an S3 mirror. */
+const POINTER = /\baws s3 (?:cp|sync|mv)\b|nanobpmn-binary\.json/;
 
 /** Matches a step-level key, whether it opens the step (`- key:`) or follows it. */
 const STEP_KEY = (key) => new RegExp(`^(?: {6}- | {8})${key.source}:`, 'm');
@@ -247,6 +249,23 @@ export function binaryViolations(text) {
       // Downloaded build artifacts: digest-checked (download-artifact v8+, mismatch = error) and,
       // for a pattern download, verified complete against the build matrix before signing.
       for (const d of downloadArtifactViolations(steps, sumAt)) why.push(`${name}: ${d}`);
+      // Fail closed on every user-downloadable copy: the local set is checksum- AND
+      // provenance-verified before it is published, and the PUBLISHED release (never a
+      // draft) is re-verified as downloaded before any pointer (plugin marker, S3 mirror)
+      // selects it; the mirror redistributes only that verified copy.
+      const ghPubAt = first(/\bgh release (?:upload|create)\b|scripts\/publish-release-assets\.sh\b/);
+      const preAt = first(/\bscripts\/verify-release-dir\.sh\b/);
+      const postAt = first(/\bscripts\/verify-published-release\.sh\b/);
+      const ptrAt = first(POINTER);
+      if (preAt < 0 || !(attAt >= 0 && attAt < preAt && (pubAt < 0 || preAt < pubAt)))
+        why.push(`${name}: run scripts/verify-release-dir.sh after attestation and before any asset is published`);
+      if (ghPubAt >= 0 && ptrAt >= 0 && !(postAt > ghPubAt && postAt < ptrAt))
+        why.push(`${name}: run scripts/verify-published-release.sh after the release is published and before any pointer or mirror selects it`);
+      for (const at of [preAt, postAt])
+        if (at >= 0 && (STEP_KEY(/(?:if|continue-on-error)/).test(steps[at])))
+          why.push(`${name}: release verification steps must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
+      for (const t of steps.filter((x) => /\baws s3 (?:cp|sync|mv)\b/.test(x)))
+        if (/\bdist\b/.test(t)) why.push(`${name}: mirror only the verified published copy, never the local \`dist\``);
       if (!grants(perms, 'id-token') || !grants(perms, 'attestations'))
         why.push(`${name}: attestation needs \`id-token: write\` and \`attestations: write\` on this job`);
     }
@@ -278,8 +297,11 @@ export function binaryViolations(text) {
     if (/\bPLUGIN_REPO\b|c8ctl-plugin-nano/.test(job) && /GH_TOKEN:/.test(job)) {
       const app = /- name:[^\n]*\n\s+id:\s*([\w-]+)\s*\n\s+uses:\s*actions\/create-github-app-token@[^\n]*\n((?:\s{8,}[^\n]*\n?)*)/.exec(job);
       const scoped = app && /repositories:\s*c8ctl-plugin-nano\b/.test(app[2]);
-      const tokens = [...job.matchAll(/GH_TOKEN:\s*([^\n]*)/g)].map((m) => m[1].trim());
-      if (!scoped || tokens.some((t) => t !== `\${{ steps.${app[1]}.outputs.token }}`))
+      // Every *GH_TOKEN is the App token, except ATTEST_GH_TOKEN, which only
+      // reads THIS repo's attestations and must be the workflow's own token.
+      const tokens = [...job.matchAll(/\b(\w*)GH_TOKEN:\s*([^\n]*)/g)].map((m) => [m[1], m[2].trim()]);
+      const ok = ([pre, t]) => (pre === 'ATTEST_' ? t === '${{ github.token }}' : t === `\${{ steps.${app?.[1]}.outputs.token }}`);
+      if (!scoped || !tokens.every(ok))
         why.push(`${name}: plugin-repo writes must use a create-github-app-token output scoped to c8ctl-plugin-nano`);
       // A dedicated App: the shared release-automation key must not grant plugin writes.
       if (app && /secrets\.RELEASE_APP_PRIVATE_KEY\b|^\s*app-id:/m.test(app[2]))
@@ -399,6 +421,7 @@ const GOOD = [
   '      - uses: actions/attest-build-provenance@v3',
   '        with:',
   '          subject-checksums: dist/SHA256SUMS',
+  '      - run: scripts/verify-release-dir.sh dist .github/workflows/w.yml',
   '      - name: Mint',
   '        id: plugin-token',
   '        uses: actions/create-github-app-token@v3',
@@ -410,7 +433,8 @@ const GOOD = [
   '      - env:',
   '          GH_TOKEN: ${{ steps.plugin-token.outputs.token }}',
   '        run: scripts/publish-release-assets.sh "$PLUGIN_REPO" v1 dist t n',
-  '      - run: aws s3 cp dist/x s3://b/x',
+  '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml',
+  '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x',
 ].join('\n');
 
 test('binaryViolations: a clean publish job passes', () => {
@@ -520,8 +544,9 @@ test('binaryViolations: an S3-only binary publish needs SHA256SUMS + attestation
   assert.match(why, /without writing a SHA256SUMS/);
   assert.match(why, /without actions\/attest-build-provenance/);
   // S3 mirror moved above signing: the order check sees it.
-  const mirrorFirst = GOOD.replace('      - run: aws s3 cp dist/x s3://b/x', '')
-    .replace("      - run: (cd dist && sha256sum -- * > SHA256SUMS)", "      - run: aws s3 cp dist/x s3://b/x\n      - run: (cd dist && sha256sum -- * > SHA256SUMS)");
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const mirrorFirst = GOOD.replace(mirror, '')
+    .replace("      - run: (cd dist && sha256sum -- * > SHA256SUMS)", `${mirror}\n      - run: (cd dist && sha256sum -- * > SHA256SUMS)`);
   assert.match(binaryViolations(mirrorFirst).join('\n'), /written, then attested, before any asset is published/);
 });
 
@@ -537,9 +562,9 @@ test('binaryViolations: a skipped or failure-tolerant signing step is flagged', 
 });
 
 test('binaryViolations: a publish step overriding the success() gate is flagged', () => {
-  const pub = '      - run: aws s3 cp dist/x s3://b/x';
+  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
   for (const cond of ['always()', '${{ failure() }}', '!cancelled()', '${{ !success() }}', '! success()', '>-\n          ${{ always() }}', 'success() || always()', '${{ success() || github.ref == \'refs/heads/main\' }}', 'success() == false', '${{ success() != true }}', 'success() && x || true', 'github.ref == \'x\' || success()', 'Always()', '${{ FAILURE() }}', '!Cancelled()', 'Success() || always()', 'SUCCESS() && ALWAYS()']) {
-    for (const bad of [GOOD.replace(pub, `${pub}\n        if: ${cond}`), GOOD.replace(pub, `      - if: ${cond}\n        run: aws s3 cp dist/x s3://b/x`)])
+    for (const bad of [GOOD.replace(pub, `${pub}\n        if: ${cond}`), GOOD.replace(pub, `      - if: ${cond}\n        run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x`)])
       assert.match(binaryViolations(bad).join('\n'), /may only use `success\(\)`/, cond);
   }
   for (const ok of ['success()', '${{ success() && github.ref == \'refs/heads/main\' }}', '>-\n          success()'])
@@ -859,4 +884,60 @@ test('binaryViolations: a build job feeding the publisher must download with dig
   assert.match(binaryViolations(build('v8', '          digest-mismatch: warn\n')).join('\n'), /build: download-artifact must keep `digest-mismatch: error`/);
   for (const key of ['continue-on-error: true', 'if: always()'])
     assert.match(binaryViolations(build('v8', `        ${key}\n`)).join('\n'), /build: the artifact download must not be conditional .* or tolerate failure/, key);
+});
+
+test('binaryViolations: every downloadable copy is verified before it is published or selected', () => {
+  const pre = '      - run: scripts/verify-release-dir.sh dist .github/workflows/w.yml\n';
+  const post = '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml\n';
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x\n';
+  const G = `${GOOD}\n`;
+  const why = (t) => { assert.notEqual(t, G, 'mutation did not apply'); return binaryViolations(t).join('\n'); };
+  assert.deepEqual(binaryViolations(G), []);
+  assert.match(why(G.replace(pre, '')), /verify-release-dir\.sh after attestation/);
+  assert.match(why(G.replace(post, '')), /verify-published-release\.sh after the release is published/);
+  // Post-publish verification after the mirror is too late.
+  assert.match(why(G.replace(post, '').replace(mirror, mirror + post)), /verify-published-release\.sh after/);
+  // Marker bump is a pointer too.
+  assert.match(why(G.replace(post, '').replace(mirror, '      - run: jq . nanobpmn-binary.json\n')), /verify-published-release\.sh after/);
+  for (const extra of ['        if: always()\n', '        continue-on-error: true\n']) {
+    assert.match(why(G.replace(pre, pre + extra)), /verification steps must not be conditional/);
+    assert.match(why(G.replace(post, post + extra)), /verification steps must not be conditional/);
+  }
+  assert.match(why(G.replace(mirror, '      - run: aws s3 cp dist/x s3://b/x\n')), /never the local `dist`/);
+});
+
+/** Run verify-published-release.sh against a fake gh; `rel` = {name: content}, `opts` = {draft, unattested}. */
+function runVerifyPublished(rel, { draft = false, unattested = [], sums } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'vpr-'));
+  const relDir = join(root, 'rel'), bin = join(root, 'bin');
+  mkdirSync(relDir); mkdirSync(bin);
+  for (const [n, c] of Object.entries(rel)) writeFileSync(join(relDir, n), c);
+  const listed = sums ?? Object.keys(rel);
+  execFileSync('bash', ['-c', `sha256sum ${listed.join(' ')} > SHA256SUMS`], { cwd: relDir });
+  writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash
+case "$1 $2" in
+  "release view") echo ${draft};;
+  "release download") d=""; while [ $# -gt 0 ]; do [ "$1" = --dir ] && d="$2"; shift; done; mkdir -p "$d"; cp ${JSON.stringify(relDir)}/* "$d/";;
+  "attestation verify") [ "$GH_TOKEN" = attest ] || exit 3; case " ${unattested.join(' ')} " in *" $(basename "$3") "*) exit 1;; esac;;
+  *) exit 2;;
+esac
+`, { mode: 0o755 });
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'verify-published-release.sh');
+  const r = spawnSync('bash', [script, 'o/r', 'v1', join(root, 'out'), '.github/workflows/w.yml'], {
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, RELEASE_GH_TOKEN: 'rel', ATTEST_GH_TOKEN: 'attest', GITHUB_REPOSITORY: 'o/r', GITHUB_REF_NAME: 'v1' },
+    encoding: 'utf8',
+  });
+  rmSync(root, { recursive: true, force: true });
+  return r;
+}
+
+test('verify-published-release: a complete, checksummed, attested public release passes', () => {
+  const r = runVerifyPublished({ 'a.bin': 'a', 'b.bin': 'b' });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('verify-published-release: fails closed on a draft, a missing attestation, or an unlisted asset', () => {
+  assert.match(runVerifyPublished({ 'a.bin': 'a' }, { draft: true }).stderr, /is a draft/);
+  assert.match(runVerifyPublished({ 'a.bin': 'a', 'b.bin': 'b' }, { unattested: ['b.bin'] }).stderr, /b\.bin has no build-provenance/);
+  assert.match(runVerifyPublished({ 'a.bin': 'a', 'b.bin': 'b' }, { sums: ['a.bin'] }).stderr, /exactly SHA256SUMS and the files it lists/);
 });

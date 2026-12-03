@@ -225,6 +225,13 @@ jobs:
         with:
           subject-checksums: dist/SHA256SUMS
 
+      # Fail closed before anything is published (#2288): the exact set, its
+      # checksums, and a pinned provenance attestation for every binary.
+      - name: Verify checksums + provenance before publishing
+        env:
+          ATTEST_GH_TOKEN: ${{ github.token }}
+        run: scripts/verify-release-dir.sh dist .github/workflows/publish-processos-binaries.yml
+
       # Attach to the release for the pushed tag (created if absent) in THIS
       # repo. This job runs for release tags only (#1830); a manual
       # `workflow_dispatch` run builds, and its binaries stay downloadable as the
@@ -239,6 +246,15 @@ jobs:
           scripts/publish-release-assets.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" dist \
             "$GITHUB_REF_NAME" \
             "ProcessOS binaries for $GITHUB_REF_NAME. Verify with SHA256SUMS or \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --source-ref refs/tags/$GITHUB_REF_NAME --signer-workflow $GITHUB_REPOSITORY/.github/workflows/publish-processos-binaries.yml\`."
+
+      # Verify the release as users download it: published (never a draft),
+      # exact SHA256SUMS set, checksums and pinned provenance (#2288). Nothing
+      # below (pointer / mirror) runs unless this passes.
+      - name: Verify the published release
+        env:
+          RELEASE_GH_TOKEN: ${{ github.token }}
+          ATTEST_GH_TOKEN: ${{ github.token }}
+        run: scripts/verify-published-release.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$RUNNER_TEMP/published" .github/workflows/publish-processos-binaries.yml
 
       - name: Assume the release S3 role (OIDC)
         if: ${{ env.AWS_ROLE_ARN != '' }}
@@ -261,7 +277,8 @@ jobs:
           set -euo pipefail
           upload_to() {
             # $1 = s3 key prefix (e.g. processos/v0.0.2 or processos/latest)
-            for f in dist/*; do
+            # Only the verified, published copy is mirrored (#2288).
+            for f in "$RUNNER_TEMP"/published/*; do
               name="$(basename "$f")"
               echo "↑ s3://${S3_BUCKET}/$1/${name}"
               aws s3 cp "$f" "s3://${S3_BUCKET}/$1/${name}" \
@@ -282,7 +299,7 @@ jobs:
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"
-          assets="$(cd dist && ls | sed 's/.*/"&"/' | paste -sd, -)"
+          assets="$(cd "$RUNNER_TEMP/published" && ls | sed 's/.*/"&"/' | paste -sd, -)"
           cat > version.json <<JSON
           {
             "version": "${version}",
