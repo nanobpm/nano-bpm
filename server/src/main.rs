@@ -15125,6 +15125,7 @@ impl ServerImpl {
                 target_partition,
                 message_start,
                 delivery_key,
+                source_definition_key,
             } => {
                 let command = Command::DispatchStartInstance {
                     process_id: process_id.clone(),
@@ -15134,6 +15135,7 @@ impl ServerImpl {
                     business_id: business_id.clone(),
                     message_start: message_start.clone(),
                     delivery_key: *delivery_key,
+                    source_definition_key: *source_definition_key,
                 };
                 Some((*target_partition, command))
             }

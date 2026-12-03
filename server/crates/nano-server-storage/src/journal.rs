@@ -6877,6 +6877,7 @@ mod tests {
             business_id: None,
             message_start: None,
             delivery_key: 777,
+            source_definition_key: 0,
         };
         let (events, original) = journal.apply_command_at(dispatch.clone(), 1).unwrap();
         assert!(!events.is_empty(), "the first delivery really applies");

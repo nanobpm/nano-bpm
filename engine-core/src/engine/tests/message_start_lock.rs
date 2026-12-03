@@ -262,6 +262,7 @@ fn remote_instance_routes_the_release_to_the_lock_partition() {
             business_id: None,
             message_start,
             delivery_key,
+            source_definition_key: 0,
         })
         .unwrap();
     let completed = complete_one(&mut inst_p, 3_000);
@@ -511,6 +512,7 @@ fn suppressed_dispatch_releases_its_message_start_lock() {
                 business_id: None,
                 message_start,
                 delivery_key,
+                source_definition_key: 0,
             },
             2_000,
         )

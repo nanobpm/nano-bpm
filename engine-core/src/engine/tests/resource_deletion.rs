@@ -626,6 +626,7 @@ fn dispatched_message_start_delivered_after_deletion_starts_nothing() {
             lock_partition: Some(engine.partition_id),
         }),
         delivery_key: 78,
+        source_definition_key: 0,
     };
     let events = engine.apply_command(dispatch.clone()).unwrap();
     assert!(
@@ -660,6 +661,7 @@ fn dispatched_start_with_no_surviving_definition_starts_nothing() {
             business_id: None,
             message_start: None,
             delivery_key: 79,
+            source_definition_key: 0,
         })
         .unwrap();
     assert!(!events
@@ -672,4 +674,73 @@ fn dispatched_start_with_no_surviving_definition_starts_nothing() {
             ..
         }
     )));
+}
+
+/// A TIMER start dispatched from v2 (no message-start metadata, so nothing is
+/// pinned) and delivered after this partition committed v2's deletion mints
+/// nothing — it never starts the surviving v1 with v2's start element (#1954,
+/// r4780324317). The originating definition rides the dispatch independently.
+#[test]
+fn dispatched_timer_start_delivered_after_deletion_starts_nothing() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let v2 = deploy(&mut engine, orders("b"));
+    delete(&mut engine, v2).unwrap();
+    let events = engine
+        .apply_command(Command::DispatchStartInstance {
+            process_id: "orders".into(),
+            start_element_id: "start".into(),
+            variables: Default::default(),
+            tags: Vec::new(),
+            business_id: None,
+            message_start: None,
+            delivery_key: 80,
+            source_definition_key: v2,
+        })
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::ProcessInstanceCreated { .. })),
+        "timer start of deleted v2 ran surviving v1 = {v1}: {events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::RoutedDeliveryRecorded {
+            delivery_key: 80,
+            ..
+        }
+    )));
+}
+
+/// The dispatching side carries the timer's definition key on the routed
+/// `StartInstanceDispatched`, so the receiver can perform the check above.
+#[test]
+fn timer_start_dispatch_carries_its_definition_key() {
+    let def = ProcessBuilder::new("ticks")
+        .timer_start_event_cycle("t", 5_000)
+        .end_event("e")
+        .connect("t", "e")
+        .build()
+        .unwrap();
+    let mut engine = Engine::with_partition(0);
+    engine.set_num_partitions(2);
+    engine
+        .apply_command_at(Command::DeployProcess(def), 1_000)
+        .unwrap();
+    let key = engine.state().processes["ticks"].key;
+    let mut found = Vec::new();
+    for t in [6_000, 11_000, 16_000] {
+        for e in engine.trigger_timers(t) {
+            if let Event::StartInstanceDispatched {
+                source_definition_key,
+                ..
+            } = e
+            {
+                found.push(source_definition_key);
+            }
+        }
+    }
+    assert!(!found.is_empty(), "no timer start was dispatched remotely");
+    assert!(found.iter().all(|k| *k == key), "{found:?} != {key}");
 }

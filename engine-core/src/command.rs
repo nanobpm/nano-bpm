@@ -908,6 +908,12 @@ pub enum Command {
         /// instance after a lost acknowledgement.
         #[cfg_attr(feature = "serde", serde(default))]
         delivery_key: Key,
+        /// The process definition whose start event fired (#1954), carried
+        /// from [`crate::Event::StartInstanceDispatched`]: a start whose
+        /// definition was deleted before delivery mints nothing. `0` = unknown
+        /// (legacy record).
+        #[cfg_attr(feature = "serde", serde(default))]
+        source_definition_key: Key,
     },
     /// Release the message-start lock `(process_id, correlation_key)` held by
     /// message `message_key` on this partition (#2137), routed by the host

@@ -87,6 +87,7 @@ impl Engine {
         tags: Vec<String>,
         business_id: Option<String>,
         message_start: Option<MessageStartCorrelation>,
+        source_definition_key: Key,
     ) {
         let target = if self.num_partitions <= 1 {
             self.partition_id
@@ -122,6 +123,7 @@ impl Engine {
                     target_partition: target,
                     message_start,
                     delivery_key,
+                    source_definition_key,
                 },
             );
         }
@@ -369,6 +371,7 @@ impl Engine {
                 correlation_key,
                 lock_partition: Some(self.partition_id),
             }),
+            d.process_definition_key,
         );
     }
 

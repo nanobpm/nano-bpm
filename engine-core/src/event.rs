@@ -2506,6 +2506,13 @@ pub enum Event {
         /// no dedup (the legacy path).
         #[cfg_attr(feature = "serde", serde(default))]
         delivery_key: Key,
+        /// The process definition whose start event fired (#1954) — the timer
+        /// start's definition or the message start's pinned one. The target
+        /// rechecks its deletion tombstone at delivery so a start of a version
+        /// deleted in flight never runs a surviving older version. `0` on a
+        /// pre-#1954 record: no deletion recheck beyond `message_start`.
+        #[cfg_attr(feature = "serde", serde(default))]
+        source_definition_key: Key,
     },
 
     /// An engine-native AgentInstance was created (Camunda `AgentInstanceIntent.CREATED`,

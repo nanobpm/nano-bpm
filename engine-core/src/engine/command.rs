@@ -2829,6 +2829,7 @@ impl Engine {
                             correlation_key: correlation_key.clone(),
                             lock_partition,
                         }),
+                        process_definition_key,
                     );
                 }
                 // Buffer the message until its deadline (#1874): a subscription
@@ -4633,6 +4634,7 @@ impl Engine {
                 business_id,
                 message_start,
                 delivery_key,
+                source_definition_key,
             } => {
                 // At-least-once ⇒ exactly-once (#1497): a re-delivered dispatch
                 // whose `delivery_key` this partition already recorded is
@@ -4665,8 +4667,11 @@ impl Engine {
                 // whose process has no surviving definition mints nothing.
                 // Both are suppressed exactly like a suspended target (lock
                 // released, delivery still recorded).
-                let pinned_deleted =
-                    pinned != 0 && self.state.deleted_resources.contains_key(&pinned);
+                // The originating definition is checked independently of
+                // the message-start metadata, so a timer start (which pins
+                // nothing) of a since-deleted version is suppressed too.
+                let deleted = |k: Key| k != 0 && self.state.deleted_resources.contains_key(&k);
+                let pinned_deleted = deleted(pinned) || deleted(source_definition_key);
                 let target_suspended = pinned_deleted
                     || target.is_none()
                     || self
