@@ -6462,13 +6462,6 @@ mod tests {
         }
     }
 
-    /// #2387 (the #2364 review shape): an interleaved seed
-    /// `[form(D2), caller(D1), callee(D1), other(D2)]` too large for one
-    /// batch used to be cut in seed order, publishing `[form, caller]`
-    /// before `[callee, other]`, so a create between the commits started a
-    /// caller whose callee was missing. It is now staged and published by
-    /// its last batch; so is a single legacy deployment that alone exceeds
-    /// the limit. Independent units still publish batch by batch.
     #[test]
     fn two_attempts_at_an_identical_seed_get_distinct_unit_ids() {
         // #2387: overlapping reconciler runs of the same seed must be fenced
@@ -6481,6 +6474,13 @@ mod tests {
         assert_ne!(b, 0);
     }
 
+    /// #2387 (the #2364 review shape): an interleaved seed
+    /// `[form(D2), caller(D1), callee(D1), other(D2)]` too large for one
+    /// batch used to be cut in seed order, publishing `[form, caller]`
+    /// before `[callee, other]`, so a create between the commits started a
+    /// caller whose callee was missing. It is now staged and published by
+    /// its last batch; so is a single legacy deployment that alone exceeds
+    /// the limit. Independent units still publish batch by batch.
     #[test]
     fn an_over_limit_install_unit_is_staged_and_published_by_its_last_batch() {
         use nanobpmn_engine_core::{Event as E, InstallStage as S};
