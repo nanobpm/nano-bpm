@@ -75015,6 +75015,42 @@ mod resource_deletion_tests {
         assert!(!server.is_decision_requirements_key(4242).await);
     }
 
+    /// https://github.com/nanobpm/nano-bpm/issues/2381: the whole
+    /// `deleteResource` handler (not just the DRD classifier) on a gateway
+    /// that does not host partition 0 must never touch partition 0's remote
+    /// handle (`deploy_partition()` → the router's remote-partition
+    /// `debug_assert!`). With the deploy-partition owner unreachable it fails
+    /// closed with a typed 503, for both `deleteHistory` values, instead of
+    /// panicking a debug server; the owner-only entry point refuses too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deletion_via_a_gateway_without_partition_0_fails_closed_without_panicking() {
+        let topology = cluster::Topology {
+            node_id: 1,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 2,
+            replication_factor: 1,
+        };
+        assert!(!topology.is_local(0), "node 1 does not host partition 0");
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        for delete_history in [false, true] {
+            let resp = delete(&server, "4242", delete_history).await;
+            assert!(
+                matches!(resp, Resp::Status503_TheServiceIsCurrentlyUnavailable(_)),
+                "deleteHistory={delete_history}: expected 503, got {resp:?}"
+            );
+        }
+        let local = server.delete_resource_local(4242, None, false).await;
+        assert!(matches!(local, Err((503, _))), "got {local:?}");
+    }
+
     /// #1954 review: `deleteHistory: true` on a decision requirements
     /// definition is not supported yet (follow-up
     /// https://github.com/nanobpm/nano-bpm/issues/2306), so it is rejected
