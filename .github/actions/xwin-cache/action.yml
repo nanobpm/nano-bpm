@@ -70,11 +70,25 @@ runs:
       run: |
         set -euo pipefail
         dir="$HOME/.cache/cargo-xwin"
-        # Run `cargo xwin cache xwin` on a hit too: if the restored, unhashed
-        # DONE marker does not match the requested arch/versions, cargo-xwin
-        # re-downloads HERE, before verification, instead of later during
-        # clippy where the fresh tree would go unchecked. A matching marker
-        # makes it a no-op.
+        # A restored tree is untrusted until verified: never let cargo-xwin
+        # write into it first (it follows a poisoned DONE symlink in fs::write).
+        # Reject a symlinked cache root outright, verify a restored tree BEFORE
+        # running cargo-xwin, and discard it (cold path) if it fails.
+        if [ -L "$dir" ] || [ -L "$(dirname "$dir")" ]; then
+          echo "::error::$dir (or its parent) is a symlink; refusing to use it"; exit 1
+        fi
+        if [ "${{ steps.cache.outputs.cache-hit }}" = "true" ] && [ -d "$dir" ]; then
+          rm -rf "$dir/lld-link" "$dir/clang-cl" "$dir/cmake"
+          if ! node scripts/cache-checksums.mjs verify-tree "$dir" "$PIN"; then
+            echo "::warning::restored CRT/SDK failed verification; discarding and re-downloading"
+            rm -rf "$dir"
+          fi
+        else
+          # Cold: start the download in a clean directory.
+          rm -rf "$dir"
+        fi
+        # A verified marker matches the pinned arch/versions, so this is a no-op
+        # on a good hit; on the cold path it downloads into the clean dir.
         cargo xwin cache xwin
         rm -rf "$dir/lld-link" "$dir/clang-cl" "$dir/cmake"
         node scripts/cache-checksums.mjs verify-tree "$dir" "$PIN"

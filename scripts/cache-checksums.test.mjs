@@ -324,3 +324,16 @@ test('openapi-generator evidence requires the restore-path check, not just the p
   assert.match(dropped, /OPENAPI_GENERATOR_SHA256/, 'the pin alone is still present');
   assert.ok(!evidence.test(dropped), 'dropping the restore-path verify must be caught');
 });
+
+// #2375 round 6: a restored xwin tree must be verified BEFORE cargo-xwin
+// writes into it (a poisoned DONE symlink would redirect its fs::write).
+test('xwin-cache verifies a restored tree before running cargo xwin', async () => {
+  const { readFileSync } = await import('node:fs');
+  const y = readFileSync(new URL('../.github/actions/xwin-cache/action.yml', import.meta.url), 'utf8');
+  const firstVerify = y.indexOf('verify-tree');
+  const firstRun = y.search(/^\s*cargo xwin cache xwin\s*$/m);
+  assert.ok(firstVerify > 0 && firstRun > 0, 'both steps present');
+  assert.ok(firstVerify < firstRun, 'verify-tree must precede cargo xwin cache xwin');
+  assert.match(y, /-L "\$dir"/, 'symlinked cache root rejected');
+  assert.ok(y.lastIndexOf('verify-tree') > firstRun, 'post-download verification retained');
+});
