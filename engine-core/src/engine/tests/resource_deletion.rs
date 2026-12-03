@@ -819,3 +819,53 @@ fn key_less_dispatched_start_after_only_version_deleted_is_suppressed() {
         }
     )));
 }
+
+/// Deleting v2 must not suppress key-less starts while v1 survives, nor after
+/// a redeploy (r4781698695): the process-id fallback applies only when no
+/// version survives.
+#[test]
+fn key_less_dispatched_start_runs_surviving_or_redeployed_version() {
+    let mut engine = Engine::new();
+    let _v1 = deploy(&mut engine, orders("a"));
+    let v2 = deploy(&mut engine, orders("b"));
+    delete(&mut engine, v2).unwrap();
+    let dispatch = |dk: Key| Command::DispatchStartInstance {
+        process_id: "orders".into(),
+        start_element_id: "start".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        message_start: None,
+        delivery_key: dk,
+        source_definition_key: 0,
+    };
+    let created = |ev: &[Event]| {
+        ev.iter()
+            .any(|e| matches!(e, Event::ProcessInstanceCreated { .. }))
+    };
+    let ev = engine.apply_command(dispatch(90)).unwrap();
+    assert!(created(&ev), "surviving v1 start lost: {ev:?}");
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    delete(&mut engine, v1).unwrap();
+    deploy(&mut engine, orders("c"));
+    let ev = engine.apply_command(dispatch(91)).unwrap();
+    assert!(created(&ev), "redeployed start lost: {ev:?}");
+}
+
+/// A legacy (pre-#1954) dispatch frame re-serializes byte-identically, so
+/// historical chain digests still verify on recovery (r4781698748).
+#[cfg(feature = "serde")]
+#[test]
+fn legacy_dispatch_frame_reserializes_without_source_definition_key() {
+    let legacy = serde_json::json!({"StartInstanceDispatched": {
+        "process_id": "orders", "start_element_id": "start",
+        "variables": {}, "tags": [], "business_id": null,
+        "target_partition": 1, "delivery_key": 7}});
+    let decoded: Event = serde_json::from_value(legacy.clone()).unwrap();
+    let again = serde_json::to_value(&decoded).unwrap();
+    assert!(
+        !again.to_string().contains("source_definition_key"),
+        "{again}"
+    );
+}

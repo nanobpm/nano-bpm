@@ -4676,13 +4676,19 @@ impl Engine {
                 // message-start key) cannot be matched to a tombstone by key,
                 // so a deleted version of this process id also proves the
                 // start final: otherwise it would be rejected retryably
-                // forever once every version is deleted.
-                let process_deleted = self
-                    .state
-                    .deleted_resource_archive
-                    .processes
-                    .values()
-                    .any(|d| d.definition.id == process_id);
+                // forever once every version is deleted. Restricted to
+                // key-less dispatches with NO surviving target: a keyed
+                // dispatch is judged by its own tombstones, and a surviving
+                // (or redeployed) version still runs (r4781698695).
+                let process_deleted = pinned == 0
+                    && source_definition_key == 0
+                    && target.is_none()
+                    && self
+                        .state
+                        .deleted_resource_archive
+                        .processes
+                        .values()
+                        .any(|d| d.definition.id == process_id);
                 let pinned_deleted =
                     deleted(pinned) || deleted(source_definition_key) || process_deleted;
                 // A definition this partition has never installed (no

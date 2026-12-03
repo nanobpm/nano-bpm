@@ -2510,8 +2510,10 @@ pub enum Event {
         /// start's definition or the message start's pinned one. The target
         /// rechecks its deletion tombstone at delivery so a start of a version
         /// deleted in flight never runs a surviving older version. `0` on a
-        /// pre-#1954 record: no deletion recheck beyond `message_start`.
-        #[cfg_attr(feature = "serde", serde(default))]
+        /// pre-#1954 record: no deletion recheck beyond `message_start`. A zero is omitted on
+        /// the wire so a re-serialized legacy frame keeps its historical
+        /// digest (r4781698748).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
         source_definition_key: Key,
     },
 
