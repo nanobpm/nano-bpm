@@ -74,6 +74,48 @@ fn app(state: AppState, max_body: usize) -> Router {
         .with_state(state)
 }
 
+/// Default listen address: loopback, so an un-configured service is never
+/// reachable off-host (issue #2302).
+const DEFAULT_BIND: &str = "127.0.0.1:9700";
+
+/// Startup configuration, parsed from the environment by [`Config::from_lookup`].
+/// Split from `main` so the security-critical defaults (loopback bind, required
+/// secret) are pinned by tests rather than only by the router tests.
+#[derive(Debug)]
+struct Config {
+    bind: String,
+    secret: String,
+    max_concurrency: usize,
+    max_body: usize,
+}
+
+impl Config {
+    /// Parses the config through `lookup` (an env-var reader). Fails closed: a
+    /// missing or header-invalid `NANO_EXPORTER_SECRET` is an error.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let bind = lookup("NANO_EXPORTER_BIND").unwrap_or_else(|| DEFAULT_BIND.to_string());
+        let secret = lookup("NANO_EXPORTER_SECRET").ok_or_else(|| {
+            "nano-exporter: NANO_EXPORTER_SECRET is required (shared with the nodes' NANOBPMN_EXPORTER_SECRET)".to_string()
+        })?;
+        validate_exporter_secret(&secret)
+            .map_err(|e| format!("nano-exporter: NANO_EXPORTER_SECRET invalid: {e}"))?;
+        let positive = |k: &str| {
+            lookup(k)
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+        };
+        // axum defaults request bodies to 2 MiB; a drained export batch blows
+        // past that and returns 413. Raise the limit generously.
+        Ok(Self {
+            bind,
+            secret,
+            max_concurrency: positive("NANO_EXPORTER_MAX_CONCURRENCY")
+                .unwrap_or(DEFAULT_MAX_CONCURRENCY),
+            max_body: positive("NANO_EXPORTER_MAX_BODY_BYTES").unwrap_or(64 * 1024 * 1024),
+        })
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
@@ -83,31 +125,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let bind = std::env::var("NANO_EXPORTER_BIND").unwrap_or_else(|_| "127.0.0.1:9700".to_string());
-    let secret = std::env::var("NANO_EXPORTER_SECRET")
-        .map_err(|_| "nano-exporter: NANO_EXPORTER_SECRET is required (shared with the nodes' NANOBPMN_EXPORTER_SECRET)".to_string())
-        .and_then(|s| {
-            validate_exporter_secret(&s)
-                .map_err(|e| format!("nano-exporter: NANO_EXPORTER_SECRET invalid: {e}"))?;
-            Ok(s)
-        })?;
-    let max_concurrency = std::env::var("NANO_EXPORTER_MAX_CONCURRENCY")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_MAX_CONCURRENCY);
+    let Config {
+        bind,
+        secret,
+        max_concurrency,
+        max_body,
+    } = Config::from_lookup(|k| std::env::var(k).ok())?;
     let target = build_target();
     tracing::info!("nano-exporter: target = {}", target.name());
-
-    // axum defaults request bodies to 2 MiB; a drained 50 KB-payload export
-    // batch blows past that and returns 413, which (before the node-side chunk +
-    // drop fix) poisoned the export pipeline. Raise the limit generously so a
-    // full chunked batch is accepted. Overridable via NANO_EXPORTER_MAX_BODY_BYTES.
-    let max_body = std::env::var("NANO_EXPORTER_MAX_BODY_BYTES")
-        .ok()
-        .and_then(|s| s.parse::<usize>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(64 * 1024 * 1024);
 
     let app = app(
         AppState {
@@ -314,6 +339,55 @@ mod tests {
             gate: Arc::new(tokio::sync::Semaphore::new(permits)),
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
+    }
+
+    fn cfg(vars: &[(&str, &str)]) -> Result<Config, String> {
+        let vars: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        Config::from_lookup(|k| vars.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()))
+    }
+
+    /// Without NANO_EXPORTER_BIND the service binds loopback only.
+    #[test]
+    fn default_bind_is_loopback() {
+        let c = cfg(&[("NANO_EXPORTER_SECRET", "s3cret")]).unwrap();
+        let addr: std::net::SocketAddr = c.bind.parse().unwrap();
+        assert!(
+            addr.ip().is_loopback(),
+            "default bind {addr} must be loopback"
+        );
+        assert_eq!(c.max_concurrency, DEFAULT_MAX_CONCURRENCY);
+    }
+
+    /// Startup fails closed without a secret.
+    #[test]
+    fn missing_secret_refuses_to_start() {
+        let e = cfg(&[("NANO_EXPORTER_BIND", "0.0.0.0:9700")]).unwrap_err();
+        assert!(e.contains("NANO_EXPORTER_SECRET is required"), "{e}");
+    }
+
+    /// An empty or header-invalid secret is rejected, not accepted as "set".
+    #[test]
+    fn invalid_secret_refuses_to_start() {
+        for bad in ["", "a\nb"] {
+            assert!(cfg(&[("NANO_EXPORTER_SECRET", bad)]).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn explicit_bind_and_limits_are_honoured() {
+        let c = cfg(&[
+            ("NANO_EXPORTER_SECRET", "s3cret"),
+            ("NANO_EXPORTER_BIND", "10.0.0.1:1"),
+            ("NANO_EXPORTER_MAX_CONCURRENCY", "0"),
+            ("NANO_EXPORTER_MAX_BODY_BYTES", "7"),
+        ])
+        .unwrap();
+        assert_eq!(c.bind, "10.0.0.1:1");
+        assert_eq!(c.max_concurrency, DEFAULT_MAX_CONCURRENCY);
+        assert_eq!(c.max_body, 7);
     }
 
     /// A target that never completes, standing in for a hung Elasticsearch.
