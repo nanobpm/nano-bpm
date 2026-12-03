@@ -344,40 +344,89 @@ pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
         .collect()
 }
 
-/// The id of the innermost element carrying a FEEL expression (an attribute
-/// value or element text with a leading `=`) that nests deeper than the FEEL
-/// parser's maximum depth, if any (#2301). Such an expression could never
-/// evaluate, so deploy rejects it instead of parking every instance on an
-/// incident.
+/// How a field's value is read at runtime, for the deploy-time depth check.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FeelField {
+    /// Never evaluated as FEEL (names, ids, documentation, unknown text).
+    Literal,
+    /// FEEL only when it carries a leading `=` (extension attributes and
+    /// text, timer definitions).
+    Marked,
+    /// Always FEEL, the `=` marker optional (flow conditions, conditional
+    /// event conditions, multi-instance completion conditions).
+    Always,
+}
+
+/// The [`FeelField`] rule for the text body of an element with local name
+/// `local`, given whether it sits inside `<extensionElements>`.
+fn text_field_rule(local: &str, in_extension: bool) -> FeelField {
+    match local {
+        "conditionExpression" | "condition" | "completionCondition" => FeelField::Always,
+        "timeDuration" | "timeDate" | "timeCycle" => FeelField::Marked,
+        _ if in_extension => FeelField::Marked,
+        _ => FeelField::Literal,
+    }
+}
+
+/// The id of the innermost element carrying an expression-bearing field that
+/// nests deeper than the FEEL parser's maximum depth, if any (#2301). Such an
+/// expression could never evaluate, so deploy rejects it instead of parking
+/// every instance on an incident.
+///
+/// Only fields the runtime evaluates are checked, each under its own marker
+/// rule (#2377): extension attributes/text and timer definitions when
+/// `=`-marked, and flow / conditional / completion conditions always (they
+/// are FEEL without a marker). Literal values — names, documentation — are
+/// never evaluated and so never rejected.
 fn over_deep_expression(xml: &str) -> Option<String> {
     let tokens = crate::xml::tokenize(xml).ok()?;
-    let mut owners: Vec<Option<String>> = Vec::new();
-    let is_over_deep = |v: &str| {
+    // (element id, local name) of every open element.
+    let mut open: Vec<(Option<String>, String)> = Vec::new();
+    let mut extension_depth: usize = 0;
+    let is_over_deep = |v: &str, rule: FeelField| {
         let v = crate::xml::unescape(v);
-        v.trim_start().starts_with('=') && crate::feel::exceeds_max_nesting_depth(&v)
+        let feel = match rule {
+            FeelField::Literal => false,
+            FeelField::Marked => v.trim_start().starts_with('='),
+            FeelField::Always => !v.trim().is_empty(),
+        };
+        feel && crate::feel::exceeds_max_nesting_depth(&v)
     };
-    let owner = |owners: &[Option<String>]| owners.iter().rev().flatten().next().cloned();
+    let owner =
+        |open: &[(Option<String>, String)]| open.iter().rev().find_map(|(id, _)| id.clone());
     for token in tokens {
         match token {
             crate::xml::Token::Start {
+                name,
                 attrs,
                 self_closing,
-                ..
             } => {
+                let local = crate::xml::local_name(&name).to_string();
                 let id = crate::xml::attr(&attrs, "id").map(str::to_string);
-                if attrs.iter().any(|(_, v)| is_over_deep(v)) {
-                    return Some(id.or_else(|| owner(&owners)).unwrap_or_default());
+                if extension_depth > 0
+                    && attrs
+                        .iter()
+                        .any(|(_, v)| is_over_deep(v, FeelField::Marked))
+                {
+                    return Some(id.or_else(|| owner(&open)).unwrap_or_default());
                 }
                 if !self_closing {
-                    owners.push(id);
+                    if local == "extensionElements" || extension_depth > 0 {
+                        extension_depth += 1;
+                    }
+                    open.push((id, local));
                 }
             }
             crate::xml::Token::End { .. } => {
-                owners.pop();
+                extension_depth = extension_depth.saturating_sub(1);
+                open.pop();
             }
             crate::xml::Token::Text(text) => {
-                if is_over_deep(&text) {
-                    return Some(owner(&owners).unwrap_or_default());
+                let rule = open.last().map_or(FeelField::Literal, |(_, l)| {
+                    text_field_rule(l, extension_depth > 0)
+                });
+                if is_over_deep(&text, rule) {
+                    return Some(owner(&open).unwrap_or_default());
                 }
             }
         }

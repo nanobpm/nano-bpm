@@ -6998,3 +6998,49 @@ fn rejects_over_deep_feel_expression_at_deploy() {
     let ok = format!("={}1{}", "(".repeat(100), ")".repeat(100));
     assert!(parse_bpmn(&ORDER_BPMN.replace("type=\"payment\"", &format!("type=\"{ok}\""))).is_ok());
 }
+
+/// #2377: the deploy-time depth check reads only expression-bearing fields,
+/// each under its runtime marker rule. A literal name or documentation that
+/// happens to start with `=` is never evaluated, so it deploys.
+#[test]
+fn over_deep_literal_name_and_documentation_still_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let named = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" name="{deep}" sourceRef="charge" targetRef="done"><bpmn:documentation>{deep}</bpmn:documentation></bpmn:sequenceFlow>"#
+        ),
+    );
+    assert_ne!(named, ORDER_BPMN);
+    assert!(parse_bpmn(&named).is_ok(), "{:?}", parse_bpmn(&named));
+}
+
+/// #2377: a sequence-flow condition is FEEL with or without the `=` marker, so
+/// a markerless over-deep condition is rejected at deploy too.
+#[test]
+fn rejects_markerless_over_deep_flow_condition_at_deploy() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let xml = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done"><bpmn:conditionExpression>{deep}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+        ),
+    );
+    match parse_bpmn(&xml) {
+        Err(ParseError::InvalidProcess { reason, .. }) => {
+            assert!(
+                reason.contains("'f2'") && reason.contains("depth"),
+                "{reason}"
+            )
+        }
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+}
