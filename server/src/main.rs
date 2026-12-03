@@ -25492,9 +25492,9 @@ impl ServerImpl {
     /// on `None`; best-effort syncs simply retry on the next tick.
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_CALL_TREE_BUDGET as CTB, FEATURE_CLUSTER_VARIABLES as CV,
-            FEATURE_EVENT_GATEWAY_RUNTIME as EGR, FEATURE_MESSAGE_BUFFERING as MB,
-            FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
+            FEATURE_CLUSTER_VARIABLES as CV, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
+            FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
+            FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC,
         };
         // A single node never replicates its log to anyone, so its local state
@@ -25504,7 +25504,7 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 7] = [LC, CV, MB, MCA, EGR, MCA2, CTB];
+        const FEATURES: [&str; 6] = [LC, CV, MB, MCA, EGR, MCA2];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
@@ -25532,8 +25532,6 @@ impl ServerImpl {
                         engine.message_correlation_ack_required(),
                         engine.event_gateway_runtime_latched(),
                         engine.message_correlation_ack_v2_required(),
-                        // #2370: the committed call-tree budget transition.
-                        engine.call_tree_budget_latched(),
                     ]
                 }),
             )

@@ -72,7 +72,6 @@ impl Engine {
             budget_scope: super::step_budget::BudgetScope::CallTree,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
-            call_tree_budget_transition: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             raft_applied: None,
@@ -281,32 +280,6 @@ impl Engine {
         }
     }
 
-    /// Sets the replicated envelope's call-tree budget transition bit (#2370):
-    /// `true` only once EVERY cluster member advertises `call-tree-budget-v1`.
-    /// A replicated host MUST set it from the replicated command envelope
-    /// before every apply, never from local knowledge. The first command that
-    /// applies under it records [`Event::CallTreeBudgetActivated`] (the
-    /// committed cluster-version transition); a later `false` is ignored. The
-    /// transition itself changes no budget: each entry is applied under the
-    /// budget semantics stamped into it ([`Self::set_budget_scope`]).
-    pub fn set_call_tree_budget_transition(&mut self, enabled: bool) {
-        self.call_tree_budget_transition = enabled;
-    }
-
-    /// Records the one-time call-tree budget transition (#2370).
-    pub(super) fn emit_call_tree_budget_activation(&mut self, log: &mut Vec<Event>) {
-        if self.call_tree_budget_transition && !self.state.call_tree_budget_latched {
-            let partition = self.partition_id;
-            self.emit(log, Event::CallTreeBudgetActivated { partition });
-        }
-    }
-
-    /// Whether the call-tree budget transition committed on this partition
-    /// (#2370): its retained log may carry call-tree stamped entries. One-way.
-    pub fn call_tree_budget_latched(&self) -> bool {
-        self.state.call_tree_budget_latched
-    }
-
     /// Whether this partition's retained log/snapshot depends on
     /// `message-correlation-ack-v2` (#2037): the v2 latch is recorded. One-way.
     pub fn message_correlation_ack_v2_required(&self) -> bool {
@@ -466,7 +439,6 @@ impl Engine {
             budget_scope: super::step_budget::BudgetScope::CallTree,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
-            call_tree_budget_transition: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
             raft_applied,

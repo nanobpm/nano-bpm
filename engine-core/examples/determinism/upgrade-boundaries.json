@@ -39,7 +39,8 @@
         "message-start-lock (#2137)",
         "call-release-output-retained (#2118)",
         "message-delivery-record (#1943)",
-        "deployment-raft-log (#2229)"
+        "deployment-raft-log (#2229)",
+        "call-tree-activation-budget (#2370)"
       ]
     }
   ]
