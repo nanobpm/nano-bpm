@@ -366,7 +366,8 @@ fn text_field_rule(local: &str, in_extension: bool) -> FeelField {
         "conditionExpression" | "condition" | "completionCondition" if !in_extension => {
             FeelField::Always
         }
-        "timeDuration" | "timeDate" | "timeCycle" => FeelField::Marked,
+        // Timer definitions likewise: only the BPMN elements are timers.
+        "timeDuration" | "timeDate" | "timeCycle" if !in_extension => FeelField::Marked,
         _ => FeelField::Literal,
     }
 }

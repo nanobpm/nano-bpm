@@ -7151,6 +7151,11 @@ fn over_deep_ignored_extension_condition_and_mapping_target_still_deploy() {
         format!(
             r#"<zeebe:taskDefinition type="payment" /><zeebe:formDefinition externalReference="{deep}" />"#
         ),
+        // Vendor extension children sharing a timer definition's local name
+        // are not timers and are never evaluated (#2377).
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><vendor:timeDuration xmlns:vendor="urn:v">{deep}</vendor:timeDuration><vendor:timeDate xmlns:vendor="urn:v">{deep}</vendor:timeDate><vendor:timeCycle xmlns:vendor="urn:v">{deep}</vendor:timeCycle>"#
+        ),
     ];
     for ext in cases {
         let xml = ORDER_BPMN.replace(r#"<zeebe:taskDefinition type="payment" />"#, &ext);
