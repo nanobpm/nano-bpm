@@ -728,6 +728,11 @@ pub enum ClusterChannelError {
     /// A multi-node topology without `NANOBPMN_CLUSTER_SECRET`: the channel
     /// would accept unauthenticated peers, so boot fails closed.
     MissingSecret,
+    /// Cluster TLS (`NANOBPMN_CLUSTER_TLS_*`) is configured but the channel
+    /// would be served on the plaintext public listener: TLS is terminated
+    /// only on the dedicated internal listener, so boot fails closed rather
+    /// than silently serving peers in the clear (#2302 item 4).
+    TlsRequiresInternalListener,
 }
 
 impl std::fmt::Display for ClusterChannelError {
@@ -737,6 +742,11 @@ impl std::fmt::Display for ClusterChannelError {
                 "a multi-node topology requires NANOBPMN_CLUSTER_SECRET: the intra-cluster \
                  /cluster channel would otherwise accept unauthenticated peers (ADR 0039)",
             ),
+            Self::TlsRequiresInternalListener => f.write_str(
+                "NANOBPMN_CLUSTER_TLS_* is set but NANOBPMN_INTERNAL_ADDR is not: cluster TLS \
+                 is served only on the dedicated internal listener, so the /cluster channel \
+                 would otherwise run in plaintext on the public listener",
+            ),
         }
     }
 }
@@ -745,11 +755,13 @@ impl std::fmt::Display for ClusterChannelError {
 /// topology is covered by a unit test: a single node never mounts it, and a
 /// multi-node topology without a shared secret fails closed instead of serving
 /// an unauthenticated channel. With a secret, the internal listener wins when
-/// configured.
+/// configured. When cluster TLS is configured (#2302 item 4) the channel must
+/// be on the internal listener, the only one that terminates TLS.
 pub fn plan_cluster_channel(
     single_node: bool,
     has_secret: bool,
     has_internal_addr: bool,
+    has_cluster_tls: bool,
 ) -> Result<ClusterMount, ClusterChannelError> {
     if single_node {
         return Ok(ClusterMount::None);
@@ -759,6 +771,8 @@ pub fn plan_cluster_channel(
     }
     if has_internal_addr {
         Ok(ClusterMount::Internal)
+    } else if has_cluster_tls {
+        Err(ClusterChannelError::TlsRequiresInternalListener)
     } else {
         Ok(ClusterMount::Public)
     }
@@ -830,7 +844,7 @@ async fn cluster_ws_handler(
             .get(CLUSTER_SECRET_HEADER)
             .and_then(|v| v.to_str().ok())
             .unwrap_or_default();
-        if !constant_time_eq(presented.as_bytes(), expected.as_bytes()) {
+        if !nano_server_net::secret_eq(presented.as_bytes(), expected.as_bytes()) {
             use axum::response::IntoResponse as _;
             return (
                 axum::http::StatusCode::UNAUTHORIZED,
@@ -903,20 +917,6 @@ async fn cluster_ws_handler(
         axum::http::HeaderValue::from(local_partitions),
     );
     response
-}
-
-/// Length-independent byte comparison, so a peer secret mismatch cannot be
-/// timing-probed. Returns `false` immediately on a length difference (the
-/// length of the expected secret is not itself a useful oracle here).
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 /// Drives one connection: spawns the writer task, registers the connection, then
@@ -5064,7 +5064,7 @@ mod cluster_channel_plan_tests {
         for secret in [false, true] {
             for internal in [false, true] {
                 assert_eq!(
-                    plan_cluster_channel(true, secret, internal),
+                    plan_cluster_channel(true, secret, internal, false),
                     Ok(ClusterMount::None)
                 );
             }
@@ -5075,7 +5075,7 @@ mod cluster_channel_plan_tests {
     fn multi_node_without_secret_fails_closed() {
         for internal in [false, true] {
             assert_eq!(
-                plan_cluster_channel(false, false, internal),
+                plan_cluster_channel(false, false, internal, false),
                 Err(ClusterChannelError::MissingSecret)
             );
         }
@@ -5084,11 +5084,11 @@ mod cluster_channel_plan_tests {
     #[test]
     fn multi_node_with_secret_prefers_internal_listener() {
         assert_eq!(
-            plan_cluster_channel(false, true, true),
+            plan_cluster_channel(false, true, true, false),
             Ok(ClusterMount::Internal)
         );
         assert_eq!(
-            plan_cluster_channel(false, true, false),
+            plan_cluster_channel(false, true, false, false),
             Ok(ClusterMount::Public)
         );
     }
@@ -5100,12 +5100,49 @@ mod cluster_channel_plan_tests {
         for single in [false, true] {
             for internal in [false, true] {
                 if let Ok(ClusterMount::Internal | ClusterMount::Public) =
-                    plan_cluster_channel(single, false, internal)
+                    plan_cluster_channel(single, false, internal, false)
                 {
                     panic!(
                         "unauthenticated /cluster mounted (single={single}, internal={internal})"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod cluster_tls_plan_tests {
+    //! #2302 item 4: cluster TLS is never silently downgraded to plaintext.
+    use super::*;
+
+    #[test]
+    fn cluster_tls_is_served_on_the_internal_listener() {
+        assert_eq!(
+            plan_cluster_channel(false, true, true, true),
+            Ok(ClusterMount::Internal)
+        );
+    }
+
+    #[test]
+    fn cluster_tls_without_internal_listener_fails_closed() {
+        assert_eq!(
+            plan_cluster_channel(false, true, false, true),
+            Err(ClusterChannelError::TlsRequiresInternalListener)
+        );
+    }
+
+    /// The defect class: with cluster TLS configured, no multi-node plan mounts
+    /// `/cluster` on the plaintext public listener.
+    #[test]
+    fn no_plan_with_cluster_tls_mounts_on_the_public_listener() {
+        for secret in [false, true] {
+            for internal in [false, true] {
+                assert_ne!(
+                    plan_cluster_channel(false, secret, internal, true),
+                    Ok(ClusterMount::Public),
+                    "secret={secret}, internal={internal}"
+                );
             }
         }
     }

@@ -33,22 +33,16 @@ use crate::readstore::{ExportOutcome, ProjectionSink, ReadStore};
 pub const EXPORTER_SECRET_HEADER: &str = "x-nano-exporter-secret";
 
 /// Checks a presented exporter secret against the configured one. A missing
-/// header, or an empty configured secret, is rejected. Both sides are first
-/// hashed to fixed-size SHA-256 digests and the digests compared with a
-/// fixed-length (32-byte) branch-free fold, so the work done is independent of
-/// both the content and the length of either input: neither is a timing oracle.
+/// header, or an empty configured secret, is rejected. The comparison is
+/// [`nano_server_net::secret_eq`], the gateway's single length-independent
+/// shared-secret compare, so neither content nor length is a timing oracle.
 pub fn exporter_secret_ok(presented: Option<&[u8]>, expected: &[u8]) -> bool {
-    use sha2::{Digest, Sha256};
     let Some(presented) = presented else {
         return false;
     };
-    let p = Sha256::digest(presented);
-    let e = Sha256::digest(expected);
-    let mut diff = 0u8;
-    for (a, b) in p.iter().zip(e.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0 && !expected.is_empty()
+    // The single canonical comparison (issue #2302); an empty configured
+    // secret never authenticates.
+    !expected.is_empty() && nano_server_net::secret_eq(presented, expected)
 }
 
 /// Validates a configured exporter secret (single source of truth for the

@@ -78,6 +78,17 @@ fn is_self_host(host: &str) -> bool {
 /// Returns `(node_id, base_url)` pairs in broker order.
 fn node_urls_from_topology(wire: &WireTopology, queried_url: &str) -> Vec<(u32, String)> {
     let queried = queried_url.trim_end_matches('/');
+    // Peers inherit the seed's scheme: a cluster reached over HTTPS is TLS-only,
+    // so downgrading discovered peers to `http://` would send the bearer in
+    // plaintext (or fail against TLS-only listeners).
+    let scheme = if queried
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        "https"
+    } else {
+        "http"
+    };
     let mut self_used = false;
     wire.brokers
         .iter()
@@ -86,7 +97,7 @@ fn node_urls_from_topology(wire: &WireTopology, queried_url: &str) -> Vec<(u32, 
                 self_used = true;
                 queried.to_string()
             } else {
-                format!("http://{}:{}", b.host, b.port)
+                format!("{scheme}://{}:{}", b.host, b.port)
             };
             (b.node_id, url)
         })
@@ -532,6 +543,16 @@ mod tests {
             (1, "http://10.0.0.11:8080".to_string()),
             "peer => advertised"
         );
+    }
+
+    #[test]
+    fn https_seed_discovers_https_peers() {
+        let w = wire(TOPO);
+        for seed in ["https://seed:8080", "HTTPS://seed:8080/"] {
+            let urls = node_urls_from_topology(&w, seed);
+            assert_eq!(urls[1], (1, "https://10.0.0.11:8080".to_string()));
+            assert!(urls.iter().all(|(_, u)| !u.starts_with("http://")));
+        }
     }
 
     #[test]
