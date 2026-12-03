@@ -3611,36 +3611,137 @@ pub fn replicated_command_limit_bytes() -> u64 {
 
 /// Splits ordered deployment records into consecutive
 /// [`Command::InstallDeployment`] batches whose replicated entry each fits
-/// `limit` as [`admit_submission`] measures it (#2284), preserving order so a
-/// DRG still precedes its decisions across batch boundaries. A record that
-/// alone exceeds the limit is its own batch (it cannot be split; deploy
-/// admission bounds every record). The bound is computed per record from the
-/// same two measures admission takes the max of — the exact serialized length
-/// and the `approx_bytes` estimate — plus the empty envelope, so a batch built
-/// here is never rejected for size.
+/// `limit` as [`admit_submission`] measures it (#2284).
+///
+/// **A deployment is never split across batches** (#2284 round 8): each
+/// batch applies — and publishes — atomically, so a deployment spread over
+/// two batches would let a create observe its process before the co-deployed
+/// form / resource / DRG of the same deployment arrives. Records are grouped
+/// by [`install_group`] (same deployment key, or for a key-less DMN seed the
+/// same DRG), groups keep their first-appearance order and each group keeps
+/// its internal order (a DRG still precedes its decisions; a suspension record
+/// stays after the versions it follows). Whole groups are packed greedily.
+/// Only a group that ALONE exceeds the limit — which deploy admission
+/// ([`oversized_install_record`]) refuses for every new deployment, so only a
+/// legacy one can — is split per record, since it could otherwise never be
+/// installed at all. The bound is computed per record from the same two
+/// measures admission takes the max of — the exact serialized length and the
+/// `approx_bytes` estimate — plus the empty envelope, so a batch built here is
+/// never rejected for size.
 pub fn chunk_install_deployment(
     events: Vec<nanobpmn_engine_core::Event>,
     limit: u64,
 ) -> Vec<Vec<nanobpmn_engine_core::Event>> {
     let (env_exact, env_approx) = install_envelope_bytes();
+    // Group by deployment, in first-appearance order.
+    let mut index: std::collections::HashMap<InstallGroup, usize> =
+        std::collections::HashMap::new();
+    let mut groups: Vec<Vec<(nanobpmn_engine_core::Event, u64, u64)>> = Vec::new();
+    for (i, event) in events.into_iter().enumerate() {
+        let (e_exact, e_approx) = install_record_bytes(&event);
+        let slot = *index.entry(install_group(&event, i)).or_insert_with(|| {
+            groups.push(Vec::new());
+            groups.len() - 1
+        });
+        if let Some(group) = groups.get_mut(slot) {
+            group.push((event, e_exact, e_approx));
+        }
+    }
     let mut batches = Vec::new();
     let mut current = Vec::new();
     let (mut exact, mut approx) = (env_exact, env_approx);
-    for event in events {
-        let (e_exact, e_approx) = install_record_bytes(&event);
-        let over = exact.saturating_add(e_exact) > limit || approx.saturating_add(e_approx) > limit;
-        if !current.is_empty() && over {
+    for group in groups {
+        let (g_exact, g_approx) = group.iter().fold((0u64, 0u64), |(x, a), (_, e, p)| {
+            (x.saturating_add(*e), a.saturating_add(*p))
+        });
+        // Conservative (per-record) accounting packs groups together.
+        if exact.saturating_add(g_exact) <= limit && approx.saturating_add(g_approx) <= limit {
+            exact = exact.saturating_add(g_exact);
+            approx = approx.saturating_add(g_approx);
+            current.extend(group.into_iter().map(|(e, _, _)| e));
+            continue;
+        }
+        if !current.is_empty() {
             batches.push(std::mem::take(&mut current));
             (exact, approx) = (env_exact, env_approx);
         }
-        exact = exact.saturating_add(e_exact);
-        approx = approx.saturating_add(e_approx);
-        current.push(event);
+        if env_exact.saturating_add(g_exact) <= limit
+            && env_approx.saturating_add(g_approx) <= limit
+        {
+            exact = exact.saturating_add(g_exact);
+            approx = approx.saturating_add(g_approx);
+            current.extend(group.into_iter().map(|(e, _, _)| e));
+            continue;
+        }
+        // The group alone, measured EXACTLY as admission (and deploy-time
+        // [`oversized_install_record`]) measures it: its own batch.
+        let records: Vec<_> = group.iter().map(|(e, _, _)| e.clone()).collect();
+        let item = ReplicatedCommand::new(
+            Command::InstallDeployment {
+                events: records.clone(),
+            },
+            u64::MAX,
+        );
+        if submission_bytes(&item) <= limit {
+            batches.push(records);
+            continue;
+        }
+        // An oversized (legacy) group: split per record, on fresh batches so
+        // no other deployment shares a batch with its partial publication.
+        for (event, e_exact, e_approx) in group {
+            let over =
+                exact.saturating_add(e_exact) > limit || approx.saturating_add(e_approx) > limit;
+            if !current.is_empty() && over {
+                batches.push(std::mem::take(&mut current));
+                (exact, approx) = (env_exact, env_approx);
+            }
+            exact = exact.saturating_add(e_exact);
+            approx = approx.saturating_add(e_approx);
+            current.push(event);
+        }
+        batches.push(std::mem::take(&mut current));
+        (exact, approx) = (env_exact, env_approx);
     }
     if !current.is_empty() {
         batches.push(current);
     }
     batches
+}
+
+/// The unit [`chunk_install_deployment`] never splits (#2284 round 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum InstallGroup {
+    /// Every record of one deployment (its non-zero deployment key).
+    Deployment(u64),
+    /// A key-less (`deployment_key: 0`) DRG and its decisions, as the
+    /// reconciliation seed emits them.
+    Drg(u64),
+    /// Any other record, on its own (by input position).
+    Solo(usize),
+}
+
+fn install_group(event: &nanobpmn_engine_core::Event, position: usize) -> InstallGroup {
+    use nanobpmn_engine_core::Event as E;
+    match event {
+        E::ProcessDeployed { deployment_key, .. }
+        | E::FormDeployed { deployment_key, .. }
+        | E::GenericResourceDeployed { deployment_key, .. }
+        | E::DecisionRequirementsDeployed { deployment_key, .. }
+        | E::DecisionDeployed { deployment_key, .. }
+            if *deployment_key != 0 =>
+        {
+            InstallGroup::Deployment(*deployment_key)
+        }
+        E::DecisionRequirementsDeployed {
+            decision_requirements_key,
+            ..
+        }
+        | E::DecisionDeployed {
+            decision_requirements_key,
+            ..
+        } => InstallGroup::Drg(*decision_requirements_key),
+        _ => InstallGroup::Solo(position),
+    }
 }
 
 /// The empty [`Command::InstallDeployment`] envelope, in both admission
@@ -3661,31 +3762,34 @@ fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
     (exact, approx)
 }
 
-/// The first deployment record that could never be installed into another
-/// partition's log (#2284): alone in an [`Command::InstallDeployment`]
-/// envelope it would exceed `limit` as [`admit_submission`] measures it, so
-/// every fan-out and reconcile would reject it forever. `headroom` is added
-/// per record to cover key/version digits differing between a dry run and
-/// the real deploy. Returns that record's bound in bytes. Deploy admission
-/// calls this BEFORE partition 0 commits, so such a deployment is refused
-/// instead of being stranded on partition 0.
+/// The bound of a deployment that could never be installed into another
+/// partition's log (#2284): its deployment records together in ONE
+/// [`Command::InstallDeployment`] envelope — the atomic unit
+/// [`chunk_install_deployment`] never splits (round 8) — would exceed `limit`
+/// as [`admit_submission`] measures it, so every fan-out and reconcile would
+/// have to split (and partially publish) it. `headroom` is added per record to
+/// cover key/version digits differing between a dry run and the real deploy.
+/// Returns that bound in bytes. Deploy admission calls this BEFORE partition 0
+/// commits, so such a deployment is refused instead of being stranded on
+/// partition 0 or published piecemeal.
 pub fn oversized_install_record(
     events: &[nanobpmn_engine_core::Event],
     limit: u64,
     headroom: u64,
 ) -> Option<u64> {
-    events.iter().filter(|e| e.is_deployment()).find_map(|e| {
-        // Measure the singleton exactly as admission does (no array
-        // separator); the chunker keeps its conservative per-record accounting.
-        let item = ReplicatedCommand::new(
-            Command::InstallDeployment {
-                events: vec![e.clone()],
-            },
-            u64::MAX,
-        );
-        let need = submission_bytes(&item).saturating_add(headroom);
-        (need > limit).then_some(need)
-    })
+    let records: Vec<_> = events
+        .iter()
+        .filter(|e| e.is_deployment())
+        .cloned()
+        .collect();
+    if records.is_empty() {
+        return None;
+    }
+    let count = records.len() as u64;
+    // Measure exactly as admission does.
+    let item = ReplicatedCommand::new(Command::InstallDeployment { events: records }, u64::MAX);
+    let need = submission_bytes(&item).saturating_add(headroom.saturating_mul(count));
+    (need > limit).then_some(need)
 }
 
 /// One queued command awaiting placement into a batched Raft entry, plus the
@@ -5912,7 +6016,10 @@ mod tests {
     #[test]
     fn install_deployment_batches_each_fit_the_admission_limit() {
         let def = |id: &str, pad: usize| nanobpmn_engine_core::Event::ProcessDeployed {
-            deployment_key: 1,
+            // One deployment per record, so the set CAN be split (#2284
+            // round 8: a single deployment never is, unless it alone is
+            // oversized).
+            deployment_key: id.trim_start_matches('p').parse::<u64>().unwrap() + 1,
             process_definition_key: 2,
             version: 1,
             process: ProcessBuilder::new(format!("{id}{}", "x".repeat(pad)))
@@ -5951,6 +6058,131 @@ mod tests {
         // Under a generous limit it stays one batch; empty input yields none.
         assert_eq!(chunk_install_deployment(events.clone(), u64::MAX).len(), 1);
         assert!(chunk_install_deployment(Vec::new(), limit).is_empty());
+    }
+
+    /// #2284 round 8: a deployment is the atomic install unit. Records of one
+    /// deployment — even interleaved with another's, as the reconciliation
+    /// seed emits every process before every form — always land in ONE batch,
+    /// in their relative order; a DRG stays with its decisions.
+    #[test]
+    fn install_batches_never_split_a_deployment() {
+        use nanobpmn_engine_core::Event as E;
+        let process = |dk: u64, id: &str| E::ProcessDeployed {
+            deployment_key: dk,
+            process_definition_key: dk * 10,
+            version: 1,
+            process: ProcessBuilder::new(format!("{id}{}", "x".repeat(3_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let form = |dk: u64| E::FormDeployed {
+            deployment_key: dk,
+            form_key: dk * 10 + 1,
+            version: 1,
+            form_id: format!("f{dk}"),
+            resource_name: "f.form".to_string(),
+            schema: "y".repeat(3_000),
+            version_tag: None,
+        };
+        let drg = |k: u64| E::DecisionRequirementsDeployed {
+            deployment_key: 0,
+            decision_requirements_key: k,
+            version: 1,
+            drg: nanobpmn_engine_core::dmn::DecisionRequirementsGraph {
+                id: format!("drg{k}"),
+                name: "z".repeat(3_000),
+                namespace: String::new(),
+                decisions: Vec::new(),
+                xml: String::new(),
+            },
+        };
+        let decision = |k: u64| E::DecisionDeployed {
+            deployment_key: 0,
+            decision_requirements_key: k,
+            decision_key: k + 1,
+            decision_id: format!("d{k}"),
+            decision_name: "d".to_string(),
+            version: 1,
+        };
+        // Reconciler shape: all processes, then DRGs (+decisions), then forms.
+        let events = vec![
+            process(1, "a"),
+            process(2, "b"),
+            drg(100),
+            decision(100),
+            form(1),
+            form(2),
+        ];
+        let one = |evs: Vec<E>| {
+            submission_bytes(&ReplicatedCommand::new(
+                Command::InstallDeployment { events: evs },
+                u64::MAX,
+            ))
+        };
+        // Room for roughly one deployment per batch.
+        let limit = one(vec![process(1, "a"), form(1)]) + 2_000;
+        let batches = chunk_install_deployment(events.clone(), limit);
+        assert!(batches.len() >= 2, "{} batches", batches.len());
+        let batch_of =
+            |pred: &dyn Fn(&E) -> bool| batches.iter().position(|b| b.iter().any(pred)).unwrap();
+        for dk in [1u64, 2] {
+            let p = batch_of(
+                &|e| matches!(e, E::ProcessDeployed { deployment_key, .. } if *deployment_key == dk),
+            );
+            let f = batch_of(
+                &|e| matches!(e, E::FormDeployed { deployment_key, .. } if *deployment_key == dk),
+            );
+            assert_eq!(p, f, "deployment {dk} split across batches: {batches:?}");
+            let b = &batches[p];
+            let pi = b
+                .iter()
+                .position(|e| matches!(e, E::ProcessDeployed { .. }))
+                .unwrap();
+            let fi = b
+                .iter()
+                .position(|e| matches!(e, E::FormDeployed { .. }))
+                .unwrap();
+            assert!(pi < fi, "order within a deployment is preserved");
+        }
+        let d = batch_of(&|e| matches!(e, E::DecisionRequirementsDeployed { .. }));
+        let c = batch_of(&|e| matches!(e, E::DecisionDeployed { .. }));
+        assert_eq!(d, c, "a DRG stays with its decisions");
+        // Nothing lost or duplicated, and every batch passes admission.
+        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), events.len());
+        for batch in &batches {
+            assert!(one(batch.clone()) <= limit);
+        }
+    }
+
+    /// #2284 round 8: deploy admission sizes the WHOLE deployment as one
+    /// install envelope, so it refuses a bundle whose records each fit but
+    /// together could only be installed (and published) piecemeal.
+    #[test]
+    fn oversized_install_record_measures_the_whole_deployment() {
+        let def = |id: &str| nanobpmn_engine_core::Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 2,
+            version: 1,
+            process: ProcessBuilder::new(format!("{id}{}", "x".repeat(4_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let both = vec![def("a"), def("b")];
+        let single = submission_bytes(&ReplicatedCommand::new(
+            Command::InstallDeployment {
+                events: vec![def("a")],
+            },
+            u64::MAX,
+        ));
+        let limit = single + 100;
+        assert!(oversized_install_record(&both[..1], limit, 0).is_none());
+        assert!(oversized_install_record(&both, limit, 0).is_some());
     }
 
     /// #2284 (round 6): an indivisible deployment record whose install

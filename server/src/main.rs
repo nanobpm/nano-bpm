@@ -3123,6 +3123,21 @@ mod cluster_variable_tests {
     }
 
     #[test]
+    fn legacy_deploy_source_is_the_partition_that_journaled_the_copy() {
+        // #2284 round 8: six partitions on three nodes (round-robin owners).
+        // Node 0 journals deployments under partition 0; nodes 1 and 2 under
+        // their lowest owned partition (1, 2), holding 4 / 5 only in memory —
+        // so the legacy cutover of 4 / 5 must restore from 1 / 2, never skip.
+        let topo = |node: u64| -> Vec<u64> { (0..6u64).filter(|p| p % 3 == node).collect() };
+        assert_eq!(super::legacy_deploy_source_partition(&topo(0)), Some(0));
+        assert_eq!(super::legacy_deploy_source_partition(&topo(1)), Some(1));
+        assert_eq!(super::legacy_deploy_source_partition(&topo(2)), Some(2));
+        // Order-independent, and a node owning nothing has no source.
+        assert_eq!(super::legacy_deploy_source_partition(&[4, 1]), Some(1));
+        assert_eq!(super::legacy_deploy_source_partition(&[]), None);
+    }
+
+    #[test]
     fn log_deployed_partitions_is_every_partition_exactly_when_deploys_go_through_raft() {
         // #2241, #2284: recovery/rebuild seeding exclusion derives from the
         // same decision as the deploy path, for every input: under Raft every
@@ -22739,7 +22754,7 @@ impl ServerImpl {
                         transport.clone(),
                         dir.clone(),
                         evict_terminal,
-                        server.engine.local_for_partition(0).cloned(),
+                        server.legacy_deploy_source(),
                     )
                     .await
                 } else {
@@ -22873,7 +22888,7 @@ impl ServerImpl {
                                     transport.clone(),
                                     dir,
                                     false,
-                                    server.engine.local_for_partition(0).cloned(),
+                                    server.legacy_deploy_source(),
                                 )
                                 .await
                             }
@@ -26346,6 +26361,15 @@ impl ServerImpl {
                 server.reconcile_deployment_logs().await;
             }
         });
+    }
+
+    /// This node's legacy deployment-copy journal, as `(partition, handle)`
+    /// (#2284 round 8): see [`legacy_deploy_source_partition`]. Both legacy
+    /// cutover call sites restore unjournaled sibling copies from it, so a
+    /// node that does not own partition 0 still restores them.
+    fn legacy_deploy_source(&self) -> Option<(u64, DeepthiHandle)> {
+        let p = legacy_deploy_source_partition(&self.engine.topology().local_partitions())?;
+        self.engine.local_for_partition(p).cloned().map(|h| (p, h))
     }
 
     /// [`log_deployed_partitions`] for this node's live topology and Raft
@@ -37492,6 +37516,16 @@ fn sync_marker_parent_dir(parent: Option<&Path>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The local partition whose durable journal holds this node's legacy
+/// (pre-#2284) deployment copy (#2284 round 8): partition 0 when the node owns
+/// it (the deploy partition journals every deployment), else the node's
+/// lowest owned partition — the one `install_into_owned_partitions_durably`
+/// journaled the broadcast copy under, while every other owned sibling held it
+/// only in memory. `None` when the node owns no partition.
+fn legacy_deploy_source_partition(local_partitions: &[u64]) -> Option<u64> {
+    local_partitions.iter().copied().min()
+}
+
 /// Whether partition 0's member must be resynced from the owner at boot
 /// rather than resume its local state (#2241) — the pure upgrade-repair
 /// decision. Before #2229 a deployment was applied outside partition 0's Raft
@@ -37545,7 +37579,7 @@ async fn host_legacy_partition_owner(
     transport: Arc<dyn crate::raft_net::RaftTransport>,
     dir: PathBuf,
     evict_terminal: bool,
-    deploy_source: Option<DeepthiHandle>,
+    deploy_source: Option<(u64, DeepthiHandle)>,
 ) -> anyhow::Result<crate::raft::RaftPartition> {
     let seed_target = engine.clone();
     let part = crate::raft::RaftPartition::bootstrap_member_held(
@@ -37558,13 +37592,15 @@ async fn host_legacy_partition_owner(
     )
     .await?;
     // A legacy SIBLING's definitions reached it out of the log (#2284 round
-    // 6): durably they live only in partition 0's journal, and this boot no
-    // longer installs them out of the log. Restore them from partition 0's
-    // locally hosted state BEFORE the cutover snapshot, so the snapshot (what
+    // 6): durably they live only in the node's deployment-copy journal —
+    // partition 0's on its owner, else the node's FIRST owned partition's
+    // (round 8, see [`legacy_deploy_source_partition`]) — and this boot no
+    // longer installs them out of the log. Restore them from that locally
+    // recovered state BEFORE the cutover snapshot, so the snapshot (what
     // every replica resyncs from) never holds retained instances without the
     // definitions they resolve. Version-guarded: never regresses newer state.
-    if partition != 0
-        && let Some(source) = deploy_source
+    if let Some((source_partition, source)) = deploy_source
+        && source_partition != partition
     {
         let events = source
             .with(|journal| deployment_replication_events(journal))
