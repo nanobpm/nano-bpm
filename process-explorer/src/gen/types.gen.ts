@@ -1426,6 +1426,11 @@ export type TriggerInfo = {
     action?: {
         [key: string]: unknown;
     } | null;
+    /**
+     * Project-relative path of the owner-only, git-ignored file that holds the secret generated for this webhook trigger (manifest `auth: "local"`, issue #2299), keyed by trigger id. Producers present the secret as an `X-Webhook-Token` header or `Authorization: Bearer` token on the hooks ingress. The secret itself is never returned by the API. Null for triggers without a generated secret.
+     *
+     */
+    webhookSecretFile?: string | null;
 };
 
 export type SourceKindInfo = {

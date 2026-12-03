@@ -3788,6 +3788,17 @@ impl Engine {
                 }
             }
 
+            Command::InstallDeployment { events } => {
+                // Every carried deployment record, unconditionally (#2284): the
+                // emitted events depend on the command alone, so every replica
+                // journals the same records whatever it already holds.
+                for event in events {
+                    if event.is_deployment() {
+                        self.emit(&mut log, event);
+                    }
+                }
+            }
+
             Command::SuspendInstance { instance_key } => {
                 // Camunda parity: only an `Active` instance can be suspended.
                 // Suspending an already-suspended instance is an idempotent

@@ -180,6 +180,7 @@ impl Engine {
             | Command::SettleMessageCorrelationReceipt { .. }
             | Command::SuspendInstance { .. }
             | Command::SetProcessDefinitionSuspension { .. }
+            | Command::InstallDeployment { .. }
             | Command::DispatchStartInstance { .. }
             | Command::ReleaseMessageStartLock { .. }
             | Command::CreateAgentInstance { .. }

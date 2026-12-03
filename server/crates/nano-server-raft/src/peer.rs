@@ -450,6 +450,16 @@ impl PeerLink {
                 value,
             );
         }
+        // A peer exposed beyond loopback admits only the shared bearer token
+        // or the cluster secret (issue #2299); present the token when set.
+        if let Some(authz) = nano_server_net::remote_auth::outbound_authorization() {
+            let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&authz)
+                .map_err(|_| PeerError::Connect("invalid NANOBPM_API_TOKEN value".to_string()))?;
+            request.headers_mut().insert(
+                tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
+                value,
+            );
+        }
         // Join handshake (#1661): advertise our replicated-command features,
         // our release version (#1702), and (when known) our partition count,
         // so the peer can refuse a mismatch.
@@ -1112,6 +1122,26 @@ impl PeerLink {
             corr,
             events,
             operation_reference,
+        })
+        .await
+    }
+
+    /// Asks this peer, the leader of `partition`, to propose `events` into
+    /// that partition's OWN Raft log as a `Command::InstallDeployment`
+    /// (#2284). Answers 200 once the install is committed and applied there.
+    /// Sent as the distinct, versioned `InstallDeploymentIntoPartition` frame,
+    /// which a peer predating #2284 rejects rather than acknowledging as a
+    /// legacy broadcast.
+    pub async fn install_deployment_into_partition(
+        &self,
+        events: Vec<nanobpmn_engine_core::Event>,
+        partition: u64,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::InstallDeploymentIntoPartition {
+            corr,
+            version: nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION,
+            partition,
+            events,
         })
         .await
     }

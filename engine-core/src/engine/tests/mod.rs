@@ -29,6 +29,7 @@ mod expression_failures;
 mod feel_fallbacks;
 mod gateway_subscriptions;
 mod incidents;
+mod install_deployment_command;
 mod intermediate_catch_classification;
 mod job_attribution;
 mod job_settlement;

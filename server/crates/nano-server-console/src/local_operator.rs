@@ -1,0 +1,553 @@
+//! The console's local-operator boundary (issue #2299).
+//!
+//! The console authoring API can run code, read and write the operator's
+//! files and open a shell, so by default it serves the **local operator only**.
+//! The rule is enforced **once, as a router layer** ([`local_operator_guard`])
+//! over every `/console/api/**` route instead of per handler, so a new route is
+//! covered without anybody remembering to list it. The one exception is the
+//! webhook ingress (`/console/api/projects/{name}/hooks/{triggerId}`), which
+//! exists for external producers and carries its own shared-secret check, and
+//! an app's own webhook ingress through the app-view proxy
+//! (`/console/app-view/{name}/…/api/hooks/{id}`), which the app authenticates.
+//!
+//! The app-view reverse proxy (`/console/app-view/**`) sits behind the same
+//! layer: a proxied route is authorized exactly like the API it fronts.
+//!
+//! "Local" is [`crate::request_is_loopback`]: a loopback peer, a loopback
+//! `Host`, a loopback `Origin` when one is sent, and no [`PROXIED_HEADER`]
+//! marker (a request our own proxies forwarded is never local). Forwarding
+//! headers (`X-Forwarded-*`, `Forwarded`, `X-Real-IP`) are never trusted by
+//! default: a request carrying one is a proxied remote caller unless its peer
+//! is listed in [`crate::TRUSTED_PROXIES_ENV`].
+//!
+//! This module also owns the self-target check the proxies share: neither
+//! `gateway_proxy` nor the app-view proxy may forward to this server itself.
+
+use std::net::IpAddr;
+use std::sync::{Mutex, OnceLock};
+
+use axum::extract::ConnectInfo;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+
+/// Header our proxies stamp on every forwarded request. A request carrying it
+/// is never treated as local, so a proxy can't be used to launder a remote
+/// caller into a loopback-only handler.
+pub const PROXIED_HEADER: &str = "x-nanobpm-proxied";
+
+/// Path prefixes served to the local operator only: the console API and the
+/// app-view reverse proxy (and its icon route), which forward into the
+/// operator's running apps (issue #2299 review: proxied routes are authorized
+/// exactly like the API).
+pub const LOCAL_OPERATOR_PREFIXES: [&str; 3] = [
+    "/console/api",
+    "/console/app-view",
+    "/console/app-view-icon",
+];
+
+/// True when `path` must come from the local operator: everything under a
+/// [`LOCAL_OPERATOR_PREFIXES`] entry except the external webhook ingresses
+/// (the console's own and an app's, see [`is_app_view_webhook_ingress`]).
+pub fn requires_local_operator(path: &str) -> bool {
+    let under = LOCAL_OPERATOR_PREFIXES.iter().any(|prefix| {
+        path.strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    });
+    under && !is_webhook_ingress(path) && !is_app_view_webhook_ingress(path)
+}
+
+/// True for the external webhook ingresses (the console's and an app's): they
+/// authenticate producers with their own per-trigger secret, so the gateway's
+/// remote-peer bearer layer (`nano_server_net::remote_auth`) exempts them.
+pub fn is_webhook_ingress_path(path: &str) -> bool {
+    is_webhook_ingress(path) || is_app_view_webhook_ingress(path)
+}
+
+/// An app's own webhook ingress reached through the app-view proxy:
+/// `/console/app-view/{name}/…/api/hooks/{hookId}…` — any path under an app
+/// whose segments contain `api`, `hooks`, then a non-empty hook id. External
+/// producers (e.g. remote workers calling an app's token-authenticated
+/// `app/api/hooks/abandon`) must reach these, so they stay open exactly like
+/// the console's webhook ingress; the app authenticates them itself, and the
+/// forwarded request carries [`PROXIED_HEADER`] so the app never sees it as
+/// local.
+fn is_app_view_webhook_ingress(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/console/app-view/") else {
+        return false;
+    };
+    let segs: Vec<&str> = rest.split('/').collect();
+    if segs.first().is_none_or(|name| name.is_empty()) {
+        return false;
+    }
+    // Reject dot segments (raw or percent-encoded) and backslashes so a
+    // hook-shaped prefix can't be normalized away upstream into a non-hook
+    // app route.
+    if segs
+        .iter()
+        .any(|s| *s == ".." || *s == "." || s.contains('%') || s.contains('\\'))
+    {
+        return false;
+    }
+    segs.windows(3)
+        .skip(1)
+        .any(|w| w[0] == "api" && w[1] == "hooks" && !w[2].is_empty())
+}
+
+/// `/console/api/projects/{name}/hooks/{triggerId}` — exactly that shape.
+fn is_webhook_ingress(path: &str) -> bool {
+    let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    segs.len() == 6
+        && segs[0] == "console"
+        && segs[1] == "api"
+        && segs[2] == "projects"
+        && !segs[3].is_empty()
+        && segs[4] == "hooks"
+        && !segs[5].is_empty()
+}
+
+/// The `403` detail: names every escape hatch, including
+/// [`crate::TRUSTED_PROXIES_ENV`] for a same-host reverse proxy.
+pub const FORBIDDEN_DETAIL: &str = "Open the console on this machine \
+     (http://localhost:<port>/console), or set NANOBPM_CONSOLE_REMOTE=on to allow remote \
+     peers. Behind a same-host reverse proxy (tailscale serve, nginx) that adds \
+     X-Forwarded-*/Forwarded headers, list the proxy's address in NANOBPM_TRUSTED_PROXIES \
+     (e.g. 127.0.0.1,::1).";
+
+/// Router layer: refuses a [`requires_local_operator`] request that is not
+/// [`crate::request_is_loopback`] with `403`. Fails closed when the peer
+/// address is unknown (no `ConnectInfo`).
+pub async fn local_operator_guard(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    if requires_local_operator(req.uri().path()) {
+        let local = req
+            .extensions()
+            .get::<ConnectInfo<nano_server_net::PeerAddr>>()
+            .is_some_and(|ConnectInfo(peer)| crate::request_is_loopback(peer, req.headers()));
+        if !local {
+            return (
+                StatusCode::FORBIDDEN,
+                axum::Json(serde_json::json!({
+                    "error": "the console API is available to the local operator only",
+                    "detail": FORBIDDEN_DETAIL,
+                })),
+            )
+                .into_response();
+        }
+    }
+    next.run(req).await
+}
+
+/// Applies the console access policy to a router serving `/console/api/**`:
+/// the [`local_operator_guard`] layer unless `NANOBPM_CONSOLE_REMOTE` opts in
+/// to remote peers. The **single** place every console-serving entry point
+/// (the gateway in `main.rs`, the standalone console) installs the boundary,
+/// so the two cannot drift (issue #2299). The router must be served with
+/// `ConnectInfo<PeerAddr>`, else the guard fails closed.
+pub fn apply_console_access_policy<S>(router: axum::Router<S>) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    let remote = nano_server_runtime::net_exposure::resolve_console_remote(
+        std::env::var(nano_server_runtime::net_exposure::CONSOLE_REMOTE_ENV)
+            .ok()
+            .as_deref(),
+    );
+    with_console_access_policy(router, remote)
+}
+
+/// [`apply_console_access_policy`] with the opt-in passed explicitly (the
+/// testable core).
+pub fn with_console_access_policy<S>(router: axum::Router<S>, remote: bool) -> axum::Router<S>
+where
+    S: Clone + Send + Sync + 'static,
+{
+    if remote {
+        tracing::warn!("NANOBPM_CONSOLE_REMOTE=on: the console API accepts remote peers");
+        router
+    } else {
+        router.layer(axum::middleware::from_fn(local_operator_guard))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Self-target detection for the proxies
+// ---------------------------------------------------------------------------
+
+fn self_ports() -> &'static Mutex<Vec<u16>> {
+    static PORTS: OnceLock<Mutex<Vec<u16>>> = OnceLock::new();
+    PORTS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Records a port this process serves on (the gateway port, a dedicated
+/// cluster listener). Called once per listener after it binds.
+pub fn register_self_port(port: u16) {
+    let mut ports = self_ports().lock().unwrap_or_else(|e| e.into_inner());
+    if !ports.contains(&port) {
+        ports.push(port);
+    }
+}
+
+/// Ports this process serves on.
+pub fn registered_self_ports() -> Vec<u16> {
+    self_ports()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// True when `ip` is an address of this host: loopback, unspecified, or one we
+/// can bind (binding a UDP socket succeeds only for local interface addresses).
+pub fn is_local_ip(ip: IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    if let IpAddr::V6(v6) = ip
+        && let Some(v4) = v6.to_ipv4_mapped()
+    {
+        return is_local_ip(IpAddr::V4(v4));
+    }
+    std::net::UdpSocket::bind((ip, 0)).is_ok()
+}
+
+/// Pure kernel of the self-target check: `port` is one of ours and the target
+/// host resolved to at least one local address.
+pub fn targets_self(resolved: &[IpAddr], port: u16, own_ports: &[u16]) -> bool {
+    own_ports.contains(&port) && resolved.iter().any(|ip| is_local_ip(*ip))
+}
+
+/// Resolves `host` and reports whether `host:port` is this server. A host that
+/// does not resolve is not a self-target (the upstream call fails anyway).
+pub async fn host_port_is_self(host: &str, port: u16) -> bool {
+    let own = registered_self_ports();
+    if !own.contains(&port) {
+        return false;
+    }
+    match resolve_host(host, port).await {
+        Some(resolved) => targets_self(&resolved, port, &own),
+        None => false,
+    }
+}
+
+/// Resolves `host` (an IP literal, bracketed or not, or a DNS name) once.
+/// `None` when it does not resolve. The gateway proxy validates exactly these
+/// addresses and pins them into its HTTP client, so a second, independent DNS
+/// answer (DNS rebinding) can never redirect the connection (issue #2299).
+pub async fn resolve_host(host: &str, port: u16) -> Option<Vec<IpAddr>> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<IpAddr>() {
+        Ok(ip) => Some(vec![ip]),
+        Err(_) => match tokio::net::lookup_host((bare, port)).await {
+            Ok(addrs) => {
+                let v: Vec<IpAddr> = addrs.map(|a| a.ip()).collect();
+                (!v.is_empty()).then_some(v)
+            }
+            Err(_) => None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::net::SocketAddr;
+
+    use axum::Router;
+    use axum::body::Body;
+    use axum::http::{Method, Request, header};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    /// Every `/console/api` route literal in a Rust source (the hand-wired
+    /// routes in this crate's `router()` and the ones `main.rs` adds).
+    fn route_literals(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for piece in src.split('"').skip(1).step_by(2) {
+            if LOCAL_OPERATOR_PREFIXES.iter().any(|p| piece.starts_with(p))
+                && !piece.contains(char::is_whitespace)
+                && !piece.contains('\\')
+            {
+                out.push(piece.to_string());
+            }
+        }
+        out
+    }
+
+    /// Every path in the console OpenAPI spec, mounted under `/console/api`.
+    fn spec_paths() -> Vec<String> {
+        let spec = include_str!("../../../../spec-console/console-api.yaml");
+        let mut in_paths = false;
+        let mut out = Vec::new();
+        for line in spec.lines() {
+            if line == "paths:" {
+                in_paths = true;
+                continue;
+            }
+            if in_paths {
+                if !line.starts_with(' ') && !line.is_empty() {
+                    break;
+                }
+                if let Some(p) = line.strip_prefix("  /")
+                    && let Some(p) = p.strip_suffix(':')
+                {
+                    out.push(format!("/console/api/{p}"));
+                }
+            }
+        }
+        out
+    }
+
+    /// Fill `{param}` / `{*rest}` placeholders with concrete segments.
+    fn concrete(path: &str) -> String {
+        path.split('/')
+            .map(|s| {
+                if s.starts_with("{*") {
+                    "a/b".to_string()
+                } else if s.starts_with('{') {
+                    "x1".to_string()
+                } else {
+                    s.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/")
+    }
+
+    fn all_console_routes() -> BTreeSet<String> {
+        let mut set = BTreeSet::new();
+        set.extend(route_literals(include_str!("lib.rs")));
+        set.extend(route_literals(include_str!("../../../src/main.rs")));
+        set.extend(spec_paths());
+        set
+    }
+
+    async fn status(path: &str, method: Method, peer: &str, origin: Option<&str>) -> StatusCode {
+        // Through the same policy function the production entry points call.
+        let app =
+            with_console_access_policy(Router::new().fallback(|| async { StatusCode::OK }), false);
+        let mut req = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(header::HOST, "localhost:8080");
+        if let Some(o) = origin {
+            req = req.header(header::ORIGIN, o);
+        }
+        let mut req = req.body(Body::empty()).unwrap();
+        let addr: SocketAddr = format!("{peer}:40000").parse().unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(nano_server_net::PeerAddr(addr)));
+        app.oneshot(req).await.unwrap().status()
+    }
+
+    /// The guard of the defect class: every console route — whether spec-driven,
+    /// hand-wired here or added in `main.rs` — refuses a non-loopback peer and a
+    /// foreign `Origin`, and serves the local operator. Routes are derived from
+    /// the sources, so a new one cannot be forgotten.
+    #[tokio::test]
+    async fn every_console_route_is_local_operator_only() {
+        let routes = all_console_routes();
+        assert!(
+            routes.len() > 50,
+            "route enumeration found only {} routes — the scanner is broken",
+            routes.len()
+        );
+        for must in [
+            "/console/api/fs/browse",
+            "/console/api/projects/{name}/pty",
+            "/console/api/gateway-proxy/{*path}",
+            "/console/api/consumers",
+            "/console/app-view/{name}",
+            "/console/app-view/{name}/",
+            "/console/app-view/{name}/{*rest}",
+            "/console/app-view-icon/{name}",
+        ] {
+            assert!(routes.contains(must), "enumeration missed {must}");
+        }
+        for route in &routes {
+            let path = concrete(route);
+            if is_webhook_ingress(&path) {
+                continue;
+            }
+            for method in [Method::GET, Method::POST, Method::PUT, Method::DELETE] {
+                assert_eq!(
+                    status(&path, method.clone(), "127.0.0.1", None).await,
+                    StatusCode::OK,
+                    "{method} {path}: local operator must pass"
+                );
+                assert_eq!(
+                    status(&path, method.clone(), "10.1.2.3", None).await,
+                    StatusCode::FORBIDDEN,
+                    "{method} {path}: remote peer must be refused"
+                );
+                assert_eq!(
+                    status(
+                        &path,
+                        method.clone(),
+                        "127.0.0.1",
+                        Some("https://evil.example")
+                    )
+                    .await,
+                    StatusCode::FORBIDDEN,
+                    "{method} {path}: foreign Origin must be refused"
+                );
+            }
+        }
+    }
+
+    /// Wiring guard: every entry point that serves the console API installs
+    /// the boundary through [`apply_console_access_policy`], and serves with
+    /// `ConnectInfo<PeerAddr>` so the guard can see the peer. A refactor that
+    /// drops either turns this red instead of silently exposing the API.
+    #[test]
+    fn every_console_entry_point_installs_the_policy() {
+        for (name, src) in [
+            ("main.rs", include_str!("../../../src/main.rs")),
+            ("standalone.rs", include_str!("standalone.rs")),
+        ] {
+            let code: String = src
+                .lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                code.contains("local_operator::apply_console_access_policy("),
+                "{name} serves the console without apply_console_access_policy"
+            );
+            assert!(
+                code.contains("into_make_service_with_connect_info::<"),
+                "{name} serves without ConnectInfo, so the guard fails closed"
+            );
+            assert!(
+                !code.contains("from_fn(local_operator_guard")
+                    && !code.contains("local_operator::local_operator_guard"),
+                "{name} wires the guard by hand instead of through the policy fn"
+            );
+        }
+    }
+
+    /// The standalone console's real router, behind the real policy, refuses
+    /// a remote peer on its cluster APIs and serves the local operator.
+    #[tokio::test]
+    async fn standalone_console_api_is_local_operator_only() {
+        for (peer, want) in [
+            ("10.1.2.3", StatusCode::FORBIDDEN),
+            ("127.0.0.1", StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let app = with_console_access_policy(
+                crate::standalone::router(std::sync::Arc::new(
+                    crate::standalone::RemoteCluster::new(Vec::new()),
+                )),
+                false,
+            );
+            let mut req = Request::builder()
+                .uri("/console/api/projects")
+                .header(header::HOST, "localhost:8080")
+                .body(Body::empty())
+                .unwrap();
+            let addr: SocketAddr = format!("{peer}:40000").parse().unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(nano_server_net::PeerAddr(addr)));
+            assert_eq!(app.oneshot(req).await.unwrap().status(), want, "{peer}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxied_marker_is_never_local() {
+        let app = Router::new()
+            .fallback(|| async { StatusCode::OK })
+            .layer(axum::middleware::from_fn(local_operator_guard));
+        let mut req = Request::builder()
+            .uri("/console/api/projects")
+            .header(header::HOST, "localhost:8080")
+            .header(PROXIED_HEADER, "1")
+            .body(Body::empty())
+            .unwrap();
+        req.extensions_mut()
+            .insert(ConnectInfo(nano_server_net::PeerAddr(
+                "127.0.0.1:40000".parse().unwrap(),
+            )));
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_peer_fails_closed() {
+        let app = Router::new()
+            .fallback(|| async { StatusCode::OK })
+            .layer(axum::middleware::from_fn(local_operator_guard));
+        let req = Request::builder()
+            .uri("/console/api/topology")
+            .header(header::HOST, "localhost:8080")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn webhook_ingress_and_non_api_paths_are_open() {
+        assert!(!requires_local_operator(
+            "/console/api/projects/acme/hooks/t1"
+        ));
+        assert!(requires_local_operator("/console/api/projects/acme/hooks"));
+        assert!(requires_local_operator(
+            "/console/api/projects/acme/hooks/t1/extra"
+        ));
+        assert!(!requires_local_operator("/console"));
+        assert!(!requires_local_operator("/console/assets/app.js"));
+        assert!(!requires_local_operator("/console/apix"));
+        assert!(requires_local_operator("/console/api"));
+        assert!(!requires_local_operator("/v2/topology"));
+    }
+
+    #[test]
+    fn app_view_webhook_ingress_is_open_but_other_app_view_routes_are_local() {
+        assert!(!requires_local_operator(
+            "/console/app-view/Workforce/app/api/hooks/abandon"
+        ));
+        assert!(!requires_local_operator(
+            "/console/app-view/acme/api/hooks/h1"
+        ));
+        assert!(requires_local_operator("/console/app-view/acme/api/hooks"));
+        assert!(requires_local_operator("/console/app-view/acme/api/hooks/"));
+        assert!(requires_local_operator(
+            "/console/app-view/acme/app/api/state"
+        ));
+        assert!(requires_local_operator("/console/app-view/acme/"));
+        assert!(requires_local_operator("/console/app-view/acme"));
+        assert!(requires_local_operator(
+            "/console/app-view/acme/api/hooks/x/../../admin"
+        ));
+        assert!(requires_local_operator("/console/app-view//api/hooks/h1"));
+        assert!(requires_local_operator(
+            "/console/app-view/acme/api/hooks/x/%2e%2e/%2e%2e/admin"
+        ));
+        assert!(requires_local_operator(
+            "/console/app-view/acme/api/hooks/x\\..\\..\\admin"
+        ));
+        assert!(requires_local_operator("/console/app-view-icon/acme"));
+    }
+
+    #[test]
+    fn forbidden_detail_names_both_escape_hatches() {
+        assert!(FORBIDDEN_DETAIL.contains(crate::TRUSTED_PROXIES_ENV));
+        assert!(FORBIDDEN_DETAIL.contains(nano_server_runtime::net_exposure::CONSOLE_REMOTE_ENV));
+    }
+
+    #[test]
+    fn self_target_kernel() {
+        let lo: IpAddr = "127.0.0.1".parse().unwrap();
+        let remote: IpAddr = "203.0.113.9".parse().unwrap();
+        assert!(targets_self(&[lo], 8080, &[8080]));
+        assert!(targets_self(&["::1".parse().unwrap()], 8080, &[8080]));
+        assert!(targets_self(&["0.0.0.0".parse().unwrap()], 8080, &[8080]));
+        assert!(!targets_self(&[lo], 8081, &[8080]));
+        assert!(!targets_self(&[remote], 8080, &[8080]));
+    }
+}

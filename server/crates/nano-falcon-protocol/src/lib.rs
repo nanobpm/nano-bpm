@@ -390,6 +390,55 @@ mod lease_contract_tests {
         assert_eq!(*operation_reference, Some(9));
     }
 
+    /// #2284: the partition-log install is a distinct frame type, so a peer
+    /// predating it (whose `ClientFrame` has only the legacy
+    /// `installDeployment` broadcast) cannot decode it as a broadcast it would
+    /// acknowledge without proposing anything into the partition's log. Its
+    /// `version` round-trips, and the legacy frame never decodes as it.
+    #[test]
+    fn partition_log_install_is_a_distinct_frame_old_peers_cannot_mistake() {
+        /// The pre-#2284 shape of the legacy broadcast frame.
+        #[derive(Debug, Deserialize)]
+        #[serde(tag = "type", rename_all = "camelCase")]
+        #[allow(dead_code, reason = "decode-only mirror of the legacy frame")]
+        enum LegacyFrame {
+            #[serde(rename_all = "camelCase")]
+            InstallDeployment {
+                corr: u64,
+                events: Vec<Event>,
+                #[serde(default)]
+                operation_reference: Option<i64>,
+            },
+        }
+        let frame = ClientFrame::InstallDeploymentIntoPartition {
+            corr: 7,
+            version: INSTALL_INTO_PARTITION_VERSION,
+            partition: 2,
+            events: Vec::new(),
+        };
+        let wire = serde_json::to_value(&frame).unwrap();
+        assert_eq!(wire["type"], "installDeploymentIntoPartition");
+        assert_eq!(wire["version"], INSTALL_INTO_PARTITION_VERSION);
+        assert!(
+            serde_json::from_value::<LegacyFrame>(wire.clone()).is_err(),
+            "a pre-#2284 peer must reject the partition-log install, never ack it"
+        );
+        assert!(!frame.is_public());
+        let ClientFrame::InstallDeploymentIntoPartition {
+            version, partition, ..
+        } = serde_json::from_value::<ClientFrame>(wire).unwrap()
+        else {
+            panic!("decodes as a partition-log install");
+        };
+        assert_eq!((version, partition), (INSTALL_INTO_PARTITION_VERSION, 2));
+        // The legacy broadcast never decodes as a partition-log install.
+        let legacy = serde_json::json!({"type": "installDeployment", "corr": 1, "events": []});
+        assert!(matches!(
+            serde_json::from_value::<ClientFrame>(legacy).unwrap(),
+            ClientFrame::InstallDeployment { .. }
+        ));
+    }
+
     #[test]
     fn atomic_job_updates_preserve_empty_changesets_and_lease() {
         let wire = serde_json::json!({
@@ -495,6 +544,10 @@ mod lease_contract_tests {
 fn is_false(b: &bool) -> bool {
     !*b
 }
+
+/// The [`ClientFrame::InstallDeploymentIntoPartition`] format this build
+/// speaks (#2284). A receiver refuses every other version.
+pub const INSTALL_INTO_PARTITION_VERSION: u32 = 1;
 
 /// Client → server frames.
 ///
@@ -668,6 +721,25 @@ pub enum ClientFrame {
         /// decodes as `None` (the legacy unreferenced behaviour).
         #[serde(default)]
         operation_reference: Option<i64>,
+    },
+    /// **Intra-cluster only.** Under Raft (#2284): asks the receiver, which
+    /// must lead `partition`, to propose `events` into that partition's OWN
+    /// Raft log as a `Command::InstallDeployment` and answer 200 once it is
+    /// committed and applied there. Never an out-of-log install.
+    ///
+    /// A DISTINCT frame type, not a field on [`ClientFrame::InstallDeployment`]:
+    /// a peer predating #2284 cannot decode the `installDeploymentIntoPartition`
+    /// tag, so it rejects the frame instead of mistaking it for a legacy
+    /// broadcast install it would acknowledge without proposing anything. The
+    /// `version` is the explicit upgrade boundary: a receiver answers 400 for
+    /// any version other than [`INSTALL_INTO_PARTITION_VERSION`] (fail closed),
+    /// never guessing its semantics. No capability gate or latch.
+    #[serde(rename_all = "camelCase")]
+    InstallDeploymentIntoPartition {
+        corr: u64,
+        version: u32,
+        partition: u64,
+        events: Vec<Event>,
     },
     /// **Intra-cluster only.** A gateway fans a published message out to this peer
     /// so it correlates the message against the subscriptions on *its* owned

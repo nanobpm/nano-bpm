@@ -12,6 +12,8 @@
 //!
 //! [`Connected`]: axum::extract::connect_info::Connected
 
+pub mod remote_auth;
+
 use std::net::SocketAddr;
 
 /// An [`axum::serve::Listener`] wrapper that disables Nagle (`TCP_NODELAY`) on

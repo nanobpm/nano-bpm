@@ -870,6 +870,12 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         process_definition_key: messaging_key,
         suspended: false,
     });
+    // #2284: a partition log re-delivers the deployment set (here the
+    // definition suspension records) as an idempotent, never-rejected install.
+    let late_install = g.engine.state().definition_suspension_seed();
+    g.push(Command::InstallDeployment {
+        events: late_install,
+    });
     let to_cancel = g.push(create(
         "messaging",
         vars(&[("orderId", Value::Str("o-2".into()))]),
