@@ -43,9 +43,9 @@ fail() { echo "::error::$*" >&2; exit 1; }
 # Names listed in our manifest (`*` binary markers dropped), plus SHA256SUMS.
 manifest() { awk '{ f = $2; sub(/^\*/, "", f); print $1, f }' "$1" | LC_ALL=C sort; }
 expected="$( { echo SHA256SUMS; manifest "$dir/SHA256SUMS" | awk '{ print $2 }'; } | LC_ALL=C sort -u)"
-local_files="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 -printf '%f\n' | LC_ALL=C sort)"
+local_files="$(cd "$dir" && find . -mindepth 1 -maxdepth 1 | sed 's|^\./||' | LC_ALL=C sort)"
 [ "$local_files" = "$expected" ] \
-  || fail "$dir must hold exactly SHA256SUMS and the files it lists; extra: $(comm -23 <(echo "$local_files") <(echo "$expected") | tr '\n' ' ')"
+  || fail "$dir must hold exactly SHA256SUMS and the files it lists; extra: $(LC_ALL=C comm -23 <(echo "$local_files") <(echo "$expected") | tr '\n' ' ')"
 
 # Local manifest checks run before ANY release change (no stray draft on failure).
 if ! gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
@@ -61,7 +61,7 @@ verify_remote() {
   release="$(gh release view "$tag" --repo "$repo" --json isDraft,assets)"
   published="$(jq -r '.assets[].name' <<<"$release" | LC_ALL=C sort)"
   local extra sum name state digest
-  extra="$(comm -23 <(echo "$published" | sed '/^$/d') <(echo "$expected"))"
+  extra="$(LC_ALL=C comm -23 <(echo "$published" | sed '/^$/d') <(echo "$expected"))"
   [ -z "$extra" ] \
     || fail "release $tag carries assets not listed in this build's SHA256SUMS: $(tr '\n' ' ' <<<"$extra"); delete the release to re-cut it"
   if grep -qx SHA256SUMS <<<"$published"; then
@@ -91,7 +91,7 @@ verify_remote() {
 verify_remote
 draft="$(jq -r '.isDraft' <<<"$release")"
 
-missing="$(comm -13 <(echo "$published" | sed '/^$/d') <(echo "$expected"))"
+missing="$(LC_ALL=C comm -13 <(echo "$published" | sed '/^$/d') <(echo "$expected"))"
 if [ -n "$missing" ] && [ "$draft" != true ]; then
   fail "release $tag is already public but lacks: $(tr '\n' ' ' <<<"$missing"); refusing to modify a published release (delete it to re-cut)"
 fi
