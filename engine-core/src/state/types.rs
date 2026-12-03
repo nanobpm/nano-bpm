@@ -3016,6 +3016,12 @@ pub struct State {
     /// older snapshots deserialize with none fenced.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deletion_fenced_resources: BTreeSet<Key>,
+    /// One-way latch (#2279): this partition has applied a
+    /// `ResourceDeletionFenceChanged` record. See
+    /// `Engine::resource_deletion_fence_ever_used`. `serde(default)` so older
+    /// snapshots deserialize unlatched.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub resource_deletion_fence_used: bool,
     /// The versions `ResourceDeleted` removed (#1954), kept so the deployment
     /// seed can still hand a freshly built replica every definition its
     /// partition's log may reference. Deployments reach partitions other than

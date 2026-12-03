@@ -5820,6 +5820,26 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
 /// before the remaining partitions are handed to the detached retry loop.
 const RESOURCE_DELETION_INLINE_ATTEMPTS: u32 = 5;
 
+/// One idempotent per-partition step of a resource deletion, proposed on
+/// every partition other than the deployment partition through its own log
+/// (#1954, #2279).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResourceDeletionCopy {
+    /// Install the cross-partition start fence (before deciding).
+    Fence,
+    /// Lift the fence (the deletion was rejected).
+    ReleaseFence,
+    /// Apply the committed deletion (which also completes the fence).
+    Delete(nanobpmn_engine_core::DeletedResourceKind),
+}
+
+impl ResourceDeletionCopy {
+    /// The `release` flag of `Command::FenceResourceDeletion`.
+    fn releases_fence(self) -> bool {
+        self == ResourceDeletionCopy::ReleaseFence
+    }
+}
+
 /// Pause between passes of the detached resource-deletion retry loop.
 const RESOURCE_DELETION_BACKGROUND_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -21434,12 +21454,20 @@ impl ServerImpl {
             return Ok(fail(drd_delete_history_rejection(resource_key)));
         }
         // Rolling-upgrade gate (ADR 0066): the `ResourceDeleted` event fans out
-        // to every node, so every peer must decode it (and the forward frame).
-        if !self
+        // to every node, so every peer must decode it (and the forward frame),
+        // and the cross-partition start fence (#2279) is proposed on every
+        // partition, so every peer must decode that too.
+        let all_support = self
             .peers
             .all_peers_support(nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION)
             .await
-        {
+            && self
+                .peers
+                .all_peers_support(
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
+                )
+                .await;
+        if !all_support {
             return Ok(fail((
                 503,
                 "resource deletion unavailable: a peer does not support it yet \
@@ -21447,14 +21475,15 @@ impl ServerImpl {
                     .to_string(),
             )));
         }
-        // The engine rejects a definition with live instances on the deploy
-        // partition; instances on every other partition are checked here,
-        // cluster-wide, before the definition is removed. The live set is
-        // the engine's own (`LIVE_FOR_DELETION`), so the two checks cannot
-        // drift. Known window: an instance created on another partition
-        // between this check and the `ResourceDeleted` fan-out survives with
-        // a deleted definition (the engine re-checks only the deploy
-        // partition).
+        // Fast-path preflight over the read model: a definition with live
+        // instances anywhere is rejected 409 before any partition is fenced.
+        // The live set is the engine's own (`LIVE_FOR_DELETION`), so the
+        // checks cannot drift. The read model is not synchronized with creates
+        // on other partitions, so this is NOT the guard: the authoritative
+        // check is the cross-partition start fence the owner installs on every
+        // other partition before deciding (#2279, see
+        // `Self::fence_resource_deletion`), plus the deciding command's own
+        // check on the deploy partition.
         let mut live = 0usize;
         for from in ProcessInstanceState::LIVE_FOR_DELETION {
             match self
@@ -21702,6 +21731,20 @@ impl ServerImpl {
                 .peers
                 .require_feature(nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION)
                 .await;
+            owner
+                .peers
+                .require_feature(
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
+                )
+                .await;
+            // Tombstone-first (#2279): fence every other partition before the
+            // deciding command. Each fence counts that partition's live
+            // instances at its own log position and then refuses new ones, so
+            // no instance can be created between the check and the deletion.
+            // A live instance anywhere rejects (409) with every fence lifted.
+            let fenced = owner
+                .fence_resource_deletion(resource_key, operation_reference)
+                .await?;
             let command = Command::DeleteResource {
                 resource_key,
                 distributed: None,
@@ -21714,7 +21757,11 @@ impl ServerImpl {
                     Ok((evs, _commit)) => evs.iter().cloned().collect(),
                     Err(e) => {
                         owner
-                            .redrive_resource_deletion(resource_key, operation_reference)
+                            .settle_rejected_resource_deletion(
+                                resource_key,
+                                fenced,
+                                operation_reference,
+                            )
                             .await;
                         return Err(e);
                     }
@@ -21734,7 +21781,11 @@ impl ServerImpl {
                     Ok(applied) => applied,
                     Err(e) => {
                         owner
-                            .redrive_resource_deletion(resource_key, operation_reference)
+                            .settle_rejected_resource_deletion(
+                                resource_key,
+                                fenced,
+                                operation_reference,
+                            )
                             .await;
                         return Err(e);
                     }
@@ -21764,13 +21815,91 @@ impl ServerImpl {
         }
     }
 
+    /// Installs the cross-partition start fence of a resource deletion
+    /// (#2279) on every partition other than the deployment partition,
+    /// through each partition's own replicated funnel, and returns the
+    /// partitions it fenced. Fail-fast: the first partition that rejects
+    /// (409 while instances of the definition are live there) or cannot be
+    /// reached aborts the deletion, and every fence already installed is
+    /// lifted again before the error is returned. Fences are idempotent, so
+    /// a retried deletion simply re-fences.
+    async fn fence_resource_deletion(
+        &self,
+        resource_key: Key,
+        operation_reference: Option<i64>,
+    ) -> Result<Vec<u64>, (u16, String)> {
+        let mut fenced: Vec<u64> = Vec::new();
+        for p in 1..self.engine.partition_count() as u64 {
+            // The failing partition is lifted too: a rejected fence committed
+            // nothing, but an unknown outcome (a timeout) may have fenced it.
+            fenced.push(p);
+            if let Err(e) = self
+                .apply_resource_deletion_copy_on(
+                    p,
+                    resource_key,
+                    ResourceDeletionCopy::Fence,
+                    operation_reference,
+                )
+                .await
+            {
+                self.release_resource_deletion_fence(resource_key, fenced, operation_reference)
+                    .await;
+                return Err(e);
+            }
+        }
+        Ok(fenced)
+    }
+
+    /// Settles the fences of a deletion whose deciding command failed
+    /// (#2279): when partition 0 already holds the tombstone (a retried
+    /// deletion), its re-driven copies complete the fences; otherwise the
+    /// deletion did not happen and every fence is lifted.
+    async fn settle_rejected_resource_deletion(
+        &self,
+        resource_key: Key,
+        fenced: Vec<u64>,
+        operation_reference: Option<i64>,
+    ) {
+        if !self
+            .redrive_resource_deletion(resource_key, operation_reference)
+            .await
+        {
+            self.release_resource_deletion_fence(resource_key, fenced, operation_reference)
+                .await;
+        }
+    }
+
+    /// Lifts the cross-partition start fence on `partitions` (#2279), with
+    /// the same inline-then-detached retry as the deletion copies, so a
+    /// rejected deletion never leaves a definition unstartable on a
+    /// partition that was briefly unreachable.
+    async fn release_resource_deletion_fence(
+        &self,
+        resource_key: Key,
+        partitions: Vec<u64>,
+        operation_reference: Option<i64>,
+    ) {
+        self.distribute_resource_deletion_copy(
+            partitions,
+            resource_key,
+            ResourceDeletionCopy::ReleaseFence,
+            operation_reference,
+        )
+        .await;
+    }
+
     /// Re-drives the per-partition copies of a deletion partition 0 has
     /// already committed (#1954): a retried `DELETE` of a tombstoned key is a
     /// 404 on partition 0, but it still converges every partition an earlier,
     /// interrupted fan-out missed. A no-op for a key partition 0 never deleted.
-    async fn redrive_resource_deletion(&self, resource_key: Key, operation_reference: Option<i64>) {
+    /// Returns whether partition 0 holds the tombstone (copies re-driven).
+    async fn redrive_resource_deletion(
+        &self,
+        resource_key: Key,
+        operation_reference: Option<i64>,
+    ) -> bool {
         let Some(handle) = self.engine_handle_for(0) else {
-            return;
+            return false;
         };
         let kind = handle
             .try_with(move |journal| {
@@ -21786,7 +21915,9 @@ impl ServerImpl {
         if let Some(kind) = kind {
             self.distribute_resource_deletion(resource_key, kind, operation_reference)
                 .await;
+            return true;
         }
+        false
     }
 
     /// Orders a committed deletion into every other partition (#1954 review):
@@ -21806,11 +21937,30 @@ impl ServerImpl {
         operation_reference: Option<i64>,
     ) {
         let pending: Vec<u64> = (1..self.engine.partition_count() as u64).collect();
+        self.distribute_resource_deletion_copy(
+            pending,
+            resource_key,
+            ResourceDeletionCopy::Delete(kind),
+            operation_reference,
+        )
+        .await;
+    }
+
+    /// Applies one idempotent per-partition copy (#1954, #2279) on every
+    /// partition in `pending`: inline attempts with backoff, then a detached
+    /// retry loop for the partitions still unreached.
+    async fn distribute_resource_deletion_copy(
+        &self,
+        pending: Vec<u64>,
+        resource_key: Key,
+        copy: ResourceDeletionCopy,
+        operation_reference: Option<i64>,
+    ) {
         let pending = self
             .distribute_resource_deletion_round(
                 pending,
                 resource_key,
-                kind,
+                copy,
                 operation_reference,
                 RESOURCE_DELETION_INLINE_ATTEMPTS,
             )
@@ -21827,7 +21977,7 @@ impl ServerImpl {
                     .distribute_resource_deletion_round(
                         pending,
                         resource_key,
-                        kind,
+                        copy,
                         operation_reference,
                         1,
                     )
@@ -21842,7 +21992,7 @@ impl ServerImpl {
         &self,
         mut pending: Vec<u64>,
         resource_key: Key,
-        kind: nanobpmn_engine_core::DeletedResourceKind,
+        copy: ResourceDeletionCopy,
         operation_reference: Option<i64>,
         attempts: u32,
     ) -> Vec<u64> {
@@ -21855,7 +22005,7 @@ impl ServerImpl {
             let mut unreached = Vec::new();
             for p in pending {
                 if let Err((status, detail)) = self
-                    .apply_resource_deletion_on(p, resource_key, kind, operation_reference)
+                    .apply_resource_deletion_copy_on(p, resource_key, copy, operation_reference)
                     .await
                 {
                     tracing::warn!(
@@ -21876,27 +22026,51 @@ impl ServerImpl {
         pending
     }
 
-    /// Applies the per-partition deletion copy on global partition `p`:
-    /// locally when this node leads (or, without Raft, owns) it, else
-    /// forwarded to its leader.
-    async fn apply_resource_deletion_on(
+    /// Applies one per-partition copy (the deletion, its fence, or the
+    /// fence's release) on global partition `p`: locally when this node leads
+    /// (or, without Raft, owns) it, else forwarded to its leader.
+    async fn apply_resource_deletion_copy_on(
         &self,
         p: u64,
         resource_key: Key,
-        kind: nanobpmn_engine_core::DeletedResourceKind,
+        copy: ResourceDeletionCopy,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
         let key = nanobpmn_engine_core::compose_key(p, 0);
         let Some(node) = self.route_by_leader(key) else {
-            return self
-                .apply_resource_deletion_local(p, resource_key, kind, operation_reference)
-                .await;
+            return match copy {
+                ResourceDeletionCopy::Delete(kind) => {
+                    self.apply_resource_deletion_local(p, resource_key, kind, operation_reference)
+                        .await
+                }
+                ResourceDeletionCopy::Fence | ResourceDeletionCopy::ReleaseFence => {
+                    self.apply_resource_deletion_fence_local(
+                        p,
+                        resource_key,
+                        copy.releases_fence(),
+                        operation_reference,
+                    )
+                    .await
+                }
+            };
         };
         let link = self.peer_link(node).await?;
-        match link
-            .apply_resource_deletion(p, resource_key, kind, operation_reference)
-            .await
-        {
+        let sent = match copy {
+            ResourceDeletionCopy::Delete(kind) => {
+                link.apply_resource_deletion(p, resource_key, kind, operation_reference)
+                    .await
+            }
+            ResourceDeletionCopy::Fence | ResourceDeletionCopy::ReleaseFence => {
+                link.apply_resource_deletion_fence(
+                    p,
+                    resource_key,
+                    copy.releases_fence(),
+                    operation_reference,
+                )
+                .await
+            }
+        };
+        match sent {
             Ok(r) if r.status == 200 => Ok(()),
             Ok(r) => Err((r.status, peer_detail(&r))),
             Err(e) => Err((503, e.to_string())),
@@ -21919,6 +22093,31 @@ impl ServerImpl {
             Command::DeleteResource {
                 resource_key,
                 distributed: Some(kind),
+            },
+            operation_reference,
+        )
+        .await
+        .map(|_| ())
+    }
+
+    /// Commits the cross-partition start fence of a resource deletion
+    /// (#2279), or its release, on local partition `p` through its
+    /// replicated funnel. Also the handler behind the intra-cluster
+    /// `ApplyResourceDeletionFence` frame. A fence on a partition with live
+    /// instances of the definition is rejected 409.
+    pub(crate) async fn apply_resource_deletion_fence_local(
+        &self,
+        p: u64,
+        resource_key: Key,
+        release: bool,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        self.apply_partition_command_ref(
+            key,
+            Command::FenceResourceDeletion {
+                resource_key,
+                release,
             },
             operation_reference,
         )
@@ -26086,6 +26285,7 @@ impl ServerImpl {
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
             FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
+            FEATURE_RESOURCE_DELETION_FENCE as RDF,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
@@ -26094,7 +26294,7 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 7] = [LC, CV, MB, MCA, EGR, MCA2, RD];
+        const FEATURES: [&str; 8] = [LC, CV, MB, MCA, EGR, MCA2, RD, RDF];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
@@ -26123,6 +26323,7 @@ impl ServerImpl {
                         engine.event_gateway_runtime_latched(),
                         engine.message_correlation_ack_v2_required(),
                         engine.resource_deletion_ever_used(),
+                        engine.resource_deletion_fence_ever_used(),
                     ]
                 }),
             )
@@ -74875,6 +75076,96 @@ mod resource_deletion_tests {
             )
             .await
             .expect("handler returns a response")
+    }
+
+    /// #2279: the cluster-wide live check must not depend on the read model,
+    /// which is not synchronized with creates on other partitions. An
+    /// instance committed on partition 1 is invisible to the read-model
+    /// preflight here (the owner path is called directly), yet the deletion
+    /// is still rejected 409, because the owner first fences partition 1
+    /// through its own log, and that fence counts partition 1's live
+    /// instances at its log position. The rejection lifts every fence, so
+    /// the definition stays startable everywhere; a later deletion of a
+    /// definition with no live instance completes and leaves no fence behind.
+    #[tokio::test]
+    async fn deletion_fence_rejects_live_instance_on_another_partition() {
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://n0".into()],
+            num_partitions: 4,
+            replication_factor: 1,
+        };
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        deploy(&server, model("fenced", true, "e")).await;
+        let def = definition_key(&server, "fenced", 1).await;
+        let create_on_p1 = || Command::CreateInstance {
+            process_id: String::new(),
+            variables: Default::default(),
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: Some(def),
+            version: None,
+        };
+        let p1 = nanobpmn_engine_core::compose_key(1, 0);
+        server
+            .apply_partition_command_ref(p1, create_on_p1(), None)
+            .await
+            .map(|_| ())
+            .expect("a live instance on partition 1");
+
+        let err = server
+            .delete_resource_local(def, None, false)
+            .await
+            .expect_err("a live instance on partition 1 rejects the deletion");
+        assert_eq!(err.0, 409, "{err:?}");
+        let fences = || async {
+            let mut fenced = Vec::new();
+            for p in 0..4u64 {
+                let handle = server.engine_handle_for(p).expect("single node hosts all");
+                if handle
+                    .with(move |j| j.engine().state().deletion_fenced_resources.contains(&def))
+                    .await
+                {
+                    fenced.push(p);
+                }
+            }
+            fenced
+        };
+        assert!(fences().await.is_empty(), "the rejection lifts every fence");
+        server
+            .apply_partition_command_ref(p1, create_on_p1(), None)
+            .await
+            .map(|_| ())
+            .expect("the definition stays startable on partition 1");
+
+        // A definition with no live instance deletes and leaves no fence.
+        deploy(&server, model("unfenced", false, "e")).await;
+        let other = definition_key(&server, "unfenced", 1).await;
+        server
+            .delete_resource_local(other, None, false)
+            .await
+            .expect("no live instance: the deletion commits");
+        for p in 0..4u64 {
+            let handle = server.engine_handle_for(p).expect("single node hosts all");
+            let (fenced, deleted) = handle
+                .with(move |j| {
+                    let s = j.engine().state();
+                    (
+                        s.deletion_fenced_resources.contains(&other),
+                        s.deleted_resources.contains_key(&other),
+                    )
+                })
+                .await;
+            assert!(
+                !fenced && deleted,
+                "partition {p}: fenced={fenced} deleted={deleted}"
+            );
+        }
     }
 
     /// #1954 review: the request's `operationReference` is stamped on the

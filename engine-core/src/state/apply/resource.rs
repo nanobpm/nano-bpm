@@ -259,6 +259,7 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
 /// Applies [`Event::ResourceDeletionFenceChanged`] (#2279): installs or lifts
 /// the cross-partition start fence of a resource deletion. Idempotent.
 pub(super) fn apply_resource_deletion_fence(state: &mut State, resource_key: Key, fenced: bool) {
+    state.resource_deletion_fence_used = true;
     if fenced {
         state.deletion_fenced_resources.insert(resource_key);
     } else {

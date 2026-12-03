@@ -966,7 +966,9 @@ fn fence_rejects_live_instances_and_refuses_creation_until_released() {
         })
         .unwrap();
 
+    assert!(!engine.resource_deletion_fence_ever_used());
     let events = fence(&mut engine, v1, false).unwrap();
+    assert!(engine.resource_deletion_fence_ever_used());
     assert!(events.iter().any(|e| matches!(
         e,
         Event::ResourceDeletionFenceChanged { resource_key, fenced: true, .. } if *resource_key == v1
@@ -987,11 +989,12 @@ fn fence_rejects_live_instances_and_refuses_creation_until_released() {
     }
 
     let events = fence(&mut engine, v1, true).unwrap();
-    assert!(events.iter().any(|e| matches!(
-        e,
-        Event::ResourceDeletionFenceChanged { fenced: false, .. }
-    )));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::ResourceDeletionFenceChanged { fenced: false, .. })));
     assert!(fence(&mut engine, v1, true).unwrap().is_empty());
+    // The latch is one-way: a lifted fence keeps it set.
+    assert!(engine.resource_deletion_fence_ever_used());
     create(&mut engine, Some(v1)).unwrap();
 }
 

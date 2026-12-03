@@ -4774,10 +4774,7 @@ impl Engine {
                             .state
                             .suspended_process_definitions
                             .contains(&target_key),
-                        target_fenced: self
-                            .state
-                            .deletion_fenced_resources
-                            .contains(&target_key),
+                        target_fenced: self.state.deletion_fenced_resources.contains(&target_key),
                     },
                 );
                 // A start held back by an in-flight deletion (#2279): reject

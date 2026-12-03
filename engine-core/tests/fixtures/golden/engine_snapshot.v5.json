@@ -6442,6 +6442,7 @@
       72,
       112
     ],
+    "resource_deletion_fence_used": false,
     "resource_versions": {},
     "resources": {},
     "settled_orphan_episodes": {

@@ -156,6 +156,14 @@ pub const FEATURE_DEFINITION_INSTANCE_LISTING: &str = "definition-instance-listi
 /// command never ships to a peer that does not.
 pub const FEATURE_RESOURCE_DELETION: &str = "resource-deletion-v1";
 
+/// The cross-partition start fence of resource deletion (#2279): this binary
+/// decodes and applies `Command::FenceResourceDeletion` /
+/// `Event::ResourceDeletionFenceChanged` and answers the intra-cluster
+/// `ApplyResourceDeletionFence` frame. A gateway deletes a resource only while
+/// every peer advertises this too, and an entry carrying the command never
+/// ships to a peer that does not.
+pub const FEATURE_RESOURCE_DELETION_FENCE: &str = "resource-deletion-fence-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -175,6 +183,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
     FEATURE_DEFINITION_INSTANCE_LISTING,
     FEATURE_RESOURCE_DELETION,
+    FEATURE_RESOURCE_DELETION_FENCE,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

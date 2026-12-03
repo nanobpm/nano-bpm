@@ -1542,6 +1542,28 @@ impl PeerLink {
         .await
     }
 
+    /// Installs or lifts the cross-partition start fence of a resource
+    /// deletion (#2279) on global `partition`, which the peer leads, through
+    /// that partition's Raft log. Idempotent on the receiver.
+    pub async fn apply_resource_deletion_fence(
+        &self,
+        partition: u64,
+        resource_key: u64,
+        release: bool,
+        operation_reference: Option<i64>,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(fast_forward_timeout(), |corr| {
+            ClientFrame::ApplyResourceDeletionFence {
+                corr,
+                partition,
+                resource_key,
+                release,
+                operation_reference,
+            }
+        })
+        .await
+    }
+
     /// Forwards a by-key variable merge to the peer that owns the scope.
     pub async fn set_variables(
         &self,
