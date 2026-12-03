@@ -2702,6 +2702,36 @@ pub enum Event {
 }
 
 impl Event {
+    /// A cheap estimate of this record's payload inside an install command:
+    /// the verbatim source a deployment record carries, else a small
+    /// constant. The single estimate behind
+    /// [`crate::Command::approx_bytes`] for `InstallDeployment` and
+    /// [`Event::install_record_frame_bytes`].
+    pub fn install_record_approx_bytes(&self) -> u64 {
+        match self {
+            Event::ProcessDeployed { process, .. } => process.xml.len() as u64,
+            Event::FormDeployed { schema, .. } => schema.len() as u64,
+            Event::GenericResourceDeployed { content, .. } => content.len() as u64,
+            _ => 64,
+        }
+    }
+
+    /// This record's footprint in the atomic journal frame a staged
+    /// install unit's `Commit` re-emits it into (#2387): the larger of its
+    /// serialized length (under `serde`) and
+    /// [`Event::install_record_approx_bytes`], plus the per-record journal
+    /// framing. Deterministic, so every replica tracks the same staged
+    /// total.
+    pub fn install_record_frame_bytes(&self) -> u64 {
+        #[cfg(feature = "serde")]
+        let exact = serde_json::to_vec(self).map_or(u64::MAX, |v| v.len() as u64);
+        #[cfg(not(feature = "serde"))]
+        let exact = 0u64;
+        exact
+            .max(self.install_record_approx_bytes())
+            .saturating_add(crate::engine::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES)
+    }
+
     /// Whether this event is one of the loss-lifecycle variants the #1608
     /// settlement backfill folds (`OrphanStampSuperseded`,
     /// `VariablesLostQuarantined`, `ProcessInstanceCompleted`,

@@ -1907,16 +1907,7 @@ impl Command {
             // their verbatim sources so the batcher's byte budget sees them.
             Command::InstallDeployment { events, .. } => events
                 .iter()
-                .map(|event| match event {
-                    crate::event::Event::ProcessDeployed { process, .. } => {
-                        process.xml.len() as u64
-                    }
-                    crate::event::Event::FormDeployed { schema, .. } => schema.len() as u64,
-                    crate::event::Event::GenericResourceDeployed { content, .. } => {
-                        content.len() as u64
-                    }
-                    _ => 64,
-                })
+                .map(crate::event::Event::install_record_approx_bytes)
                 .sum(),
             // Cluster-variable writes carry an arbitrary value and metadata map
             // (#1657 review): count them so the Raft batcher's byte budget sees

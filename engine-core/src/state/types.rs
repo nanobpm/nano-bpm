@@ -3028,6 +3028,17 @@ pub struct State {
         serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
     )]
     pub staged_deployment_install_seq: u64,
+    /// The staged records' total atomic-frame footprint (#2387, summed
+    /// [`crate::Event::install_record_frame_bytes`]; `0` when empty): a
+    /// staged batch that would push it past
+    /// [`crate::engine::install_stage::MAX_STAGED_INSTALL_BYTES`] is
+    /// refused, since the `Commit` re-emits the whole unit into one frame.
+    /// Omitted when `0`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
+    )]
+    pub staged_deployment_install_bytes: u64,
     /// Tombstones of deleted resources (#1954): resource key → the kind
     /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
     /// ignored, so an out-of-order durable copy or a re-seed can never

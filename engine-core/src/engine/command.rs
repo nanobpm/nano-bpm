@@ -3848,6 +3848,29 @@ impl Engine {
                     self.state.staged_deployment_install_unit,
                     self.state.staged_deployment_install_seq,
                 );
+                // The unit's `Commit` re-emits every staged record into ONE
+                // atomic journal frame, so refuse a staged batch that would
+                // grow the unit past what that frame can carry (#2387).
+                if step.stage_carried || step.publish_staged {
+                    let staged_bytes = if step.publish_staged
+                        || matches!(stage, install_stage::InstallStage::Continue { .. })
+                    {
+                        self.state.staged_deployment_install_bytes
+                    } else {
+                        0
+                    };
+                    let carried_bytes = carried
+                        .iter()
+                        .map(Event::install_record_frame_bytes)
+                        .fold(0u64, u64::saturating_add);
+                    if !install_stage::staged_total_fits(staged_bytes, carried_bytes) {
+                        return Err(EngineError::StagedInstallTooLarge {
+                            staged_bytes,
+                            carried_bytes,
+                            limit: install_stage::MAX_STAGED_INSTALL_BYTES,
+                        });
+                    }
+                }
                 if step.discard_staged {
                     self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
                 }

@@ -101,3 +101,15 @@ fn publish_is_the_default_stage() {
     assert_eq!(InstallStage::Begin { unit: 7 }.seq(), 0);
     assert_eq!(InstallStage::Publish.unit(), 0);
 }
+
+/// The staged-unit bound (#2387): exactly up to the bound fits, one byte
+/// over does not, and an overflowing sum fails closed.
+#[test]
+fn staged_total_fits_is_exact_at_the_bound() {
+    const _: () = assert!(MAX_STAGED_INSTALL_BYTES < MAX_ATOMIC_FRAME_BYTES);
+    assert!(staged_total_fits(0, 0));
+    assert!(staged_total_fits(MAX_STAGED_INSTALL_BYTES - 10, 10));
+    assert!(!staged_total_fits(MAX_STAGED_INSTALL_BYTES - 10, 11));
+    assert!(!staged_total_fits(MAX_STAGED_INSTALL_BYTES + 1, 0));
+    assert!(!staged_total_fits(u64::MAX, 1));
+}

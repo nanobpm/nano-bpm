@@ -834,6 +834,15 @@ pub enum EngineError {
     },
     /// Invalid history shape, configuration, or request-level history patch (400).
     AgentHistoryInvalid { reason: String },
+    /// A staged `InstallDeployment` batch would grow its unit past
+    /// [`install_stage::MAX_STAGED_INSTALL_BYTES`] (#2387): the unit's
+    /// `Commit` re-emits every staged record into one atomic journal frame,
+    /// which could not then be persisted or replayed. Nothing is staged.
+    StagedInstallTooLarge {
+        staged_bytes: u64,
+        carried_bytes: u64,
+        limit: u64,
+    },
     /// `CompleteJob`/`FailJob` referenced a job that has never been activated. A
     /// job must be activated at least once before it can be completed or failed.
     JobNotActivated { job_key: Key },
@@ -1275,6 +1284,15 @@ impl std::fmt::Display for EngineError {
             EngineError::AgentInstanceAlreadyExists { element_instance_key, agent_instance_key } => write!(f, "element instance {element_instance_key} is already associated with agent instance {agent_instance_key}"),
             EngineError::AgentInstanceActiveWriter { agent_instance_key, element_instance_key } => write!(f, "agent instance {agent_instance_key} still has an active writer on element instance {element_instance_key}"),
             EngineError::AgentHistoryInvalid { reason } => write!(f, "invalid agent history: {reason}"),
+            EngineError::StagedInstallTooLarge {
+                staged_bytes,
+                carried_bytes,
+                limit,
+            } => write!(
+                f,
+                "staged deployment install unit too large: {staged_bytes} staged + {carried_bytes} \
+                 carried bytes exceeds the {limit}-byte atomic journal frame budget"
+            ),
             EngineError::ModificationInstructionNotYetSupported { instance_key, instruction } => write!(
                 f,
                 "Expected to modify process instance '{instance_key}' but it contains '{instruction}', which is not yet supported"
@@ -1838,6 +1856,7 @@ impl EngineError {
             | EngineError::AgentInstanceAlreadyExists { .. }
             | EngineError::AgentInstanceActiveWriter { .. }
             | EngineError::AgentHistoryInvalid { .. }
+            | EngineError::StagedInstallTooLarge { .. }
             | EngineError::JobNotActivated { .. }
             | EngineError::BusinessIdOnChildInstance { .. }
             | EngineError::BusinessIdInvalid { .. }

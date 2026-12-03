@@ -37,3 +37,15 @@ fn install_stage_step_total_and_exact() {
     kani::cover!(commit && !matches && has_staged);
     kani::cover!(begin && same);
 }
+
+/// The staged-unit byte bound (#2387) is total and exact: it never
+/// overflows and admits a total iff it is within the bound.
+#[kani::proof]
+fn install_stage_staged_total_fits_exact() {
+    let staged: u64 = kani::any();
+    let carried: u64 = kani::any();
+    let fits = staged_total_fits(staged, carried);
+    assert!(fits == (staged as u128 + carried as u128 <= MAX_STAGED_INSTALL_BYTES as u128));
+    kani::cover!(fits);
+    kani::cover!(!fits && staged.checked_add(carried).is_some());
+}

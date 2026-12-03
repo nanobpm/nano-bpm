@@ -170,6 +170,39 @@ pub fn install_step(
     }
 }
 
+/// The largest payload one atomic journal frame can carry: the frame header
+/// stores payload lengths as `u32`. The single source of truth for the
+/// storage layer's frame cap (`nano-server-storage`'s `frame_atomic`) and
+/// the staged-unit bound below (#2387).
+pub const MAX_ATOMIC_FRAME_BYTES: u64 = u32::MAX as u64;
+
+/// Room left in the `Commit` batch's frame for everything that is not a
+/// staged or carried install record: the other commands coalesced into the
+/// same Raft entry (each bounded by the far smaller replicated-command
+/// limit) and the entry's own bookkeeping records.
+pub const STAGED_INSTALL_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Per-record journal framing on top of a record's serialized body (its
+/// sequence prefix, envelope keys and line terminator), charged by
+/// [`crate::Event::install_record_frame_bytes`].
+pub const STAGED_INSTALL_RECORD_OVERHEAD_BYTES: u64 = 256;
+
+/// The most install-record bytes a staged unit may accumulate (#2387): its
+/// `Commit` re-emits every staged record into ONE atomic journal frame, so
+/// a unit over [`MAX_ATOMIC_FRAME_BYTES`] could be committed by Raft but
+/// never persisted or replayed.
+pub const MAX_STAGED_INSTALL_BYTES: u64 = MAX_ATOMIC_FRAME_BYTES - STAGED_INSTALL_HEADROOM_BYTES;
+
+/// `true` iff staging (or committing) `carried` more bytes on top of the
+/// `staged` bytes already buffered keeps the unit within
+/// [`MAX_STAGED_INSTALL_BYTES`]. Total: an overflowing sum does not fit.
+pub fn staged_total_fits(staged: u64, carried: u64) -> bool {
+    match staged.checked_add(carried) {
+        Some(total) => total <= MAX_STAGED_INSTALL_BYTES,
+        None => false,
+    }
+}
+
 #[cfg(test)]
 mod tests;
 

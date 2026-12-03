@@ -1,7 +1,8 @@
 //! `Command::InstallDeployment` (#2284): deployments reach partitions other
 //! than 0 through each partition's own replicated log. The command's outcome
 //! must depend on the command alone (never on replica-local state), apply late
-//! older records in log order without regressing newer ones, and never reject.
+//! older records in log order without regressing newer ones, and never reject
+//! (save a staged batch that would outgrow one atomic journal frame, #2387).
 use super::*;
 
 fn deployed_key(events: &[Event]) -> Key {
@@ -471,4 +472,79 @@ fn a_delayed_duplicate_begin_or_continue_never_publishes_a_partial_unit() {
     );
     let replayed = Engine::replay_partition(1, journal);
     assert_eq!(replayed.state().staged_deployment_install_seq, 0);
+}
+
+/// Regression (#2387, review of https://github.com/nanobpm/nano-bpm/pull/2410):
+/// a staged unit's `Commit` re-emits every staged record into ONE atomic
+/// journal frame, so a `Continue` or `Commit` that would grow the unit past
+/// `MAX_STAGED_INSTALL_BYTES` is refused with a 400 before emitting
+/// anything, and the staged prefix is left untouched (never published).
+#[test]
+fn a_staged_batch_that_would_outgrow_one_journal_frame_is_refused() {
+    use crate::engine::install_stage::MAX_STAGED_INSTALL_BYTES;
+    let (batch1, batch2) = caller_then_callee();
+    let mut p1 = Engine::with_partition(1);
+    staged(&mut p1, &batch1, crate::InstallStage::Begin { unit: 1 });
+    let tracked = p1.state().staged_deployment_install_bytes;
+    let expected: u64 = batch1.iter().map(Event::install_record_frame_bytes).sum();
+    assert!(tracked > 0);
+    assert_eq!(
+        tracked, expected,
+        "the staged total is the summed footprint"
+    );
+    // Fill the unit to just under the bound (stands in for gigabytes of
+    // previously staged records).
+    p1.state.staged_deployment_install_bytes = MAX_STAGED_INSTALL_BYTES - 1;
+    for stage in [
+        crate::InstallStage::Continue { unit: 1, seq: 1 },
+        crate::InstallStage::Commit { unit: 1, seq: 1 },
+    ] {
+        let err = p1
+            .apply_command(Command::InstallDeployment {
+                events: batch2.clone(),
+                stage,
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, EngineError::StagedInstallTooLarge { staged_bytes, .. }
+                if staged_bytes == MAX_STAGED_INSTALL_BYTES - 1),
+            "{err:?}"
+        );
+        assert_eq!(err.problem().status, 400, "refused as a client error");
+        assert_eq!(p1.state().staged_deployment_install, batch1);
+        assert!(p1.state().process_versions.is_empty(), "nothing published");
+    }
+    // A fresh `Begin` of another unit is measured from zero, so it fits.
+    p1.state.staged_deployment_install_bytes = MAX_STAGED_INSTALL_BYTES - 1;
+    staged(&mut p1, &batch2, crate::InstallStage::Begin { unit: 2 });
+    let expected: u64 = batch2.iter().map(Event::install_record_frame_bytes).sum();
+    assert_eq!(p1.state().staged_deployment_install_bytes, expected);
+}
+
+/// The tracked staged total (#2387) is log-derived: replay rebuilds it, and
+/// the clear that precedes a commit resets it.
+#[test]
+fn the_staged_byte_total_is_rebuilt_by_replay_and_reset_by_commit() {
+    let (batch1, batch2) = caller_then_callee();
+    let mut p1 = Engine::with_partition(1);
+    let mut journal = staged(&mut p1, &batch1, crate::InstallStage::Begin { unit: 1 });
+    journal.extend(staged(
+        &mut p1,
+        &batch2,
+        crate::InstallStage::Continue { unit: 1, seq: 1 },
+    ));
+    let replayed = Engine::replay_partition(1, journal.clone());
+    assert!(p1.state().staged_deployment_install_bytes > 0);
+    assert_eq!(
+        replayed.state().staged_deployment_install_bytes,
+        p1.state().staged_deployment_install_bytes
+    );
+    journal.extend(staged(
+        &mut p1,
+        &[],
+        crate::InstallStage::Commit { unit: 1, seq: 2 },
+    ));
+    assert_eq!(p1.state().staged_deployment_install_bytes, 0);
+    let replayed = Engine::replay_partition(1, journal);
+    assert_eq!(replayed.state().staged_deployment_install_bytes, 0);
 }
