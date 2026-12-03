@@ -20,7 +20,9 @@ if [ -z "$expected" ]; then
   echo "::error::no 'Build <asset>' jobs found in run $GITHUB_RUN_ID; cannot verify the artifact set" >&2
   exit 1
 fi
-actual="$(cd "$dir" && ls -A | grep -vx 'SHA256SUMS' | LC_ALL=C sort || true)"
+# No exemption for SHA256SUMS: this runs before the manifest is written, so a
+# downloaded one would be hashed into (and attested in) the new manifest.
+actual="$(cd "$dir" && ls -A | LC_ALL=C sort)"
 
 if [ "$expected" != "$actual" ]; then
   echo "::error::downloaded artifacts do not match the build matrix" >&2

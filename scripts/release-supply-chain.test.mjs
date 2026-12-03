@@ -184,10 +184,14 @@ export function downloadArtifactViolations(steps, sumAt) {
     if (!DOWNLOAD_FAILS_ON_MISMATCH.test(m[1])) why.push('downloads artifacts with an actions/download-artifact ref that does not fail on a digest mismatch (pin v8.0.2+)');
     const dm = stepWithValue(t, 'digest-mismatch');
     if (dm !== undefined && dm.toLowerCase() !== 'error') why.push('download-artifact must keep `digest-mismatch: error`');
+    if (STEP_KEY(/(?:if|continue-on-error)/).test(t))
+      why.push('the artifact download must not be conditional (`if:`) or tolerate failure (`continue-on-error:`)');
     if (stepWithValue(t, 'pattern') !== undefined) {
       const v = steps.findIndex((u, j) => j > i && VERIFY_SET.test(u));
       if (v < 0 || (sumAt >= 0 && v > sumAt))
         why.push('a pattern download must be verified complete (verify-release-artifacts.sh) before SHA256SUMS is written');
+      else if (STEP_KEY(/(?:if|continue-on-error)/).test(steps[v]))
+        why.push('the artifact-set check must not be conditional (`if:`) or tolerate failure (`continue-on-error:`)');
     }
   });
   return why;
@@ -559,6 +563,12 @@ test('binaryViolations: artifact downloads must fail on digest mismatch and be v
     assert.match(binaryViolations(GOOD.replace(sums, dl(v8, [`          digest-mismatch: ${mode}`]) + verify + sums)).join('\n'), /digest-mismatch: error/, mode);
   assert.match(binaryViolations(GOOD.replace(sums, dl(v8) + sums)).join('\n'), /verified complete/);
   assert.match(binaryViolations(GOOD.replace(sums, dl(v8) + sums + verify)).join('\n'), /verified complete/);
+  for (const key of ['if: always()', 'continue-on-error: true']) {
+    const dlBad = dl(v8).replace('        with:', `        ${key}\n        with:`);
+    assert.match(binaryViolations(GOOD.replace(sums, dlBad + verify + sums)).join('\n'), /artifact download must not be conditional/, key);
+    const vBad = verify + `        ${key}\n`;
+    assert.match(binaryViolations(GOOD.replace(sums, dl(v8) + vBad + sums)).join('\n'), /artifact-set check must not be conditional/, key);
+  }
 });
 
 test('verify-release-artifacts: the downloaded set must equal the run\'s Build legs', () => {
@@ -575,7 +585,7 @@ test('verify-release-artifacts: the downloaded set must equal the run\'s Build l
   };
   const jobs = ['Generate', 'Build a', 'Build b.exe', 'Attach'];
   assert.equal(run(jobs, ['a', 'b.exe']), 0);
-  assert.equal(run(jobs, ['a', 'b.exe', 'SHA256SUMS']), 0);
+  assert.equal(run(jobs, ['a', 'b.exe', 'SHA256SUMS']), 1, 'a downloaded SHA256SUMS fails (it would be hashed into the new manifest)');
   assert.equal(run(jobs, ['a']), 1, 'a missing platform fails');
   assert.equal(run(jobs, ['a', 'b.exe', 'c']), 1, 'an unexpected file fails');
   assert.equal(run(['Attach'], []), 1, 'no build legs fails closed');
