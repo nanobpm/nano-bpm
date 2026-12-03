@@ -4247,3 +4247,41 @@ fn a_gate_opening_staged_install_commit_defers_the_backlog_to_the_next_command()
         "the backlog is offered on the follow-up command: {next:?}"
     );
 }
+
+/// #2387 (Copilot review 6176528653): only a STAGED install defers its
+/// gate-opening follow-ons. A `Publish` install (Raft entry version 2) keeps
+/// its pre-#2387 output, so replaying the same v2 entry stays deterministic
+/// across replicas and binaries: the backlog and the activation latch land
+/// on the install command itself.
+#[test]
+fn a_gate_opening_publish_install_still_delivers_the_backlog_in_its_own_frame() {
+    let (mut rig, order) = Rig::new(non_interrupting_esp_process());
+    rig.instance.set_remote_buffered_delivery(false);
+    rig.message.set_remote_buffered_delivery(false);
+    let _published = rig.publish_backlog(&order, 3);
+    let instance_key = rig.create("ni", &order, 2_000);
+    let unit: Vec<Event> = Engine::new()
+        .apply_command(Command::DeployProcess(non_interrupting_esp_process()))
+        .unwrap()
+        .into_iter()
+        .filter(Event::is_deployment)
+        .collect();
+    rig.message.set_remote_buffered_delivery(true);
+    let installed = rig.on_message(
+        Command::InstallDeployment {
+            events: unit,
+            stage: crate::InstallStage::Publish,
+        },
+        3_000,
+    );
+    assert!(
+        installed
+            .iter()
+            .any(|e| matches!(e, Event::RemoteBufferedDeliveryActivated { partition: 1 })),
+        "{installed:?}"
+    );
+    assert!(
+        installed.iter().any(|e| matches!(e, Event::RemoteMessageCorrelation { instance_key: i, .. } if *i == instance_key)),
+        "a Publish install keeps delivering the backlog itself: {installed:?}"
+    );
+}

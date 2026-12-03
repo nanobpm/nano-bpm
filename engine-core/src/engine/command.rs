@@ -223,7 +223,10 @@ impl Engine {
         // journal frame sized against `MAX_STAGED_INSTALL_BYTES` (#2387), so
         // no install command may append unbudgeted follow-on events: the
         // gate-opening backlog deliveries go to the next command instead.
-        self.defer_gate_follow_ons = matches!(command, Command::InstallDeployment { .. });
+        self.defer_gate_follow_ons = matches!(
+            command,
+            Command::InstallDeployment { stage, .. } if !stage.is_publish()
+        );
         // The gate just opened (#1949): offer every open REMOTE subscription
         // that opened while it was closed its backlog on this command's
         // quiescent pass (the flag is cleared once the command applies).
