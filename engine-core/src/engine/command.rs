@@ -123,6 +123,7 @@ impl Engine {
         self.emit_message_correlation_ack_v2_activation(log);
         self.emit_pending_correlation_ack(log);
         self.emit_remote_buffered_delivery_activation(log);
+        self.emit_call_tree_budget_activation(log);
         self.remote_backlog_scan_pending = false;
         // Every engine test exercises the parent -> children index the
         // cascade reads (#1827): a write path that bypassed it fails here.

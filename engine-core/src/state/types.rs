@@ -3166,6 +3166,16 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub message_correlation_ack_v2_latched: bool,
+    /// Whether the cluster-version transition of the shared call-tree
+    /// activation budget committed on this partition (#2370): set only by
+    /// applying [`crate::Event::CallTreeBudgetActivated`], so journal replay
+    /// restores it. One-way and snapshotted. The Raft leader stamps call-tree
+    /// budget semantics into its entries only once this is set. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub call_tree_budget_latched: bool,
     /// Open and settled **signal** subscriptions, keyed by subscription key. A
     /// correlated subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) as an audit trail.

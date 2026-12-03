@@ -165,24 +165,6 @@ ignored silently:
    only the server path that carries the deploy does — so an entry would be
    stale; the ledger records the boundary.
 
-   Release-note line for the #2370 ledger entry
-   (`call-tree-activation-budget`, v0.16.0): "**Behaviour change at the
-   upgrade boundary: the per-command activation budget is now shared by a
-   whole call tree (a process and every process it calls), so a process that
-   forks into several calls to itself parks under a `STEP_BUDGET_EXCEEDED`
-   incident instead of growing exponentially within one command
-   (https://github.com/nanobpm/nano-bpm/issues/2370). The leader stamps the
-   budget semantics into every Raft entry (the command travels under
-   `call_tree_command` instead of `command`) and every replica applies the
-   entry under the stamp, so an entry a previous-release leader wrote
-   re-applies with per-instance budgets on every member, and a
-   previous-release member REJECTS (fails closed on) every entry this
-   release's leader writes rather than applying it differently. Do NOT
-   roll this release across the cluster. Upgrade only with the cluster
-   quiesced and ALL members on this release.**" It has no allowlist entry:
-   the corpus has no call tree near the budget, so its events do not change
-   and an entry would be stale; the ledger records the boundary.
-
    An entry **expires** (must be removed) once the
    previous release is at or past `introduced_in`, and a **stale** entry —
    one the run never needs — fails too, so the file cannot drift. The
