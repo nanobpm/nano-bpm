@@ -126,10 +126,20 @@ const PUBLISH_STEP = { test: (t) => publishesBinaryAssets(t) };
 
 /** Matches a step-level key, whether it opens the step (`- key:`) or follows it. */
 const STEP_KEY = (key) => new RegExp(`^(?: {6}- | {8})${key.source}:`, 'm');
-/** A step-level key's value ('' when absent). */
+/** A step-level key's value ('' when absent), folding block-scalar continuation lines (indent > 8). */
 function stepKeyValue(step, key) {
-  const m = new RegExp(`^(?: {6}- | {8})${key}:([^\\n]*)`, 'm').exec(step);
-  return m ? m[1] : '';
+  const m = new RegExp(`^(?: {6}- | {8})${key}:([^\\n]*(?:\\n {9,}[^\\n]*)*)`, 'm').exec(step);
+  return m ? m[1].replace(/\s+/g, ' ') : '';
+}
+
+/**
+ * Whether a publish `if:` keeps the default success() gate: an allow-list, so the only
+ * status function permitted is a plain, un-negated `success()`.
+ */
+export function keepsSuccessGate(cond) {
+  const expr = cond.replace(/\$\{\{|\}\}/g, ' ');
+  const calls = [...expr.matchAll(/(!?)\s*\b(success|failure|always|cancelled)\s*\(/g)];
+  return calls.every(([, neg, fn]) => fn === 'success' && !neg);
 }
 
 /** A job's steps in order (texts), split on `      - ` items under `    steps:`. */
@@ -169,7 +179,7 @@ export function binaryViolations(text) {
         why.push(`${name}: the attestation step must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
       // A publish must not override the default success() gate, or a failed signing step need not stop it.
       for (const t of steps.filter((s) => PUBLISH_STEP.test(s)))
-        if (/\b(?:always|failure|cancelled)\s*\(/.test(stepKeyValue(t, 'if')))
+        if (!keepsSuccessGate(stepKeyValue(t, 'if')))
           why.push(`${name}: a publishing step may only use \`success()\` as its status check`);
       if (!grants(perms, 'id-token') || !grants(perms, 'attestations'))
         why.push(`${name}: attestation needs \`id-token: write\` and \`attestations: write\` on this job`);
@@ -441,11 +451,12 @@ test('binaryViolations: a skipped or failure-tolerant signing step is flagged', 
 
 test('binaryViolations: a publish step overriding the success() gate is flagged', () => {
   const pub = '      - run: aws s3 cp dist/x s3://b/x';
-  for (const cond of ['always()', '${{ failure() }}', '!cancelled()']) {
+  for (const cond of ['always()', '${{ failure() }}', '!cancelled()', '${{ !success() }}', '! success()', '>-\n          ${{ always() }}']) {
     for (const bad of [GOOD.replace(pub, `${pub}\n        if: ${cond}`), GOOD.replace(pub, `      - if: ${cond}\n        run: aws s3 cp dist/x s3://b/x`)])
       assert.match(binaryViolations(bad).join('\n'), /may only use `success\(\)`/, cond);
   }
-  assert.deepEqual(binaryViolations(GOOD.replace(pub, `${pub}\n        if: success()`)), []);
+  for (const ok of ['success()', '${{ success() && github.ref == \'refs/heads/main\' }}', '>-\n          success()'])
+    assert.deepEqual(binaryViolations(GOOD.replace(pub, `${pub}\n        if: ${ok}`)), [], ok);
 });
 
 test('binaryViolations: build legs must not inherit workflow-level contents: write', () => {
