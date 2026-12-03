@@ -63,7 +63,8 @@ fn ci_workflow_caps_server_test_memory() {
     let text = std::fs::read_to_string(&path).unwrap();
     assert!(
         text.contains("ulimit -v 3500000")
-            && text.contains("NANO_TEST_AS_LIMIT_KB=3500000 cargo nextest run --workspace"),
+            && text.contains("export NANO_TEST_AS_LIMIT_KB=3500000\n")
+            && text.contains("-- cargo nextest run --workspace"),
         "ci.yml server Test step must cap test memory with ulimit -v (#2422)"
     );
 }

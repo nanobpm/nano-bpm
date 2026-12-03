@@ -506,6 +506,8 @@ jobs:
         # .cargo/config.toml forces -fuse-ld=mold on x86_64-linux; a job that
         # installs Rust without mold dies with `cannot find 'ld'` (zeebe-fuzz).
         run: node --test scripts/rust-linker-provisioned.test.mjs
+      - name: Server Test step runs under the host-resource watchdog (#2425)
+        run: node --test scripts/ci-resource-watchdog.test.mjs
       - name: No uncached GitHub Releases downloads in gates (#1461)
         # binaryen/wasm-bindgen (wasm-pack) and libduckdb must come through the
         # cached composites (.github/actions/wasm-pack-cache, libduckdb), so a
@@ -1528,6 +1530,10 @@ jobs:
         #   runaway process fast; the timeout below is the runner backstop;
         # * has timeout-minutes 40 (< the ~50 min at which runners were lost),
         #   so the job fails WITH its log instead of losing the runner.
+        #
+        # Host-resource watchdog (#2425) wraps the test run: it prints a
+        # host-state heartbeat and, when a floor is breached, dumps the top
+        # processes and kills the run while the runner can still upload the log.
         timeout-minutes: 40
         run: |
           set -euo pipefail
@@ -1536,7 +1542,8 @@ jobs:
           trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
           cargo nextest run --workspace --features nanobpm-gateway-rest-server/console --no-run
           ulimit -v 3500000
-          NANO_TEST_AS_LIMIT_KB=3500000 cargo nextest run --workspace --features nanobpm-gateway-rest-server/console --test-threads 4
+          export NANO_TEST_AS_LIMIT_KB=3500000
+          node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --workspace --features nanobpm-gateway-rest-server/console --test-threads 4
   console:
     name: console (typecheck + test)
     runs-on: ubuntu-24.04
