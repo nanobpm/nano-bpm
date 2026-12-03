@@ -188,10 +188,11 @@ export function unscopedActionCaches(name, text, cacheBearing) {
 }
 
 function loadActions() {
+  // Reuse yamlFiles() so action.yml and action.yaml composites get identical checks.
   return Object.fromEntries(
-    readdirSync(actionsDir)
-      .filter((d) => existsSync(join(actionsDir, d, 'action.yml')))
-      .map((d) => [d, readFileSync(join(actionsDir, d, 'action.yml'), 'utf8')]),
+    yamlFiles()
+      .filter((f) => !f.workflow)
+      .map((f) => [f.name.split('/')[2], readFileSync(f.path, 'utf8')]),
   );
 }
 
