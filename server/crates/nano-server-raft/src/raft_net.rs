@@ -838,7 +838,7 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
-        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_DISPATCH_ACK, FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -894,6 +894,19 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                 && !required.contains(&FEATURE_MESSAGE_CORRELATION_ACK_V2)
             {
                 required.push(FEATURE_MESSAGE_CORRELATION_ACK_V2);
+            }
+            // #2404: an entry that may record the start-dispatch-ack latch,
+            // or that carries one of its acknowledgement commands, is
+            // undecodable (or silently legacy) on a peer without it.
+            let start_ack_command = matches!(
+                item.command,
+                Command::AcknowledgeStartInstanceDispatch { .. }
+                    | Command::SettleStartInstanceDispatch { .. }
+            );
+            if (item.start_dispatch_ack || start_ack_command)
+                && !required.contains(&FEATURE_START_DISPATCH_ACK)
+            {
+                required.push(FEATURE_START_DISPATCH_ACK);
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
@@ -1029,6 +1042,7 @@ mod codec_tests {
                     remote_buffered_delivery: false,
                     event_gateway_runtime: false,
                     message_correlation_ack_v2: false,
+                    start_dispatch_ack: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
@@ -1486,6 +1500,7 @@ mod codec_tests {
                         remote_buffered_delivery: false,
                         event_gateway_runtime: false,
                         message_correlation_ack_v2: false,
+                        start_dispatch_ack: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },

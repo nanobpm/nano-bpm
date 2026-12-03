@@ -387,6 +387,11 @@ pub struct Engine {
     /// Drives the one-time [`Event::MessageCorrelationAckV2Activated`]
     /// record; the v2 ack output itself is gated on the durable latch only.
     message_correlation_ack_v2_envelope: bool,
+    /// The CURRENT replicated envelope's `start-dispatch-ack-v1` bit (#2404),
+    /// as last passed to [`Engine::set_start_dispatch_ack`]. Drives the
+    /// one-time [`Event::StartDispatchAckActivated`] record; the
+    /// acknowledgement protocol itself is gated on the durable latch only.
+    start_dispatch_ack_envelope: bool,
     /// Start of the log window the drain sweeps (`complete_drained_subprocesses`,
     /// `complete_finished_instances`) derive their touched-instance set from.
     /// `0` for a whole command; advanced to the fire point each time the

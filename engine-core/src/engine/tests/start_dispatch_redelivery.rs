@@ -40,11 +40,20 @@ fn dispatched() -> (Engine, Engine, Vec<Event>, Event) {
 /// [`dispatched`], plus the target's committed log (the deployment install),
 /// so a test can rebuild the target as a new leader would.
 fn dispatched_with_target_log() -> (Engine, Engine, Vec<Event>, Vec<Event>, Event) {
+    dispatched_under(true)
+}
+
+/// [`dispatched_with_target_log`] with both partitions under the replicated
+/// `start-dispatch-ack-v1` envelope `ack` (#2404): `true` once every cluster
+/// member runs the protocol, `false` in a mixed-version cluster.
+fn dispatched_under(ack: bool) -> (Engine, Engine, Vec<Event>, Vec<Event>, Event) {
     let mut sender = Engine::with_partition(0);
     sender.set_num_partitions(2);
+    sender.set_start_dispatch_ack(ack);
     let mut log = sender.apply_command(Command::DeployProcess(def())).unwrap();
     let mut target = Engine::with_partition(1);
     target.set_num_partitions(2);
+    target.set_start_dispatch_ack(ack);
     let target_log = target
         .apply_command(Command::InstallDeployment {
             events: log.clone(),
@@ -451,4 +460,99 @@ fn redelivery_after_target_already_applied_and_failed_over_is_not_duplicated() {
         .expect("the re-delivery is re-acknowledged");
     sender.apply_command(routed(receipt)).unwrap();
     assert!(sender.pending_start_dispatches().is_empty());
+}
+
+/// Rolling upgrade (#2404 review): before the replicated `start-dispatch-ack-v1`
+/// latch, sender and target journal exactly the previous release's events for
+/// the same commands: no latch record, no retained dispatch, no receipt, no
+/// pinned dedup entry. A mixed-version cluster therefore never journals
+/// different events for one committed command.
+#[test]
+fn before_the_latch_the_previous_release_events_are_journaled() {
+    let (sender, mut target, log, _, dispatch) = dispatched_under(false);
+    assert!(!sender.start_dispatch_ack_required());
+    assert!(!log
+        .iter()
+        .any(|e| matches!(e, Event::StartDispatchAckActivated { .. })));
+    assert!(matches!(
+        dispatch,
+        Event::StartInstanceDispatched {
+            ack_protocol: false,
+            ..
+        }
+    ));
+    assert!(sender.pending_start_dispatches().is_empty());
+    for round in 0..2 {
+        let events = target.apply_command(routed(&dispatch)).unwrap();
+        assert!(
+            !events.iter().any(|e| matches!(
+                e,
+                Event::StartInstanceDispatchDelivered { .. }
+                    | Event::StartDispatchAckActivated { .. }
+                    | Event::RoutedDeliveryRecorded {
+                        awaiting_ack: true,
+                        ..
+                    }
+            )),
+            "round {round}: {events:?}"
+        );
+    }
+    assert_eq!(instances(&target), 1, "the legacy dedup still holds");
+    assert!(target.pending_start_dispatch_receipts().is_empty());
+    assert!(!target.start_dispatch_ack_required());
+}
+
+/// The latch is committed through the log (#2404 review): the first command
+/// applied under an enabling envelope records `StartDispatchAckActivated`
+/// exactly once, BEFORE the dispatch that uses it; it survives replay and a
+/// snapshot; and a later disabling envelope cannot undo it.
+#[test]
+fn the_latch_is_recorded_once_and_is_one_way() {
+    let (mut sender, _, log, _, dispatch) = dispatched_under(true);
+    let latches: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::StartDispatchAckActivated { partition: 0 }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(latches.len(), 1, "{log:?}");
+    let dispatched_at = log.iter().position(|e| *e == dispatch).unwrap();
+    assert!(latches[0] < dispatched_at);
+    assert!(matches!(
+        dispatch,
+        Event::StartInstanceDispatched {
+            ack_protocol: true,
+            ..
+        }
+    ));
+    sender.set_start_dispatch_ack(false);
+    let later = sender.apply_command_at(publish("later"), 2_000).unwrap();
+    assert!(!later
+        .iter()
+        .any(|e| matches!(e, Event::StartDispatchAckActivated { .. })));
+    assert!(sender.start_dispatch_ack_required(), "one-way");
+    let replayed = Engine::replay(log.clone());
+    assert!(replayed.start_dispatch_ack_required());
+    let restored = Engine::from_snapshot(sender.snapshot());
+    assert!(restored.start_dispatch_ack_required());
+}
+
+/// The cluster-wide envelope flips while a pre-latch dispatch is in flight
+/// (#2404 review): the dispatch was journaled without the protocol, so it is
+/// never retained, and the now-latched target still deduplicates its
+/// re-delivery (no second instance) and answers it.
+#[test]
+fn a_pre_latch_dispatch_delivered_after_the_latch_is_not_duplicated() {
+    let (sender, mut target, _, _, dispatch) = dispatched_under(false);
+    assert!(sender.pending_start_dispatches().is_empty());
+    target.apply_command(routed(&dispatch)).unwrap();
+    target.set_start_dispatch_ack(true);
+    let events = target.apply_command(routed(&dispatch)).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::StartDispatchAckActivated { partition: 1 })));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::StartInstanceDispatchDelivered { .. })));
+    assert_eq!(instances(&target), 1);
 }

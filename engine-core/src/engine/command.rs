@@ -121,6 +121,9 @@ impl Engine {
         // The v2 latch (#2037) is recorded BEFORE the owed ack, so the first
         // command applied under a v2 envelope already answers in v2.
         self.emit_message_correlation_ack_v2_activation(log);
+        // #2404: record the start-dispatch-ack latch on any command applied
+        // under an enabling envelope, not only on a start dispatch.
+        self.start_dispatch_ack_active(log);
         self.emit_pending_correlation_ack(log);
         // An install command's frame carries its records alone (#2387): the
         // latch is left for the next command, whose envelope then re-arms
@@ -4840,14 +4843,18 @@ impl Engine {
                 // lost-ack duplicate the re-drive would otherwise create.
                 if delivery_key != 0 && self.state.routed_deliveries.contains(delivery_key) {
                     // Re-acknowledge (#2404): the first receipt may have been
-                    // lost, and the sender re-drives until it sees one.
-                    self.emit(
-                        &mut log,
-                        Event::StartInstanceDispatchDelivered {
-                            delivery_key,
-                            partition: self.partition_id,
-                        },
-                    );
+                    // lost, and the sender re-drives until it sees one. Only
+                    // past the `start-dispatch-ack-v1` latch: before it, the
+                    // previous release's (silent) dedup runs unchanged.
+                    if self.start_dispatch_ack_active(&mut log) {
+                        self.emit(
+                            &mut log,
+                            Event::StartInstanceDispatchDelivered {
+                                delivery_key,
+                                partition: self.partition_id,
+                            },
+                        );
+                    }
                     return Ok((log, queue));
                 }
                 check_business_id(business_id.as_deref())?;
@@ -4968,6 +4975,11 @@ impl Engine {
                     );
                 }
                 if delivery_key != 0 {
+                    // The acknowledgement protocol (#2404) runs only past the
+                    // replicated `start-dispatch-ack-v1` latch, so a
+                    // mixed-version cluster journals the previous release's
+                    // events for the same command.
+                    let ack = self.start_dispatch_ack_active(&mut log);
                     self.emit(
                         &mut log,
                         Event::RoutedDeliveryRecorded {
@@ -4978,17 +4990,19 @@ impl Engine {
                             // Pinned until the sender acknowledges the
                             // receipt: it re-drives the dispatch until then,
                             // so the dedup entry must outlive the cap (#2404).
-                            awaiting_ack: true,
+                            awaiting_ack: ack,
                         },
                     );
-                    // Tell the sender to stop re-driving it (#2404).
-                    self.emit(
-                        &mut log,
-                        Event::StartInstanceDispatchDelivered {
-                            delivery_key,
-                            partition: self.partition_id,
-                        },
-                    );
+                    if ack {
+                        // Tell the sender to stop re-driving it (#2404).
+                        self.emit(
+                            &mut log,
+                            Event::StartInstanceDispatchDelivered {
+                                delivery_key,
+                                partition: self.partition_id,
+                            },
+                        );
+                    }
                 }
             }
 

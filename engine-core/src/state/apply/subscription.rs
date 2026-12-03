@@ -494,6 +494,9 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
         Event::MessageCorrelationAckV2Activated { .. } => {
             state.message_correlation_ack_v2_latched = true;
         }
+        Event::StartDispatchAckActivated { .. } => {
+            state.start_dispatch_ack_latched = true;
+        }
 
         Event::MessageStartSubscriptionCreated {
             process_definition_key,

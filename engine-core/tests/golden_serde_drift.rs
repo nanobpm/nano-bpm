@@ -1435,6 +1435,8 @@ fn build_event_witnesses() -> Vec<Event> {
         Event::MessageCorrelationAckV2Activated { partition: 1 },
         // #2387 staged-deployment-install latch record (additive variant).
         Event::DeploymentInstallStagingActivated { partition: 0 },
+        // #2404 start-dispatch-ack-v1 latch record (additive variant).
+        Event::StartDispatchAckActivated { partition: 1 },
         // #1949 receipt settlement (additive variants).
         Event::MessageCorrelationSettled {
             subscription_key: 21,

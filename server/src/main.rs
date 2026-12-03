@@ -4878,6 +4878,9 @@ impl ServerImpl {
             journal.set_event_gateway_runtime(topology.is_single_node());
             // The same gate for the v2 ack output (#2037).
             journal.set_message_correlation_ack_v2(topology.is_single_node());
+            // The same gate for the start-dispatch acknowledgement protocol
+            // (#2404).
+            journal.set_start_dispatch_ack(topology.is_single_node());
         }
         // The deployment partition (id 0) is the only one that seeds the demo
         // process and owns the message-/timer-start subscriptions. In a clustered
@@ -27048,7 +27051,7 @@ impl ServerImpl {
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
             FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
-            FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI,
+            FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
@@ -27057,7 +27060,7 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 10] = [LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH];
+        const FEATURES: [&str; 11] = [LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
@@ -27089,6 +27092,7 @@ impl ServerImpl {
                         engine.resource_deletion_fence_ever_used(),
                         engine.deployment_install_staging_ever_used(),
                         engine.resource_deletion_history_intent_ever_used(),
+                        engine.start_dispatch_ack_required(),
                     ]
                 }),
             )
@@ -28749,6 +28753,12 @@ impl ServerImpl {
                 nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
             )
             .await;
+            let start_ack = cluster_feature_gate(
+                self.engine.topology(),
+                &self.peers,
+                nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
+            )
+            .await;
             let gateway_runtime =
                 event_gateway_runtime_gate(self.engine.topology(), &self.peers).await;
             futures_util::future::join_all(self.engine.all().iter().map(|handle| {
@@ -28762,6 +28772,8 @@ impl ServerImpl {
                     // The cluster-wide #2004 capability gate.
                     journal.set_event_gateway_runtime(gateway_runtime);
                     journal.set_message_correlation_ack_v2(ack_v2);
+                    // The cluster-wide #2404 capability gate.
+                    journal.set_start_dispatch_ack(start_ack);
                     let (fired, commit) = journal.trigger_timers(now);
                     // Fire-and-forget tick: nothing reads disk after it and
                     // follow-ups are re-derived from engine state (#1855).
@@ -40038,6 +40050,7 @@ mod clustered_startup_tests {
     mod rf3_harness;
     mod signal_broadcast_rf3;
     mod staged_install_rf3;
+    mod start_dispatch_rf3;
 
     // Generous poll budget for cluster-test *preconditions* that gate on
     // background raft replication shipping a leader-durable create to a
@@ -56077,8 +56090,9 @@ mod clustered_startup_tests {
         // upgrade also opened the cluster-wide #1949 gate, so the entries
         // committed since carry ack-paced remote delivery and require that
         // capability too (one-way, like lenience) — and likewise latched the
-        // #2037 v2 ack output, the #2004 event-gateway runtime and the #2387
-        // staged deployment install, so those are required as well.
+        // #2037 v2 ack output, the #2004 event-gateway runtime, the #2387
+        // staged deployment install and the #2404 start-dispatch
+        // acknowledgement protocol, so all are required too.
         assert_eq!(
             n0.required_cluster_features().await,
             Some(vec![
@@ -56087,6 +56101,7 @@ mod clustered_startup_tests {
                 nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME,
                 nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
                 nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL,
+                nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
             ])
         );
         assert!(
