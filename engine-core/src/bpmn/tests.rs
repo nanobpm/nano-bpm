@@ -7193,3 +7193,33 @@ fn rejects_markerless_over_deep_collection_attributes_at_deploy() {
         }
     }
 }
+
+/// #2377: the walker concatenates an element's text across comment and CDATA
+/// splits, so the depth check must judge the concatenation, not each piece.
+#[test]
+fn rejects_over_deep_condition_split_by_comment_or_cdata() {
+    // Each piece nests about half the limit; only the concatenation exceeds it.
+    let half = crate::feel::MAX_NESTING_DEPTH / 2 + 1;
+    let open = "(".repeat(half);
+    let close = ")".repeat(half);
+    for body in [
+        format!("{open}<!-- split -->{open}1{close}<!-- split -->{close}"),
+        format!("{open}<![CDATA[{open}1{close}]]>{close}"),
+    ] {
+        let xml = ORDER_BPMN.replace(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+            &format!(
+                r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done"><bpmn:conditionExpression>{body}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+            ),
+        );
+        match parse_bpmn(&xml) {
+            Err(ParseError::InvalidProcess { reason, .. }) => {
+                assert!(
+                    reason.contains("'f2'") && reason.contains("depth"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected InvalidProcess for {body:?}, got {other:?}"),
+        }
+    }
+}
