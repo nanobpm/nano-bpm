@@ -5655,7 +5655,12 @@ fn check_replication_event_sizes(
 /// The pure state → seed-events derivation behind
 /// [`deployment_replication_events`].
 fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State) -> Vec<Event> {
-    let mut events: Vec<Event> =
+    // Dependency order (#2284 round 9): the seed is installed in sequentially
+    // applied batches and DMN records carry no deployment key, so every
+    // resource a process may bind (decisions, forms, generic resources) is
+    // emitted BEFORE any process. A process thus never becomes visible on a
+    // partition ahead of the resources it references.
+    let process_events: Vec<Event> =
         seed_versions(&state.process_versions, &state.processes, |d| d.key)
             .into_values()
             .map(|deployed| Event::ProcessDeployed {
@@ -5667,6 +5672,7 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
                 process: deployed.definition.clone(),
             })
             .collect();
+    let mut events: Vec<Event> = Vec::new();
     // Re-emit each deployed DRG version followed by its decision versions so a
     // freshly seeded replica can evaluate business rule tasks pinned to any
     // historical key. DecisionRequirementsDeployed must precede its
@@ -5740,6 +5746,7 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
             version_tag: resource.version_tag.clone(),
         });
     }
+    events.extend(process_events);
     // Re-emit every process version's suspension state (#2177) after the
     // versions themselves, through the engine's single seed derivation
     // (#2186): every version that ever transitioned (including a legacy
@@ -38509,6 +38516,31 @@ mod clustered_startup_tests {
             .position(|e| matches!(e, Event::DecisionDeployed { decision_key, .. } if *decision_key == dk))
             .expect("decision seeded");
         assert!(drg_pos < dec_pos, "DRG must precede its decision");
+        // Dependency order (#2284 round 9): the seed is chunked into
+        // sequentially applied install batches, and DMN seed records carry no
+        // deployment key, so a process could otherwise become visible in an
+        // earlier batch than the decisions/forms/resources it binds. Every
+        // process record must follow every resource record it may depend on.
+        let first_process = events
+            .iter()
+            .position(|e| matches!(e, Event::ProcessDeployed { .. }))
+            .expect("process seeded");
+        let last_dependency = events
+            .iter()
+            .rposition(|e| {
+                matches!(
+                    e,
+                    Event::DecisionRequirementsDeployed { .. }
+                        | Event::DecisionDeployed { .. }
+                        | Event::FormDeployed { .. }
+                        | Event::GenericResourceDeployed { .. }
+                )
+            })
+            .expect("dependencies seeded");
+        assert!(
+            last_dependency < first_process,
+            "processes must be seeded after the resources they bind"
+        );
     }
 
     /// Mixed-binary rolling upgrade (#2177): the deployment seed broadcast
