@@ -1473,6 +1473,15 @@ jobs:
           set -euo pipefail
           uv sync
           make generate
+      - name: Every committed Cargo.lock is in sync with its manifests (#2418)
+        # A manifest change merged without regenerating a lockfile breaks every
+        # later `--locked` build (cargo deny (engine-wasm), #2418). Runs here, in
+        # a required job, after the REAL codegen the engine-wasm/server graphs
+        # need (stubs would prune deps and report a false mismatch). The
+        # lockfile list is derived from `git ls-files`, never hand-maintained.
+        run: |
+          node --test scripts/check-cargo-lockfiles.test.mjs
+          ./scripts/check-cargo-lockfiles.sh
       - name: Stub console assets
         # The `console` feature embeds ../console/dist via rust-embed, but that
         # built frontend is gitignored. A stub satisfies the proc-macro so the
