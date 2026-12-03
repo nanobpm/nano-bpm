@@ -3015,7 +3015,9 @@ pub struct State {
     /// empty replays its log against the seed; a `CreateInstance` committed
     /// before the deletion must still resolve there, and the log's own
     /// deletion copy removes the version afterwards. Never read for
-    /// resolution. `serde(default)`: older snapshots carry none.
+    /// resolution; only its process ids are consulted, to prove a
+    /// key-less dispatched start of a deleted process final.
+    /// `serde(default)`: older snapshots carry none.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deleted_resource_archive: DeletedResourceArchive,
     pub instances: BTreeMap<Key, ProcessInstance>,

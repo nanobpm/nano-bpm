@@ -4671,7 +4671,20 @@ impl Engine {
                 // the message-start metadata, so a timer start (which pins
                 // nothing) of a since-deleted version is suppressed too.
                 let deleted = |k: Key| k != 0 && self.state.deleted_resources.contains_key(&k);
-                let pinned_deleted = deleted(pinned) || deleted(source_definition_key);
+                // A dispatch that pins no key (a pre-#1954 record decodes
+                // `source_definition_key = 0`; a plain/timer start pins no
+                // message-start key) cannot be matched to a tombstone by key,
+                // so a deleted version of this process id also proves the
+                // start final: otherwise it would be rejected retryably
+                // forever once every version is deleted.
+                let process_deleted = self
+                    .state
+                    .deleted_resource_archive
+                    .processes
+                    .values()
+                    .any(|d| d.definition.id == process_id);
+                let pinned_deleted =
+                    deleted(pinned) || deleted(source_definition_key) || process_deleted;
                 // A definition this partition has never installed (no
                 // surviving version, no deletion tombstone) is not final: the
                 // deployment may simply not have reached this partition yet.

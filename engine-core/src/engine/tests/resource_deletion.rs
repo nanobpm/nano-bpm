@@ -786,3 +786,36 @@ fn timer_start_dispatch_carries_its_definition_key() {
     assert!(!found.is_empty(), "no timer start was dispatched remotely");
     assert!(found.iter().all(|k| *k == key), "{found:?} != {key}");
 }
+
+/// A dispatch that pins no definition key (a pre-#1954 record decodes
+/// `source_definition_key = 0`; a plain start pins no message-start key)
+/// whose process's only version was deleted is final: suppressed with its
+/// delivery recorded, not rejected retryably forever.
+#[test]
+fn key_less_dispatched_start_after_only_version_deleted_is_suppressed() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    delete(&mut engine, v1).unwrap();
+    let events = engine
+        .apply_command(Command::DispatchStartInstance {
+            process_id: "orders".into(),
+            start_element_id: "start".into(),
+            variables: Default::default(),
+            tags: Vec::new(),
+            business_id: None,
+            message_start: None,
+            delivery_key: 82,
+            source_definition_key: 0,
+        })
+        .unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceCreated { .. })));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::RoutedDeliveryRecorded {
+            delivery_key: 82,
+            ..
+        }
+    )));
+}
