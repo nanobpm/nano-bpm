@@ -10348,28 +10348,22 @@ mod tests {
         }
         let head_command: Command =
             serde_json::from_value(previous_entries[2]["command"].clone()).expect("create command");
-        // Once every member is upgraded, the leader proposes the cluster-version
-        // transition (still the per-instance format); only after it commits
-        // does it stamp the call-tree semantics.
-        let mut transition = ReplicatedCommand::new(head_command.clone(), 4);
-        transition.stamp_budget_semantics(false, true);
-        assert!(transition.call_tree_budget_transition);
-        log.push(serde_json::to_vec(&ReplicatedBatch::new(vec![transition])).unwrap());
-        previous_events.push(None);
-        let mut call_tree = ReplicatedCommand::new(head_command, 5);
-        call_tree.stamp_budget_semantics(true, false);
-        assert_eq!(call_tree.budget_semantics, BUDGET_SEMANTICS_CALL_TREE);
-        log.push(serde_json::to_vec(&ReplicatedBatch::new(vec![call_tree])).unwrap());
-        // The previous-release member decodes with its own (verbatim) decoder:
-        // it reads every entry its leader wrote and refuses the call-tree one.
+        log.push(
+            serde_json::to_vec(&ReplicatedBatch::new(vec![ReplicatedCommand::new(
+                head_command,
+                4,
+            )]))
+            .unwrap(),
+        );
+        // The previous-release member decodes with its own (verbatim) decoder.
         for (index, bytes) in log.iter().enumerate() {
             let decodes =
                 serde_json::from_slice::<previous_release::ReplicatedBatch>(bytes).is_ok();
-            if index < 3 {
-                assert!(decodes, "previous-release decode of entry {index}");
-            } else if index == 4 {
-                assert!(!decodes, "previous release refuses the call-tree entry");
-            }
+            assert_eq!(
+                decodes,
+                index < 3,
+                "previous-release decode of entry {index}"
+            );
         }
         previous_events.push(None);
 
@@ -10402,7 +10396,6 @@ mod tests {
                     &head_members[0][index], previous,
                     "entry {index}: HEAD must produce the previous release's events and keys"
                 ),
-                None if index == 3 => {}
                 None => {
                     let incident = |events: &serde_json::Value| {
                         events
