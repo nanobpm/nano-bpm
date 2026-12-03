@@ -373,6 +373,7 @@ pub(crate) async fn webhook_ingest(
     idem_key: Option<&str>,
     body: &Json,
 ) -> Result<EnqueueOutcome, TriggerError> {
+    validate_trigger_id(trigger_id)?;
     let manifest = read_manifest(project)?;
     let t = manifest
         .get("triggers")
@@ -388,35 +389,106 @@ pub(crate) async fn webhook_ingest(
     // kinds (`cron`/`file`/`manual`) and unrecognised kinds are refused — they
     // are not driven by HTTP ingress.
     let kind = t.get("type").and_then(Json::as_str).unwrap_or("");
-    let accepts_ingress = kind == "webhook"
-        || (!super::trigger_sources::is_builtin(kind)
-            && super::trigger_sources::known_kinds().contains(kind));
-    if !accepts_ingress {
+    if !accepts_ingress(kind) {
         return Err(TriggerError::Manifest(format!(
             "trigger '{trigger_id}' (type '{kind}') does not accept webhook ingress"
         )));
     }
-    let auth = t
+    // Issue #2299: EVERY ingress-accepting trigger (webhook and pack source)
+    // is authenticated — there is no unauthenticated ingress.
+    let expected = ingress_secret(project, trigger_id, t)?;
+    check_token(&expected, provided_token)?;
+    enqueue(project, trigger_id, idem_key, body).await
+}
+
+/// Whether a trigger of `kind` accepts HTTP ingress: the passive `webhook`
+/// source and any pack source (a recognised non-core kind, ADR 0025 §6).
+fn accepts_ingress(kind: &str) -> bool {
+    kind == "webhook" || is_pack_kind(kind)
+}
+
+/// A recognised trigger kind contributed by an installed pack.
+fn is_pack_kind(kind: &str) -> bool {
+    !super::trigger_sources::is_builtin(kind)
+        && super::trigger_sources::known_kinds().contains(kind)
+}
+
+/// The `auth` a trigger is held to: its declared `auth`, or — for a pack
+/// source that declares none — the generated local secret, so a hand-written
+/// pack trigger is never an unauthenticated ingress (issue #2299). A
+/// `webhook` without `auth` has no effective auth and is refused.
+fn effective_auth<'a>(kind: &str, t: &'a Json) -> Option<&'a str> {
+    match t
         .get("auth")
         .and_then(Json::as_str)
-        .filter(|s| !s.trim().is_empty());
-    match auth {
-        Some(auth) => {
-            let expected = webhook_expected_secret(project, trigger_id, auth)?;
-            check_token(&expected, provided_token)?;
-        }
-        // Issue #2299: a `webhook` trigger always requires a secret (one is
-        // generated when the trigger is created). Pack sources keep their
-        // optional `auth`.
-        None if kind == "webhook" => {
-            return Err(TriggerError::Unauthorized(format!(
-                "webhook trigger '{trigger_id}' has no secret; set its `auth` \
-                 (\"{LOCAL_SECRET_AUTH}\" or \"env:{WEBHOOK_AUTH_ENV_PREFIX}…\") to accept events"
-            )));
-        }
-        None => {}
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(a) => Some(a),
+        None if is_pack_kind(kind) => Some(LOCAL_SECRET_AUTH),
+        None => None,
     }
-    enqueue(project, trigger_id, idem_key, body).await
+}
+
+/// The secret an ingress-accepting trigger expects. Fails closed: a trigger
+/// with no resolvable secret refuses every event (issue #2299).
+fn ingress_secret(project: &str, trigger_id: &str, t: &Json) -> Result<String, TriggerError> {
+    let kind = t.get("type").and_then(Json::as_str).unwrap_or("");
+    match effective_auth(kind, t) {
+        Some(auth) => webhook_expected_secret(project, trigger_id, auth),
+        None => Err(TriggerError::Unauthorized(format!(
+            "trigger '{trigger_id}' has no secret; set its `auth` \
+             (\"{LOCAL_SECRET_AUTH}\" or \"env:{WEBHOOK_AUTH_ENV_PREFIX}…\") to accept events"
+        ))),
+    }
+}
+
+/// The token a pack driver presents to the ingress (issue #2299). Resolved
+/// through the same [`ingress_secret`] the ingress checks, so the driver can
+/// never be handed an arbitrary (non-`NANO_WEBHOOK_`) env var. A pack trigger
+/// relying on the implicit local secret gets one generated on first launch.
+pub(crate) fn pack_driver_token(
+    project: &str,
+    trigger_id: &str,
+    trigger: &Json,
+) -> Result<String, TriggerError> {
+    validate_trigger_id(trigger_id)?;
+    let kind = trigger.get("type").and_then(Json::as_str).unwrap_or("");
+    if effective_auth(kind, trigger) == Some(LOCAL_SECRET_AUTH) {
+        let _guard = trigger_write_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if local_webhook_secret(project, trigger_id)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        {
+            store_new_local_secret(project, trigger_id)?;
+        }
+    }
+    ingress_secret(project, trigger_id, trigger)
+}
+
+/// Longest trigger id accepted.
+const MAX_TRIGGER_ID_LEN: usize = 64;
+
+/// Allow-list for trigger identifiers (issue #2299): ASCII letters, digits,
+/// `_`, `-` and `.`, not starting with `.`, at most [`MAX_TRIGGER_ID_LEN`].
+/// The id is interpolated into the ingress URL, the secret-store key and pack
+/// driver env, so anything else (path separators, `..`, whitespace, control
+/// or shell metacharacters) is refused at every entry point.
+pub(crate) fn validate_trigger_id(id: &str) -> Result<(), TriggerError> {
+    let ok = !id.is_empty()
+        && id.len() <= MAX_TRIGGER_ID_LEN
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(TriggerError::Manifest(format!(
+            "invalid trigger id (allowed: A-Z a-z 0-9 _ - ., max {MAX_TRIGGER_ID_LEN}, not starting with '.')"
+        )))
+    }
 }
 
 /// `auth` value meaning "the secret generated for this trigger when it was
@@ -593,6 +665,12 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
             // before writing, and propagate failure.
             f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
+        // Windows has no mode bits: a new file inherits the parent's DACL,
+        // which commonly grants `Users` read. Replace it with an owner-only,
+        // non-inheriting DACL (the 0600 equivalent) before any secret byte is
+        // written, and fail closed if that cannot be done (issue #2299).
+        #[cfg(windows)]
+        restrict_to_owner_windows(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
@@ -601,6 +679,38 @@ fn write_private_file(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<(
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// The `icacls` arguments that give `path` an owner-only DACL: drop every
+/// inherited ACE (`/inheritance:r`) and grant full control to `OWNER RIGHTS`
+/// (well-known SID `S-1-3-4`, locale-independent) only. Only the path and a
+/// SID are passed — never secret material (issue #2299).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn owner_only_acl_args(path: &std::path::Path) -> Vec<std::ffi::OsString> {
+    vec![
+        path.as_os_str().to_os_string(),
+        "/inheritance:r".into(),
+        "/grant:r".into(),
+        "*S-1-3-4:F".into(),
+        "/q".into(),
+    ]
+}
+
+#[cfg(windows)]
+fn restrict_to_owner_windows(path: &std::path::Path) -> std::io::Result<()> {
+    let status = std::process::Command::new("icacls")
+        .args(owner_only_acl_args(path))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "icacls could not restrict the secret file to its owner ({status})"
+        )))
+    }
 }
 
 /// Resolve the secret a trigger's `auth` names. `local` reads the generated
@@ -645,6 +755,7 @@ fn webhook_expected_secret(
 /// local operator (the only caller that layer admits) is not asked to present
 /// it, but an event is never enqueued for a trigger the ingress would refuse.
 pub(crate) fn check_enqueue_target(project: &str, trigger_id: &str) -> Result<(), TriggerError> {
+    validate_trigger_id(trigger_id)?;
     let manifest = read_manifest(project)?;
     let t = manifest
         .get("triggers")
@@ -655,15 +766,15 @@ pub(crate) fn check_enqueue_target(project: &str, trigger_id: &str) -> Result<()
         })
         .ok_or_else(|| TriggerError::Manifest(format!("no trigger '{trigger_id}' in manifest")))?;
     let kind = t.get("type").and_then(Json::as_str).unwrap_or("");
+    if accepts_ingress(kind) {
+        return ingress_secret(project, trigger_id, t).map(|_| ());
+    }
     match t
         .get("auth")
         .and_then(Json::as_str)
         .filter(|s| !s.trim().is_empty())
     {
         Some(auth) => webhook_expected_secret(project, trigger_id, auth).map(|_| ()),
-        None if kind == "webhook" => Err(TriggerError::Unauthorized(format!(
-            "webhook trigger '{trigger_id}' has no secret"
-        ))),
         None => Ok(()),
     }
 }
@@ -1280,6 +1391,7 @@ pub(crate) fn add_trigger(
     if id.is_empty() {
         return Err(TriggerError::Manifest("trigger id is required".into()));
     }
+    validate_trigger_id(id)?;
     if kind.trim().is_empty() {
         return Err(TriggerError::Manifest(
             "trigger type (source kind) is required".into(),
@@ -1353,8 +1465,9 @@ pub(crate) fn add_trigger(
         obj.insert("connection".into(), json!(c));
     }
     obj.insert("action".into(), action.clone());
-    // Issue #2299: every webhook trigger is born with a generated secret.
-    if kind == "webhook" {
+    // Issue #2299: every ingress-accepting trigger (webhook or pack source)
+    // is born with a generated secret.
+    if accepts_ingress(kind) {
         store_new_local_secret(project, id)?;
         obj.insert("auth".into(), json!(LOCAL_SECRET_AUTH));
     }
@@ -2921,6 +3034,246 @@ for (let i = 0; i < 100; i++) {
         unsafe {
             std::env::remove_var(var);
         }
+    }
+
+    // --- issue #2299: remote pack-trigger ingress is authenticated --------
+
+    /// Install a throwaway pack contributing trigger kind `testpackkind`;
+    /// returns its root (caller removes it and the env var).
+    fn install_test_trigger_pack() -> std::path::PathBuf {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let ext_root = std::env::temp_dir().join(format!(
+            "nano-trig-auth-ext-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        let pack = ext_root.join("nano-ide-trigger-authpack");
+        let _ = std::fs::remove_dir_all(&ext_root);
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(
+            pack.join("nano-ide.ext.json"),
+            r#"{ "id": "nano-ide-trigger-authpack", "kind": "trigger", "displayName": "Auth pack",
+                 "triggerSources": [ { "kind": "testpackkind", "displayName": "T", "driver": "driver.ts" } ] }"#,
+        )
+        .unwrap();
+        unsafe {
+            std::env::set_var("NANOBPMN_EXTENSIONS_DIR", &ext_root);
+        }
+        ext_root
+    }
+
+    fn uninstall_test_trigger_pack(root: &std::path::Path) {
+        unsafe {
+            std::env::remove_var("NANOBPMN_EXTENSIONS_DIR");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn pack_trigger_without_auth_refuses_unauthenticated_ingress() {
+        let _g = lock();
+        let root = install_test_trigger_pack();
+        assert!(
+            is_pack_kind("testpackkind"),
+            "test pack kind must be recognised"
+        );
+        let name = setup_app(
+            r#", "triggers": [
+                { "id": "sensor", "type": "testpackkind", "action": { "start": "p" } }
+            ]"#,
+        );
+        // No secret provisioned yet: no token, and any guessed token, is refused.
+        assert!(
+            webhook_ingest(&name, "sensor", None, None, &json!({}))
+                .await
+                .is_err()
+        );
+        assert!(
+            webhook_ingest(&name, "sensor", Some("guess"), None, &json!({}))
+                .await
+                .is_err()
+        );
+        // The driver's token is provisioned and then held by the ingress:
+        // missing / wrong tokens are Unauthorized.
+        let manifest = read_manifest(&name).unwrap();
+        let t = &manifest["triggers"][0];
+        let token = pack_driver_token(&name, "sensor", t).expect("driver token");
+        assert_eq!(token.len(), 64);
+        assert_eq!(ingress_secret(&name, "sensor", t).unwrap(), token);
+        assert!(matches!(
+            webhook_ingest(&name, "sensor", None, None, &json!({})).await,
+            Err(TriggerError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            webhook_ingest(&name, "sensor", Some("wrong"), None, &json!({})).await,
+            Err(TriggerError::Unauthorized(_))
+        ));
+        // Stable across driver restarts (no secret rotation per launch).
+        assert_eq!(pack_driver_token(&name, "sensor", t).unwrap(), token);
+        uninstall_test_trigger_pack(&root);
+    }
+
+    #[test]
+    fn add_pack_trigger_is_born_with_a_local_secret() {
+        let _g = lock();
+        let root = install_test_trigger_pack();
+        let name = setup_app("");
+        add_trigger(
+            &name,
+            "sensor",
+            "testpackkind",
+            &std::collections::BTreeMap::new(),
+            None,
+            &json!({ "start": "p" }),
+        )
+        .unwrap();
+        let manifest = read_manifest(&name).unwrap();
+        assert_eq!(manifest["triggers"][0]["auth"], json!(LOCAL_SECRET_AUTH));
+        assert!(local_webhook_secret(&name, "sensor").is_some());
+        uninstall_test_trigger_pack(&root);
+    }
+
+    #[test]
+    fn pack_driver_token_never_forwards_arbitrary_env() {
+        let _g = lock();
+        let root = install_test_trigger_pack();
+        let var = "NANO_TEST_NOT_A_WEBHOOK_VAR_2299";
+        unsafe {
+            std::env::set_var(var, "cloud-credential");
+        }
+        let name = setup_app(
+            r#", "triggers": [
+                { "id": "sensor", "type": "testpackkind", "auth": "env:NANO_TEST_NOT_A_WEBHOOK_VAR_2299", "action": { "start": "p" } }
+            ]"#,
+        );
+        let manifest = read_manifest(&name).unwrap();
+        let r = pack_driver_token(&name, "sensor", &manifest["triggers"][0]);
+        unsafe {
+            std::env::remove_var(var);
+        }
+        uninstall_test_trigger_pack(&root);
+        match r {
+            Ok(tok) => panic!("an un-prefixed env var was forwarded: {tok}"),
+            Err(e) => assert!(!e.to_string().contains("cloud-credential")),
+        }
+    }
+
+    #[test]
+    fn trigger_id_allow_list() {
+        for ok in [
+            "hook",
+            "a",
+            "sensor_1",
+            "my-hook.v2",
+            &"x".repeat(MAX_TRIGGER_ID_LEN),
+        ] {
+            assert!(validate_trigger_id(ok).is_ok(), "{ok:?} should be accepted");
+        }
+        for bad in [
+            "",
+            ".hidden",
+            "..",
+            "../etc/passwd",
+            "a/b",
+            "a\\b",
+            "a b",
+            "$(rm -rf /)",
+            "a;b",
+            "a`b`",
+            "a|b",
+            "a\nb",
+            "a\0b",
+            "caf\u{e9}",
+            "%2e%2e",
+            &"x".repeat(MAX_TRIGGER_ID_LEN + 1),
+        ] {
+            assert!(
+                validate_trigger_id(bad).is_err(),
+                "{bad:?} should be refused"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn malicious_trigger_ids_are_refused_at_every_entry_point() {
+        let _g = lock();
+        let name = setup_app("");
+        for bad in ["../x", "a/b", "$(id)", "a b"] {
+            assert!(matches!(
+                webhook_ingest(&name, bad, Some("t"), None, &json!({})).await,
+                Err(TriggerError::Manifest(_))
+            ));
+            assert!(matches!(
+                check_enqueue_target(&name, bad),
+                Err(TriggerError::Manifest(_))
+            ));
+            assert!(matches!(
+                add_trigger(
+                    &name,
+                    bad,
+                    "webhook",
+                    &std::collections::BTreeMap::new(),
+                    None,
+                    &json!({ "start": "p" })
+                ),
+                Err(TriggerError::Manifest(_))
+            ));
+            assert!(pack_driver_token(&name, bad, &json!({ "type": "webhook" })).is_err());
+        }
+    }
+
+    // --- issue #2299: secret files are owner-only on every platform -------
+
+    #[test]
+    fn owner_only_acl_args_grant_only_owner_and_carry_no_secret() {
+        let p = std::path::Path::new("C:/proj/.nano/webhook-secrets.json.1.0.tmp");
+        let args: Vec<String> = owner_only_acl_args(p)
+            .into_iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(args[0], p.to_string_lossy());
+        assert!(args.contains(&"/inheritance:r".to_string()));
+        let grants: Vec<&String> = args
+            .iter()
+            .filter(|a| a.contains(':') && a.starts_with('*'))
+            .collect();
+        assert_eq!(
+            grants,
+            vec![&"*S-1-3-4:F".to_string()],
+            "only OWNER RIGHTS is granted"
+        );
+    }
+
+    #[test]
+    fn write_private_file_is_owner_only() {
+        let dir = std::env::temp_dir().join(format!("nano-priv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("webhook-secrets.json");
+        write_private_file(&path, b"{\"t\":\"s3cret\"}").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{\"t\":\"s3cret\"}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("icacls")
+                .arg(&path)
+                .output()
+                .unwrap();
+            let acl = String::from_utf8_lossy(&out.stdout).to_string();
+            assert!(out.status.success(), "{acl}");
+            assert!(!acl.contains("(I)"), "no inherited ACE may remain: {acl}");
+            for broad in ["Everyone", "BUILTIN\\Users", "Authenticated Users"] {
+                assert!(!acl.contains(broad), "{broad} must not have access: {acl}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // --- issue #2299: webhook secrets are mandatory -----------------------
