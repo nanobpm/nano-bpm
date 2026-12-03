@@ -95,9 +95,9 @@ test('descendantPids walks the tree across process groups', () => {
 
 test('kills a grandchild in a separate process group on a breach', { skip: !linux }, () => {
   // `setsid` moves the grandchild into its own session/group, as the suite
-  // servers do with process_group(0); a group kill alone would miss it. It
-  // sleeps 1s before reporting so it is surely in its new group before the
-  // first breach sample.
+  // servers do with process_group(0); a group kill alone would miss it. The
+  // `--interval 1.5` guards the race: the first breach sample comes 1.5s after
+  // start, by which time the grandchild has surely moved into its new group.
   const r = spawnSync(
     'node',
     [script, '--min-mem-mb', '1000000000', '--interval', '1.5', '--', 'sh', '-c',
