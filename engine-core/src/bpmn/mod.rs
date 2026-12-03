@@ -349,8 +349,8 @@ pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
 enum FeelField {
     /// Never evaluated as FEEL (names, ids, documentation, unknown text).
     Literal,
-    /// FEEL only when it carries a leading `=` (extension attributes and
-    /// text, timer definitions).
+    /// FEEL only when it carries a leading `=` (extension-element
+    /// allowlisted attributes, timer definitions).
     Marked,
     /// Always FEEL, the `=` marker optional (flow conditions, conditional
     /// event conditions, multi-instance completion conditions).
@@ -367,34 +367,8 @@ fn text_field_rule(local: &str, in_extension: bool) -> FeelField {
             FeelField::Always
         }
         "timeDuration" | "timeDate" | "timeCycle" => FeelField::Marked,
-        _ if in_extension && is_read_extension(local) => FeelField::Marked,
         _ => FeelField::Literal,
     }
-}
-
-/// Whether the walker reads extension element `local` at all; any other
-/// extension element is ignored vendor metadata, never evaluated (#2377).
-fn is_read_extension(local: &str) -> bool {
-    matches!(
-        local,
-        "subscription"
-            | "calledDecision"
-            | "calledElement"
-            | "agentDefinition"
-            | "taskDefinition"
-            | "script"
-            | "assignmentDefinition"
-            | "taskSchedule"
-            | "priorityDefinition"
-            | "formDefinition"
-            | "adHoc"
-            | "loopCharacteristics"
-            | "input"
-            | "output"
-            | "linkedResource"
-            | "executionListener"
-            | "taskListener"
-    )
 }
 
 /// The [`FeelField`] rule for attribute `attr` of an element with local name
@@ -422,7 +396,22 @@ fn attr_field_rule(local: &str, attr: &str, in_extension: bool) -> FeelField {
         {
             FeelField::Always
         }
-        _ if in_extension && is_read_extension(local) => FeelField::Marked,
+        // Evaluated when `=`-marked: the explicit allowlist of extension
+        // attributes the walker hands to the expression evaluator. Every
+        // other extension attribute (ids, form references, link names,
+        // unknown vendor attributes) is literal or ignored (#2377).
+        ("calledDecision", "decisionId")
+        | ("calledElement", "processId")
+        | ("taskDefinition", "type" | "retries")
+        | ("assignmentDefinition", "assignee" | "candidateGroups" | "candidateUsers")
+        | ("taskSchedule", "dueDate" | "followUpDate")
+        | ("priorityDefinition", "priority")
+        | ("input" | "output", "source")
+        | ("executionListener" | "taskListener", "type" | "retries")
+            if in_extension =>
+        {
+            FeelField::Marked
+        }
         _ if in_extension => FeelField::Literal,
         // Evaluated when `=`-marked: call targets and message/signal names.
         ("callActivity", "calledElement") | ("message" | "signal", "name") => FeelField::Marked,
@@ -436,7 +425,7 @@ fn attr_field_rule(local: &str, attr: &str, in_extension: bool) -> FeelField {
 /// every instance on an incident.
 ///
 /// Only fields the runtime evaluates are checked, each under its own marker
-/// rule (#2377): extension attributes/text and timer definitions when
+/// rule (#2377): allowlisted extension attributes and timer definitions when
 /// `=`-marked, and flow / conditional / completion conditions always (they
 /// are FEEL without a marker). Literal values — names, documentation — are
 /// never evaluated and so never rejected.

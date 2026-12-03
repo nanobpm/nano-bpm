@@ -7141,6 +7141,16 @@ fn over_deep_ignored_extension_condition_and_mapping_target_still_deploy() {
         format!(
             r#"<zeebe:taskDefinition type="payment" /><vendor:meta xmlns:vendor="urn:v" note="{deep}">{deep}</vendor:meta>"#
         ),
+        // Recognized extensions are read by attribute only: their text and
+        // non-expression attributes are never evaluated (#2377).
+        format!(r#"<zeebe:taskDefinition type="payment">{deep}</zeebe:taskDefinition>"#),
+        format!(r#"<zeebe:taskDefinition type="payment" vendorHint="{deep}" />"#),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:linkedResources><zeebe:linkedResource resourceId="r" bindingType="latest" resourceType="RPA" linkName="{deep}" /></zeebe:linkedResources>"#
+        ),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:formDefinition externalReference="{deep}" />"#
+        ),
     ];
     for ext in cases {
         let xml = ORDER_BPMN.replace(r#"<zeebe:taskDefinition type="payment" />"#, &ext);
