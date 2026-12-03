@@ -89,6 +89,42 @@ impl Engine {
         }
     }
 
+    /// Charges one element activation of `instance_key` to the per-drain
+    /// budget (#2301) through the pure [`super::step_budget::admit`] kernel.
+    pub(super) fn charge_activation(&mut self, instance_key: Key) -> super::step_budget::Admission {
+        let used = self.activations_this_run.entry(instance_key).or_insert(0);
+        let (admission, next) = super::step_budget::admit(*used, self.activation_budget);
+        *used = next;
+        admission
+    }
+
+    /// The `STEP_BUDGET_EXCEEDED` incident (#2301) parking an activation the
+    /// per-command budget refused, with an activation redrive (re-tagged
+    /// `ActivationPending` by `gate_activated`, so the element rests in
+    /// `ACTIVATING` until resolution re-runs it).
+    pub(super) fn step_budget_incident(
+        &mut self,
+        instance_key: Key,
+        element_instance_key: Key,
+        element_id: String,
+    ) -> Event {
+        Event::IncidentRaised {
+            incident_key: self.mint_key(),
+            instance_key,
+            element_instance_key,
+            reason: format!(
+                "Process instance exceeded {} element activations in one command at '{element_id}' \
+                 (a cycle without a wait state?). Resolve the incident to continue.",
+                self.activation_budget
+            ),
+            element_id,
+            kind: state::IncidentKind::StepBudgetExceeded,
+            redrive: Some(state::IoMappingRedrive::Activation),
+            job_key: None,
+            created_at: self.now,
+        }
+    }
+
     /// Process a [`crate::Command::QuarantineOffheapOrphan`] (#1384): raise a durable,
     /// replicated [`state::IncidentKind::VariablesLost`] incident on an instance
     /// whose off-heap variable payload the host's storage layer found definitively

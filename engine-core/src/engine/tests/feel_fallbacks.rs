@@ -477,6 +477,28 @@ fn mi_input_collection_not_a_list_raises_incident_on_the_body() {
     assert!(engine.is_completed(inst));
 }
 
+/// #2301 item 5: an input collection over the cardinality limit raises an
+/// incident on the body instead of fanning out without bound; fixing the data
+/// and resolving retries the activation.
+#[test]
+fn mi_input_collection_over_the_cardinality_limit_raises_incident_on_the_body() {
+    let max = crate::engine::MAX_MULTI_INSTANCE_CARDINALITY;
+    let (mut engine, inst) = start(
+        mi_process(r#"inputCollection="=items" inputElement="item""#, ""),
+        vars(&[("items", Value::List(vec![Value::Int(1); max + 1]))]),
+    );
+    assert!(engine.pending_jobs().is_empty(), "no child may start");
+    let incident = extract_value_incident(&engine, "work", "multi-instance cardinality limit");
+    set_and_resolve(
+        &mut engine,
+        inst,
+        &incident,
+        &[("items", Value::List(vec![Value::Int(1)]))],
+    );
+    complete_one(&mut engine, "work");
+    assert!(engine.is_completed(inst));
+}
+
 // zeebe-cells: incident:EXTRACT_VALUE_ERROR
 #[test]
 fn mi_completion_condition_failure_raises_incident_on_the_child() {
