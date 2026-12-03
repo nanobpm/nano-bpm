@@ -47,13 +47,23 @@ fn dispatched_with_target_log() -> (Engine, Engine, Vec<Event>, Vec<Event>, Even
 /// `start-dispatch-ack-v1` envelope `ack` (#2404): `true` once every cluster
 /// member runs the protocol, `false` in a mixed-version cluster.
 fn dispatched_under(ack: bool) -> (Engine, Engine, Vec<Event>, Vec<Event>, Event) {
+    dispatched_under_each(ack, ack)
+}
+
+/// [`dispatched_under`] with the sender and target envelopes set
+/// independently: partitions activate the protocol on their own (#2404).
+fn dispatched_under_each(
+    sender_ack: bool,
+    target_ack: bool,
+) -> (Engine, Engine, Vec<Event>, Vec<Event>, Event) {
+    let ack = sender_ack;
     let mut sender = Engine::with_partition(0);
     sender.set_num_partitions(2);
     sender.set_start_dispatch_ack(ack);
     let mut log = sender.apply_command(Command::DeployProcess(def())).unwrap();
     let mut target = Engine::with_partition(1);
     target.set_num_partitions(2);
-    target.set_start_dispatch_ack(ack);
+    target.set_start_dispatch_ack(target_ack);
     let target_log = target
         .apply_command(Command::InstallDeployment {
             events: log.clone(),
@@ -87,6 +97,7 @@ fn routed(event: &Event) -> Command {
             message_start,
             delivery_key,
             source_definition_key,
+            ack_protocol,
             ..
         } => Command::DispatchStartInstance {
             process_id,
@@ -97,6 +108,7 @@ fn routed(event: &Event) -> Command {
             message_start,
             delivery_key,
             source_definition_key,
+            ack_protocol,
         },
         Event::StartInstanceDispatchDelivered {
             delivery_key,
@@ -555,4 +567,44 @@ fn a_pre_latch_dispatch_delivered_after_the_latch_is_not_duplicated() {
         .iter()
         .any(|e| matches!(e, Event::StartInstanceDispatchDelivered { .. })));
     assert_eq!(instances(&target), 1);
+}
+
+/// Partitions activate `start-dispatch-ack-v1` independently (#2404): a sender
+/// past its latch re-drives the dispatch until it sees a receipt, so a target
+/// whose own latch is not yet active must NOT record it unpinned (an evictable
+/// dedup entry would let the re-drive mint a duplicate). It rejects retryably,
+/// records nothing, and once its protocol activates the re-drive is delivered
+/// with a pinned entry and a receipt.
+#[test]
+fn ack_protocol_dispatch_to_an_unlatched_target_is_deferred_not_recorded_unpinned() {
+    let (_sender, mut target, _log, _tlog, dispatch) = dispatched_under_each(true, false);
+    let Event::StartInstanceDispatched {
+        delivery_key,
+        ack_protocol,
+        ..
+    } = dispatch
+    else {
+        unreachable!()
+    };
+    assert!(
+        ack_protocol,
+        "the latched sender requires the receipt protocol"
+    );
+    // The target's capability gate is closed (e.g. it lost contact with a
+    // member), so it has not latched.
+    let err = target.apply_command(routed(&dispatch)).unwrap_err();
+    assert!(
+        matches!(err, EngineError::StartDispatchAckPending { delivery_key: k } if k == delivery_key),
+        "{err:?}"
+    );
+    assert!(!target.state.routed_deliveries.contains(delivery_key));
+    assert!(!target.start_dispatch_ack_required());
+    // The protocol activates on the target: the re-drive now lands pinned.
+    target.set_start_dispatch_ack(true);
+    let events = target.apply_command(routed(&dispatch)).unwrap();
+    assert!(target.state.routed_deliveries.is_awaiting_ack(delivery_key));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::StartInstanceDispatchDelivered { delivery_key: k, .. } if *k == delivery_key
+    )));
 }

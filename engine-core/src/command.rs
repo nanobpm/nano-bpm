@@ -914,6 +914,14 @@ pub enum Command {
         /// (legacy record).
         #[cfg_attr(feature = "serde", serde(default))]
         source_definition_key: Key,
+        /// The sender's [`crate::Event::StartInstanceDispatched::ack_protocol`]
+        /// marker (#2404): the sender re-drives this dispatch until it sees a
+        /// receipt, so the target must pin its dedup entry. A target whose own
+        /// `start-dispatch-ack-v1` latch is not active rejects it retryably
+        /// ([`crate::EngineError::StartDispatchAckPending`]) instead of recording
+        /// an unpinned (evictable) entry. `false` for legacy records.
+        #[cfg_attr(feature = "serde", serde(default))]
+        ack_protocol: bool,
     },
     /// Release the message-start lock `(process_id, correlation_key)` held by
     /// message `message_key` on this partition (#2137), routed by the host

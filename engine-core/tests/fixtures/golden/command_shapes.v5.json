@@ -236,6 +236,7 @@
   "DeployResources.to",
   "DeployResources.xml",
   "DispatchStartInstance",
+  "DispatchStartInstance.ack_protocol",
   "DispatchStartInstance.business_id",
   "DispatchStartInstance.delivery_key",
   "DispatchStartInstance.message_start",
