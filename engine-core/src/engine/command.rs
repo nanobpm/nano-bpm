@@ -4672,6 +4672,15 @@ impl Engine {
                 // nothing) of a since-deleted version is suppressed too.
                 let deleted = |k: Key| k != 0 && self.state.deleted_resources.contains_key(&k);
                 let pinned_deleted = deleted(pinned) || deleted(source_definition_key);
+                // A definition this partition has never installed (no
+                // surviving version, no deletion tombstone) is not final: the
+                // deployment may simply not have reached this partition yet.
+                // Reject retryably so the delivery is NOT recorded and the
+                // sender re-delivers, rather than losing the start (#1954).
+                // A tombstoned definition is final and suppressed below.
+                if target.is_none() && !pinned_deleted {
+                    return Err(EngineError::DefinitionNotYetInstalled { process_id });
+                }
                 let target_suspended = pinned_deleted
                     || target.is_none()
                     || self

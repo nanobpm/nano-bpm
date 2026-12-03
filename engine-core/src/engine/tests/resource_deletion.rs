@@ -646,7 +646,8 @@ fn dispatched_message_start_delivered_after_deletion_starts_nothing() {
 }
 
 /// A plain dispatched start whose process has no surviving definition (its
-/// only version was deleted) mints no definition-less instance.
+/// only version was deleted, so a tombstone proves it final) mints no
+/// definition-less instance, and the delivery is recorded.
 #[test]
 fn dispatched_start_with_no_surviving_definition_starts_nothing() {
     let mut engine = Engine::new();
@@ -661,7 +662,7 @@ fn dispatched_start_with_no_surviving_definition_starts_nothing() {
             business_id: None,
             message_start: None,
             delivery_key: 79,
-            source_definition_key: 0,
+            source_definition_key: v1,
         })
         .unwrap();
     assert!(!events
@@ -671,6 +672,47 @@ fn dispatched_start_with_no_surviving_definition_starts_nothing() {
         e,
         Event::RoutedDeliveryRecorded {
             delivery_key: 79,
+            ..
+        }
+    )));
+}
+
+/// A dispatched start for a process this partition has never installed (no
+/// surviving definition, no tombstone) is not final — the deployment may not
+/// have reached it yet. It is rejected retryably (`DefinitionNotYetInstalled`,
+/// 503, not environmental), records no delivery and mints nothing; once the
+/// deployment lands, the re-delivery starts the instance (#1954).
+#[test]
+fn dispatched_start_before_definition_installed_is_retryable_not_lost() {
+    let mut engine = Engine::new();
+    let dispatch = Command::DispatchStartInstance {
+        process_id: "orders".into(),
+        start_element_id: "start".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        message_start: None,
+        delivery_key: 81,
+        source_definition_key: 4242,
+    };
+    let err = engine.apply_command(dispatch.clone()).unwrap_err();
+    assert!(
+        matches!(&err, EngineError::DefinitionNotYetInstalled { process_id } if process_id == "orders"),
+        "{err:?}"
+    );
+    let p = err.problem();
+    assert_eq!(p.status, 503);
+    assert!(p.retryable);
+    assert!(!err.is_environmental());
+    deploy(&mut engine, orders("a"));
+    let events = engine.apply_command(dispatch).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceCreated { .. })));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::RoutedDeliveryRecorded {
+            delivery_key: 81,
             ..
         }
     )));

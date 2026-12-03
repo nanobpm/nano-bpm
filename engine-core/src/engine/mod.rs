@@ -1249,6 +1249,12 @@ pub enum EngineError {
     /// read back right now, so the command was not applied (#1388). Transient
     /// and retryable (503) — distinct from [`EngineError::InstanceNotFound`].
     InstanceUnavailable { instance_key: Key },
+    /// A routed start named a process this partition has no installed
+    /// definition for and no deletion tombstone of: the deployment has not
+    /// reached this partition yet (#1954). Retryable (503) and deterministic
+    /// (not environmental): every replica rejects it alike, the delivery is not
+    /// recorded, and the sender re-delivers.
+    DefinitionNotYetInstalled { process_id: String },
 }
 
 impl std::fmt::Display for EngineError {
@@ -1445,6 +1451,12 @@ impl std::fmt::Display for EngineError {
                     f,
                     "process instance {instance_key} is temporarily unavailable \
                      (its off-heap state could not be read); retry"
+                )
+            }
+            EngineError::DefinitionNotYetInstalled { process_id } => {
+                write!(
+                    f,
+                    "process {process_id} is not yet installed on this partition; retry"
                 )
             }
             EngineError::InstanceTransitionInvalid {
@@ -1797,6 +1809,7 @@ impl EngineError {
             // prefix reaches the same verdict, so the rejection itself is
             // replicated truth.
             EngineError::ProcessNotFound { .. }
+            | EngineError::DefinitionNotYetInstalled { .. }
             | EngineError::ProcessDefinitionSuspended { .. }
             | EngineError::DecisionNotFound { .. }
             | EngineError::ResourceNotFound { .. }
