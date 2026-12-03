@@ -8,27 +8,49 @@ MAXBKLOG="${1:-default}"; CAP="${2:-100000}"; LIVENESS="${3:-600000}"
 # Read-model exporter A/B (pluggable-exporter epic #133): set NANO_EXP_MODE=remote|tee
 # and NANO_EXP_ENDPOINT=http://<exporter-vm>:9700/ingest to run nodes off-node.
 EXP_MODE="${NANO_EXP_MODE:-}"; EXP_ENDPOINT="${NANO_EXP_ENDPOINT:-}"
+# Every value below is interpolated into the remote ssh command line, so each is
+# validated here in EVERY exporter mode, BEFORE the destructive stop+wipe loop
+# (#2302): shell metacharacters would be executed by the remote shell, and
+# whitespace/control characters cannot travel in the HTTP header that carries a
+# secret (and both services reject blank secrets).
+ssh_safe() { # <name> <value>: reject shell metacharacters
+  case "$2" in
+    *[\"\$\`\\]*|*"'"*) echo "deploy.sh: $1 must not contain quotes, \$, backticks or backslashes; nothing was stopped or wiped" >&2; exit 2 ;;
+  esac
+}
+secret_safe() { # <name> <value>: ssh_safe + no whitespace/control characters
+  ssh_safe "$1" "$2"
+  case "$2" in
+    *[[:space:][:cntrl:]]*) echo "deploy.sh: $1 must not contain whitespace or control characters; nothing was stopped or wiped" >&2; exit 2 ;;
+  esac
+}
+case "$EXP_MODE" in
+  ""|sqlite|tee|remote) ;;
+  *) echo "deploy.sh: NANO_EXP_MODE must be sqlite, tee or remote; nothing was stopped or wiped" >&2; exit 2 ;;
+esac
+ssh_safe NANO_EXP_ENDPOINT "$EXP_ENDPOINT"
+case "$EXP_ENDPOINT" in
+  *[[:space:][:cntrl:]]*) echo "deploy.sh: NANO_EXP_ENDPOINT must not contain whitespace or control characters; nothing was stopped or wiped" >&2; exit 2 ;;
+esac
 # Falcon cluster-channel secret (ADR 0039). REQUIRED: a multi-node gateway refuses
-# to start without NANOBPMN_CLUSTER_SECRET (#2302). Validated here, BEFORE the
-# destructive stop+wipe loop below, so a missing secret never wipes the cluster.
+# to start without NANOBPMN_CLUSTER_SECRET (#2302).
 CLUSTER_SECRET="${NANO_CLUSTER_SECRET:-}"
 if [ -z "$CLUSTER_SECRET" ]; then
   echo "deploy.sh: NANO_CLUSTER_SECRET is required (multi-node gateways refuse to start without it, #2302); nothing was stopped or wiped" >&2
   exit 2
 fi
+secret_safe NANO_CLUSTER_SECRET "$CLUSTER_SECRET"
 # Shared nano-exporter secret (#2302 item 5): required for remote/tee export (the
 # exporter 401s unauthenticated batches and the node retries them forever).
-# Validated BEFORE the destructive stop+wipe loop.
 EXPORTER_SECRET="${NANO_EXPORTER_SECRET:-}"
+secret_safe NANO_EXPORTER_SECRET "$EXPORTER_SECRET"
 if [ -n "$EXP_MODE" ] && [ "$EXP_MODE" != "sqlite" ]; then
   if [ -z "$EXPORTER_SECRET" ]; then
     echo "deploy.sh: NANO_EXPORTER_SECRET is required for NANO_EXP_MODE=$EXP_MODE (the exporter rejects unauthenticated batches, #2302); nothing was stopped or wiped" >&2
     exit 2
   fi
-  case "$EXPORTER_SECRET" in
-    *[\"\$\`\\]*) echo "deploy.sh: NANO_EXPORTER_SECRET must not contain quotes, \$, backticks or backslashes; nothing was stopped or wiped" >&2; exit 2 ;;
-    *"'"*) echo "deploy.sh: NANO_EXPORTER_SECRET must not contain a single quote; nothing was stopped or wiped" >&2; exit 2 ;;
-  esac
+else
+  EXPORTER_SECRET="" # unused off the remote/tee path: never forward it
 fi
 # A non-loopback listen requires NANOBPM_API_TOKEN of >= 32 chars (issue #2299);
 # the launcher reads it from NANO_API_TOKEN, forwarded to each node below. Validated

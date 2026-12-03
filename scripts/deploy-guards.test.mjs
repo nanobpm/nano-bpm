@@ -101,3 +101,36 @@ test('embedded launcher forwards the exporter secret into the systemd unit', () 
   const embedded = Buffer.from(lb64, 'base64').toString('utf8');
   assert.equal(embedded, src.split('\n').slice(5).join('\n'));
 });
+
+// Every value interpolated into the remote ssh command line is validated in EVERY
+// exporter mode, before the wipe (#2302 review): no shell metacharacters, no
+// whitespace/control characters (unusable in an HTTP header), no blank secrets.
+const SSH_BAD = ["a'b", 'a"b', 'a$(printf EXECUTED)b', 'a`id`b', 'a\\b'];
+const HEADER_BAD = ['   ', 'ab\ncd', 'ab\rcd', 'ab\tcd', 'ab cd', 'ab\x01cd'];
+for (const mode of [undefined, 'sqlite', 'remote']) {
+  const m = mode ? { NANO_EXP_MODE: mode } : {};
+  for (const bad of [...SSH_BAD, ...HEADER_BAD]) {
+    test(`mode ${mode ?? 'default'}: cluster secret ${JSON.stringify(bad)} rejected, nothing wiped`, () => {
+      const r = run({ ...OK, ...m, NANO_EXPORTER_SECRET: 'e'.repeat(40), NANO_CLUSTER_SECRET: bad });
+      assert.equal(r.status, 2);
+      assert.equal(r.sshCalled, false);
+    });
+    test(`mode ${mode ?? 'default'}: exporter secret ${JSON.stringify(bad)} rejected, nothing wiped`, () => {
+      const r = run({ ...OK, ...m, NANO_EXPORTER_SECRET: bad });
+      assert.equal(r.status, 2);
+      assert.equal(r.sshCalled, false);
+    });
+  }
+  for (const bad of SSH_BAD) {
+    test(`mode ${mode ?? 'default'}: exporter endpoint ${JSON.stringify(bad)} rejected, nothing wiped`, () => {
+      const r = run({ ...OK, ...m, NANO_EXPORTER_SECRET: 'e'.repeat(40), NANO_EXP_ENDPOINT: bad });
+      assert.equal(r.status, 2);
+      assert.equal(r.sshCalled, false);
+    });
+  }
+}
+
+test('valid sqlite deployment passes the guards and reaches ssh', () => {
+  const r = run({ ...OK, NANO_EXP_MODE: 'sqlite' });
+  assert.equal(r.sshCalled, true, r.stderr);
+});
