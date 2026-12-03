@@ -5058,6 +5058,16 @@ impl Journal {
         self.engine.set_message_correlation_ack_v2(enabled);
     }
 
+    /// Sets, for the NEXT applied command, the replicated call-tree budget
+    /// transition bit (#2370; see [`Engine::set_call_tree_budget_transition`]):
+    /// the committed cluster-version transition after which the leader stamps
+    /// call-tree budget semantics. Refused outside a Raft entry on a
+    /// replicated-apply journal, like the capability envelopes.
+    pub fn set_call_tree_budget_transition(&mut self, enabled: bool) {
+        let enabled = enabled && self.capability_envelope_armable();
+        self.engine.set_call_tree_budget_transition(enabled);
+    }
+
     /// Whether the replicated capability envelopes (#1949, #2037) may be armed
     /// now: always on a non-replicated journal (its local tick is the only
     /// arbiter), only inside an open Raft entry on a replicated one (#2054).
@@ -5072,6 +5082,7 @@ impl Journal {
             self.engine.set_remote_buffered_delivery(false);
             self.engine.set_message_correlation_ack_v2(false);
             self.engine.set_event_gateway_runtime(false);
+            self.engine.set_call_tree_budget_transition(false);
             self.engine
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
         }
@@ -13638,6 +13649,7 @@ mod tests {
                 e,
                 Event::RemoteBufferedDeliveryActivated { .. }
                     | Event::MessageCorrelationAckV2Activated { .. }
+                    | Event::CallTreeBudgetActivated { .. }
             )
         })
     }
