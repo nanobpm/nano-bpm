@@ -1465,6 +1465,39 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         );
     }
 
+    // ---- Keyed start dispatch (#2404) ----------------------------------------
+    // A KEYED cross-partition start (minted on partition 1, as a real sender
+    // does), its lost-ack re-delivery, and the settlement of its pinned dedup
+    // entry. The previous release decodes the dispatch (its `delivery_key`
+    // predates #2404) and journals the same instance and ledger entry; head
+    // additionally pins the entry (`awaiting_ack`, golden-added: erased) and
+    // answers each delivery with `StartInstanceDispatchDelivered`, the
+    // ratified upgrade-boundary variant (`divergence-allowlist.json`). The
+    // re-delivery is deduplicated on both builds: no second instance.
+    g.scenario("keyed-start-dispatch");
+    let keyed_dispatch = json!({"DispatchStartInstance": {
+        "process_id": "starters", "start_element_id": "ms", "variables": {},
+        "tags": [], "business_id": null,
+        "delivery_key": nanobpmn_engine_core::compose_key(1, 2404)
+    }});
+    let mut keyed_starts = 0;
+    for _ in 0..2 {
+        keyed_starts += g
+            .push_json(keyed_dispatch.clone())
+            .iter()
+            .filter(|e| e.get("ProcessInstanceCreated").is_some())
+            .count();
+    }
+    if g.exclude.is_empty() {
+        assert_eq!(
+            keyed_starts, 1,
+            "a keyed re-delivery mints no second instance"
+        );
+    }
+    g.push_json(json!({"SettleStartInstanceDispatch": {
+        "delivery_key": nanobpmn_engine_core::compose_key(1, 2404)
+    }}));
+
     let outcomes = std::mem::take(&mut g.outcomes);
     let labels = std::mem::take(&mut g.labels);
     (g.into_entries(), outcomes, labels)
