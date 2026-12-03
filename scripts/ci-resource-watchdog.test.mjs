@@ -10,9 +10,11 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 
 import {
+  RUN_MARKER,
   WATCHDOG_EXIT,
   breach,
   descendantPids,
+  environHasMarker,
   parseArgs,
   parseMeminfo,
   sample,
@@ -120,6 +122,44 @@ test('kills a grandchild in a separate process group on a breach', { skip: !linu
     spawnSync('sleep', ['0.05']);
   }
   assert.equal(gone(), true, 'a separate-group descendant must be killed too');
+});
+
+test('environHasMarker matches only the exact run token', () => {
+  const env = `PATH=/bin\0${RUN_MARKER}=abc\0HOME=/x\0`;
+  assert.equal(environHasMarker(env, 'abc'), true);
+  assert.equal(environHasMarker(env, 'ab'), false);
+  assert.equal(environHasMarker(`${RUN_MARKER}=abcd\0`, 'abc'), false);
+  assert.equal(environHasMarker('', 'abc'), false);
+});
+
+test('kills a separate-group descendant whose launcher already exited', { skip: !linux }, () => {
+  // The `( … & )` subshell launcher exits at once, so the setsid'd server is
+  // reparented away from the command's tree before the breach; a PPID walk
+  // cannot reach it, the run marker in its environment can.
+  const r = spawnSync(
+    'node',
+    [script, '--min-mem-mb', '1000000000', '--interval', '1.5', '--', 'sh', '-c',
+      '(setsid sh -c \'echo $$; exec sleep 60\' &); exec sleep 60'],
+    { encoding: 'utf8', timeout: 20000 },
+  );
+  assert.equal(r.status, WATCHDOG_EXIT, r.stderr);
+  const pid = Number(r.stdout.trim());
+  assert.ok(pid > 0, r.stdout);
+  const gone = () => {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+    } catch {
+      return true;
+    }
+  };
+  const deadline = Date.now() + 10000;
+  while (!gone() && Date.now() < deadline) {
+    spawnSync('sleep', ['0.05']);
+  }
+  const alive = !gone();
+  if (alive) spawnSync('kill', ['-9', String(pid)]);
+  assert.equal(alive, false, 'a reparented descendant must be killed too');
 });
 
 test('runs main() from a spaced checkout path (no fail-open entry guard)', { skip: !linux }, () => {

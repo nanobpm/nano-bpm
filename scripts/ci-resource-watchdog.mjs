@@ -24,6 +24,7 @@
 // Linux only (reads /proc).
 
 import { spawn, spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { readFileSync, readdirSync, realpathSync, statfsSync } from 'node:fs';
 import { constants as osConstants, tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -197,6 +198,33 @@ function processTable() {
   return table;
 }
 
+/** Environment variable carrying a per-run token. Every process the command
+ * starts inherits it, and `/proc/<pid>/environ` keeps it after the process is
+ * reparented (its launcher exited), which a PPID walk cannot follow (#2425). */
+export const RUN_MARKER = 'NANO_CI_WATCHDOG_RUN';
+
+/** True when a raw `/proc/<pid>/environ` buffer carries `RUN_MARKER=token`. */
+export function environHasMarker(environ, token) {
+  const want = `${RUN_MARKER}=${token}`;
+  return environ.split('\0').includes(want);
+}
+
+/** Pids (other than this process) whose environment carries the run token. */
+function markedPids(token) {
+  const out = [];
+  for (const name of readdirSync('/proc')) {
+    if (!/^\d+$/.test(name) || Number(name) === process.pid) continue;
+    try {
+      if (environHasMarker(readFileSync(`/proc/${name}/environ`, 'latin1'), token)) {
+        out.push(Number(name));
+      }
+    } catch {
+      // Exited, or not ours to read.
+    }
+  }
+  return out;
+}
+
 function signal(pid, sig) {
   try {
     process.kill(pid, sig);
@@ -205,14 +233,17 @@ function signal(pid, sig) {
   }
 }
 
-/** Kills `root` and every run-owned descendant across process groups. The tree
- * is frozen with SIGSTOP first (until no new descendant appears), so nothing
- * forks or gets reparented away from us before the SIGKILL sweep. */
-export function killTree(root) {
+/** Kills `root` and every run-owned process across process groups: its
+ * descendants by PPID, plus any process carrying the run `token` in its
+ * environment (descendants already reparented away). Everything is frozen with
+ * SIGSTOP first (until no new victim appears), so nothing forks or gets
+ * reparented away from us before the SIGKILL sweep. */
+export function killTree(root, token) {
   const victims = new Set([root]);
   signal(root, 'SIGSTOP');
   for (let round = 0; round < 50; round += 1) {
     const before = victims.size;
+    if (token) for (const pid of markedPids(token)) victims.add(pid);
     for (const pid of victims) {
       for (const d of descendantPids(processTable(), pid)) victims.add(d);
     }
@@ -226,7 +257,12 @@ export function killTree(root) {
 function main() {
   const { opts, command } = parseArgs(process.argv.slice(2));
   const log = (m) => console.error(`[resource-watchdog] ${m}`);
-  const child = spawn(command[0], command.slice(1), { stdio: 'inherit', detached: true });
+  const token = `${process.pid}-${randomBytes(8).toString('hex')}`;
+  const child = spawn(command[0], command.slice(1), {
+    stdio: 'inherit',
+    detached: true,
+    env: { ...process.env, [RUN_MARKER]: token },
+  });
   let killed = false;
   let last = 0;
   const tick = setInterval(() => {
@@ -239,7 +275,7 @@ function main() {
       log(`BREACH: ${why} — killing \`${command.join(' ')}\``);
       log(formatSample(s));
       console.error(dump());
-      killTree(child.pid);
+      killTree(child.pid, token);
       return;
     }
     if (now - last >= opts.heartbeat * 1000) {
