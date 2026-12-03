@@ -376,10 +376,6 @@ pub struct Engine {
     /// Drives the one-time [`Event::MessageCorrelationAckV2Activated`]
     /// record; the v2 ack output itself is gated on the durable latch only.
     message_correlation_ack_v2_envelope: bool,
-    /// The CURRENT replicated envelope's call-tree budget transition bit
-    /// (#2370), as last passed to [`Engine::set_call_tree_budget_transition`].
-    /// Drives the one-time [`Event::CallTreeBudgetActivated`] record.
-    call_tree_budget_transition: bool,
     /// Start of the log window the drain sweeps (`complete_drained_subprocesses`,
     /// `complete_finished_instances`) derive their touched-instance set from.
     /// `0` for a whole command; advanced to the fire point each time the

@@ -320,9 +320,11 @@ fn multi_instance_children_are_charged_to_the_budget() {
     while !engine.is_completed(inst) {
         let incidents = engine.active_incidents();
         assert!(!incidents.is_empty(), "parked without an incident");
-        assert!(incidents
-            .iter()
-            .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded));
+        assert!(
+            incidents
+                .iter()
+                .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded)
+        );
         let keys: Vec<_> = incidents.iter().map(|i| i.key).collect();
         for k in keys {
             engine.apply_command(Command::resolve_incident(k)).unwrap();
@@ -396,9 +398,11 @@ fn budget_resolution_applies_mi_call_activity_inputs_once() {
         if incidents.is_empty() {
             break;
         }
-        assert!(incidents
-            .iter()
-            .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded));
+        assert!(
+            incidents
+                .iter()
+                .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded)
+        );
         saw_budget = true;
         let keys: Vec<_> = incidents.iter().map(|i| i.key).collect();
         for k in keys {
@@ -518,9 +522,11 @@ fn branching_recursive_call_graph_shares_one_budget() {
     );
     let incidents = engine.active_incidents();
     assert!(!incidents.is_empty(), "the fan-out must exhaust the budget");
-    assert!(incidents
-        .iter()
-        .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded));
+    assert!(
+        incidents
+            .iter()
+            .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded)
+    );
     // Each resolution re-runs one parked activation under a fresh budget,
     // which again bounds the whole subtree it grows.
     let key = incidents[0].key;
