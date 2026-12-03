@@ -106,7 +106,28 @@ test('embedded launcher forwards the exporter secret into the systemd unit', () 
 // exporter mode, before the wipe (#2302 review): no shell metacharacters, no
 // whitespace/control characters (unusable in an HTTP header), no blank secrets.
 const SSH_BAD = ["a'b", 'a"b', 'a$(printf EXECUTED)b', 'a`id`b', 'a\\b'];
-const HEADER_BAD = ['   ', 'ab\ncd', 'ab\rcd', 'ab\tcd', 'ab cd', 'ab\x01cd'];
+const HEADER_BAD = ['   ', 'ab\ncd', 'ab\rcd', 'ab\tcd', 'ab cd', 'ab\x01cd', 'ab\x7fcd',
+  // Unicode controls / non-ASCII: Rust's char::is_control rejects U+0085, which a
+  // locale-dependent [:cntrl:] misses under LC_ALL=C — allowlist printable ASCII.
+  'ab\u0085cd', 'ab\u00a0cd', 'ab\u00e9cd'];
+for (const locale of ['C', 'C.UTF-8']) {
+  for (const bad of ['ab\u0085cd', 'ab\u00a0cd']) {
+    test(`LC_ALL=${locale}: secret ${JSON.stringify(bad)} rejected, nothing wiped`, () => {
+      for (const k of ['NANO_CLUSTER_SECRET', 'NANO_EXPORTER_SECRET']) {
+        const r = run({ ...OK, NANO_EXP_MODE: 'remote', NANO_EXPORTER_SECRET: 'e'.repeat(40), LC_ALL: locale, [k]: bad });
+        assert.equal(r.status, 2, k);
+        assert.equal(r.sshCalled, false, k);
+      }
+    });
+  }
+}
+for (const bad of ['\u0085', '\x7f', '\u00e9']) {
+  test(`API token with ${JSON.stringify(bad)} rejected, nothing wiped`, () => {
+    const r = run({ ...OK, NANO_API_TOKEN: 't'.repeat(40) + bad });
+    assert.equal(r.status, 2);
+    assert.equal(r.sshCalled, false);
+  });
+}
 for (const mode of [undefined, 'sqlite', 'remote']) {
   const m = mode ? { NANO_EXP_MODE: mode } : {};
   for (const bad of [...SSH_BAD, ...HEADER_BAD]) {
