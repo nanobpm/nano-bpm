@@ -27,7 +27,12 @@
 # key (#2288): set the repo VARIABLE `AWS_RELEASE_ROLE_ARN` to an IAM role that
 #   * trusts the GitHub OIDC provider (token.actions.githubusercontent.com),
 #     audience `sts.amazonaws.com`, with a trust-policy condition
-#     `sub` StringLike `repo:nanobpm/nano-bpm:ref:refs/tags/v*` (release refs only),
+#     `sub` StringEquals `repo:nanobpm/nano-bpm:environment:release` — the
+#     `publish` job runs in the protected `release` environment, so the role
+#     is only assumable from it. Configure that environment's deployment rule
+#     to allow `v*` tags only, and restrict `v*` tag creation to release
+#     operators with a tag ruleset; the job additionally asserts the tag is
+#     reachable from main (assert-release-ref) before anything is published,
 #   * may only s3:PutObject on arn:aws:s3:::sitapati-storage/processos/*.
 # Tag pushes upload an immutable per-version copy to
 # s3://sitapati-storage/processos/<tag>/ AND refresh the rolling
@@ -36,7 +41,10 @@
 #
 # Integrity (#2288): every release carries a SHA256SUMS asset (also mirrored to
 # S3) and a Sigstore-signed build-provenance attestation for each binary
-# (`gh attestation verify <file> --repo nanobpm/nano-bpm`). Release assets are
+# (`gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/<tag>
+#  --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-processos-binaries.yml`:
+#  pin the tag and workflow, so an attestation of another release does not pass).
+# Release assets are
 # immutable: scripts/publish-release-assets.sh never overwrites one.
 #
 # The bucket is "Bucket owner enforced" (ACLs disabled), so objects are NOT
@@ -159,6 +167,9 @@ jobs:
     name: Attach binaries to the release
     needs: build
     runs-on: ubuntu-24.04
+    # Protected environment (#2288): the S3 role's trust policy is scoped to
+    # `environment:release`, so only this job can assume it.
+    environment: release
     permissions:
       contents: write      # create the release / upload its assets
       id-token: write      # OIDC: build-provenance signing + AWS role assumption
@@ -166,7 +177,7 @@ jobs:
     # Job-level so the S3 steps' `if:` skip-guard can see whether the OIDC role
     # is configured (step-level env is NOT in scope for that step's own `if:`).
     # No static cloud key (#2288): the job assumes an IAM role through GitHub
-    # OIDC; the role's trust policy restricts `sub` to this repo's `v*` tags.
+    # OIDC; the role's trust policy restricts `sub` to the `release` environment.
     env:
       AWS_ROLE_ARN: ${{ vars.AWS_RELEASE_ROLE_ARN }}
       S3_BUCKET: sitapati-storage
@@ -193,7 +204,8 @@ jobs:
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
 
       # Sigstore-signed SLSA build provenance for every binary, verifiable with
-      # `gh attestation verify <file> --repo nanobpm/nano-bpm`.
+      # `gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/<tag>
+      #  --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-processos-binaries.yml`.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v3
         with:
@@ -212,7 +224,7 @@ jobs:
           ls -l dist
           scripts/publish-release-assets.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" dist \
             "$GITHUB_REF_NAME" \
-            "ProcessOS binaries for $GITHUB_REF_NAME. Verify with SHA256SUMS or \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
+            "ProcessOS binaries for $GITHUB_REF_NAME. Verify with SHA256SUMS or \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --source-ref refs/tags/$GITHUB_REF_NAME --signer-workflow $GITHUB_REPOSITORY/.github/workflows/publish-processos-binaries.yml\`."
 
       - name: Assume the release S3 role (OIDC)
         if: ${{ env.AWS_ROLE_ARN != '' }}

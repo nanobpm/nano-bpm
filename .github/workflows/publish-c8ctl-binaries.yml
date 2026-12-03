@@ -3,7 +3,9 @@
 # (jwulf/c8ctl-plugin-nano), and then bumps a marker file in the plugin repo so
 # semantic-release cuts a new npm version that ships the fresh binaries. Every
 # release carries SHA256SUMS, and each binary has a Sigstore build-provenance
-# attestation in THIS repo (`gh attestation verify <file> --repo nanobpm/nano-bpm`),
+# attestation in THIS repo (`gh attestation verify <file> --repo nanobpm/nano-bpm
+# --source-ref refs/tags/<tag> --signer-workflow
+# nanobpm/nano-bpm/.github/workflows/publish-c8ctl-binaries.yml`),
 # #2288. The plugin release downloads the release named by the marker and
 # verifies both.
 #
@@ -548,7 +550,8 @@ jobs:
           (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
 
       # Sigstore-signed SLSA build provenance for every binary, verifiable with
-      # `gh attestation verify <file> --repo nanobpm/nano-bpm`.
+      # `gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/<tag>
+      #  --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-c8ctl-binaries.yml`.
       - name: Attest build provenance
         uses: actions/attest-build-provenance@v3
         with:
@@ -582,7 +585,7 @@ jobs:
           rel="nanobpmn-${GITHUB_REF_NAME}"
           scripts/publish-release-assets.sh "$PLUGIN_REPO" "$rel" dist \
             "nanobpmn binaries ${GITHUB_REF_NAME}" \
-            "Prebuilt gateway binaries for nanobpmn ${GITHUB_REF_NAME}, consumed by the release workflow. Immutable. Verify with SHA256SUMS or \`gh attestation verify <file> --repo nanobpm/nano-bpm\`." \
+            "Prebuilt gateway binaries for nanobpmn ${GITHUB_REF_NAME}, consumed by the release workflow. Immutable. Verify with SHA256SUMS or \`gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/${GITHUB_REF_NAME} --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-c8ctl-binaries.yml\`." \
             --target main --latest=false --prerelease
 
       # Bump the bundled-binary marker in the plugin repo. Because the plugin's

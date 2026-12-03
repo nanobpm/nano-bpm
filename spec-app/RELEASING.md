@@ -40,7 +40,9 @@ On <https://www.npmjs.com/package/@nanobpm/nano-app-schema> → **Settings** →
 | Environment          | *(leave blank)*                    |
 
 After this, every `nano-app-schema-npm-v*` tag publishes automatically with no
-secret. Each publish carries an npm provenance attestation (#2288).
+secret. Each CI publish carries an npm provenance attestation (#2288): the
+workflow sets `NPM_CONFIG_PROVENANCE=true`, so a local bootstrap publish (no
+supported CI provider) still works without it.
 
 ## Cutting a release
 
