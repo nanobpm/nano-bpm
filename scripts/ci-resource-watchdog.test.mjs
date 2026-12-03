@@ -3,7 +3,8 @@
 // the runner with no log.
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -68,13 +69,44 @@ test('kills the whole command process group on a breach and dumps diagnostics', 
   assert.match(r.stderr, /top processes by RSS/);
   const grandchild = Number(r.stdout.trim());
   assert.ok(grandchild > 0);
-  let alive = true;
-  try {
-    process.kill(grandchild, 0);
-  } catch {
-    alive = false;
+  // SIGKILL delivery and reaping are asynchronous: poll (bounded) until the
+  // pid is gone or a zombie, instead of a single racy probe.
+  const gone = () => {
+    try {
+      const stat = readFileSync(`/proc/${grandchild}/stat`, 'utf8');
+      return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z';
+    } catch {
+      return true;
+    }
+  };
+  const deadline = Date.now() + 10000;
+  while (!gone() && Date.now() < deadline) {
+    spawnSync('sleep', ['0.05']);
   }
-  assert.equal(alive, false, 'the grandchild must be killed with the process group');
+  assert.equal(gone(), true, 'the grandchild must be killed with the process group');
+});
+
+test('runs main() from a spaced checkout path (no fail-open entry guard)', { skip: !linux }, () => {
+  const dir = mkdtempSync(join(tmpdir(), 'wd spaced %20 '));
+  try {
+    const copy = join(dir, 'ci-resource-watchdog.mjs');
+    copyFileSync(script, copy);
+    const r = spawnSync('node', [copy, '--', 'sh', '-c', 'exit 7'], { encoding: 'utf8' });
+    assert.equal(r.status, 7, r.stderr);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('exits 127 when the command cannot be spawned', { skip: !linux }, () => {
+  const r = spawnSync('node', [script, '--', 'definitely-not-a-command-xyz'], { encoding: 'utf8' });
+  assert.equal(r.status, 127, r.stderr);
+  assert.match(r.stderr, /failed to start/);
+});
+
+test('reports 128+signo when the command dies by signal', { skip: !linux }, () => {
+  const r = spawnSync('node', [script, '--', 'sh', '-c', 'kill -TERM $$'], { encoding: 'utf8' });
+  assert.equal(r.status, 143, r.stderr);
 });
 
 test('the server Test step runs nextest under the watchdog', () => {

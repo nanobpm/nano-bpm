@@ -24,8 +24,9 @@
 // Linux only (reads /proc).
 
 import { spawn, spawnSync } from 'node:child_process';
-import { readFileSync, readdirSync, statfsSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, readdirSync, realpathSync, statfsSync } from 'node:fs';
+import { constants as osConstants, tmpdir } from 'node:os';
+import { pathToFileURL } from 'node:url';
 
 export const WATCHDOG_EXIT = 125;
 
@@ -193,16 +194,33 @@ function main() {
   };
   process.on('SIGTERM', () => forward('SIGTERM'));
   process.on('SIGINT', () => forward('SIGINT'));
+  child.on('error', (err) => {
+    clearInterval(tick);
+    log(`failed to start \`${command.join(' ')}\`: ${err.message}`);
+    process.exit(127);
+  });
   child.on('exit', (code, signal) => {
     clearInterval(tick);
     if (killed) {
       process.exit(WATCHDOG_EXIT);
     }
     log(`final: ${formatSample(sample())}`);
-    process.exit(code ?? (signal ? 128 : 1));
+    process.exit(code ?? (signal ? 128 + (osConstants.signals[signal] ?? 0) : 1));
   });
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+/** True when this module is the process entry point. Resolves symlinks and
+ * URL-escapes the path, so a spaced or `%` checkout path still runs main()
+ * instead of silently exiting 0 (fail-open). */
+export function isEntryPoint(argv1, moduleUrl = import.meta.url) {
+  if (!argv1) return false;
+  try {
+    return pathToFileURL(realpathSync(argv1)).href === moduleUrl;
+  } catch {
+    return false;
+  }
+}
+
+if (isEntryPoint(process.argv[1])) {
   main();
 }
