@@ -448,7 +448,10 @@ fn mcp_disabled_node_does_not_mount_endpoints() {
 /// (`every_mcp_route_sits_behind_auth`, `refused_credentials_get_401_with_challenge`)
 /// pin the 401 branch that a secured deployment takes. The loopback-Origin
 /// hardening is defence in depth on top of auth: a non-loopback `Origin` is
-/// refused with 403 *even when the credentials are accepted*.
+/// refused *even when the credentials are accepted*. Since #2299 the shared
+/// remote-auth layer refuses it first (401: a foreign browser Origin loses the
+/// loopback exemption, and no `NANOBPM_API_TOKEN` is configured), before the
+/// MCP Origin check (403) is reached.
 #[test]
 fn mcp_endpoints_share_the_rest_auth_layer() {
     let scratch = ScratchDir::new();
@@ -471,7 +474,8 @@ fn mcp_endpoints_share_the_rest_auth_layer() {
             .unwrap();
             assert_eq!(status, 200, "{path} with {auth}: {body}");
             // A non-loopback Origin is still rejected even with accepted
-            // credentials (defence in depth, not authentication).
+            // credentials: the remote-auth layer strips its loopback
+            // exemption, so it is refused 401 before the MCP layer.
             let (status, body) = http_with_headers(
                 node.port,
                 "POST",
@@ -482,8 +486,8 @@ fn mcp_endpoints_share_the_rest_auth_layer() {
             )
             .unwrap();
             assert_eq!(
-                status, 403,
-                "{path} with {auth} and a foreign Origin must still 403: {body}"
+                status, 401,
+                "{path} with {auth} and a foreign Origin must be refused: {body}"
             );
         }
     }
