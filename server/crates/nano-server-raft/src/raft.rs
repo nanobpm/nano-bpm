@@ -3619,8 +3619,9 @@ pub fn replicated_command_limit_bytes() -> u64 {
 /// form / resource / DRG of the same deployment arrives. Records are grouped
 /// by [`install_group`] (same deployment key, or for a key-less DMN seed the
 /// same DRG), groups keep their first-appearance order and each group keeps
-/// its internal order (a DRG still precedes its decisions; a suspension record
-/// stays after the versions it follows). Groups whose seed spans interleave
+/// its internal order (a DRG still precedes its decisions). The seed leads with
+/// suspension records, so they land no later than the versions they govern.
+/// Groups whose seed spans interleave
 /// are merged into one unit kept in seed order (#2284 round 10), so a batch
 /// boundary never publishes a record ahead of one the seed placed before it
 /// (e.g. a caller ahead of its callee); a merged unit too large for one batch

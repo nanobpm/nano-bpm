@@ -5655,6 +5655,17 @@ fn check_replication_event_sizes(
 /// The pure state → seed-events derivation behind
 /// [`deployment_replication_events`].
 fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State) -> Vec<Event> {
+    // Every process version's suspension state (#2177) is emitted BEFORE any
+    // deployment record (#2284 round 12), through the engine's single seed
+    // derivation (#2186): every version that ever transitioned (including a
+    // legacy revision-0 suspension or resumption) or is suspended, stamped
+    // with its revision so applying it never overrides a newer transition.
+    // The applier is keyed and needs no definition present, so leading with
+    // it means a reconciliation split into several install batches can never
+    // publish a suspended version before its suspension (a create between
+    // batches would otherwise start it). A never-transitioned version is
+    // omitted, so a never-suspended seed stays decodable by OLD-binary peers
+    // in a mixed-binary rolling upgrade.
     // Dependency order (#2284 round 9): the seed is installed in sequentially
     // applied batches and DMN records carry no deployment key, so every
     // resource a process may bind (decisions, forms, generic resources) is
@@ -5747,15 +5758,11 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
         });
     }
     events.extend(process_events);
-    // Re-emit every process version's suspension state (#2177) after the
-    // versions themselves, through the engine's single seed derivation
-    // (#2186): every version that ever transitioned (including a legacy
-    // revision-0 suspension or resumption) or is suspended, stamped with its
-    // revision so applying it never overrides a newer transition. A
-    // never-transitioned version is omitted, so a never-suspended seed stays
-    // decodable by OLD-binary peers in a mixed-binary rolling upgrade.
-    events.extend(state.definition_suspension_seed());
-    events
+    // Suspension state goes FIRST (see the head of this function), so put it
+    // ahead of every deployment record collected above.
+    let mut seeded = state.definition_suspension_seed();
+    seeded.extend(events);
+    seeded
 }
 
 /// The parsed content of a deploy request: BPMN process definitions and DMN
@@ -8098,7 +8105,8 @@ enum ReconcileOutcome {
     /// Not due: not partition 0's leader, already reconciled this term, or
     /// Raft/multi-partition is off.
     Skipped,
-    /// Partition 0's read barrier failed or leadership changed: nothing was
+    /// Partition 0's read barrier failed, leadership changed, or its
+    /// bounded seed read failed (stalled or dead actor): nothing was
     /// read or proposed, and the term was not recorded.
     BarrierFailed,
     /// The whole deployment set was re-proposed to every partition.
@@ -26342,12 +26350,25 @@ impl ServerImpl {
         let Some(handle) = self.engine_handle_for(0) else {
             return ReconcileOutcome::Skipped;
         };
+        // Bounded, non-panicking read (#2284 round 12), as in
+        // `current_deployment_events`: a stalled or dead partition-0 actor must
+        // neither hold `deploy_pipeline` forever nor panic this detached
+        // reconciler. On failure the state is left untouched (`pending` stays
+        // set, `term` unadvanced) so a later tick retries.
+        if !handle.is_alive() {
+            return ReconcileOutcome::BarrierFailed;
+        }
+        let Some(events) = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(|journal| deployment_replication_events(journal)),
+        )
+        .await
+        .ok()
+        .flatten() else {
+            return ReconcileOutcome::BarrierFailed;
+        };
         reconcile.pending.store(false, Ordering::SeqCst);
-        let events = Arc::new(
-            handle
-                .with(|journal| deployment_replication_events(journal))
-                .await,
-        );
+        let events = Arc::new(events);
         // A deferral during this pass re-arms `pending`.
         self.install_through_partition_logs(&events).await;
         reconcile.term.store(term, Ordering::SeqCst);
@@ -38582,6 +38603,71 @@ mod clustered_startup_tests {
                 .any(|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. })),
             "a never-suspended seed must stay decodable by old-binary peers"
         );
+    }
+
+    /// #2284 round 12: a reconciliation split into several install batches
+    /// must never publish a suspended version before its suspension, or a
+    /// create between batch commits starts it. The seed leads with every
+    /// suspension record, so the first batch carries them all.
+    #[tokio::test]
+    async fn deployment_seed_emits_suspension_before_any_definition() {
+        let node0 = clustered_node(0);
+        let process = ProcessBuilder::new("susp-proc")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("valid process");
+        let state = node0
+            .engine
+            .deploy_partition()
+            .with(move |journal| {
+                journal
+                    .apply_command(Command::DeployResources(vec![process]))
+                    .expect("deploy process")
+                    .1
+                    .blocking_wait();
+                let key = journal
+                    .state()
+                    .latest_active_process("susp-proc")
+                    .expect("deployed")
+                    .key;
+                journal
+                    .apply_command(Command::SetProcessDefinitionSuspension {
+                        process_definition_key: key,
+                        suspended: true,
+                    })
+                    .expect("suspend")
+                    .1
+                    .blocking_wait();
+                journal.state().clone()
+            })
+            .await;
+        let events = deployment_replication_events_from_state(&state);
+        let susp = events
+            .iter()
+            .position(|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. }))
+            .expect("suspension seeded");
+        let first_def = events
+            .iter()
+            .position(|e| matches!(e, Event::ProcessDeployed { .. }))
+            .expect("process seeded");
+        assert!(
+            susp < first_def,
+            "suspension must precede definitions: {events:?}"
+        );
+        // Even at the tightest per-record batching, the suspension's batch is
+        // published no later than the definition's.
+        let batches = crate::raft::chunk_install_deployment(events, 1);
+        let batch_of = |f: &dyn Fn(&Event) -> bool| {
+            batches
+                .iter()
+                .position(|b| b.iter().any(f))
+                .expect("present")
+        };
+        let s = batch_of(&|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. }));
+        let d = batch_of(&|e| matches!(e, Event::ProcessDeployed { .. }));
+        assert!(s <= d, "suspension batch {s} after definition batch {d}");
     }
 
     /// #1467 finding F1 (reworked in #1338): every journal SHARES one spill
