@@ -1065,3 +1065,45 @@ fn fence_record_routes_by_its_partition_and_mints_nothing() {
     event.advance_allocator(0, &mut next);
     assert_eq!(next, 5);
 }
+
+/// #2279: a call activity on a fenced partition must not spawn a child of the
+/// fenced definition. The spawn raises a recoverable incident instead; once
+/// the fence is released, resolving the incident re-drives the spawn.
+#[test]
+fn call_activity_child_of_a_fenced_definition_is_held_back() {
+    let mut engine = Engine::new();
+    let callee = deploy(&mut engine, orders("a"));
+    let parent = ProcessBuilder::new("parent")
+        .start_event("start")
+        .call_activity("call", "orders")
+        .end_event("end")
+        .connect("start", "call")
+        .connect("call", "end")
+        .build()
+        .unwrap();
+    let parent_key = deploy(&mut engine, parent);
+    fence(&mut engine, callee, false).unwrap();
+    let events = create(&mut engine, Some(parent_key)).unwrap();
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::ProcessInstanceCreated { process_definition_key, .. } if *process_definition_key == callee
+        )),
+        "{events:?}"
+    );
+    let incident_key = events
+        .iter()
+        .find_map(|e| match e {
+            Event::IncidentRaised { incident_key, .. } => Some(*incident_key),
+            _ => None,
+        })
+        .expect("fenced callee raises an incident");
+    fence(&mut engine, callee, true).unwrap();
+    let events = engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ProcessInstanceCreated { process_definition_key, .. } if *process_definition_key == callee
+    )));
+}

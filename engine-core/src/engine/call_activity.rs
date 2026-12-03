@@ -581,6 +581,35 @@ impl Engine {
                 Vec::new(),
             );
         };
+        // A callee fenced by an in-flight deletion admits no new child on this
+        // partition (#2279), exactly like `CreateInstance`. Held back as a
+        // recoverable incident: once the deletion is rejected (fence released)
+        // resolving it re-drives the spawn; if the deletion completes, the
+        // callee is gone and the re-drive reports it as unknown.
+        if super::resource_deletion::creation_fenced(
+            self.state
+                .deletion_fenced_resources
+                .contains(&process_definition_key),
+        ) {
+            let incident_key = self.mint_key();
+            return (
+                vec![Event::IncidentRaised {
+                    incident_key,
+                    instance_key: parent_instance,
+                    element_instance_key: call_eik,
+                    element_id: element_id.to_string(),
+                    kind: state::IncidentKind::CalledElementError,
+                    redrive: Some(spawn_redrive()),
+                    reason: format!(
+                        "call activity '{element_id}' references called process '{called}' \
+                         whose definition {process_definition_key} is being deleted"
+                    ),
+                    job_key: None,
+                    created_at: self.now,
+                }],
+                Vec::new(),
+            );
+        }
         // Zeebe parity (#2107, #2114): `finalizeActivation` mints the child key
         // and copies the seed variables inline (`CalledProcessSeeded`), while
         // the child PROCESS activation is a queued follow-up — see
