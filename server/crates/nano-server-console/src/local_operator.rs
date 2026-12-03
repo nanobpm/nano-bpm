@@ -79,13 +79,7 @@ fn is_app_view_webhook_ingress(path: &str) -> bool {
     if segs.first().is_none_or(|name| name.is_empty()) {
         return false;
     }
-    // Reject dot segments (raw or percent-encoded) and backslashes so a
-    // hook-shaped prefix can't be normalized away upstream into a non-hook
-    // app route.
-    if segs
-        .iter()
-        .any(|s| *s == ".." || *s == "." || s.contains('%') || s.contains('\\'))
-    {
+    if segs.iter().any(|s| is_ambiguous_segment(s)) {
         return false;
     }
     segs.windows(3)
@@ -93,10 +87,21 @@ fn is_app_view_webhook_ingress(path: &str) -> bool {
         .any(|w| w[0] == "api" && w[1] == "hooks" && !w[2].is_empty())
 }
 
-/// `/console/api/projects/{name}/hooks/{triggerId}` — exactly that shape.
+/// A path segment an exemption must never match: a dot segment, or one with a
+/// percent-escape or backslash. A reverse proxy (or the app) may normalize or
+/// decode such a segment differently from this raw-path check, so a
+/// hook-shaped path could resolve to a non-hook route upstream (issue #2386).
+/// The single rule both webhook exemptions share.
+fn is_ambiguous_segment(seg: &str) -> bool {
+    seg == ".." || seg == "." || seg.contains('%') || seg.contains('\\')
+}
+
+/// `/console/api/projects/{name}/hooks/{triggerId}` — exactly that shape, with
+/// no [`is_ambiguous_segment`].
 fn is_webhook_ingress(path: &str) -> bool {
     let segs: Vec<&str> = path.trim_start_matches('/').split('/').collect();
-    segs.len() == 6
+    !segs.iter().any(|s| is_ambiguous_segment(s))
+        && segs.len() == 6
         && segs[0] == "console"
         && segs[1] == "api"
         && segs[2] == "projects"
@@ -504,6 +509,138 @@ mod tests {
         assert!(!requires_local_operator("/console/apix"));
         assert!(requires_local_operator("/console/api"));
         assert!(!requires_local_operator("/v2/topology"));
+    }
+
+    /// Issue #2386: the console webhook exemption must not be reachable via a
+    /// dot-segment, percent-encoded or backslash `{name}`, which a reverse
+    /// proxy (or the client) may normalize differently from this check — the
+    /// same rule the app-view ingress already applies.
+    #[test]
+    fn console_webhook_ingress_rejects_ambiguous_segments() {
+        for path in [
+            "/console/api/projects/../hooks/t1",
+            "/console/api/projects/./hooks/t1",
+            "/console/api/projects/%2e%2e/hooks/t1",
+            "/console/api/projects/acme/hooks/%2e%2e",
+            "/console/api/projects/a%2Fb/hooks/t1",
+            "/console/api/projects/a\\b/hooks/t1",
+            "/console/api/projects/acme/hooks/..",
+        ] {
+            assert!(requires_local_operator(path), "{path} must not be exempt");
+            assert!(!is_webhook_ingress_path(path), "{path} must not be exempt");
+        }
+    }
+
+    /// Issue #2386 (reverse proxies): the exemption is a function of the path
+    /// alone. No forwarding header, and not our own proxied marker, can widen
+    /// it to a non-ingress path or make a remote peer local, whether or not
+    /// the peer is a (default-untrusted) same-host proxy.
+    #[tokio::test]
+    async fn forwarding_headers_cannot_widen_the_webhook_exemption() {
+        let spoofs: Vec<(&str, &str)> = vec![
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-forwarded-host", "localhost"),
+            ("x-forwarded-proto", "http"),
+            ("x-forwarded-prefix", "/console/api/projects/acme/hooks/t1"),
+            ("x-original-url", "/console/api/projects/acme/hooks/t1"),
+            ("x-rewrite-url", "/console/api/projects/acme/hooks/t1"),
+            ("forwarded", "for=127.0.0.1;host=localhost"),
+            ("x-real-ip", "127.0.0.1"),
+            (PROXIED_HEADER, "1"),
+        ];
+        for peer in ["127.0.0.1", "10.1.2.3"] {
+            for (h, v) in &spoofs {
+                for (path, exempt) in [
+                    ("/console/api/projects/acme/hooks/t1", true),
+                    ("/console/app-view/acme/app/api/hooks/abandon", true),
+                    ("/console/api/projects/acme/file", false),
+                    ("/console/app-view/acme/app/api/state", false),
+                ] {
+                    let app = with_console_access_policy(
+                        Router::new().fallback(|| async { StatusCode::OK }),
+                        false,
+                    );
+                    let mut req = Request::builder()
+                        .method(Method::POST)
+                        .uri(path)
+                        .header(header::HOST, "localhost:8080")
+                        .header(*h, *v)
+                        .body(Body::empty())
+                        .unwrap();
+                    let addr: SocketAddr = format!("{peer}:40000").parse().unwrap();
+                    req.extensions_mut()
+                        .insert(ConnectInfo(nano_server_net::PeerAddr(addr)));
+                    // A loopback peer sending only a path-rewrite header
+                    // (not a forwarding header) is still the local operator.
+                    let marks_remote = nano_server_net::remote_auth::FORWARDING_HEADERS.contains(h)
+                        || *h == PROXIED_HEADER;
+                    // The non-exempt verdict honours the process's
+                    // `NANOBPM_TRUSTED_PROXIES` (cached in a `OnceLock`, so
+                    // the test cannot clear it): under a trusted `127.0.0.1`
+                    // a forwarded loopback client is legitimately local. With
+                    // no trusted proxy (the default) the verdict is pinned.
+                    let trust_configured = !crate::parse_trusted_proxies(
+                        &std::env::var(crate::TRUSTED_PROXIES_ENV).unwrap_or_default(),
+                    )
+                    .is_empty();
+                    let local = if trust_configured {
+                        crate::request_is_loopback(&nano_server_net::PeerAddr(addr), req.headers())
+                    } else {
+                        peer == "127.0.0.1" && !marks_remote
+                    };
+                    let want = if exempt || local {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::FORBIDDEN
+                    };
+                    let got = app.oneshot(req).await.unwrap().status();
+                    assert_eq!(got, want, "{peer} {h}: {v} -> {path}");
+                }
+            }
+        }
+    }
+
+    /// Issue #2386 (reverse proxies, gateway layer): the remote-peer bearer
+    /// layer, configured with the production exemption, exempts exactly the
+    /// webhook ingresses — from any peer, under any forwarding header — and
+    /// nothing else; forwarded headers never widen it.
+    #[test]
+    fn bearer_layer_exemption_is_path_only_under_forwarding_headers() {
+        use nano_server_net::remote_auth::{Decision, FORWARDING_HEADERS, RemoteAuth, decide};
+        let auth = RemoteAuth {
+            token: Some(std::sync::Arc::from("0123456789abcdef0123456789abcdef")),
+            cluster_secret: None,
+            exempt: is_webhook_ingress_path,
+            allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
+        };
+        for peer in ["127.0.0.1", "10.1.2.3"] {
+            let peer: IpAddr = peer.parse().unwrap();
+            for h in FORWARDING_HEADERS.iter().chain([&PROXIED_HEADER]) {
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(*h, "127.0.0.1".parse().unwrap());
+                for (path, exempt) in [
+                    ("/console/api/projects/acme/hooks/t1", true),
+                    ("/console/app-view/acme/app/api/hooks/abandon", true),
+                    ("/console/api/projects/acme/hooks", false),
+                    ("/console/api/projects/../hooks/t1", false),
+                    ("/console/app-view/acme/api/hooks/x/%2e%2e/admin", false),
+                    ("/v2/process-instances", false),
+                ] {
+                    let got = decide(&auth, Some(peer), path, &headers);
+                    // Our own proxied marker is not a forwarding header, so a
+                    // loopback peer carrying only it is still loopback here;
+                    // the console guard (tested above) refuses it instead.
+                    let loopback_local = peer.is_loopback() && *h == PROXIED_HEADER;
+                    let want = if exempt || loopback_local {
+                        Decision::Allow
+                    } else {
+                        Decision::Unauthorized
+                    };
+                    assert_eq!(got, want, "{peer} {h} {path}");
+                }
+            }
+        }
     }
 
     #[test]

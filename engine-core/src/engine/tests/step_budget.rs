@@ -474,6 +474,78 @@ fn a_resumed_multi_instance_child_is_charged_to_the_budget() {
     );
 }
 
+/// Only the join's OWN active budget incident parks it: an active budget
+/// incident elsewhere in the same instance (a parked sibling branch) must not
+/// hold back an unrelated join. `s -> fork`; branch `loop` spins `g1 <-> g2`
+/// until the budget parks it; branches `a` and `b` are service tasks into the
+/// parallel join `j`. Completing both jobs must fire `j` while the sibling
+/// branch's incident stays active.
+#[test]
+fn a_join_fires_despite_a_budget_incident_on_a_sibling_branch() {
+    let xml = format!(
+        r#"<bpmn:definitions {NS} xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"><bpmn:process id="sib" isExecutable="true">
+          <bpmn:startEvent id="s" />
+          <bpmn:parallelGateway id="fork" />
+          <bpmn:exclusiveGateway id="g1" default="back" />
+          <bpmn:exclusiveGateway id="g2" />
+          <bpmn:endEvent id="le" />
+          <bpmn:serviceTask id="a"><bpmn:extensionElements><zeebe:taskDefinition type="a" /></bpmn:extensionElements></bpmn:serviceTask>
+          <bpmn:serviceTask id="b"><bpmn:extensionElements><zeebe:taskDefinition type="b" /></bpmn:extensionElements></bpmn:serviceTask>
+          <bpmn:parallelGateway id="j" />
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="fork" />
+          <bpmn:sequenceFlow id="f1" sourceRef="fork" targetRef="g1" />
+          <bpmn:sequenceFlow id="f2" sourceRef="fork" targetRef="a" />
+          <bpmn:sequenceFlow id="f3" sourceRef="fork" targetRef="b" />
+          <bpmn:sequenceFlow id="out" sourceRef="g1" targetRef="le">
+            <bpmn:conditionExpression>=stop</bpmn:conditionExpression>
+          </bpmn:sequenceFlow>
+          <bpmn:sequenceFlow id="back" sourceRef="g1" targetRef="g2" />
+          <bpmn:sequenceFlow id="f4" sourceRef="g2" targetRef="g1" />
+          <bpmn:sequenceFlow id="fa" sourceRef="a" targetRef="j" />
+          <bpmn:sequenceFlow id="fb" sourceRef="b" targetRef="j" />
+          <bpmn:sequenceFlow id="fe" sourceRef="j" targetRef="e" />
+        </bpmn:process></bpmn:definitions>"#
+    );
+    let mut engine = Engine::new();
+    engine.set_activation_budget_for_test(50);
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(&xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    let events = engine
+        .apply_command(Command::create_instance_with(
+            "sib",
+            vars(&[("stop", Value::Bool(false))]),
+        ))
+        .unwrap();
+    let inst = events.iter().find_map(|e| e.instance_key()).unwrap();
+    let incident = budget_incident(&engine);
+    for job_type in ["a", "b"] {
+        engine
+            .apply_command(Command::activate_jobs(job_type, "w", 1, 60_000, 0))
+            .unwrap();
+    }
+    let jobs: Vec<Key> = engine
+        .state
+        .jobs
+        .values()
+        .filter(|j| j.instance_key == inst)
+        .map(|j| j.key)
+        .collect();
+    assert_eq!(jobs.len(), 2, "both service-task branches wait on a job");
+    let mut fired = false;
+    for job in jobs {
+        let out = engine.apply_command(Command::complete_job(job)).unwrap();
+        fired |= out
+            .iter()
+            .any(|e| matches!(e, Event::ElementCompleted { element_id, .. } if element_id == "j"));
+    }
+    assert!(fired, "the join fired despite only a sibling's incident");
+    assert_eq!(budget_incident(&engine).key, incident.key);
+}
+
 /// #2370: a process forking into two calls to itself gives every child its own
 /// instance key. Charged per instance, each child stays well within budget, so
 /// one command grows the call tree exponentially (the depth cap of 1000 does

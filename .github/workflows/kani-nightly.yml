@@ -58,7 +58,7 @@ jobs:
     outputs:
       list: ${{ steps.list.outputs.list }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - id: list
         run: |
           list="$(formal/kani/check.sh --list | jq -Rnc '[inputs | select(length > 0)]')"
@@ -77,12 +77,12 @@ jobs:
         # harness's memory/time cannot starve another.
         harness: ${{ fromJSON(needs.harnesses.outputs.list) }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: Resolve pinned Kani version
         id: kani
         run: echo "version=$(sed -n 's/^KANI_VERSION="\(.*\)"$/\1/p' formal/kani/check.sh)" >> "$GITHUB_OUTPUT"
       - name: Cache Kani toolchain
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cargo/bin/cargo-kani
@@ -132,7 +132,7 @@ jobs:
           fi
       - name: Upload outcome
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: kani-outcome-${{ matrix.harness }}
           path: ${{ runner.temp }}/outcome/record
@@ -154,7 +154,7 @@ jobs:
       issues: write
     steps:
       - name: Download outcome records
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         continue-on-error: true
         with:
           pattern: kani-outcome-*

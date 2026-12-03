@@ -49,9 +49,16 @@ less install.sh
 sh install.sh
 ```
 
-`https://nanobpm.io/install.sh` always mirrors the script on `main` in the
+`https://nanobpm.io/install.sh` mirrors the script from the
 [nano-workforce](https://github.com/nanobpm/nano-workforce/blob/main/install.sh)
-repository — the single source of truth.
+repository at a reviewed, pinned commit: the site publishes it only if its
+sha256 matches the checksum recorded in this repository
+(`website/install-sh.pin`). To verify a download before running it:
+
+```bash
+curl -fsSL https://nanobpm.io/install.sh -o install.sh
+curl -fsSL https://nanobpm.io/install.sh.sha256 | sha256sum -c -
+```
 
 The rest of this section sets up **just the engine**, by hand. Use it when you
 want a single node or a cluster without the workforce, or to understand exactly
