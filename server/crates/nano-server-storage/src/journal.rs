@@ -3296,7 +3296,14 @@ impl Journal {
         // poll) has already lost its routing entry, so `targets` cannot name
         // it; its pending loss is tracked separately and blocks the deletion
         // until the replicated resolution applies.
-        if let Command::DeleteResource { resource_key, .. } = command {
+        // A distributed copy (`distributed: Some(_)`) applies an
+        // already-decided deletion and bypasses live-instance validation, so
+        // it must never be gated here (matches `ColdIndex::command_targets`).
+        if let Command::DeleteResource {
+            resource_key,
+            distributed: None,
+        } = command
+        {
             let process_id = self
                 .engine
                 .state()
@@ -8798,6 +8805,36 @@ mod tests {
                 Err(EngineError::InstanceUnavailable { .. })
             ),
             "a settled loss no longer blocks the deletion"
+        );
+    }
+
+    /// #2380 (review) — a DISTRIBUTED deletion copy applies an already-decided
+    /// deletion, so a pending cold loss must not make this replica reject it
+    /// while a resident replica applies it (divergence).
+    #[test]
+    fn distributed_resource_deletion_is_not_gated_by_a_pending_cold_loss() {
+        let mut journal = cold_journal();
+        journal.set_replicated_apply(true);
+        let key = deploy_and_create(&mut journal);
+        let definition = journal.instance(key).unwrap().process_definition_key;
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        journal
+            .cold
+            .as_ref()
+            .expect("cold spill configured")
+            .store
+            .forget(&[key])
+            .unwrap();
+        let _ = journal.activate_jobs("demo-work", "w", 1, 1_000, 0);
+        assert_eq!(journal.orphan_backlog(), vec![key], "quarantine pending");
+
+        let result = journal.apply_synced(Command::DeleteResource {
+            resource_key: definition,
+            distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+        });
+        assert!(
+            !matches!(result, Err(EngineError::InstanceUnavailable { .. })),
+            "{result:?}"
         );
     }
 
