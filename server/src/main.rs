@@ -14992,6 +14992,13 @@ impl ServerImpl {
                 self.route_redrives.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(ROUTE_REDRIVE.backoff(attempt)).await;
             }
+            // The sender's durable pending set is authoritative for a keyed
+            // start dispatch (#2404, r4786571325): once acknowledged, the
+            // target may unpin and evict its dedup entry, so a stale queued
+            // retry or a late-finishing pump must not deliver it again.
+            if self.start_dispatch_acknowledged(&event).await {
+                return Ok(Vec::new());
+            }
             let outcome = match self
                 .apply_routed_command(target, command.clone(), operation_reference)
                 .await
@@ -15020,6 +15027,34 @@ impl ServerImpl {
             "subscription routing on partition {target} not delivered after {max_attempts} attempts: {last}"
         );
         Err(RouteFailure::Exhausted)
+    }
+
+    /// Whether `event` is an acknowledgement-protocol start dispatch its
+    /// sender partition no longer holds as pending (#2404): it was already
+    /// acknowledged, so delivering it again could mint a second instance once
+    /// the target's dedup entry is evicted. `false` for any other event, or
+    /// when this node holds no replica of the sender partition.
+    async fn start_dispatch_acknowledged(&self, event: &Event) -> bool {
+        let Event::StartInstanceDispatched {
+            delivery_key,
+            ack_protocol: true,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        let delivery_key = *delivery_key;
+        if delivery_key == 0 {
+            return false;
+        }
+        let sender = partition_of(delivery_key);
+        let Some(handle) = self.engine_handle_for(sender) else {
+            return false;
+        };
+        handle
+            .try_with(move |journal| !journal.engine().is_start_dispatch_pending(delivery_key))
+            .await
+            .unwrap_or(false)
     }
 
     /// How many delivery attempts the re-drive may make for `command`: the
@@ -15167,6 +15202,7 @@ impl ServerImpl {
                 message_start,
                 delivery_key,
                 source_definition_key,
+                ack_protocol: _,
             } => {
                 let command = Command::DispatchStartInstance {
                     process_id: process_id.clone(),
@@ -66897,6 +66933,27 @@ mod subscription_placement_tests {
                 .await
                 .contains(&dispatch)
         );
+        // r4786571325: a stale copy of the settled dispatch — queued in
+        // `failed_opens`, or held by a late-finishing pump — is never
+        // delivered again: the target's dedup entry is unpinned now and may
+        // be evicted, so a delivery could mint a second instance. Without the
+        // sender-state check the target would apply it (and answer with a
+        // fresh receipt).
+        let (route_target, command) =
+            ServerImpl::route_event(&dispatch, server.engine.topology().num_partitions)
+                .expect("a start dispatch routes");
+        let produced = server
+            .route_with_redrive(route_target, command, dispatch.clone(), None)
+            .await
+            .expect("an acknowledged dispatch is treated as delivered");
+        assert!(
+            produced.is_empty(),
+            "not re-applied on the target: {produced:?}"
+        );
+        server
+            .failed_opens
+            .record(std::slice::from_ref(&dispatch), None);
+        assert!(server.start_dispatch_acknowledged(&dispatch).await);
     }
 
     #[tokio::test]

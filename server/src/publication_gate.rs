@@ -1061,6 +1061,7 @@ mod tests {
             message_start: None,
             delivery_key,
             source_definition_key: 0,
+            ack_protocol: true,
         };
         assert!(is_background_redriven(&start(9)));
         assert!(!is_background_redriven(&start(0)));

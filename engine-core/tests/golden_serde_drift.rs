@@ -1264,6 +1264,7 @@ fn build_event_witnesses() -> Vec<Event> {
             }),
             delivery_key: 25,
             source_definition_key: 21,
+            ack_protocol: true,
         },
         // The #2404 start-dispatch receipt frames (additive variants).
         Event::StartInstanceDispatchDelivered {

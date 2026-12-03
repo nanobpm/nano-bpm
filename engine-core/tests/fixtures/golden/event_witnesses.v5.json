@@ -74,6 +74,7 @@
   },
   {
     "StartInstanceDispatched": {
+      "ack_protocol": true,
       "business_id": "b",
       "delivery_key": 25,
       "message_start": {

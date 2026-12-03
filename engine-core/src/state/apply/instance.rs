@@ -917,8 +917,15 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
         // its delivery (#2404), so a restart before delivery re-drives it
         // instead of losing the start. An unkeyed (pre-#1497) dispatch has no
         // recipient dedup, so re-driving it could mint twice: never retained.
-        Event::StartInstanceDispatched { delivery_key, .. } => {
-            if *delivery_key != 0 {
+        Event::StartInstanceDispatched {
+            delivery_key,
+            ack_protocol,
+            ..
+        } => {
+            // Only a dispatch whose sender runs the acknowledgement protocol:
+            // a legacy record was never acknowledged, so retaining it would
+            // re-drive an already-delivered start (r4786571174).
+            if *delivery_key != 0 && *ack_protocol {
                 state
                     .pending_start_dispatches
                     .insert(*delivery_key, event.clone());

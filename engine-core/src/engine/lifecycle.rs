@@ -124,6 +124,7 @@ impl Engine {
                     message_start,
                     delivery_key,
                     source_definition_key,
+                    ack_protocol: true,
                 },
             );
         }
