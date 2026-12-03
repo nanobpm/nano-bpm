@@ -173,11 +173,22 @@ export function verifyFile(file, pins) {
 export function verifyDir(root, pins) {
   const { files, links, other } = walk(root);
   const bad = other.map((rel) => `${rel}: not a regular file, directory or symlink`);
+  // A consumer opens a symlink by its OWN name, so the content behind each link
+  // must satisfy the pin for the link's relative path (review r4782245849):
+  // `libduckdb.so -> duckdb.h` must not pass on the header's pin. Directory
+  // aliases would expose every beneath path under a second name; reject them.
+  const checked = [...files];
   for (const l of links) {
     const p = linkProblem(root, l);
-    if (p) bad.push(p);
+    if (p) {
+      bad.push(p);
+      continue;
+    }
+    const real = realpathSync(join(root, l.rel));
+    if (statSync(real).isDirectory()) bad.push(`${l.rel}: directory symlink not allowed in a verified dir (${l.target})`);
+    else checked.push({ rel: l.rel, path: real });
   }
-  for (const { rel, path } of files) {
+  for (const { rel, path } of checked) {
     const candidates = pins.filter((p) => p.sha && matches(p.pattern, rel));
     if (candidates.length === 0) {
       bad.push(`${rel}: unpinned file`);

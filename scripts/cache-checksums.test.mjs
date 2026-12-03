@@ -201,7 +201,23 @@ test('verify-dir: every file pinned; extra files, tampering and escaping symlink
   const ok = scratch();
   put(ok, 'lib.so.1', 'x');
   symlinkSync('lib.so.1', join(ok, 'lib.so'));
-  assert.deepEqual(verifyDir(ok, [pinOf(ok, 'lib.so.1')]), [], 'in-tree link to a verified file');
+  assert.ok(verifyDir(ok, [pinOf(ok, 'lib.so.1')]).some((b) => b.startsWith('lib.so:')), 'alias needs its own pin');
+  assert.deepEqual(
+    verifyDir(ok, [pinOf(ok, 'lib.so.1'), { sha: pinOf(ok, 'lib.so.1').sha, pattern: 'lib.so' }]),
+    [],
+    'in-tree link whose content matches its own pin',
+  );
+  // Mismatched alias: a correctly pinned header exposed as the library (review r4782245849).
+  const mm = scratch();
+  put(mm, 'duckdb.h', 'header');
+  symlinkSync('duckdb.h', join(mm, 'libduckdb.so'));
+  const libPin = { sha: 'f'.repeat(64), pattern: 'libduckdb.so' };
+  assert.ok(verifyDir(mm, [pinOf(mm, 'duckdb.h'), libPin]).some((b) => b.startsWith('libduckdb.so:')), 'mismatched alias');
+  // Directory aliases are rejected outright.
+  const da = scratch();
+  put(da, 'sub/a', 'x');
+  symlinkSync('sub', join(da, 'alias'));
+  assert.ok(verifyDir(da, [{ sha: pinOf(da, 'sub/a').sha, pattern: 'sub/a' }]).some((b) => b.startsWith('alias:')), 'dir alias');
 });
 
 test('verify-tree: pinned digest, exclusions, tampering fails', () => {
