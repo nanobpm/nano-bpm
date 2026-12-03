@@ -4654,12 +4654,16 @@ impl Engine {
                 let pinned = message_start
                     .as_ref()
                     .map_or(0, |m| m.process_definition_key);
-                let target = self
-                    .state
-                    .process_versions
-                    .get(&pinned)
-                    .or_else(|| self.state.processes.get(&process_id))
-                    .map(|d| d.key);
+                // A pinned start resolves ONLY its pinned version: falling
+                // back to the latest would run a different (older) version
+                // when the pinned one has not reached this partition yet, and
+                // record the delivery so the correct re-delivery is lost.
+                let target = if pinned != 0 {
+                    self.state.process_versions.get(&pinned)
+                } else {
+                    self.state.processes.get(&process_id)
+                }
+                .map(|d| d.key);
                 let target_key = target.unwrap_or(pinned);
                 // Recheck deletion at the same boundary (#1954): a start
                 // pinned to a version deleted after it was dispatched must

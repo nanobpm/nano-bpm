@@ -869,3 +869,37 @@ fn legacy_dispatch_frame_reserializes_without_source_definition_key() {
         "{again}"
     );
 }
+
+/// A message start pinned to a version this partition has not installed yet
+/// must not fall back to an older installed version of the same process id:
+/// that would run the wrong version and record the delivery, so the correct
+/// re-delivery would be deduplicated away. It is rejected retryably instead,
+/// and the re-delivery after the pinned version lands starts it (#1954).
+#[test]
+fn pinned_message_start_before_pinned_version_installed_does_not_run_older_version() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let pinned = v1 + 1_000_000;
+    let dispatch = Command::DispatchStartInstance {
+        process_id: "orders".into(),
+        start_element_id: "start".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        message_start: Some(crate::MessageStartCorrelation {
+            message_key: 901,
+            process_definition_key: pinned,
+            message_name: "m".into(),
+            correlation_key: "c".into(),
+            lock_partition: None,
+        }),
+        delivery_key: 83,
+        source_definition_key: 0,
+    };
+    let err = engine.apply_command(dispatch).unwrap_err();
+    assert!(
+        matches!(&err, EngineError::DefinitionNotYetInstalled { process_id } if process_id == "orders"),
+        "{err:?}"
+    );
+    assert!(!engine.state.routed_deliveries.contains(83));
+}

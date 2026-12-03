@@ -213,10 +213,14 @@ fn remote_instance_routes_the_release_to_the_lock_partition() {
     };
     let mut lock_p = Engine::with_partition(0);
     lock_p.set_num_partitions(2);
-    lock_p.apply_command(Command::DeployProcess(def())).unwrap();
+    let deployed = lock_p.apply_command(Command::DeployProcess(def())).unwrap();
     let mut inst_p = Engine::with_partition(1);
     inst_p.set_num_partitions(2);
-    inst_p.apply_command(Command::DeployProcess(def())).unwrap();
+    // Replicate the deployment as production does (same definition key), so
+    // the pinned message start resolves on the instance partition.
+    inst_p
+        .apply_command(Command::InstallDeployment { events: deployed })
+        .unwrap();
 
     // Round-robin: find a publish that dispatches to partition 1.
     let mut dispatched = None;
@@ -469,10 +473,14 @@ fn suppressed_dispatch_releases_its_message_start_lock() {
     };
     let mut lock_p = Engine::with_partition(0);
     lock_p.set_num_partitions(2);
-    lock_p.apply_command(Command::DeployProcess(def())).unwrap();
+    let deployed = lock_p.apply_command(Command::DeployProcess(def())).unwrap();
     let mut inst_p = Engine::with_partition(1);
     inst_p.set_num_partitions(2);
-    inst_p.apply_command(Command::DeployProcess(def())).unwrap();
+    // Replicate the deployment as production does (same definition key), so
+    // the pinned message start resolves on the instance partition.
+    inst_p
+        .apply_command(Command::InstallDeployment { events: deployed })
+        .unwrap();
 
     let mut dispatched = None;
     for i in 0..2 {

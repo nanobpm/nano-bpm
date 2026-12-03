@@ -8269,8 +8269,18 @@ fn message_start_correlation_is_recorded() {
 fn dispatched_message_start_records_the_correlation_on_the_target() {
     let mut target = Engine::with_partition(2);
     target.set_num_partitions(4);
-    target
+    let deployed = target
         .apply_command(Command::DeployProcess(process_with_message_start()))
+        .unwrap();
+    let v1 = deployed
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessDeployed {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ => None,
+        })
         .unwrap();
     let fired = target
         .apply_command(Command::DispatchStartInstance {
@@ -8281,7 +8291,7 @@ fn dispatched_message_start_records_the_correlation_on_the_target() {
             business_id: None,
             message_start: Some(crate::MessageStartCorrelation {
                 message_key: 42,
-                process_definition_key: 7,
+                process_definition_key: v1,
                 message_name: "order-placed".into(),
                 correlation_key: "c".into(),
                 lock_partition: None,
@@ -8294,9 +8304,9 @@ fn dispatched_message_start_records_the_correlation_on_the_target() {
         e,
         Event::MessageStartEventCorrelated {
             message_key: 42,
-            subscription_key: 7,
+            subscription_key,
             ..
-        }
+        } if *subscription_key == v1
     )));
 }
 
