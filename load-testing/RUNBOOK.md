@@ -430,6 +430,10 @@ sudo docker run -d --name es -p 9200:9200 \
   -e discovery.type=single-node -e xpack.security.enabled=false \
   -e "ES_JAVA_OPTS=-Xms8g -Xmx8g" docker.elastic.co/elasticsearch/elasticsearch:8.14.0
 # stage the nano-exporter binary (built from server/, bin target `nano-exporter`)
+# NANO_EXPORTER_SECRET is required (the service refuses to start without it);
+# set the same value as NANOBPMN_EXPORTER_SECRET on every node. The default bind
+# is 127.0.0.1:9700 — bind 0.0.0.0 only on a private subnet (plain http).
+NANO_EXPORTER_SECRET="$EXPORTER_SECRET" \
 NANO_EXPORTER_ES_URL=http://localhost:9200 NANO_EXPORTER_ES_INDEX=nano-events \
   NANO_EXPORTER_BIND=0.0.0.0:9700 nohup ./nano-exporter >~/nano-exporter.log 2>&1 &
 curl -s localhost:9700/health   # -> ok
@@ -441,7 +445,13 @@ artifact to `nano-exporter-0:~/nano-exporter`.
 
 ### 2. Run the A/B (wipe between arms — golden rule)
 
-Let `EXP=http://<nano-exporter-0 internal IP>:9700/ingest`.
+Let `EXP=http://<nano-exporter-0 internal IP>:9700/ingest`, and export
+`NANO_EXPORTER_SECRET=$EXPORTER_SECRET` on the ops host before `deploy.sh`. It
+forwards the secret to every node's launcher, which sets
+`NANOBPMN_EXPORTER_SECRET` in the systemd unit; `deploy.sh` refuses (before any
+wipe) to deploy a `remote`/`tee` arm without it, since the exporter answers 401
+to unauthenticated batches and the node retries them forever. A plain-http
+non-loopback endpoint logs a warning.
 
 ```bash
 # Arm A — baseline (local SQLite exporter, current default):
@@ -449,7 +459,7 @@ Let `EXP=http://<nano-exporter-0 internal IP>:9700/ingest`.
 ~/disk-attribution.sh watch 15 40 | tee ~/attr-armA.log     # capture per-node disk split
 
 # Arm B — remote exporter (nodes project off-node to ES):
-NANO_EXP_MODE=remote NANO_EXP_ENDPOINT="$EXP" ~/deploy.sh default \
+NANO_EXPORTER_SECRET="$EXPORTER_SECRET" NANO_EXP_MODE=remote NANO_EXP_ENDPOINT="$EXP" ~/deploy.sh default \
   && PROD_CONNS=256 MAXPAR=224 ~/soak.sh 50kb 30m es-armB-remote &
 ~/disk-attribution.sh watch 15 40 | tee ~/attr-armB.log
 ```
@@ -509,7 +519,7 @@ discard) and `RUST_LOG=warn` (suppresses the per-batch log so it's a true sink):
 ```bash
 # on nano-exporter-0 (see ~/run-exporter-blackhole.sh):
 pkill -f nano-exporter; sleep 1
-RUST_LOG=warn NANO_EXPORTER_BIND=0.0.0.0:9700 nohup ~/nano-exporter >~/nano-exporter.log 2>&1 &
+RUST_LOG=warn NANO_EXPORTER_SECRET="$EXPORTER_SECRET" NANO_EXPORTER_BIND=0.0.0.0:9700 nohup ~/nano-exporter >~/nano-exporter.log 2>&1 &
 curl -s localhost:9700/health   # ok ; POST /ingest -> 204
 # verify blackhole: ES nano-events _count stays FLAT during the run.
 ```
