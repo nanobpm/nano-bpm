@@ -45,6 +45,23 @@ pub fn server_command() -> Command {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    // The server lives in its own process group, so nextest's timeout kill of
+    // the test process does not reach it and `Drop` never runs: the server
+    // would outlive the test and pile up on the runner (#2422). Ask the kernel
+    // to SIGKILL it when the spawning thread dies.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: `prctl` is async-signal-safe and touches no shared state.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+    }
     command
 }
 

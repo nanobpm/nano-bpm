@@ -1518,11 +1518,23 @@ jobs:
         # test peaks near 0.2 GB RSS). A test that grows without bound now
         # FAILS with its name (allocation failure) instead of taking the runner
         # down. Guarded by tests/nextest_timeout_guard.rs.
+        #
+        # The cap alone did not save the runner, so the step also (#2422):
+        # * logs df / free / top-RSS every 30 s (scripts/ci-resource-monitor.sh),
+        #   so a starved runner leaves a trail of what grew;
+        # * pins --test-threads 4 (the runner's cores) so total test memory is
+        #   bounded by 4 x the per-process cap;
+        # * has timeout-minutes 40 (< the ~50 min at which runners were lost),
+        #   so the job fails WITH its log instead of losing the runner.
+        timeout-minutes: 40
         run: |
           set -euo pipefail
+          ../scripts/ci-resource-monitor.sh 30 &
+          MONITOR_PID=$!
+          trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
           cargo nextest run --workspace --features nanobpm-gateway-rest-server/console --no-run
           ulimit -v 3500000
-          NANO_TEST_AS_LIMIT_KB=3500000 cargo nextest run --workspace --features nanobpm-gateway-rest-server/console
+          NANO_TEST_AS_LIMIT_KB=3500000 cargo nextest run --workspace --features nanobpm-gateway-rest-server/console --test-threads 4
   console:
     name: console (typecheck + test)
     runs-on: ubuntu-24.04

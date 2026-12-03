@@ -67,3 +67,36 @@ fn ci_workflow_caps_server_test_memory() {
         "ci.yml server Test step must cap test memory with ulimit -v (#2422)"
     );
 }
+
+/// The server test step logs resources and fails with its log before the
+/// hosted runner is lost (#2422): a background monitor, a step timeout below
+/// ~50 min, and a pinned test-thread count.
+#[test]
+fn ci_workflow_server_test_step_is_observable_and_bounded() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let step = text
+        .split("      - name: Test\n        working-directory: server\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n  console:").next())
+        .expect("server Test step present");
+    assert!(
+        step.contains("ci-resource-monitor.sh 30 &"),
+        "monitor missing"
+    );
+    assert!(step.contains("--test-threads 4"), "test threads not pinned");
+    let minutes: u32 = step
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("timeout-minutes:"))
+        .expect("step timeout-minutes")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        minutes < 50,
+        "step timeout must stay below 50 min, got {minutes}"
+    );
+    let monitor =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/ci-resource-monitor.sh");
+    assert!(monitor.exists(), "scripts/ci-resource-monitor.sh missing");
+}
