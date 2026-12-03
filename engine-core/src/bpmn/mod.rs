@@ -361,7 +361,11 @@ enum FeelField {
 /// `local`, given whether it sits inside `<extensionElements>`.
 fn text_field_rule(local: &str, in_extension: bool) -> FeelField {
     match local {
-        "conditionExpression" | "condition" | "completionCondition" => FeelField::Always,
+        // BPMN condition elements; a vendor extension child that merely shares
+        // the local name is ignored by the walker, so it falls to `Marked`.
+        "conditionExpression" | "condition" | "completionCondition" if !in_extension => {
+            FeelField::Always
+        }
         "timeDuration" | "timeDate" | "timeCycle" => FeelField::Marked,
         _ if in_extension => FeelField::Marked,
         _ => FeelField::Literal,
@@ -374,6 +378,15 @@ fn attr_field_rule(local: &str, attr: &str, in_extension: bool) -> FeelField {
     match (local, attr) {
         // Static metadata copied verbatim: custom headers and properties.
         ("header" | "property", _) if in_extension => FeelField::Literal,
+        // Mapping targets are literal variable paths (`resolve.rs`).
+        ("input" | "output", "target") if in_extension => FeelField::Literal,
+        // Always FEEL, `=` optional (`expression::evaluate_feel`).
+        ("loopCharacteristics", "inputCollection" | "outputElement")
+        | ("adHoc", "activeElementsCollection" | "outputElement")
+            if in_extension =>
+        {
+            FeelField::Always
+        }
         _ if in_extension => FeelField::Marked,
         // Evaluated when `=`-marked: call targets and message/signal names.
         ("callActivity", "calledElement") | ("message" | "signal", "name") => FeelField::Marked,

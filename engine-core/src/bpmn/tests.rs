@@ -7111,3 +7111,61 @@ fn rejects_over_deep_called_element_and_event_names_at_deploy() {
         }
     }
 }
+
+/// #2377: ignored vendor metadata sharing a condition's local name, and
+/// literal mapping targets, are never evaluated, so over-deep values deploy.
+#[test]
+fn over_deep_ignored_extension_condition_and_mapping_target_still_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let cases = [
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:condition>{}</zeebe:condition>"#,
+            &deep[1..]
+        ),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:ioMapping><zeebe:input source="=1" target="{deep}" /><zeebe:output source="=1" target="{deep}" /></zeebe:ioMapping>"#
+        ),
+    ];
+    for ext in cases {
+        let xml = ORDER_BPMN.replace(r#"<zeebe:taskDefinition type="payment" />"#, &ext);
+        assert_ne!(xml, ORDER_BPMN);
+        assert!(parse_bpmn(&xml).is_ok(), "{ext}: {:?}", parse_bpmn(&xml));
+    }
+}
+
+/// #2377: multi-instance / ad-hoc collection attributes are FEEL without a
+/// marker, so a markerless over-deep value is rejected at deploy.
+#[test]
+fn rejects_markerless_over_deep_collection_attributes_at_deploy() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let cases = [
+        format!(r#"<zeebe:loopCharacteristics inputCollection="{deep}" />"#),
+        format!(r#"<zeebe:loopCharacteristics inputCollection="=xs" outputElement="{deep}" />"#),
+        format!(r#"<zeebe:adHoc activeElementsCollection="{deep}" />"#),
+        format!(r#"<zeebe:adHoc outputElement="{deep}" />"#),
+    ];
+    for ext in cases {
+        let xml = ORDER_BPMN.replace(
+            r#"<zeebe:taskDefinition type="payment" />"#,
+            &format!(r#"<zeebe:taskDefinition type="payment" />{ext}"#),
+        );
+        assert_ne!(xml, ORDER_BPMN);
+        match parse_bpmn(&xml) {
+            Err(ParseError::InvalidProcess { reason, .. }) => {
+                assert!(
+                    reason.contains("'charge'") && reason.contains("depth"),
+                    "{reason}"
+                )
+            }
+            other => panic!("expected InvalidProcess for {ext}, got {other:?}"),
+        }
+    }
+}
