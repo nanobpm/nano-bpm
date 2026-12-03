@@ -241,6 +241,23 @@ pub(crate) fn evaluate_array(
     }
 }
 
+/// Bounds a multi-instance input collection at
+/// [`super::limits::MAX_MULTI_INSTANCE_CARDINALITY`] (#2301): a larger one is
+/// an `EXTRACT_VALUE_ERROR` failure (an incident on the body), never an
+/// unbounded fan-out.
+pub(crate) fn check_cardinality(expr: &str, items: Vec<Value>) -> Result<Vec<Value>, Failure> {
+    let max = super::limits::MAX_MULTI_INSTANCE_CARDINALITY;
+    if items.len() > max {
+        return Err(Failure::extract_value(format!(
+            "Expected result of the expression '{}' to be an 'ARRAY' of at most {max} items \
+             (the multi-instance cardinality limit), but it has {} items.",
+            expr.trim(),
+            items.len()
+        )));
+    }
+    Ok(items)
+}
+
 /// Zeebe `evaluateArrayOfStringsExpression`: an `ARRAY` whose items are all
 /// `STRING`s.
 pub(crate) fn evaluate_array_of_strings(

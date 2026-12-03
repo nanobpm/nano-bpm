@@ -83,6 +83,10 @@ mod temporal;
 
 pub mod bpmn;
 pub mod dmn;
+// FEEL evaluates untrusted expressions over untrusted data: every operation
+// is checked/saturating and every index is a `get`, so no input can panic it
+// (#2301). Enforced here so a new unchecked site fails clippy.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 pub mod feel;
 
 pub mod xml;
@@ -127,7 +131,10 @@ pub use engine::{
     message_already_exists_remaining_ttl, message_retry_mismatch_field, ActivatedJob, Engine,
     EngineError, BUSINESS_ID_MAX_CHARS,
 };
-pub use engine::{limit_error_message, MAX_ERROR_MESSAGE_LEN, MAX_JOB_TYPE_LENGTH};
+pub use engine::{
+    limit_error_message, MAX_ACTIVATIONS_PER_COMMAND, MAX_ERROR_MESSAGE_LEN, MAX_JOB_TYPE_LENGTH,
+    MAX_MULTI_INSTANCE_CARDINALITY,
+};
 pub use engine::{BreakCondition, DebugSession};
 pub use engine::{ColdTopology, NoColdTopology};
 #[cfg(feature = "serde")]
