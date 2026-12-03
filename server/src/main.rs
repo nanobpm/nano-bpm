@@ -6402,6 +6402,12 @@ enum ReadExporterCfg {
 }
 
 impl ReadExporterCfg {
+    /// The configured endpoint, credentials redacted, for logging. The only
+    /// way a log site should render the endpoint (issue #2302).
+    fn endpoint_for_log(endpoint: Option<&str>) -> String {
+        endpoint.map_or_else(|| "<unset>".to_string(), remote_sink::redact_endpoint)
+    }
+
     fn from_env() -> Self {
         let endpoint = std::env::var("NANOBPMN_EXPORTER_ENDPOINT")
             .ok()
@@ -6460,7 +6466,7 @@ impl ReadExporterCfg {
         if remote_sink::endpoint_is_insecure(endpoint) {
             tracing::warn!(
                 "read-model exporter: NANOBPMN_EXPORTER_ENDPOINT {} is plain http to a non-loopback host; export batches and the exporter secret travel unencrypted — use https://",
-                remote_sink::redact_endpoint(endpoint)
+                ReadExporterCfg::endpoint_for_log(Some(endpoint))
             );
         }
         let raw = std::env::var("NANOBPMN_EXPORTER_SECRET").ok();
@@ -6662,11 +6668,11 @@ fn build_server(
         ReadExporterCfg::Sqlite => {}
         ReadExporterCfg::Tee { endpoint } => tracing::info!(
             "read-model exporter: tee (local SQLite + remote {})",
-            endpoint.as_deref().unwrap_or("<unset>")
+            ReadExporterCfg::endpoint_for_log(endpoint.as_deref())
         ),
         ReadExporterCfg::Remote { endpoint } => tracing::info!(
             "read-model exporter: remote-only ({}); local shard kept as compaction watermark",
-            endpoint.as_deref().unwrap_or("<unset>")
+            ReadExporterCfg::endpoint_for_log(endpoint.as_deref())
         ),
     }
     for (pid, shard, rx, queued) in pending {
@@ -73803,5 +73809,20 @@ mod correlation_attribution_tests {
             "an unresolvable snapshot falls back instead of dropping the row"
         );
         assert_eq!(attr(None, &ids, "current", "2"), current);
+    }
+}
+
+#[cfg(test)]
+mod read_exporter_cfg_log_tests {
+    use super::ReadExporterCfg;
+
+    /// Every exporter-endpoint log site renders through `endpoint_for_log`,
+    /// which must never leak userinfo or query credentials (issue #2302).
+    #[test]
+    fn endpoint_for_log_redacts_credentials() {
+        let shown =
+            ReadExporterCfg::endpoint_for_log(Some("https://user:pw@exp.example/ingest?token=abc"));
+        assert!(!shown.contains("pw") && !shown.contains("abc") && !shown.contains("user"));
+        assert_eq!(ReadExporterCfg::endpoint_for_log(None), "<unset>");
     }
 }
