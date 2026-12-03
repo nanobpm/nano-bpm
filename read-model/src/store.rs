@@ -1212,10 +1212,19 @@ fn rebuild_schema_preserving_retractions(
         } else {
             Vec::new()
         };
-        // #2278: a deletion tombstone is a permanent fact (keys are never
-        // reissued), and a reseed from the engine snapshot or a replay of a
-        // compacted journal may no longer carry the deletion record itself.
-        let tombstones = deletion_tombstones(conn).unwrap_or_default();
+        // #2278: a deletion tombstone survives a rebuild that is NOT followed
+        // by a full journal replay (the reseed from an engine snapshot, whose
+        // journal prefix — and with it the deletion record — may be compacted
+        // away). A replay-from-journal rebuild re-derives every tombstone in
+        // journal order, so carrying the final-state set across it would hide
+        // deployments that preceded their deletion (needed by the replayed
+        // history) and, for a truncated journal whose deletion did not
+        // survive, a definition the rebuilt engine still considers live.
+        let tombstones = if keep_correlation_snapshots {
+            deletion_tombstones(conn).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         restore_correlation_definition_snapshots(conn, &snapshots)?;
@@ -3624,6 +3633,13 @@ impl ReadStore {
                     dep.decision_requirements_key as i64
                 ],
             )?;
+        }
+        // #2278: a pre-tombstone store may already have re-projected a stale
+        // deploy record after its deletion. The engine's final state is
+        // authoritative, so apply each engine deletion (idempotent: a row the
+        // store never held deletes nothing) before recording its tombstone.
+        for (key, kind) in &state.deleted_resources {
+            project_resource_deleted(&tx, *key, *kind)?;
         }
         insert_deletion_tombstones(&tx, state)?;
         tx.execute(
@@ -11061,10 +11077,73 @@ mod definition_xml_tests {
             if let Some(rebuild) = rebuild {
                 rebuild(&store).unwrap();
             }
+            if name == "reset" {
+                // A replay-from-journal rebuild re-derives the tombstones in
+                // journal order: the deploys project, then their deletions.
+                store.export(&seed).unwrap();
+                assert!(store.process_definition_by_key(42).is_some());
+                store.export(&deletions.iter().collect::<Vec<_>>()).unwrap();
+            }
             // The stale seed lands after the deletion.
             store.export(&seed).unwrap();
             assert_gone(&store, name);
         }
+    }
+
+    /// #2278 review: a replay-from-journal `reset` does not carry final-state
+    /// tombstones, so a deployment that preceded its deletion projects during
+    /// replay (its metadata feeds the replayed history), and a truncated
+    /// journal whose deletion did not survive leaves the definition live.
+    #[test]
+    fn journal_replay_reset_does_not_carry_final_state_tombstones() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let store = ReadStore::open(None).unwrap();
+        let process = deployed_event(42, "<x/>");
+        let deletion = Event::ResourceDeleted {
+            resource_key: 42,
+            kind: K::Process,
+        };
+        store.export(&[&process, &deletion]).unwrap();
+        assert!(store.process_definition_by_key(42).is_none());
+        store.reset().unwrap();
+        // Truncated journal: only the deploy survived.
+        store.export(&[&process]).unwrap();
+        assert!(store.process_definition_by_key(42).is_some());
+        // Full lifecycle replay: deploy projects, the deletion removes it.
+        store.reset().unwrap();
+        store.export(&[&process]).unwrap();
+        assert!(store.process_definition_by_key(42).is_some());
+        store.export(&[&deletion]).unwrap();
+        assert!(store.process_definition_by_key(42).is_none());
+    }
+
+    /// #2278 review: upgrading a pre-tombstone store that already projected
+    /// deploy -> deletion -> stale deploy removes the resurrected row during
+    /// the engine-snapshot backfill, not only records the tombstone.
+    #[test]
+    fn upgrade_backfill_removes_resurrected_deleted_rows() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let store = ReadStore::open(None).unwrap();
+        let process = deployed_event(42, "<x/>");
+        store.export(&[&process]).unwrap();
+        // Legacy (v29) behaviour: the stale row is present, no tombstone.
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM deleted_resources", []).unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::DELETION_TOMBSTONES_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        assert!(store.process_definition_by_key(42).is_some());
+        let mut state = nanobpmn_engine_core::State::default();
+        state.deleted_resources.insert(42, K::Process);
+        assert!(store.backfill_retained_definition_versions(&state).unwrap());
+        assert!(store.process_definition_by_key(42).is_none());
+        store.export(&[&process]).unwrap();
+        assert!(store.process_definition_by_key(42).is_none());
     }
 
     /// #2278: a reseed from an engine snapshot that already holds the
