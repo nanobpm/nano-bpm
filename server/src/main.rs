@@ -14720,13 +14720,7 @@ impl ServerImpl {
             owned.lock().unwrap_or_else(|e| e.into_inner()).extend(
                 events
                     .iter()
-                    .filter(|e| {
-                        matches!(
-                            e,
-                            Event::MessageSubscriptionOpening { .. }
-                                | Event::MessageSubscriptionClosing { .. }
-                        )
-                    })
+                    .filter(|e| publication_gate::is_background_redriven(e))
                     .cloned(),
             );
         };

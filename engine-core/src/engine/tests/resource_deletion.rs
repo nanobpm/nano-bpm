@@ -903,3 +903,33 @@ fn pinned_message_start_before_pinned_version_installed_does_not_run_older_versi
     );
     assert!(!engine.state.routed_deliveries.contains(83));
 }
+
+/// A pre-retention snapshot holds its definitions only in `processes`
+/// (`process_versions` empty). A start pinned to such a definition's exact key
+/// must still resolve it (`State::process_by_key`'s legacy fallback) rather
+/// than be rejected as not-yet-installed on every retry (#1954).
+#[test]
+fn pinned_message_start_resolves_legacy_snapshot_definition() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    engine.state.process_versions.clear();
+    let dispatch = Command::DispatchStartInstance {
+        process_id: "orders".into(),
+        start_element_id: "start".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        message_start: Some(crate::MessageStartCorrelation {
+            message_key: 902,
+            process_definition_key: v1,
+            message_name: "m".into(),
+            correlation_key: "c".into(),
+            lock_partition: None,
+        }),
+        delivery_key: 84,
+        source_definition_key: 0,
+    };
+    let result = engine.apply_command(dispatch);
+    assert!(result.is_ok(), "{result:?}");
+    assert!(engine.state.routed_deliveries.contains(84));
+}

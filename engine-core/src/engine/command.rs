@@ -4659,7 +4659,9 @@ impl Engine {
                 // when the pinned one has not reached this partition yet, and
                 // record the delivery so the correct re-delivery is lost.
                 let target = if pinned != 0 {
-                    self.state.process_versions.get(&pinned)
+                    // `process_by_key` keeps exact-key resolution and the
+                    // legacy-snapshot fallback (empty `process_versions`).
+                    self.state.process_by_key(pinned)
                 } else {
                     self.state.processes.get(&process_id)
                 }
