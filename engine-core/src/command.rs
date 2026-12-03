@@ -805,6 +805,25 @@ pub enum Command {
         process_definition_key: Key,
         suspended: bool,
     },
+    /// Install deployment records minted on the deployment partition (0) into
+    /// THIS partition's state, through this partition's own replicated log
+    /// (#2284). Under Raft every partition other than 0 receives each
+    /// deployment and definition-suspension change as this command in its own
+    /// log, so every replica of the partition holds exactly the definitions
+    /// its log has delivered at each index — no definition reaches a replica
+    /// outside the log.
+    ///
+    /// Only deployment records ([`crate::Event::is_deployment`]) are taken;
+    /// message-start subscriptions and timer-start arming stay owned by
+    /// partition 0. Every carried record is emitted (and so journaled), in
+    /// order, whatever this partition already holds: the outcome depends on
+    /// the command alone, never on replica-local state, and re-applying a
+    /// record is idempotent (each applier retains every version and guards
+    /// the latest-by-id pointer by version; a suspension change is guarded by
+    /// its revision). A late, OLDER deployment therefore installs in log order
+    /// without regressing a newer one. Never rejected, so it can never wedge
+    /// replay.
+    InstallDeployment { events: Vec<crate::event::Event> },
     /// Migrate a running process instance to a target process definition
     /// (Zeebe process-instance migration). Each active element instance whose
     /// element id appears as a `source_element_id` in `mapping_instructions` is
@@ -1600,6 +1619,11 @@ impl Command {
                 h.key(*process_definition_key);
                 h.str(if *suspended { "1" } else { "0" });
             }
+            Command::InstallDeployment { events } => {
+                for event in events {
+                    h.key(event.max_key());
+                }
+            }
             Command::SuspendInstance { instance_key }
             | Command::ResumeInstance { instance_key }
             | Command::ModifyInstance { instance_key, .. }
@@ -1729,6 +1753,7 @@ impl Command {
             Command::SuspendInstance { .. } => "suspend_instance",
             Command::ResumeInstance { .. } => "resume_instance",
             Command::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
+            Command::InstallDeployment { .. } => "install_deployment",
             Command::MigrateInstance { .. } => "migrate_instance",
             Command::ModifyInstance { .. } => "modify_instance",
             Command::DispatchStartInstance { .. } => "dispatch_start_instance",
@@ -1837,6 +1862,21 @@ impl Command {
                     .sum();
                 tools + history
             }
+            // A deployment install carries whole definitions (#2284): count
+            // their verbatim sources so the batcher's byte budget sees them.
+            Command::InstallDeployment { events } => events
+                .iter()
+                .map(|event| match event {
+                    crate::event::Event::ProcessDeployed { process, .. } => {
+                        process.xml.len() as u64
+                    }
+                    crate::event::Event::FormDeployed { schema, .. } => schema.len() as u64,
+                    crate::event::Event::GenericResourceDeployed { content, .. } => {
+                        content.len() as u64
+                    }
+                    _ => 64,
+                })
+                .sum(),
             // Cluster-variable writes carry an arbitrary value and metadata map
             // (#1657 review): count them so the Raft batcher's byte budget sees
             // the real proposal size instead of the fixed base.

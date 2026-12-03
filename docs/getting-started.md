@@ -46,6 +46,38 @@ c8ctl nano start
 This starts a single-node cluster on port `8080`. Open the web console at
 <http://localhost:8080/console>.
 
+> **Console access.** The console API (`/console/api/**`) and the app-view
+> proxy (`/console/app-view/**`) serve the **local operator only**; remote
+> callers get `403`. Webhook ingresses stay open to external producers: the
+> console's `/console/api/projects/{name}/hooks/{id}` and an app's own
+> `/console/app-view/{name}/…/api/hooks/{id}` (the app authenticates it).
+> A request carrying a forwarding header (`X-Forwarded-*`, `Forwarded`,
+> `X-Real-IP`) is never treated as local, so if you put a **same-host reverse
+> proxy** (`tailscale serve`, nginx) in front of the console, list its address
+> in `NANOBPM_TRUSTED_PROXIES` (comma-separated IPs, e.g. `127.0.0.1,::1`).
+> To open the console to remote peers entirely, set `NANOBPM_CONSOLE_REMOTE=on`.
+>
+> `NANOBPM_TRUSTED_PROXIES` only relaxes the console's local-operator check.
+> The gateway's outer authentication layer still treats every forwarded
+> request as remote, so a proxied request needs a bearer token too: set
+> `NANOBPM_API_TOKEN` and have the proxy send `Authorization: Bearer <token>`
+> on forwarded requests (otherwise the gateway answers `401`). Users reaching
+> the console from another machine through the proxy also need
+> `NANOBPM_CONSOLE_REMOTE=on`.
+>
+> **Network exposure.** The gateway listens on loopback (`127.0.0.1`) by
+> default. To listen on another address (`--listen-all`, `--listen <ip>` or
+> `NANOBPM_LISTEN`) you must also set `NANOBPM_API_TOKEN` (at least 32
+> characters, e.g. `openssl rand -hex 32`); the gateway refuses to start
+> otherwise. Every request that does not come straight from a loopback peer
+> must then send `Authorization: Bearer <token>`, except `/health` and the
+> webhook ingresses (they carry their own secret). Cluster members share the
+> token and send it to each other.
+> A loopback request is only exempt when its `Host` names loopback
+> (`localhost`, `127.0.0.1`, `[::1]`), which stops DNS-rebinding pages; list
+> any other local host name you use in `NANOBPM_ALLOWED_HOSTS`
+> (comma-separated, e.g. `nano.internal`).
+
 ### 3. Install the Nano Workforce extension
 
 In the console, open the **Extensions** tab (the marketplace), find **Nano

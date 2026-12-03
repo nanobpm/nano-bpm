@@ -35,112 +35,111 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, FeelError> {
     let chars: Vec<char> = src.chars().collect();
     let mut tokens = Vec::new();
     let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
+    while let Some(&c) = chars.get(i) {
         match c {
-            c if c.is_whitespace() => i += 1,
+            c if c.is_whitespace() => i = i.saturating_add(1),
             '+' => {
                 tokens.push(Tok::Plus);
-                i += 1;
+                i = i.saturating_add(1);
             }
             '-' => {
                 tokens.push(Tok::Minus);
-                i += 1;
+                i = i.saturating_add(1);
             }
             '*' => {
-                if chars.get(i + 1) == Some(&'*') {
+                if chars.get(i.saturating_add(1)) == Some(&'*') {
                     tokens.push(Tok::Power);
-                    i += 2;
+                    i = i.saturating_add(2);
                 } else {
                     tokens.push(Tok::Star);
-                    i += 1;
+                    i = i.saturating_add(1);
                 }
             }
             '/' => {
                 tokens.push(Tok::Slash);
-                i += 1;
+                i = i.saturating_add(1);
             }
             '(' => {
                 tokens.push(Tok::LParen);
-                i += 1;
+                i = i.saturating_add(1);
             }
             ')' => {
                 tokens.push(Tok::RParen);
-                i += 1;
+                i = i.saturating_add(1);
             }
             '[' => {
                 tokens.push(Tok::LBracket);
-                i += 1;
+                i = i.saturating_add(1);
             }
             ']' => {
                 tokens.push(Tok::RBracket);
-                i += 1;
+                i = i.saturating_add(1);
             }
             '{' => {
                 tokens.push(Tok::LBrace);
-                i += 1;
+                i = i.saturating_add(1);
             }
             '}' => {
                 tokens.push(Tok::RBrace);
-                i += 1;
+                i = i.saturating_add(1);
             }
             ',' => {
                 tokens.push(Tok::Comma);
-                i += 1;
+                i = i.saturating_add(1);
             }
             ':' => {
                 tokens.push(Tok::Colon);
-                i += 1;
+                i = i.saturating_add(1);
             }
             '.' => {
-                if chars.get(i + 1) == Some(&'.') {
+                if chars.get(i.saturating_add(1)) == Some(&'.') {
                     tokens.push(Tok::DotDot);
-                    i += 2;
+                    i = i.saturating_add(2);
                 } else {
                     tokens.push(Tok::Dot);
-                    i += 1;
+                    i = i.saturating_add(1);
                 }
             }
             '=' => {
                 // Accept both `=` and `==` as equality.
-                if chars.get(i + 1) == Some(&'=') {
-                    i += 2;
+                if chars.get(i.saturating_add(1)) == Some(&'=') {
+                    i = i.saturating_add(2);
                 } else {
-                    i += 1;
+                    i = i.saturating_add(1);
                 }
                 tokens.push(Tok::Eq);
             }
             '!' => {
-                if chars.get(i + 1) == Some(&'=') {
+                if chars.get(i.saturating_add(1)) == Some(&'=') {
                     tokens.push(Tok::Ne);
-                    i += 2;
+                    i = i.saturating_add(2);
                 } else {
                     return Err(FeelError("unexpected '!'".to_string()));
                 }
             }
             '<' => {
-                if chars.get(i + 1) == Some(&'=') {
+                if chars.get(i.saturating_add(1)) == Some(&'=') {
                     tokens.push(Tok::Le);
-                    i += 2;
+                    i = i.saturating_add(2);
                 } else {
                     tokens.push(Tok::Lt);
-                    i += 1;
+                    i = i.saturating_add(1);
                 }
             }
             '>' => {
-                if chars.get(i + 1) == Some(&'=') {
+                if chars.get(i.saturating_add(1)) == Some(&'=') {
                     tokens.push(Tok::Ge);
-                    i += 2;
+                    i = i.saturating_add(2);
                 } else {
                     tokens.push(Tok::Gt);
-                    i += 1;
+                    i = i.saturating_add(1);
                 }
             }
             '@' => {
-                let q = chars.get(i + 1).copied();
+                let q = chars.get(i.saturating_add(1)).copied();
                 match q {
                     Some(qc @ ('"' | '\'')) => {
-                        let (s, next) = lex_string(&chars, i + 1, qc)?;
+                        let (s, next) = lex_string(&chars, i.saturating_add(1), qc)?;
                         tokens.push(Tok::At(s));
                         i = next;
                     }
@@ -161,11 +160,11 @@ pub fn tokenize(src: &str) -> Result<Vec<Tok>, FeelError> {
             }
             c if is_ident_start(c) => {
                 let start = i;
-                i += 1;
-                while i < chars.len() && is_ident_part(chars[i]) {
-                    i += 1;
+                i = i.saturating_add(1);
+                while chars.get(i).is_some_and(|&c| is_ident_part(c)) {
+                    i = i.saturating_add(1);
                 }
-                tokens.push(Tok::Ident(chars[start..i].iter().collect()));
+                tokens.push(Tok::Ident(span(&chars, start, i)));
             }
             other => return Err(FeelError(format!("unexpected character '{other}'"))),
         }
@@ -183,14 +182,13 @@ fn is_ident_part(c: char) -> bool {
 
 fn lex_string(chars: &[char], start: usize, quote: char) -> Result<(String, usize), FeelError> {
     let mut s = String::new();
-    let mut i = start + 1;
-    while i < chars.len() {
-        let c = chars[i];
+    let mut i = start.saturating_add(1);
+    while let Some(&c) = chars.get(i) {
         if c == quote {
-            return Ok((s, i + 1));
+            return Ok((s, i.saturating_add(1)));
         }
         if c == '\\' {
-            i += 1;
+            i = i.saturating_add(1);
             match chars.get(i) {
                 Some('"') => s.push('"'),
                 Some('\'') => s.push('\''),
@@ -201,10 +199,10 @@ fn lex_string(chars: &[char], start: usize, quote: char) -> Result<(String, usiz
                 Some(other) => s.push(*other),
                 None => return Err(FeelError("unterminated string escape".to_string())),
             }
-            i += 1;
+            i = i.saturating_add(1);
         } else {
             s.push(c);
-            i += 1;
+            i = i.saturating_add(1);
         }
     }
     Err(FeelError("unterminated string".to_string()))
@@ -212,20 +210,29 @@ fn lex_string(chars: &[char], start: usize, quote: char) -> Result<(String, usiz
 
 fn lex_number(chars: &[char], start: usize) -> Result<(Tok, usize), FeelError> {
     let mut i = start;
-    while i < chars.len() && chars[i].is_ascii_digit() {
-        i += 1;
+    while chars.get(i).is_some_and(char::is_ascii_digit) {
+        i = i.saturating_add(1);
     }
     let mut is_int = true;
-    if i < chars.len() && chars[i] == '.' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit()) {
+    if chars.get(i) == Some(&'.')
+        && chars
+            .get(i.saturating_add(1))
+            .is_some_and(char::is_ascii_digit)
+    {
         is_int = false;
-        i += 1;
-        while i < chars.len() && chars[i].is_ascii_digit() {
-            i += 1;
+        i = i.saturating_add(1);
+        while chars.get(i).is_some_and(char::is_ascii_digit) {
+            i = i.saturating_add(1);
         }
     }
-    let text: String = chars[start..i].iter().collect();
+    let text = span(chars, start, i);
     let value: f64 = text
         .parse()
         .map_err(|_| FeelError(format!("invalid number '{text}'")))?;
     Ok((Tok::Num(value, is_int), i))
+}
+
+/// The characters `chars[start..end]` as a string (empty when out of range).
+fn span(chars: &[char], start: usize, end: usize) -> String {
+    chars.get(start..end).unwrap_or_default().iter().collect()
 }

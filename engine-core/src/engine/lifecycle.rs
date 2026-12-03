@@ -734,6 +734,15 @@ impl Engine {
         element_vars: Arc<BTreeMap<String, Value>>,
         scope_pre_registered: bool,
     ) -> (Vec<Event>, Vec<Step>) {
+        // Every element activation is charged to its instance's per-drain
+        // budget (#2301); once spent, park the activation before it does
+        // anything — resolution re-runs it with a fresh budget.
+        if self.charge_activation(instance_key) == super::step_budget::Admission::Park {
+            return (
+                vec![self.step_budget_incident(instance_key, element_instance_key, element_id)],
+                Vec::new(),
+            );
+        }
         // Input mappings (zeebe:input): evaluate against the variables visible to
         // the activating element and create the mapped values LOCAL to the
         // element's own scope (Zeebe semantics) — visible to the element's job or
@@ -3226,6 +3235,46 @@ impl Engine {
         };
 
         let open = self.join_eik(instance_key, scope, &element_id);
+        // A join firing is an activation too, charged to the per-drain budget
+        // (#2301) — a cycle of joins never reaches an activation body. Once
+        // spent, the join does not fire: the arrival waits on the parked join
+        // like a rejected one (no token is lost) under a
+        // `STEP_BUDGET_EXCEEDED` incident whose resolution re-evaluates it.
+        // A join already parked under an active budget incident stays parked
+        // until that incident resolves, even when a later command's fresh
+        // budget would admit it: the arrival is retained, nothing fires.
+        // Reads the instance's active-incident index (`instance.incidents`),
+        // not the partition-wide incident history: a join re-evaluation can
+        // run up to the step budget times per command, so the check must
+        // scale with this instance's open incidents only.
+        let budget_parked = |this: &Self, eik: Key| {
+            this.state.instances.get(&instance_key).is_some_and(|inst| {
+                inst.incidents.iter().any(|k| {
+                    this.state.incidents.get(k).is_some_and(|i| {
+                        i.element_instance_key == eik
+                            && i.kind == state::IncidentKind::StepBudgetExceeded
+                            && i.state == state::IncidentState::Active
+                    })
+                })
+            })
+        };
+        if accepted && open.is_some_and(|eik| budget_parked(self, eik)) {
+            return (events, Vec::new());
+        }
+        if accepted && self.charge_activation(instance_key) == super::step_budget::Admission::Park {
+            let eik = match open {
+                Some(eik) => eik,
+                None => self.open_join(instance_key, &element_id, scope, &mut events),
+            };
+            if !budget_parked(self, eik) {
+                let mut incident = self.step_budget_incident(instance_key, eik, element_id);
+                if let Event::IncidentRaised { redrive, .. } = &mut incident {
+                    *redrive = None;
+                }
+                events.push(incident);
+            }
+            return (events, Vec::new());
+        }
         if !accepted {
             if taken > 0 && open.is_none() {
                 self.open_join(instance_key, &element_id, scope, &mut events);

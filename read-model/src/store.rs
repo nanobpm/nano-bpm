@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 28;
+const SCHEMA_VERSION: i64 = 29;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -94,7 +94,7 @@ const MESSAGE_SUBSCRIPTION_POSITION_SCHEMA_VERSION: i64 = 21;
 /// the engine can restore an older retained DRG/decision version. The backfill
 /// touches nothing but the two version tables, so no projected history
 /// (evaluations, completed elements, terminal instances) is reset.
-const DECISION_VERSIONS_SCHEMA_VERSION: i64 = 28;
+const DECISION_VERSIONS_SCHEMA_VERSION: i64 = 29;
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -1675,6 +1675,8 @@ fn incident_kind_code(k: IncidentKind) -> i64 {
         // An off-heap orphan's spilled variables were definitively lost
         // (#1384) — raised by the storage layer, not a BPMN element.
         IncidentKind::VariablesLost => 9,
+        // A wait-free cycle hit the per-command activation budget (#2301).
+        IncidentKind::StepBudgetExceeded => 10,
     }
 }
 fn incident_kind_from(code: i64) -> IncidentKind {
@@ -1689,6 +1691,7 @@ fn incident_kind_from(code: i64) -> IncidentKind {
         6 | 7 => IncidentKind::IoMapping,
         8 => IncidentKind::ExtractValueError,
         9 => IncidentKind::VariablesLost,
+        10 => IncidentKind::StepBudgetExceeded,
         _ => IncidentKind::JobNoRetries,
     }
 }
@@ -6999,14 +7002,13 @@ fn upsert_decision_definition(
             drg_key as i64
         ],
     )?;
-    let (drg_id, drg_name, drg_version): (String, String, i32) = tx
-        .cquery_row(
-            "SELECT drg_id, name, version FROM decision_requirements_versions WHERE drg_key = ?1",
-            params![drg_key as i64],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .optional()?
-        .unwrap_or_default();
+    // A miss (`None`) happens when a reconciled OLDER DRG version is
+    // re-installed after a newer one replaced the latest-only DRG row
+    // (#2284): the decision's existing DRG metadata for this same DRG key is
+    // then preserved rather than blanked.
+    let owner = drg_owner(tx, drg_key)?;
+    let found = owner.is_some();
+    let (drg_id, drg_name, drg_version) = owner.unwrap_or_default();
     tx.cexecute(
         "INSERT INTO decision_definitions \
          (decision_id, decision_key, name, version, decision_requirements_key, \
@@ -7014,10 +7016,16 @@ fn upsert_decision_definition(
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
          ON CONFLICT(decision_id) DO UPDATE SET decision_key = excluded.decision_key, \
          name = excluded.name, version = excluded.version, \
-         decision_requirements_key = excluded.decision_requirements_key, \
-         decision_requirements_id = excluded.decision_requirements_id, \
-         decision_requirements_name = excluded.decision_requirements_name, \
-         decision_requirements_version = excluded.decision_requirements_version \
+         decision_requirements_id = CASE WHEN ?9 OR decision_definitions.decision_requirements_key \
+           != excluded.decision_requirements_key THEN excluded.decision_requirements_id \
+           ELSE decision_definitions.decision_requirements_id END, \
+         decision_requirements_name = CASE WHEN ?9 OR decision_definitions.decision_requirements_key \
+           != excluded.decision_requirements_key THEN excluded.decision_requirements_name \
+           ELSE decision_definitions.decision_requirements_name END, \
+         decision_requirements_version = CASE WHEN ?9 OR decision_definitions.decision_requirements_key \
+           != excluded.decision_requirements_key THEN excluded.decision_requirements_version \
+           ELSE decision_definitions.decision_requirements_version END, \
+         decision_requirements_key = excluded.decision_requirements_key \
          WHERE excluded.version >= decision_definitions.version",
         params![
             decision_id,
@@ -7028,6 +7036,7 @@ fn upsert_decision_definition(
             drg_id,
             drg_name,
             drg_version,
+            found,
         ],
     )?;
     Ok(())
@@ -7214,6 +7223,29 @@ fn pending_definition_suspension(
         )?;
     }
     Ok(pending)
+}
+
+/// The owning DRG's `(id, name, version)` for a decision's DRG key (#2284
+/// round 8): from the per-version `decision_requirements_versions` (#1954),
+/// the single per-key DRG version store, falling back to the
+/// latest-only row (a store migrated mid-flight). `None` only when neither
+/// knows the key.
+fn drg_owner(
+    tx: &rusqlite::Transaction,
+    drg_key: u64,
+) -> rusqlite::Result<Option<(String, String, i32)>> {
+    let row = |sql: &str| {
+        tx.cquery_row(sql, params![drg_key as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()
+    };
+    match row(
+        "SELECT drg_id, name, version FROM decision_requirements_versions WHERE drg_key = ?1",
+    )? {
+        Some(owner) => Ok(Some(owner)),
+        None => row("SELECT drg_id, name, version FROM decision_requirements WHERE drg_key = ?1"),
+    }
 }
 
 fn project_event(
@@ -8861,7 +8893,9 @@ fn project_event(
             drg,
             ..
         } => {
-            // Latest version per DRG id (a redeploy replaces), mirroring the
+            // Latest version per DRG id (a redeploy replaces; a LATE older
+            // version — a partition-log install landing after a newer one,
+            // #2284 — never regresses the row), mirroring the
             // engine's `state.decision_requirements`. The resource name is not
             // retained by the engine, so it is synthesized from the DRG id (as the
             // process read model does for BPMN); the raw XML is carried on the DRG.
@@ -22375,5 +22409,164 @@ mod no_duplicate_filter_layer {
                 );
             }
         }
+    }
+
+    /// #2284: a partition-log install can journal an OLDER DMN version after a
+    /// newer one. The latest-by-id DRG and decision rows must not regress.
+    #[test]
+    fn late_older_dmn_install_never_regresses_latest_rows() {
+        use nanobpmn_engine_core::Event as E;
+        use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+
+        use crate::ReadStore;
+        let store = ReadStore::open(None).unwrap();
+        let drg = |name: &str| DecisionRequirementsGraph {
+            id: "drg".to_string(),
+            name: name.to_string(),
+            namespace: String::new(),
+            decisions: Vec::new(),
+            xml: String::new(),
+        };
+        let deploy = |drg_key: u64, dec_key: u64, version: i32, name: &str| {
+            vec![
+                E::DecisionRequirementsDeployed {
+                    deployment_key: drg_key,
+                    decision_requirements_key: drg_key,
+                    version,
+                    drg: drg(name),
+                },
+                E::DecisionDeployed {
+                    deployment_key: drg_key,
+                    decision_requirements_key: drg_key,
+                    decision_key: dec_key,
+                    decision_id: "d".to_string(),
+                    decision_name: name.to_string(),
+                    version,
+                },
+            ]
+        };
+        let v2 = deploy(20, 21, 2, "v2");
+        let v1 = deploy(10, 11, 1, "v1");
+        store.export(&v2.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&v1.iter().collect::<Vec<_>>()).unwrap();
+        let drgs = store.decision_requirements();
+        assert_eq!(drgs.len(), 1);
+        assert_eq!(drgs[0].version, 2);
+        let decs = store.decision_definitions();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].version, 2);
+        assert_eq!(decs[0].decision_key, 21);
+        assert_eq!(decs[0].decision_requirements_version, 2);
+        // A same-version re-install (idempotent) still lands.
+        store.export(&v2.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(store.decision_definitions()[0].version, 2);
+    }
+
+    /// #2284 round 8: a decision whose owning DRG version arrives AFTER a newer
+    /// version replaced the latest-only DRG row still resolves its owner —
+    /// both on its first arrival and when reconciliation moves an existing
+    /// decision to a previously missed intermediate DRG key.
+    #[test]
+    fn late_drg_versions_keep_decision_owner_metadata() {
+        use nanobpmn_engine_core::Event as E;
+        use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+
+        use crate::ReadStore;
+        let drg_v = |key: u64, version: i32, name: &str| E::DecisionRequirementsDeployed {
+            deployment_key: key,
+            decision_requirements_key: key,
+            version,
+            drg: DecisionRequirementsGraph {
+                id: "drg".to_string(),
+                name: name.to_string(),
+                namespace: String::new(),
+                decisions: Vec::new(),
+                xml: String::new(),
+            },
+        };
+        let dec = |id: &str, drg_key: u64, key: u64, version: i32| E::DecisionDeployed {
+            deployment_key: drg_key,
+            decision_requirements_key: drg_key,
+            decision_key: key,
+            decision_id: id.to_string(),
+            decision_name: id.to_string(),
+            version,
+        };
+
+        // First arrival: v2 (without A) lands before v1 (with A).
+        let store = ReadStore::open(None).unwrap();
+        let v2 = [drg_v(20, 2, "v2")];
+        let v1 = [drg_v(10, 1, "v1"), dec("a", 10, 11, 1)];
+        store.export(&v2.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&v1.iter().collect::<Vec<_>>()).unwrap();
+        let decs = store.decision_definitions();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].decision_requirements_key, 10);
+        assert_eq!(decs[0].decision_requirements_id, "drg");
+        assert_eq!(decs[0].decision_requirements_name, "v1");
+        assert_eq!(decs[0].decision_requirements_version, 1);
+        // The latest DRG row is still v2.
+        assert_eq!(store.decision_requirements()[0].version, 2);
+
+        // Missed intermediate: B v1 (DRG v1) and DRG v3 (without B) are
+        // known; reconciliation then delivers DRG v2 holding B v2.
+        let store = ReadStore::open(None).unwrap();
+        let first = [drg_v(10, 1, "v1"), dec("b", 10, 11, 1)];
+        let latest = [drg_v(30, 3, "v3")];
+        let missed = [drg_v(20, 2, "v2"), dec("b", 20, 21, 2)];
+        store.export(&first.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&latest.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&missed.iter().collect::<Vec<_>>()).unwrap();
+        let decs = store.decision_definitions();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].version, 2);
+        assert_eq!(decs[0].decision_requirements_key, 20);
+        assert_eq!(decs[0].decision_requirements_id, "drg");
+        assert_eq!(decs[0].decision_requirements_name, "v2");
+        assert_eq!(decs[0].decision_requirements_version, 2);
+    }
+
+    /// #2284: re-installing (reconciling) an older DRG version that holds a
+    /// decision the newer DRG removed must keep that decision's DRG metadata,
+    /// not blank it because the latest-only DRG row no longer has that key.
+    #[test]
+    fn reconciled_removed_decision_keeps_its_drg_metadata() {
+        use nanobpmn_engine_core::Event as E;
+        use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+
+        use crate::ReadStore;
+        let store = ReadStore::open(None).unwrap();
+        let drg_v = |key: u64, version: i32, name: &str| E::DecisionRequirementsDeployed {
+            deployment_key: key,
+            decision_requirements_key: key,
+            version,
+            drg: DecisionRequirementsGraph {
+                id: "drg".to_string(),
+                name: name.to_string(),
+                namespace: String::new(),
+                decisions: Vec::new(),
+                xml: String::new(),
+            },
+        };
+        let dec_a = E::DecisionDeployed {
+            deployment_key: 10,
+            decision_requirements_key: 10,
+            decision_key: 11,
+            decision_id: "a".to_string(),
+            decision_name: "A".to_string(),
+            version: 1,
+        };
+        let v1 = [drg_v(10, 1, "v1"), dec_a];
+        let v2 = [drg_v(20, 2, "v2")];
+        store.export(&v1.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&v2.iter().collect::<Vec<_>>()).unwrap();
+        // Reconciliation re-installs v1 after v2.
+        store.export(&v1.iter().collect::<Vec<_>>()).unwrap();
+        let decs = store.decision_definitions();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].decision_requirements_key, 10);
+        assert_eq!(decs[0].decision_requirements_id, "drg");
+        assert_eq!(decs[0].decision_requirements_name, "v1");
+        assert_eq!(decs[0].decision_requirements_version, 1);
     }
 }

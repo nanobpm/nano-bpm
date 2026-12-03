@@ -1628,6 +1628,14 @@ pub enum IncidentKind {
     /// the data is gone — so it carries no `redrive` and no `job_key`. Additive
     /// brand-new variant — old journals never carry it (#1384).
     VariablesLost,
+    /// A process instance ran more than
+    /// [`crate::MAX_ACTIVATIONS_PER_COMMAND`] element activations in one
+    /// command — a wait-free cycle (#2301). The activation that would exceed
+    /// the budget is parked in `ACTIVATING`; resolving the incident re-runs it
+    /// with a fresh budget. Zeebe has no analogue (it interleaves the loop with
+    /// other work instead of stalling), so it surfaces as `UNKNOWN`. Additive
+    /// brand-new variant — old journals never carry it.
+    StepBudgetExceeded,
 }
 
 /// The lifecycle re-drive an incident replays when it is resolved. Carried by

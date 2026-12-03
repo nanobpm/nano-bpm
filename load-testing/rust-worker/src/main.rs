@@ -23,12 +23,15 @@
 //!
 //! Env: CLIENTS, BASE_URL, MAXPAR, READY_FILE, STOP_FILE, STATS_FILE, UNIT_ID, TRANSPORT
 
+#[path = "gateway_auth.rs"]
+mod gateway_auth;
+
 use std::fs;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use camunda_orchestration_sdk::{CamundaClient, CamundaOptions, JobAction, JobWorkerConfig};
+use camunda_orchestration_sdk::{CamundaClient, JobAction, JobWorkerConfig};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -61,11 +64,7 @@ async fn main() {
 
     // Workers each open their own subscription socket regardless of client, so a
     // single shared client is fine for the worker side (mirrors loadgen).
-    let client = CamundaClient::new(
-        CamundaOptions::new()
-            .with("CAMUNDA_REST_ADDRESS", base_url.clone())
-            .with("CAMUNDA_AUTH_STRATEGY", "NONE"),
-    )
+    let client = CamundaClient::new(gateway_auth::client_options(&base_url, transport != "rest"))
     .expect("build camunda client");
 
     let completed = Arc::new(AtomicU64::new(0));

@@ -86,6 +86,17 @@ impl Engine {
         scope: Key,
         mi: crate::model::MultiInstance,
     ) -> (Vec<Event>, Vec<Step>) {
+        // Every body activation — including an empty one, which never reaches
+        // `activate_body_with_vars` — is charged to the per-drain activation
+        // budget (#2301). Once spent, park the body; resolution re-drives this
+        // body activation (`MiBodyActivation`) with a fresh budget.
+        if self.charge_activation(instance_key) == super::step_budget::Admission::Park {
+            let mut incident = self.step_budget_incident(instance_key, body_key, element_id);
+            if let Event::IncidentRaised { redrive, .. } = &mut incident {
+                *redrive = Some(state::IoMappingRedrive::MiBodyActivation);
+            }
+            return (vec![incident], Vec::new());
+        }
         let mut events = Vec::new();
         let already_activated = self
             .state
@@ -184,7 +195,9 @@ impl Engine {
         // `evaluateArrayExpression`: anything but an ARRAY (null, a scalar, a
         // failed evaluation) is an EXTRACT_VALUE_ERROR on the body, never an
         // empty loop (#1398).
-        let items = match expression::evaluate_array(&mi.input_collection, &vars) {
+        let items = match expression::evaluate_array(&mi.input_collection, &vars)
+            .and_then(|items| expression::check_cardinality(&mi.input_collection, items))
+        {
             Ok(items) => items,
             Err(failure) => {
                 let event = self.expression_incident(
@@ -429,6 +442,36 @@ impl Engine {
             .and_then(|d| d.output_collection.clone())
         {
             locals.insert(name, Value::List(Vec::new()));
+        }
+
+        // Every child is an element activation and is charged to the per-drain
+        // budget (#2301), so a nested multi-instance cannot multiply past it
+        // uncharged. A refused child parks in ACTIVATING under a
+        // `STEP_BUDGET_EXCEEDED` incident; resolution re-drives its activation
+        // phase (`MiChildActivation`) with a fresh budget.
+        if self.charge_activation(instance_key) == super::step_budget::Admission::Park {
+            let mut events = vec![
+                Event::ElementActivating {
+                    instance_key,
+                    element_instance_key: child_key,
+                    element_id: element_id.clone(),
+                    scope: body_key,
+                    race: None,
+                },
+                Event::MultiInstanceChildActivated {
+                    instance_key,
+                    body_key,
+                    child_key,
+                    index,
+                    local_variables: locals,
+                },
+            ];
+            let mut incident = self.step_budget_incident(instance_key, child_key, element_id);
+            if let Event::IncidentRaised { redrive, .. } = &mut incident {
+                *redrive = Some(state::IoMappingRedrive::MiChildActivation { body_key, index });
+            }
+            events.push(incident);
+            return (events, next_sibling.into_iter().collect());
         }
 
         // The scoped view this child evaluates its own FEEL attributes (job type,
@@ -859,9 +902,32 @@ impl Engine {
         index: usize,
         reapply_inputs: bool,
     ) -> (Vec<Event>, Vec<Step>) {
+        // A resumed child activation is an element activation like any other
+        // and is charged to the per-drain budget (#2301 review), so a redrive
+        // can never bypass it. A refused resume re-parks with the same redrive
+        // phase it was resumed from.
+        if self.charge_activation(instance_key) == super::step_budget::Admission::Park {
+            let mut incident = self.step_budget_incident(instance_key, child_key, element_id);
+            if let Event::IncidentRaised { redrive, .. } = &mut incident {
+                *redrive = Some(if reapply_inputs {
+                    state::IoMappingRedrive::MiChildActivation { body_key, index }
+                } else {
+                    state::IoMappingRedrive::MiChildBehaviour { body_key, index }
+                });
+            }
+            return (vec![incident], Vec::new());
+        }
         let mut child_vars = (*self.variables_for_element(instance_key, child_key)).clone();
         let mut events = Vec::new();
-        let inputs = if reapply_inputs {
+        // A call-activity child's inputs are owned by its spawn
+        // (`spawn_call_activity_child`, see `activate_mi_child`), so they are
+        // never applied here, whatever the redrive source (an input-mapping or a
+        // budget incident, #2301): applying them would evaluate them twice.
+        let is_call_activity = matches!(
+            self.element_kind(instance_key, &element_id),
+            Some(ElementKind::CallActivity { .. })
+        );
+        let inputs = if reapply_inputs && !is_call_activity {
             self.io_inputs(instance_key, &element_id)
         } else {
             Default::default()

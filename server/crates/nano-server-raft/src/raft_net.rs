@@ -1008,6 +1008,7 @@ mod codec_tests {
                     remote_buffered_delivery: false,
                     event_gateway_runtime: false,
                     message_correlation_ack_v2: false,
+                    entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
             ])),
         };
@@ -1409,6 +1410,7 @@ mod codec_tests {
                         remote_buffered_delivery: false,
                         event_gateway_runtime: false,
                         message_correlation_ack_v2: false,
+                        entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },
                 ])),
             })

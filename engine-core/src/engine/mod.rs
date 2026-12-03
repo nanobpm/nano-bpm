@@ -54,6 +54,7 @@ mod resolve;
 pub mod resource_deletion;
 mod setup;
 mod start_message_guard;
+mod step_budget;
 mod step_guard;
 pub(crate) mod stranded_completion;
 mod stranded_repair;
@@ -83,12 +84,13 @@ pub use jobs::LEASE_DIGEST_WORKER;
 use lifecycle::{gate_activated, opens_start_chain, RoutingFailure};
 pub use limits::{
     check_business_id, limit_error_message, BUSINESS_ID_MAX_CHARS, MAX_ERROR_MESSAGE_LEN,
-    MAX_JOB_TYPE_LENGTH,
+    MAX_JOB_TYPE_LENGTH, MAX_MULTI_INSTANCE_CARDINALITY,
 };
 #[cfg(feature = "serde")]
 pub use memory::EngineSnapshot;
 pub use memory::SNAPSHOT_FORMAT_VERSION;
 use resolve::rearm_repetitions;
+pub use step_budget::MAX_ACTIVATIONS_PER_COMMAND;
 pub(crate) use timers_catch::{event_gateway_race_index, is_intermediate_catch};
 
 /// Whether the fixpoint loop should keep draining after a processed step, or pause
@@ -352,6 +354,15 @@ pub struct Engine {
     /// capability. Drives the one-time [`Event::EventGatewayRuntimeActivated`]
     /// latch; the RUNTIME decision reads only the durable latch.
     event_gateway_runtime_envelope: bool,
+    /// Element activations each instance has run in the current drain
+    /// (#2301): the collector half of the [`step_budget`] kernel, charged by
+    /// every activation body and reset by each `run_with`. Transient, never
+    /// persisted: derived from the step sequence, so replicas agree.
+    activations_this_run: BTreeMap<Key, u32>,
+    /// The per-instance activation budget (#2301). Always
+    /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
+    /// setting would let replicas of one partition diverge.
+    activation_budget: u32,
     /// The CURRENT replicated envelope's `message-correlation-ack-v2` bit
     /// (#2037), as last passed to [`Engine::set_message_correlation_ack_v2`].
     /// Drives the one-time [`Event::MessageCorrelationAckV2Activated`]
