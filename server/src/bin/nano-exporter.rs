@@ -45,6 +45,13 @@ use serde_json::Value;
 /// Default concurrent `/ingest` requests admitted before shedding with 503.
 const DEFAULT_MAX_CONCURRENCY: usize = 64;
 
+/// Wall-clock deadline for one admitted `/ingest` request (body read plus the
+/// target write). A stalled downstream (e.g. a hung Elasticsearch) would
+/// otherwise hold its concurrency permit forever and, once every permit is
+/// held, shed all later ingests with 503. On expiry the request is answered
+/// 503 (the node retries) and the permit is released.
+const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// Shared handler state: the downstream target, the required secret, and the
 /// concurrency gate.
 #[derive(Clone)]
@@ -52,6 +59,7 @@ struct AppState {
     target: Arc<dyn RemoteTarget>,
     secret: Arc<[u8]>,
     gate: Arc<tokio::sync::Semaphore>,
+    request_timeout: std::time::Duration,
 }
 
 /// Builds the service router. Split from `main` so tests drive it directly.
@@ -106,6 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             target,
             secret: Arc::from(secret.into_bytes()),
             gate: Arc::new(tokio::sync::Semaphore::new(max_concurrency)),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         },
         max_body,
     );
@@ -153,7 +162,17 @@ async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Respo
     let Ok(_permit) = state.gate.clone().try_acquire_owned() else {
         return StatusCode::SERVICE_UNAVAILABLE.into_response();
     };
-    next.run(req).await
+    // Bound the permit's lifetime: a stalled target must not pin it forever.
+    match tokio::time::timeout(state.request_timeout, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => {
+            tracing::warn!(
+                "nano-exporter: /ingest exceeded {:?}; shedding with 503",
+                state.request_timeout
+            );
+            StatusCode::SERVICE_UNAVAILABLE.into_response()
+        }
+    }
 }
 
 /// `POST /ingest` handler (behind [`admit`]): parse the batch and hand it to
@@ -293,7 +312,46 @@ mod tests {
             target: Arc::new(StdoutTarget),
             secret: Arc::from(b"s3cret".to_vec()),
             gate: Arc::new(tokio::sync::Semaphore::new(permits)),
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
         }
+    }
+
+    /// A target that never completes, standing in for a hung Elasticsearch.
+    struct StallTarget;
+
+    #[async_trait::async_trait]
+    impl RemoteTarget for StallTarget {
+        async fn write_batch(&self, _partition: u64, _events: &[Value]) -> anyhow::Result<()> {
+            std::future::pending::<()>().await;
+            Ok(())
+        }
+
+        fn name(&self) -> &'static str {
+            "stall"
+        }
+    }
+
+    /// A stalled target must not hold the permit forever: the request times
+    /// out with 503 and the permit is released for the next ingest.
+    #[tokio::test]
+    async fn stalled_target_times_out_and_releases_permit() {
+        let gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let st = AppState {
+            target: Arc::new(StallTarget),
+            secret: Arc::from(b"s3cret".to_vec()),
+            gate: gate.clone(),
+            request_timeout: std::time::Duration::from_millis(50),
+        };
+        for _ in 0..2 {
+            let req = Request::post("/ingest")
+                .header(EXPORTER_SECRET_HEADER, "s3cret")
+                .header("x-nano-partition", "1")
+                .body(Body::from("[]"))
+                .unwrap();
+            let status = app(st.clone(), 1024).oneshot(req).await.unwrap().status();
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert_eq!(gate.available_permits(), 1);
     }
 
     async fn post_ingest(state: AppState, secret: Option<&str>) -> StatusCode {
