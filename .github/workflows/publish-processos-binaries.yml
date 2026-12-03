@@ -23,12 +23,21 @@
 # S3 mirror
 # ---------
 # The `publish` job also mirrors the binaries to a public S3 bucket so they can
-# be fetched over plain HTTPS without a GitHub token. Set two repo secrets:
-#   AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY  (an IAM key that can s3:PutObject
-#   on the bucket). Tag pushes upload an immutable per-version copy to
+# be fetched over plain HTTPS without a GitHub token. There is NO static cloud
+# key (#2288): set the repo VARIABLE `AWS_RELEASE_ROLE_ARN` to an IAM role that
+#   * trusts the GitHub OIDC provider (token.actions.githubusercontent.com),
+#     audience `sts.amazonaws.com`, with a trust-policy condition
+#     `sub` StringLike `repo:nanobpm/nano-bpm:ref:refs/tags/v*` (release refs only),
+#   * may only s3:PutObject on arn:aws:s3:::sitapati-storage/processos/*.
+# Tag pushes upload an immutable per-version copy to
 # s3://sitapati-storage/processos/<tag>/ AND refresh the rolling
 # s3://sitapati-storage/processos/latest/ pointer; manual runs publish nothing
-# (#1830). The step is skipped (not failed) when the credentials are absent.
+# (#1830). The S3 steps are skipped (not failed) when the variable is unset.
+#
+# Integrity (#2288): every release carries a SHA256SUMS asset (also mirrored to
+# S3) and a Sigstore-signed build-provenance attestation for each binary
+# (`gh attestation verify <file> --repo nanobpm/nano-bpm`). Release assets are
+# immutable: scripts/publish-release-assets.sh never overwrites one.
 #
 # The bucket is "Bucket owner enforced" (ACLs disabled), so objects are NOT
 # uploaded with a per-object ACL — public read is granted by the bucket policy
@@ -150,12 +159,16 @@ jobs:
     name: Attach binaries to the release
     needs: build
     runs-on: ubuntu-24.04
-    # Job-level so the S3 step's `if:` skip-guard can see whether the credential
+    permissions:
+      contents: write      # create the release / upload its assets
+      id-token: write      # OIDC: build-provenance signing + AWS role assumption
+      attestations: write  # store the build-provenance attestation
+    # Job-level so the S3 steps' `if:` skip-guard can see whether the OIDC role
     # is configured (step-level env is NOT in scope for that step's own `if:`).
+    # No static cloud key (#2288): the job assumes an IAM role through GitHub
+    # OIDC; the role's trust policy restricts `sub` to this repo's `v*` tags.
     env:
-      AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
-      AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
-      AWS_DEFAULT_REGION: us-east-1
+      AWS_ROLE_ARN: ${{ vars.AWS_RELEASE_ROLE_ARN }}
       S3_BUCKET: sitapati-storage
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -172,23 +185,42 @@ jobs:
           pattern: processos-*
           merge-multiple: true
 
+      # SHA256SUMS ships with every release (#2288) so consumers can detect a
+      # replaced binary: `sha256sum --check --ignore-missing SHA256SUMS`.
+      - name: Write SHA256SUMS
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+
+      # Sigstore-signed SLSA build provenance for every binary, verifiable with
+      # `gh attestation verify <file> --repo nanobpm/nano-bpm`.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-checksums: dist/SHA256SUMS
+
       # Attach to the release for the pushed tag (created if absent) in THIS
-      # private repo. This job runs for release tags only (#1830); a manual
+      # repo. This job runs for release tags only (#1830); a manual
       # `workflow_dispatch` run builds, and its binaries stay downloadable as the
-      # `build` legs' run artifacts.
+      # `build` legs' run artifacts. Published assets are immutable (#2288): a
+      # re-run skips identical assets and fails rather than replace one.
       - name: Upload assets to the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           ls -l dist
-          rel="${GITHUB_REF_NAME}"
-          gh release view "$rel" >/dev/null 2>&1 || \
-            gh release create "$rel" \
-              --title "$rel" \
-              --notes "ProcessOS binaries for $rel (private — Nano BPM access only)." \
-              --verify-tag
-          gh release upload "$rel" dist/* --clobber
+          scripts/publish-release-assets.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" dist \
+            "$GITHUB_REF_NAME" \
+            "ProcessOS binaries for $GITHUB_REF_NAME. Verify with SHA256SUMS or \`gh attestation verify <file> --repo $GITHUB_REPOSITORY\`."
+
+      - name: Assume the release S3 role (OIDC)
+        if: ${{ env.AWS_ROLE_ARN != '' }}
+        uses: aws-actions/configure-aws-credentials@v5
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          role-session-name: processos-release-${{ github.run_id }}
+          aws-region: us-east-1
 
       # Mirror the same binaries to S3 so they're fetchable without a GitHub
       # token. Tag pushes publish an immutable per-version copy under
@@ -196,9 +228,9 @@ jobs:
       # (tag runs only, #1830: `latest/` is what install-processos.sh fetches). The bucket is
       # ACL-disabled (Bucket owner enforced); public read comes from the bucket
       # policy, so no per-object ACL is set here. The step is skipped (not
-      # failed) when the AWS credentials are absent so credential-less runs pass.
+      # failed) when the OIDC role is not configured so credential-less runs pass.
       - name: Mirror binaries to S3
-        if: ${{ env.AWS_ACCESS_KEY_ID != '' }}
+        if: ${{ env.AWS_ROLE_ARN != '' }}
         run: |
           set -euo pipefail
           upload_to() {
@@ -220,7 +252,7 @@ jobs:
       # version without a GitHub token: the per-tag copy AND
       # processos/latest/version.json.
       - name: Publish version.json to S3
-        if: ${{ env.AWS_ACCESS_KEY_ID != '' }}
+        if: ${{ env.AWS_ROLE_ARN != '' }}
         run: |
           set -euo pipefail
           version="${GITHUB_REF_NAME#v}"

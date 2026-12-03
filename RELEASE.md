@@ -33,7 +33,7 @@ The versions are independent — bumping one does not require bumping another.
 
 Each train has its own credentials, documented in place:
 
-- **Gateway/ProcessOS**: `C8CTL_PLUGIN_REPO_TOKEN`, `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` — see the header comments in `.github/workflows/publish-{c8ctl,processos}-binaries.yml`.
+- **Gateway/ProcessOS**: no long-lived publish credential (#2288). The release-automation GitHub App (`RELEASE_APP_ID` variable + `RELEASE_APP_PRIVATE_KEY` secret) must be installed on `jwulf/c8ctl-plugin-nano`, and the `AWS_RELEASE_ROLE_ARN` variable names the IAM role the S3 mirror assumes through GitHub OIDC (trust restricted to `v*` tags of this repo). See the header comments in `.github/workflows/publish-{c8ctl,processos}-binaries.yml`. The old `C8CTL_PLUGIN_REPO_TOKEN`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` secrets are unused: delete them and revoke the PAT and IAM key.
 - **npm nano-bernd**: no secret — publishing uses npm OIDC trusted publishing (a Trusted Publisher configured on npmjs.com, no `NPM_TOKEN`); see [`clients/nano-bernd/RELEASING.md`](clients/nano-bernd/RELEASING.md).
 - **JVM nano-bernd**: `CENTRAL_USERNAME`, `CENTRAL_PASSWORD`, `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` — see [`clients/nano-bernd-jvm/RELEASING.md`](clients/nano-bernd-jvm/RELEASING.md).
 
@@ -243,9 +243,10 @@ Typical durations:
 
 ### 4. Verify
 
-- **Gateway binaries**: the workflow uploads them to the rolling [`binaries`](https://github.com/jwulf/c8ctl-plugin-nano/releases/tag/binaries) release of `jwulf/c8ctl-plugin-nano`. There is **no** `<tag>` release in that repo. It then merges a `fix(binary): bundle nanobpmn <version>` PR that bumps `nanobpmn-binary.json`, and that PR triggers the plugin's semantic-release to publish its own version (for example v0.0.24 shipped as plugin **v1.69.4**). Check: `gh api repos/jwulf/c8ctl-plugin-nano/contents/nanobpmn-binary.json -q .content | base64 -d`. S3 mirror at `s3://sitapati-storage/nanobpm-gateway/<tag>/`.
-- **ProcessOS binaries**: <https://github.com/nanobpm/nano-bpm/releases> — assets on the tag. S3 at `s3://sitapati-storage/processos/<tag>/`.
-- **npm**: `npm view @nanobpm/nano-bernd version` and `npm view @nanobpm/engine-wasm version` → should be the new versions. (Provenance is not published — it requires a public source repo, and nano-bpm is private.)
+- **Gateway binaries**: the workflow uploads them, with `SHA256SUMS`, to the immutable `nanobpmn-<tag>` release of `jwulf/c8ctl-plugin-nano` (#2288; earlier versions used a rolling `binaries` release). It then merges a `fix(binary): bundle nanobpmn <version>` PR that bumps `nanobpmn-binary.json`, and that PR triggers the plugin's semantic-release to publish its own version (for example v0.0.24 shipped as plugin **v1.69.4**). Check: `gh api repos/jwulf/c8ctl-plugin-nano/contents/nanobpmn-binary.json -q .content | base64 -d`. S3 mirror at `s3://sitapati-storage/nanobpm-gateway/<tag>/`.
+- **ProcessOS binaries**: <https://github.com/nanobpm/nano-bpm/releases> — assets on the tag, with `SHA256SUMS`. S3 at `s3://sitapati-storage/processos/<tag>/`.
+- **Integrity (#2288)**: every gateway and ProcessOS binary has a build-provenance attestation. Verify a download with `gh attestation verify <file> --repo nanobpm/nano-bpm`, and a set with `sha256sum --check --ignore-missing SHA256SUMS`.
+- **npm**: `npm view @nanobpm/nano-bernd version` and `npm view @nanobpm/engine-wasm version` → should be the new versions. Each package page shows a **Provenance** badge linking to the publishing workflow run (#2288).
 - **Maven Central**: <https://central.sonatype.com> shows the new version immediately; <https://search.maven.org/artifact/io.github.jwulf/nano-bernd> propagates within ~30 min. Test with `mvn dependency:get -Dartifact=io.github.jwulf:nano-bernd:0.2.0`.
 
 ## Releasing only some trains

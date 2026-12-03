@@ -40,7 +40,7 @@ On <https://www.npmjs.com/package/@nanobpm/nano-app-schema> → **Settings** →
 | Environment          | *(leave blank)*                    |
 
 After this, every `nano-app-schema-npm-v*` tag publishes automatically with no
-secret. Provenance stays disabled (it requires a public source repository).
+secret. Each publish carries an npm provenance attestation (#2288).
 
 ## Cutting a release
 

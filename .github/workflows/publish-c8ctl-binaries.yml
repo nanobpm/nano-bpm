@@ -1,14 +1,20 @@
 # Cross-compiles the gateway server for all five targets, uploads them as assets
-# on the rolling `binaries` release of the PUBLIC plugin repo
+# on an immutable, versioned `nanobpmn-<tag>` release of the plugin repo
 # (jwulf/c8ctl-plugin-nano), and then bumps a marker file in the plugin repo so
-# semantic-release cuts a new npm version that ships the fresh binaries.
-# This repo's name never appears in the plugin repo; only the assets do.
+# semantic-release cuts a new npm version that ships the fresh binaries. Every
+# release carries SHA256SUMS, and each binary has a Sigstore build-provenance
+# attestation in THIS repo (`gh attestation verify <file> --repo nanobpm/nano-bpm`),
+# #2288. The plugin release downloads the release named by the marker and
+# verifies both.
 #
 # Prerequisites
 # -------------
-# 1. Secret C8CTL_PLUGIN_REPO_TOKEN: a fine-grained PAT (or GitHub App token)
-#    with "Contents: read & write" AND "Pull requests: read & write" on
-#    jwulf/c8ctl-plugin-nano ONLY. The PR scope is required because the plugin's
+# 1. No personal access token (#2288): the release-automation GitHub App
+#    (`vars.RELEASE_APP_ID` + `secrets.RELEASE_APP_PRIVATE_KEY`, the same App
+#    the `prune-allowlist` job uses) must be INSTALLED on jwulf/c8ctl-plugin-nano.
+#    The `publish` job mints a short-lived installation token scoped to that
+#    repo only, with "Contents: write" AND "Pull requests: write". The PR scope
+#    is required because the plugin's
 #    `main` ruleset rejects direct pushes, so the marker bump is landed via a
 #    pull request that the workflow opens and merges (see the `publish` job).
 # 2. Codegen needs Java (JDK 17) + uv (Python); the web console needs Node.
@@ -515,6 +521,10 @@ jobs:
     if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write      # OIDC: Sigstore signing of the build provenance
+      attestations: write  # store the build-provenance attestation (this repo)
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
@@ -530,20 +540,50 @@ jobs:
           pattern: nanobpm-gateway-rest-server-*
           merge-multiple: true
 
-      - name: Upload assets to the `binaries` release
+      # SHA256SUMS ships with every release (#2288) so the plugin's release can
+      # detect a replaced binary: `sha256sum --check --strict SHA256SUMS`.
+      - name: Write SHA256SUMS
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+
+      # Sigstore-signed SLSA build provenance for every binary, verifiable with
+      # `gh attestation verify <file> --repo nanobpm/nano-bpm`.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v3
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      # No personal access token (#2288): a short-lived installation token of
+      # the release-automation GitHub App, scoped to the plugin repo ONLY and to
+      # the two permissions the steps below need. The App must be installed on
+      # jwulf/c8ctl-plugin-nano; this step fails closed when it is not.
+      - name: Mint the plugin-repo GitHub App token
+        id: plugin-token
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          owner: jwulf
+          repositories: c8ctl-plugin-nano
+          permission-contents: write
+          permission-pull-requests: write
+
+      # Immutable, versioned release (#2288): one `nanobpmn-<tag>` release per
+      # server version, never overwritten (no rolling `binaries` + `--clobber`).
+      # The marker bump below names it, and the plugin's release workflow
+      # downloads exactly that release and verifies it against SHA256SUMS.
+      - name: Upload assets to the versioned `nanobpmn-<tag>` release
         env:
-          GH_TOKEN: ${{ secrets.C8CTL_PLUGIN_REPO_TOKEN }}
+          GH_TOKEN: ${{ steps.plugin-token.outputs.token }}
         run: |
           set -euo pipefail
           ls -l dist
-          gh release view binaries --repo "$PLUGIN_REPO" >/dev/null 2>&1 || \
-            gh release create binaries \
-              --repo "$PLUGIN_REPO" \
-              --title "nanobpmn binaries (rolling)" \
-              --notes "Prebuilt gateway binaries consumed by the release workflow. Auto-updated." \
-              --latest=false \
-              --prerelease
-          gh release upload binaries dist/* --repo "$PLUGIN_REPO" --clobber
+          rel="nanobpmn-${GITHUB_REF_NAME}"
+          scripts/publish-release-assets.sh "$PLUGIN_REPO" "$rel" dist \
+            "nanobpmn binaries ${GITHUB_REF_NAME}" \
+            "Prebuilt gateway binaries for nanobpmn ${GITHUB_REF_NAME}, consumed by the release workflow. Immutable. Verify with SHA256SUMS or \`gh attestation verify <file> --repo nanobpm/nano-bpm\`." \
+            --target main --latest=false --prerelease
 
       # Bump the bundled-binary marker in the plugin repo. Because the plugin's
       # npm version is decoupled from the nanobpmn version, landing this commit on
@@ -562,7 +602,7 @@ jobs:
       # so a bigger plugin-own change in the same window wins.
       - name: Bump bundled-binary marker (triggers npm release)
         env:
-          GH_TOKEN: ${{ secrets.C8CTL_PLUGIN_REPO_TOKEN }}
+          GH_TOKEN: ${{ steps.plugin-token.outputs.token }}
         run: |
           set -euo pipefail
           # This job downloads artifacts only (no checkout), so derive the
@@ -614,6 +654,7 @@ jobs:
           {
             "version": "${ver}",
             "commit": "${sha}",
+            "release": "nanobpmn-${GITHUB_REF_NAME}",
             "updated": "${now}"
           }
           JSON
@@ -640,7 +681,7 @@ jobs:
           git add nanobpmn-binary.json
           git commit -m "$msg" -m "$body"
           git push origin "$branch"
-          # gh authenticates via GH_TOKEN (C8CTL_PLUGIN_REPO_TOKEN); needs
+          # gh authenticates via GH_TOKEN (the plugin-repo App token); needs
           # `Pull requests: write` in addition to `Contents: write`.
           pr_url="$(gh pr create --repo "$PLUGIN_REPO" --base main --head "$branch" \
             --title "$msg" --body "$body")"

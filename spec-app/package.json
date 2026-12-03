@@ -5,9 +5,14 @@
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nanobpm/nano-bpm.git",
+    "directory": "spec-app"
+  },
   "publishConfig": {
     "access": "public",
-    "provenance": false
+    "provenance": true
   },
   "exports": {
     ".": {
