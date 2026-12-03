@@ -3764,7 +3764,9 @@ pub fn chunk_install_deployment(
     batches
 }
 
-/// The unit [`chunk_install_deployment`] never splits (#2284 round 8).
+/// The unit [`chunk_install_deployment`] keeps whole (#2284 round 8), unless
+/// it interleaves with another group in a unit too large for one batch, which
+/// is then cut record by record in seed order (round 13).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum InstallGroup {
     /// Every record of one deployment (its non-zero deployment key).
@@ -3821,7 +3823,8 @@ fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
 /// The bound of a deployment that could never be installed into another
 /// partition's log (#2284): its deployment records together in ONE
 /// [`Command::InstallDeployment`] envelope — the atomic unit
-/// [`chunk_install_deployment`] never splits (round 8) — would exceed `limit`
+/// [`chunk_install_deployment`] keeps whole (round 8; split only when it
+/// interleaves in an over-limit unit, round 13) — would exceed `limit`
 /// as [`admit_submission`] measures it, so every fan-out and reconcile would
 /// have to split (and partially publish) it. `headroom` is added per record to
 /// cover key/version digits differing between a dry run and the real deploy.
