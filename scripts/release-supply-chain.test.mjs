@@ -134,12 +134,20 @@ function stepKeyValue(step, key) {
 
 /**
  * Whether a publish `if:` keeps the default success() gate: an allow-list, so the only
- * status function permitted is a plain, un-negated `success()`.
+ * status function permitted is a plain, un-negated `success()`, and when it is present it
+ * must be mandatory: the whole condition is `success()` or `success() && <rest>`, where
+ * `<rest>` has no `||` and no further status call (so `success() || x` and
+ * `success() == false` cannot reopen publishing after a failed signing step).
  */
 export function keepsSuccessGate(cond) {
-  const expr = cond.replace(/\$\{\{|\}\}/g, ' ');
+  const expr = cond.replace(/\$\{\{|\}\}/g, ' ').trim().replace(/^[>|][-+]?\s*/, '');
   const calls = [...expr.matchAll(/(!?)\s*\b(success|failure|always|cancelled)\s*\(/g)];
-  return calls.every(([, neg, fn]) => fn === 'success' && !neg);
+  if (!calls.every(([, neg, fn]) => fn === 'success' && !neg)) return false;
+  if (calls.length === 0) return true;
+  const m = /^success\(\)\s*(?:&&([\s\S]*))?$/.exec(expr);
+  if (!m) return false;
+  const rest = m[1] ?? '';
+  return !rest.includes('||') && !/\b(success|failure|always|cancelled)\s*\(/.test(rest);
 }
 
 /** A job's steps in order (texts), split on `      - ` items under `    steps:`. */
@@ -451,7 +459,7 @@ test('binaryViolations: a skipped or failure-tolerant signing step is flagged', 
 
 test('binaryViolations: a publish step overriding the success() gate is flagged', () => {
   const pub = '      - run: aws s3 cp dist/x s3://b/x';
-  for (const cond of ['always()', '${{ failure() }}', '!cancelled()', '${{ !success() }}', '! success()', '>-\n          ${{ always() }}']) {
+  for (const cond of ['always()', '${{ failure() }}', '!cancelled()', '${{ !success() }}', '! success()', '>-\n          ${{ always() }}', 'success() || always()', '${{ success() || github.ref == \'refs/heads/main\' }}', 'success() == false', '${{ success() != true }}', 'success() && x || true', 'github.ref == \'x\' || success()']) {
     for (const bad of [GOOD.replace(pub, `${pub}\n        if: ${cond}`), GOOD.replace(pub, `      - if: ${cond}\n        run: aws s3 cp dist/x s3://b/x`)])
       assert.match(binaryViolations(bad).join('\n'), /may only use `success\(\)`/, cond);
   }
