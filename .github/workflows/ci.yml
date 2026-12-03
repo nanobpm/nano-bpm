@@ -1522,8 +1522,10 @@ jobs:
         # The cap alone did not save the runner, so the step also (#2422):
         # * logs df / free / top-RSS every 30 s (scripts/ci-resource-monitor.sh),
         #   so a starved runner leaves a trail of what grew;
-        # * pins --test-threads 4 (the runner's cores) so total test memory is
-        #   bounded by 4 x the per-process cap;
+        # * pins --test-threads 4 (the runner's cores) to limit concurrency.
+        #   `ulimit -v` is per process, NOT an aggregate budget: a test and the
+        #   servers it spawns each get their own cap. It exists to fail a
+        #   runaway process fast; the timeout below is the runner backstop;
         # * has timeout-minutes 40 (< the ~50 min at which runners were lost),
         #   so the job fails WITH its log instead of losing the runner.
         timeout-minutes: 40
