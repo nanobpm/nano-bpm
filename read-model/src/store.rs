@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 29;
+const SCHEMA_VERSION: i64 = 30;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -101,6 +101,12 @@ const DECISION_VERSIONS_SCHEMA_VERSION: i64 = 29;
 /// [`DECISION_VERSIONS_SCHEMA_VERSION`] and
 /// [`ReadStore::backfill_retained_definition_versions`]). The backfill clears
 /// it; so does a reset's schema rebuild (a reseed projects every version).
+/// The schema version that added `deleted_resources`, the read model's
+/// persisted deletion tombstones (#2278). A store migrated across it has
+/// already projected its deletions without tombstones, so the migration flags
+/// the additive engine-snapshot backfill ([`DEFINITION_VERSIONS_BACKFILL_KEY`],
+/// which also copies the engine's `deleted_resources`).
+const DELETION_TOMBSTONES_SCHEMA_VERSION: i64 = 30;
 const DEFINITION_VERSIONS_BACKFILL_KEY: &str = "definition_versions_backfill_pending";
 /// `meta` key flagging that `message_start_subscriptions` awaits an
 /// engine-state backfill (see [`ReadStore::backfill_pending_event_waits`]).
@@ -115,7 +121,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 6757879666355103266;
+const SCHEMA_FINGERPRINT: i64 = 7168282833725572661;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -383,6 +389,13 @@ CREATE TABLE decision_requirements_versions (
     version       INTEGER NOT NULL,
     resource_name TEXT NOT NULL DEFAULT '',
     xml           TEXT NOT NULL DEFAULT ''
+);
+-- Deletion tombstones (#2278): every resource key a ResourceDeleted removed.
+-- A deploy record for a tombstoned key (an out-of-order durable copy, or a
+-- startup seed captured before the deletion) is never projected, mirroring
+-- the engine's `state.deleted_resources`. Survives every schema rebuild.
+CREATE TABLE deleted_resources (
+    resource_key INTEGER PRIMARY KEY
 );
 CREATE TABLE decision_definition_versions (
     decision_key              INTEGER PRIMARY KEY,
@@ -1199,9 +1212,19 @@ fn rebuild_schema_preserving_retractions(
         } else {
             Vec::new()
         };
+        // #2278: a deletion tombstone is a permanent fact (keys are never
+        // reissued), and a reseed from the engine snapshot or a replay of a
+        // compacted journal may no longer carry the deletion record itself.
+        let tombstones = deletion_tombstones(conn).unwrap_or_default();
         drop_all_user_tables(conn)?;
         create_fresh_schema(conn)?;
         restore_correlation_definition_snapshots(conn, &snapshots)?;
+        for key in &tombstones {
+            conn.execute(
+                "INSERT OR IGNORE INTO deleted_resources (resource_key) VALUES (?1)",
+                params![key],
+            )?;
+        }
         #[cfg(test)]
         if FAIL_SCHEMA_REBUILD.with(|f| f.get()) {
             return Err(rusqlite::Error::InvalidQuery);
@@ -1215,6 +1238,45 @@ fn rebuild_schema_preserving_retractions(
             Err(e)
         }
     }
+}
+
+/// Every persisted deletion tombstone on `conn` (#2278), read so a schema
+/// rebuild can carry them over.
+fn deletion_tombstones(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
+    let mut stmt = conn.prepare("SELECT resource_key FROM deleted_resources")?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    rows.collect()
+}
+
+/// Copies the engine's deletion tombstones (`state.deleted_resources`) into
+/// the read model (#2278). Idempotent.
+fn insert_deletion_tombstones(
+    tx: &rusqlite::Transaction<'_>,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<()> {
+    for key in state.deleted_resources.keys() {
+        tx.execute(
+            "INSERT OR IGNORE INTO deleted_resources (resource_key) VALUES (?1)",
+            params![*key as i64],
+        )?;
+    }
+    Ok(())
+}
+
+/// Whether `resource_key` carries a deletion tombstone (#2278): a deploy
+/// record for it must not be projected, so a stale seed or an out-of-order
+/// durable copy can never resurrect a deleted definition.
+fn is_resource_tombstoned(
+    tx: &rusqlite::Transaction<'_>,
+    resource_key: Key,
+) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT 1 FROM deleted_resources WHERE resource_key = ?1",
+        params![resource_key as i64],
+        |_| Ok(()),
+    )
+    .optional()
+    .map(|r| r.is_some())
 }
 
 /// Every `(message_key, subscription_key, instance_key, process_definition_key)`
@@ -3085,9 +3147,12 @@ impl ReadStore {
         }
         if stored_version.is_none_or(|v| v < DECISION_VERSIONS_SCHEMA_VERSION) {
             backfill_decision_versions(conn)?;
-            // The backfill restores only the latest version of each id; every
-            // older version the engine still retains is added from the engine
-            // snapshot at boot (#1954), without resetting any other table.
+        }
+        // The backfill restores only the latest version of each id; every
+        // older version the engine still retains is added from the engine
+        // snapshot at boot (#1954), without resetting any other table. The same
+        // backfill copies the engine's deletion tombstones (#2278).
+        if stored_version.is_none_or(|v| v < DELETION_TOMBSTONES_SCHEMA_VERSION) {
             conn.execute(
                 "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
                 params![DEFINITION_VERSIONS_BACKFILL_KEY],
@@ -3560,6 +3625,7 @@ impl ReadStore {
                 ],
             )?;
         }
+        insert_deletion_tombstones(&tx, state)?;
         tx.execute(
             "DELETE FROM meta WHERE k = ?1",
             params![DEFINITION_VERSIONS_BACKFILL_KEY],
@@ -5827,6 +5893,9 @@ fn project_engine_state(
     state: &nanobpmn_engine_core::State,
     now_ms: u64,
 ) -> rusqlite::Result<()> {
+    // 0) Deletion tombstones (#2278), so a deploy record replayed after the
+    //    reseed cannot resurrect a version the engine already deleted.
+    insert_deletion_tombstones(tx, state)?;
     // 1) Process definitions + their element metadata. `state.process_versions`
     //    retains EVERY deployed version keyed by process-definition key, while
     //    `state.processes` is only the latest-by-id index over it. Project the
@@ -6884,6 +6953,12 @@ fn project_resource_deleted(
 ) -> rusqlite::Result<()> {
     use nanobpmn_engine_core::DeletedResourceKind as K;
     let key = resource_key as i64;
+    // #2278: persist the tombstone so a later deploy record for this key (a
+    // stale startup seed, an out-of-order durable copy) is not re-projected.
+    tx.cexecute(
+        "INSERT OR IGNORE INTO deleted_resources (resource_key) VALUES (?1)",
+        params![key],
+    )?;
     match kind {
         K::Process => {
             tx.cexecute(
@@ -7261,6 +7336,9 @@ fn project_event(
             suspended,
             revision,
         } => {
+            if is_resource_tombstoned(tx, *process_definition_key)? {
+                return Ok(delta);
+            }
             project_definition_suspension(
                 tx,
                 *process_definition_key,
@@ -7275,6 +7353,9 @@ fn project_event(
             process,
             ..
         } => {
+            if is_resource_tombstoned(tx, *process_definition_key)? {
+                return Ok(delta);
+            }
             let pending = pending_definition_suspension(tx, *process_definition_key)?;
             // Retain EVERY deployed version, keyed by processDefinitionKey (one
             // row per version), so getProcessDefinitionXML / the console diagram
@@ -8899,6 +8980,9 @@ fn project_event(
             // engine's `state.decision_requirements`. The resource name is not
             // retained by the engine, so it is synthesized from the DRG id (as the
             // process read model does for BPMN); the raw XML is carried on the DRG.
+            if is_resource_tombstoned(tx, *decision_requirements_key)? {
+                return Ok(delta);
+            }
             let resource_name = format!("{}.dmn", drg.id);
             upsert_decision_requirements(
                 tx,
@@ -8919,6 +9003,12 @@ fn project_event(
             version,
             ..
         } => {
+            // A decision belongs to its DRG: a deleted DRG takes it along.
+            if is_resource_tombstoned(tx, *decision_requirements_key)?
+                || is_resource_tombstoned(tx, *decision_key)?
+            {
+                return Ok(delta);
+            }
             upsert_decision_definition(
                 tx,
                 *decision_key,
@@ -8937,6 +9027,9 @@ fn project_event(
             schema,
             ..
         } => {
+            if is_resource_tombstoned(tx, *form_key)? {
+                return Ok(delta);
+            }
             // One row per deployed form version, keyed by its unique form_key so
             // GetFormByKey resolves every version. The upsert is idempotent on a
             // journal replay (the same event re-projects identical data).
@@ -8966,6 +9059,9 @@ fn project_event(
             content,
             ..
         } => {
+            if is_resource_tombstoned(tx, *resource_key)? {
+                return Ok(delta);
+            }
             // One row per deployed generic-resource version, keyed by its unique
             // resource_key so GetResourceByKey resolves every version. The upsert
             // is idempotent on a journal replay.
@@ -10875,6 +10971,137 @@ mod definition_xml_tests {
                 &deleted(7, K::DecisionRequirements),
             ])
             .unwrap();
+    }
+
+    /// #2278: every deploy-record kind (`Event::is_deployment`) that arrives
+    /// AFTER its resource's deletion — a startup seed captured before the
+    /// deletion, an out-of-order durable copy — is ignored, including across a
+    /// schema rebuild (`reset` / `reset_for_reseed`), mirroring the engine's
+    /// `deleted_resources`. A decision of a deleted DRG is ignored too.
+    #[test]
+    fn stale_deploy_records_never_resurrect_deleted_resources() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let drg = Event::DecisionRequirementsDeployed {
+            deployment_key: 1,
+            decision_requirements_key: 70,
+            version: 1,
+            drg: nanobpmn_engine_core::dmn::DecisionRequirementsGraph {
+                id: "drg".into(),
+                name: "DRG".into(),
+                namespace: String::new(),
+                decisions: Vec::new(),
+                xml: String::new(),
+            },
+        };
+        let decision = Event::DecisionDeployed {
+            deployment_key: 1,
+            decision_requirements_key: 70,
+            decision_key: 71,
+            decision_id: "d".into(),
+            decision_name: "D".into(),
+            version: 1,
+        };
+        let form = Event::FormDeployed {
+            deployment_key: 1,
+            form_key: 50,
+            version: 1,
+            form_id: "f".into(),
+            resource_name: "f.form".into(),
+            schema: "{}".into(),
+            version_tag: None,
+        };
+        let resource = Event::GenericResourceDeployed {
+            deployment_key: 1,
+            resource_key: 60,
+            version: 1,
+            resource_id: "r.md".into(),
+            resource_name: "r.md".into(),
+            content: "#".into(),
+            version_tag: None,
+        };
+        let process = deployed_event(42, "<x/>");
+        let suspension = Event::ProcessDefinitionSuspensionChanged {
+            process_definition_key: 42,
+            suspended: true,
+            revision: 1,
+        };
+        let seed = [&process, &suspension, &drg, &decision, &form, &resource];
+        // Guard the defect class: the seed covers every deploy-record kind.
+        assert!(seed.iter().all(|e| e.is_deployment()));
+        let deleted = |resource_key, kind| Event::ResourceDeleted { resource_key, kind };
+        let deletions = [
+            deleted(42, K::Process),
+            deleted(70, K::DecisionRequirements),
+            deleted(50, K::Form),
+            deleted(60, K::Resource),
+        ];
+        let assert_gone = |store: &ReadStore, when: &str| {
+            assert!(
+                store.process_definition_by_key(42).is_none(),
+                "{when}: process"
+            );
+            assert!(store.process_definitions().is_empty(), "{when}: processes");
+            assert!(store.decision_requirements().is_empty(), "{when}: drg");
+            assert!(store.decision_definitions().is_empty(), "{when}: decision");
+            assert!(store.form_by_key(50).is_none(), "{when}: form");
+            assert!(store.resource_by_key(60).is_none(), "{when}: resource");
+        };
+        type Rebuild = fn(&ReadStore) -> rusqlite::Result<()>;
+        let rebuilds: [(&str, Option<Rebuild>); 3] = [
+            ("no rebuild", None),
+            ("reset", Some(ReadStore::reset)),
+            ("reset_for_reseed", Some(ReadStore::reset_for_reseed)),
+        ];
+        for (name, rebuild) in rebuilds {
+            let store = ReadStore::open(None).unwrap();
+            store.export(&seed).unwrap();
+            assert!(store.process_definition_by_key(42).is_some());
+            store.export(&deletions.iter().collect::<Vec<_>>()).unwrap();
+            assert_gone(&store, name);
+            if let Some(rebuild) = rebuild {
+                rebuild(&store).unwrap();
+            }
+            // The stale seed lands after the deletion.
+            store.export(&seed).unwrap();
+            assert_gone(&store, name);
+        }
+    }
+
+    /// #2278: a reseed from an engine snapshot that already holds the
+    /// deletion (the `ResourceDeleted` record compacted away) carries the
+    /// engine's tombstones, so a stale deploy copy replayed afterwards is
+    /// still ignored.
+    #[test]
+    fn engine_reseed_carries_deletion_tombstones() {
+        use nanobpmn_engine_core::{Command, DeletedResourceKind as K, Engine};
+        let mut engine = Engine::new();
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let deployed = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let key = deployed
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        engine.install_deployment(&[Event::ResourceDeleted {
+            resource_key: key,
+            kind: K::Process,
+        }]);
+        assert!(engine.state().deleted_resources.contains_key(&key));
+        let store = ReadStore::open(None).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        let stale: Vec<&Event> = deployed.iter().filter(|e| e.is_deployment()).collect();
+        store.export(&stale).unwrap();
+        assert!(store.process_definition_by_key(key).is_none());
     }
 
     /// #1954 review: deleting the latest DRG version restores the previous
