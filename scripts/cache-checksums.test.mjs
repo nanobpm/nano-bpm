@@ -37,8 +37,10 @@ const code = (text) => text.split('\n').filter((l) => !/^\s*#/.test(l)).join('\n
  * and the evidence that it re-verifies a restored artifact.
  */
 const VERIFIES_IN_SCRIPT = {
-  // lib-openapi-generator.sh re-checks the pinned SHA-256 of the restored JAR.
-  'openapi-generator-cache': { file: 'scripts/lib-openapi-generator.sh', evidence: /OPENAPI_GENERATOR_SHA256/ },
+  // lib-openapi-generator.sh re-checks the pinned SHA-256 of the restored JAR:
+  // the evidence is the restore-path call (on ${JAR}, not the fresh ${JAR}.tmp),
+  // so dropping only that check is caught.
+  'openapi-generator-cache': { file: 'scripts/lib-openapi-generator.sh', evidence: /\n\s*if ! verify_openapi_generator_jar "\$\{JAR\}"; then\n/ },
   // install.sh runs `sha256sum -c` on the (possibly restored) archive every time.
   'build-tools': { file: '.github/actions/build-tools/install.sh', evidence: /echo "\$sha  \$file" \| sha256sum -c -\n/ },
 };
@@ -311,4 +313,14 @@ test('record: emits exactly the pins verify-dir needs, including file aliases (#
   put(bad, 'sub/f', 'z');
   symlinkSync('sub', join(bad, 'dirAlias'));
   assert.throws(() => recordDir(bad), /directory symlink not allowed/);
+});
+
+test('openapi-generator evidence requires the restore-path check, not just the pin (#2375)', () => {
+  const { evidence } = VERIFIES_IN_SCRIPT['openapi-generator-cache'];
+  const src = read(join(root, 'scripts/lib-openapi-generator.sh'));
+  assert.ok(evidence.test(src));
+  const dropped = src.replace(/\n\s*if ! verify_openapi_generator_jar "\$\{JAR\}"; then\n/, '\n  if false; then\n');
+  assert.notEqual(dropped, src);
+  assert.match(dropped, /OPENAPI_GENERATOR_SHA256/, 'the pin alone is still present');
+  assert.ok(!evidence.test(dropped), 'dropping the restore-path verify must be caught');
 });

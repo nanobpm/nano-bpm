@@ -62,18 +62,19 @@ runs:
       # lld-link / clang-cl (absolute symlinks to runner tools) and cmake/ (toolchain
       # files) are executable surfaces cargo-xwin regenerates on every run, so
       # a restored copy is discarded rather than trusted; the rest of the tree
-      # must match the digest pinned per cargo-xwin version. On a cold cache
-      # the pinned CRT/SDK is fetched here (`cargo xwin cache xwin`) so the
+      # must match the digest pinned per cargo-xwin version. On a cold cache (or a
+      # restored marker cargo-xwin rejects) the pinned CRT/SDK is fetched here (`cargo xwin cache xwin`) so the
       # fresh download is held to the same pin before anything uses it.
       env:
-        HIT: ${{ steps.cache.outputs.cache-hit }}
         PIN: .github/cache-checksums/xwin/${{ steps.ver.outputs.version }}.sha256
       run: |
         set -euo pipefail
         dir="$HOME/.cache/cargo-xwin"
+        # Run `cargo xwin cache xwin` on a hit too: if the restored, unhashed
+        # DONE marker does not match the requested arch/versions, cargo-xwin
+        # re-downloads HERE, before verification, instead of later during
+        # clippy where the fresh tree would go unchecked. A matching marker
+        # makes it a no-op.
+        cargo xwin cache xwin
         rm -rf "$dir/lld-link" "$dir/clang-cl" "$dir/cmake"
-        if [ "$HIT" != true ]; then
-          cargo xwin cache xwin
-          rm -rf "$dir/lld-link" "$dir/clang-cl" "$dir/cmake"
-        fi
         node scripts/cache-checksums.mjs verify-tree "$dir" "$PIN"
