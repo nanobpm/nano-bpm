@@ -310,3 +310,50 @@ fn unacknowledged_dispatch_pin_survives_target_restart() {
         .collect();
     assert_eq!(replayed_receipts, vec![delivery_key_of(&dispatch)]);
 }
+
+/// r4786571174: a keyed dispatch from a sender that predates the
+/// acknowledgement protocol (`ack_protocol: false`, the serde default of an
+/// older frame) was never acknowledged, so replay must not retain it: it may
+/// already be delivered, and re-driving it after the target's ledger evicted
+/// its dedup entry would mint a second instance.
+#[test]
+fn legacy_keyed_dispatch_is_not_retained_on_replay() {
+    let (_, _, log, mut legacy) = dispatched();
+    assert!(matches!(
+        legacy,
+        Event::StartInstanceDispatched {
+            ack_protocol: true,
+            ..
+        }
+    ));
+    if let Event::StartInstanceDispatched { ack_protocol, .. } = &mut legacy {
+        *ack_protocol = false;
+    }
+    let mut journal: Vec<Event> = log
+        .into_iter()
+        .filter(|e| !matches!(e, Event::StartInstanceDispatched { .. }))
+        .collect();
+    journal.push(legacy);
+    let replayed = Engine::replay(journal);
+    assert!(replayed.pending_start_dispatches().is_empty());
+}
+
+/// r4786571419: the acknowledgement is recorded on the SENDER (which minted
+/// the delivery key), so an untagged-journal split must assign it there, not
+/// to its target `partition` nor to partition 0 — including for a nonzero
+/// sender.
+#[test]
+fn acknowledgement_is_owned_by_a_nonzero_sender() {
+    let mut sender = Engine::with_partition(1);
+    sender.set_num_partitions(2);
+    let delivery_key = (0..8)
+        .map(|_| sender.mint_key())
+        .last()
+        .expect("minted a key");
+    assert_eq!(crate::state::partition_of(delivery_key), 1);
+    let ack = Event::StartInstanceDispatchAcknowledged {
+        delivery_key,
+        partition: 0,
+    };
+    assert_eq!(ack.owning_partition(), 1);
+}

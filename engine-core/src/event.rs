@@ -20,6 +20,16 @@ fn is_zero_key(k: &Key) -> bool {
     *k == 0
 }
 
+/// `skip_serializing_if` predicate for an additive `bool` field defaulting to `false`.
+#[cfg(feature = "serde")]
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if signature"
+)]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// `skip_serializing_if` predicate for an additive `u64` field whose zero is
 /// the legacy/absent sentinel.
 #[cfg(feature = "serde")]
@@ -2585,6 +2595,16 @@ pub enum Event {
         /// digest (r4781698748).
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
         source_definition_key: Key,
+        /// Whether the sender runs the durable acknowledgement protocol
+        /// (#2404): only such a dispatch is retained in
+        /// [`crate::State::pending_start_dispatches`] until
+        /// [`Event::StartInstanceDispatchAcknowledged`]. `false` on an older
+        /// record — its sender never wrote an acknowledgement, so retaining it
+        /// on replay would re-drive an already-delivered start whose target
+        /// dedup entry may be evicted (r4786571174). Omitted on the wire when
+        /// `false`, so a legacy frame keeps its historical digest.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        ack_protocol: bool,
     },
     /// The target partition processed a keyed routed
     /// [`crate::Command::DispatchStartInstance`] (#2404): it minted the
@@ -3202,6 +3222,11 @@ impl Event {
             | Event::DeploymentInstallStagingActivated { partition }
             // #2279: names a FOREIGN (deployment-partition) resource key.
             | Event::ResourceDeletionFenceChanged { partition, .. } => *partition,
+            // The acknowledgement is recorded on the SENDER, which minted the
+            // delivery key; `partition` names the target (r4786571419).
+            Event::StartInstanceDispatchAcknowledged { delivery_key, .. } => {
+                crate::state::partition_of(*delivery_key)
+            }
             // A message key is a PUBLICATION identity shared by every partition
             // the publish fans out to (#1434): it may have been minted on another
             // partition, so it never identifies the record's owner. Route by the

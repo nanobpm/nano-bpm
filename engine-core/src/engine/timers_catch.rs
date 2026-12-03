@@ -671,6 +671,17 @@ impl Engine {
             .collect()
     }
 
+    /// Whether the keyed start dispatch `delivery_key` is still awaiting its
+    /// target's acknowledgement on this (sender) partition (#2404). The host
+    /// checks it before every delivery attempt, so a queued or late retry of a
+    /// dispatch already acknowledged — whose target dedup entry may since be
+    /// unpinned and evicted — is never delivered again (r4786571325).
+    pub fn is_start_dispatch_pending(&self, delivery_key: Key) -> bool {
+        self.state
+            .pending_start_dispatches
+            .contains_key(&delivery_key)
+    }
+
     /// The receipts this (target) partition gave to keyed start dispatches
     /// whose sender has not yet acknowledged them (#2404): every pinned
     /// start-dispatch ledger entry, rebuilt as the exact
