@@ -18,7 +18,12 @@
 //
 // Usage:
 //   node scripts/ci-resource-watchdog.mjs [--min-mem-mb N] [--min-disk-mb N]
-//     [--max-tasks N] [--interval S] [--heartbeat S] -- <command> [args...]
+//     [--max-tasks N] [--interval S] [--heartbeat S] [--kill-grace S]
+//     -- <command> [args...]
+//
+// On cancel (SIGINT/SIGTERM/SIGHUP) the signal is forwarded to the command; if
+// it is still running after --kill-grace seconds (default 10), or a second
+// signal arrives, the whole run's process tree is swept with SIGKILL.
 //
 // Exit status: the command's own status, or 125 when the watchdog killed it.
 // Linux only (reads /proc).
