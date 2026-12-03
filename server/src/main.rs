@@ -6459,6 +6459,12 @@ enum ReadExporterCfg {
 }
 
 impl ReadExporterCfg {
+    /// The configured endpoint, credentials redacted, for logging. The only
+    /// way a log site should render the endpoint (issue #2302).
+    fn endpoint_for_log(endpoint: Option<&str>) -> String {
+        endpoint.map_or_else(|| "<unset>".to_string(), remote_sink::redact_endpoint)
+    }
+
     fn from_env() -> Self {
         let endpoint = std::env::var("NANOBPMN_EXPORTER_ENDPOINT")
             .ok()
@@ -6508,10 +6514,41 @@ impl ReadExporterCfg {
             .max(1)
     }
 
+    /// Shared secret sent on every export POST (`NANOBPMN_EXPORTER_SECRET`,
+    /// matching the exporter's `NANO_EXPORTER_SECRET`; issue #2302). The
+    /// exporter refuses unauthenticated batches, so a missing secret is logged
+    /// as an error. A clear-text `http://` endpoint off loopback is warned
+    /// about: batches and the secret would cross the network unencrypted.
+    fn transport_secret(endpoint: &str) -> Option<String> {
+        if remote_sink::endpoint_is_insecure(endpoint) {
+            tracing::warn!(
+                "read-model exporter: NANOBPMN_EXPORTER_ENDPOINT {} is plain http to a non-loopback host; export batches and the exporter secret travel unencrypted — use https://",
+                ReadExporterCfg::endpoint_for_log(Some(endpoint))
+            );
+        }
+        let raw = std::env::var("NANOBPMN_EXPORTER_SECRET").ok();
+        match raw.as_deref().map(remote_sink::validate_exporter_secret) {
+            Some(Ok(s)) => Some(s.to_string()),
+            Some(Err(e)) => {
+                tracing::error!(
+                    "read-model exporter: NANOBPMN_EXPORTER_SECRET invalid ({e}); not sending it, nano-exporter will reject every batch (401) — fix the configured value"
+                );
+                None
+            }
+            None => {
+                tracing::error!(
+                    "read-model exporter: NANOBPMN_EXPORTER_SECRET unset; nano-exporter will reject every batch (401)"
+                );
+                None
+            }
+        }
+    }
+
     fn transport(endpoint: &Option<String>) -> std::sync::Arc<dyn remote_sink::BatchTransport> {
         match endpoint {
             Some(ep) => std::sync::Arc::new(remote_sink::HttpBatchTransport::new(
                 ep.clone(),
+                Self::transport_secret(ep),
                 Self::transport_capacity(),
                 Self::transport_concurrency(),
             )),
@@ -6688,11 +6725,11 @@ fn build_server(
         ReadExporterCfg::Sqlite => {}
         ReadExporterCfg::Tee { endpoint } => tracing::info!(
             "read-model exporter: tee (local SQLite + remote {})",
-            endpoint.as_deref().unwrap_or("<unset>")
+            ReadExporterCfg::endpoint_for_log(endpoint.as_deref())
         ),
         ReadExporterCfg::Remote { endpoint } => tracing::info!(
             "read-model exporter: remote-only ({}); local shard kept as compaction watermark",
-            endpoint.as_deref().unwrap_or("<unset>")
+            ReadExporterCfg::endpoint_for_log(endpoint.as_deref())
         ),
     }
     for (pid, shard, rx, queued) in pending {
@@ -75155,4 +75192,19 @@ fn drd_delete_history_rejection(resource_key: u64) -> (u16, String) {
              retry without deleteHistory"
         ),
     )
+}
+
+#[cfg(test)]
+mod read_exporter_cfg_log_tests {
+    use super::ReadExporterCfg;
+
+    /// Every exporter-endpoint log site renders through `endpoint_for_log`,
+    /// which must never leak userinfo or query credentials (issue #2302).
+    #[test]
+    fn endpoint_for_log_redacts_credentials() {
+        let shown =
+            ReadExporterCfg::endpoint_for_log(Some("https://user:pw@exp.example/ingest?token=abc"));
+        assert!(!shown.contains("pw") && !shown.contains("abc") && !shown.contains("user"));
+        assert_eq!(ReadExporterCfg::endpoint_for_log(None), "<unset>");
+    }
 }

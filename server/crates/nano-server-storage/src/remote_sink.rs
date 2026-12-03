@@ -27,6 +27,93 @@ use nanobpmn_engine_core::{Event, Key};
 
 use crate::readstore::{ExportOutcome, ProjectionSink, ReadStore};
 
+/// Request header carrying the shared exporter secret on `POST /ingest`. The
+/// single source of truth for both the node-side [`HttpBatchTransport`] and the
+/// `nano-exporter` service (issue #2302 item 5).
+pub const EXPORTER_SECRET_HEADER: &str = "x-nano-exporter-secret";
+
+/// Checks a presented exporter secret against the configured one. A missing
+/// header, or an empty configured secret, is rejected. Both sides are first
+/// hashed to fixed-size SHA-256 digests and the digests compared with a
+/// fixed-length (32-byte) branch-free fold, so the work done is independent of
+/// both the content and the length of either input: neither is a timing oracle.
+pub fn exporter_secret_ok(presented: Option<&[u8]>, expected: &[u8]) -> bool {
+    use sha2::{Digest, Sha256};
+    let Some(presented) = presented else {
+        return false;
+    };
+    let p = Sha256::digest(presented);
+    let e = Sha256::digest(expected);
+    let mut diff = 0u8;
+    for (a, b) in p.iter().zip(e.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0 && !expected.is_empty()
+}
+
+/// Validates a configured exporter secret (single source of truth for the
+/// node-side `NANOBPMN_EXPORTER_SECRET` and the service's
+/// `NANO_EXPORTER_SECRET`; issue #2302). Rejects a blank value, surrounding
+/// whitespace (e.g. a trailing newline from a secret file), any control
+/// character, and anything that is not a valid HTTP header value — a secret
+/// that cannot be sent in [`EXPORTER_SECRET_HEADER`] would otherwise fail every
+/// delivery while the process reports healthy.
+pub fn validate_exporter_secret(raw: &str) -> Result<&str, &'static str> {
+    if raw.trim().is_empty() {
+        return Err("secret is blank");
+    }
+    if raw.trim() != raw {
+        return Err("secret has leading or trailing whitespace");
+    }
+    if raw.chars().any(char::is_control) {
+        return Err("secret contains a control character");
+    }
+    if reqwest::header::HeaderValue::from_str(raw).is_err() {
+        return Err("secret is not a valid HTTP header value");
+    }
+    Ok(raw)
+}
+
+/// `endpoint` made safe to log: any userinfo (username/password), query and
+/// fragment are removed, since each can carry a credential. An unparseable
+/// endpoint is not echoed at all (fail closed: it may be a mangled secret).
+pub fn redact_endpoint(endpoint: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(endpoint.trim()) else {
+        return "<unparseable endpoint>".to_string();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
+/// True when `endpoint` would carry export batches (and the shared secret) in
+/// clear text over a network: an `http://` URL whose host is not loopback.
+/// `https://` and loopback `http://` endpoints are not flagged. The URL is
+/// parsed with the same WHATWG parser the HTTP client uses (`reqwest::Url`),
+/// so the host inspected here is exactly the host the request goes to. An
+/// unparseable endpoint is flagged (fail closed).
+pub fn endpoint_is_insecure(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint.trim()) else {
+        return true;
+    };
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return false;
+    }
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => !ip.is_loopback(),
+        Err(_) => true,
+    }
+}
+
 /// Max serialized size (bytes) of a single outbound export POST body. A drained
 /// batch is split into as many order-preserving JSON-array chunks as needed to
 /// keep each POST under this budget, so a large batch is delivered as several
@@ -207,7 +294,7 @@ struct HttpBatch {
 /// advances on *enqueue*, not on remote ack (ack-gated ordering is a later
 /// milestone, #133). `concurrency = 1` restores strictly-ordered, one-at-a-time
 /// delivery for a future order-sensitive target. Failed POSTs (5xx / network)
-/// are retried with a capped backoff; a permanent 4xx is dropped (counted) so a
+/// are retried with a capped backoff; a permanent 4xx (except 401/403, which are retried) is dropped (counted) so a
 /// poison batch cannot head-of-line-block the pipeline.
 pub struct HttpBatchTransport {
     tx: tokio::sync::mpsc::Sender<HttpBatch>,
@@ -226,7 +313,13 @@ impl HttpBatchTransport {
         clippy::expect_used,
         reason = "thread spawn failure is a fatal OS resource error at transport construction"
     )]
-    pub fn new(endpoint: String, capacity: usize, concurrency: usize) -> Self {
+    pub fn new(
+        endpoint: String,
+        secret: Option<String>,
+        capacity: usize,
+        concurrency: usize,
+    ) -> Self {
+        let secret: Option<Arc<str>> = secret.map(Arc::from);
         let (tx, mut rx) = tokio::sync::mpsc::channel::<HttpBatch>(capacity.max(1));
         let depth = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let depth_bg = depth.clone();
@@ -244,7 +337,16 @@ impl HttpBatchTransport {
                         return;
                     }
                 };
-                let client = reqwest::Client::new();
+                // Never follow redirects: a 3xx would re-send the batch AND the
+                // shared-secret header to whatever host the response names
+                // (reqwest does not strip custom headers cross-origin).
+                let client = match build_exporter_client() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::error!("remote exporter: failed to build HTTP client: {e}");
+                        return;
+                    }
+                };
                 let sem = Arc::new(tokio::sync::Semaphore::new(concurrency));
                 rt.block_on(async move {
                     while let Some(batch) = rx.recv().await {
@@ -256,9 +358,10 @@ impl HttpBatchTransport {
                         };
                         let client = client.clone();
                         let endpoint = endpoint.clone();
+                        let secret = secret.clone();
                         let depth_task = depth_bg.clone();
                         tokio::spawn(async move {
-                            deliver_batch(&client, &endpoint, &batch).await;
+                            deliver_batch(&client, &endpoint, secret.as_deref(), &batch).await;
                             depth_task.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                             drop(permit);
                         });
@@ -271,20 +374,35 @@ impl HttpBatchTransport {
 }
 
 /// Delivers one batch, retrying transient failures with a capped backoff and
-/// dropping a permanent 4xx (so it cannot head-of-line-block). Returns once the
+/// dropping a permanent 4xx other than 401/403 (so it cannot head-of-line-block). Returns once the
 /// batch is either acked (2xx) or permanently dropped.
-async fn deliver_batch(client: &reqwest::Client, endpoint: &str, batch: &HttpBatch) {
+async fn deliver_batch(
+    client: &reqwest::Client,
+    endpoint: &str,
+    secret: Option<&str>,
+    batch: &HttpBatch,
+) {
     let mut backoff = std::time::Duration::from_millis(50);
     loop {
-        let res = client
+        let mut req = client
             .post(endpoint)
             .header("x-nano-partition", batch.partition)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(batch.payload.clone())
-            .send()
-            .await;
+            .header(reqwest::header::CONTENT_TYPE, "application/json");
+        if let Some(secret) = secret {
+            req = req.header(EXPORTER_SECRET_HEADER, secret);
+        }
+        let res = req.body(batch.payload.clone()).send().await;
         match res {
             Ok(r) if r.status().is_success() => return,
+            // 401/403 are a fixable MISCONFIGURATION (unset/wrong/rotated
+            // `NANOBPMN_EXPORTER_SECRET`), not a poison body: dropping would
+            // silently lose every batch. Retry with backoff so it backpressures
+            // exactly like a 503 until the operator fixes the secret.
+            Ok(r) if is_auth_rejection(r.status()) => tracing::error!(
+                "remote exporter: partition {} POST -> {} (auth rejected; check NANOBPMN_EXPORTER_SECRET — retrying)",
+                batch.partition,
+                r.status()
+            ),
             Ok(r) if r.status().is_client_error() => {
                 // A 4xx (e.g. 413 Payload Too Large, 400 Bad Request) is
                 // PERMANENT for this exact body: retrying the identical bytes can
@@ -315,6 +433,20 @@ async fn deliver_batch(client: &reqwest::Client, endpoint: &str, batch: &HttpBat
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(std::time::Duration::from_secs(5));
     }
+}
+
+/// The exporter HTTP client: redirects disabled so the batch and the
+/// [`EXPORTER_SECRET_HEADER`] can never be forwarded to another origin.
+fn build_exporter_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
+
+/// Whether a response status is an authentication/authorization rejection,
+/// which is retried (fixable config) rather than dropped as a permanent 4xx.
+fn is_auth_rejection(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
 }
 
 impl BatchTransport for HttpBatchTransport {
@@ -465,6 +597,46 @@ mod tests {
     use nanobpmn_engine_core::Event;
 
     use super::*;
+
+    #[test]
+    fn redact_endpoint_strips_credentials() {
+        assert_eq!(
+            redact_endpoint("https://user:pw@exp.example:9700/ingest?token=abc#f"),
+            "https://exp.example:9700/ingest"
+        );
+        assert_eq!(
+            redact_endpoint("http://tok@10.0.0.5/ingest"),
+            "http://10.0.0.5/ingest"
+        );
+        assert_eq!(
+            redact_endpoint("not a url secret"),
+            "<unparseable endpoint>"
+        );
+    }
+
+    #[test]
+    fn validate_exporter_secret_rejects_header_invalid_values() {
+        for bad in [
+            "",
+            " ",
+            "\n",
+            "secret\n",
+            "secret\r\n",
+            " secret",
+            "secret\t",
+            "se\ncret",
+            "se\rcret",
+            "se\u{7f}cret",
+            "se\0cret",
+            "se\tcret",
+            "s\u{e9}cret\u{85}",
+        ] {
+            assert!(validate_exporter_secret(bad).is_err(), "{bad:?} accepted");
+        }
+        for good in ["topsecret", "a b", "s3cr3t!@#$%^&*()_+-=", "x"] {
+            assert_eq!(validate_exporter_secret(good), Ok(good));
+        }
+    }
 
     fn created(key: Key) -> Event {
         Event::ProcessInstanceCreated {
@@ -722,7 +894,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let (addr, peak, delivered) = spawn_mock_exporter(std::time::Duration::from_millis(150));
         let endpoint = format!("http://{addr}/ingest");
-        let transport = HttpBatchTransport::new(endpoint, 64, 4);
+        let transport = HttpBatchTransport::new(endpoint, None, 64, 4);
         for i in 0..8u64 {
             transport.send(i, format!("[{{\"n\":{i}}}]").into_bytes());
         }
@@ -754,7 +926,7 @@ mod tests {
         use std::sync::atomic::Ordering;
         let (addr, peak, delivered) = spawn_mock_exporter(std::time::Duration::from_millis(40));
         let endpoint = format!("http://{addr}/ingest");
-        let transport = HttpBatchTransport::new(endpoint, 64, 1);
+        let transport = HttpBatchTransport::new(endpoint, None, 64, 1);
         for i in 0..5u64 {
             transport.send(i, format!("[{{\"n\":{i}}}]").into_bytes());
         }
@@ -768,5 +940,199 @@ mod tests {
             1,
             "concurrency=1 must never have two POSTs in flight (ordered delivery)"
         );
+    }
+
+    #[test]
+    fn exporter_secret_check_rejects_missing_wrong_and_prefix() {
+        assert!(exporter_secret_ok(Some(b"s3cret"), b"s3cret"));
+        assert!(!exporter_secret_ok(None, b"s3cret"));
+        assert!(!exporter_secret_ok(Some(b"s3cres"), b"s3cret"));
+        assert!(!exporter_secret_ok(Some(b"s3cre"), b"s3cret"));
+        assert!(!exporter_secret_ok(Some(b"s3cret!"), b"s3cret"));
+        assert!(!exporter_secret_ok(Some(b""), b"s3cret"));
+        // An empty configured secret never authenticates anything.
+        assert!(!exporter_secret_ok(Some(b""), b""));
+        // Long/short presented values of any length are rejected (digest compare).
+        assert!(!exporter_secret_ok(Some(&[b'x'; 4096]), b"s3cret"));
+    }
+
+    #[test]
+    fn insecure_endpoint_detection() {
+        assert!(endpoint_is_insecure("http://10.0.0.5:9700/ingest"));
+        assert!(endpoint_is_insecure("HTTP://exporter.internal/ingest"));
+        assert!(endpoint_is_insecure("http://user@exporter:9700/ingest"));
+        assert!(!endpoint_is_insecure("https://10.0.0.5:9700/ingest"));
+        assert!(!endpoint_is_insecure("http://127.0.0.1:9700/ingest"));
+        assert!(!endpoint_is_insecure("http://localhost:9700/ingest"));
+        assert!(!endpoint_is_insecure("http://[::1]:9700/ingest"));
+        assert!(endpoint_is_insecure("http://[fd00::1]:9700/ingest"));
+        // Parser-differential class: the host inspected must be the host the
+        // WHATWG parser (reqwest) actually connects to.
+        assert!(endpoint_is_insecure(
+            "http://10.0.0.5\\@localhost:9700/ingest"
+        ));
+        assert!(endpoint_is_insecure(
+            "http://10.0.0.5\\@127.0.0.1:9700/ingest"
+        ));
+        assert!(endpoint_is_insecure("http://localhost.evil.example/ingest"));
+        assert!(!endpoint_is_insecure("http://127.000.000.001:9700/ingest"));
+        assert!(endpoint_is_insecure("not a url"));
+    }
+
+    #[test]
+    fn http_transport_sends_shared_secret_header() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 8192];
+            // Read until the end of the header block: one `read` may return
+            // a partial request.
+            let mut n = 0;
+            while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") && n < buf.len() {
+                let got = sock.read(&mut buf[n..]).unwrap();
+                if got == 0 {
+                    break;
+                }
+                n += got;
+            }
+            tx.send(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase())
+                .unwrap();
+            let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n");
+        });
+        let transport = HttpBatchTransport::new(
+            format!("http://{addr}/ingest"),
+            Some("topsecret".into()),
+            4,
+            1,
+        );
+        transport.send(7, b"[]".to_vec());
+        let req = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        assert!(
+            req.contains(&format!("{EXPORTER_SECRET_HEADER}: topsecret")),
+            "secret header missing from request: {req}"
+        );
+    }
+
+    /// A 307/308 from the exporter must never forward the batch and the shared
+    /// secret to another origin: the exporter client does not follow redirects.
+    #[test]
+    fn exporter_client_does_not_follow_redirects() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let target = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target.local_addr().unwrap();
+        target.set_nonblocking(true).unwrap();
+        for code in [
+            "307 Temporary Redirect",
+            "308 Permanent Redirect",
+            "302 Found",
+        ] {
+            let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin_addr = origin.local_addr().unwrap();
+            let resp = format!(
+                "HTTP/1.1 {code}\r\nlocation: http://{target_addr}/steal\r\ncontent-length: 0\r\n\r\n"
+            );
+            std::thread::spawn(move || {
+                let (mut sock, _) = origin.accept().unwrap();
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf).unwrap();
+                let _ = sock.write_all(resp.as_bytes());
+            });
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let status = rt.block_on(async {
+                build_exporter_client()
+                    .unwrap()
+                    .post(format!("http://{origin_addr}/ingest"))
+                    .header(EXPORTER_SECRET_HEADER, "topsecret")
+                    .body("[]")
+                    .send()
+                    .await
+                    .unwrap()
+                    .status()
+            });
+            assert!(status.is_redirection(), "{code}: got {status}");
+            let leaked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            if target.accept().is_ok() {
+                leaked.store(true, Ordering::SeqCst);
+            }
+            assert!(
+                !leaked.load(Ordering::SeqCst),
+                "{code}: request followed to redirect target"
+            );
+        }
+    }
+
+    /// Serves `first` to the first request and 204 to every later one; counts
+    /// requests. Used to prove an auth rejection is retried, not dropped.
+    fn spawn_status_then_ok(
+        first: &'static [u8],
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { return };
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf);
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+                let resp: &[u8] = if n == 0 {
+                    first
+                } else {
+                    b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                };
+                let _ = sock.write_all(resp);
+            }
+        });
+        (addr, hits)
+    }
+
+    fn assert_auth_rejection_is_retried(first: &'static [u8]) {
+        use std::sync::atomic::Ordering;
+        let (addr, hits) = spawn_status_then_ok(first);
+        let transport = HttpBatchTransport::new(format!("http://{addr}/ingest"), None, 4, 1);
+        transport.send(3, b"[]".to_vec());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (hits.load(Ordering::SeqCst) < 2 || transport.queued() != 0)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            hits.load(Ordering::SeqCst) >= 2,
+            "auth rejection must be retried, not dropped"
+        );
+        assert_eq!(transport.queued(), 0, "batch delivered after retry");
+    }
+
+    #[test]
+    fn http_transport_retries_401_until_delivered() {
+        assert_auth_rejection_is_retried(
+            b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+    }
+
+    #[test]
+    fn http_transport_retries_403_until_delivered() {
+        assert_auth_rejection_is_retried(
+            b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+    }
+
+    #[test]
+    fn auth_rejection_classification() {
+        assert!(is_auth_rejection(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(is_auth_rejection(reqwest::StatusCode::FORBIDDEN));
+        assert!(!is_auth_rejection(reqwest::StatusCode::PAYLOAD_TOO_LARGE));
+        assert!(!is_auth_rejection(reqwest::StatusCode::BAD_REQUEST));
     }
 }
