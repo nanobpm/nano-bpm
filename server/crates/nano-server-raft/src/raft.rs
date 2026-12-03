@@ -3774,6 +3774,15 @@ fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u6
     bytes
 }
 
+/// `true` iff `item` must be the only command in its Raft entry (#2387
+/// review): a STAGED install batch, whose `Commit` re-emits its whole staged
+/// unit (up to `MAX_STAGED_INSTALL_BYTES`) into one atomic journal frame. The
+/// unit bound reserves headroom only for the entry's own bookkeeping, not for
+/// arbitrary co-batched commands, so the batcher never coalesces it.
+fn needs_own_entry(item: &ReplicatedCommand) -> bool {
+    matches!(&item.command, Command::InstallDeployment { stage, .. } if !stage.is_publish())
+}
+
 /// Sound size of one replicated command for entry accounting: its exact
 /// serialized length, floored by the `approx_bytes` estimate.
 fn submission_bytes(item: &ReplicatedCommand) -> u64 {
@@ -4373,18 +4382,31 @@ impl Batcher {
             let mut metrics = raft.metrics();
             let my_id = metrics.borrow().id;
             let mut was_leader = false;
+            // A staged install batch dequeued while filling another entry,
+            // held back to be proposed alone as the next entry (#2387 review).
+            let mut carried: Option<Submission> = None;
             loop {
                 // Block until at least one submission is queued on either lane.
                 // `biased` polls the high-priority (drain) lane first, so when
                 // both lanes have work waiting, the batch starts with drain
                 // commands. `else` fires only once BOTH senders have dropped
                 // (partition teardown), ending the task.
-                let first = tokio::select! {
-                    biased;
-                    Some(s) = hi_rx.recv() => s,
-                    Some(s) = lo_rx.recv() => s,
-                    else => break,
+                let first = match carried.take() {
+                    Some(s) => s,
+                    None => tokio::select! {
+                        biased;
+                        Some(s) = hi_rx.recv() => s,
+                        Some(s) = lo_rx.recv() => s,
+                        else => break,
+                    },
                 };
+                // A staged install batch is proposed ALONE (#2387 review): its
+                // `Commit` re-emits the whole staged unit into one atomic
+                // journal frame, so sharing the Raft entry with other commands
+                // (e.g. a large `Publish` under enlarged batching limits) could
+                // push the entry's output past that frame's `u32` cap after
+                // Raft already committed it.
+                let solo = needs_own_entry(&first.item);
                 // Track the coalesced entry's payload size so a batch of large
                 // (e.g. 50 KB-variable) commands stays within `max_bytes` and the
                 // entry remains shippable in one AppendEntries within the RPC
@@ -4395,12 +4417,17 @@ impl Batcher {
                 if subs.is_empty() {
                     continue;
                 }
+                let mut open = !solo;
                 // Drain ALL pending high-priority (drain) commands into this
                 // batch first, bounded by the count and byte caps — so a
                 // completion never queues behind a backlog of creates in a later
                 // entry.
-                while subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
+                while open && subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
                     match hi_rx.try_recv() {
+                        Ok(s) if needs_own_entry(&s.item) => {
+                            carried = Some(s);
+                            open = false;
+                        }
                         Ok(s) => {
                             batch_bytes += admit_submission(s, command_limit, &mut subs);
                         }
@@ -4412,8 +4439,12 @@ impl Batcher {
                 // (the intended backpressure); a completion can never outnumber
                 // the creates that produced its jobs, so this is self-limiting and
                 // does not permanently starve admission.
-                while subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
+                while open && subs.len() < MAX_PROPOSE_BATCH && batch_bytes < max_bytes {
                     match lo_rx.try_recv() {
+                        Ok(s) if needs_own_entry(&s.item) => {
+                            carried = Some(s);
+                            open = false;
+                        }
                         Ok(s) => {
                             batch_bytes += admit_submission(s, command_limit, &mut subs);
                         }
@@ -6254,6 +6285,39 @@ mod tests {
     use nanobpmn_engine_core::ProcessBuilder;
 
     use super::*;
+
+    /// #2387 review: every STAGED install batch (Begin/Continue/Commit) gets
+    /// its own Raft entry, so a `Commit`'s re-emitted unit never shares an
+    /// atomic frame with co-batched commands; `Publish` and other commands
+    /// still coalesce.
+    #[test]
+    fn staged_install_batches_are_proposed_alone() {
+        use nanobpmn_engine_core::InstallStage as S;
+        let install = |stage| {
+            ReplicatedCommand::new(
+                Command::InstallDeployment {
+                    events: Vec::new(),
+                    stage,
+                },
+                0,
+            )
+        };
+        for stage in [
+            S::Begin { unit: 1 },
+            S::Continue { unit: 1, seq: 1 },
+            S::Commit { unit: 1, seq: 2 },
+        ] {
+            assert!(needs_own_entry(&install(stage)), "{stage:?}");
+        }
+        assert!(!needs_own_entry(&install(S::Publish)));
+        assert!(!needs_own_entry(&ReplicatedCommand::new(
+            Command::CancelInstance {
+                instance_key: 1,
+                terminate_suspended: false,
+            },
+            0,
+        )));
+    }
 
     /// #2302 review: a command over the cap-derived limit is rejected to its
     /// caller instead of being appended into an entry no follower can decode;

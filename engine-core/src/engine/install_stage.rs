@@ -177,9 +177,10 @@ pub fn install_step(
 pub const MAX_ATOMIC_FRAME_BYTES: u64 = u32::MAX as u64;
 
 /// Room left in the `Commit` batch's frame for everything that is not a
-/// staged or carried install record: the other commands coalesced into the
-/// same Raft entry (each bounded by the far smaller replicated-command
-/// limit) and the entry's own bookkeeping records.
+/// staged or carried install record: the entry's own bookkeeping records.
+/// The Raft batcher proposes every staged install batch ALONE in its entry
+/// (`nano-server-raft`'s `needs_own_entry`), so no co-batched command ever
+/// competes for this room.
 pub const STAGED_INSTALL_HEADROOM_BYTES: u64 = 256 * 1024 * 1024;
 
 /// Per-record journal framing on top of a record's serialized body (its
