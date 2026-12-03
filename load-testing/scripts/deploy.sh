@@ -5,6 +5,17 @@
 SSHK="-i /home/joshua.wulf/.ssh/google_compute_engine -o StrictHostKeyChecking=no -o ConnectTimeout=10"
 NODES="10.128.0.19 10.128.0.20 10.128.0.18"
 MAXBKLOG="${1:-default}"; CAP="${2:-100000}"; LIVENESS="${3:-600000}"
+# Positional args are interpolated unquoted into the remote command: allow only
+# default|off|digits for MAXBKLOG and digits for CAP/LIVENESS, before the wipe (#2302).
+case "$MAXBKLOG" in
+  default|off) ;;
+  ''|*[!0-9]*) echo "deploy.sh: MAXBKLOG (\$1) must be default, off or digits; nothing was stopped or wiped" >&2; exit 2 ;;
+esac
+for v in "CAP:$CAP" "LIVENESS:$LIVENESS"; do
+  case "${v#*:}" in
+    ''|*[!0-9]*) echo "deploy.sh: ${v%%:*} must be digits only; nothing was stopped or wiped" >&2; exit 2 ;;
+  esac
+done
 # Read-model exporter A/B (pluggable-exporter epic #133): set NANO_EXP_MODE=remote|tee
 # and NANO_EXP_ENDPOINT=http://<exporter-vm>:9700/ingest to run nodes off-node.
 EXP_MODE="${NANO_EXP_MODE:-}"; EXP_ENDPOINT="${NANO_EXP_ENDPOINT:-}"

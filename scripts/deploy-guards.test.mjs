@@ -14,14 +14,14 @@ import { fileURLToPath } from 'node:url';
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const deploy = join(root, 'load-testing', 'scripts', 'deploy.sh');
 
-function run(env) {
+function run(env, args = ['default']) {
   const dir = mkdtempSync(join(tmpdir(), 'deploy-guard-'));
   try {
     const log = join(dir, 'ssh.log');
     const stub = join(dir, 'ssh');
     writeFileSync(stub, `#!/bin/sh\necho "$@" >> "${log}"\n`);
     chmodSync(stub, 0o755);
-    const r = spawnSync('bash', [deploy, 'default'], {
+    const r = spawnSync('bash', [deploy, ...args], {
       env: { PATH: `${dir}:/usr/bin:/bin`, ...env },
       encoding: 'utf8',
     });
@@ -134,3 +134,23 @@ test('valid sqlite deployment passes the guards and reaches ssh', () => {
   const r = run({ ...OK, NANO_EXP_MODE: 'sqlite' });
   assert.equal(r.sshCalled, true, r.stderr);
 });
+
+// Positional args $1..$3 reach the remote command line too (#2302): validate them
+// before the wipe.
+for (const args of [
+  ['default;id'], ['off$(id)'], ['12 34'], ['-5'], ['default', '1;id'],
+  ['default', '10x'], ['default', '100', '`id`'], ['default', '100', '6 0'], ['5', '100', "6'"],
+]) {
+  test(`invalid positional args ${JSON.stringify(args)}: exit 2, nothing wiped`, () => {
+    const r = run(OK, args);
+    assert.equal(r.status, 2);
+    assert.equal(r.sshCalled, false);
+    assert.match(r.stderr, /nothing was stopped or wiped/);
+  });
+}
+for (const args of [[], ['default'], ['off'], ['5000', '100', '600000']]) {
+  test(`valid positional args ${JSON.stringify(args)} reach ssh`, () => {
+    const r = run(OK, args);
+    assert.equal(r.sshCalled, true);
+  });
+}
