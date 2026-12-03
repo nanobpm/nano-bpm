@@ -506,8 +506,6 @@ jobs:
         # .cargo/config.toml forces -fuse-ld=mold on x86_64-linux; a job that
         # installs Rust without mold dies with `cannot find 'ld'` (zeebe-fuzz).
         run: node --test scripts/rust-linker-provisioned.test.mjs
-      - name: Server Test step runs under the host-resource watchdog (#2425)
-        run: node --test scripts/ci-resource-watchdog.test.mjs
       - name: No uncached GitHub Releases downloads in gates (#1461)
         # binaryen/wasm-bindgen (wasm-pack) and libduckdb must come through the
         # cached composites (.github/actions/wasm-pack-cache, libduckdb), so a
@@ -1512,13 +1510,19 @@ jobs:
         # declares its own [workspace]), so it reads server/.config/nextest.toml —
         # the same mechanism the serial-heavy test-group config above relies on.
         #
-        # Host-resource watchdog (#2425): runs of this step were lost with "The
-        # hosted runner lost communication with the server" and NO log, i.e. the
-        # runner itself was starved. The watchdog prints a host-state heartbeat
-        # (memory, swap, disk, process/thread counts) and, when a floor is
-        # breached, dumps the top processes and kills the run while the runner
-        # can still upload the log, so the culprit is named instead of lost.
-        run: node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --workspace --features nanobpm-gateway-rest-server/console
+        # Per-test-process memory cap (#2422): runs on this job were lost with
+        # "hosted runner lost communication" and no log, i.e. the runner was
+        # starved rather than a test failing. Build first (rustc/the linker
+        # legitimately need more), then cap each test process's address space
+        # at 3.5 GB (4 test threads x 3.5 GB < the runner's 16 GB; the largest
+        # test peaks near 0.2 GB RSS). A test that grows without bound now
+        # FAILS with its name (allocation failure) instead of taking the runner
+        # down. Guarded by tests/nextest_timeout_guard.rs.
+        run: |
+          set -euo pipefail
+          cargo nextest run --workspace --features nanobpm-gateway-rest-server/console --no-run
+          ulimit -v 3500000
+          NANO_TEST_AS_LIMIT_KB=3500000 cargo nextest run --workspace --features nanobpm-gateway-rest-server/console
   console:
     name: console (typecheck + test)
     runs-on: ubuntu-24.04
