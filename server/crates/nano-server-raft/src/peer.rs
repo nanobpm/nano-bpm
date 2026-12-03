@@ -2095,7 +2095,9 @@ pub async fn connect_cluster_ws(
                 .max_message_size(Some(crate::raft_net::max_cluster_ws_message_bytes()))
                 .max_frame_size(Some(crate::raft_net::max_cluster_ws_message_bytes())),
         ),
-        false,
+        // TCP_NODELAY before the (TLS) handshake: the post-dial set_nodelay
+        // only reaches `MaybeTlsStream::Plain`, so WSS lanes need it here.
+        true,
         Some(connector),
     )
     .await

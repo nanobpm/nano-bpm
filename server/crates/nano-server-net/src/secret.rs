@@ -4,20 +4,18 @@
 //! the remote bearer token, console trigger tokens) goes through
 //! [`secret_eq`], so a timing fix lands once instead of drifting across copies.
 
-/// Compares a `presented` credential against the `expected` secret in time that
-/// depends only on `expected.len()`.
+/// Compares a `presented` credential against the `expected` secret.
 ///
-/// Neither the position of the first differing byte nor the length of the
-/// expected secret is observable through the comparison: it always walks the
-/// whole expected secret, even when `presented` is shorter, longer, or empty,
-/// and folds a length mismatch into the result instead of returning early.
+/// Both sides are reduced to fixed-size SHA-256 digests, which are compared
+/// with `subtle`'s constant-time equality. The comparison itself is therefore
+/// independent of where the inputs differ and of either length; only the
+/// hashing cost scales (in 64-byte blocks) with the input sizes.
 pub fn secret_eq(presented: &[u8], expected: &[u8]) -> bool {
-    let mut diff = u8::from(presented.len() != expected.len());
-    for (i, e) in expected.iter().enumerate() {
-        let p = presented.get(i).copied().unwrap_or(0);
-        diff |= p ^ e;
-    }
-    std::hint::black_box(diff) == 0
+    use sha2::{Digest, Sha256};
+    use subtle::ConstantTimeEq;
+    let p = Sha256::digest(presented);
+    let e = Sha256::digest(expected);
+    bool::from(p.as_slice().ct_eq(e.as_slice()))
 }
 
 #[cfg(test)]

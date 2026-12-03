@@ -1024,8 +1024,8 @@ pub async fn cluster_health(server: &dyn ConsoleServer) -> ClusterHealthDto {
 }
 
 /// Probes one peer's `GET {base_url}/v2/topology`, returning its reported
-/// `gatewayVersion` and the round-trip latency. Plain HTTP/1.1 (peers are
-/// TLS-less, like the falcon uplink). Any transport error, non-2xx
+/// `gatewayVersion` and the round-trip latency. HTTP/1.1, over TLS for
+/// `https://` peers (cluster TLS, #2302). Any transport error, non-2xx
 /// status, or timeout is mapped to a short human-readable string.
 async fn probe_peer(base_url: &str) -> Result<(Option<String>, Duration), String> {
     if base_url.is_empty() {
@@ -2324,6 +2324,21 @@ async fn probe_peer_metrics(base_url: &str) -> Result<MetricsDto, String> {
     }
 }
 
+/// The TLS client configuration for peer probes: the cluster TLS client config
+/// (configured CA + node identity) when `NANOBPMN_CLUSTER_TLS_*` is set, else
+/// the public WebPKI roots. Built once; a broken TLS configuration is reported
+/// on every probe instead of silently falling back to plaintext.
+fn peer_probe_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    static CFG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
+        std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let paths = nano_server_net::cluster_tls::ClusterTlsPaths::from_env();
+        nano_server_net::cluster_tls::client_config(&paths)
+            .map_err(|e| format!("cluster TLS config: {e}"))
+    })
+    .clone()
+}
+
 /// Issues a `GET {base_url}{path}` and returns `(status, body)`, sharing one
 /// plain-HTTP client + the health-probe timeout for both metrics probes.
 async fn peer_http_get(
@@ -2338,8 +2353,15 @@ async fn peer_http_get(
         .parse()
         .map_err(|e| format!("bad peer url: {e}"))?;
 
+    // `https://` peers (cluster TLS, #2302) are probed with the same trust and
+    // client identity as the `/cluster` uplink; `http://` stays plain.
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config((*peer_probe_tls()?).clone())
+        .https_or_http()
+        .enable_http1()
+        .build();
     let client: Client<_, http_body_util::Empty<hyper::body::Bytes>> =
-        Client::builder(TokioExecutor::new()).build_http();
+        Client::builder(TokioExecutor::new()).build(connector);
 
     let fut = async {
         let mut req = hyper::Request::get(uri);
