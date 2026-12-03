@@ -259,7 +259,7 @@ struct HttpBatch {
 /// advances on *enqueue*, not on remote ack (ack-gated ordering is a later
 /// milestone, #133). `concurrency = 1` restores strictly-ordered, one-at-a-time
 /// delivery for a future order-sensitive target. Failed POSTs (5xx / network)
-/// are retried with a capped backoff; a permanent 4xx is dropped (counted) so a
+/// are retried with a capped backoff; a permanent 4xx (except 401/403, which are retried) is dropped (counted) so a
 /// poison batch cannot head-of-line-block the pipeline.
 pub struct HttpBatchTransport {
     tx: tokio::sync::mpsc::Sender<HttpBatch>,
@@ -330,7 +330,7 @@ impl HttpBatchTransport {
 }
 
 /// Delivers one batch, retrying transient failures with a capped backoff and
-/// dropping a permanent 4xx (so it cannot head-of-line-block). Returns once the
+/// dropping a permanent 4xx other than 401/403 (so it cannot head-of-line-block). Returns once the
 /// batch is either acked (2xx) or permanently dropped.
 async fn deliver_batch(
     client: &reqwest::Client,
@@ -350,6 +350,15 @@ async fn deliver_batch(
         let res = req.body(batch.payload.clone()).send().await;
         match res {
             Ok(r) if r.status().is_success() => return,
+            // 401/403 are a fixable MISCONFIGURATION (unset/wrong/rotated
+            // `NANOBPMN_EXPORTER_SECRET`), not a poison body: dropping would
+            // silently lose every batch. Retry with backoff so it backpressures
+            // exactly like a 503 until the operator fixes the secret.
+            Ok(r) if is_auth_rejection(r.status()) => tracing::error!(
+                "remote exporter: partition {} POST -> {} (auth rejected; check NANOBPMN_EXPORTER_SECRET — retrying)",
+                batch.partition,
+                r.status()
+            ),
             Ok(r) if r.status().is_client_error() => {
                 // A 4xx (e.g. 413 Payload Too Large, 400 Bad Request) is
                 // PERMANENT for this exact body: retrying the identical bytes can
@@ -380,6 +389,12 @@ async fn deliver_batch(
         tokio::time::sleep(backoff).await;
         backoff = (backoff * 2).min(std::time::Duration::from_secs(5));
     }
+}
+
+/// Whether a response status is an authentication/authorization rejection,
+/// which is retried (fixable config) rather than dropped as a permanent 4xx.
+fn is_auth_rejection(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::UNAUTHORIZED || status == reqwest::StatusCode::FORBIDDEN
 }
 
 impl BatchTransport for HttpBatchTransport {
@@ -885,5 +900,73 @@ mod tests {
             req.contains(&format!("{EXPORTER_SECRET_HEADER}: topsecret")),
             "secret header missing from request: {req}"
         );
+    }
+
+    /// Serves `first` to the first request and 204 to every later one; counts
+    /// requests. Used to prove an auth rejection is retried, not dropped.
+    fn spawn_status_then_ok(
+        first: &'static [u8],
+    ) -> (std::net::SocketAddr, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::Ordering;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_bg = hits.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { return };
+                let mut buf = [0u8; 8192];
+                let _ = sock.read(&mut buf);
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst);
+                let resp: &[u8] = if n == 0 {
+                    first
+                } else {
+                    b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                };
+                let _ = sock.write_all(resp);
+            }
+        });
+        (addr, hits)
+    }
+
+    fn assert_auth_rejection_is_retried(first: &'static [u8]) {
+        use std::sync::atomic::Ordering;
+        let (addr, hits) = spawn_status_then_ok(first);
+        let transport = HttpBatchTransport::new(format!("http://{addr}/ingest"), None, 4, 1);
+        transport.send(3, b"[]".to_vec());
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while (hits.load(Ordering::SeqCst) < 2 || transport.queued() != 0)
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(
+            hits.load(Ordering::SeqCst) >= 2,
+            "auth rejection must be retried, not dropped"
+        );
+        assert_eq!(transport.queued(), 0, "batch delivered after retry");
+    }
+
+    #[test]
+    fn http_transport_retries_401_until_delivered() {
+        assert_auth_rejection_is_retried(
+            b"HTTP/1.1 401 Unauthorized\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+    }
+
+    #[test]
+    fn http_transport_retries_403_until_delivered() {
+        assert_auth_rejection_is_retried(
+            b"HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+        );
+    }
+
+    #[test]
+    fn auth_rejection_classification() {
+        assert!(is_auth_rejection(reqwest::StatusCode::UNAUTHORIZED));
+        assert!(is_auth_rejection(reqwest::StatusCode::FORBIDDEN));
+        assert!(!is_auth_rejection(reqwest::StatusCode::PAYLOAD_TOO_LARGE));
+        assert!(!is_auth_rejection(reqwest::StatusCode::BAD_REQUEST));
     }
 }

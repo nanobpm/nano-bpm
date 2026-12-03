@@ -32,8 +32,10 @@
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Request, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use nano_server_storage::remote_sink::{EXPORTER_SECRET_HEADER, exporter_secret_ok};
 use serde_json::Value;
@@ -53,7 +55,10 @@ struct AppState {
 /// Builds the service router. Split from `main` so tests drive it directly.
 fn app(state: AppState, max_body: usize) -> Router {
     Router::new()
-        .route("/ingest", post(ingest))
+        .route(
+            "/ingest",
+            post(ingest).route_layer(middleware::from_fn_with_state(state.clone(), admit)),
+        )
         .route("/health", get(|| async { "ok" }))
         .layer(DefaultBodyLimit::max(max_body))
         .with_state(state)
@@ -126,21 +131,34 @@ fn build_target() -> Arc<dyn RemoteTarget> {
     }
 }
 
-/// `POST /ingest` handler: parse the batch and hand it to the target. A target
-/// error maps to 503 so the sending node retries (never-drop-a-batch).
+/// Admission for `/ingest`, run BEFORE the body is read: rejects a missing or
+/// wrong secret (401) and sheds over the concurrency cap (503), holding the
+/// permit for the whole request. Running ahead of body extraction means an
+/// unauthenticated or over-cap client can never make the service buffer a body,
+/// so neither check is bypassed by memory pressure.
+async fn admit(State(state): State<AppState>, req: Request, next: Next) -> Response {
+    let presented = req
+        .headers()
+        .get(EXPORTER_SECRET_HEADER)
+        .map(|v| v.as_bytes());
+    if !exporter_secret_ok(presented, &state.secret) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    // Shed, don't queue: a 503 makes the node retry with backoff.
+    let Ok(_permit) = state.gate.clone().try_acquire_owned() else {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    };
+    next.run(req).await
+}
+
+/// `POST /ingest` handler (behind [`admit`]): parse the batch and hand it to
+/// the target. A target error maps to 503 so the sending node retries
+/// (never-drop-a-batch).
 async fn ingest(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: axum::body::Bytes,
 ) -> StatusCode {
-    let presented = headers.get(EXPORTER_SECRET_HEADER).map(|v| v.as_bytes());
-    if !exporter_secret_ok(presented, &state.secret) {
-        return StatusCode::UNAUTHORIZED;
-    }
-    // Shed, don't queue: a 503 makes the node retry with backoff.
-    let Ok(_permit) = state.gate.clone().try_acquire_owned() else {
-        return StatusCode::SERVICE_UNAVAILABLE;
-    };
     let target = &state.target;
     let partition = headers
         .get("x-nano-partition")
@@ -312,5 +330,39 @@ mod tests {
             post_ingest(state(0), Some("s3cret")).await,
             StatusCode::SERVICE_UNAVAILABLE
         );
+    }
+
+    /// Auth runs before the body is buffered: an unauthenticated oversized
+    /// body is rejected 401, never 413 (which would mean it was read).
+    #[tokio::test]
+    async fn oversized_unauthenticated_body_is_401_not_413() {
+        let req = Request::post("/ingest")
+            .header("x-nano-partition", "1")
+            .body(Body::from(vec![b' '; 4096]))
+            .unwrap();
+        let status = app(state(4), 1024).oneshot(req).await.unwrap().status();
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// The concurrency gate also runs before the body is buffered.
+    #[tokio::test]
+    async fn oversized_over_cap_body_is_503_not_413() {
+        let req = Request::post("/ingest")
+            .header(EXPORTER_SECRET_HEADER, "s3cret")
+            .body(Body::from(vec![b' '; 4096]))
+            .unwrap();
+        let status = app(state(0), 1024).oneshot(req).await.unwrap().status();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    /// Sanity: an authenticated oversized body still hits the size limit.
+    #[tokio::test]
+    async fn oversized_authenticated_body_is_413() {
+        let req = Request::post("/ingest")
+            .header(EXPORTER_SECRET_HEADER, "s3cret")
+            .body(Body::from(vec![b' '; 4096]))
+            .unwrap();
+        let status = app(state(4), 1024).oneshot(req).await.unwrap().status();
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
