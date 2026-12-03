@@ -183,6 +183,17 @@ ignored silently:
    the corpus has no call tree near the budget, so its events do not change
    and an entry would be stale; the ledger records the boundary.
 
+   Release-note line for the #2404 entry (`StartInstanceDispatchDelivered`,
+   v0.16.0): "**Behaviour change at the upgrade boundary: a cross-partition
+   start dispatch now stays pending on its sending partition until the
+   target acknowledges it, and is re-driven from durable state after a
+   restart or leader change, so a start is never lost
+   (https://github.com/nanobpm/nano-bpm/issues/2404). The previous release
+   cannot decode the acknowledgement commands, and Raft members re-execute
+   committed commands, so do NOT roll this release across the cluster.
+   Upgrade only with the cluster quiesced and ALL members on this
+   release.**"
+
    An entry **expires** (must be removed) once the
    previous release is at or past `introduced_in`, and a **stale** entry —
    one the run never needs — fails too, so the file cannot drift. The
