@@ -6459,7 +6459,8 @@ impl ReadExporterCfg {
     fn transport_secret(endpoint: &str) -> Option<String> {
         if remote_sink::endpoint_is_insecure(endpoint) {
             tracing::warn!(
-                "read-model exporter: NANOBPMN_EXPORTER_ENDPOINT {endpoint} is plain http to a non-loopback host; export batches and the exporter secret travel unencrypted — use https://"
+                "read-model exporter: NANOBPMN_EXPORTER_ENDPOINT {} is plain http to a non-loopback host; export batches and the exporter secret travel unencrypted — use https://",
+                remote_sink::redact_endpoint(endpoint)
             );
         }
         let raw = std::env::var("NANOBPMN_EXPORTER_SECRET").ok();

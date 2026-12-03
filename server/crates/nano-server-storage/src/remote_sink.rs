@@ -74,6 +74,20 @@ pub fn validate_exporter_secret(raw: &str) -> Result<&str, &'static str> {
     Ok(raw)
 }
 
+/// `endpoint` made safe to log: any userinfo (username/password), query and
+/// fragment are removed, since each can carry a credential. An unparseable
+/// endpoint is not echoed at all (fail closed: it may be a mangled secret).
+pub fn redact_endpoint(endpoint: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(endpoint.trim()) else {
+        return "<unparseable endpoint>".to_string();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string()
+}
+
 /// True when `endpoint` would carry export batches (and the shared secret) in
 /// clear text over a network: an `http://` URL whose host is not loopback.
 /// `https://` and loopback `http://` endpoints are not flagged. The URL is
@@ -585,6 +599,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn redact_endpoint_strips_credentials() {
+        assert_eq!(
+            redact_endpoint("https://user:pw@exp.example:9700/ingest?token=abc#f"),
+            "https://exp.example:9700/ingest"
+        );
+        assert_eq!(
+            redact_endpoint("http://tok@10.0.0.5/ingest"),
+            "http://10.0.0.5/ingest"
+        );
+        assert_eq!(
+            redact_endpoint("not a url secret"),
+            "<unparseable endpoint>"
+        );
+    }
+
+    #[test]
     fn validate_exporter_secret_rejects_header_invalid_values() {
         for bad in [
             "",
@@ -958,7 +988,16 @@ mod tests {
         std::thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
             let mut buf = [0u8; 8192];
-            let n = sock.read(&mut buf).unwrap();
+            // Read until the end of the header block: one `read` may return
+            // a partial request.
+            let mut n = 0;
+            while !buf[..n].windows(4).any(|w| w == b"\r\n\r\n") && n < buf.len() {
+                let got = sock.read(&mut buf[n..]).unwrap();
+                if got == 0 {
+                    break;
+                }
+                n += got;
+            }
             tx.send(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase())
                 .unwrap();
             let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\n\r\n");
