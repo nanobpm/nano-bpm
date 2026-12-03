@@ -125,6 +125,7 @@ pub use command::{OrphanIncidentStamp, OrphanKind};
 pub use engine::EngineSnapshot;
 pub use engine::SNAPSHOT_FORMAT_VERSION;
 mod lease;
+pub use engine::install_stage::InstallStage;
 pub use engine::{adhoc_inner_instance_id, ADHOC_INNER_INSTANCE_ID_POSTFIX};
 pub use engine::{
     check_business_id, message_already_exists_deadline, message_already_exists_key,
@@ -139,7 +140,6 @@ pub use engine::{BreakCondition, DebugSession};
 pub use engine::{ColdTopology, NoColdTopology};
 #[cfg(feature = "serde")]
 pub use event::decode_event_json;
-pub use engine::install_stage::InstallStage;
 pub use event::Event;
 pub use event::EventDecodeError;
 pub use event::Record;

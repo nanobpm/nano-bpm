@@ -54438,7 +54438,11 @@ mod clustered_startup_tests {
         // Late, older: re-deliver v1's records into partitions 1 and 2 AFTER v2.
         for p in [1u64, 2] {
             nodes[p as usize]
-                .propose_deployment_install_local(p, v1.iter().cloned().collect(), Default::default())
+                .propose_deployment_install_local(
+                    p,
+                    v1.iter().cloned().collect(),
+                    Default::default(),
+                )
                 .await
                 .unwrap_or_else(|e| panic!("late install on partition {p}: {e:?}"));
         }

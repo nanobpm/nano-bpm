@@ -277,9 +277,13 @@ fn a_create_between_staged_batches_never_observes_a_partial_unit() {
     // Staged: the first batch is journaled but invisible.
     let mut p1 = Engine::with_partition(1);
     let begun = staged(&mut p1, &batch1, crate::InstallStage::Begin);
-    assert!(matches!(begun.as_slice(), [Event::DeploymentInstallStaged { .. }]));
+    assert!(matches!(
+        begun.as_slice(),
+        [Event::DeploymentInstallStaged { .. }]
+    ));
     assert!(
-        p1.apply_command(Command::create_instance("caller")).is_err(),
+        p1.apply_command(Command::create_instance("caller"))
+            .is_err(),
         "a create between batches must not see the staged caller"
     );
     assert!(p1.state().process_versions.is_empty());
@@ -291,7 +295,9 @@ fn a_create_between_staged_batches_never_observes_a_partial_unit() {
     expected.extend(batch2.iter().cloned());
     assert_eq!(committed, expected);
     assert!(p1.state().staged_deployment_install.is_empty());
-    let created = p1.apply_command(Command::create_instance("caller")).unwrap();
+    let created = p1
+        .apply_command(Command::create_instance("caller"))
+        .unwrap();
     assert!(
         !created
             .iter()
@@ -324,7 +330,9 @@ fn begin_discards_a_stale_partial_unit_and_publish_leaves_the_buffer_alone() {
         ]
     ));
     assert_eq!(p1.state().staged_deployment_install, batch2);
-    assert!(p1.apply_command(Command::create_instance("caller")).is_err());
+    assert!(p1
+        .apply_command(Command::create_instance("caller"))
+        .is_err());
 }
 
 /// The staging buffer is log-derived: replaying the journal rebuilds it, so

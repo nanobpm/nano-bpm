@@ -4965,9 +4965,8 @@ mod asyncapi_spec_guard {
             nanobpmn_engine_core::InstallStage::Begin,
         );
         assert!(
-            staged.contains(
-                &nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION_STAGED.to_string()
-            ),
+            staged
+                .contains(&nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION_STAGED.to_string()),
             "{staged}"
         );
     }

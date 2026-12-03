@@ -3670,10 +3670,14 @@ pub fn chunk_install_deployment(
     use nanobpmn_engine_core::InstallStage;
     let (env_exact, env_approx) = install_envelope_bytes(InstallStage::Publish);
     // A staged batch's envelope also carries its stage: measure the widest.
-    let staged_env = [InstallStage::Begin, InstallStage::Continue, InstallStage::Commit]
-        .into_iter()
-        .map(install_envelope_bytes)
-        .fold((0u64, 0u64), |(x, a), (ex, ea)| (x.max(ex), a.max(ea)));
+    let staged_env = [
+        InstallStage::Begin,
+        InstallStage::Continue,
+        InstallStage::Commit,
+    ]
+    .into_iter()
+    .map(install_envelope_bytes)
+    .fold((0u64, 0u64), |(x, a), (ex, ea)| (x.max(ex), a.max(ea)));
     // Group by deployment, in first-appearance order.
     let mut index: std::collections::HashMap<InstallGroup, usize> =
         std::collections::HashMap::new();
@@ -3742,8 +3746,7 @@ pub fn chunk_install_deployment(
         });
         if !stage_it {
             // Conservative (per-record) accounting packs groups together.
-            if exact.saturating_add(g_exact) <= limit && approx.saturating_add(g_approx) <= limit
-            {
+            if exact.saturating_add(g_exact) <= limit && approx.saturating_add(g_approx) <= limit {
                 exact = exact.saturating_add(g_exact);
                 approx = approx.saturating_add(g_approx);
                 current.extend(group.into_iter().map(|(e, _, _)| e));
@@ -6138,7 +6141,10 @@ mod tests {
     /// is split into ordered install batches that EACH pass admission, so a
     /// deployment missed during fan-out can always be repaired.
     fn flatten_batches(batches: &[InstallBatch]) -> Vec<nanobpmn_engine_core::Event> {
-        batches.iter().flat_map(|b| b.events.iter().cloned()).collect()
+        batches
+            .iter()
+            .flat_map(|b| b.events.iter().cloned())
+            .collect()
     }
 
     fn batch_bytes(batch: &InstallBatch) -> u64 {
@@ -6308,8 +6314,12 @@ mod tests {
         assert!(batches.len() >= 2, "{} batches", batches.len());
         let flat: Vec<E> = flatten_batches(&batches);
         assert_eq!(flat, events, "seed order must be preserved");
-        let batch_of =
-            |pred: &dyn Fn(&E) -> bool| batches.iter().position(|b| b.events.iter().any(pred)).unwrap();
+        let batch_of = |pred: &dyn Fn(&E) -> bool| {
+            batches
+                .iter()
+                .position(|b| b.events.iter().any(pred))
+                .unwrap()
+        };
         for dk in [1u64, 2] {
             let p = batch_of(
                 &|e| matches!(e, E::ProcessDeployed { deployment_key, .. } if *deployment_key == dk),
@@ -6326,7 +6336,10 @@ mod tests {
         let c = batch_of(&|e| matches!(e, E::DecisionDeployed { .. }));
         assert!(d <= c, "a DRG lands no later than its decisions");
         // Nothing lost or duplicated, and every batch passes admission.
-        assert_eq!(batches.iter().map(|b| b.events.len()).sum::<usize>(), events.len());
+        assert_eq!(
+            batches.iter().map(|b| b.events.len()).sum::<usize>(),
+            events.len()
+        );
         for batch in &batches {
             assert!(batch_bytes(batch) <= limit);
         }
