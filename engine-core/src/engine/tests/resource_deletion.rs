@@ -601,3 +601,75 @@ fn deferred_message_start_pinned_to_a_deleted_version_is_dropped() {
         2
     );
 }
+
+/// A message start dispatched BEFORE its pinned version was deleted, and
+/// delivered after the receiving partition committed the deletion, mints no
+/// instance: it never falls back to the latest surviving version. The delivery
+/// is still recorded (dedup) and the start's lock is released.
+#[test]
+fn dispatched_message_start_delivered_after_deletion_starts_nothing() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let v2 = deploy(&mut engine, orders("b"));
+    delete(&mut engine, v2).unwrap();
+    let dispatch = Command::DispatchStartInstance {
+        process_id: "orders".into(),
+        start_element_id: "start".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        message_start: Some(crate::MessageStartCorrelation {
+            message_key: 900,
+            process_definition_key: v2,
+            message_name: "m".into(),
+            correlation_key: "c".into(),
+            lock_partition: Some(engine.partition_id),
+        }),
+        delivery_key: 78,
+    };
+    let events = engine.apply_command(dispatch.clone()).unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::ProcessInstanceCreated { .. })),
+        "start pinned to deleted v2 fell back to v1 = {v1}: {events:?}"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::RoutedDeliveryRecorded {
+            delivery_key: 78,
+            ..
+        }
+    )));
+    assert!(engine.apply_command(dispatch).unwrap().is_empty());
+}
+
+/// A plain dispatched start whose process has no surviving definition (its
+/// only version was deleted) mints no definition-less instance.
+#[test]
+fn dispatched_start_with_no_surviving_definition_starts_nothing() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    delete(&mut engine, v1).unwrap();
+    let events = engine
+        .apply_command(Command::DispatchStartInstance {
+            process_id: "orders".into(),
+            start_element_id: "start".into(),
+            variables: Default::default(),
+            tags: Vec::new(),
+            business_id: None,
+            message_start: None,
+            delivery_key: 79,
+        })
+        .unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceCreated { .. })));
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::RoutedDeliveryRecorded {
+            delivery_key: 79,
+            ..
+        }
+    )));
+}

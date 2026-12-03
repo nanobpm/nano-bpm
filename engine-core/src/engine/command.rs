@@ -4652,16 +4652,27 @@ impl Engine {
                 let pinned = message_start
                     .as_ref()
                     .map_or(0, |m| m.process_definition_key);
-                let target_key = self
+                let target = self
                     .state
                     .process_versions
                     .get(&pinned)
                     .or_else(|| self.state.processes.get(&process_id))
-                    .map_or(pinned, |d| d.key);
-                let target_suspended = self
-                    .state
-                    .suspended_process_definitions
-                    .contains(&target_key);
+                    .map(|d| d.key);
+                let target_key = target.unwrap_or(pinned);
+                // Recheck deletion at the same boundary (#1954): a start
+                // pinned to a version deleted after it was dispatched must
+                // not fall back to the latest surviving version, and a start
+                // whose process has no surviving definition mints nothing.
+                // Both are suppressed exactly like a suspended target (lock
+                // released, delivery still recorded).
+                let pinned_deleted =
+                    pinned != 0 && self.state.deleted_resources.contains_key(&pinned);
+                let target_suspended = pinned_deleted
+                    || target.is_none()
+                    || self
+                        .state
+                        .suspended_process_definitions
+                        .contains(&target_key);
                 // Routed from the deploy partition's StartInstanceDispatched: mint
                 // the start-triggered instance here, in this partition's namespace,
                 // so start-triggered load spreads across the cluster.
