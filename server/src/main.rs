@@ -21665,11 +21665,6 @@ impl ServerImpl {
             .map_err(|e| (502u16, format!("malformed resource deletion response: {e}")))
     }
 
-    /// Applies `Command::DeleteResource` on this node only, as the
-    /// deploy-partition owner, and fans the `ResourceDeleted` event out like a
-    /// deployment; never forwards (the peer-frame handler calls this, so two
-    /// nodes that disagree on the owner cannot loop the frame). Serialized
-    /// with deployments through `deploy_pipeline`.
     /// Rolling-upgrade gate for resource deletion (ADR 0066, #2279): every
     /// peer must decode `ResourceDeleted`, the forward frame and the
     /// cross-partition start fence. The single source of truth for both the
@@ -21700,6 +21695,11 @@ impl ServerImpl {
         ))
     }
 
+    /// Applies `Command::DeleteResource` on this node only, as the
+    /// deploy-partition owner, and fans the `ResourceDeleted` event out like a
+    /// deployment; never forwards (the peer-frame handler calls this, so two
+    /// nodes that disagree on the owner cannot loop the frame). Serialized
+    /// with deployments through `deploy_pipeline`.
     pub(crate) async fn delete_resource_local(
         &self,
         resource_key: u64,
