@@ -95,18 +95,18 @@ const MESSAGE_SUBSCRIPTION_POSITION_SCHEMA_VERSION: i64 = 21;
 /// touches nothing but the two version tables, so no projected history
 /// (evaluations, completed elements, terminal instances) is reset.
 const DECISION_VERSIONS_SCHEMA_VERSION: i64 = 29;
-/// `meta` key flagging that this store's DRG/decision version tables await an
-/// additive backfill from the boot engine snapshot before it resumes
-/// projecting (an upgrade boundary, #1954: see
-/// [`DECISION_VERSIONS_SCHEMA_VERSION`] and
-/// [`ReadStore::backfill_retained_definition_versions`]). The backfill clears
-/// it; so does a reset's schema rebuild (a reseed projects every version).
 /// The schema version that added `deleted_resources`, the read model's
 /// persisted deletion tombstones (#2278). A store migrated across it has
 /// already projected its deletions without tombstones, so the migration flags
 /// the additive engine-snapshot backfill ([`DEFINITION_VERSIONS_BACKFILL_KEY`],
 /// which also copies the engine's `deleted_resources`).
 const DELETION_TOMBSTONES_SCHEMA_VERSION: i64 = 30;
+/// `meta` key flagging that this store's DRG/decision version tables await an
+/// additive backfill from the boot engine snapshot before it resumes
+/// projecting (an upgrade boundary, #1954: see
+/// [`DECISION_VERSIONS_SCHEMA_VERSION`] and
+/// [`ReadStore::backfill_retained_definition_versions`]). The backfill clears
+/// it; so does a reset's schema rebuild (a reseed projects every version).
 const DEFINITION_VERSIONS_BACKFILL_KEY: &str = "definition_versions_backfill_pending";
 /// `meta` key flagging that `message_start_subscriptions` awaits an
 /// engine-state backfill (see [`ReadStore::backfill_pending_event_waits`]).
