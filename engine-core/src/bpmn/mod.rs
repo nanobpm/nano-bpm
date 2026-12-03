@@ -362,7 +362,7 @@ enum FeelField {
 fn text_field_rule(local: &str, in_extension: bool) -> FeelField {
     match local {
         // BPMN condition elements; a vendor extension child that merely shares
-        // the local name is ignored by the walker, so it falls to `Marked`.
+        // the local name is not a read extension, so it falls to `Literal`.
         "conditionExpression" | "condition" | "completionCondition" if !in_extension => {
             FeelField::Always
         }
