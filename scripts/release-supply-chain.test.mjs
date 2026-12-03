@@ -172,6 +172,21 @@ const DOWNLOAD_FAILS_ON_MISMATCH = /^(?:9000827ccba6bdab643e8b6fd33ac0654aef8333
 const VERIFY_SET = /\bscripts\/verify-release-artifacts\.sh\b/;
 
 /**
+ * Why one download-artifact step is unsafe (shared by publishing and build jobs): its ref must
+ * fail on a digest mismatch (v8.0.2+), `digest-mismatch` unset or `error`, and the step must
+ * neither be conditional nor tolerate failure, or a mismatch no longer stops the job.
+ */
+export function downloadStepViolations(t, ref) {
+  const why = [];
+  if (!DOWNLOAD_FAILS_ON_MISMATCH.test(ref)) why.push('downloads artifacts with an actions/download-artifact ref that does not fail on a digest mismatch (pin v8.0.2+)');
+  const dm = stepWithValue(t, 'digest-mismatch');
+  if (dm !== undefined && dm.toLowerCase() !== 'error') why.push('download-artifact must keep `digest-mismatch: error`');
+  if (STEP_KEY(/(?:if|continue-on-error)/).test(t))
+    why.push('the artifact download must not be conditional (`if:`) or tolerate failure (`continue-on-error:`)');
+  return why;
+}
+
+/**
  * Why a publishing job's artifact downloads are unsafe: download-artifact must be a ref that
  * fails on a digest mismatch (v8.0.2+), `digest-mismatch` unset or `error`, and a `pattern:`
  * download must be followed by verify-release-artifacts.sh before SHA256SUMS is written.
@@ -181,11 +196,7 @@ export function downloadArtifactViolations(steps, sumAt) {
   steps.forEach((t, i) => {
     const m = DOWNLOAD.exec(t);
     if (!m) return;
-    if (!DOWNLOAD_FAILS_ON_MISMATCH.test(m[1])) why.push('downloads artifacts with an actions/download-artifact ref that does not fail on a digest mismatch (pin v8.0.2+)');
-    const dm = stepWithValue(t, 'digest-mismatch');
-    if (dm !== undefined && dm.toLowerCase() !== 'error') why.push('download-artifact must keep `digest-mismatch: error`');
-    if (STEP_KEY(/(?:if|continue-on-error)/).test(t))
-      why.push('the artifact download must not be conditional (`if:`) or tolerate failure (`continue-on-error:`)');
+    why.push(...downloadStepViolations(t, m[1]));
     if (stepWithValue(t, 'pattern') !== undefined) {
       const v = steps.findIndex((u, j) => j > i && VERIFY_SET.test(u));
       if (v < 0 || (sumAt >= 0 && v > sumAt))
@@ -245,10 +256,7 @@ export function binaryViolations(text) {
       for (const t of jobSteps(job)) {
         const m = DOWNLOAD.exec(t);
         if (!m) continue;
-        if (!DOWNLOAD_FAILS_ON_MISMATCH.test(m[1]))
-          why.push(`${name}: downloads artifacts with an actions/download-artifact ref that does not fail on a digest mismatch (pin v8.0.2+)`);
-        const dm = stepWithValue(t, 'digest-mismatch');
-        if (dm !== undefined && dm.toLowerCase() !== 'error') why.push(`${name}: download-artifact must keep \`digest-mismatch: error\``);
+        for (const d of downloadStepViolations(t, m[1])) why.push(`${name}: ${d}`);
       }
     // Release write access belongs to the publishing job: a build leg must not hold it,
     // whether inherited from the workflow or granted in its own block.
@@ -849,4 +857,6 @@ test('binaryViolations: a build job feeding the publisher must download with dig
   assert.deepEqual(binaryViolations(build('v8', '          digest-mismatch: error\n')), []);
   assert.match(binaryViolations(build('v7')).join('\n'), /build: downloads artifacts .* does not fail on a digest mismatch/);
   assert.match(binaryViolations(build('v8', '          digest-mismatch: warn\n')).join('\n'), /build: download-artifact must keep `digest-mismatch: error`/);
+  for (const key of ['continue-on-error: true', 'if: always()'])
+    assert.match(binaryViolations(build('v8', `        ${key}\n`)).join('\n'), /build: the artifact download must not be conditional .* or tolerate failure/, key);
 });
