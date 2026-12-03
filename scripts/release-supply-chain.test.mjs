@@ -261,6 +261,12 @@ export function binaryViolations(text) {
         why.push(`${name}: run scripts/verify-release-dir.sh after attestation and before any asset is published`);
       if (ghPubAt >= 0 && ptrAt >= 0 && !(postAt > ghPubAt && postAt < ptrAt))
         why.push(`${name}: run scripts/verify-published-release.sh after the release is published and before any pointer or mirror selects it`);
+      if (postAt >= 0 && !/verify-published-release\.sh\s+(?:\S+\s+){4}\S*\bSHA256SUMS\b/.test(steps[postAt]))
+        why.push(`${name}: pass the locally verified SHA256SUMS to scripts/verify-published-release.sh so a valid subset cannot pass`);
+      // A pointer (marker bump, S3 mirror) must not run after a failed verification either.
+      for (const t of steps.filter((s) => POINTER.test(s)))
+        if (!keepsSuccessGate(stepKeyValue(t, 'if')))
+          why.push(`${name}: a pointer step (plugin marker, S3 mirror) may only use \`success()\` as its status check`);
       for (const at of [preAt, postAt])
         if (at >= 0 && (STEP_KEY(/(?:if|continue-on-error)/).test(steps[at])))
           why.push(`${name}: release verification steps must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
@@ -433,7 +439,7 @@ const GOOD = [
   '      - env:',
   '          GH_TOKEN: ${{ steps.plugin-token.outputs.token }}',
   '        run: scripts/publish-release-assets.sh "$PLUGIN_REPO" v1 dist t n',
-  '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml',
+  '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml dist/SHA256SUMS',
   '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x',
 ].join('\n');
 
@@ -888,7 +894,7 @@ test('binaryViolations: a build job feeding the publisher must download with dig
 
 test('binaryViolations: every downloadable copy is verified before it is published or selected', () => {
   const pre = '      - run: scripts/verify-release-dir.sh dist .github/workflows/w.yml\n';
-  const post = '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml\n';
+  const post = '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml dist/SHA256SUMS\n';
   const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x\n';
   const G = `${GOOD}\n`;
   const why = (t) => { assert.notEqual(t, G, 'mutation did not apply'); return binaryViolations(t).join('\n'); };
@@ -904,16 +910,32 @@ test('binaryViolations: every downloadable copy is verified before it is publish
     assert.match(why(G.replace(post, post + extra)), /verification steps must not be conditional/);
   }
   assert.match(why(G.replace(mirror, '      - run: aws s3 cp dist/x s3://b/x\n')), /never the local `dist`/);
+  assert.match(why(G.replace(post, post.replace(' dist/SHA256SUMS', ''))), /pass the locally verified SHA256SUMS/);
+});
+
+test('binaryViolations: a marker bump overriding the success() gate is flagged', () => {
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const marker = `${mirror}\n      - run: jq . nanobpmn-binary.json`;
+  assert.deepEqual(binaryViolations(GOOD.replace(mirror, marker)), []);
+  for (const cond of ['always()', '${{ failure() }}', '!cancelled()', 'success() || always()'])
+    assert.match(binaryViolations(GOOD.replace(mirror, `${marker}\n        if: ${cond}`)).join('\n'), /pointer step .* may only use `success\(\)`/, cond);
 });
 
 /** Run verify-published-release.sh against a fake gh; `rel` = {name: content}, `opts` = {draft, unattested}. */
-function runVerifyPublished(rel, { draft = false, unattested = [], sums } = {}) {
+function runVerifyPublished(rel, { draft = false, unattested = [], sums, expected } = {}) {
   const root = mkdtempSync(join(tmpdir(), 'vpr-'));
   const relDir = join(root, 'rel'), bin = join(root, 'bin');
   mkdirSync(relDir); mkdirSync(bin);
   for (const [n, c] of Object.entries(rel)) writeFileSync(join(relDir, n), c);
   const listed = sums ?? Object.keys(rel);
   execFileSync('bash', ['-c', `sha256sum ${listed.join(' ')} > SHA256SUMS`], { cwd: relDir });
+  const exp = join(root, 'expected-SHA256SUMS');
+  if (expected) {
+    const ed = join(root, 'built'); mkdirSync(ed);
+    for (const [n, c] of Object.entries(expected)) writeFileSync(join(ed, n), c);
+    execFileSync('bash', ['-c', `sha256sum ${Object.keys(expected).join(' ')} > ${JSON.stringify(exp)}`], { cwd: ed });
+  }
+  else writeFileSync(exp, readFileSync(join(relDir, 'SHA256SUMS')));
   writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash
 case "$1 $2" in
   "release view") echo ${draft};;
@@ -923,7 +945,7 @@ case "$1 $2" in
 esac
 `, { mode: 0o755 });
   const script = join(dirname(fileURLToPath(import.meta.url)), 'verify-published-release.sh');
-  const r = spawnSync('bash', [script, 'o/r', 'v1', join(root, 'out'), '.github/workflows/w.yml'], {
+  const r = spawnSync('bash', [script, 'o/r', 'v1', join(root, 'out'), '.github/workflows/w.yml', exp], {
     env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, RELEASE_GH_TOKEN: 'rel', ATTEST_GH_TOKEN: 'attest', GITHUB_REPOSITORY: 'o/r', GITHUB_REF_NAME: 'v1' },
     encoding: 'utf8',
   });
@@ -940,4 +962,13 @@ test('verify-published-release: fails closed on a draft, a missing attestation, 
   assert.match(runVerifyPublished({ 'a.bin': 'a' }, { draft: true }).stderr, /is a draft/);
   assert.match(runVerifyPublished({ 'a.bin': 'a', 'b.bin': 'b' }, { unattested: ['b.bin'] }).stderr, /b\.bin has no build-provenance/);
   assert.match(runVerifyPublished({ 'a.bin': 'a', 'b.bin': 'b' }, { sums: ['a.bin'] }).stderr, /exactly SHA256SUMS and the files it lists/);
+});
+
+test('verify-published-release: a valid subset (asset + manifest line removed) fails against the build set', () => {
+  const built = { 'a.bin': 'a', 'b.bin': 'b' };
+  assert.equal(runVerifyPublished(built, { expected: built }).status, 0);
+  // Release lost b.bin and its line, but the build matrix produced both.
+  assert.match(runVerifyPublished({ 'a.bin': 'a' }, { expected: built }).stderr, /differs from the verified build set/);
+  // Same names, replaced content (consistent manifest) also fails.
+  assert.match(runVerifyPublished({ 'a.bin': 'a', 'b.bin': 'X' }, { expected: built }).stderr, /differs from the verified build set|SHA256SUMS/);
 });

@@ -622,7 +622,7 @@ jobs:
         env:
           RELEASE_GH_TOKEN: ${{ steps.plugin-token.outputs.token }}
           ATTEST_GH_TOKEN: ${{ github.token }}
-        run: scripts/verify-published-release.sh "$PLUGIN_REPO" "nanobpmn-$GITHUB_REF_NAME" "$RUNNER_TEMP/published" .github/workflows/publish-c8ctl-binaries.yml
+        run: scripts/verify-published-release.sh "$PLUGIN_REPO" "nanobpmn-$GITHUB_REF_NAME" "$RUNNER_TEMP/published" .github/workflows/publish-c8ctl-binaries.yml dist/SHA256SUMS
 
       # Bump the bundled-binary marker in the plugin repo. Because the plugin's
       # npm version is decoupled from the nanobpmn version, landing this commit on

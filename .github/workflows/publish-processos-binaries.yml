@@ -254,7 +254,7 @@ jobs:
         env:
           RELEASE_GH_TOKEN: ${{ github.token }}
           ATTEST_GH_TOKEN: ${{ github.token }}
-        run: scripts/verify-published-release.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$RUNNER_TEMP/published" .github/workflows/publish-processos-binaries.yml
+        run: scripts/verify-published-release.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" "$RUNNER_TEMP/published" .github/workflows/publish-processos-binaries.yml dist/SHA256SUMS
 
       - name: Assume the release S3 role (OIDC)
         if: ${{ env.AWS_ROLE_ARN != '' }}
