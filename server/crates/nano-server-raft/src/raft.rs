@@ -6627,19 +6627,15 @@ mod tests {
         // to the existing (latest) metadata, atomically.
         // Concurrent proposals need not apply in task-index order, so first
         // establish a known latest bundle sequentially, then redeploy it.
-        let known = part
-            .propose_result(bundle(N), 150)
-            .await
-            .expect("propose");
+        let known = part.propose_result(bundle(N), 150).await.expect("propose");
         let known_resolution = known.deployment.expect("resolution");
-        assert!(known
-            .events
-            .iter()
-            .any(|e| matches!(e, Event::ProcessDeployed { .. })));
-        let again = part
-            .propose_result(bundle(N), 200)
-            .await
-            .expect("propose");
+        assert!(
+            known
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::ProcessDeployed { .. }))
+        );
+        let again = part.propose_result(bundle(N), 200).await.expect("propose");
         assert!(
             !again
                 .events
