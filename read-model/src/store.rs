@@ -1640,6 +1640,8 @@ fn incident_kind_code(k: IncidentKind) -> i64 {
         // An off-heap orphan's spilled variables were definitively lost
         // (#1384) — raised by the storage layer, not a BPMN element.
         IncidentKind::VariablesLost => 9,
+        // A wait-free cycle hit the per-command activation budget (#2301).
+        IncidentKind::StepBudgetExceeded => 10,
     }
 }
 fn incident_kind_from(code: i64) -> IncidentKind {
@@ -1654,6 +1656,7 @@ fn incident_kind_from(code: i64) -> IncidentKind {
         6 | 7 => IncidentKind::IoMapping,
         8 => IncidentKind::ExtractValueError,
         9 => IncidentKind::VariablesLost,
+        10 => IncidentKind::StepBudgetExceeded,
         _ => IncidentKind::JobNoRetries,
     }
 }

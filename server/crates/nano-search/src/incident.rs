@@ -87,6 +87,10 @@ pub fn incident_error_type_enum(kind: IncidentKind) -> models::IncidentErrorType
         // variables were definitively lost. The Camunda taxonomy has no analogue,
         // so it surfaces as `UNKNOWN` (the honest catch-all), not a BPMN error.
         IncidentKind::VariablesLost => models::IncidentErrorTypeEnum::Unknown,
+        // A wait-free cycle hit the per-command activation budget (#2301).
+        // Zeebe never cuts such a loop off (it interleaves it with other
+        // work), so there is no Camunda error type: `UNKNOWN`.
+        IncidentKind::StepBudgetExceeded => models::IncidentErrorTypeEnum::Unknown,
     }
 }
 

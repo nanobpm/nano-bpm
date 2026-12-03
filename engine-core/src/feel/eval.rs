@@ -11,10 +11,279 @@ use super::temporal::{Date, DateTime, DtDuration, Time, YmDuration};
 use super::value::{FeelVal, Func, Range};
 use crate::model::Value;
 
+/// Deepest evaluation nesting (AST depth plus user-function call depth) one
+/// evaluation may reach (#2301). Exceeding it is a typed [`FeelError`].
+pub const MAX_EVAL_DEPTH: usize = 160;
+
+/// Evaluation steps (node visits plus iteration items) one evaluation may
+/// spend (#2301).
+pub const MAX_EVAL_STEPS: u64 = 5_000_000;
+
+/// Elements one evaluation may allocate (#2301): list items produced by
+/// iteration, list literals and builtins, plus characters of strings built by
+/// concatenation and builtins.
+pub const MAX_EVAL_ELEMENTS: u64 = 10_000_000;
+
+/// The per-evaluation resource budget. It travels with the evaluation across
+/// user-function calls (which build a fresh [`Ctx`]), so recursion through
+/// lambdas cannot reset it.
+#[derive(Default, Debug)]
+pub struct Budget {
+    depth: usize,
+    steps: u64,
+    elements: u64,
+    /// Set once any budget limit fires. Budget errors are terminal: a caller
+    /// that otherwise falls back on an evaluation error (the filter-index
+    /// probe) must check this and propagate instead of suppressing (#2301).
+    exhausted: bool,
+}
+
+impl Budget {
+    fn enter(&mut self) -> Result<(), FeelError> {
+        self.depth = self.depth.saturating_add(1);
+        if self.depth > MAX_EVAL_DEPTH {
+            self.exhausted = true;
+            return Err(FeelError(format!(
+                "evaluation exceeded the maximum depth of {MAX_EVAL_DEPTH} \
+                 (nesting or recursive function calls)"
+            )));
+        }
+        self.step()
+    }
+
+    /// Whether a budget limit has fired during this evaluation.
+    pub(crate) fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    fn leave(&mut self) {
+        self.depth = self.depth.saturating_sub(1);
+    }
+
+    fn step(&mut self) -> Result<(), FeelError> {
+        self.steps = self.steps.saturating_add(1);
+        if self.steps > MAX_EVAL_STEPS {
+            self.exhausted = true;
+            return Err(FeelError(format!(
+                "evaluation exceeded its budget of {MAX_EVAL_STEPS} steps"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The steps still available before the step budget fires.
+    pub(crate) fn remaining_steps(&self) -> u64 {
+        MAX_EVAL_STEPS.saturating_sub(self.steps)
+    }
+
+    /// Charges `n` units of work done outside node visits (a builtin's
+    /// comparison scan) to the shared step budget (#2301).
+    pub(crate) fn work(&mut self, n: usize) -> Result<(), FeelError> {
+        self.steps = self
+            .steps
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if self.steps > MAX_EVAL_STEPS {
+            self.exhausted = true;
+            return Err(FeelError(format!(
+                "evaluation exceeded its budget of {MAX_EVAL_STEPS} steps"
+            )));
+        }
+        Ok(())
+    }
+
+    /// [`Budget::charge_copies`] over a scope frame, also charging the bytes
+    /// of its owned keys, which are copied with it (#2301).
+    pub(crate) fn charge_frame(
+        &mut self,
+        frame: &BTreeMap<String, FeelVal>,
+    ) -> Result<(), FeelError> {
+        self.charge(key_bytes(frame))?;
+        self.charge_copies(frame.values())
+    }
+
+    /// Charges the full size of an engine variable about to be converted
+    /// into a [`FeelVal`] (#2301), rejecting one nested deeper than
+    /// [`MAX_VALUE_DEPTH`] *before* the recursive clone/conversion runs, so a
+    /// deeply nested input cannot overflow the stack. Iterative, and it stops
+    /// once the remaining budget is spent.
+    pub(crate) fn charge_base(&mut self, v: &Value) -> Result<(), FeelError> {
+        let remaining = MAX_EVAL_ELEMENTS.saturating_sub(self.elements);
+        let mut stack: Vec<(&Value, usize)> = vec![(v, 1)];
+        let mut total: u64 = 1;
+        while let Some((cur, depth)) = stack.pop() {
+            if depth > MAX_VALUE_DEPTH {
+                return Err(value_too_deep());
+            }
+            let below = depth.saturating_add(1);
+            match cur {
+                Value::List(items) => {
+                    total = total.saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX));
+                    stack.extend(items.iter().map(|i| (i, below)));
+                }
+                Value::Map(m) => {
+                    total = total.saturating_add(u64::try_from(m.len()).unwrap_or(u64::MAX));
+                    total = total.saturating_add(u64::try_from(key_bytes(m)).unwrap_or(u64::MAX));
+                    stack.extend(m.values().map(|i| (i, below)));
+                }
+                Value::Str(s) => {
+                    total = total.saturating_add(u64::try_from(s.len()).unwrap_or(u64::MAX));
+                }
+                _ => {}
+            }
+            if total > remaining {
+                break;
+            }
+        }
+        self.charge(usize::try_from(total).unwrap_or(usize::MAX))
+    }
+
+    pub(crate) fn charge(&mut self, n: usize) -> Result<(), FeelError> {
+        self.elements = self
+            .elements
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if self.elements > MAX_EVAL_ELEMENTS {
+            self.exhausted = true;
+            return Err(FeelError(format!(
+                "evaluation exceeded its budget of {MAX_EVAL_ELEMENTS} allocated elements"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Charges the size of a freshly built value: a list's items or a
+    /// string's characters.
+    fn charge_value(&mut self, v: &FeelVal) -> Result<(), FeelError> {
+        match v {
+            FeelVal::List(items) => self.charge(items.len()),
+            FeelVal::Str(s) => self.charge(s.len()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Charges the full recursive size of a value about to be deep-copied
+    /// (#2301): every nested list item / context entry / range node plus
+    /// string bytes. It also rejects a value nested deeper than
+    /// [`MAX_VALUE_DEPTH`], so composing deep values through variable
+    /// references cannot grow a tree whose recursive clone/drop overflows the
+    /// stack. The walk is iterative and stops once the remaining budget is
+    /// spent, so its own cost is bounded by the budget it charges.
+    pub(crate) fn charge_copy(&mut self, v: &FeelVal) -> Result<(), FeelError> {
+        self.charge_copies(std::iter::once(v))
+    }
+
+    /// [`Budget::charge_copy`] over several roots (a scope frame's values).
+    pub(crate) fn charge_copies<'v>(
+        &mut self,
+        roots: impl Iterator<Item = &'v FeelVal>,
+    ) -> Result<(), FeelError> {
+        let remaining = MAX_EVAL_ELEMENTS.saturating_sub(self.elements);
+        let mut stack: Vec<(&FeelVal, usize)> = roots.map(|r| (r, 1)).collect();
+        // Every copied root is itself an allocated element (a frame or
+        // closure entry), whatever its payload — a scalar or function root
+        // still costs one map/list slot.
+        let mut total: u64 = u64::try_from(stack.len()).unwrap_or(u64::MAX);
+        while let Some((cur, depth)) = stack.pop() {
+            if depth > MAX_VALUE_DEPTH {
+                return Err(value_too_deep());
+            }
+            let below = depth.saturating_add(1);
+            match cur {
+                FeelVal::List(items) => {
+                    total = total.saturating_add(u64::try_from(items.len()).unwrap_or(u64::MAX));
+                    stack.extend(items.iter().map(|i| (i, below)));
+                }
+                FeelVal::Context(m) => {
+                    total = total.saturating_add(u64::try_from(m.len()).unwrap_or(u64::MAX));
+                    // Keys are owned strings copied with the context.
+                    total = total.saturating_add(u64::try_from(key_bytes(m)).unwrap_or(u64::MAX));
+                    stack.extend(m.values().map(|i| (i, below)));
+                }
+                FeelVal::Range(r) => {
+                    total = total.saturating_add(1);
+                    stack.extend(r.start.iter().chain(r.end.iter()).map(|i| (i, below)));
+                }
+                FeelVal::Str(s) => {
+                    total = total.saturating_add(u64::try_from(s.len()).unwrap_or(u64::MAX));
+                }
+                // A closure's captured frame is part of the value: it nests
+                // (closures capturing closures) and is dropped recursively, so
+                // it is charged and depth-bounded like a context.
+                FeelVal::Function(Func::Lambda {
+                    params, closure, ..
+                }) => {
+                    total = total.saturating_add(u64::try_from(closure.len()).unwrap_or(u64::MAX));
+                    total =
+                        total.saturating_add(u64::try_from(key_bytes(closure)).unwrap_or(u64::MAX));
+                    // Parameter names are owned strings copied with the value.
+                    total = total
+                        .saturating_add(u64::try_from(param_bytes(params)).unwrap_or(u64::MAX));
+                    stack.extend(closure.values().map(|i| (i, below)));
+                }
+                _ => {}
+            }
+            if total > remaining {
+                break;
+            }
+        }
+        self.charge(usize::try_from(total).unwrap_or(usize::MAX))
+    }
+}
+
+/// Total bytes of a map's owned keys.
+fn key_bytes<V>(m: &BTreeMap<String, V>) -> usize {
+    m.keys().fold(0usize, |acc, k| acc.saturating_add(k.len()))
+}
+
+/// Total bytes of a lambda's owned parameter names.
+fn param_bytes(params: &[String]) -> usize {
+    params
+        .iter()
+        .fold(0usize, |acc, p| acc.saturating_add(p.len()))
+}
+
+/// Deepest value nesting (list / context / range levels) a value may have
+/// when it is copied (#2301). Values only nest deeper than the AST through
+/// composition by reference, and every such reference is charged through
+/// [`Budget::charge_copy`], which enforces this bound.
+pub const MAX_VALUE_DEPTH: usize = 512;
+
+pub(crate) fn value_too_deep() -> FeelError {
+    FeelError(format!(
+        "value nesting exceeds the maximum depth of {MAX_VALUE_DEPTH}"
+    ))
+}
+
+/// The nesting depth of `v`, or `None` once it exceeds `limit`. Iterative,
+/// and its cost is bounded by the size of the value it inspects.
+pub(crate) fn value_depth_within(v: &FeelVal, limit: usize) -> Option<usize> {
+    let mut max = 0usize;
+    let mut stack: Vec<(&FeelVal, usize)> = vec![(v, 1)];
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > limit {
+            return None;
+        }
+        max = max.max(depth);
+        let below = depth.saturating_add(1);
+        match cur {
+            FeelVal::List(items) => stack.extend(items.iter().map(|i| (i, below))),
+            FeelVal::Context(m) => stack.extend(m.values().map(|i| (i, below))),
+            FeelVal::Range(r) => {
+                stack.extend(r.start.iter().chain(r.end.iter()).map(|i| (i, below)))
+            }
+            FeelVal::Function(Func::Lambda { closure, .. }) => {
+                stack.extend(closure.values().map(|i| (i, below)))
+            }
+            _ => {}
+        }
+    }
+    Some(max)
+}
+
 /// A lexical scope: a stack of frames over the engine's base variable map.
 pub struct Ctx<'a> {
     base: &'a BTreeMap<String, Value>,
     scopes: Vec<BTreeMap<String, FeelVal>>,
+    pub(crate) budget: Budget,
 }
 
 impl<'a> Ctx<'a> {
@@ -22,16 +291,39 @@ impl<'a> Ctx<'a> {
         Ctx {
             base,
             scopes: Vec::new(),
+            budget: Budget::default(),
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<FeelVal> {
+    /// Whether `name` is bound, without copying its value (#2301).
+    fn is_bound(&self, name: &str) -> bool {
+        self.scopes.iter().any(|f| f.contains_key(name)) || self.base.contains_key(name)
+    }
+
+    /// Looks up a variable reference being evaluated: a value
+    /// held in a local scope (a context entry, a `for` binding, a lambda
+    /// parameter) is charged its full recursive size before it is
+    /// deep-copied, so `{a: [1], b: [a,a], c: [b,b], …}` cannot double its
+    /// memory per entry under the element budget (#2301).
+    fn lookup_charged(&mut self, name: &str) -> Result<Option<FeelVal>, FeelError> {
         for frame in self.scopes.iter().rev() {
             if let Some(v) = frame.get(name) {
-                return Some(v.clone());
+                self.budget.charge_copy(v)?;
+                return Ok(Some(v.clone()));
             }
         }
-        self.base.get(name).map(|v| FeelVal::from_value(v.clone()))
+        // A base variable is converted (copied) on every read: charge it the
+        // same way, so `for i in 1..n return s` over a large input `s` cannot
+        // retain n copies under the element budget (#2301).
+        match self.base.get(name) {
+            Some(v) => {
+                // Charge and depth-check the borrowed value before the
+                // recursive clone/conversion can overflow the stack.
+                self.budget.charge_base(v)?;
+                Ok(Some(FeelVal::from_value(v.clone())))
+            }
+            None => Ok(None),
+        }
     }
 
     fn push(&mut self, frame: BTreeMap<String, FeelVal>) {
@@ -49,7 +341,16 @@ pub fn evaluate(node: &Node, base: &BTreeMap<String, Value>) -> Result<FeelVal, 
     eval_node(node, &mut ctx)
 }
 
+/// Evaluates one node under the evaluation [`Budget`]: every visit costs a
+/// step and one level of depth for its duration.
 fn eval_node(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
+    ctx.budget.enter()?;
+    let result = eval_node_inner(node, ctx);
+    ctx.budget.leave();
+    result
+}
+
+fn eval_node_inner(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
     match node {
         Node::Null => Ok(FeelVal::Null),
         Node::BoolLit(b) => Ok(FeelVal::Bool(*b)),
@@ -58,10 +359,14 @@ fn eval_node(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
         } else {
             FeelVal::num(*v)
         }),
-        Node::StrLit(s) => Ok(FeelVal::Str(s.clone())),
+        Node::StrLit(s) => {
+            // Each visit clones the literal: charge its bytes first (#2301).
+            ctx.budget.charge(s.len())?;
+            Ok(FeelVal::Str(s.clone()))
+        }
         Node::AtLit(s) => builtins::parse_temporal(s)
             .ok_or_else(|| FeelError(format!("invalid temporal literal @\"{s}\""))),
-        Node::Var(name) => Ok(ctx.lookup(name).unwrap_or_else(|| {
+        Node::Var(name) => Ok(ctx.lookup_charged(name)?.unwrap_or_else(|| {
             if name == "camunda" {
                 // #1296 / Camunda 8.10: a `camunda.secrets.<name>` reference
                 // is a TRUSTED secret pointer. It is never resolved during
@@ -83,7 +388,7 @@ fn eval_node(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
         })),
         Node::Member(obj, name) => {
             let v = eval_node(obj, ctx)?;
-            Ok(member(&v, name))
+            member(v, name, &mut ctx.budget)
         }
         Node::Index(obj, idx) => eval_index(obj, idx, ctx),
         Node::Neg(inner) => {
@@ -91,8 +396,15 @@ fn eval_node(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
             match v {
                 FeelVal::Int(i) => Ok(FeelVal::num(-(i as f64))),
                 FeelVal::Double(d) => Ok(FeelVal::num(-d)),
-                FeelVal::YmDur(d) => Ok(FeelVal::YmDur(YmDuration::new(-d.months))),
-                FeelVal::DtDur(d) => Ok(FeelVal::DtDur(DtDuration::from_nanos(-d.nanos))),
+                // Overflow is an ill-typed result: `null` (#2301).
+                FeelVal::YmDur(d) => Ok(d
+                    .months
+                    .checked_neg()
+                    .map_or(FeelVal::Null, |m| FeelVal::YmDur(YmDuration::new(m)))),
+                FeelVal::DtDur(d) => Ok(d
+                    .nanos
+                    .checked_neg()
+                    .map_or(FeelVal::Null, |n| FeelVal::DtDur(DtDuration::from_nanos(n)))),
                 // An ill-typed operand is a suppressed failure: `null` (#1392).
                 _ => Ok(FeelVal::Null),
             }
@@ -104,16 +416,21 @@ fn eval_node(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
         },
         Node::Bin(op, lhs, rhs) => eval_binary(*op, lhs, rhs, ctx),
         Node::List(items) => {
-            let values = items
-                .iter()
-                .map(|n| eval_node(n, ctx))
-                .collect::<Result<Vec<_>, _>>()?;
+            ctx.budget.charge(items.len())?;
+            // A plain loop, not an iterator chain: nested list literals recurse
+            // through here, and every adaptor frame adds native stack per level.
+            let mut values = Vec::with_capacity(items.len());
+            for n in items {
+                values.push(eval_node(n, ctx)?);
+            }
             Ok(FeelVal::List(values))
         }
         Node::Context(entries) => {
             let mut map = BTreeMap::new();
             ctx.push(BTreeMap::new());
             for (key, value_node) in entries {
+                // The key is stored twice (result map and scope frame).
+                ctx.budget.charge(key.len().saturating_mul(2))?;
                 let v = eval_node(value_node, ctx)?;
                 map.insert(key.clone(), v.clone());
                 if let Some(scope) = ctx.scopes.last_mut() {
@@ -148,13 +465,21 @@ fn eval_node(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
         Node::In(x, rhs) => {
             let xv = eval_node(x, ctx)?;
             let rv = eval_node(rhs, ctx)?;
-            Ok(in_test(&xv, &rv))
+            in_test(&xv, &rv, &mut ctx.budget)
         }
         Node::InstanceOf(x, ty) => {
             let xv = eval_node(x, ctx)?;
             Ok(FeelVal::Bool(instance_of(&xv, ty)))
         }
         Node::FuncDef(params, body) => {
+            // Capturing deep-copies every in-scope value: charge it (#2301).
+            ctx.budget
+                .charge_copies(ctx.scopes.iter().flat_map(|f| f.values()))?;
+            // ... plus the captured keys and the copied parameter names.
+            for frame in &ctx.scopes {
+                ctx.budget.charge(key_bytes(frame))?;
+            }
+            ctx.budget.charge(param_bytes(params))?;
             let mut closure = BTreeMap::new();
             for frame in &ctx.scopes {
                 for (k, v) in frame {
@@ -163,7 +488,8 @@ fn eval_node(node: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
             }
             Ok(FeelVal::Function(Func::Lambda {
                 params: params.clone(),
-                body: Rc::new((**body).clone()),
+                // Closures share the parsed body: no per-closure AST copy (#2301).
+                body: Rc::clone(body),
                 closure: Rc::new(closure),
             }))
         }
@@ -197,19 +523,30 @@ fn eval_for(
     out: &mut Vec<FeelVal>,
 ) -> Result<(), FeelError> {
     if clauses.is_empty() {
+        ctx.budget.charge_frame(frame)?;
         ctx.push(frame.clone());
         let v = eval_node(body, ctx);
         ctx.pop();
+        ctx.budget.charge(1)?;
         out.push(v?);
         return Ok(());
     }
-    let (name, source) = &clauses[0];
+    let Some(((name, source), rest)) = clauses.split_first() else {
+        return Ok(());
+    };
+    ctx.budget.charge_frame(frame)?;
     ctx.push(frame.clone());
-    let items = iterable(&eval_node(source, ctx)?);
+    let source = eval_node(source, ctx);
     ctx.pop();
-    for item in items {
+    for item in Iterable::new(source?) {
+        ctx.budget.step()?;
         frame.insert(name.clone(), item);
-        eval_for(&clauses[1..], body, ctx, frame, out)?;
+        // Each clause recurses once: charge it to the depth budget so a long
+        // flat clause list cannot overflow the stack (#2301).
+        ctx.budget.enter()?;
+        let r = eval_for(rest, body, ctx, frame, out);
+        ctx.budget.leave();
+        r?;
     }
     frame.remove(name);
     Ok(())
@@ -230,60 +567,104 @@ fn eval_quant(
     Ok(FeelVal::Bool(outcome))
 }
 
-/// Turns a value into an iteration source: lists iterate their items; a range of
-/// integers expands to the inclusive sequence; anything else yields itself.
-fn iterable(v: &FeelVal) -> Vec<FeelVal> {
-    match v {
-        FeelVal::List(items) => items.clone(),
-        FeelVal::Range(r) => {
-            if let (Some(FeelVal::Int(a)), Some(FeelVal::Int(b))) = (&r.start, &r.end) {
-                let (a, b) = (*a, *b);
-                if a <= b {
-                    (a..=b).map(FeelVal::Int).collect()
+/// An iteration source (#2301): lists iterate their items; a range of integers
+/// yields its inclusive sequence **lazily** (so `for i in 1..1000000000` costs
+/// budget per item, never a billion-element allocation up front); anything
+/// else yields itself.
+enum Iterable {
+    Items(std::vec::IntoIter<FeelVal>),
+    /// The next integer to yield, the last one, and the direction.
+    Ints {
+        next: Option<i64>,
+        last: i64,
+        descending: bool,
+    },
+}
+
+impl Iterable {
+    fn new(v: FeelVal) -> Iterable {
+        match v {
+            FeelVal::List(items) => Iterable::Items(items.into_iter()),
+            FeelVal::Range(r) => match (&r.start, &r.end) {
+                (Some(FeelVal::Int(a)), Some(FeelVal::Int(b))) => Iterable::Ints {
+                    next: Some(*a),
+                    last: *b,
+                    descending: a > b,
+                },
+                _ => Iterable::Items(vec![FeelVal::Range(r)].into_iter()),
+            },
+            other => Iterable::Items(vec![other].into_iter()),
+        }
+    }
+}
+
+impl Iterator for Iterable {
+    type Item = FeelVal;
+
+    fn next(&mut self) -> Option<FeelVal> {
+        match self {
+            Iterable::Items(items) => items.next(),
+            Iterable::Ints {
+                next,
+                last,
+                descending,
+            } => {
+                let current = (*next)?;
+                *next = if current == *last {
+                    None
+                } else if *descending {
+                    current.checked_sub(1)
                 } else {
-                    (b..=a).rev().map(FeelVal::Int).collect()
-                }
-            } else {
-                vec![v.clone()]
+                    current.checked_add(1)
+                };
+                Some(FeelVal::Int(current))
             }
         }
-        other => vec![other.clone()],
     }
 }
 
 fn eval_index(obj: &Node, idx: &Node, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
     let target = eval_node(obj, ctx)?;
-    let list = match &target {
-        FeelVal::List(items) => items.clone(),
+    let mut list = match target {
+        FeelVal::List(items) => items,
         // A scalar behaves like a singleton list under a filter.
-        other => vec![other.clone()],
+        other => vec![other],
     };
     // An index expression that resolves to a number in the current scope selects
     // a 1-based element (negative counts from the end). Otherwise it is a
     // boolean filter evaluated per element, with the item's own bindings in
     // scope.
-    if let Ok(n) = eval_node(idx, ctx) {
+    let probe = eval_node(idx, ctx);
+    if probe.is_err() && ctx.budget.is_exhausted() {
+        return probe;
+    }
+    if let Ok(n) = probe {
         if let Some(f) = n.as_f64() {
-            let len = list.len() as i64;
+            let len = i64::try_from(list.len()).unwrap_or(i64::MAX);
             let i = f as i64;
             let resolved = if i > 0 {
-                i - 1
+                i.saturating_sub(1)
             } else if i < 0 {
-                len + i
+                len.saturating_add(i)
             } else {
                 return Ok(FeelVal::Null);
             };
-            if resolved < 0 || resolved >= len {
-                return Ok(FeelVal::Null);
-            }
-            return Ok(list[resolved as usize].clone());
+            return Ok(usize::try_from(resolved)
+                .ok()
+                .filter(|r| *r < list.len())
+                .map(|r| list.swap_remove(r))
+                .unwrap_or(FeelVal::Null));
         }
     }
     // A boolean filter, evaluated per element.
     let mut out = Vec::new();
     for item in list {
+        // The filter frame copies the item as `item`; a context item also has
+        // its entries copied into the frame, which is a second copy to charge.
+        ctx.budget.charge_copy(&item)?;
         let mut frame = BTreeMap::new();
         if let FeelVal::Context(entries) = &item {
+            ctx.budget.charge_copy(&item)?;
             for (k, v) in entries {
                 frame.insert(k.clone(), v.clone());
             }
@@ -303,7 +684,7 @@ fn eval_call(callee: &Node, args: &CallArgs, ctx: &mut Ctx) -> Result<FeelVal, F
     // Resolve the callee to a function value, recognising bare builtin names that
     // are not shadowed by a variable.
     let func = match callee {
-        Node::Var(name) if ctx.lookup(name).is_none() && builtins::is_builtin(name) => {
+        Node::Var(name) if !ctx.is_bound(name) && builtins::is_builtin(name) => {
             FeelVal::Function(Func::Builtin(builtins::canonical(name)))
         }
         _ => eval_node(callee, ctx)?,
@@ -325,7 +706,10 @@ fn eval_call(callee: &Node, args: &CallArgs, ctx: &mut Ctx) -> Result<FeelVal, F
                 let pos = params.iter().position(|p| *p == k).ok_or_else(|| {
                     FeelError(format!("unknown parameter '{k}' for function '{name}'"))
                 })?;
-                slots[pos] = eval_node(node, ctx)?;
+                let v = eval_node(node, ctx)?;
+                if let Some(slot) = slots.get_mut(pos) {
+                    *slot = v;
+                }
             }
             slots
         }
@@ -336,7 +720,10 @@ fn eval_call(callee: &Node, args: &CallArgs, ctx: &mut Ctx) -> Result<FeelVal, F
                     .iter()
                     .position(|p| p == k)
                     .ok_or_else(|| FeelError(format!("unknown parameter '{k}'")))?;
-                slots[pos] = eval_node(node, ctx)?;
+                let v = eval_node(node, ctx)?;
+                if let Some(slot) = slots.get_mut(pos) {
+                    *slot = v;
+                }
             }
             slots
         }
@@ -352,46 +739,70 @@ fn eval_call(callee: &Node, args: &CallArgs, ctx: &mut Ctx) -> Result<FeelVal, F
 /// Invokes a function value with already-evaluated positional arguments.
 pub fn apply(func: &Func, args: Vec<FeelVal>, ctx: &mut Ctx) -> Result<FeelVal, FeelError> {
     match func {
-        Func::Builtin(name) => builtins::call(name, args, ctx),
+        Func::Builtin(name) => {
+            let v = builtins::call(name, args, ctx)?;
+            ctx.budget.charge_value(&v)?;
+            Ok(v)
+        }
         Func::Lambda {
             params,
             body,
             closure,
         } => {
+            // Invocation deep-copies the captured frame: charge it (#2301).
+            ctx.budget.charge_frame(closure)?;
+            ctx.budget.charge(param_bytes(params))?;
             let mut body_ctx = Ctx::new(ctx.base);
+            // The budget follows the call so recursion cannot reset it.
+            body_ctx.budget = std::mem::take(&mut ctx.budget);
             body_ctx.push((**closure).clone());
             let mut frame = BTreeMap::new();
             for (i, p) in params.iter().enumerate() {
                 frame.insert(p.clone(), args.get(i).cloned().unwrap_or(FeelVal::Null));
             }
             body_ctx.push(frame);
-            eval_node(body, &mut body_ctx)
+            let result = eval_node(body, &mut body_ctx);
+            ctx.budget = std::mem::take(&mut body_ctx.budget);
+            result
         }
     }
 }
 
 // --- Member access ----------------------------------------------------------
 
-fn member(v: &FeelVal, name: &str) -> FeelVal {
-    match v {
-        FeelVal::Context(entries) => entries.get(name).cloned().unwrap_or(FeelVal::Null),
+/// Member access. It consumes the base so a context entry is *moved* out,
+/// never deep-copied, and charges everything it newly allocates — a projected
+/// list's slots and each secret-reference string — so member access cannot
+/// grow memory past the evaluation budget (#2301).
+fn member(v: FeelVal, name: &str, budget: &mut Budget) -> Result<FeelVal, FeelError> {
+    Ok(match v {
+        FeelVal::Context(mut entries) => entries.remove(name).unwrap_or(FeelVal::Null),
         // #1296: `camunda.secrets.<name>` — the sentinel builtin marker the
         // `camunda` variable's `secrets` member carries — evaluates to its own
         // reference text (never resolved here; see the `Node::Var` arm). This
         // arm fires both for a direct access and for each element of a list
         // projection (`[camunda.secrets].NAME`).
         FeelVal::Function(Func::Builtin("camunda.secrets")) => {
-            FeelVal::Str(format!("camunda.secrets.{name}"))
+            let text = format!("camunda.secrets.{name}");
+            budget.charge(text.len())?;
+            FeelVal::Str(text)
         }
         // Projection: `list.field` maps the access over each element.
-        FeelVal::List(items) => FeelVal::List(items.iter().map(|i| member(i, name)).collect()),
-        FeelVal::Date(d) => date_member(d, name),
-        FeelVal::DateTime(dt) => datetime_member(dt, name),
-        FeelVal::Time(t) => time_member(t, name),
-        FeelVal::YmDur(d) => ym_member(d, name),
-        FeelVal::DtDur(d) => dt_member(d, name),
+        FeelVal::List(items) => {
+            budget.charge(items.len())?;
+            let mut out = Vec::with_capacity(items.len());
+            for i in items {
+                out.push(member(i, name, budget)?);
+            }
+            FeelVal::List(out)
+        }
+        FeelVal::Date(d) => date_member(&d, name),
+        FeelVal::DateTime(dt) => datetime_member(&dt, name),
+        FeelVal::Time(t) => time_member(&t, name),
+        FeelVal::YmDur(d) => ym_member(&d, name),
+        FeelVal::DtDur(d) => dt_member(&d, name),
         _ => FeelVal::Null,
-    }
+    })
 }
 
 fn date_member(d: &Date, name: &str) -> FeelVal {
@@ -448,18 +859,31 @@ fn dt_member(d: &DtDuration, name: &str) -> FeelVal {
 /// a range or a single value against an ill-typed `x` is a suppressed failure
 /// (`null`), as in feel-scala (#1392); a `null` on either side of a single-value
 /// test is a plain `false`.
-fn in_test(x: &FeelVal, rhs: &FeelVal) -> FeelVal {
-    match rhs {
+fn in_test(x: &FeelVal, rhs: &FeelVal, budget: &mut Budget) -> Result<FeelVal, FeelError> {
+    Ok(match rhs {
         FeelVal::Range(r) => range_contains(r, x).map_or(FeelVal::Null, FeelVal::Bool),
-        FeelVal::List(items) => FeelVal::Bool(items.iter().any(|item| match item {
-            FeelVal::Range(r) => range_contains(r, x) == Some(true),
-            other => feel_eq(x, other),
-        })),
-        other if matches!(x, FeelVal::Null) || matches!(other, FeelVal::Null) => {
-            FeelVal::Bool(feel_eq(x, other))
+        FeelVal::List(items) => {
+            let mut found = false;
+            for item in items {
+                let hit = match item {
+                    FeelVal::Range(r) => {
+                        budget.work(1)?;
+                        range_contains(r, x) == Some(true)
+                    }
+                    other => feel_eq(x, other, budget)?,
+                };
+                if hit {
+                    found = true;
+                    break;
+                }
+            }
+            FeelVal::Bool(found)
         }
-        other => eq_op(x, other),
-    }
+        other if matches!(x, FeelVal::Null) || matches!(other, FeelVal::Null) => {
+            FeelVal::Bool(feel_eq(x, other, budget)?)
+        }
+        other => eq_op(x, other, budget)?,
+    })
 }
 
 /// Range membership; `None` when `x` is incomparable with a bound.
@@ -542,8 +966,8 @@ fn eval_binary(op: BinOp, lhs: &Node, rhs: &Node, ctx: &mut Ctx) -> Result<FeelV
             (Some(a), Some(b)) => Some(FeelVal::num(libm::pow(a, b))),
             _ => None,
         },
-        BinOp::Eq => Some(eq_op(&l, &r)),
-        BinOp::Ne => Some(match eq_op(&l, &r) {
+        BinOp::Eq => Some(eq_op(&l, &r, &mut ctx.budget)?),
+        BinOp::Ne => Some(match eq_op(&l, &r, &mut ctx.budget)? {
             FeelVal::Bool(b) => FeelVal::Bool(!b),
             other => other,
         }),
@@ -551,9 +975,15 @@ fn eval_binary(op: BinOp, lhs: &Node, rhs: &Node, ctx: &mut Ctx) -> Result<FeelV
         BinOp::Le => cmp_op(&l, &r, |o| o.is_le()),
         BinOp::Gt => cmp_op(&l, &r, |o| o.is_gt()),
         BinOp::Ge => cmp_op(&l, &r, |o| o.is_ge()),
-        BinOp::And | BinOp::Or => unreachable!("handled above"),
+        // Handled (short-circuiting) above.
+        BinOp::And | BinOp::Or => None,
     };
-    Ok(out.unwrap_or(FeelVal::Null))
+    let out = out.unwrap_or(FeelVal::Null);
+    if op == BinOp::Add {
+        // String concatenation can double a value per step; charge it.
+        ctx.budget.charge_value(&out)?;
+    }
+    Ok(out)
 }
 
 const NANOS_PER_SEC: i128 = 1_000_000_000;
@@ -584,11 +1014,15 @@ fn add(l: &FeelVal, r: &FeelVal) -> Option<FeelVal> {
             Some(FeelVal::DateTime(d.add_dt(*dt)))
         }
         (Time(t), DtDur(dt)) | (DtDur(dt), Time(t)) => {
-            let nanos = t.nano_of_day() + dt.nanos;
+            let nanos = t.nano_of_day().checked_add(dt.nanos)?;
             Some(FeelVal::Time(time_from_nanos(nanos, t)))
         }
-        (YmDur(a), YmDur(b)) => Some(FeelVal::YmDur(YmDuration::new(a.months + b.months))),
-        (DtDur(a), DtDur(b)) => Some(FeelVal::DtDur(DtDuration::from_nanos(a.nanos + b.nanos))),
+        (YmDur(a), YmDur(b)) => Some(FeelVal::YmDur(YmDuration::new(
+            a.months.checked_add(b.months)?,
+        ))),
+        (DtDur(a), DtDur(b)) => Some(FeelVal::DtDur(DtDuration::from_nanos(
+            a.nanos.checked_add(b.nanos)?,
+        ))),
         _ => None,
     }
 }
@@ -598,39 +1032,47 @@ fn sub(l: &FeelVal, r: &FeelVal) -> Option<FeelVal> {
     if let (Some(a), Some(b)) = (l.as_f64(), r.as_f64()) {
         return Some(FeelVal::num(a - b));
     }
+    // Every integer operation below is checked: overflow is `null` (#2301).
     match (l, r) {
         (Date(a), Date(b)) => Some(FeelVal::DtDur(DtDuration::from_seconds(
-            (a.epoch_day() - b.epoch_day()) * 86_400,
+            a.epoch_day()
+                .checked_sub(b.epoch_day())?
+                .checked_mul(86_400)?,
         ))),
         (DateTime(a), DateTime(b)) => Some(FeelVal::DtDur(DtDuration::from_nanos(
-            a.epoch_nanos() - b.epoch_nanos(),
+            a.epoch_nanos().checked_sub(b.epoch_nanos())?,
         ))),
         (Time(a), Time(b)) => Some(FeelVal::DtDur(DtDuration::from_nanos(
-            a.nano_of_day() - b.nano_of_day(),
+            a.nano_of_day().checked_sub(b.nano_of_day())?,
         ))),
-        (Date(d), YmDur(y)) => Some(FeelVal::Date(d.add_months(-y.months))),
+        (Date(d), YmDur(y)) => Some(FeelVal::Date(d.add_months(y.months.checked_neg()?))),
         (Date(d), DtDur(dt)) => {
             let base = super::temporal::DateTime {
                 date: *d,
                 time: super::temporal::Time::new(0, 0, 0, 0),
             };
             Some(FeelVal::Date(
-                base.add_dt(DtDuration::from_nanos(-dt.nanos)).date,
+                base.add_dt(DtDuration::from_nanos(dt.nanos.checked_neg()?))
+                    .date,
             ))
         }
         (DateTime(d), YmDur(y)) => Some(FeelVal::DateTime(super::temporal::DateTime {
-            date: d.date.add_months(-y.months),
+            date: d.date.add_months(y.months.checked_neg()?),
             time: d.time.clone(),
         })),
         (DateTime(d), DtDur(dt)) => Some(FeelVal::DateTime(
-            d.add_dt(DtDuration::from_nanos(-dt.nanos)),
+            d.add_dt(DtDuration::from_nanos(dt.nanos.checked_neg()?)),
         )),
         (Time(t), DtDur(dt)) => Some(FeelVal::Time(time_from_nanos(
-            t.nano_of_day() - dt.nanos,
+            t.nano_of_day().checked_sub(dt.nanos)?,
             t,
         ))),
-        (YmDur(a), YmDur(b)) => Some(FeelVal::YmDur(YmDuration::new(a.months - b.months))),
-        (DtDur(a), DtDur(b)) => Some(FeelVal::DtDur(DtDuration::from_nanos(a.nanos - b.nanos))),
+        (YmDur(a), YmDur(b)) => Some(FeelVal::YmDur(YmDuration::new(
+            a.months.checked_sub(b.months)?,
+        ))),
+        (DtDur(a), DtDur(b)) => Some(FeelVal::DtDur(DtDuration::from_nanos(
+            a.nanos.checked_sub(b.nanos)?,
+        ))),
         _ => None,
     }
 }
@@ -710,22 +1152,81 @@ fn time_from_nanos(nanos: i128, like: &Time) -> Time {
 
 // --- Equality & comparison --------------------------------------------------
 
-pub fn feel_eq(l: &FeelVal, r: &FeelVal) -> bool {
+/// Structural FEEL equality, charging one step per visited value node to the
+/// shared evaluation budget (#2301). A single comparison is bounded by the
+/// operands' size (itself bounded by the element budget); charging it keeps
+/// *repeated* deep comparisons (in a `for`, a membership scan, `=` over nested
+/// values) inside the step budget. There is deliberately no uncharged
+/// variant, so no equality site can bypass the budget.
+pub fn feel_eq(l: &FeelVal, r: &FeelVal, budget: &mut Budget) -> Result<bool, FeelError> {
+    let mut visited: u64 = 0;
+    let eq = eq_counted(l, r, &mut visited);
+    budget.work(usize::try_from(visited).unwrap_or(usize::MAX))?;
+    Ok(eq)
+}
+
+fn eq_counted(l: &FeelVal, r: &FeelVal, visited: &mut u64) -> bool {
     use FeelVal::*;
+    *visited = visited.saturating_add(1);
     match (l, r) {
         (a, b) if a.is_number() && b.is_number() => a.as_f64() == b.as_f64(),
-        (List(a), List(b)) => a.len() == b.len() && a.iter().zip(b).all(|(x, y)| feel_eq(x, y)),
+        (List(a), List(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(x, y)| eq_counted(x, y, visited))
+        }
         (Context(a), Context(b)) => {
             a.len() == b.len()
                 && a.iter()
-                    .all(|(k, v)| b.get(k).map(|w| feel_eq(v, w)).unwrap_or(false))
+                    .all(|(k, v)| b.get(k).map(|w| eq_counted(v, w, visited)).unwrap_or(false))
         }
         (Date(_), Date(_))
         | (Time(_), Time(_))
         | (DateTime(_), DateTime(_))
         | (YmDur(_), YmDur(_))
         | (DtDur(_), DtDur(_)) => compare(l, r) == Some(Ordering::Equal),
+        // Functions compare by identity, never by a deep walk of the lambda's
+        // AST and captured closure, which the step budget would not see (#2301).
+        (Function(a), Function(b)) => func_identity_eq(a, b),
+        // Range bounds are arbitrary values: walk them through the charged
+        // equality, never the derived `==` (#2301).
+        (Range(a), Range(b)) => {
+            a.start_inclusive == b.start_inclusive
+                && a.end_inclusive == b.end_inclusive
+                && opt_eq_counted(&a.start, &b.start, visited)
+                && opt_eq_counted(&a.end, &b.end, visited)
+        }
+        // Only scalars reach the derived `==` here: every compound variant
+        // (List, Context, Range, Function) has an arm above.
         _ => l == r,
+    }
+}
+
+fn opt_eq_counted(a: &Option<FeelVal>, b: &Option<FeelVal>, visited: &mut u64) -> bool {
+    match (a, b) {
+        (Some(x), Some(y)) => eq_counted(x, y, visited),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+/// Identity equality for function values: the same builtin, or the same
+/// lambda instance (shared body and closure). O(1) apart from the parameter
+/// names, so it needs no budget charge.
+fn func_identity_eq(a: &Func, b: &Func) -> bool {
+    match (a, b) {
+        (Func::Builtin(x), Func::Builtin(y)) => x == y,
+        (
+            Func::Lambda {
+                params: pa,
+                body: ba,
+                closure: ca,
+            },
+            Func::Lambda {
+                params: pb,
+                body: bb,
+                closure: cb,
+            },
+        ) => Rc::ptr_eq(ba, bb) && Rc::ptr_eq(ca, cb) && pa == pb,
+        _ => false,
     }
 }
 
@@ -753,13 +1254,13 @@ fn cmp_op(l: &FeelVal, r: &FeelVal, f: impl Fn(Ordering) -> bool) -> Option<Feel
 /// values of different types are a suppressed failure (`null`), as in
 /// feel-scala (#1394). Nested list / context items keep [`feel_eq`]'s
 /// structural `false` on a mismatch, which feel-scala also does.
-fn eq_op(l: &FeelVal, r: &FeelVal) -> FeelVal {
+fn eq_op(l: &FeelVal, r: &FeelVal, budget: &mut Budget) -> Result<FeelVal, FeelError> {
     let either_null = matches!(l, FeelVal::Null) || matches!(r, FeelVal::Null);
-    if either_null || l.type_name() == r.type_name() {
-        FeelVal::Bool(feel_eq(l, r))
+    Ok(if either_null || l.type_name() == r.type_name() {
+        FeelVal::Bool(feel_eq(l, r, budget)?)
     } else {
         FeelVal::Null
-    }
+    })
 }
 
 fn ternary_and(l: &FeelVal, r: &FeelVal) -> FeelVal {
