@@ -21904,16 +21904,9 @@ impl ServerImpl {
     ) -> Result<(models::DeploymentResult, Arc<Vec<Event>>), (&'static str, String)> {
         check_replication_event_sizes(&processes, &decisions, &forms, &generic_resources)
             .map_err(|detail| ("Deployment too large", detail))?;
-        let requested_ids: Vec<String> = processes.iter().map(|p| p.id.clone()).collect();
-        let requested_drg_ids: Vec<String> = decisions.iter().map(|d| d.id.clone()).collect();
-        let requested_form_ids: Vec<String> = forms.iter().map(|f| f.id.clone()).collect();
-        let requested_resource_ids: Vec<String> = generic_resources
-            .iter()
-            .map(|r| r.resource_id.clone())
-            .collect();
-        // The closure returns, besides the emitted events and commit, the
-        // resolved (key, version) for every *requested* process id read back from
-        // post-apply state. An idempotent redeploy emits no event but must still
+        // The owner returns, besides the emitted events and commit, the
+        // resolved (key, version) for every *requested* resource, read from the
+        // state the deployment's own apply produced (#2244). An idempotent redeploy emits no event but must still
         // be reported with its existing version, so the response is built from
         // this resolution rather than from the events alone.
         type Resolved = Vec<(String, u64, i32)>;
@@ -21955,87 +21948,6 @@ impl ServerImpl {
                 ));
             };
             let owner = self.clone();
-            // Read back, from the post-apply deployment-partition state, the
-            // resolved (key, version) of every REQUESTED resource. Shared by
-            // the local apply and the Raft path (#2224), so both report the
-            // same resolution.
-            #[allow(clippy::type_complexity)]
-            let resolve =
-                move |engine: &Journal| -> (
-                    Resolved,
-                    ResolvedDrgs,
-                    ResolvedDecisions,
-                    ResolvedForms,
-                    ResolvedResources,
-                ) {
-                    let resolved: Resolved = requested_ids
-                        .iter()
-                        .filter_map(|id| {
-                            engine
-                                .state()
-                                .processes
-                                .get(id)
-                                .map(|d| (id.clone(), d.key, d.version))
-                        })
-                        .collect();
-                    let resolved_drgs: ResolvedDrgs = requested_drg_ids
-                        .iter()
-                        .filter_map(|id| {
-                            engine
-                                .state()
-                                .decision_requirements
-                                .get(id)
-                                .map(|d| (id.clone(), d.drg.name.clone(), d.key, d.version))
-                        })
-                        .collect();
-                    let resolved_decisions: ResolvedDecisions = requested_drg_ids
-                        .iter()
-                        .filter_map(|id| engine.state().decision_requirements.get(id))
-                        .flat_map(|drg| {
-                            drg.drg
-                                .decisions
-                                .iter()
-                                .filter_map(|d| {
-                                    engine.state().decisions.get(&d.id).map(|dep| {
-                                        (
-                                            dep.decision_id.clone(),
-                                            dep.decision_name.clone(),
-                                            dep.key,
-                                            dep.version,
-                                            drg.drg.id.clone(),
-                                            drg.key,
-                                        )
-                                    })
-                                })
-                                .collect::<Vec<_>>()
-                        })
-                        .collect();
-                    let resolved_forms: ResolvedForms =
-                        requested_form_ids
-                            .iter()
-                            .filter_map(|id| {
-                                engine.state().forms.get(id).map(|f| {
-                                    (id.clone(), f.key, f.version, f.resource_name.clone())
-                                })
-                            })
-                            .collect();
-                    let resolved_resources: ResolvedResources =
-                        requested_resource_ids
-                            .iter()
-                            .filter_map(|id| {
-                                engine.state().resources.get(id).map(|r| {
-                                    (id.clone(), r.key, r.version, r.resource_name.clone())
-                                })
-                            })
-                            .collect();
-                    (
-                        resolved,
-                        resolved_drgs,
-                        resolved_decisions,
-                        resolved_forms,
-                        resolved_resources,
-                    )
-                };
             // One mixed deployment = ONE command = ONE deployment key shared
             // by every co-deployed resource, so `bindingType: deployment`
             // forms / linked resources resolve (#1193). Never split it into
@@ -22053,6 +21965,12 @@ impl ServerImpl {
                 forms,
                 resources: generic_resources,
             });
+            // The requested ids, resolved against the state the deployment's
+            // OWN apply produced (#2244) — never a later read that a
+            // concurrent redeploy could interleave with.
+            let requested =
+                nano_server_raft::deploy_resolution::DeploymentRequestIds::of_command(&command)
+                    .unwrap_or_default();
             let task = tokio::spawn(async move {
                 // Released when this owner finishes (#1932).
                 let _owner_permit = owner_permit;
@@ -22092,14 +22010,19 @@ impl ServerImpl {
                             ),
                         ));
                     }
-                    let (events, _commit) = owner
-                        .propose_partition_command(0, command, false)
+                    // The resolution rides the proposal's result: it was
+                    // computed in the same engine turn as the apply (#2244).
+                    let (events, resolution) = owner
+                        .propose_deployment(command)
                         .await
                         .map_err(|(status, detail)| (deploy_error_title(status), detail))?;
-                    let Some(handle) = owner.engine_handle_for(0) else {
-                        return Err((DEPLOY_PARTITION_UNAVAILABLE, raft_group_missing(0).1));
+                    let Some(resolution) = resolution else {
+                        return Err((
+                            DEPLOY_PARTITION_UNAVAILABLE,
+                            "the deployment's apply returned no resource resolution".to_string(),
+                        ));
                     };
-                    (events, handle.with(move |journal| resolve(journal)).await)
+                    (events, resolution)
                 } else {
                     let (events, commit, resolution) = owner
                         .engine
@@ -22107,7 +22030,12 @@ impl ServerImpl {
                         .with(move |engine: &mut Journal| {
                             let (events, commit) =
                                 engine.apply_command(command).map_err(|e| e.to_string())?;
-                            Ok::<_, String>((events, commit, resolve(engine)))
+                            let resolution =
+                                nano_server_raft::deploy_resolution::resolve_deployment(
+                                    engine.state(),
+                                    &requested,
+                                );
+                            Ok::<_, String>((events, commit, resolution))
                         })
                         .await
                         .map_err(|detail| (DEPLOY_INVALID, detail))?;
@@ -22138,13 +22066,13 @@ impl ServerImpl {
                     // (camunda#67491 re-sync) — `None`.
                     owner.broadcast_deployment(&events, None).await;
                 }
-                let (
-                    resolved,
-                    resolved_drgs,
-                    resolved_decisions,
-                    resolved_forms,
-                    resolved_resources,
-                ) = resolution;
+                let nano_server_raft::deploy_resolution::DeploymentResolution {
+                    processes: resolved,
+                    drgs: resolved_drgs,
+                    decisions: resolved_decisions,
+                    forms: resolved_forms,
+                    resources: resolved_resources,
+                } = resolution;
                 Ok((
                     events,
                     Commit::ready(),
@@ -28174,6 +28102,47 @@ impl ServerImpl {
         record_stream_outcome: bool,
         operation_reference: Option<i64>,
     ) -> Result<(Arc<Vec<Event>>, Commit), (u16, String)> {
+        self.propose_partition_outcome(key, command, record_stream_outcome, operation_reference)
+            .await
+            .map(|(events, _)| (events, Commit::ready()))
+    }
+
+    /// Proposes a deployment through partition 0's log (#2224), returning its
+    /// events AND the requested resources' metadata resolved in the SAME
+    /// engine turn as the apply (#2244) — so a concurrent redeploy (e.g. on a
+    /// new leader after a failover) can never interleave between the apply and
+    /// the read-back and mix metadata across deployments.
+    async fn propose_deployment(
+        &self,
+        command: Command,
+    ) -> Result<
+        (
+            Arc<Vec<Event>>,
+            Option<nano_server_raft::deploy_resolution::DeploymentResolution>,
+        ),
+        (u16, String),
+    > {
+        self.propose_partition_outcome(0, command, false, None)
+            .await
+    }
+
+    /// The shared Raft propose funnel behind
+    /// [`propose_partition_command_ref`](Self::propose_partition_command_ref)
+    /// and [`propose_deployment`](Self::propose_deployment): the committed
+    /// events plus any apply-time deployment resolution.
+    async fn propose_partition_outcome(
+        &self,
+        key: Key,
+        command: Command,
+        record_stream_outcome: bool,
+        operation_reference: Option<i64>,
+    ) -> Result<
+        (
+            Arc<Vec<Event>>,
+            Option<nano_server_raft::deploy_resolution::DeploymentResolution>,
+        ),
+        (u16, String),
+    > {
         let p = partition_of(key);
         // Bounded completion write-pause (ADR 0019): while this node is handing
         // `p` back to its returning owner, pause job-mutation writes so the raft
@@ -28222,7 +28191,7 @@ impl ServerImpl {
         self.spawn_routing_if_needed(&response.events, operation_reference);
         self.observe_job_sojourn(&response.events, now_millis());
         self.record_adhoc_events(&response.events);
-        Ok((Arc::new(response.events), Commit::ready()))
+        Ok((Arc::new(response.events), response.deployment))
     }
 
     async fn job_worker_metadata(&self, job_key: Key) -> Option<(String, Option<String>)> {
@@ -65059,6 +65028,7 @@ mod subscription_placement_tests {
         let item = crate::raft::ReplicatedItem {
             events: vec![opening, other.clone()],
             error: None,
+            deployment: None,
         };
         let stripped = ServerImpl::strip_routable(Ok(item)).expect("ok preserved");
         assert_eq!(stripped.events, vec![other]);
