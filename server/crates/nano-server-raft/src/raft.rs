@@ -103,7 +103,7 @@ openraft::declare_raft_types!(
 /// body (`{"UpdateJobRetries":{…,"operation_reference":N}}`); deserialization
 /// promotes that legacy nested value to this envelope field (outer wins) so a
 /// retained historical entry re-applied after upgrade keeps its reference.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(try_from = "ReplicatedCommandWire")]
 pub struct ReplicatedCommand {
     pub command: Command,
@@ -157,6 +157,98 @@ pub struct ReplicatedCommand {
         skip_serializing_if = "is_legacy_entry_version"
     )]
     pub entry_version: u32,
+    /// The activation-budget semantics this entry is applied under (#2370),
+    /// stamped by the proposing leader and applied as written on every
+    /// replica: the upgrade boundary of the shared call-tree budget.
+    ///
+    /// The stamp is carried by the command's KEY on the wire, not by an
+    /// additive field: a [`BUDGET_SEMANTICS_PER_INSTANCE`] entry carries its
+    /// command under `command` (byte-identical to every pre-#2370 entry), a
+    /// [`BUDGET_SEMANTICS_CALL_TREE`] entry under [`CALL_TREE_COMMAND_KEY`].
+    /// A previous-release decoder ignores unknown fields but REQUIRES
+    /// `command`, so it rejects a call-tree entry (fail closed) instead of
+    /// silently applying it with per-instance budgets. Old and new members can
+    /// therefore never apply the same entry under different semantics. No
+    /// capability gate or latch.
+    pub budget_semantics: u32,
+}
+
+/// Wire key of the command in a [`BUDGET_SEMANTICS_CALL_TREE`] entry (#2370).
+/// Deliberately NOT `command`: decoders that predate the call-tree budget
+/// require `command` and so fail closed on these entries.
+pub const CALL_TREE_COMMAND_KEY: &str = "call_tree_command";
+
+/// Borrowed serialization shape of a [`ReplicatedCommand`]: field order and
+/// skip rules match the historical derived encoding, so a per-instance entry
+/// is byte-identical to a pre-#2370 one.
+#[derive(Serialize)]
+struct ReplicatedCommandWireOut<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<&'a Command>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_tree_command: Option<&'a Command>,
+    now: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_reference: Option<i64>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    terminal_deadlines: &'a std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    remote_buffered_delivery: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    event_gateway_runtime: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    message_correlation_ack_v2: bool,
+    #[serde(skip_serializing_if = "is_legacy_entry_version")]
+    entry_version: u32,
+}
+
+impl Serialize for ReplicatedCommand {
+    /// Fails (rather than writing a guessed shape) on a budget stamp this
+    /// build does not know.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        let (command, call_tree_command) = match budget_scope_for(self.budget_semantics) {
+            Some(nanobpmn_engine_core::BudgetScope::Instance) => (Some(&self.command), None),
+            Some(nanobpmn_engine_core::BudgetScope::CallTree) => (None, Some(&self.command)),
+            None => {
+                return Err(S::Error::custom(format!(
+                    "unsupported budget semantics {}",
+                    self.budget_semantics
+                )));
+            }
+        };
+        ReplicatedCommandWireOut {
+            command,
+            call_tree_command,
+            now: self.now,
+            operation_reference: self.operation_reference,
+            terminal_deadlines: &self.terminal_deadlines,
+            remote_buffered_delivery: self.remote_buffered_delivery,
+            event_gateway_runtime: self.event_gateway_runtime,
+            message_correlation_ack_v2: self.message_correlation_ack_v2,
+            entry_version: self.entry_version,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// Budget semantics of a pre-#2370 entry: one activation budget per process
+/// instance per drain.
+pub const BUDGET_SEMANTICS_PER_INSTANCE: u32 = 1;
+/// #2370: one activation budget per call tree per drain.
+pub const BUDGET_SEMANTICS_CALL_TREE: u32 = 2;
+/// The budget semantics this build's leader stamps into every entry.
+pub const BUDGET_SEMANTICS_CURRENT: u32 = BUDGET_SEMANTICS_CALL_TREE;
+
+/// The engine budget scope a stamped `budget_semantics` selects (#2370), or
+/// `None` for a value this build does not know. The single mapping used both
+/// to validate a decoded entry and to apply it, so the two cannot drift.
+pub fn budget_scope_for(budget_semantics: u32) -> Option<nanobpmn_engine_core::BudgetScope> {
+    match budget_semantics {
+        BUDGET_SEMANTICS_PER_INSTANCE => Some(nanobpmn_engine_core::BudgetScope::Instance),
+        BUDGET_SEMANTICS_CALL_TREE => Some(nanobpmn_engine_core::BudgetScope::CallTree),
+        _ => None,
+    }
 }
 
 /// The legacy replicated entry format.
@@ -182,6 +274,9 @@ pub fn entry_version_for(command: &Command) -> u32 {
         ENTRY_VERSION_LEGACY
     }
 }
+
+/// Extra serialized size of `"call_tree_command"` over `"command"` (#2370).
+const CALL_TREE_COMMAND_KEY_EXTRA_BYTES: u64 = 10;
 
 /// Serialized size of `,"entry_version":2` (#2284).
 const ENTRY_VERSION_FIELD_BYTES: u64 = 18;
@@ -232,7 +327,12 @@ impl ReplicatedCommand {
         } else {
             ENTRY_VERSION_FIELD_BYTES
         };
-        self.command.approx_bytes() + stamps + remote + gateway + ack_v2 + version
+        let budget = if self.budget_semantics == BUDGET_SEMANTICS_PER_INSTANCE {
+            0
+        } else {
+            CALL_TREE_COMMAND_KEY_EXTRA_BYTES
+        };
+        self.command.approx_bytes() + stamps + remote + gateway + ack_v2 + version + budget
     }
 
     /// Drops the envelope deadline stamps (#1856 review): emitted only while
@@ -298,7 +398,12 @@ impl ReplicatedCommand {
 /// `operation_reference` out of the command body (see the type docs).
 #[derive(Deserialize)]
 struct ReplicatedCommandWire {
-    command: LegacyCommand,
+    /// A per-instance-budget entry's command (#2370).
+    #[serde(default)]
+    command: Option<LegacyCommand>,
+    /// A call-tree-budget entry's command (#2370, [`CALL_TREE_COMMAND_KEY`]).
+    #[serde(default)]
+    call_tree_command: Option<LegacyCommand>,
     now: u64,
     #[serde(default)]
     operation_reference: Option<i64>,
@@ -350,7 +455,23 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
     /// Fails closed on an entry format this build does not know, or one whose
     /// version disagrees with its command (#2284).
     fn try_from(wire: ReplicatedCommandWire) -> Result<Self, String> {
-        let command = wire.command.command;
+        // #2370: the command's key IS the budget stamp; exactly one is legal.
+        let (legacy_command, budget_semantics) = match (wire.command, wire.call_tree_command) {
+            (Some(c), None) => (c, BUDGET_SEMANTICS_PER_INSTANCE),
+            (None, Some(c)) => (c, BUDGET_SEMANTICS_CALL_TREE),
+            (None, None) => {
+                return Err(format!(
+                    "replicated entry carries neither `command` nor `{CALL_TREE_COMMAND_KEY}`"
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "replicated entry carries both `command` and `{CALL_TREE_COMMAND_KEY}`"
+                ));
+            }
+        };
+        let nested_reference = legacy_command.nested_reference;
+        let command = legacy_command.command;
         let expected = entry_version_for(&command);
         if wire.entry_version != expected {
             return Err(format!(
@@ -363,12 +484,13 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
         Ok(Self {
             command,
             now: wire.now,
-            operation_reference: wire.operation_reference.or(wire.command.nested_reference),
+            operation_reference: wire.operation_reference.or(nested_reference),
             terminal_deadlines: wire.terminal_deadlines,
             remote_buffered_delivery: wire.remote_buffered_delivery,
             event_gateway_runtime: wire.event_gateway_runtime,
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
             entry_version: wire.entry_version,
+            budget_semantics,
         })
     }
 }
@@ -385,6 +507,7 @@ impl ReplicatedCommand {
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
             message_correlation_ack_v2: false,
+            budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
 }
@@ -2847,8 +2970,22 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 message_correlation_ack_v2,
                                 // Validated against the command at decode.
                                 entry_version: _,
+                                budget_semantics,
                             } in batch.items
                             {
+                                // #2370: the budget semantics the leader
+                                // stamped, applied as written. Validated at
+                                // decode; an unknown stamp that got here
+                                // anyway fails the entry closed rather than
+                                // run under guessed semantics.
+                                let Some(scope) = budget_scope_for(budget_semantics) else {
+                                    journal.abort_raft_entry();
+                                    return Err(std::io::Error::other(format!(
+                                        "unsupported budget semantics \
+                                         {budget_semantics} in committed batch"
+                                    )));
+                                };
+                                journal.set_budget_scope(scope);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -4344,6 +4481,7 @@ impl Batcher {
                 // Decided by the batcher at proposal time (#2004).
                 event_gateway_runtime: false,
                 message_correlation_ack_v2: false,
+                budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
         })
@@ -6428,6 +6566,113 @@ mod tests {
         }
     }
 
+    /// #2370: every entry this build proposes carries its command under the
+    /// call-tree key; an entry under `command` (every pre-#2370 leader's wire
+    /// shape) decodes as per-instance semantics and re-encodes byte-identically;
+    /// an entry with neither or both keys fails closed.
+    #[test]
+    fn budget_semantics_is_stamped_and_validated_on_decode() {
+        let current = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        assert_eq!(current.budget_semantics, BUDGET_SEMANTICS_CALL_TREE);
+        let json = serde_json::to_string(&current).unwrap();
+        assert!(json.starts_with(r#"{"call_tree_command":"#), "{json}");
+        assert!(!json.contains(r#""command":"#), "{json}");
+        let decoded: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.budget_semantics, BUDGET_SEMANTICS_CALL_TREE);
+        assert!(current.approx_bytes() >= json.len() as u64);
+
+        let legacy_line = r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1}"#;
+        let legacy: ReplicatedCommand = serde_json::from_str(legacy_line).unwrap();
+        assert_eq!(legacy.budget_semantics, BUDGET_SEMANTICS_PER_INSTANCE);
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), legacy_line);
+        let mut stamped = legacy.clone();
+        stamped.budget_semantics = BUDGET_SEMANTICS_CALL_TREE;
+        assert!(stamped.approx_bytes() > legacy.approx_bytes());
+        assert!(stamped.approx_bytes() >= serde_json::to_string(&stamped).unwrap().len() as u64);
+        assert_eq!(
+            budget_scope_for(legacy.budget_semantics),
+            Some(nanobpmn_engine_core::BudgetScope::Instance)
+        );
+        assert_eq!(
+            budget_scope_for(BUDGET_SEMANTICS_CURRENT),
+            Some(nanobpmn_engine_core::BudgetScope::CallTree)
+        );
+        for bad in [
+            r#"{"now":1}"#,
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"call_tree_command":{"ResolveIncident":{"incident_key":7}},"now":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(bad).is_err(),
+                "must fail closed: {bad}"
+            );
+        }
+        let mut unknown = legacy;
+        unknown.budget_semantics = BUDGET_SEMANTICS_CURRENT + 1;
+        assert!(
+            serde_json::to_string(&unknown).is_err(),
+            "never encodes a guessed shape"
+        );
+    }
+
+    /// The previous release's (v0.15.0) replicated-entry decoder, verbatim
+    /// from `git show v0.15.0:server/crates/nano-server-raft/src/raft.rs`
+    /// (#2370 cross-release test). It ignores unknown fields and requires
+    /// `command`, which is exactly what the call-tree stamp relies on.
+    mod previous_release {
+        use super::LegacyCommand;
+
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "verbatim previous-release wire shape")]
+        pub(super) struct ReplicatedCommandWire {
+            pub(super) command: LegacyCommand,
+            pub(super) now: u64,
+            #[serde(default)]
+            pub(super) operation_reference: Option<i64>,
+            #[serde(default)]
+            pub(super) terminal_deadlines:
+                std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
+            #[serde(default)]
+            pub(super) remote_buffered_delivery: bool,
+            #[serde(default)]
+            pub(super) event_gateway_runtime: bool,
+            #[serde(default)]
+            pub(super) message_correlation_ack_v2: bool,
+        }
+
+        #[derive(serde::Deserialize)]
+        pub(super) struct ReplicatedBatch {
+            pub(super) items: Vec<ReplicatedCommandWire>,
+        }
+    }
+
+    /// #2370 HEAD -> previous release: every entry a HEAD leader writes is
+    /// REJECTED by the previous release's decoder (fail closed), so an old
+    /// follower can never apply a call-tree entry with per-instance budgets.
+    /// Before the stamp moved into the command key this test was red: the old
+    /// decoder silently dropped an additive `budget_semantics` field.
+    #[test]
+    fn previous_release_decoder_rejects_every_head_entry() {
+        for command in [
+            Command::create_instance("chain-parent"),
+            Command::cancel_instance(42),
+            deploy_command(),
+        ] {
+            let batch = ReplicatedBatch::new(vec![ReplicatedCommand::new(command, 1)]);
+            let bytes = serde_json::to_vec(&batch).unwrap();
+            assert!(
+                serde_json::from_slice::<previous_release::ReplicatedBatch>(&bytes).is_err(),
+                "previous release must fail closed on {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        // Previous release -> HEAD still works: a per-instance entry decodes on both.
+        let mut legacy = ReplicatedCommand::new(Command::cancel_instance(42), 1);
+        legacy.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
+        let bytes = serde_json::to_vec(&ReplicatedBatch::new(vec![legacy])).unwrap();
+        assert!(serde_json::from_slice::<previous_release::ReplicatedBatch>(&bytes).is_ok());
+        assert!(serde_json::from_slice::<ReplicatedBatch>(&bytes).is_ok());
+    }
+
     /// #1856 review: the batcher's size estimate counts the envelope deadline
     /// map, and each entry's estimate is an upper bound on its real
     /// serialized size, so a stamped batch cannot overshoot
@@ -6435,7 +6680,10 @@ mod tests {
     #[test]
     fn replicated_command_size_estimate_counts_terminal_deadlines() {
         let plain = ReplicatedCommand::new(Command::cancel_instance(42), 10);
-        assert_eq!(plain.approx_bytes(), plain.command.approx_bytes());
+        assert_eq!(
+            plain.approx_bytes(),
+            plain.command.approx_bytes() + CALL_TREE_COMMAND_KEY_EXTRA_BYTES
+        );
         let mut stamped = plain.clone();
         for k in 0..1_000u64 {
             stamped
@@ -9842,6 +10090,247 @@ mod tests {
         };
         let mut sm = sm.clone();
         RaftStateMachine::apply(&mut sm, vec![entry]).await
+    }
+
+    /// `parent` calls `child`, which runs a chain of `len` pass-through
+    /// gateways: each instance fits a small budget the call tree exceeds.
+    fn budget_call_chain(len: usize) -> Vec<Command> {
+        let mut child = nanobpmn_engine_core::ProcessBuilder::new("chain-child").start_event("cs");
+        let mut prev = "cs".to_string();
+        for i in 0..len {
+            let id = format!("t{i}");
+            child = child.exclusive_gateway(&id).connect(&prev, &id);
+            prev = id;
+        }
+        let child = child.end_event("ce").connect(&prev, "ce").build().unwrap();
+        let parent = nanobpmn_engine_core::ProcessBuilder::new("chain-parent")
+            .start_event("ps")
+            .call_activity("call", "chain-child")
+            .end_event("pe")
+            .connect("ps", "call")
+            .connect("call", "pe")
+            .build()
+            .unwrap();
+        vec![
+            Command::DeployProcess(child),
+            Command::DeployProcess(parent),
+        ]
+    }
+
+    /// #2370 upgrade boundary, RF3 mixed membership (two HEAD members, one
+    /// previous-release member) replaying the same log of wire bytes: a
+    /// previous-release leader's per-instance entry, then a HEAD leader's
+    /// call-tree entry. Every member decodes each entry's bytes with its OWN
+    /// release's decoder. Where a member can apply an entry, it records events
+    /// and keys identical to every other member's; where it cannot (the
+    /// previous-release member on a call-tree entry), it fails closed and
+    /// applies nothing, never different events. The previous-release member's
+    /// apply is modelled by HEAD's apply path under the per-instance scope,
+    /// which is what the stamp selects; its decoder is the verbatim v0.15.0
+    /// wire shape. The two entries really differ in behaviour (per-instance
+    /// completes, call-tree parks), so the stamp alone decides the semantics.
+    #[tokio::test]
+    async fn budget_semantics_stamp_yields_identical_events_on_every_replica() {
+        const BUDGET: u32 = 12;
+        let mut legacy = ReplicatedCommand::new(Command::create_instance("chain-parent"), 3);
+        legacy.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
+        let mut deploys: Vec<ReplicatedCommand> = budget_call_chain(8)
+            .into_iter()
+            .map(|c| ReplicatedCommand::new(c, 1))
+            .collect();
+        for d in &mut deploys {
+            d.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
+        }
+        let log: Vec<Vec<u8>> = [
+            deploys,
+            vec![legacy],
+            vec![ReplicatedCommand::new(
+                Command::create_instance("chain-parent"),
+                4,
+            )],
+        ]
+        .into_iter()
+        .map(|items| serde_json::to_vec(&ReplicatedBatch::new(items)).unwrap())
+        .collect();
+
+        let mut replicas: Vec<Vec<Option<Vec<Vec<Event>>>>> = Vec::new();
+        for previous in [false, false, true] {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            engine
+                .with(|j| j.set_activation_budget_for_test(BUDGET))
+                .await;
+            let sm: Arc<PartitionStateMachine> =
+                Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
+            let mut out = Vec::new();
+            for (index, bytes) in log.iter().enumerate() {
+                if previous
+                    && serde_json::from_slice::<previous_release::ReplicatedBatch>(bytes).is_err()
+                {
+                    out.push(None);
+                    continue;
+                }
+                let batch: ReplicatedBatch = serde_json::from_slice(bytes).expect("HEAD decodes");
+                let applied = apply_entry(&sm, index as u64 + 1, batch.items)
+                    .await
+                    .expect("apply");
+                out.push(Some(
+                    applied
+                        .into_iter()
+                        .flat_map(|r| r.items.into_iter().map(|i| i.events))
+                        .collect(),
+                ));
+            }
+            replicas.push(out);
+        }
+        let (head, prev) = (&replicas[0], &replicas[2]);
+        assert_eq!(replicas[0], replicas[1], "HEAD members agree");
+        assert_eq!(
+            prev[..2],
+            head[..2],
+            "previous release agrees on its entries"
+        );
+        assert!(
+            prev[2].is_none(),
+            "previous release fails closed on the call-tree entry"
+        );
+        let incident = |events: &Option<Vec<Vec<Event>>>| {
+            events
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|e| matches!(e, Event::IncidentRaised { .. }))
+        };
+        assert!(
+            !incident(&head[1]),
+            "the legacy entry applies per-instance budgets"
+        );
+        assert!(
+            incident(&head[2]),
+            "the stamped entry shares the call-tree budget"
+        );
+    }
+
+    /// #2370 cross-release replica test (previous release <-> HEAD, RF3,
+    /// mixed membership). The previous-release member's events are NOT
+    /// modelled by HEAD code: they are the checked-in output of the previous
+    /// release's own engine (`fixtures/budget_cross_release.json`, generated by
+    /// `scripts/budget-cross-release/gen.sh` from the last pre-#2370 build —
+    /// v0.15.0 predates the activation budget altogether). The same command
+    /// log is replayed through every member:
+    ///
+    /// - entries a previous-release leader proposed (per-instance stamp, the
+    ///   legacy `command` key): the two HEAD members apply them through the
+    ///   real Raft apply path and must produce events — and therefore keys —
+    ///   identical to the previous release's;
+    /// - an entry a HEAD leader proposed (call-tree stamp): both HEAD members
+    ///   agree, and the previous-release member's own decoder refuses it
+    ///   (upgrade boundary, fail closed), so it never applies different events.
+    #[tokio::test]
+    async fn budget_semantics_cross_release_events_and_keys_match_previous_release() {
+        const BUDGET: u32 = 12;
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/budget_cross_release.json"))
+                .expect("fixture");
+        let previous_entries = fixture["entries"].as_array().expect("entries");
+        assert_eq!(previous_entries.len(), 3);
+
+        // The log: the previous release's commands as its leader wrote them,
+        // then the same create under a HEAD leader's call-tree stamp.
+        let mut log: Vec<Vec<u8>> = Vec::new();
+        let mut previous_events: Vec<Option<serde_json::Value>> = Vec::new();
+        for entry in previous_entries {
+            let command: Command =
+                serde_json::from_value(entry["command"].clone()).expect("previous command");
+            let mut item = ReplicatedCommand::new(command, entry["now"].as_u64().expect("now"));
+            item.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
+            log.push(serde_json::to_vec(&ReplicatedBatch::new(vec![item])).unwrap());
+            previous_events.push(Some(entry["events"].clone()));
+        }
+        let head_command: Command =
+            serde_json::from_value(previous_entries[2]["command"].clone()).expect("create command");
+        log.push(
+            serde_json::to_vec(&ReplicatedBatch::new(vec![ReplicatedCommand::new(
+                head_command,
+                4,
+            )]))
+            .unwrap(),
+        );
+        // The previous-release member decodes with its own (verbatim) decoder.
+        for (index, bytes) in log.iter().enumerate() {
+            let decodes =
+                serde_json::from_slice::<previous_release::ReplicatedBatch>(bytes).is_ok();
+            assert_eq!(
+                decodes,
+                index < 3,
+                "previous-release decode of entry {index}"
+            );
+        }
+        previous_events.push(None);
+
+        let mut head_members: Vec<Vec<serde_json::Value>> = Vec::new();
+        for _ in 0..2 {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            engine
+                .with(|j| j.set_activation_budget_for_test(BUDGET))
+                .await;
+            let sm: Arc<PartitionStateMachine> =
+                Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
+            let mut out = Vec::new();
+            for (index, bytes) in log.iter().enumerate() {
+                let batch: ReplicatedBatch = serde_json::from_slice(bytes).expect("HEAD decodes");
+                let applied = apply_entry(&sm, index as u64 + 1, batch.items)
+                    .await
+                    .expect("apply");
+                let events: Vec<&Event> = applied
+                    .iter()
+                    .flat_map(|r| r.items.iter().flat_map(|i| i.events.iter()))
+                    .collect();
+                out.push(serde_json::to_value(events).unwrap());
+            }
+            head_members.push(out);
+        }
+        assert_eq!(head_members[0], head_members[1], "HEAD members agree");
+        for (index, previous) in previous_events.iter().enumerate() {
+            match previous {
+                Some(previous) => assert_eq!(
+                    &head_members[0][index], previous,
+                    "entry {index}: HEAD must produce the previous release's events and keys"
+                ),
+                None => {
+                    let incident = |events: &serde_json::Value| {
+                        events
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|e| e.get("IncidentRaised").is_some())
+                    };
+                    assert!(
+                        !incident(&head_members[0][2]) && incident(&head_members[0][index]),
+                        "the stamp alone selects the semantics: the legacy create completes, \
+                         the call-tree create parks"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #2370: an entry carrying a budget stamp this build does not know (one
+    /// built in memory, bypassing the decode check) fails closed at apply and
+    /// journals nothing, instead of running under guessed semantics.
+    #[tokio::test]
+    async fn unknown_budget_semantics_fails_the_entry_closed() {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let sm: Arc<PartitionStateMachine> =
+            Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
+        let mut item = ReplicatedCommand::new(deploy_command(), 1);
+        item.budget_semantics = BUDGET_SEMANTICS_CURRENT + 1;
+        assert!(apply_entry(&sm, 1, vec![item]).await.is_err());
+        assert!(
+            engine
+                .with(|j| j.engine().state().processes.is_empty())
+                .await,
+            "the failed entry journals nothing"
+        );
     }
 
     /// Boots a single-partition state machine over a fresh engine backed by a

@@ -3534,6 +3534,13 @@ impl Journal {
         }
     }
 
+    /// Test-only: shrinks the engine's per-drain activation budget so a
+    /// replicated test can exhaust it with a small model (#2370).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_activation_budget_for_test(&mut self, budget: u32) {
+        self.engine.set_activation_budget_for_test(budget);
+    }
+
     /// Test hook: whether cold-spill is configured (a cold store is wired). Used
     /// to assert that lazily-created Raft replica engines inherit the same spill
     /// tiers as owned engines, so a follower can reclaim hot RAM.
@@ -5060,6 +5067,16 @@ impl Journal {
         self.engine.set_event_gateway_runtime(enabled);
     }
 
+    /// Sets, for the NEXT applied command, the activation-budget semantics
+    /// stamped into its replicated entry (#2370; see
+    /// [`Engine::set_budget_scope`]). Not a capability: every replica applies
+    /// the stamp as written, so members built before and after #2370 record
+    /// identical events for the same entry. Reset to the current semantics at
+    /// the entry boundary, so no local command inherits a legacy stamp.
+    pub fn set_budget_scope(&mut self, scope: nanobpmn_engine_core::BudgetScope) {
+        self.engine.set_budget_scope(scope);
+    }
+
     /// Sets, for the NEXT applied command, the replicated
     /// `message-correlation-ack-v2` envelope bit (#2037; see
     /// [`Engine::set_message_correlation_ack_v2`]). Refused outside a Raft
@@ -5084,6 +5101,8 @@ impl Journal {
             self.engine.set_remote_buffered_delivery(false);
             self.engine.set_message_correlation_ack_v2(false);
             self.engine.set_event_gateway_runtime(false);
+            self.engine
+                .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
         }
     }
 

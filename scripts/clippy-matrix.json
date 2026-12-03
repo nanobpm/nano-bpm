@@ -48,9 +48,10 @@
       "scope": "all-targets",
       "features": [
         "serde",
-        "ffi"
+        "ffi",
+        "test-hooks"
       ],
-      "why": "serde is REQUIRED (the golden_serde_drift guard #1069 only exists under it); ffi lints src/ffi.rs, which no other crate selects."
+      "why": "test-hooks lints the test-only engine knobs (#2370). serde is REQUIRED (the golden_serde_drift guard #1069 only exists under it); ffi lints src/ffi.rs, which no other crate selects."
     },
     {
       "id": "engine-wasm-wasm32",

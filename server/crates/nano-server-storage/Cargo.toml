@@ -63,7 +63,7 @@ heapprof = ["tikv-jemallocator/profiling", "tikv-jemalloc-sys/profiling"]
 # gateway bin's dev-dependencies so its inline tests — which link this crate
 # as a non-test library — keep the access they had when everything was one
 # crate. Production builds never enable it.
-test-hooks = []
+test-hooks = ["nanobpmn-engine-core/test-hooks"]
 
 [lints.rust]
 # Project policy: warnings are banned. `cargo build`/`check` fail on any rustc
