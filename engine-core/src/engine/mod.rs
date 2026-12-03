@@ -358,6 +358,10 @@ pub struct Engine {
     /// every activation body and reset by each `run_with`. Transient, never
     /// persisted: derived from the step sequence, so replicas agree.
     activations_this_run: BTreeMap<Key, u32>,
+    /// Per-drain cache mapping each instance to the top-level ancestor of its
+    /// call tree (#2370), whose counter in `activations_this_run` it shares.
+    /// Transient like the counts; reset by each `run_with`.
+    budget_roots: BTreeMap<Key, Key>,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.

@@ -187,6 +187,7 @@ impl Engine {
         let mut env = self.feel_env;
         // Each drain starts a fresh activation budget (#2301).
         self.activations_this_run.clear();
+        self.budget_roots.clear();
         let result = crate::feel::with_env(&mut env, || self.plan_command_inner(command));
         self.feel_env = env;
         result

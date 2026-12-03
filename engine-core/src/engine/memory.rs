@@ -149,6 +149,7 @@ impl Engine {
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),
+            budget_roots: BTreeMap::new(),
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             buffer_candidates: std::collections::BTreeMap::new(),

@@ -473,3 +473,63 @@ fn a_resumed_multi_instance_child_is_charged_to_the_budget() {
         "the resumed child must re-park on a budget incident"
     );
 }
+
+/// #2370: a process forking into two calls to itself gives every child its own
+/// instance key. Charged per instance, each child stays well within budget, so
+/// one command grows the call tree exponentially (the depth cap of 1000 does
+/// not bound fan-out). The budget is shared by the whole call tree: the drain
+/// parks once the tree has run `budget` activations in total.
+#[test]
+fn branching_recursive_call_graph_shares_one_budget() {
+    let xml = format!(
+        r#"<bpmn:definitions {NS} xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"><bpmn:process id="fork" isExecutable="true">
+          <bpmn:startEvent id="s" />
+          <bpmn:parallelGateway id="split" />
+          <bpmn:callActivity id="a"><bpmn:extensionElements><zeebe:calledElement processId="fork" /></bpmn:extensionElements></bpmn:callActivity>
+          <bpmn:callActivity id="b"><bpmn:extensionElements><zeebe:calledElement processId="fork" /></bpmn:extensionElements></bpmn:callActivity>
+          <bpmn:parallelGateway id="join" />
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="split" />
+          <bpmn:sequenceFlow id="f2" sourceRef="split" targetRef="a" />
+          <bpmn:sequenceFlow id="f3" sourceRef="split" targetRef="b" />
+          <bpmn:sequenceFlow id="f4" sourceRef="a" targetRef="join" />
+          <bpmn:sequenceFlow id="f5" sourceRef="b" targetRef="join" />
+          <bpmn:sequenceFlow id="f6" sourceRef="join" targetRef="e" />
+        </bpmn:process></bpmn:definitions>"#
+    );
+    const BUDGET: u32 = 200;
+    let mut engine = Engine::new();
+    engine.set_activation_budget_for_test(BUDGET);
+    engine
+        .apply_command(Command::DeployProcess(
+            crate::bpmn::parse_bpmn(&xml).unwrap().remove(0),
+        ))
+        .unwrap();
+    let events = engine
+        .apply_command(Command::create_instance_with("fork", vars(&[])))
+        .unwrap();
+    let activations = events
+        .iter()
+        .filter(|e| matches!(e, Event::ElementActivated { .. }))
+        .count();
+    assert!(
+        activations <= BUDGET as usize + 1,
+        "the call tree ran {activations} activations past a budget of {BUDGET}"
+    );
+    let incidents = engine.active_incidents();
+    assert!(!incidents.is_empty(), "the fan-out must exhaust the budget");
+    assert!(incidents
+        .iter()
+        .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded));
+    // Each resolution re-runs one parked activation under a fresh budget,
+    // which again bounds the whole subtree it grows.
+    let key = incidents[0].key;
+    let events = engine
+        .apply_command(Command::resolve_incident(key))
+        .unwrap();
+    let activations = events
+        .iter()
+        .filter(|e| matches!(e, Event::ElementActivated { .. }))
+        .count();
+    assert!(activations <= BUDGET as usize + 1, "{activations}");
+}
