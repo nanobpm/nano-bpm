@@ -223,6 +223,9 @@ export function binaryViolations(text) {
       const sumAt = first(SUMS_WRITER), attAt = first(/uses:\s*actions\/attest-build-provenance@/), pubAt = first(PUBLISH_STEP);
       if (sumAt >= 0 && attAt >= 0 && pubAt >= 0 && !(sumAt < attAt && attAt < pubAt))
         why.push(`${name}: SHA256SUMS must be written, then attested, before any asset is published`);
+      // The manifest writer always runs and its failure stops the job, or a stale manifest could be attested.
+      if (sumAt >= 0 && STEP_KEY(/(?:if|continue-on-error)/).test(steps[sumAt]))
+        why.push(`${name}: the SHA256SUMS writer must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
       // The signing step always runs and its failure stops the job.
       if (attAt >= 0 && STEP_KEY(/(?:if|continue-on-error)/).test(steps[attAt]))
         why.push(`${name}: the attestation step must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
@@ -236,6 +239,17 @@ export function binaryViolations(text) {
       if (!grants(perms, 'id-token') || !grants(perms, 'attestations'))
         why.push(`${name}: attestation needs \`id-token: write\` and \`attestations: write\` on this job`);
     }
+    // Jobs that feed a publisher (a build leg downloading sources) must also fail on a digest
+    // mismatch, or a tampered input is built into a binary that is then validly attested.
+    if (!publishesBinaryAssets(job) && publishesBinaryAssets(text))
+      for (const t of jobSteps(job)) {
+        const m = DOWNLOAD.exec(t);
+        if (!m) continue;
+        if (!DOWNLOAD_FAILS_ON_MISMATCH.test(m[1]))
+          why.push(`${name}: downloads artifacts with an actions/download-artifact ref that does not fail on a digest mismatch (pin v8.0.2+)`);
+        const dm = stepWithValue(t, 'digest-mismatch');
+        if (dm !== undefined && dm.toLowerCase() !== 'error') why.push(`${name}: download-artifact must keep \`digest-mismatch: error\``);
+      }
     // Release write access belongs to the publishing job: a build leg must not hold it,
     // whether inherited from the workflow or granted in its own block.
     if (!publishesBinaryAssets(job) && publishesBinaryAssets(text) && grants(perms, 'contents'))
@@ -820,4 +834,19 @@ test('publish-release-assets: a complete PUBLIC release is a no-op', () => {
   });
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(r.files, ['SHA256SUMS', 'a.bin', 'b.bin']);
+});
+
+test('binaryViolations: a conditional or non-blocking SHA256SUMS writer is flagged', () => {
+  const sums = '      - run: (cd dist && sha256sum -- * > SHA256SUMS)\n';
+  for (const extra of ["        if: ${{ env.SUMS == 'yes' }}\n", '        continue-on-error: true\n']) {
+    const bad = GOOD.replace(sums, sums + extra);
+    assert.match(binaryViolations(bad).join('\n'), /SHA256SUMS writer must not be conditional/, extra);
+  }
+});
+
+test('binaryViolations: a build job feeding the publisher must download with digest-mismatch: error', () => {
+  const build = (ref, extra = '') => GOOD.replace('jobs:\n', `jobs:\n  build:\n    steps:\n      - uses: actions/download-artifact@${ref}\n        with:\n          name: prebuilt-sources\n${extra}`);
+  assert.deepEqual(binaryViolations(build('v8', '          digest-mismatch: error\n')), []);
+  assert.match(binaryViolations(build('v7')).join('\n'), /build: downloads artifacts .* does not fail on a digest mismatch/);
+  assert.match(binaryViolations(build('v8', '          digest-mismatch: warn\n')).join('\n'), /build: download-artifact must keep `digest-mismatch: error`/);
 });

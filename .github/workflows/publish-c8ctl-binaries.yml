@@ -278,11 +278,14 @@ jobs:
       # Restore generated/, generated-console/, server/src/stub_impls.rs,
       # server/src/response_contract_schema.json and console/dist into the
       # workspace (all git-ignored, so no conflict with the checkout).
+      # v8 fails on an artifact digest mismatch (v7 only warned), so tampered
+      # sources never reach a binary that is later attested (#2288).
       - name: Download prebuilt sources
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: prebuilt-sources
           path: .
+          digest-mismatch: error
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master

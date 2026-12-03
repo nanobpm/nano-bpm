@@ -38,6 +38,9 @@
 # s3://sitapati-storage/processos/<tag>/ AND refresh the rolling
 # s3://sitapati-storage/processos/latest/ pointer; manual runs publish nothing
 # (#1830). The S3 steps are skipped (not failed) when the variable is unset.
+# The latest/ objects are uploaded and cached separately, so they can be out of
+# sync mid-release: verified downloads should read latest/version.json once and
+# use its `tag` to fetch both SHA256SUMS and the binary from processos/<tag>/.
 #
 # Integrity (#2288): every release carries a SHA256SUMS asset (also mirrored to
 # S3) and a Sigstore-signed build-provenance attestation for each binary
