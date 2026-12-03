@@ -17,6 +17,7 @@ import {
   environHasMarker,
   parseArgs,
   parseMeminfo,
+  runDiagnostic,
   sample,
 } from './ci-resource-watchdog.mjs';
 
@@ -250,4 +251,15 @@ test('the server Test step runs nextest under the watchdog', () => {
   const step = job.slice(job.indexOf('- name: Test'), job.indexOf('\n  console:'));
   assert.match(step, /node \.\.\/scripts\/ci-resource-watchdog\.mjs[^\n]*-- cargo nextest run/);
   assert.match(ci, /node --test scripts\/ci-resource-watchdog\.test\.mjs/);
+});
+
+test('a stalled diagnostic is bounded and cannot block cleanup', () => {
+  const t0 = Date.now();
+  const out = runDiagnostic('sleep', ['30'], 200);
+  assert.ok(Date.now() - t0 < 5000, 'diagnostic must be killed at its timeout');
+  assert.match(out, /timed out after 200 ms/);
+});
+
+test('a missing diagnostic binary is reported, not thrown', () => {
+  assert.match(runDiagnostic('definitely-not-a-binary-2425', []), /\[definitely-not-a-binary-2425 /);
 });

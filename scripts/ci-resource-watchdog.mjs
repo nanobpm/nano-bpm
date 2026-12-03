@@ -144,11 +144,24 @@ export function formatSample(s) {
   );
 }
 
+/** Upper bound for each diagnostic subprocess, so a stalled `df` (hung NFS
+ * mount) or `ps` can never delay killing the offending command (#2425). */
+export const DIAGNOSTIC_TIMEOUT_MS = 5000;
+
+/** Runs one diagnostic command, bounded by `timeoutMs` and SIGKILLed when it
+ * overruns. Never throws: a timeout or spawn failure is reported inline. */
+export function runDiagnostic(cmd, args, timeoutMs = DIAGNOSTIC_TIMEOUT_MS) {
+  const r = spawnSync(cmd, args, { encoding: 'utf8', timeout: timeoutMs, killSignal: 'SIGKILL' });
+  let out = (r.stdout || '') + (r.stderr || '');
+  if (r.error) {
+    const why = r.error.code === 'ETIMEDOUT' ? `timed out after ${timeoutMs} ms` : r.error.message;
+    out += `[${cmd} ${why}]\n`;
+  }
+  return out;
+}
+
 function dump() {
-  const run = (cmd, args) => {
-    const r = spawnSync(cmd, args, { encoding: 'utf8' });
-    return (r.stdout || '') + (r.stderr || '');
-  };
+  const run = (cmd, args) => runDiagnostic(cmd, args);
   const ps = run('ps', ['-eo', 'pid,ppid,pgid,etimes,rss,nlwp,pcpu,args', '--sort=-rss']);
   return [
     '--- top processes by RSS ---',
