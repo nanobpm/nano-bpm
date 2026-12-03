@@ -320,9 +320,11 @@ fn multi_instance_children_are_charged_to_the_budget() {
     while !engine.is_completed(inst) {
         let incidents = engine.active_incidents();
         assert!(!incidents.is_empty(), "parked without an incident");
-        assert!(incidents
-            .iter()
-            .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded));
+        assert!(
+            incidents
+                .iter()
+                .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded)
+        );
         let keys: Vec<_> = incidents.iter().map(|i| i.key).collect();
         for k in keys {
             engine.apply_command(Command::resolve_incident(k)).unwrap();
@@ -396,9 +398,11 @@ fn budget_resolution_applies_mi_call_activity_inputs_once() {
         if incidents.is_empty() {
             break;
         }
-        assert!(incidents
-            .iter()
-            .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded));
+        assert!(
+            incidents
+                .iter()
+                .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded)
+        );
         saw_budget = true;
         let keys: Vec<_> = incidents.iter().map(|i| i.key).collect();
         for k in keys {
@@ -518,9 +522,11 @@ fn branching_recursive_call_graph_shares_one_budget() {
     );
     let incidents = engine.active_incidents();
     assert!(!incidents.is_empty(), "the fan-out must exhaust the budget");
-    assert!(incidents
-        .iter()
-        .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded));
+    assert!(
+        incidents
+            .iter()
+            .all(|i| i.kind == state::IncidentKind::StepBudgetExceeded)
+    );
     // Each resolution re-runs one parked activation under a fresh budget,
     // which again bounds the whole subtree it grows.
     let key = incidents[0].key;
@@ -556,16 +562,16 @@ fn call_chain(len: usize) -> (ProcessDefinition, ProcessDefinition) {
     (parent, child)
 }
 
-/// #2370 upgrade boundary: the budget semantics a command runs under are the
-/// ones stamped into its replicated entry, never the replica's build default.
-/// A log written partly by a pre-#2370 leader (stamped `Instance`) and partly
-/// by a #2370 leader (stamped `CallTree`) is applied by three replicas whose
-/// own defaults differ (a pre-#2370 member applies everything per instance);
-/// each applies every entry under its stamp, so all three record identical
-/// events and keys. The two stamps really produce different events for the
-/// same command, so the stamp is load-bearing.
+/// #2370: the budget semantics a command runs under are the scope set for
+/// it (the stamp of its replicated entry), never a stale engine default: the
+/// starting default is overwritten before every command, and the two scopes
+/// really produce different events for the same command. This is an
+/// engine-level property only, NOT a cross-release test: all engines here are
+/// HEAD code. The cross-release (previous release <-> HEAD) RF3 test is
+/// `budget_semantics_stamp_yields_identical_events_on_every_replica` in
+/// `nano-server-raft`, with the previous release's real decoder.
 #[test]
-fn every_replica_applies_the_stamped_budget_scope() {
+fn the_scope_set_per_command_overrides_the_engine_default() {
     const BUDGET: u32 = 12;
     let (parent, child) = call_chain(8);
     let log: Vec<(BudgetScope, Command)> = vec![
@@ -591,11 +597,9 @@ fn every_replica_applies_the_stamped_budget_scope() {
         }
         out
     };
-    let previous_release = replica(BudgetScope::Instance);
+    let instance_default = replica(BudgetScope::Instance);
     let head_a = replica(BudgetScope::CallTree);
-    let head_b = replica(BudgetScope::CallTree);
-    assert_eq!(previous_release, head_a);
-    assert_eq!(head_a, head_b);
+    assert_eq!(instance_default, head_a);
 
     let incident = |events: &Vec<Event>| {
         events
