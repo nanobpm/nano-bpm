@@ -188,7 +188,40 @@ pub(crate) fn parse_with_captures(
     // and emits no end tag, so it never increments this.
     let mut extension_depth: u32 = 0;
 
+    // Depth of an ignored, non-executable subtree (documentation, diagram
+    // interchange). Nothing inside it is captured, so the walker and the deploy
+    // depth validator (`mod.rs`) agree on what is executable (#2377). As there,
+    // documentation nested in an open expression stays part of its text.
+    let mut ignored_depth: usize = 0;
+
     for token in &tokens {
+        match token {
+            Token::Start {
+                name, self_closing, ..
+            } => {
+                let expr_open = condition_text.is_some()
+                    || event_condition_text.is_some()
+                    || duration_text.is_some()
+                    || cycle_text.is_some()
+                    || date_text.is_some()
+                    || completion_condition_text.is_some()
+                    || flow_ref_text.is_some();
+                if ignored_depth > 0
+                    || (!expr_open && matches!(local_name(name), "documentation" | "BPMNDiagram"))
+                {
+                    if !*self_closing {
+                        ignored_depth += 1;
+                    }
+                    continue;
+                }
+            }
+            Token::End { .. } if ignored_depth > 0 => {
+                ignored_depth -= 1;
+                continue;
+            }
+            Token::Text(_) if ignored_depth > 0 => continue,
+            _ => {}
+        }
         // An end tag closes an element: balance the open-element stack pushed on
         // each non-self-closing start tag (see `flow_node_stack`). Done here so
         // the per-tag `Token::End` arm below stays a plain match on the tag name.

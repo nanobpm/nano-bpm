@@ -7504,3 +7504,42 @@ fn over_deep_content_in_documentation_and_diagram_still_deploys() {
     assert_ne!(xml, ORDER_BPMN);
     assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
 }
+
+/// The walker and the deploy depth validator must agree on ignored subtrees
+/// (#2377): a `zeebe:taskDefinition` inside a service task's documentation is
+/// neither captured as the job type nor depth-checked.
+#[test]
+fn documentation_inside_service_task_is_not_captured_by_the_walker() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    for doc_type in ["from-docs".to_string(), deep] {
+        let xml = ORDER_BPMN.replace(
+            r#"<bpmn:serviceTask id="charge">"#,
+            &format!(
+                r#"<bpmn:serviceTask id="charge"><bpmn:documentation><zeebe:taskDefinition type="{doc_type}" /></bpmn:documentation>"#
+            ),
+        );
+        assert_ne!(xml, ORDER_BPMN);
+        let defs = parse_bpmn(&xml).unwrap();
+        match &defs[0].element("charge").unwrap().kind {
+            ElementKind::ServiceTask { job_type, .. } => assert_eq!(job_type, "payment"),
+            other => panic!("unexpected kind {other:?}"),
+        }
+        // Documentation placed AFTER the real definition must not override it.
+        let xml = ORDER_BPMN.replace(
+            r#"<zeebe:taskDefinition type="payment" />"#,
+            &format!(
+                r#"<zeebe:taskDefinition type="payment" /><bpmn:documentation><zeebe:taskDefinition type="{doc_type}" /></bpmn:documentation>"#
+            ),
+        );
+        assert_ne!(xml, ORDER_BPMN);
+        let defs = parse_bpmn(&xml).unwrap();
+        match &defs[0].element("charge").unwrap().kind {
+            ElementKind::ServiceTask { job_type, .. } => assert_eq!(job_type, "payment"),
+            other => panic!("unexpected kind {other:?}"),
+        }
+    }
+}
