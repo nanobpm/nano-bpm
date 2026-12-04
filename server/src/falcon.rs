@@ -1858,7 +1858,30 @@ async fn handle_client_frame(
             process_definition_keys,
             suspended,
             terminating,
+            ended,
         } => {
+            if ended {
+                // A gateway collecting a `deleteHistory` batch (#2281): this
+                // node's ended instances, live and archived, after its own
+                // projection barrier — or a non-200, never a partial list.
+                let frame = match server
+                    .local_definition_history_keys(&process_definition_keys)
+                    .await
+                {
+                    Ok(keys) => ServerFrame::CommandResult {
+                        corr,
+                        status: 200,
+                        body: Some(Value::from(keys)),
+                    },
+                    Err((status, message)) => ServerFrame::CommandResult {
+                        corr,
+                        status,
+                        body: Some(Value::String(message)),
+                    },
+                };
+                conn.send(frame);
+                return;
+            }
             // A gateway collecting a definition suspend/resume batch (#2205)
             // or a resource deletion's live check (#1954): answer from this
             // node's own read model only, never fan out again.
