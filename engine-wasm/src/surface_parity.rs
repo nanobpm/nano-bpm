@@ -235,9 +235,17 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
             reason: "process-instance suspend is a server/REST seam (POST /process-instances/{key}/suspension); \
                  the in-browser test engine exposes no suspend driver",
         },
+        Command::DeleteResource { .. } => Surface::NotSurfaced {
+            reason: "resource deletion is a server/REST seam (POST /resources/{resourceKey}/deletion, #1954); \
+                 the in-browser test engine exposes no resource deletion driver",
+        },
         Command::SetProcessDefinitionSuspension { .. } => Surface::NotSurfaced {
             reason: "process-definition suspend/resume is a server/REST seam (POST /process-definitions/suspension|resumption, #2177); \
                  the in-browser test engine exposes no definition suspension driver",
+        },
+        Command::InstallDeployment { .. } => Surface::NotSurfaced {
+            reason: "a cross-partition deployment install through a partition's Raft log (#2284) is a \
+                 clustered-server seam; the single-partition in-browser test engine deploys directly",
         },
         Command::ResumeInstance { .. } => Surface::NotSurfaced {
             reason: "process-instance resume is a server/REST seam (POST /process-instances/{key}/resumption); \

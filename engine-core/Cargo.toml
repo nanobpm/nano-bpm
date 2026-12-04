@@ -47,6 +47,9 @@ serde = ["dep:serde", "dep:serde_json"]
 # Exposes the coarse C-ABI surface in `ffi.rs` (paired with the `cdylib`
 # crate-type below) so a non-Rust host can embed the engine via FFI/wasm.
 ffi = []
+# Exposes test-only engine knobs (e.g. a small activation budget, #2370) to
+# downstream crates' tests. Never enabled by a production build.
+test-hooks = []
 
 [lib]
 name = "nanobpmn_engine_core"

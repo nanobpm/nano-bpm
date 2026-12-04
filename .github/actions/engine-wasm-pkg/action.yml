@@ -10,6 +10,14 @@ description: >-
   .github/actions/wasm-pack-cache, #1461). Requires Node on PATH (the
   free-guard injection step of `make console-wasm` runs a .mjs script).
 inputs:
+  cache-scope:
+    description: >-
+      Cache policy (#2286). 'ci' (default) restores and saves the shared CI
+      caches. Any other value (release and publish workflows pass 'release')
+      disables every cache restore, so the job starts cold: actions/cache
+      extracts with `tar -P`, so a poisoned entry could overwrite files outside
+      its path (including any verifier), and no post-restore check is safe.
+    default: 'ci'
   rust-cache:
     description: >-
       Cache engine-wasm/target with Swatinem/rust-cache. Set 'false' in a job
@@ -18,11 +26,12 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: dtolnay/rust-toolchain@1.99.0
+    - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
       with:
+        toolchain: 1.99.0
         targets: wasm32-unknown-unknown
-    - if: inputs.rust-cache == 'true'
-      uses: Swatinem/rust-cache@v2
+    - if: inputs.cache-scope == 'ci' && inputs.rust-cache == 'true'
+      uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       with:
         workspaces: engine-wasm
         key: engine-wasm-pkg
@@ -34,12 +43,17 @@ runs:
       # No apt (#1546) — installed by the shared build-tools action.
       uses: ./.github/actions/build-tools
       with:
+        cache-scope: ${{ inputs.cache-scope }}
         llvm: 'true'
         mold: 'true'
     - name: Generate the REST models the read-model variant needs (#1883)
       uses: ./.github/actions/rest-codegen
+      with:
+        cache-scope: ${{ inputs.cache-scope }}
     - name: Install wasm-pack + restore its cached tool downloads (#1461)
       uses: ./.github/actions/wasm-pack-cache
+      with:
+        cache-scope: ${{ inputs.cache-scope }}
     - name: Build engine-wasm/pkg (make console-wasm)
       shell: bash
       run: make console-wasm

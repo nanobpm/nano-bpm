@@ -23,6 +23,7 @@
 //     in.
 
 import {
+  canonicalJson,
   emptyObservation,
   MAX_JOBS_TO_ACTIVATE,
   variablesFromSearchItems,
@@ -122,6 +123,26 @@ export function isAwaitCompletionTimeout(err) {
     err.status === 504 &&
     err.body?.title === "DEADLINE_EXCEEDED"
   );
+}
+
+// Canonical form of a variable value for the readiness witness: the JSON
+// key-order-insensitive serialisation (the single `canonicalJson` of
+// observation.mjs), so the harness's written value and the query API's JSON
+// `value` string compare equal regardless of formatting or object key order.
+function canonicalValue(v) {
+  return canonicalJson(v ?? null);
+}
+
+// Record the variables (name -> latest written value) the harness writes into
+// a message-start run, the readiness witness `#observeByQuery` waits for
+// (#2366). Last write wins, so a later overwrite of an already-visible name
+// (e.g. the start's `order: 1`, then a job's `order: 2`) is only accepted once
+// its FINAL value is exported. No-op for handles observed through
+// awaitCompletion (they carry no witness map).
+function recordWrittenNames(handle, variables) {
+  const expected = handle?.expectedVariables;
+  if (expected == null) return;
+  for (const [n, v] of Object.entries(variables ?? {})) expected.set(n, canonicalValue(v));
 }
 
 export class CamundaBackend {
@@ -352,7 +373,15 @@ export class CamundaBackend {
       byMessage: true,
       abort: new AbortController(),
       instanceKeys: new Set(),
+      // Readiness witness for `#observeByQuery` (#2366): every variable name
+      // the harness itself wrote into this run — the start publication's
+      // variables (always set in the message-started root's scope) plus
+      // job-completion / setVariables payloads (recorded as they are sent;
+      // without output mappings they propagate to the root scope). The root's
+      // variables are not fully exported until all of them are visible.
+      expectedVariables: new Map(),
     };
+    recordWrittenNames(handle, start.variables);
     // Until `observe` confirms the end state, the instance may be live:
     // `reset()` cancels every key it learned (#1246 review).
     this.#inflight.add(handle);
@@ -365,6 +394,28 @@ export class CamundaBackend {
     if (start.messageId != null) body.messageId = start.messageId;
     await this.#json("POST", "/messages/publication", body, "publish start message");
     return handle;
+  }
+
+  // Every root-scope variable of process instance `key`, across all pages.
+  async #searchRootVariables(key) {
+    const items = [];
+    let after;
+    for (;;) {
+      const page = { limit: 1000 };
+      if (after !== undefined) page.after = after;
+      const res = await this.#json(
+        "POST",
+        "/variables/search",
+        { filter: { processInstanceKey: key, scopeKey: key }, page },
+        "search variables",
+      );
+      const got = res?.items ?? [];
+      items.push(...got);
+      const next = res?.page?.endCursor;
+      if (got.length === 0 || next == null || next === after) break;
+      after = next;
+    }
+    return items;
   }
 
   // The end state of a message-start instance (#1971), read from the query
@@ -438,22 +489,51 @@ export class CamundaBackend {
       );
     }
     obs.completed = true;
-    const items = [];
-    let after;
+    // The query side exports the instance state and its variable rows
+    // independently (#2366): a COMPLETED root can be visible while its
+    // variables are not yet (read as `{}`), or only partly. Accept a read only
+    // when (a) every variable the harness wrote into the run (start
+    // publication, job completions, setVariables — `expectedVariables`) is
+    // visible with its LAST written value, so repeated empty, partial or
+    // stale (pre-overwrite) reads can never be accepted while a known write
+    // is missing, AND (b) it is identical (names and
+    // values) to the previous read, which additionally covers rows the
+    // process itself derives (output mappings, script results) that the
+    // harness cannot name. The wait has its own bounded deadline (not the
+    // state poll's); a timeout fails loudly rather than reporting a partial
+    // read.
+    const varDeadline = Date.now() + QUERY_SETTLE_TIMEOUT_MS;
+    let items;
+    let prevSig = null;
     for (;;) {
-      const page = { limit: 1000 };
-      if (after !== undefined) page.after = after;
-      const res = await this.#json(
-        "POST",
-        "/variables/search",
-        { filter: { processInstanceKey: key, scopeKey: key }, page },
-        "search variables",
+      items = await this.#searchRootVariables(key);
+      const seen = new Map();
+      for (const i of items) {
+        let v;
+        try {
+          v = canonicalValue(JSON.parse(i.value));
+        } catch {
+          v = undefined;
+        }
+        seen.set(i.name, v);
+      }
+      const missing = [];
+      for (const [n, v] of handle.expectedVariables ?? []) {
+        if (seen.get(n) !== v) missing.push(n);
+      }
+      const sig = JSON.stringify(
+        items.map((i) => [i.name, seen.get(i.name) ?? i.value]).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0)),
       );
-      const got = res?.items ?? [];
-      items.push(...got);
-      const next = res?.page?.endCursor;
-      if (got.length === 0 || next == null || next === after) break;
-      after = next;
+      if (missing.length === 0 && sig === prevSig) break;
+      prevSig = sig;
+      if (Date.now() >= varDeadline) {
+        throw new Error(
+          `message-start instance ${key}: COMPLETED but its variables did not settle ` +
+            `(missing or stale written variables ${JSON.stringify(missing)}) within ` +
+            `${QUERY_SETTLE_TIMEOUT_MS} ms — refusing to report an unverifiable run`,
+        );
+      }
+      await new Promise((r) => setTimeout(r, QUERY_SETTLE_POLL_MS));
     }
     for (const item of items) {
       if (item.isTruncated) {
@@ -493,6 +573,7 @@ export class CamundaBackend {
       { timeoutMs: DEFAULT_LONG_POLL_MS + REQUEST_TIMEOUT_MARGIN_MS },
     );
     const jobs = activated.jobs ?? [];
+    if (jobs.length > 0) recordWrittenNames(handle, variables);
     if (jobs.length === 0) {
       throw new Error(
         `no '${jobType}' job became activatable within ${DEFAULT_LONG_POLL_MS}ms — ` +
@@ -521,6 +602,7 @@ export class CamundaBackend {
   async completeOneJob(handle, jobType, variables) {
     const job = await this.#activateOne(jobType);
     if (job.processInstanceKey != null) handle.instanceKeys.add(String(job.processInstanceKey));
+    recordWrittenNames(handle, variables);
     await this.#json(
       "POST",
       `/jobs/${job.jobKey ?? job.key}/completion`,
@@ -544,6 +626,7 @@ export class CamundaBackend {
           "start variables or after the first job activation",
       );
     }
+    recordWrittenNames(handle, variables);
     await this.#json(
       "PUT",
       `/element-instances/${key}/variables`,

@@ -24,6 +24,12 @@
 #   so the settle-growth check measures true idle drift, not pipeline lag.
 # ============================================================================
 set -u
+# Non-loopback nodes require a bearer token (issue #2299): NANO_API_TOKEN is the
+# shared token deploy.sh forwards to every node. The SDK's command stream cannot
+# carry it, so the loadgens drive the nodes over REST (TRANSPORT=rest).
+: "${NANO_API_TOKEN:?set NANO_API_TOKEN: the nodes listen beyond loopback and require a bearer token}"
+export NANO_API_TOKEN
+AUTH=(-H "Authorization: Bearer $NANO_API_TOKEN")
 SSHK="-i /home/joshua.wulf/.ssh/google_compute_engine -o StrictHostKeyChecking=no -o ConnectTimeout=8"
 IPS="10.128.0.19 10.128.0.20 10.128.0.18"; LEAD=10.128.0.19
 WIPE=${WIPE:-1}; PAYLOAD=${PAYLOAD:-0}
@@ -60,7 +66,7 @@ sampler(){ local prev=0 prevt=0 t ts crate dt phase
 launch_lg(){ local label=$1 W=$2 PC=$3 RATE=$4 MI=$5 DUR=$6 i=0; rm -f $HOME/$label-*.out
   for ip in $IPS; do
     BASE_URL=http://$ip:8080 PDK=$PDK WORKERS=$W PROD_CONNS=$PC MAXPAR=$REC_MAXPAR RATE=$RATE \
-      WARMUP_S=0 DURATION_S=$DUR DRAIN_S=0 MAX_INFLIGHT=$MI TRANSPORT=stream VAR_BYTES=$PAYLOAD \
+      WARMUP_S=0 DURATION_S=$DUR DRAIN_S=0 MAX_INFLIGHT=$MI TRANSPORT=rest VAR_BYTES=$PAYLOAD \
       $LG > $HOME/$label-$i.out 2>&1 & i=$((i+1)); done; }
 kill_lg(){ for p in $(pgrep -f "$LG"); do kill $p 2>/dev/null; done; sleep 2; }
 # peak/avg comp_rate from sampler rows of a given phase
@@ -70,7 +76,7 @@ phase_avg(){ awk -v ph="$1" '$2==ph{split($3,a,"=");if(n>0){s+=a[2];c++};n++} EN
 : > "$LOG"
 say "=== backlog-recovery START payload=$PAYLOAD inject=${INJECT_S}s settle=${SETTLE_S}s recover<=${RECOVER_S}s normal=${NORMAL_S}s wipe=$WIPE ==="
 if [ "$WIPE" = 1 ]; then say "wiping+restarting cluster (clean journal)"; bash $HOME/restart-verify.sh default >>"$LOG" 2>&1; sleep 5; fi
-PDK=$(curl -s --max-time 10 -F resources=@$HOME/test-job-process.bpmn http://$LEAD:8080/v2/deployments | grep -o '"processDefinitionKey":"[0-9]*"' | grep -o '[0-9]*' | head -1)
+PDK=$(curl -s --max-time 10 "${AUTH[@]}" -F resources=@$HOME/test-job-process.bpmn http://$LEAD:8080/v2/deployments | grep -o '"processDefinitionKey":"[0-9]*"' | grep -o '[0-9]*' | head -1)
 [ -z "$PDK" ] && { say "DEPLOY FAILED"; exit 1; }; say "deployed PDK=$PDK"
 echo INJECT > "$PHASE_F"; sampler & SAMP_PID=$!; sleep 2
 

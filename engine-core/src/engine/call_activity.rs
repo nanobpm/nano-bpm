@@ -891,4 +891,10 @@ impl Engine {
 /// Maximum depth of the call-activity parent-child chain before a spawning call
 /// activity parks on an incident instead of recursing further. Guards against
 /// self / mutually-recursive callees that never terminate.
+///
+/// Zeebe parity (#2301): Zeebe bounds the same chain with
+/// `EngineConfiguration.DEFAULT_MAX_PROCESS_DEPTH = 1000` and raises a
+/// `CALLED_ELEMENT_ERROR` incident on the call activity, as here. Each spawn
+/// is a queued step (no Rust recursion), so the full depth is safe within one
+/// command.
 pub(super) const MAX_CALL_ACTIVITY_DEPTH: usize = 1000;

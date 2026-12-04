@@ -93,6 +93,27 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
         "auto",
         "Per-connection falcon submission-credit window (create intake metering).",
     ),
+    (
+        "NANOBPMN_FALCON_MAX_CONNECTIONS",
+        "Admission & SLA",
+        "Falcon connection cap",
+        "4096",
+        "Global cap on open public /falcon connections; further upgrades get 503.",
+    ),
+    (
+        "NANOBPMN_FALCON_MAX_SUBSCRIPTIONS",
+        "Admission & SLA",
+        "Falcon subscriptions per connection",
+        "256",
+        "Per-connection cap on distinct job-type subscriptions.",
+    ),
+    (
+        "NANOBPMN_FALCON_MAX_AWAITS",
+        "Admission & SLA",
+        "Falcon in-flight awaits per connection",
+        "1024",
+        "Per-connection cap on in-flight awaitInstance / awaitCompletion waits.",
+    ),
     // --- Memory & spill ------------------------------------------------------
     (
         "NANOBPMN_MEM_WATERMARK",
@@ -198,15 +219,43 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
         "NANOBPMN_HISTORY_RETENTION",
         "Exporter & read model",
         "History retention mode",
-        "adaptive",
-        "Disk-pressure driven read-model retention. `adaptive` prunes under disk pressure.",
+        "off (archive when an archive dir is set)",
+        "Read-model history retention (#1781): `off` never deletes history, `archive` archives evicted instances before pruning, `drop` deletes them without an archive (opt-in).",
+    ),
+    (
+        "NANOBPMN_HISTORY_ARCHIVE_DIR",
+        "Exporter & read model",
+        "History archive directory",
+        "(unset)",
+        "Local or mounted directory that evicted history is archived to (gzip NDJSON segments + manifest). Setting it makes `archive` the default retention mode.",
+    ),
+    (
+        "NANOBPMN_HISTORY_ARCHIVE_TIMEOUT_SECS",
+        "Exporter & read model",
+        "History archive append timeout (s)",
+        "30",
+        "Bound on one history archive write (#2304). A write that hangs past it is rolled back (nothing is deleted), eviction pauses until the target responds, and WAL reclamation continues.",
     ),
     (
         "NANOBPMN_HISTORY_RETENTION_MB",
         "Exporter & read model",
         "History retention budget (MB)",
-        "(adaptive)",
-        "Explicit read-model disk budget in MB before pruning, when not adaptive.",
+        "(from free disk)",
+        "Explicit read-model disk budget in MB for `archive`/`drop`. Default: min(60% of capacity, read model + free − reserve).",
+    ),
+    (
+        "NANOBPMN_HISTORY_RESERVE_MB",
+        "Exporter & read model",
+        "History disk reserve (MB)",
+        "10% of disk (≥ 2 GiB)",
+        "Free-disk floor kept for the journal, snapshots and OS. Below it new process instances are rejected (disk-pressure degradation). 0 disables.",
+    ),
+    (
+        "NANOBPMN_DISK_PRESSURE_SHED",
+        "Exporter & read model",
+        "Disk-pressure create shedding",
+        "on",
+        "Reject new process instances while free disk is below the history reserve. `off` only reports the reserve.",
     ),
     (
         "NANOBPMN_READ_DB",
@@ -275,6 +324,18 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
     ),
 ];
 
+/// A startup parameter's value as `config/server` reports it (issue #2299):
+/// a credential-named parameter is fully masked, any other value has embedded
+/// URL credentials redacted.
+fn redact_param_value(key: &str, value: &str) -> String {
+    use nano_server_runtime::secret_env::{REDACTED, name_looks_secret, redact_value};
+    if name_looks_secret(key) {
+        REDACTED.to_string()
+    } else {
+        redact_value(value)
+    }
+}
+
 /// `GET /console/api/config/server` — SLA mode + the full env-parameter registry.
 ///
 /// `current` is the live, possibly runtime-switched mode (the server passes its
@@ -289,7 +350,10 @@ pub fn server_config_json(current: SlaMode) -> serde_json::Value {
             label,
             description,
             default,
-            value: std::env::var(key).ok().filter(|v| !v.trim().is_empty()),
+            value: std::env::var(key)
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| redact_param_value(key, &v)),
         })
         .collect();
 
@@ -469,6 +533,44 @@ struct ResolvedConfigField {
     value: Option<String>,
 }
 
+/// The prefix a pack config field's `env` must carry for `config/ide` to read
+/// and echo its value (issue #2299). A pack manifest is third-party data, so
+/// without this it could name any variable (`AWS_SECRET_ACCESS_KEY`, …) and
+/// have the server disclose it.
+pub const IDE_ENV_PREFIX: &str = "NANOBPMN_";
+
+/// Whether `config/ide` may read env var `name`: it must carry
+/// [`IDE_ENV_PREFIX`] and must not look like one of the server's own
+/// credentials (e.g. `NANOBPMN_CLUSTER_SECRET`).
+///
+/// The credential test is the shared classifier
+/// ([`nano_server_runtime::secret_env::env_name_is_secret`]), which also
+/// refuses anything inside the job secret store's prefix, so a store moved to
+/// a neutral prefix (`NANOBPMN_SECRET_ENV_PREFIX=NANOBPMN_APP_`) cannot leak.
+pub fn ide_env_readable(name: &str) -> bool {
+    use nano_server_runtime::secret_env::{
+        SECRET_ENV_PREFIX_ENV, env_name_is_secret, secret_env_prefix,
+    };
+    // An invalid (empty) store prefix fails closed: no env var is readable.
+    let Ok(prefix) = secret_env_prefix(std::env::var(SECRET_ENV_PREFIX_ENV).ok().as_deref()) else {
+        return false;
+    };
+    name.starts_with(IDE_ENV_PREFIX) && !env_name_is_secret(name, &prefix)
+}
+
+/// The value an IDE config field may show for env var `env`: `None` unless the
+/// name passes `ide_env_readable` and the value is non-blank, and always run
+/// through the shared value redactor, so an allowed name (e.g.
+/// `NANOBPMN_NODES`) can never leak URL credentials embedded in its value.
+fn ide_field_value(env: &str, lookup: impl Fn(&str) -> Option<String>) -> Option<String> {
+    if !ide_env_readable(env) {
+        return None;
+    }
+    lookup(env)
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| nano_server_runtime::secret_env::redact_value(&v))
+}
+
 /// `GET /console/api/config/ide` — toolchain dependencies + language packs.
 pub fn ide_config_json() -> serde_json::Value {
     let packs = extensions::all_extensions();
@@ -506,8 +608,7 @@ pub fn ide_config_json() -> serde_json::Value {
                     value: f
                         .env
                         .as_deref()
-                        .and_then(|e| std::env::var(e).ok())
-                        .filter(|v| !v.trim().is_empty()),
+                        .and_then(|e| ide_field_value(e, |n| std::env::var(n).ok())),
                 })
                 .collect(),
         })
@@ -524,6 +625,74 @@ mod tests {
     use nano_server_runtime::backpressure::parse_sla_mode;
 
     use super::*;
+
+    #[test]
+    fn ide_field_values_redact_embedded_credentials() {
+        let lookup = |_: &str| Some("http://n1:8080, http://admin:hunter2@peer:8080".to_string());
+        let got = ide_field_value("NANOBPMN_NODES", lookup);
+        assert_eq!(got.as_deref(), Some("http://n1:8080, http://***@peer:8080"));
+        let got = ide_field_value("NANOBPMN_NODE_BIN", |_| {
+            Some("https://u:pw@host/bin?token=abc".to_string())
+        });
+        assert_eq!(got.as_deref(), Some("https://***@host/bin?token=***"));
+        assert_eq!(
+            ide_field_value("NANOBPMN_NODE_BIN", |_| Some("  ".into())),
+            None
+        );
+        assert_eq!(ide_field_value("HOME", |_| Some("/x".into())), None);
+    }
+
+    #[test]
+    fn ide_env_reads_are_prefix_restricted() {
+        assert!(ide_env_readable("NANOBPMN_NODE_BIN"));
+        for bad in [
+            "HOME",
+            "AWS_SECRET_ACCESS_KEY",
+            "NODE_OPTIONS",
+            "NANOBPMN_CLUSTER_SECRET",
+            "NANOBPMN_SECRET_TOKEN",
+            "NANOBPMN_WEBHOOK_TOKEN",
+            "nanobpmn_node_bin",
+        ] {
+            assert!(!ide_env_readable(bad), "{bad} must not be readable");
+        }
+    }
+
+    /// Issue #2299: a job secret store moved to a neutral prefix is still
+    /// unreadable through `config/ide`.
+    #[test]
+    fn ide_env_never_reads_the_secret_store() {
+        use nano_server_runtime::secret_env::env_name_is_secret;
+        assert!(env_name_is_secret("NANOBPMN_APP_DB", "NANOBPMN_APP_"));
+        assert!(!ide_env_readable("NANOBPMN_SECRET_DB"));
+    }
+
+    /// Issue #2299: `config/server` never echoes a credential — a
+    /// credential-named parameter is masked and URL credentials in any other
+    /// value are redacted. Grep the output for the planted secrets.
+    #[test]
+    fn server_config_values_never_carry_credentials() {
+        for (key, value) in [
+            (
+                "NANOBPMN_NODES",
+                "http://admin:hunter2@n1:8080,http://n2:8080",
+            ),
+            (
+                "NANOBPMN_READ_DB",
+                "postgres://app:hunter2@db/read?password=hunter2",
+            ),
+            ("NANOBPMN_CLUSTER_SECRET", "hunter2"),
+            ("NANOBPMN_SOME_API_KEY", "hunter2"),
+        ] {
+            let out = redact_param_value(key, value);
+            assert!(!out.contains("hunter2"), "{key}: {out}");
+        }
+        assert_eq!(redact_param_value("NANOBPMN_RF", "3"), "3");
+        assert_eq!(
+            redact_param_value("NANOBPMN_NODES", "http://n1:8080,http://n2:8080"),
+            "http://n1:8080,http://n2:8080"
+        );
+    }
 
     #[test]
     fn server_config_reports_sla_mode_and_params() {

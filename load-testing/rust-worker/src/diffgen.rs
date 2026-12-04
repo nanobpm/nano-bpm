@@ -31,6 +31,9 @@
 //!   SLOW_WORKERS,  SLOW_MAXPAR, SLOW_DELAY_MS  (starved pool for `slow-job`)
 //!   WARMUP_S, DURATION_S, DRAIN_S, TRANSPORT, PROGRESS
 
+#[path = "gateway_auth.rs"]
+mod gateway_auth;
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -40,7 +43,7 @@ use camunda_orchestration_sdk::models::{
     ProcessDefinitionKey, ProcessInstanceCreationInstruction,
     ProcessInstanceCreationInstructionByKey,
 };
-use camunda_orchestration_sdk::{CamundaClient, CamundaOptions, JobAction, JobWorkerConfig};
+use camunda_orchestration_sdk::{CamundaClient, JobAction, JobWorkerConfig};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, watch};
 
@@ -117,11 +120,7 @@ async fn main() {
     std::env::set_var("CAMUNDA_FALCON", if rest { "0" } else { "1" });
 
     let new_client = || {
-        CamundaClient::new(
-            CamundaOptions::new()
-                .with("CAMUNDA_REST_ADDRESS", base_url.clone())
-                .with("CAMUNDA_AUTH_STRATEGY", "NONE"),
-        )
+        CamundaClient::new(gateway_auth::client_options(&base_url, !rest))
         .expect("build camunda client")
     };
 
