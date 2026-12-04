@@ -67,6 +67,7 @@ fn dispatched_under_each(
     let target_log = target
         .apply_command(Command::InstallDeployment {
             events: log.clone(),
+            stage: Default::default(),
         })
         .unwrap();
     for i in 0..4 {
