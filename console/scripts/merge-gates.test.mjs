@@ -108,3 +108,23 @@ test("parity-coverage ratchet is a required merge gate (#1977)", () => {
     "parity-coverage (nano llvm-cov) must be a required check",
   );
 });
+
+test("only Dependabot PRs are auto-queued, and only when green", () => {
+  const rules = config.mergify.pull_request_rules ?? [];
+  assert.equal(
+    config.mergify.merge_protections_settings?.auto_merge_conditions,
+    undefined,
+    "auto-merge must stay off for every other author",
+  );
+  for (const rule of rules) {
+    if (!rule.actions?.queue) continue;
+    const conds = rule.conditions ?? [];
+    assert.ok(
+      conds.includes("author=dependabot[bot]"),
+      `${rule.name}: only Dependabot PRs may be auto-queued`,
+    );
+    for (const required of ["#check-failure=0", "#check-pending=0", "base=main"]) {
+      assert.ok(conds.includes(required), `${rule.name}: missing ${required}`);
+    }
+  }
+});

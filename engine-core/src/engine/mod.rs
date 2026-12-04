@@ -791,6 +791,11 @@ pub enum EngineError {
         resource_key: Key,
         live_instances: usize,
     },
+    /// A new instance of `resource_key` was refused because a cross-partition
+    /// deletion fence is held on it (#2279). Retryable: the deletion either
+    /// completes (the definition is then gone) or is rejected and lifts the
+    /// fence.
+    ResourceDeletionInProgress { resource_key: Key },
     /// `EvaluateDecision` referenced a decision (by id or key) that was never
     /// deployed. `reference` describes it (`id 'x'` / `key 123`).
     DecisionNotFound { reference: String },
@@ -1490,6 +1495,12 @@ impl std::fmt::Display for EngineError {
                      (its off-heap state could not be read); retry"
                 )
             }
+            EngineError::ResourceDeletionInProgress { resource_key } => {
+                write!(
+                    f,
+                    "process definition {resource_key} is being deleted; retry"
+                )
+            }
             EngineError::DefinitionNotYetInstalled { process_id } => {
                 write!(
                     f,
@@ -1847,6 +1858,7 @@ impl EngineError {
             // replicated truth.
             EngineError::ProcessNotFound { .. }
             | EngineError::DefinitionNotYetInstalled { .. }
+            | EngineError::ResourceDeletionInProgress { .. }
             | EngineError::ProcessDefinitionSuspended { .. }
             | EngineError::DecisionNotFound { .. }
             | EngineError::ResourceNotFound { .. }

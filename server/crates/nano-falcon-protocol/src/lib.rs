@@ -291,6 +291,29 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #2279: the per-partition deletion fence round-trips its exact wire
+    /// shape and is never public.
+    #[test]
+    fn apply_resource_deletion_fence_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "applyResourceDeletionFence", "corr": 6, "partition": 3,
+            "resourceKey": 42, "release": true
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ApplyResourceDeletionFence {
+                corr: 6,
+                partition: 3,
+                resource_key: 42,
+                release: true,
+                operation_reference: None,
+            }
+        ));
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #2179: the definition-suspension forward round-trips its exact wire
     /// shape (both selection forms) and its outcome body.
     #[test]
@@ -1545,6 +1568,23 @@ pub enum ClientFrame {
         partition: u64,
         resource_key: u64,
         kind: nanobpmn_engine_core::DeletedResourceKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_reference: Option<i64>,
+    },
+    /// **Intra-cluster only.** Installs (`release: false`) or lifts
+    /// (`release: true`) the cross-partition start fence of a resource
+    /// deletion (#2279, `Command::FenceResourceDeletion`) on global partition
+    /// `partition`, which the receiving node leads, through that partition's
+    /// own Raft log. Idempotent. Sent only while every peer advertises
+    /// [`cluster_join::FEATURE_RESOURCE_DELETION_FENCE`]. Answered by a
+    /// `CommandResult`: 200 (no body), 409 when instances of the definition
+    /// are still live on the partition, or 503/5xx with the detail string.
+    #[serde(rename_all = "camelCase")]
+    ApplyResourceDeletionFence {
+        corr: u64,
+        partition: u64,
+        resource_key: u64,
+        release: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_reference: Option<i64>,
     },

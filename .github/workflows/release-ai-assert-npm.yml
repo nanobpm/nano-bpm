@@ -12,8 +12,8 @@ name: release-ai-assert-npm
 # have a Trusted Publisher configured on npmjs.com pointing at this repo + this
 # workflow file (see clients/ai-assert/RELEASING.md).
 #
-# Note: npm provenance is intentionally disabled (NPM_CONFIG_PROVENANCE=false) —
-# it requires a public source repository, and nano-bpm is private by design.
+# npm provenance is ON (NPM_CONFIG_PROVENANCE=true, #2288): the repository is
+# public, so each publish carries a signed provenance attestation.
 
 on:
   push:
@@ -77,5 +77,5 @@ jobs:
       - name: Publish
         working-directory: clients/ai-assert
         env:
-          NPM_CONFIG_PROVENANCE: 'false'
+          NPM_CONFIG_PROVENANCE: 'true'
         run: npm publish --access public

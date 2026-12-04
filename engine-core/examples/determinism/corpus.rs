@@ -1299,6 +1299,20 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         resource_key: find(&doomed, "GenericResourceDeployed", "resource_key").unwrap_or(0),
         distributed: None,
     });
+    // #2279: fence a resource deletion, then release the fence (the deletion
+    // was rejected elsewhere), so both fence records are exercised.
+    let fenced = g.push_json(json!({"DeployGenericResources": [{
+        "resource_id": "det-fenced", "resource_name": "det-fenced.md", "content": "# fenced"
+    }]}));
+    let fenced_key = find(&fenced, "GenericResourceDeployed", "resource_key").unwrap_or(0);
+    g.push(Command::FenceResourceDeletion {
+        resource_key: fenced_key,
+        release: false,
+    });
+    g.push(Command::FenceResourceDeletion {
+        resource_key: fenced_key,
+        release: true,
+    });
 
     // ---- Suspend then cancel (#1863) ---------------------------------------
     // A SUSPENDED root: the legacy cancel (the gate-closed, mixed-version

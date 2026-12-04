@@ -1,0 +1,979 @@
+// Guard (#2288): every release artifact is verifiable, and no publish path
+// rests on a long-lived credential.
+//
+// Release binaries once shipped with no checksum, signature or attestation, the
+// S3 mirror used a static IAM access key, the plugin-repo publish used a
+// personal access token that overwrote a rolling release with `--clobber`, and
+// npm provenance was force-disabled. A consumer could not detect a replaced
+// binary, and a leaked key or PAT was a standing publish credential.
+//
+// The rules, for every workflow under .github/workflows and the release scripts:
+//   1. Every JOB that publishes binaries (`gh release upload` or the helper)
+//      itself writes a SHA256SUMS file (`sha256sum ... > SHA256SUMS`), attests
+//      build provenance for exactly those files
+//      (actions/attest-build-provenance `subject-checksums: ...SHA256SUMS`), and
+//      has effective `id-token: write` + `attestations: write`. A sibling job's
+//      safeguards do not count.
+//   2. No static cloud key: `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`
+//      never appear; S3 access goes through OIDC role assumption
+//      (aws-actions/configure-aws-credentials with `role-to-assume`, no
+//      static-key inputs) in the job that touches S3, with `id-token: write`.
+//   3. No personal access token: no `secrets.*` (other than the per-run
+//      GITHUB_TOKEN) is used as a GitHub token under any name; plugin-repo
+//      writes take GH_TOKEN from a create-github-app-token output scoped to
+//      c8ctl-plugin-nano.
+//   4. No `--clobber` on a release upload: published assets are immutable.
+//   5. npm provenance is never disabled (`NPM_CONFIG_PROVENANCE: 'false'`,
+//      `${{ false }}`, `--provenance=false` or `--no-provenance`), and every
+//      npm publish step has it effectively on (command flag, else the nearest
+//      env: step, job, workflow). The repository is public.
+//   6. A publishing job downloads build artifacts with download-artifact v8.0.2+
+//      (fails on a digest mismatch) and checks a pattern download against the
+//      run's build legs (scripts/verify-release-artifacts.sh) before signing;
+//      only publishing jobs hold `contents: write`.
+//   Rule 1 is ordered: SHA256SUMS is written, then attested, before the first
+//   publishing step of the job.
+//
+// Run: node --test scripts/release-supply-chain.test.mjs
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const WORKFLOWS = join(root, '.github', 'workflows');
+
+/** Workflow texts with full-line and trailing comments stripped. */
+function workflows() {
+  return readdirSync(WORKFLOWS)
+    .filter((f) => /\.ya?ml$/.test(f))
+    .map((file) => ({ file, text: stripComments(readFileSync(join(WORKFLOWS, file), 'utf8')) }));
+}
+
+export function stripComments(text) {
+  return joinContinuations(
+    text
+      .split('\n')
+      .map((l) => l.replace(/(^|\s)#.*$/, ''))
+      .join('\n'),
+  );
+}
+
+/** Join backslash-continued shell lines so a flag on a continuation line is seen with its command. */
+export function joinContinuations(text) {
+  return text.replace(/\\[ \t]*\n[ \t]*/g, ' ');
+}
+
+const GH_CREATE_VALUE_FLAGS = new Set(['--repo', '-R', '--title', '-t', '--notes', '-n', '--notes-file', '-F',
+  '--target', '--discussion-category', '--notes-start-tag']);
+
+/** Does a `gh release create` command attach files (positional args beyond the tag)? */
+export function releaseCreateAttachesAssets(text) {
+  for (const m of text.matchAll(/\bgh release create\b([^\n;|&]*)/g)) {
+    const toks = m[1].match(/"[^"]*"|'[^']*'|\S+/g) ?? [];
+    let positional = 0;
+    for (let i = 0; i < toks.length; i++) {
+      if (toks[i].startsWith('-')) { if (GH_CREATE_VALUE_FLAGS.has(toks[i])) i++; continue; }
+      positional++;
+    }
+    if (positional > 1) return true;
+  }
+  return false;
+}
+
+/** `gh release upload ... --clobber` anywhere in one (continuation-joined) command. */
+export const CLOBBER = /\bgh release upload\b[^\n;|&]*--clobber\b/;
+
+const RELEASE_SCRIPTS = readdirSync(join(root, 'scripts'))
+  .filter((f) => /release[\w-]*\.(mjs|js|sh)$/.test(f) && !/\.test\./.test(f))
+  .map((file) => ({ file: `scripts/${file}`, text: stripComments(readFileSync(join(root, 'scripts', file), 'utf8')) }));
+
+/** Does the workflow attach binaries to a GitHub release (directly or via the helper)? */
+export function publishesBinaryAssets(text) {
+  return /\bgh release upload\b|scripts\/publish-release-assets\.sh\b|\baws s3 (?:cp|sync|mv)\b/.test(text) || releaseCreateAttachesAssets(text);
+}
+
+/**
+ * Split a workflow into its top-level preamble and its jobs (2-space keys
+ * under `jobs:`), so every rule is checked against the job that publishes,
+ * never satisfied by a sibling job.
+ */
+export function splitJobs(text) {
+  const lines = text.split('\n');
+  const at = lines.findIndex((l) => /^jobs:\s*$/.test(l));
+  if (at < 0) return { preamble: text, jobs: [] };
+  const jobs = [];
+  for (const l of lines.slice(at + 1)) {
+    const m = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(l);
+    if (m) jobs.push({ name: m[1], text: '' });
+    else if (jobs.length) jobs[jobs.length - 1].text += `${l}\n`;
+  }
+  return { preamble: lines.slice(0, at).join('\n'), jobs };
+}
+
+/** The permissions block that applies to a job (its own, else the workflow's). */
+function effectivePermissions(preamble, job) {
+  const block = (t, indent) => {
+    const m = new RegExp(`^${indent}permissions:[^\\n]*\\n((?:${indent} +[^\\n]*\\n?)*)`, 'm').exec(t);
+    return m ? m[0] : null;
+  };
+  return block(job, ' {4}') ?? block(`${preamble}\n`, '') ?? '';
+}
+
+const grants = (perms, scope) => new RegExp(`\\b${scope}:\\s*write\\b|permissions:\\s*write-all\\b`).test(perms);
+
+const SUMS_WRITER = /\bsha256sum\b(?![^\n]*--check)[^\n]*>\s*SHA256SUMS\b/;
+const PUBLISH_STEP = { test: (t) => publishesBinaryAssets(t) };
+/** Steps that point consumers at a release: the plugin marker bump or an S3 mirror. */
+const POINTER = /\baws s3 (?:cp|sync|mv)\b|nanobpmn-binary\.json/;
+
+/** Matches a step-level key, whether it opens the step (`- key:`) or follows it. */
+const STEP_KEY = (key) => new RegExp(`^(?: {6}- | {8})${key.source}:`, 'm');
+/** A step-level key's value ('' when absent), folding block-scalar continuation lines (indent > 8). */
+function stepKeyValue(step, key) {
+  const m = new RegExp(`^(?: {6}- | {8})${key}:([^\\n]*(?:\\n {9,}[^\\n]*)*)`, 'm').exec(step);
+  return m ? m[1].replace(/\s+/g, ' ') : '';
+}
+
+/**
+ * Whether a publish `if:` keeps the default success() gate: an allow-list, so the only
+ * status function permitted is a plain, un-negated `success()`, and when it is present it
+ * must be mandatory: the whole condition is `success()` or `success() && <rest>`, where
+ * `<rest>` has no `||` and no further status call (so `success() || x` and
+ * `success() == false` cannot reopen publishing after a failed signing step).
+ */
+export function keepsSuccessGate(cond) {
+  const expr = cond.replace(/\$\{\{|\}\}/g, ' ').trim().replace(/^[>|][-+]?\s*/, '');
+  const calls = [...expr.matchAll(/(!?)\s*\b(success|failure|always|cancelled)\s*\(/gi)];
+  if (!calls.every(([, neg, fn]) => fn.toLowerCase() === 'success' && !neg)) return false;
+  if (calls.length === 0) return true;
+  const m = /^success\(\)\s*(?:&&([\s\S]*))?$/i.exec(expr);
+  if (!m) return false;
+  const rest = m[1] ?? '';
+  return !rest.includes('||') && !/\b(success|failure|always|cancelled)\s*\(/i.test(rest);
+}
+
+/** A job's steps in order (texts), split on `      - ` items under `    steps:`. */
+function jobSteps(job) {
+  const lines = job.split('\n');
+  const at = lines.findIndex((l) => /^ {4}steps:\s*$/.test(l));
+  const out = [];
+  for (const l of at < 0 ? [] : lines.slice(at + 1)) {
+    if (/^ {6}- /.test(l)) out.push(`${l}\n`);
+    else if (out.length) out[out.length - 1] += `${l}\n`;
+  }
+  return out;
+}
+
+const DOWNLOAD = /uses:\s*actions\/download-artifact@(\S+)/;
+/** download-artifact refs that FAIL on a digest mismatch (v8+; v7 only warns). Pin comments are stripped, so pins are listed by SHA. */
+const DOWNLOAD_FAILS_ON_MISMATCH = /^(?:9000827ccba6bdab643e8b6fd33ac0654aef8333|v(?:[89]|[1-9]\d+)(?:\.\d+)*)$/;
+const VERIFY_SET = /\bscripts\/verify-release-artifacts\.sh\b/;
+
+/**
+ * Why one download-artifact step is unsafe (shared by publishing and build jobs): its ref must
+ * fail on a digest mismatch (v8.0.2+), `digest-mismatch` unset or `error`, and the step must
+ * neither be conditional nor tolerate failure, or a mismatch no longer stops the job.
+ */
+export function downloadStepViolations(t, ref) {
+  const why = [];
+  if (!DOWNLOAD_FAILS_ON_MISMATCH.test(ref)) why.push('downloads artifacts with an actions/download-artifact ref that does not fail on a digest mismatch (pin v8.0.2+)');
+  const dm = stepWithValue(t, 'digest-mismatch');
+  if (dm !== undefined && dm.toLowerCase() !== 'error') why.push('download-artifact must keep `digest-mismatch: error`');
+  if (STEP_KEY(/(?:if|continue-on-error)/).test(t))
+    why.push('the artifact download must not be conditional (`if:`) or tolerate failure (`continue-on-error:`)');
+  return why;
+}
+
+/**
+ * Why a publishing job's artifact downloads are unsafe: download-artifact must be a ref that
+ * fails on a digest mismatch (v8.0.2+), `digest-mismatch` unset or `error`, and a `pattern:`
+ * download must be followed by verify-release-artifacts.sh before SHA256SUMS is written.
+ */
+export function downloadArtifactViolations(steps, sumAt) {
+  const why = [];
+  steps.forEach((t, i) => {
+    const m = DOWNLOAD.exec(t);
+    if (!m) return;
+    why.push(...downloadStepViolations(t, m[1]));
+    if (stepWithValue(t, 'pattern') !== undefined) {
+      const v = steps.findIndex((u, j) => j > i && VERIFY_SET.test(u));
+      if (v < 0 || (sumAt >= 0 && v > sumAt))
+        why.push('a pattern download must be verified complete (verify-release-artifacts.sh) before SHA256SUMS is written');
+      else if (STEP_KEY(/(?:if|continue-on-error)/).test(steps[v]))
+        why.push('the artifact-set check must not be conditional (`if:`) or tolerate failure (`continue-on-error:`)');
+    }
+  });
+  return why;
+}
+
+/** A `with:` input's value on a step (quotes stripped), or undefined when unset. */
+function stepWithValue(step, key) {
+  const m = new RegExp(`^ {10}${key}:\\s*([^\\n]*)`, 'm').exec(step);
+  return m ? m[1].trim().replace(/^["']|["']$/g, '') : undefined;
+}
+
+/** Why a workflow breaks rules 1-4 (empty when it is clean). */
+export function binaryViolations(text) {
+  const why = [];
+  const { preamble, jobs } = splitJobs(text);
+  for (const { name, text: job } of jobs.length ? jobs : [{ name: '(top level)', text }]) {
+    const perms = effectivePermissions(preamble, job);
+    if (publishesBinaryAssets(job)) {
+      // A writer, not a `sha256sum --check` of an existing manifest.
+      if (!SUMS_WRITER.test(job))
+        why.push(`${name}: publishes binaries without writing a SHA256SUMS file`);
+      const attest = /uses:\s*actions\/attest-build-provenance@[^\n]*\n((?:\s{8,}[^\n]*\n?)*)/.exec(job);
+      if (!attest) why.push(`${name}: publishes binaries without actions/attest-build-provenance`);
+      else if (!/subject-checksums:\s*\S*SHA256SUMS\b/.test(attest[1]))
+        why.push(`${name}: attestation does not cover the files listed in SHA256SUMS (subject-checksums)`);
+      // Ordered: manifest written, then attested, then the first publish.
+      const steps = jobSteps(job);
+      const first = (re) => steps.findIndex((t) => re.test(t));
+      const sumAt = first(SUMS_WRITER), attAt = first(/uses:\s*actions\/attest-build-provenance@/), pubAt = first(PUBLISH_STEP);
+      if (sumAt >= 0 && attAt >= 0 && pubAt >= 0 && !(sumAt < attAt && attAt < pubAt))
+        why.push(`${name}: SHA256SUMS must be written, then attested, before any asset is published`);
+      // The manifest writer always runs and its failure stops the job, or a stale manifest could be attested.
+      if (sumAt >= 0 && STEP_KEY(/(?:if|continue-on-error)/).test(steps[sumAt]))
+        why.push(`${name}: the SHA256SUMS writer must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
+      // The signing step always runs and its failure stops the job.
+      if (attAt >= 0 && STEP_KEY(/(?:if|continue-on-error)/).test(steps[attAt]))
+        why.push(`${name}: the attestation step must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
+      // A publish must not override the default success() gate, or a failed signing step need not stop it.
+      for (const t of steps.filter((s) => PUBLISH_STEP.test(s)))
+        if (!keepsSuccessGate(stepKeyValue(t, 'if')))
+          why.push(`${name}: a publishing step may only use \`success()\` as its status check`);
+      // Downloaded build artifacts: digest-checked (download-artifact v8+, mismatch = error) and,
+      // for a pattern download, verified complete against the build matrix before signing.
+      for (const d of downloadArtifactViolations(steps, sumAt)) why.push(`${name}: ${d}`);
+      // Fail closed on every user-downloadable copy: the local set is checksum- AND
+      // provenance-verified before it is published, and the PUBLISHED release (never a
+      // draft) is re-verified as downloaded before any pointer (plugin marker, S3 mirror)
+      // selects it; the mirror redistributes only that verified copy.
+      const GH_WRITE = /\bgh release (?:upload|create|edit)\b|scripts\/publish-release-assets\.sh\b/;
+      const ghPubAt = steps.findLastIndex((t) => GH_WRITE.test(t));
+      const preAt = first(/\bscripts\/verify-release-dir\.sh\b/);
+      const postAt = first(/\bscripts\/verify-published-release\.sh\b/);
+      const ptrAt = first(POINTER);
+      if (preAt < 0 || !(attAt >= 0 && attAt < preAt && (pubAt < 0 || preAt < pubAt)))
+        why.push(`${name}: run scripts/verify-release-dir.sh after attestation and before any asset is published`);
+      if (ghPubAt >= 0 && ptrAt >= 0 && !(postAt > ghPubAt && postAt < ptrAt))
+        why.push(`${name}: run scripts/verify-published-release.sh after the release is published and before any pointer or mirror selects it`);
+      if (postAt >= 0 && !/verify-published-release\.sh\s+(?:\S+\s+){4}\S*\bSHA256SUMS\b/.test(steps[postAt]))
+        why.push(`${name}: pass the locally verified SHA256SUMS to scripts/verify-published-release.sh so a valid subset cannot pass`);
+      // A pointer (marker bump, S3 mirror) must not run after a failed verification either.
+      for (const t of steps.filter((s) => POINTER.test(s)))
+        if (!keepsSuccessGate(stepKeyValue(t, 'if')))
+          why.push(`${name}: a pointer step (plugin marker, S3 mirror) may only use \`success()\` as its status check`);
+      for (const at of [preAt, postAt])
+        if (at >= 0 && (STEP_KEY(/(?:if|continue-on-error)/).test(steps[at])))
+          why.push(`${name}: release verification steps must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
+      for (const t of steps.filter((x) => /\baws s3 (?:cp|sync|mv)\b/.test(x)))
+        if (/\bdist\b/.test(t)) why.push(`${name}: mirror only the verified published copy, never the local \`dist\``);
+      if (!grants(perms, 'id-token') || !grants(perms, 'attestations'))
+        why.push(`${name}: attestation needs \`id-token: write\` and \`attestations: write\` on this job`);
+    }
+    // Jobs that feed a publisher (a build leg downloading sources) must also fail on a digest
+    // mismatch, or a tampered input is built into a binary that is then validly attested.
+    if (!publishesBinaryAssets(job) && publishesBinaryAssets(text))
+      for (const t of jobSteps(job)) {
+        const m = DOWNLOAD.exec(t);
+        if (!m) continue;
+        for (const d of downloadStepViolations(t, m[1])) why.push(`${name}: ${d}`);
+      }
+    // Release write access belongs to the publishing job: a build leg must not hold it,
+    // whether inherited from the workflow or granted in its own block.
+    if (!publishesBinaryAssets(job) && publishesBinaryAssets(text) && grants(perms, 'contents'))
+      why.push(/^ {4}permissions:/m.test(job)
+        ? `${name}: grants \`contents: write\` but does not publish; grant it only on the publishing job`
+        : `${name}: inherits workflow-level \`contents: write\`; grant it only on the publishing job`);
+    if (/\baws s3\b/.test(job)) {
+      const creds = /uses:\s*aws-actions\/configure-aws-credentials@[^\n]*\n((?:\s{8,}[^\n]*\n?)*)/.exec(job);
+      if (!creds || !/role-to-assume:/.test(creds[1]))
+        why.push(`${name}: touches S3 without OIDC role assumption (configure-aws-credentials role-to-assume)`);
+      else if (/aws-(access-key-id|secret-access-key|session-token):/.test(creds[1]))
+        why.push(`${name}: assumes the S3 role with static keys instead of OIDC`);
+      if (!grants(perms, 'id-token')) why.push(`${name}: S3 OIDC role assumption needs \`id-token: write\` on this job`);
+      // The role trust is scoped to a protected environment, not just a tag glob.
+      if (!/^ {4}environment:\s*\S/m.test(job)) why.push(`${name}: S3 publish job must run in a protected \`environment:\``);
+    }
+    // Cross-repo writes to the plugin repo use a GitHub App token scoped to it.
+    if (/\bPLUGIN_REPO\b|c8ctl-plugin-nano/.test(job) && /GH_TOKEN:/.test(job)) {
+      const app = /- name:[^\n]*\n\s+id:\s*([\w-]+)\s*\n\s+uses:\s*actions\/create-github-app-token@[^\n]*\n((?:\s{8,}[^\n]*\n?)*)/.exec(job);
+      const scoped = app && /repositories:\s*c8ctl-plugin-nano\b/.test(app[2]);
+      // Every *GH_TOKEN is the App token, except ATTEST_GH_TOKEN, which only
+      // reads THIS repo's attestations and must be the workflow's own token.
+      const tokens = [...job.matchAll(/\b(\w*)GH_TOKEN:\s*([^\n]*)/g)].map((m) => [m[1], m[2].trim()]);
+      const ok = ([pre, t]) => (pre === 'ATTEST_' ? t === '${{ github.token }}' : t === `\${{ steps.${app?.[1]}.outputs.token }}`);
+      if (!scoped || !tokens.every(ok))
+        why.push(`${name}: plugin-repo writes must use a create-github-app-token output scoped to c8ctl-plugin-nano`);
+      // A dedicated App: the shared release-automation key must not grant plugin writes.
+      if (app && /secrets\.RELEASE_APP_PRIVATE_KEY\b|^\s*app-id:/m.test(app[2]))
+        why.push(`${name}: plugin-repo token must come from the dedicated plugin-release App (client-id), not the shared RELEASE_APP key`);
+    }
+  }
+  if (/\bAWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)\b/.test(text))
+    why.push('uses a static AWS access key instead of OIDC role assumption');
+  // No long-lived token of any name (the default GITHUB_TOKEN is per-run).
+  for (const m of text.matchAll(/\b(?:GH_TOKEN|GITHUB_TOKEN|token):\s*\$\{\{\s*secrets\.(\w+)/g))
+    if (m[1] !== 'GITHUB_TOKEN') why.push(`uses the long-lived secret ${m[1]} as a GitHub token`);
+  if (CLOBBER.test(joinContinuations(text)))
+    why.push('overwrites published release assets with --clobber');
+  return why;
+}
+
+/** Why a text disables npm provenance (empty when it does not). */
+export function provenanceViolations(text) {
+  return /NPM_CONFIG_PROVENANCE\s*[:=]\s*["']?(?:\$\{\{\s*)?false\b|--provenance=false\b|--no-provenance\b|"provenance"\s*:\s*false\b/.test(text)
+    ? ['disables npm provenance']
+    : [];
+}
+
+/** Every published npm manifest in the repo (publishConfig can disable provenance too). */
+function npmManifests() {
+  const out = [];
+  const walk = (dir, rel, depth) => {
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
+      if (e.name === 'node_modules' || e.name.startsWith('.') || e.name === 'target') continue;
+      const p = join(dir, e.name);
+      const r = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory() && depth < 3) walk(p, r, depth + 1);
+      else if (e.isFile() && /^(pkg\.)?package\.json$/.test(e.name)) out.push({ file: r, text: readFileSync(p, 'utf8') });
+    }
+  };
+  walk(root, '', 0);
+  return out;
+}
+
+const NPM_PUBLISH = /\bnpm publish\b|scripts\/bojtos-release\.mjs/;
+/** Explicit npm provenance flags on a command: last one wins, like npm's parser. */
+/** One npm publish invocation: the command up to the next shell separator or line end. */
+const PUBLISH_INVOCATION = /(?:\bnpm publish\b|scripts\/bojtos-release\.mjs)[^\n;|&]*/g;
+const PROVENANCE_FLAG = /--(no-)?provenance(?:=(\S+))?(?=\s|$)/g;
+
+/** The NPM_CONFIG_PROVENANCE value set in an env block, or undefined when unset. */
+export function envProvenance(block) {
+  const m = /NPM_CONFIG_PROVENANCE\s*:\s*([^\n]*)/.exec(block);
+  if (!m) return undefined;
+  const v = m[1].trim().replace(/^\$\{\{\s*(.*?)\s*\}\}$/, '$1').replace(/^["']|["']$/g, '').toLowerCase();
+  return v === 'true';
+}
+
+/**
+ * Is provenance effectively on for EVERY npm publish invocation in a step? Each invocation is
+ * judged on its own flags (last wins), falling back to the env: step, then job, then workflow
+ * (first defined wins). A flag on one publish never covers a sibling publish in the same step.
+ */
+export function stepProvenance(step) {
+  const stepEnv = /^ {8}env:[^\n]*\n((?: {10,}[^\n]*\n?)*)/m.exec(step.text)?.[0] ?? '';
+  const inlineEnv = /^ {6}- env:[^\n]*\n((?: {10,}[^\n]*\n?)*)/m.exec(step.text)?.[0] ?? '';
+  let env = false;
+  for (const b of [stepEnv || inlineEnv, step.jobEnv, step.wfEnv]) {
+    const v = envProvenance(b);
+    if (v !== undefined) { env = v; break; }
+  }
+  const cmds = [...step.text.matchAll(PUBLISH_INVOCATION)].map((m) => m[0]);
+  if (!cmds.length) return env;
+  return cmds.every((cmd) => {
+    let flag;
+    for (const m of cmd.matchAll(PROVENANCE_FLAG)) flag = !m[1] && (m[2] === undefined || m[2].toLowerCase() === 'true');
+    return flag ?? env;
+  });
+}
+
+/** Every step of every job: {job, text, jobEnv, preamble}. */
+export function splitSteps(text) {
+  const { preamble, jobs } = splitJobs(text);
+  const out = [];
+  for (const { name, text: job } of jobs) {
+    const lines = job.split('\n');
+    const at = lines.findIndex((l) => /^ {4}steps:\s*$/.test(l));
+    const head = at < 0 ? job : lines.slice(0, at).join('\n');
+    const jobEnv = /^ {4}env:[^\n]*\n((?: {6,}[^\n]*\n?)*)/m.exec(`${head}\n`)?.[0] ?? '';
+    if (at < 0) continue;
+    for (const l of lines.slice(at + 1)) {
+      if (/^ {6}- /.test(l)) out.push({ job: name, text: `${l}\n`, jobEnv });
+      else if (out.length && out[out.length - 1].job === name) out[out.length - 1].text += `${l}\n`;
+    }
+  }
+  const wfEnv = /^env:[^\n]*\n((?: +[^\n]*\n?)*)/m.exec(`${preamble}\n`)?.[0] ?? '';
+  return out.map((s) => ({ ...s, wfEnv }));
+}
+
+/** Why an npm publishing step lacks provenance in its effective env (step, then job, then workflow). */
+export function npmPublishViolations(text) {
+  const why = [];
+  for (const s of splitSteps(text)) {
+    if (!NPM_PUBLISH.test(s.text)) continue;
+    if (!stepProvenance(s))
+      why.push(`${s.job}: npm publish step does not enable provenance`);
+  }
+  return why;
+}
+
+const GOOD = [
+  'permissions:',
+  '  contents: read',
+  'jobs:',
+  '  publish:',
+  '    environment: release',
+  '    permissions:',
+  '      id-token: write',
+  '      attestations: write',
+  '    steps:',
+  '      - run: (cd dist && sha256sum -- * > SHA256SUMS)',
+  '      - uses: actions/attest-build-provenance@v3',
+  '        with:',
+  '          subject-checksums: dist/SHA256SUMS',
+  '      - run: scripts/verify-release-dir.sh dist .github/workflows/w.yml',
+  '      - name: Mint',
+  '        id: plugin-token',
+  '        uses: actions/create-github-app-token@v3',
+  '        with:',
+  '          repositories: c8ctl-plugin-nano',
+  '      - uses: aws-actions/configure-aws-credentials@v5',
+  '        with:',
+  '          role-to-assume: ${{ vars.ROLE }}',
+  '      - env:',
+  '          GH_TOKEN: ${{ steps.plugin-token.outputs.token }}',
+  '        run: scripts/publish-release-assets.sh "$PLUGIN_REPO" v1 dist t n',
+  '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml dist/SHA256SUMS',
+  '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x',
+].join('\n');
+
+test('binaryViolations: a clean publish job passes', () => {
+  assert.deepEqual(binaryViolations(GOOD), []);
+});
+
+test('binaryViolations: an unverifiable, credentialed publish is flagged', () => {
+  const bad = [
+    'env:',
+    '  AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}',
+    'jobs:',
+    '  publish:',
+    '    steps:',
+    '      - env: { GH_TOKEN: ${{ secrets.C8CTL_PLUGIN_REPO_TOKEN }} }',
+    '        run: gh release upload binaries dist/* --repo "$PLUGIN_REPO" --clobber',
+    '      - run: aws s3 cp dist/x s3://b/x',
+  ].join('\n');
+  const why = binaryViolations(bad).join('\n');
+  for (const re of [/SHA256SUMS file/, /attest-build-provenance/, /attestations: write/, /role-to-assume/,
+    /S3 OIDC role assumption needs/, /protected `environment:`/, /create-github-app-token/, /static AWS access key/, /C8CTL_PLUGIN_REPO_TOKEN/, /--clobber/])
+    assert.match(why, re);
+});
+
+test('binaryViolations: safeguards in a sibling job do not cover the publishing job', () => {
+  // Checksum + attestation live in `sign`; the upload in `upload` has neither.
+  const twoJobs = [
+    'jobs:',
+    '  sign:',
+    '    permissions:',
+    '      id-token: write',
+    '      attestations: write',
+    '    steps:',
+    '      - run: (cd dist && sha256sum -- * > SHA256SUMS)',
+    '      - uses: actions/attest-build-provenance@v3',
+    '        with:',
+    '          subject-checksums: dist/SHA256SUMS',
+    '  upload:',
+    '    steps:',
+    '      - run: gh release upload v1 dist/*',
+  ].join('\n');
+  const why = binaryViolations(twoJobs).join('\n');
+  assert.match(why, /upload: publishes binaries without writing a SHA256SUMS/);
+  assert.match(why, /upload: publishes binaries without actions\/attest-build-provenance/);
+  assert.match(why, /upload: attestation needs/);
+});
+
+test('binaryViolations: a checksum check is not a manifest writer; attestation must cover SHA256SUMS', () => {
+  const t = GOOD.replace('sha256sum -- * > SHA256SUMS', 'sha256sum --check SHA256SUMS > log')
+    .replace('subject-checksums: dist/SHA256SUMS', 'subject-path: dist/a.bin');
+  const why = binaryViolations(t).join('\n');
+  assert.match(why, /without writing a SHA256SUMS/);
+  assert.match(why, /does not cover the files listed in SHA256SUMS/);
+});
+
+test('binaryViolations: S3 role assumed with static keys or without id-token is flagged', () => {
+  const keys = GOOD.replace('role-to-assume: ${{ vars.ROLE }}',
+    'role-to-assume: ${{ vars.ROLE }}\n          aws-access-key-id: ${{ vars.K }}\n          aws-secret-access-key: ${{ vars.S }}');
+  assert.match(binaryViolations(keys).join('\n'), /static keys instead of OIDC/);
+  const noOidc = GOOD.replace('      id-token: write\n', '');
+  assert.match(binaryViolations(noOidc).join('\n'), /S3 OIDC role assumption needs/);
+});
+
+test('binaryViolations: a PAT under any other name is flagged for plugin writes', () => {
+  const pat = GOOD.replace('GH_TOKEN: ${{ steps.plugin-token.outputs.token }}', 'GH_TOKEN: ${{ secrets.SOME_OTHER_PAT }}');
+  const why = binaryViolations(pat).join('\n');
+  assert.match(why, /SOME_OTHER_PAT/);
+  assert.match(why, /create-github-app-token output scoped/);
+  const shared = GOOD.replace('repositories: c8ctl-plugin-nano',
+    'repositories: c8ctl-plugin-nano\n          app-id: ${{ vars.RELEASE_APP_ID }}\n          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}');
+  assert.match(binaryViolations(shared).join('\n'), /dedicated plugin-release App/);
+  const unscoped = GOOD.replace('repositories: c8ctl-plugin-nano', 'repositories: other');
+  assert.match(binaryViolations(unscoped).join('\n'), /scoped to c8ctl-plugin-nano/);
+});
+
+test('npmPublishViolations: provenance on a sibling step does not cover the publish step', () => {
+  const wf = (extra) => ['jobs:', '  publish:', ...extra, '    steps:',
+    '      - name: Build', '        env:', "          NPM_CONFIG_PROVENANCE: 'true'", '        run: npm run build',
+    '      - name: Publish a', '        env:', "          NPM_CONFIG_PROVENANCE: 'true'", '        run: npm publish',
+    '      - name: Publish b', '        run: npm publish --access public'].join('\n');
+  assert.match(npmPublishViolations(wf([])).join('\n'), /publish: npm publish step does not enable provenance/);
+  assert.equal(npmPublishViolations(wf([])).length, 1);
+  assert.deepEqual(npmPublishViolations(wf(['    env:', "      NPM_CONFIG_PROVENANCE: 'true'"])), []);
+  assert.deepEqual(npmPublishViolations(`env:\n  NPM_CONFIG_PROVENANCE: 'true'\n${wf([])}`), []);
+});
+
+test('npmPublishViolations: the nearest setting wins and command flags override env', () => {
+  const wf = (stepEnv, run) => ["env:", "  NPM_CONFIG_PROVENANCE: 'true'", 'jobs:', '  publish:', '    steps:',
+    '      - name: Publish', ...stepEnv, `        run: ${run}`].join('\n');
+  assert.deepEqual(npmPublishViolations(wf([], 'npm publish')), []);
+  for (const v of ['${{ false }}', "'false'", 'false'])
+    assert.equal(npmPublishViolations(wf(['        env:', `          NPM_CONFIG_PROVENANCE: ${v}`], 'npm publish')).length, 1, v);
+  assert.equal(npmPublishViolations(wf([], 'npm publish --no-provenance')).length, 1);
+  assert.equal(npmPublishViolations(wf([], 'npm publish --provenance=false')).length, 1);
+  assert.deepEqual(npmPublishViolations(wf(['        env:', "          NPM_CONFIG_PROVENANCE: 'false'"], 'npm publish --provenance')), []);
+  const jobOff = ["env:", "  NPM_CONFIG_PROVENANCE: 'true'", 'jobs:', '  publish:', '    env:',
+    '      NPM_CONFIG_PROVENANCE: ${{ false }}', '    steps:', '      - run: npm publish'].join('\n');
+  assert.equal(npmPublishViolations(jobOff).length, 1);
+});
+
+test('binaryViolations: an S3-only binary publish needs SHA256SUMS + attestation, in order', () => {
+  const s3Only = [
+    'jobs:', '  publish:', '    environment: release', '    permissions:', '      id-token: write', '    steps:',
+    '      - uses: aws-actions/configure-aws-credentials@v5', '        with:', '          role-to-assume: r',
+    '      - run: aws s3 cp dist/x s3://b/x',
+  ].join('\n');
+  const why = binaryViolations(s3Only).join('\n');
+  assert.match(why, /without writing a SHA256SUMS/);
+  assert.match(why, /without actions\/attest-build-provenance/);
+  // S3 mirror moved above signing: the order check sees it.
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const mirrorFirst = GOOD.replace(mirror, '')
+    .replace("      - run: (cd dist && sha256sum -- * > SHA256SUMS)", `${mirror}\n      - run: (cd dist && sha256sum -- * > SHA256SUMS)`);
+  assert.match(binaryViolations(mirrorFirst).join('\n'), /written, then attested, before any asset is published/);
+});
+
+test('binaryViolations: a skipped or failure-tolerant signing step is flagged', () => {
+  const at = '      - uses: actions/attest-build-provenance@v3\n';
+  for (const extra of ["        if: ${{ env.SIGN == 'yes' }}\n", '        continue-on-error: true\n']) {
+    const bad = GOOD.replace(at, at + extra);
+    assert.match(binaryViolations(bad).join('\n'), /attestation step must not be conditional/);
+    // Same key written first on the step item.
+    const first = GOOD.replace(at, `      - ${extra.trim()}\n        uses: actions/attest-build-provenance@v3\n`);
+    assert.match(binaryViolations(first).join('\n'), /attestation step must not be conditional/);
+  }
+});
+
+test('binaryViolations: a publish step overriding the success() gate is flagged', () => {
+  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  for (const cond of ['always()', '${{ failure() }}', '!cancelled()', '${{ !success() }}', '! success()', '>-\n          ${{ always() }}', 'success() || always()', '${{ success() || github.ref == \'refs/heads/main\' }}', 'success() == false', '${{ success() != true }}', 'success() && x || true', 'github.ref == \'x\' || success()', 'Always()', '${{ FAILURE() }}', '!Cancelled()', 'Success() || always()', 'SUCCESS() && ALWAYS()']) {
+    for (const bad of [GOOD.replace(pub, `${pub}\n        if: ${cond}`), GOOD.replace(pub, `      - if: ${cond}\n        run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x`)])
+      assert.match(binaryViolations(bad).join('\n'), /may only use `success\(\)`/, cond);
+  }
+  for (const ok of ['success()', '${{ success() && github.ref == \'refs/heads/main\' }}', '>-\n          success()'])
+    assert.deepEqual(binaryViolations(GOOD.replace(pub, `${pub}\n        if: ${ok}`)), [], ok);
+});
+
+test('binaryViolations: build legs must not inherit workflow-level contents: write', () => {
+  const bad = GOOD.replace('  contents: read', '  contents: write')
+    .replace('jobs:\n', 'jobs:\n  build:\n    steps:\n      - run: make\n');
+  assert.match(binaryViolations(bad).join('\n'), /build: inherits workflow-level `contents: write`/);
+});
+
+test('npmPublishViolations: each publish in a step is judged on its own flags', () => {
+  const wf = (run) => ['jobs:', '  publish:', '    steps:', '      - name: Publish', '        run: |',
+    ...run.map((r) => `          ${r}`)].join('\n');
+  assert.equal(npmPublishViolations(wf(['npm publish ./a', 'npm publish ./b --provenance'])).length, 1);
+  assert.equal(npmPublishViolations(wf(['npm publish ./a && npm publish ./b --provenance'])).length, 1);
+  assert.deepEqual(npmPublishViolations(wf(['npm publish ./a --provenance', 'npm publish ./b --provenance'])), []);
+  const envOn = ['env:', "  NPM_CONFIG_PROVENANCE: 'true'", wf(['npm publish ./a', 'npm publish ./b --no-provenance'])].join('\n');
+  assert.equal(npmPublishViolations(envOn).length, 1);
+});
+
+test('binaryViolations: a build job granting itself contents: write is flagged', () => {
+  const bad = GOOD.replace('jobs:\n', 'jobs:\n  build:\n    permissions:\n      contents: write\n    steps:\n      - run: make\n');
+  assert.match(binaryViolations(bad).join('\n'), /build: grants `contents: write` but does not publish/);
+  const allWrite = GOOD.replace('jobs:\n', 'jobs:\n  build:\n    permissions: write-all\n    steps:\n      - run: make\n');
+  assert.match(binaryViolations(allWrite).join('\n'), /build: grants `contents: write` but does not publish/);
+  const readOnly = GOOD.replace('jobs:\n', 'jobs:\n  build:\n    permissions:\n      contents: read\n    steps:\n      - run: make\n');
+  assert.deepEqual(binaryViolations(readOnly), []);
+});
+
+test('binaryViolations: artifact downloads must fail on digest mismatch and be verified complete', () => {
+  const sums = '      - run: (cd dist && sha256sum -- * > SHA256SUMS)\n';
+  const dl = (ref, extra = []) => ['      - uses: actions/download-artifact@' + ref, '        with:', '          path: dist',
+    '          pattern: x-*', ...extra].join('\n') + '\n';
+  const verify = '      - run: scripts/verify-release-artifacts.sh dist\n';
+  const v8 = '9000827ccba6bdab643e8b6fd33ac0654aef8333';
+  assert.deepEqual(binaryViolations(GOOD.replace(sums, dl(v8) + verify + sums)), []);
+  assert.deepEqual(binaryViolations(GOOD.replace(sums, dl('v8', ['          digest-mismatch: error']) + verify + sums)), []);
+  assert.match(binaryViolations(GOOD.replace(sums, dl('37930b1c2abaa49bbe596cd826c3c89aef350131') + verify + sums)).join('\n'), /does not fail on a digest mismatch/);
+  assert.match(binaryViolations(GOOD.replace(sums, dl('v7') + verify + sums)).join('\n'), /does not fail on a digest mismatch/);
+  for (const mode of ['warn', "'ignore'", 'info'])
+    assert.match(binaryViolations(GOOD.replace(sums, dl(v8, [`          digest-mismatch: ${mode}`]) + verify + sums)).join('\n'), /digest-mismatch: error/, mode);
+  assert.match(binaryViolations(GOOD.replace(sums, dl(v8) + sums)).join('\n'), /verified complete/);
+  assert.match(binaryViolations(GOOD.replace(sums, dl(v8) + sums + verify)).join('\n'), /verified complete/);
+  for (const key of ['if: always()', 'continue-on-error: true']) {
+    const dlBad = dl(v8).replace('        with:', `        ${key}\n        with:`);
+    assert.match(binaryViolations(GOOD.replace(sums, dlBad + verify + sums)).join('\n'), /artifact download must not be conditional/, key);
+    const vBad = verify + `        ${key}\n`;
+    assert.match(binaryViolations(GOOD.replace(sums, dl(v8) + vBad + sums)).join('\n'), /artifact-set check must not be conditional/, key);
+  }
+});
+
+test('verify-release-artifacts: the downloaded set must equal the run\'s Build legs', () => {
+  const run = (jobs, files) => {
+    const tmp = mkdtempSync(join(tmpdir(), 'vra-'));
+    const bin = join(tmp, 'bin'), dist = join(tmp, 'dist');
+    mkdirSync(bin); mkdirSync(dist);
+    writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash\nprintf '%s\\n' ${jobs.map((j) => JSON.stringify(j)).join(' ')} | sed -n 's/^Build //p'\n`, { mode: 0o755 });
+    for (const f of files) writeFileSync(join(dist, f), f);
+    const r = spawnSync('bash', [join(dirname(fileURLToPath(import.meta.url)), 'verify-release-artifacts.sh'), dist],
+      { env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '1' }, encoding: 'utf8' });
+    rmSync(tmp, { recursive: true, force: true });
+    return r.status;
+  };
+  const jobs = ['Generate', 'Build a', 'Build b.exe', 'Attach'];
+  assert.equal(run(jobs, ['a', 'b.exe']), 0);
+  assert.equal(run(jobs, ['a', 'b.exe', 'SHA256SUMS']), 1, 'a downloaded SHA256SUMS fails (it would be hashed into the new manifest)');
+  assert.equal(run(jobs, ['a']), 1, 'a missing platform fails');
+  assert.equal(run(jobs, ['a', 'b.exe', 'c']), 1, 'an unexpected file fails');
+  assert.equal(run(['Attach'], []), 1, 'no build legs fails closed');
+});
+
+test('binaryViolations: attestation after the upload is flagged', () => {
+  const reordered = GOOD.replace(
+    "      - uses: actions/attest-build-provenance@v3\n        with:\n          subject-checksums: dist/SHA256SUMS\n", '')
+    .replace("      - run: aws s3 cp", "      - uses: actions/attest-build-provenance@v3\n        with:\n          subject-checksums: dist/SHA256SUMS\n      - run: aws s3 cp");
+  assert.match(binaryViolations(reordered).join('\n'), /written, then attested, before any asset is published/);
+});
+
+test('binaryViolations: gh release create with files counts as a publish', () => {
+  assert.equal(releaseCreateAttachesAssets('gh release create v1 dist/a.bin --repo o/r --title t'), true);
+  assert.equal(releaseCreateAttachesAssets('gh release create "$tag" --repo o/r --draft --title "a b" --notes n'), false);
+  const bad = ['jobs:', '  rel:', '    steps:', '      - run: gh release create v1 dist/* --notes x'].join('\n');
+  assert.equal(publishesBinaryAssets(bad), true);
+  assert.match(binaryViolations(bad).join('\n'), /rel: publishes binaries without writing a SHA256SUMS/);
+});
+
+test('binaryViolations: --clobber on a continuation line is flagged', () => {
+  const multi = ['jobs:', '  up:', '    steps:', '      - run: |', '          gh release upload v1 dist/a \\',
+    '            --repo o/r \\', '            --clobber'].join('\n');
+  assert.match(binaryViolations(stripComments(multi)).join('\n'), /--clobber/);
+  assert.match(binaryViolations(multi).join('\n'), /--clobber/);
+  assert.equal(CLOBBER.test(stripComments('gh release upload v1 a \\\n  --clobber')), true);
+});
+
+test('provenanceViolations: disabling provenance is flagged', () => {
+  assert.equal(provenanceViolations("NPM_CONFIG_PROVENANCE: 'false'").length, 1);
+  assert.equal(provenanceViolations('env: { ...process.env, NPM_CONFIG_PROVENANCE: "false" }').length, 1);
+  assert.equal(provenanceViolations('"publishConfig": { "provenance": false }').length, 1);
+  assert.equal(provenanceViolations('run: npm publish --no-provenance').length, 1);
+  assert.equal(provenanceViolations('NPM_CONFIG_PROVENANCE: ${{ false }}').length, 1);
+  assert.deepEqual(provenanceViolations("NPM_CONFIG_PROVENANCE: 'true'"), []);
+});
+
+test('every binary publish is checksummed, attested, and free of long-lived credentials', () => {
+  // Non-vacuous: both binary trains must still be recognised as publishing.
+  const publishing = workflows().filter(({ text }) => publishesBinaryAssets(text)).map(({ file }) => file);
+  assert.deepEqual(publishing.sort(), ['publish-c8ctl-binaries.yml', 'publish-processos-binaries.yml']);
+  const offenders = workflows().flatMap(({ file, text }) => binaryViolations(text).map((w) => `${file}: ${w}`));
+  for (const { file, text } of RELEASE_SCRIPTS)
+    if (CLOBBER.test(text)) offenders.push(`${file}: overwrites release assets with --clobber`);
+  assert.deepEqual(offenders, []);
+});
+
+test('every npm publish workflow enables provenance; manifests do not force it (local bootstrap)', () => {
+  const missing = workflows().flatMap(({ file, text }) => npmPublishViolations(text).map((w) => `${file}: ${w}`));
+  assert.deepEqual(missing, []);
+  // Non-vacuous: the npm trains are still recognised as publishing.
+  assert.ok(workflows().filter(({ text }) => splitSteps(text).some((s) => NPM_PUBLISH.test(s.text))).length >= 5);
+  // npm rejects provenance outside a supported CI provider, so forcing it in a
+  // manifest or release script breaks the documented local first publish.
+  const forced = [...RELEASE_SCRIPTS, ...npmManifests()]
+    .filter(({ text }) => /NPM_CONFIG_PROVENANCE\s*[:=]\s*["']?true\b|"provenance"\s*:\s*true\b/.test(text))
+    .map(({ file }) => file);
+  assert.deepEqual(forced, []);
+});
+
+test('no workflow or release script disables npm provenance', () => {
+  const offenders = [...workflows(), ...RELEASE_SCRIPTS, ...npmManifests()].flatMap(({ file, text }) =>
+    provenanceViolations(text).map((w) => `${file}: ${w}`),
+  );
+  assert.deepEqual(offenders, []);
+});
+
+// Behavioural: run publish-release-assets.sh against a fake `gh` backed by a
+// directory. `release/.draft` marks a draft; `release/.state.<name>` overrides
+// an asset's upload state; `release/.nodigest` hides digests (older GitHub);
+// `release/.corrupt` makes every upload "succeed" while storing other bytes.
+function runPublish(setup) {
+  const root = mkdtempSync(join(tmpdir(), 'pra-'));
+  const rel = join(root, 'release'), dist = join(root, 'dist'), bin = join(root, 'bin');
+  mkdirSync(dist); mkdirSync(bin);
+  writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash
+rel=${JSON.stringify(rel)}
+case "$1 $2" in
+  "release view")
+    [ -d "$rel" ] || exit 1
+    [[ " $* " == *" --json "* ]] || exit 0
+    d=false; [ -f "$rel/.draft" ] && d=true
+    printf '{"isDraft":%s,"assets":[' "$d"; sep=""
+    for f in "$rel"/*; do
+      [ -e "$f" ] || continue; n="$(basename "$f")"; st=uploaded
+      [ -f "$rel/.state.$n" ] && st="$(cat "$rel/.state.$n")"
+      dg="sha256:$(sha256sum "$f" | cut -d' ' -f1)"; [ -f "$rel/.nodigest" ] && dg=""
+      printf '%s{"name":"%s","state":"%s","digest":"%s"}' "$sep" "$n" "$st" "$dg"; sep=,
+    done
+    printf ']}\\n';;
+  "release create") mkdir -p "$rel"; [[ " $* " == *" --draft "* ]] && touch "$rel/.draft"; echo "$*" > "$rel/.create";;
+  "release upload") cp "$4" "$rel/"; [ -f "$rel/.corrupt" ] && echo corrupt >> "$rel/$(basename "$4")"; :;;
+  "release edit") [[ " $* " == *" --draft=false "* ]] && rm -f "$rel/.draft";;
+  "release download")
+    d="" p=""; while [ $# -gt 0 ]; do [ "$1" = --dir ] && d="$2"; [ "$1" = --pattern ] && p="$2"; shift; done
+    mkdir -p "$d"; cp "$rel/$p" "$d/";;
+  *) exit 2;;
+esac
+`, { mode: 0o755 });
+  writeFileSync(join(dist, 'a.bin'), 'build-2');
+  writeFileSync(join(dist, 'b.bin'), 'b');
+  execFileSync('bash', ['-c', 'sha256sum a.bin b.bin > SHA256SUMS'], { cwd: dist });
+  setup(rel, dist);
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'publish-release-assets.sh');
+  const r = spawnSync('bash', [script, 'o/r', 'v1', dist, 't', 'n'], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: 'utf8' });
+  const files = existsSync(rel) ? readdirSync(rel).filter((f) => !f.startsWith('.')).sort() : [];
+  const draft = existsSync(join(rel, '.draft'));
+  const created = existsSync(join(rel, '.create')) ? readFileSync(join(rel, '.create'), 'utf8') : '';
+  rmSync(root, { recursive: true, force: true });
+  return { status: r.status, files, draft, created, stderr: r.stderr };
+}
+
+/** Seed the fake release with `files` ({name: content}) plus a SHA256SUMS over `sums` names. */
+function seed(rel, files, sums = []) {
+  mkdirSync(rel, { recursive: true });
+  for (const [n, c] of Object.entries(files)) writeFileSync(join(rel, n), c);
+  if (sums.length) execFileSync('bash', ['-c', `sha256sum ${sums.join(' ')} > SHA256SUMS`], { cwd: rel });
+}
+
+test('publish-release-assets: fresh release is created as a draft, filled, then published', () => {
+  const r = runPublish(() => {});
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.files, ['SHA256SUMS', 'a.bin', 'b.bin']);
+  assert.match(r.created, /--draft/);
+  assert.equal(r.draft, false);
+});
+
+test('publish-release-assets: an identical re-run is idempotent and publishes a leftover draft', () => {
+  const r = runPublish((rel, dist) => {
+    seed(rel, { 'a.bin': 'build-2' });
+    execFileSync('cp', [join(dist, 'SHA256SUMS'), rel]);
+    writeFileSync(join(rel, '.draft'), '');
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.files, ['SHA256SUMS', 'a.bin', 'b.bin']);
+  assert.equal(r.draft, false);
+});
+
+test('publish-release-assets: identical re-run verifies by download when GitHub reports no digest', () => {
+  const r = runPublish((rel, dist) => {
+    seed(rel, { 'a.bin': 'build-2', '.nodigest': '', '.draft': '' });
+    execFileSync('cp', [join(dist, 'SHA256SUMS'), rel]);
+  });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('publish-release-assets: partial earlier upload without SHA256SUMS fails closed', () => {
+  const r = runPublish((rel) => seed(rel, { 'a.bin': 'build-1' }));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /not covered by its published SHA256SUMS/);
+  assert.deepEqual(r.files, ['a.bin']);
+});
+
+test('publish-release-assets: a different published SHA256SUMS fails closed before any upload', () => {
+  // Manifest-first interrupted run of ANOTHER build: only SHA256SUMS made it up.
+  const r = runPublish((rel) => {
+    seed(rel, { 'a.bin': 'build-1', 'b.bin': 'b' }, ['a.bin', 'b.bin']);
+    rmSync(join(rel, 'a.bin')); rmSync(join(rel, 'b.bin'));
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /SHA256SUMS that differs/);
+  assert.deepEqual(r.files, ['SHA256SUMS']);
+});
+
+test('publish-release-assets: an asset whose bytes do not match the manifest fails closed', () => {
+  // Same manifest as ours, but the uploaded a.bin is other content (e.g. truncated).
+  const r = runPublish((rel, dist) => {
+    seed(rel, { 'a.bin': '' });
+    execFileSync('cp', [join(dist, 'SHA256SUMS'), rel]);
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /refusing to replace/);
+});
+
+test('publish-release-assets: a not-fully-uploaded asset fails closed', () => {
+  const r = runPublish((rel, dist) => {
+    seed(rel, { 'a.bin': 'build-2', '.state.a.bin': 'starter' });
+    execFileSync('cp', [join(dist, 'SHA256SUMS'), rel]);
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /not fully uploaded/);
+});
+
+test('publish-release-assets: a remote SHA256SUMS differing only in trailing text fails closed', () => {
+  const r = runPublish((rel, dist) => {
+    seed(rel, { '.draft': '' });
+    writeFileSync(join(rel, 'SHA256SUMS'), readFileSync(join(dist, 'SHA256SUMS'), 'utf8').replace(/a\.bin\n/, 'a.bin junk\n'));
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /SHA256SUMS that differs/);
+});
+
+test('publish-release-assets: a local file outside SHA256SUMS fails before any release change', () => {
+  const r = runPublish((rel, dist) => writeFileSync(join(dist, 'stray.txt'), 'x'));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /exactly SHA256SUMS and the files it lists/);
+  assert.deepEqual(r.files, []);
+  assert.equal(r.created, '', 'no draft may be created when local validation fails');
+});
+
+test('publish-release-assets: an upload that stores different bytes is never published', () => {
+  const r = runPublish((rel) => seed(rel, { '.draft': '', '.corrupt': '' }));
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /differs|refusing to replace/);
+  assert.equal(r.draft, true);
+});
+
+test('publish-release-assets: an extra asset already on the release fails closed', () => {
+  const r = runPublish((rel, dist) => {
+    seed(rel, { 'stray.bin': 'x', '.draft': '' });
+    execFileSync('cp', [join(dist, 'SHA256SUMS'), rel]);
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /not listed in this build's SHA256SUMS: stray\.bin/);
+  assert.equal(r.draft, true);
+});
+
+test('publish-release-assets: an incomplete PUBLIC release is never uploaded to', () => {
+  const r = runPublish((rel, dist) => {
+    seed(rel, { 'a.bin': 'build-2' });
+    execFileSync('cp', [join(dist, 'SHA256SUMS'), rel]);
+  });
+  assert.notEqual(r.status, 0);
+  assert.match(r.stderr, /already public but lacks: b\.bin/);
+  assert.deepEqual(r.files, ['SHA256SUMS', 'a.bin']);
+});
+
+test('publish-release-assets: a complete PUBLIC release is a no-op', () => {
+  const r = runPublish((rel, dist) => {
+    seed(rel, { 'a.bin': 'build-2', 'b.bin': 'b' });
+    execFileSync('cp', [join(dist, 'SHA256SUMS'), rel]);
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.files, ['SHA256SUMS', 'a.bin', 'b.bin']);
+});
+
+test('binaryViolations: a conditional or non-blocking SHA256SUMS writer is flagged', () => {
+  const sums = '      - run: (cd dist && sha256sum -- * > SHA256SUMS)\n';
+  for (const extra of ["        if: ${{ env.SUMS == 'yes' }}\n", '        continue-on-error: true\n']) {
+    const bad = GOOD.replace(sums, sums + extra);
+    assert.match(binaryViolations(bad).join('\n'), /SHA256SUMS writer must not be conditional/, extra);
+  }
+});
+
+test('binaryViolations: a build job feeding the publisher must download with digest-mismatch: error', () => {
+  const build = (ref, extra = '') => GOOD.replace('jobs:\n', `jobs:\n  build:\n    steps:\n      - uses: actions/download-artifact@${ref}\n        with:\n          name: prebuilt-sources\n${extra}`);
+  assert.deepEqual(binaryViolations(build('v8', '          digest-mismatch: error\n')), []);
+  assert.match(binaryViolations(build('v7')).join('\n'), /build: downloads artifacts .* does not fail on a digest mismatch/);
+  assert.match(binaryViolations(build('v8', '          digest-mismatch: warn\n')).join('\n'), /build: download-artifact must keep `digest-mismatch: error`/);
+  for (const key of ['continue-on-error: true', 'if: always()'])
+    assert.match(binaryViolations(build('v8', `        ${key}\n`)).join('\n'), /build: the artifact download must not be conditional .* or tolerate failure/, key);
+});
+
+test('binaryViolations: every downloadable copy is verified before it is published or selected', () => {
+  const pre = '      - run: scripts/verify-release-dir.sh dist .github/workflows/w.yml\n';
+  const post = '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml dist/SHA256SUMS\n';
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x\n';
+  const G = `${GOOD}\n`;
+  const why = (t) => { assert.notEqual(t, G, 'mutation did not apply'); return binaryViolations(t).join('\n'); };
+  assert.deepEqual(binaryViolations(G), []);
+  assert.match(why(G.replace(pre, '')), /verify-release-dir\.sh after attestation/);
+  assert.match(why(G.replace(post, '')), /verify-published-release\.sh after the release is published/);
+  // Post-publish verification after the mirror is too late.
+  assert.match(why(G.replace(post, '').replace(mirror, mirror + post)), /verify-published-release\.sh after/);
+  // Marker bump is a pointer too.
+  assert.match(why(G.replace(post, '').replace(mirror, '      - run: jq . nanobpmn-binary.json\n')), /verify-published-release\.sh after/);
+  for (const extra of ['        if: always()\n', '        continue-on-error: true\n']) {
+    assert.match(why(G.replace(pre, pre + extra)), /verification steps must not be conditional/);
+    assert.match(why(G.replace(post, post + extra)), /verification steps must not be conditional/);
+  }
+  assert.match(why(G.replace(mirror, '      - run: aws s3 cp dist/x s3://b/x\n')), /never the local `dist`/);
+  assert.match(why(G.replace(post, post.replace(' dist/SHA256SUMS', ''))), /pass the locally verified SHA256SUMS/);
+  // A second GitHub release write after verification: verification no longer sees the final set.
+  assert.match(why(G.replace(post, post + '      - run: gh release upload v1 extra.bin\n')), /verify-published-release\.sh after the release is published/);
+});
+
+test('binaryViolations: a marker bump overriding the success() gate is flagged', () => {
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const marker = `${mirror}\n      - run: jq . nanobpmn-binary.json`;
+  assert.deepEqual(binaryViolations(GOOD.replace(mirror, marker)), []);
+  for (const cond of ['always()', '${{ failure() }}', '!cancelled()', 'success() || always()'])
+    assert.match(binaryViolations(GOOD.replace(mirror, `${marker}\n        if: ${cond}`)).join('\n'), /pointer step .* may only use `success\(\)`/, cond);
+});
+
+/** Run verify-published-release.sh against a fake gh; `rel` = {name: content}, `opts` = {draft, unattested}. */
+function runVerifyPublished(rel, { draft = false, unattested = [], sums, expected } = {}) {
+  const root = mkdtempSync(join(tmpdir(), 'vpr-'));
+  const relDir = join(root, 'rel'), bin = join(root, 'bin');
+  mkdirSync(relDir); mkdirSync(bin);
+  for (const [n, c] of Object.entries(rel)) writeFileSync(join(relDir, n), c);
+  const listed = sums ?? Object.keys(rel);
+  execFileSync('bash', ['-c', `sha256sum ${listed.join(' ')} > SHA256SUMS`], { cwd: relDir });
+  const exp = join(root, 'expected-SHA256SUMS');
+  if (expected) {
+    const ed = join(root, 'built'); mkdirSync(ed);
+    for (const [n, c] of Object.entries(expected)) writeFileSync(join(ed, n), c);
+    execFileSync('bash', ['-c', `sha256sum ${Object.keys(expected).join(' ')} > ${JSON.stringify(exp)}`], { cwd: ed });
+  }
+  else writeFileSync(exp, readFileSync(join(relDir, 'SHA256SUMS')));
+  writeFileSync(join(bin, 'gh'), `#!/usr/bin/env bash
+case "$1 $2" in
+  "release view") echo ${draft};;
+  "release download") d=""; while [ $# -gt 0 ]; do [ "$1" = --dir ] && d="$2"; shift; done; mkdir -p "$d"; cp ${JSON.stringify(relDir)}/* "$d/";;
+  "attestation verify") [ "$GH_TOKEN" = attest ] || exit 3
+    [ "$4 $5 $6 $7 $8 $9" = "--repo o/r --source-ref refs/tags/v1 --signer-workflow o/r/.github/workflows/w.yml" ] || { echo "fake gh: unexpected attestation args: $*" >&2; exit 4; }
+    case " ${unattested.join(' ')} " in *" $(basename "$3") "*) exit 1;; esac;;
+  *) exit 2;;
+esac
+`, { mode: 0o755 });
+  const script = join(dirname(fileURLToPath(import.meta.url)), 'verify-published-release.sh');
+  const r = spawnSync('bash', [script, 'o/r', 'v1', join(root, 'out'), '.github/workflows/w.yml', exp], {
+    env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, RELEASE_GH_TOKEN: 'rel', ATTEST_GH_TOKEN: 'attest', GITHUB_REPOSITORY: 'o/r', GITHUB_REF_NAME: 'v1' },
+    encoding: 'utf8',
+  });
+  rmSync(root, { recursive: true, force: true });
+  return r;
+}
+
+test('verify-published-release: a complete, checksummed, attested public release passes', () => {
+  const r = runVerifyPublished({ 'a.bin': 'a', 'b.bin': 'b' });
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('verify-published-release: fails closed on a draft, a missing attestation, or an unlisted asset', () => {
+  assert.match(runVerifyPublished({ 'a.bin': 'a' }, { draft: true }).stderr, /is a draft/);
+  assert.match(runVerifyPublished({ 'a.bin': 'a', 'b.bin': 'b' }, { unattested: ['b.bin'] }).stderr, /b\.bin has no build-provenance/);
+  assert.match(runVerifyPublished({ 'a.bin': 'a', 'b.bin': 'b' }, { sums: ['a.bin'] }).stderr, /exactly SHA256SUMS and the files it lists/);
+});
+
+test('verify-published-release: a valid subset (asset + manifest line removed) fails against the build set', () => {
+  const built = { 'a.bin': 'a', 'b.bin': 'b' };
+  assert.equal(runVerifyPublished(built, { expected: built }).status, 0);
+  // Release lost b.bin and its line, but the build matrix produced both.
+  assert.match(runVerifyPublished({ 'a.bin': 'a' }, { expected: built }).stderr, /differs from the verified build set/);
+  // Same names, replaced content (consistent manifest) also fails.
+  assert.match(runVerifyPublished({ 'a.bin': 'a', 'b.bin': 'X' }, { expected: built }).stderr, /differs from the verified build set|SHA256SUMS/);
+});

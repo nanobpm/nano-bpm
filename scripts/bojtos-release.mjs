@@ -14,9 +14,11 @@
 // Usage:
 //   node scripts/bojtos-release.mjs [--dry-run] [--tag <dist-tag>] [-- <extra npm publish args>]
 //
-// Provenance is force-disabled: nano-bpm is a private repository, and npm
-// provenance requires a public source repo (it would otherwise fail the
-// OIDC publish, which defaults provenance on).
+// Provenance (#2288): the environment is inherited, so the OIDC publish in
+// release-bojtos-npm.yml (which turns npm provenance on) records a
+// signed npm provenance attestation, while a local bootstrap publish (npm
+// rejects provenance outside a supported CI provider) still works.
+// scripts/release-supply-chain.test.mjs forbids disabling it.
 
 import { readFileSync, existsSync } from "node:fs";
 import { execFileSync } from "node:child_process";
@@ -101,9 +103,6 @@ function main() {
   execFileSync("npm", args, {
     cwd,
     stdio: "inherit",
-    // Private repo: never attempt provenance (it would hard-fail the OIDC
-    // publish, which defaults provenance on).
-    env: { ...process.env, NPM_CONFIG_PROVENANCE: "false" },
   });
 
   console.log(

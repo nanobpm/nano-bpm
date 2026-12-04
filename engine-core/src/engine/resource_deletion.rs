@@ -52,6 +52,50 @@ pub fn distributed_step(tombstoned: bool) -> DeletionStep {
     }
 }
 
+/// What a `FenceResourceDeletion` command does on one partition (#2279).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FenceStep {
+    /// The partition already holds the deletion tombstone: nothing to fence.
+    AlreadyDeleted,
+    /// Instances of the definition are still live on this partition: the
+    /// deletion is rejected, and nothing is fenced.
+    RejectLiveInstances,
+    /// The fence is already held: emit nothing (idempotent retry).
+    AlreadyFenced,
+    /// Install the fence: emit `ResourceDeletionFenced`.
+    Fence,
+}
+
+/// The decision for the cross-partition start fence of a resource deletion
+/// (#2279). The fence is checked at the partition's own log position, so a
+/// `CreateInstance` ordered before it is counted as live here, and one ordered
+/// after it is rejected by [`creation_fenced`]. There is no window between
+/// the live check and the fence.
+pub fn fence_step(tombstoned: bool, fenced: bool, live_instances: usize) -> FenceStep {
+    if tombstoned {
+        FenceStep::AlreadyDeleted
+    } else if live_instances > 0 {
+        FenceStep::RejectLiveInstances
+    } else if fenced {
+        FenceStep::AlreadyFenced
+    } else {
+        FenceStep::Fence
+    }
+}
+
+/// Whether releasing the fence emits `ResourceDeletionFenceReleased`: only
+/// when the fence is held, so a repeated release is a no-op.
+pub fn release_emits(fenced: bool) -> bool {
+    fenced
+}
+
+/// Whether a new instance of a definition is refused because a deletion fence
+/// is held on it (#2279). Refused retryably: the deletion either completes
+/// (the definition is then gone) or is rejected and releases the fence.
+pub fn creation_fenced(fenced: bool) -> bool {
+    fenced
+}
+
 /// The single canonical deletion decision. Only a process definition can have
 /// live instances; every other kind deletes unconditionally.
 pub fn deletion_step(kind: Option<DeletedResourceKind>, live_instances: usize) -> DeletionStep {
@@ -97,6 +141,10 @@ pub enum DispatchedStartStep {
     Suppress,
     /// Mint the instance on the surviving, active target.
     Start,
+    /// The surviving target is fenced by an in-flight deletion (#2279):
+    /// reject retryably (the delivery is NOT recorded). The sender re-delivers
+    /// and the start then resolves against the deletion's outcome.
+    DeletionInProgress,
 }
 
 /// Plain inputs to [`dispatched_start_step`], gathered by the engine.
@@ -114,6 +162,8 @@ pub struct DispatchedStartInputs {
     pub id_tombstoned: bool,
     /// The resolved target is suspended.
     pub target_suspended: bool,
+    /// A resource-deletion fence is held on the resolved target (#2279).
+    pub target_fenced: bool,
 }
 
 /// The single canonical receiving-side decision for a dispatched start
@@ -128,6 +178,8 @@ pub fn dispatched_start_step(i: DispatchedStartInputs) -> DispatchedStartStep {
     }
     if deleted || !i.target_present || i.target_suspended {
         DispatchedStartStep::Suppress
+    } else if i.target_fenced {
+        DispatchedStartStep::DeletionInProgress
     } else {
         DispatchedStartStep::Start
     }

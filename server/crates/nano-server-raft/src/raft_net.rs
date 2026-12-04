@@ -837,7 +837,8 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
-        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_RESOURCE_DELETION_FENCE, FEATURE_STAGED_DEPLOYMENT_INSTALL,
+        FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -918,6 +919,7 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                 Command::InstallDeployment { stage, .. } if !stage.is_publish() => {
                     FEATURE_STAGED_DEPLOYMENT_INSTALL
                 }
+                Command::FenceResourceDeletion { .. } => FEATURE_RESOURCE_DELETION_FENCE,
                 // The stranded-completion repair (#2087, #2145, #2118) ships
                 // inside the v0.16.0 upgrade boundary (quiesced all-nodes
                 // upgrade): no capability gate, so it requires nothing.
@@ -1227,6 +1229,16 @@ mod codec_tests {
             })]))
             .is_empty()
         );
+        // #2279: nor does its cross-partition start fence.
+        for release in [false, true] {
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::FenceResourceDeletion {
+                    resource_key: 1,
+                    release,
+                })])),
+                vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE]
+            );
+        }
         // The stranded-completion repair is an upgrade-boundary change, not a
         // capability-gated one: no shape of it requires a peer feature.
         for call_releases in [Vec::new(), vec![(2, 3)]] {

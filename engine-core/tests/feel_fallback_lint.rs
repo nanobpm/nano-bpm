@@ -113,7 +113,7 @@ const ALLOW: &[Allow] = &[
     },
     Allow {
         file: "command.rs",
-        contains: "crate::feel::eval_bool(condition, &variables)",
+        contains: "crate::feel::eval_bool(condition, variables)",
         rule: Rule::DirectFeel,
         count: 1,
         why: Why::Zeebe(

@@ -6990,11 +6990,618 @@ fn rejects_over_deep_feel_expression_at_deploy() {
     );
     match parse_bpmn(&in_text) {
         Err(ParseError::InvalidProcess { reason, .. }) => {
-            assert!(reason.contains("'f2'"), "{reason}")
+            assert!(reason.contains("'charge' -> 'done'"), "{reason}")
         }
         other => panic!("expected InvalidProcess, got {other:?}"),
     }
     // At the limit it still deploys.
     let ok = format!("={}1{}", "(".repeat(100), ")".repeat(100));
     assert!(parse_bpmn(&ORDER_BPMN.replace("type=\"payment\"", &format!("type=\"{ok}\""))).is_ok());
+}
+
+/// #2377: the deploy-time depth check reads only expression-bearing fields,
+/// each under its runtime marker rule. A literal name or documentation that
+/// happens to start with `=` is never evaluated, so it deploys.
+#[test]
+fn over_deep_literal_name_and_documentation_still_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let named = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" name="{deep}" sourceRef="charge" targetRef="done"><bpmn:documentation>{deep}</bpmn:documentation></bpmn:sequenceFlow>"#
+        ),
+    );
+    assert_ne!(named, ORDER_BPMN);
+    assert!(parse_bpmn(&named).is_ok(), "{:?}", parse_bpmn(&named));
+}
+
+/// #2377: a sequence-flow condition is FEEL with or without the `=` marker, so
+/// a markerless over-deep condition is rejected at deploy too.
+#[test]
+fn rejects_markerless_over_deep_flow_condition_at_deploy() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let xml = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done"><bpmn:conditionExpression>{deep}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+        ),
+    );
+    match parse_bpmn(&xml) {
+        Err(ParseError::InvalidProcess { reason, .. }) => {
+            assert!(
+                reason.contains("'charge' -> 'done'") && reason.contains("depth"),
+                "{reason}"
+            )
+        }
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+}
+
+/// #2377: extension headers and properties are static metadata copied
+/// verbatim, so an over-deep `=`-prefixed value is never evaluated and deploys.
+#[test]
+fn over_deep_literal_header_and_property_still_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let xml = ORDER_BPMN.replace(
+        r#"<zeebe:taskDefinition type="payment" />"#,
+        &format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:taskHeaders><zeebe:header key="k" value="{deep}" /></zeebe:taskHeaders><zeebe:properties><zeebe:property name="p" value="{deep}" /></zeebe:properties>"#
+        ),
+    );
+    assert_ne!(xml, ORDER_BPMN);
+    assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
+}
+
+/// #2377: a call activity's `calledElement` and a message / signal `name` are
+/// evaluated when `=`-marked, so an over-deep one is rejected at deploy.
+#[test]
+fn rejects_over_deep_called_element_and_event_names_at_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let cases = [
+        (
+            ORDER_BPMN.replace(
+                r#"<bpmn:endEvent id="done" />"#,
+                &format!(
+                    r#"<bpmn:endEvent id="done" /><bpmn:callActivity id="call" calledElement="{deep}" />"#
+                ),
+            ),
+            "'call'",
+        ),
+        (
+            ORDER_BPMN.replace(
+                "</bpmn:process>",
+                &format!(
+                    r#"<bpmn:intermediateCatchEvent id="wait"><bpmn:messageEventDefinition messageRef="msg" /></bpmn:intermediateCatchEvent></bpmn:process><bpmn:message id="msg" name="{deep}"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>"#
+                ),
+            ),
+            "'wait'",
+        ),
+        (
+            ORDER_BPMN.replace(
+                "</bpmn:process>",
+                &format!(
+                    r#"<bpmn:intermediateCatchEvent id="sigwait"><bpmn:signalEventDefinition signalRef="sig" /></bpmn:intermediateCatchEvent></bpmn:process><bpmn:signal id="sig" name="{deep}" />"#
+                ),
+            ),
+            "'sigwait'",
+        ),
+    ];
+    for (xml, owner) in cases {
+        assert_ne!(xml, ORDER_BPMN);
+        match parse_bpmn(&xml) {
+            Err(ParseError::InvalidProcess { reason, .. }) => {
+                assert!(
+                    reason.contains(owner) && reason.contains("depth"),
+                    "{reason}"
+                )
+            }
+            other => panic!("expected InvalidProcess for {owner}, got {other:?}"),
+        }
+    }
+}
+
+/// #2377: ignored vendor metadata sharing a condition's local name, and
+/// literal mapping targets, are never evaluated, so over-deep values deploy.
+#[test]
+fn over_deep_ignored_extension_condition_and_mapping_target_still_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let cases = [
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:condition>{}</zeebe:condition>"#,
+            &deep[1..]
+        ),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:ioMapping><zeebe:input source="=1" target="{deep}" /><zeebe:output source="=1" target="{deep}" /></zeebe:ioMapping>"#
+        ),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:script expression="=1" resultVariable="{deep}" />"#
+        ),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:loopCharacteristics inputCollection="=xs" inputElement="{deep}" outputCollection="{deep}" />"#
+        ),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:adHoc outputCollection="{deep}" />"#
+        ),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><vendor:meta xmlns:vendor="urn:v" note="{deep}">{deep}</vendor:meta>"#
+        ),
+        // Recognized extensions are read by attribute only: their text and
+        // non-expression attributes are never evaluated (#2377).
+        format!(r#"<zeebe:taskDefinition type="payment">{deep}</zeebe:taskDefinition>"#),
+        format!(r#"<zeebe:taskDefinition type="payment" vendorHint="{deep}" />"#),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:linkedResources><zeebe:linkedResource resourceId="r" bindingType="latest" resourceType="RPA" linkName="{deep}" /></zeebe:linkedResources>"#
+        ),
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:formDefinition externalReference="{deep}" />"#
+        ),
+        // Vendor extension children sharing a timer definition's local name
+        // are not timers and are never evaluated (#2377).
+        format!(
+            r#"<zeebe:taskDefinition type="payment" /><vendor:timeDuration xmlns:vendor="urn:v">{deep}</vendor:timeDuration><vendor:timeDate xmlns:vendor="urn:v">{deep}</vendor:timeDate><vendor:timeCycle xmlns:vendor="urn:v">{deep}</vendor:timeCycle>"#
+        ),
+    ];
+    for ext in cases {
+        let xml = ORDER_BPMN.replace(r#"<zeebe:taskDefinition type="payment" />"#, &ext);
+        assert_ne!(xml, ORDER_BPMN);
+        assert!(parse_bpmn(&xml).is_ok(), "{ext}: {:?}", parse_bpmn(&xml));
+    }
+}
+
+/// #2377: multi-instance / ad-hoc collection attributes are FEEL without a
+/// marker, so a markerless over-deep value is rejected at deploy.
+#[test]
+fn rejects_markerless_over_deep_collection_attributes_at_deploy() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let mi = |lc: String| {
+        format!(
+            r#"</bpmn:extensionElements><bpmn:multiInstanceLoopCharacteristics><bpmn:extensionElements>{lc}</bpmn:extensionElements></bpmn:multiInstanceLoopCharacteristics><bpmn:extensionElements>"#
+        )
+    };
+    let cases = [
+        mi(format!(
+            r#"<zeebe:loopCharacteristics inputCollection="{deep}" />"#
+        )),
+        mi(format!(
+            r#"<zeebe:loopCharacteristics inputCollection="=xs" outputElement="{deep}" />"#
+        )),
+        format!(r#"<zeebe:script expression="{deep}" resultVariable="r" />"#),
+    ];
+    for ext in cases {
+        let xml = ORDER_BPMN.replace(
+            r#"<zeebe:taskDefinition type="payment" />"#,
+            &format!(r#"<zeebe:taskDefinition type="payment" />{ext}"#),
+        );
+        assert_ne!(xml, ORDER_BPMN);
+        match parse_bpmn(&xml) {
+            Err(ParseError::InvalidProcess { reason, .. }) => {
+                assert!(
+                    reason.contains("'charge'") && reason.contains("depth"),
+                    "{reason}"
+                )
+            }
+            other => panic!("expected InvalidProcess for {ext}, got {other:?}"),
+        }
+    }
+}
+
+/// #2377: a `zeebe:loopCharacteristics` outside `multiInstanceLoopCharacteristics`
+/// is ignored by the walker, so its over-deep collection attributes must not
+/// block deployment of an ordinary service task.
+#[test]
+fn over_deep_stray_loop_characteristics_still_deploy() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let xml = ORDER_BPMN.replace(
+        r#"<zeebe:taskDefinition type="payment" />"#,
+        &format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:loopCharacteristics inputCollection="{deep}" outputElement="{deep}" />"#
+        ),
+    );
+    assert_ne!(xml, ORDER_BPMN);
+    parse_bpmn(&xml).expect("stray loopCharacteristics is ignored metadata");
+}
+
+/// #2377: content the walker ignores must not block deployment: `zeebe:adHoc`
+/// on a non-ad-hoc task, a `zeebe:script` without `resultVariable`, and a
+/// condition-named element inside documentation.
+#[test]
+fn over_deep_ignored_adhoc_script_and_documentation_still_deploy() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let cases = [
+        format!(r#"<zeebe:adHoc activeElementsCollection="{deep}" />"#),
+        format!(r#"<zeebe:adHoc outputElement="{deep}" />"#),
+        format!(r#"<zeebe:script expression="{deep}" />"#),
+        format!(
+            r#"</bpmn:extensionElements><bpmn:documentation><vendor:condition xmlns:vendor="urn:v">{deep}</vendor:condition></bpmn:documentation><bpmn:extensionElements>"#
+        ),
+    ];
+    for ext in cases {
+        let xml = ORDER_BPMN.replace(
+            r#"<zeebe:taskDefinition type="payment" />"#,
+            &format!(r#"<zeebe:taskDefinition type="payment" />{ext}"#),
+        );
+        assert_ne!(xml, ORDER_BPMN);
+        parse_bpmn(&xml).unwrap_or_else(|e| panic!("{ext} should deploy: {e:?}"));
+    }
+}
+
+/// #2377: `zeebe:adHoc` collection attributes on a real ad-hoc subprocess are
+/// FEEL without a marker, so an over-deep one is rejected.
+#[test]
+fn rejects_over_deep_adhoc_attributes_on_adhoc_subprocess() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    for adhoc in [
+        format!(r#"activeElementsCollection="{deep}""#),
+        format!(r#"outputCollection="out" outputElement="{deep}""#),
+    ] {
+        let xml = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="d">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:adHocSubProcess id="ah">
+      <bpmn:extensionElements><zeebe:adHoc {adhoc} /></bpmn:extensionElements>
+      <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="w" /></bpmn:extensionElements></bpmn:serviceTask>
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="ah" />
+    <bpmn:sequenceFlow id="f2" sourceRef="ah" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+        );
+        match parse_bpmn(&xml) {
+            Err(ParseError::InvalidProcess { reason, .. }) => {
+                assert!(
+                    reason.contains("'ah'") && reason.contains("depth"),
+                    "{reason}"
+                )
+            }
+            other => panic!("expected InvalidProcess for {adhoc}, got {other:?}"),
+        }
+    }
+}
+
+/// #2377: the walker concatenates an element's text across comment and CDATA
+/// splits, so the depth check must judge the concatenation, not each piece.
+#[test]
+fn rejects_over_deep_condition_split_by_comment_or_cdata() {
+    // Each piece nests about half the limit; only the concatenation exceeds it.
+    let half = crate::feel::MAX_NESTING_DEPTH / 2 + 1;
+    let open = "(".repeat(half);
+    let close = ")".repeat(half);
+    for body in [
+        format!("{open}<!-- split -->{open}1{close}<!-- split -->{close}"),
+        format!("{open}<![CDATA[{open}1{close}]]>{close}"),
+    ] {
+        let xml = ORDER_BPMN.replace(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+            &format!(
+                r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done"><bpmn:conditionExpression>{body}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+            ),
+        );
+        match parse_bpmn(&xml) {
+            Err(ParseError::InvalidProcess { reason, .. }) => {
+                assert!(
+                    reason.contains("'charge' -> 'done'") && reason.contains("depth"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected InvalidProcess for {body:?}, got {other:?}"),
+        }
+    }
+}
+
+/// #2377: a message's `zeebe:subscription correlationKey` is FEEL without a
+/// marker, so an over-deep one is rejected, naming the catch event that uses it.
+#[test]
+fn rejects_markerless_over_deep_correlation_key_at_deploy() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let xml = ORDER_BPMN.replace(
+        "</bpmn:process>",
+        &format!(
+            r#"<bpmn:intermediateCatchEvent id="wait"><bpmn:messageEventDefinition messageRef="msg" /></bpmn:intermediateCatchEvent></bpmn:process><bpmn:message id="msg" name="m"><bpmn:extensionElements><zeebe:subscription correlationKey="{deep}" /></bpmn:extensionElements></bpmn:message>"#
+        ),
+    );
+    assert_ne!(xml, ORDER_BPMN);
+    match parse_bpmn(&xml) {
+        Err(ParseError::InvalidProcess { reason, .. }) => {
+            assert!(
+                reason.contains("'wait'") && reason.contains("depth"),
+                "{reason}"
+            )
+        }
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+}
+
+/// #2377: extension children the walker only captures inside their container
+/// (mappings in `ioMapping`, listeners in their list, subscriptions in a
+/// message) are ignored metadata when stray, so over-deep values deploy.
+#[test]
+fn over_deep_stray_container_children_still_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let cases = [
+        format!(r#"<zeebe:input source="{deep}" target="x" />"#),
+        format!(r#"<zeebe:output source="{deep}" target="x" />"#),
+        format!(r#"<zeebe:executionListener type="{deep}" retries="{deep}" />"#),
+        format!(r#"<zeebe:taskListener type="{deep}" retries="{deep}" />"#),
+        format!(r#"<zeebe:subscription correlationKey="{}" />"#, &deep[1..]),
+    ];
+    for ext in cases {
+        let xml = ORDER_BPMN.replace(
+            r#"<zeebe:taskDefinition type="payment" />"#,
+            &format!(r#"<zeebe:taskDefinition type="payment" />{ext}"#),
+        );
+        assert_ne!(xml, ORDER_BPMN);
+        assert!(parse_bpmn(&xml).is_ok(), "{ext}: {:?}", parse_bpmn(&xml));
+    }
+}
+
+/// #2377: the tokenizer already decodes entities and keeps CDATA verbatim, so
+/// entity-looking text inside a CDATA FEEL string is not decoded again into
+/// nesting: the shallow string comparison deploys.
+#[test]
+fn entity_text_in_cdata_condition_is_not_re_decoded() {
+    let inner = format!(
+        "&quot; + {}1{} + &quot;",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let body = format!(r#"<![CDATA["{inner}" = "x"]]>"#);
+    let xml = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done"><bpmn:conditionExpression>{body}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+        ),
+    );
+    assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
+}
+
+/// #2377: the walker appends descendant text to an open condition's buffer,
+/// so nesting split between a condition's own text and a nested child is
+/// judged on the concatenation.
+#[test]
+fn rejects_over_deep_condition_split_by_nested_element() {
+    let half = crate::feel::MAX_NESTING_DEPTH / 2 + 1;
+    let open = "(".repeat(half);
+    let close = ")".repeat(half);
+    let body = format!("{open}<bpmn:documentation>{open}1{close}</bpmn:documentation>{close}");
+    let xml = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done"><bpmn:conditionExpression>{body}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+        ),
+    );
+    match parse_bpmn(&xml) {
+        Err(ParseError::InvalidProcess { reason, .. }) => {
+            assert!(
+                reason.contains("'charge' -> 'done'") && reason.contains("depth"),
+                "{reason}"
+            )
+        }
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+}
+
+/// #2377: a `completionCondition` outside a multi-instance loop or ad-hoc
+/// subprocess, and user-task extensions on a non-user task, are ignored by
+/// the walker, so their over-deep content must not block deployment.
+#[test]
+fn over_deep_stray_completion_condition_and_user_task_extensions_still_deploy() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let cases = [
+        format!(
+            r#"</bpmn:extensionElements><bpmn:completionCondition>{deep}</bpmn:completionCondition><bpmn:extensionElements>"#
+        ),
+        format!(r#"<zeebe:assignmentDefinition assignee="={deep}" />"#),
+        format!(r#"<zeebe:taskSchedule dueDate="={deep}" />"#),
+    ];
+    for ext in cases {
+        let xml = ORDER_BPMN.replace(
+            r#"<zeebe:taskDefinition type="payment" />"#,
+            &format!(r#"<zeebe:taskDefinition type="payment" />{ext}"#),
+        );
+        assert_ne!(xml, ORDER_BPMN);
+        parse_bpmn(&xml).unwrap_or_else(|e| panic!("{ext} should deploy: {e:?}"));
+    }
+}
+
+/// #2377: a hostile, absurdly deep document is refused as malformed before
+/// any per-element scan (a single linear pass).
+#[test]
+fn rejects_absurdly_deep_nesting_quickly() {
+    let n = 200_000;
+    let body = format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+    let xml = ORDER_BPMN.replace(
+        r#"<zeebe:taskDefinition type="payment" />"#,
+        &format!(r#"<zeebe:taskDefinition type="payment" />{body}"#),
+    );
+    match parse_bpmn(&xml) {
+        Err(ParseError::MalformedXml(reason)) => assert!(reason.contains("depth"), "{reason}"),
+        other => panic!("expected MalformedXml, got {other:?}"),
+    }
+    // Nesting just within the cap, with expression-named elements at every
+    // level, still scans linearly and deploys.
+    let n = super::MAX_ELEMENT_DEPTH - 20;
+    let body = format!(
+        "<bpmn:conditionExpression>{}1{}</bpmn:conditionExpression>",
+        "<bpmn:conditionExpression>".repeat(n),
+        "</bpmn:conditionExpression>".repeat(n)
+    );
+    let xml = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done">{body}</bpmn:sequenceFlow>"#
+        ),
+    );
+    assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
+}
+
+/// #2377: documentation and diagram interchange are never executed, so an
+/// over-deep expression-shaped element inside them does not block deploy.
+#[test]
+fn over_deep_content_in_documentation_and_diagram_still_deploys() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let xml = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done"><bpmn:documentation><bpmn:conditionExpression>{deep}</bpmn:conditionExpression><zeebe:taskDefinition type="{deep}" /></bpmn:documentation></bpmn:sequenceFlow>"#
+        ),
+    );
+    assert_ne!(xml, ORDER_BPMN);
+    assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
+    let diagram = format!(
+        r#"<bpmndi:BPMNDiagram xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"><bpmn:conditionExpression>{deep}</bpmn:conditionExpression></bpmndi:BPMNDiagram></bpmn:definitions>"#
+    );
+    let xml = ORDER_BPMN.replace("</bpmn:definitions>", &diagram);
+    assert_ne!(xml, ORDER_BPMN);
+    assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
+}
+
+/// The walker and the deploy depth validator must agree on ignored subtrees
+/// (#2377): a `zeebe:taskDefinition` inside a service task's documentation is
+/// neither captured as the job type nor depth-checked.
+#[test]
+fn documentation_inside_service_task_is_not_captured_by_the_walker() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    for doc_type in ["from-docs".to_string(), deep] {
+        let xml = ORDER_BPMN.replace(
+            r#"<bpmn:serviceTask id="charge">"#,
+            &format!(
+                r#"<bpmn:serviceTask id="charge"><bpmn:documentation><zeebe:taskDefinition type="{doc_type}" /></bpmn:documentation>"#
+            ),
+        );
+        assert_ne!(xml, ORDER_BPMN);
+        let defs = parse_bpmn(&xml).unwrap();
+        match &defs[0].element("charge").unwrap().kind {
+            ElementKind::ServiceTask { job_type, .. } => assert_eq!(job_type, "payment"),
+            other => panic!("unexpected kind {other:?}"),
+        }
+        // Documentation placed AFTER the real definition must not override it.
+        let xml = ORDER_BPMN.replace(
+            r#"<zeebe:taskDefinition type="payment" />"#,
+            &format!(
+                r#"<zeebe:taskDefinition type="payment" /><bpmn:documentation><zeebe:taskDefinition type="{doc_type}" /></bpmn:documentation>"#
+            ),
+        );
+        assert_ne!(xml, ORDER_BPMN);
+        let defs = parse_bpmn(&xml).unwrap();
+        match &defs[0].element("charge").unwrap().kind {
+            ElementKind::ServiceTask { job_type, .. } => assert_eq!(job_type, "payment"),
+            other => panic!("unexpected kind {other:?}"),
+        }
+    }
+}
+
+/// #2377: the depth check reads the built model, so a message or signal that
+/// no element references is never evaluated and deploys even when its name or
+/// correlation key nests past the FEEL depth limit.
+#[test]
+fn over_deep_unreferenced_message_and_signal_still_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let xml = ORDER_BPMN.replace(
+        "</bpmn:process>",
+        &format!(
+            r#"</bpmn:process><bpmn:message id="msg" name="{deep}"><bpmn:extensionElements><zeebe:subscription correlationKey="{deep}" /></bpmn:extensionElements></bpmn:message><bpmn:signal id="sig" name="{deep}" />"#
+        ),
+    );
+    assert_ne!(xml, ORDER_BPMN);
+    assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
+}
+
+/// #2377: the depth check and the walker cannot disagree about what is
+/// captured, because the check reads the walker's model. A task definition
+/// the walker captures without an `extensionElements` wrapper is judged; one
+/// it ignores at process level is not.
+#[test]
+fn depth_check_follows_walker_capture_not_xml_shape() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let unwrapped = ORDER_BPMN.replace(
+        r#"<bpmn:extensionElements>
+        <zeebe:taskDefinition type="payment" />
+      </bpmn:extensionElements>"#,
+        &format!(r#"<zeebe:taskDefinition type="{deep}" />"#),
+    );
+    assert_ne!(unwrapped, ORDER_BPMN);
+    match parse_bpmn(&unwrapped) {
+        Err(ParseError::InvalidProcess { reason, .. }) => {
+            assert!(reason.contains("'charge'"), "{reason}")
+        }
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+    let process_level = ORDER_BPMN.replace(
+        r#"<bpmn:startEvent id="start" />"#,
+        &format!(
+            r#"<bpmn:extensionElements><zeebe:taskDefinition type="{deep}" /></bpmn:extensionElements><bpmn:startEvent id="start" />"#
+        ),
+    );
+    assert_ne!(process_level, ORDER_BPMN);
+    assert!(
+        parse_bpmn(&process_level).is_ok(),
+        "{:?}",
+        parse_bpmn(&process_level)
+    );
 }
