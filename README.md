@@ -216,7 +216,8 @@ without it, or with a shorter one, the gateway refuses to start. Clients that
 are not on loopback then send `Authorization: Bearer <token>`.
 
 ```bash
-NANOBPM_API_TOKEN=$(openssl rand -hex 32) ./nanobpm-gateway-rest-server --listen-all
+export NANOBPM_API_TOKEN=$(openssl rand -hex 32)   # shared by the gateway and this shell
+./nanobpm-gateway-rest-server --listen-all &
 curl -H "Authorization: Bearer $NANOBPM_API_TOKEN" http://nano.internal:8080/v2/topology
 ```
 

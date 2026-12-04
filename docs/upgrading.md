@@ -91,7 +91,13 @@ On every node:
    `NANOBPMN_CLUSTER_TLS_CERT` and `NANOBPMN_CLUSTER_TLS_KEY` (TLS, with
    `https://` URLs in `NANOBPMN_NODES` and `NANOBPMN_INTERNAL_ADDR` set), plus
    `NANOBPMN_CLUSTER_TLS_CA` for mutual TLS. The secret alone is sent in the
-   clear on plain `ws://`.
+   clear on plain `ws://`. With `NANOBPMN_INTERNAL_ADDR` set, `/cluster` is
+   served only by that separate TLS listener, while peers still dial the
+   advertised `NANOBPMN_NODES` URL plus `/cluster`. So each node's advertised
+   `https://` URL must reach its internal listener: advertise the
+   `NANOBPMN_INTERNAL_ADDR` host:port itself, or route `<url>/cluster` to it
+   through your load balancer or proxy. Pointing the URL at the public gateway
+   port does not work (that port speaks plain HTTP).
 3. Nodes on separate hosts listen on a non-loopback address, so they also need
    `--listen <ip>` (or `NANOBPM_LISTEN`) and the same `NANOBPM_API_TOKEN` on
    every node: members send it on their calls to each other.

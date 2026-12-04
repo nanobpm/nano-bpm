@@ -27,19 +27,21 @@ export function docFiles() {
 /** Source trees (and file types) that read configuration. */
 const SOURCE_DIRS = ['server', 'engine-core', 'read-model', 'processos', 'engine-wasm', 'scripts', 'clients', 'console/src'];
 const SOURCE_EXT = new Set(['.rs', '.ts', '.tsx', '.mjs', '.js', '.cjs', '.sh', '.py']);
-/** Prefixes under which the OPERATOR chooses the rest of the name (secret
- * `<name>` is read from `NANOBPMN_SECRET_<name>`), so an example such as
- * `NANOBPMN_SECRET_SMTP_PASSWORD` is valid when the prefix itself is read. */
-const OPERATOR_NAMESPACES = ['NANOBPMN_SECRET_'];
+/** Documented EXAMPLE names whose suffix the operator chooses (secret
+ * `<name>` is read from `NANOBPMN_SECRET_<name>`), mapped to the prefix the
+ * code reads. Explicit, not a wildcard: every other name under such a prefix
+ * (e.g. `NANOBPMN_SECRET_RESOLUTION_ENABLED`) is a configuration setting and
+ * is validated in full. */
+export const OPERATOR_EXAMPLES = new Map([['NANOBPMN_SECRET_SMTP_PASSWORD', 'NANOBPMN_SECRET_']]);
 const SKIP_DIRS = new Set(['target', 'node_modules', 'dist', 'pkg', '.git', 'generated', 'generated-console']);
 
 /** Env-var names mentioned in a markdown text. A name ending in `_` is a
- * prefix (e.g. `NANOBPMN_SECRET_` in `NANOBPMN_SECRET_<name>`), and a
+ * prefix (e.g. `NANOBPMN_SECRET_` in `NANOBPMN_SECRET_<name>`, or `X_*`), and a
  * placeholder suffix is not part of the name, so both are checked as
  * prefixes. */
 export function envNames(markdown) {
   const names = new Set();
-  for (const m of markdown.matchAll(/\b((?:NANOBPMN?|NANO|PROCESSOS)_[A-Z0-9_]*[A-Z0-9])(_?<)?/g)) {
+  for (const m of markdown.matchAll(/\b((?:NANOBPMN?|NANO|PROCESSOS)_[A-Z0-9_]*[A-Z0-9])(_?<|_\*)?/g)) {
     names.add(m[2] ? `${m[1]}_` : m[1]);
   }
   return [...names].sort();
@@ -56,16 +58,21 @@ function walk(dir, out) {
   return out;
 }
 
-/** Whether `name` is read somewhere: a quoted literal (`"NAME"`, `'NAME=`,
- * `` `NAME_ ``), a shell expansion (`$NAME`, `${NAME`) or a shell assignment. */
+/** Whether `name` is read somewhere: a quoted literal (`"NAME"`, `'NAME=`),
+ * a shell expansion (`$NAME`, `${NAME`) or a shell assignment. A concrete
+ * name must end at an identifier boundary, so a truncated doc name
+ * (`NANOBPM_API_TOKE`) does not match the literal `"NANOBPM_API_TOKEN"`; a
+ * prefix (ending in `_`) may be followed by more characters. */
 export function isReferenced(name, sources) {
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`["'\`]${esc}|\\$\\{?${esc}\\b|^\\s*(export\\s+)?${esc}=`, 'm');
+  const end = name.endsWith('_') ? '' : '(?![A-Za-z0-9_])';
+  const re = new RegExp(`["'\`]${esc}${end}|\\$\\{?${esc}${end}|^\\s*(export\\s+)?${esc}=`, 'm');
   return sources.some((s) => re.test(s));
 }
 
 test('envNames extracts names and prefixes', () => {
-  assert.deepEqual(envNames('Set `NANOBPM_API_TOKEN` and `NANOBPMN_SECRET_<name>`; `PROCESSOS_BIND`.'), [
+  assert.deepEqual(envNames('Set `NANOBPM_API_TOKEN` and `NANOBPMN_SECRET_<name>`; `PROCESSOS_BIND`; `NANOBPMN_CLUSTER_TLS_*`.'), [
+    'NANOBPMN_CLUSTER_TLS_',
     'NANOBPMN_SECRET_',
     'NANOBPM_API_TOKEN',
     'PROCESSOS_BIND',
@@ -79,6 +86,20 @@ test('isReferenced needs a real use, not a comment mention', () => {
   assert.ok(!isReferenced('NANOBPM_LISTEN', ['"NANOBPM_LISTEX"']));
 });
 
+test('isReferenced rejects truncated names but accepts explicit prefixes', () => {
+  assert.ok(!isReferenced('NANOBPM_API_TOKE', ['"NANOBPM_API_TOKEN"']));
+  assert.ok(!isReferenced('NANOBPM_API_TOKE', ['echo $NANOBPM_API_TOKEN']));
+  assert.ok(!isReferenced('NANOBPM_API_TOKE', ['echo ${NANOBPM_API_TOKEN}']));
+  assert.ok(!isReferenced('NANOBPM_API_TOKE', ['export NANOBPM_API_TOKEN=x']));
+  assert.ok(isReferenced('NANOBPMN_SECRET_', ['format!("NANOBPMN_SECRET_{name}")']));
+});
+
+test('only explicit secret examples are exempt from full-name validation', () => {
+  assert.equal(OPERATOR_EXAMPLES.get('NANOBPMN_SECRET_RESOLUTION_ENABLEDD'), undefined);
+  assert.equal(OPERATOR_EXAMPLES.get('NANOBPMN_SECRET_ENV_PREFIXX'), undefined);
+  assert.ok(!isReferenced('NANOBPMN_SECRET_RESOLUTION_ENABLEDD', ['"NANOBPMN_SECRET_RESOLUTION_ENABLED"']));
+});
+
 test('every env var named in the operator docs is read by the code', () => {
   const sources = SOURCE_DIRS.filter((d) => existsSync(join(root, d)))
     .flatMap((d) => walk(join(root, d), []))
@@ -86,8 +107,7 @@ test('every env var named in the operator docs is read by the code', () => {
   const missing = [];
   for (const doc of docFiles()) {
     for (const name of envNames(readFileSync(join(root, doc), 'utf8'))) {
-      const ns = OPERATOR_NAMESPACES.find((p) => name.startsWith(p) && name !== p);
-      if (!isReferenced(ns ?? name, sources)) missing.push(`${doc}: ${name}`);
+      if (!isReferenced(OPERATOR_EXAMPLES.get(name) ?? name, sources)) missing.push(`${doc}: ${name}`);
     }
   }
   assert.deepEqual(missing, [], `documented env vars not found in the code:\n${missing.join('\n')}`);
