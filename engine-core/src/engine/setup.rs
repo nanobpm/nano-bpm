@@ -362,6 +362,14 @@ impl Engine {
         self.state.resource_deletion_fence_used
     }
 
+    /// Whether this partition has EVER recorded a `deleteHistory` cleanup
+    /// intent on a resource deletion (#2280). One-way (the intent set is
+    /// sticky) and survives snapshot recovery, so the server re-derives the
+    /// `resource-deletion-history-intent-v1` peer requirement after a restart.
+    pub fn resource_deletion_history_intent_ever_used(&self) -> bool {
+        !self.state.history_cleanup_intents.is_empty()
+    }
+
     /// Whether this partition has EVER buffered a message (#1874). One-way:
     /// the buffer sequence cursor is never reset (an expired message leaves
     /// its slot behind) and survives snapshot recovery, so the retained

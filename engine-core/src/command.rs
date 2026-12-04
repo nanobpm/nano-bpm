@@ -149,6 +149,15 @@ pub enum Command {
         resource_key: Key,
         #[cfg_attr(feature = "serde", serde(default))]
         distributed: Option<crate::engine::resource_deletion::DeletedResourceKind>,
+        /// `deleteHistory: true` (#2280): recorded on the emitted
+        /// [`Event::ResourceDeleted`] as the durable history-cleanup intent
+        /// (only meaningful for a process definition). Additive: absent (and
+        /// omitted when `false`) in older records.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        delete_history: bool,
     },
     /// The cross-partition start fence of a resource deletion (#2279),
     /// proposed through the own Raft log of every partition other than the
@@ -1494,8 +1503,13 @@ impl Command {
             Command::DeleteResource {
                 resource_key,
                 distributed,
+                delete_history,
             } => {
                 h.key(*resource_key);
+                // Only when set, so a pre-#2280 command keeps its fingerprint.
+                if *delete_history {
+                    h.str("delete_history");
+                }
                 if let Some(kind) = distributed {
                     h.str(match kind {
                         crate::engine::resource_deletion::DeletedResourceKind::Process => "process",

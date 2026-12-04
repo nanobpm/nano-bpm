@@ -1301,6 +1301,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::DeleteResource {
         resource_key: find(&doomed, "GenericResourceDeployed", "resource_key").unwrap_or(0),
         distributed: None,
+        delete_history: false,
     });
     // #2279: fence a resource deletion, then release the fence (the deletion
     // was rejected elsewhere), so both fence records are exercised.

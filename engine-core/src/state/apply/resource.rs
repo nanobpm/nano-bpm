@@ -273,11 +273,22 @@ pub(super) fn apply_resource_deletion_fence(state: &mut State, resource_key: Key
 /// tombstone that keeps an out-of-order deploy copy from resurrecting it.
 /// Idempotent: re-applying (replay, re-seed) finds nothing left to remove.
 pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
-    let Event::ResourceDeleted { resource_key, kind } = event else {
+    let Event::ResourceDeleted {
+        resource_key,
+        kind,
+        delete_history,
+    } = event
+    else {
         return;
     };
     let key = *resource_key;
     state.deleted_resources.insert(key, *kind);
+    // The durable `deleteHistory` cleanup intent (#2280), process definitions
+    // only (the only kind whose history a deletion cleans up). Sticky: a
+    // re-applied record without the flag never clears it.
+    if *delete_history && *kind == crate::engine::resource_deletion::DeletedResourceKind::Process {
+        state.history_cleanup_intents.insert(key);
+    }
     // The deletion completes the fence (#2279): the tombstone now refuses
     // new instances on its own.
     state.deletion_fenced_resources.remove(&key);

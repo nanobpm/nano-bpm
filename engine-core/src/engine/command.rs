@@ -3820,6 +3820,7 @@ impl Engine {
             Command::DeleteResource {
                 resource_key,
                 distributed: Some(kind),
+                delete_history,
             } => {
                 // A per-partition copy (#1954): the deletion was decided on the
                 // deployment partition; apply it here at this log position
@@ -3828,7 +3829,14 @@ impl Engine {
                 if resource_deletion::distributed_step(tombstoned)
                     == resource_deletion::DeletionStep::Delete
                 {
-                    self.emit(&mut log, Event::ResourceDeleted { resource_key, kind });
+                    self.emit(
+                        &mut log,
+                        Event::ResourceDeleted {
+                            resource_key,
+                            kind,
+                            delete_history,
+                        },
+                    );
                 }
             }
 
@@ -3881,6 +3889,7 @@ impl Engine {
             Command::DeleteResource {
                 resource_key,
                 distributed: None,
+                delete_history,
             } => {
                 // Gather: classify the key and count the definition's live
                 // instances resident on this partition.
@@ -3894,7 +3903,14 @@ impl Engine {
                 // Decide: the pure kernel.
                 match (resource_deletion::deletion_step(kind, live), kind) {
                     (resource_deletion::DeletionStep::Delete, Some(kind)) => {
-                        self.emit(&mut log, Event::ResourceDeleted { resource_key, kind });
+                        self.emit(
+                            &mut log,
+                            Event::ResourceDeleted {
+                                resource_key,
+                                kind,
+                                delete_history,
+                            },
+                        );
                     }
                     (resource_deletion::DeletionStep::RejectLiveInstances, _) => {
                         return Err(EngineError::ResourceHasLiveInstances {

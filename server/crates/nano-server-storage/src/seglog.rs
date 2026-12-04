@@ -6208,6 +6208,7 @@ mod tests {
         let deletion = Event::ResourceDeleted {
             resource_key,
             kind: nanobpmn_engine_core::DeletedResourceKind::Resource,
+            delete_history: false,
         };
         let mut tagged: Vec<(u64, Event)> = deployed.iter().map(|e| (1, e.clone())).collect();
         tagged.push((1, deletion.clone()));
@@ -6982,6 +6983,7 @@ mod tests {
             .apply_synced(Command::DeleteResource {
                 resource_key: v2,
                 distributed: None,
+                delete_history: false,
             })
             .unwrap();
         let refs: Vec<&Event> = deleted.iter().collect();

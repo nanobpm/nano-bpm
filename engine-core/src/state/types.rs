@@ -3058,6 +3058,15 @@ pub struct State {
     /// snapshots deserialize with none deleted.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deleted_resources: BTreeMap<Key, crate::engine::resource_deletion::DeletedResourceKind>,
+    /// Deleted process definitions whose deletion was requested with
+    /// `deleteHistory: true` (#2280): the durable history-cleanup intent,
+    /// recorded by the same `ResourceDeleted` record that tombstones them, so
+    /// it can never be lost between the deletion and the scheduling of its
+    /// cleanup batch. A retried deletion of such a key re-drives the cleanup
+    /// instead of answering 404. `serde(default)` so older snapshots
+    /// deserialize with none recorded.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub history_cleanup_intents: BTreeSet<Key>,
     /// Resource keys held by a cross-partition deletion fence on this
     /// partition (#2279): no new instance of them is created here until the
     /// deletion tombstones them or the fence is released. Maintained by
@@ -4915,17 +4924,25 @@ impl State {
             .count()
     }
 
+    /// Whether the deletion of `resource_key` recorded a durable
+    /// `deleteHistory` cleanup intent (#2280).
+    pub fn has_history_cleanup_intent(&self, resource_key: Key) -> bool {
+        self.history_cleanup_intents.contains(&resource_key)
+    }
+
     /// The deployment-seed records of every deleted resource (#1954): one
     /// `ResourceDeleted` per tombstone, so a seeded replica that already holds
     /// a deleted version drops it, and never re-installs it from the seed's
     /// own deploy records (which no longer carry it). Empty when nothing was
     /// ever deleted, which keeps such a seed decodable by old-binary peers.
+    /// Each record carries its durable `deleteHistory` intent (#2280).
     pub fn resource_deletion_seed(&self) -> Vec<crate::event::Event> {
         self.deleted_resources
             .iter()
             .map(|(key, kind)| crate::event::Event::ResourceDeleted {
                 resource_key: *key,
                 kind: *kind,
+                delete_history: self.history_cleanup_intents.contains(key),
             })
             .collect()
     }

@@ -21539,7 +21539,7 @@ impl ServerImpl {
         // to every node, so every peer must decode it (and the forward frame),
         // and the cross-partition start fence (#2279) is proposed on every
         // partition, so every peer must decode that too.
-        if let Err(e) = self.resource_deletion_cluster_ready().await {
+        if let Err(e) = self.resource_deletion_cluster_ready(delete_history).await {
             return Ok(fail(e));
         }
         // Fast-path preflight over the read model: a definition with live
@@ -21893,9 +21893,15 @@ impl ServerImpl {
     /// directly, bypassing the preflight), so the owner never latches the
     /// sticky requirements — dropping links to older peers — for a deletion
     /// the cluster cannot carry.
-    async fn resource_deletion_cluster_ready(&self) -> Result<(), (u16, String)> {
+    /// With `delete_history`, every peer must also record the cleanup intent
+    /// (#2280), or a legacy replica's `ResourceDeleted` diverges the digest.
+    async fn resource_deletion_cluster_ready(
+        &self,
+        delete_history: bool,
+    ) -> Result<(), (u16, String)> {
         use nano_falcon_protocol::cluster_join::{
             FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_FENCE,
+            FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         };
         if self
             .peers
@@ -21905,6 +21911,11 @@ impl ServerImpl {
                 .peers
                 .all_peers_support(FEATURE_RESOURCE_DELETION_FENCE)
                 .await
+            && (!delete_history
+                || self
+                    .peers
+                    .all_peers_support(FEATURE_RESOURCE_DELETION_HISTORY_INTENT)
+                    .await)
         {
             return Ok(());
         }
@@ -21964,7 +21975,9 @@ impl ServerImpl {
             }
             // Re-checked on the owner BEFORE latching (#2279 review): an older
             // gateway forwards straight here, skipping the gateway preflight.
-            owner.resource_deletion_cluster_ready().await?;
+            owner
+                .resource_deletion_cluster_ready(delete_history)
+                .await?;
             // Sticky (#1954), latched BEFORE the command is proposed or
             // applied: once committed, `ResourceDeleted` replicates through
             // Raft and the tombstone rides every deployment seed, so no peer
@@ -21982,6 +21995,14 @@ impl ServerImpl {
                     nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
                 )
                 .await;
+            if delete_history {
+                owner
+                    .peers
+                    .require_feature(
+                        nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+                    )
+                    .await;
+            }
             // Tombstone-first (#2279): fence every other partition before the
             // deciding command. Each fence counts that partition's live
             // instances at its own log position and then refuses new ones, so
@@ -21990,9 +22011,13 @@ impl ServerImpl {
             let fenced = owner
                 .fence_resource_deletion(resource_key, operation_reference)
                 .await?;
+            // The `deleteHistory` cleanup intent rides the deciding command
+            // into the `ResourceDeleted` record (#2280), so it is durable from
+            // the moment the deletion is.
             let command = Command::DeleteResource {
                 resource_key,
                 distributed: None,
+                delete_history,
             };
             let events: Vec<Event> = if owner.deploys_through_raft() {
                 let proposed = owner
@@ -22008,7 +22033,9 @@ impl ServerImpl {
                                 operation_reference,
                             )
                             .await;
-                        return Err(e);
+                        return owner
+                            .recover_history_cleanup_retry(resource_key, delete_history, e)
+                            .await;
                     }
                 }
             } else {
@@ -22032,7 +22059,9 @@ impl ServerImpl {
                                 operation_reference,
                             )
                             .await;
-                        return Err(e);
+                        return owner
+                            .recover_history_cleanup_retry(resource_key, delete_history, e)
+                            .await;
                     }
                 };
                 commit.wait().await;
@@ -22112,6 +22141,44 @@ impl ServerImpl {
             self.release_resource_deletion_fence(resource_key, fenced, operation_reference)
                 .await;
         }
+    }
+
+    /// A retried `deleteHistory` deletion (#2280): the deciding command
+    /// rejected `rejection` — a 404 when partition 0 already holds the
+    /// tombstone. When that earlier deletion recorded the durable
+    /// `deleteHistory` cleanup intent, the retry succeeds as a process
+    /// deletion instead, so the caller re-drives the cleanup batch that a
+    /// cancelled handler or a lost forwarded reply never scheduled (the batch
+    /// is idempotent: it re-selects the ENDED instances still present).
+    /// Otherwise the rejection stands.
+    async fn recover_history_cleanup_retry(
+        &self,
+        resource_key: Key,
+        delete_history: bool,
+        rejection: (u16, String),
+    ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+        let intent = delete_history
+            && rejection.0 == 404
+            && self.history_cleanup_intent_recorded(resource_key).await;
+        history_cleanup_retry_outcome(intent, rejection)
+    }
+
+    /// Whether partition 0 recorded the durable `deleteHistory` cleanup
+    /// intent for `resource_key` (#2280). `false` without a partition-0
+    /// handle (the owner always has one).
+    async fn history_cleanup_intent_recorded(&self, resource_key: Key) -> bool {
+        let Some(handle) = self.engine_handle_for(0) else {
+            return false;
+        };
+        handle
+            .try_with(move |journal| {
+                journal
+                    .engine()
+                    .state()
+                    .has_history_cleanup_intent(resource_key)
+            })
+            .await
+            .unwrap_or(false)
     }
 
     /// Lifts the cross-partition start fence on `partitions` (#2279), with
@@ -22431,9 +22498,12 @@ impl ServerImpl {
         let key = nanobpmn_engine_core::compose_key(p, 0);
         self.apply_partition_command_ref(
             key,
+            // The cleanup intent is read from partition 0 only (#2280), so
+            // the per-partition copies never carry it.
             Command::DeleteResource {
                 resource_key,
                 distributed: Some(kind),
+                delete_history: false,
             },
             operation_reference,
         )
@@ -26626,7 +26696,9 @@ impl ServerImpl {
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
             FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
-            FEATURE_RESOURCE_DELETION_FENCE as RDF, FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI,
+            FEATURE_RESOURCE_DELETION_FENCE as RDF,
+            FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
+            FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
@@ -26635,7 +26707,7 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 9] = [LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI];
+        const FEATURES: [&str; 10] = [LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
@@ -26666,6 +26738,7 @@ impl ServerImpl {
                         engine.resource_deletion_ever_used(),
                         engine.resource_deletion_fence_ever_used(),
                         engine.deployment_install_staging_ever_used(),
+                        engine.resource_deletion_history_intent_ever_used(),
                     ]
                 }),
             )
@@ -40263,6 +40336,7 @@ mod clustered_startup_tests {
                     .apply_command(Command::DeleteResource {
                         resource_key: v2_key,
                         distributed: None,
+                        delete_history: false,
                     })
                     .expect("delete v2")
                     .1
@@ -40302,6 +40376,7 @@ mod clustered_startup_tests {
             .apply_command(Command::DeleteResource {
                 resource_key: v2_key,
                 distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+                delete_history: false,
             })
             .expect("deletion copy applies")
             .1
@@ -41002,6 +41077,79 @@ mod clustered_startup_tests {
         assert_eq!(server.required_cluster_features().await, Some(vec![F]));
     }
 
+    /// #2280 review: in a mixed-version group a legacy replica drops the
+    /// `deleteHistory` intent and its `ResourceDeleted` diverges the replica
+    /// digest, so the owner refuses a `deleteHistory` deletion (503) unless
+    /// every peer records the intent, and never latches that requirement for
+    /// it; a recovered intent re-derives the sticky requirement.
+    #[tokio::test]
+    async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
+        use nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT as H;
+        let topology = || cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_FENCE as FF,
+        };
+        // Peers on the #2279 binary: they decode `ResourceDeleted` and the
+        // fence, but drop the `deleteHistory` intent. Only the new gate can
+        // refuse here — the pre-existing deletion/fence check passes.
+        let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+        for node in [1, 2] {
+            server.peers.seed_link_with_features(node, &[F, FF]).await;
+        }
+        assert!(
+            server.resource_deletion_cluster_ready(false).await.is_ok(),
+            "a plain deletion must not be refused by the history-intent gate"
+        );
+        let err = server
+            .resource_deletion_cluster_ready(true)
+            .await
+            .expect_err("deleteHistory against legacy peers must be refused");
+        assert_eq!(err.0, 503, "{err:?}");
+        let err = server
+            .delete_resource_local(7, None, true)
+            .await
+            .expect_err("unsupported cluster must refuse");
+        assert_eq!(err.0, 503, "{err:?}");
+        assert!(!server.peers.requires_feature(H));
+        assert!(!server.peers.requires_feature(F));
+        assert!(!server.peers.requires_feature(FF));
+        // Once every peer records the intent, the gate admits it.
+        for node in [1, 2] {
+            server
+                .peers
+                .seed_link_with_features(node, &[F, FF, H])
+                .await;
+        }
+        assert!(server.resource_deletion_cluster_ready(true).await.is_ok());
+
+        let journal = Journal::in_memory_from_events(
+            0,
+            vec![Event::ResourceDeleted {
+                resource_key: 7,
+                kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+                delete_history: true,
+            }],
+        );
+        assert!(
+            journal
+                .engine()
+                .resource_deletion_history_intent_ever_used(),
+            "precondition"
+        );
+        let server = build_server_in_memory(vec![journal], topology());
+        assert!(!server.peers.requires_feature(H), "precondition");
+        let _transport = server.raft_transport_for_start().await;
+        assert!(server.peers.requires_feature(H));
+    }
+
     /// #1954 review: a node recovering persisted resource-deletion tombstones
     /// re-establishes the sticky `resource-deletion-v1` requirement before
     /// Raft start / peer admission, so an older peer is never admitted and
@@ -41014,6 +41162,7 @@ mod clustered_startup_tests {
             vec![Event::ResourceDeleted {
                 resource_key: 7,
                 kind: nanobpmn_engine_core::DeletedResourceKind::Form,
+                delete_history: false,
             }],
         );
         assert!(
@@ -76370,6 +76519,80 @@ mod resource_deletion_tests {
         .await;
     }
 
+    /// #2280 RED/GREEN: a `deleteHistory` deletion whose handler was cancelled
+    /// (or whose forwarded reply was lost) after the deletion committed but
+    /// before it scheduled the cleanup batch must not strand the history: the
+    /// cleanup intent is durable with the deletion, so a retry re-drives the
+    /// batch instead of answering 404. Without the intent (a plain deletion,
+    /// or a retry without `deleteHistory`) the retry stays a 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_history_retry_after_a_lost_cleanup_redrives_the_batch() {
+        let server = ServerImpl::default();
+        deploy(&server, model("straight", false, "e")).await;
+        deploy(&server, model("plain", false, "e")).await;
+        let def = definition_key(&server, "straight", 1).await;
+        let plain = definition_key(&server, "plain", 1).await;
+        let a = create(&server, "straight").await;
+        eventually("the instance completes", || {
+            server
+                .store
+                .process_instance(a)
+                .is_some_and(|r| r.state == ProcessInstanceState::Completed)
+        })
+        .await;
+        // The deletion commits, but the handler that would schedule the
+        // cleanup batch is gone (cancelled / lost reply).
+        assert_eq!(
+            server.apply_resource_deletion(def, None, true).await,
+            Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+        );
+        assert!(
+            server.store.process_instance(a).is_some(),
+            "no cleanup was scheduled yet"
+        );
+        // A retry without deleteHistory does not re-drive anything.
+        assert!(matches!(
+            delete(&server, &def.to_string(), false).await,
+            Resp::Status404_TheResourceIsNotFound(_)
+        ));
+        // The deleteHistory retry finds the durable intent.
+        match delete(&server, &def.to_string(), true).await {
+            Resp::Status200_TheResourceIsDeleted(r) => assert!(
+                matches!(r.batch_operation, types::Nullable::Present(_)),
+                "the retry must return the cleanup batch"
+            ),
+            other => panic!("retry must re-drive the cleanup, got {other:?}"),
+        }
+        eventually("history is gone", || {
+            server.store.process_instance(a).is_none()
+        })
+        .await;
+        // A plain deletion records no intent: a deleteHistory retry is 404.
+        assert_eq!(
+            server.apply_resource_deletion(plain, None, false).await,
+            Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+        );
+        assert!(matches!(
+            delete(&server, &plain.to_string(), true).await,
+            Resp::Status404_TheResourceIsNotFound(_)
+        ));
+    }
+
+    /// The pure retry decision (#2280): only a recorded intent turns the
+    /// rejection into a process deletion.
+    #[test]
+    fn history_cleanup_retry_outcome_needs_the_recorded_intent() {
+        let rejection = (404u16, "gone".to_string());
+        assert_eq!(
+            super::history_cleanup_retry_outcome(true, rejection.clone()),
+            Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+        );
+        assert_eq!(
+            super::history_cleanup_retry_outcome(false, rejection.clone()),
+            Err(rejection)
+        );
+    }
+
     /// Holds partition 0's read-model projection back: re-wires its exporter
     /// to a channel the test owns ("paused exporter"). Returns that channel
     /// and the original exporter, for [`resume_exporter`].
@@ -76540,6 +76763,21 @@ mod correlation_attribution_tests {
 /// Bound on the read-model projection barrier a `deleteHistory` resource
 /// deletion waits on before enumerating the history to delete (#2395).
 const DELETE_HISTORY_PROJECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The pure decision of a retried `deleteHistory` deletion (#2280): with a
+/// recorded cleanup intent the retry is a successful process deletion (its
+/// caller re-drives the cleanup batch); otherwise the deciding command's
+/// rejection stands.
+fn history_cleanup_retry_outcome(
+    intent_recorded: bool,
+    rejection: (u16, String),
+) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+    if intent_recorded {
+        Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+    } else {
+        Err(rejection)
+    }
+}
 
 /// The 400 for `deleteHistory` on a decision requirements definition (not
 /// supported yet, https://github.com/nanobpm/nano-bpm/issues/2306). One
