@@ -55,3 +55,4 @@ website/node_modules/
 # Python bytecode caches from the codegen helper scripts (machine-local).
 __pycache__/
 *.pyc
+scripts/node_modules/
