@@ -479,6 +479,9 @@ fn over_deep_expression(xml: &str) -> Option<String> {
                     "loopCharacteristics" => &["multiInstanceLoopCharacteristics"],
                     // `zeebe:adHoc` is retained only on an ad-hoc subprocess.
                     "adHoc" if in_extension => &["adHocSubProcess"],
+                    // User-task scheduling and assignment are read only on a
+                    // user task (`cur_user_task` in `walk.rs`).
+                    "assignmentDefinition" | "taskSchedule" if in_extension => &["userTask"],
                     _ => &[],
                 };
                 let captured = required_containers.is_empty()
@@ -513,6 +516,11 @@ fn over_deep_expression(xml: &str) -> Option<String> {
                             &["intermediateCatchEvent", "boundaryEvent", "startEvent"]
                         }
                         "timeCycle" => &["boundaryEvent", "startEvent"],
+                        // Kept only on a multi-instance loop or an ad-hoc
+                        // container (`walk.rs`); elsewhere it is ignored.
+                        "completionCondition" => {
+                            &["multiInstanceLoopCharacteristics", "adHocSubProcess"]
+                        }
                         _ => &[],
                     };
                     let rule = if text_containers.is_empty()

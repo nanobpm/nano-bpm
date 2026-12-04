@@ -7421,3 +7421,30 @@ fn rejects_over_deep_condition_split_by_nested_element() {
         other => panic!("expected InvalidProcess, got {other:?}"),
     }
 }
+
+/// #2377: a `completionCondition` outside a multi-instance loop or ad-hoc
+/// subprocess, and user-task extensions on a non-user task, are ignored by
+/// the walker, so their over-deep content must not block deployment.
+#[test]
+fn over_deep_stray_completion_condition_and_user_task_extensions_still_deploy() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let cases = [
+        format!(
+            r#"</bpmn:extensionElements><bpmn:completionCondition>{deep}</bpmn:completionCondition><bpmn:extensionElements>"#
+        ),
+        format!(r#"<zeebe:assignmentDefinition assignee="={deep}" />"#),
+        format!(r#"<zeebe:taskSchedule dueDate="={deep}" />"#),
+    ];
+    for ext in cases {
+        let xml = ORDER_BPMN.replace(
+            r#"<zeebe:taskDefinition type="payment" />"#,
+            &format!(r#"<zeebe:taskDefinition type="payment" />{ext}"#),
+        );
+        assert_ne!(xml, ORDER_BPMN);
+        parse_bpmn(&xml).unwrap_or_else(|e| panic!("{ext} should deploy: {e:?}"));
+    }
+}
