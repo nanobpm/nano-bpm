@@ -885,7 +885,19 @@ export function isRequiredJob(jobs, key, requiredJobNames) {
   return false;
 }
 
-const SUCCESS_CMP = /(?:==?|!=)\s*['"]?success\b|['"]?success\b['"]?\s*(?:==?|!=)|\bsuccess success\b/;
+const SUCCESS_EQ = /(?:^|\s)==?\s*['"]?success\b|\bsuccess\b['"]?\s*==?(?:\s|$)/;
+
+/**
+ * Fail closed: only a bare, positive `[ … = success … ]` / `test … = success`
+ * step — which exits non-zero unless the result IS success — counts. An
+ * inverted (`!=`, `!`), conditional (`if`/`&&`/`||`) or trailing-command form
+ * is not recognised as enforcing, since it may pass when Clippy fails.
+ */
+function assertsSuccess(line) {
+  const cmd = line.replace(/^\s*(?:-\s*)?(?:run:\s*)?/, '').trim();
+  const bare = /^\[\s[^\]]*\s\]$/.test(cmd) || /^test\s[^;&|]*$/.test(cmd);
+  return bare && !/!/.test(cmd) && SUCCESS_EQ.test(cmd);
+}
 
 /**
  * True when `needs.<key>.result` itself is compared against `success`: on the
@@ -898,11 +910,11 @@ export function comparesResultToSuccess(body, key) {
   const lines = body.split('\n');
   for (const line of lines) {
     if (!line.includes(ref)) continue;
-    if (SUCCESS_CMP.test(line)) return true;
+    if (assertsSuccess(line)) return true;
     const env = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*):/);
     if (!env) continue;
     const use = new RegExp(`\\$\\{?${env[1]}\\b`);
-    if (lines.some((l) => use.test(l) && SUCCESS_CMP.test(l))) return true;
+    if (lines.some((l) => use.test(l) && assertsSuccess(l))) return true;
   }
   return false;
 }

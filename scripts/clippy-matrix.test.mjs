@@ -367,6 +367,15 @@ test('RED→GREEN: a clippy job counts as required through a required aggregator
     `echo hi\n      - env:\n          R: \${{ needs.j.result }}\n          O: \${{ needs.k.result }}\n        run: [ "$${v}" = success ]`;
   assert.equal(run(clippy + agg('[changes, j, k]', envStep('R'))), '');
   assert.match(run(clippy + agg('[changes, j, k]', envStep('O'))), /not a required check/);
+  // Inverted / conditional comparisons pass when j FAILS: not enforcing (fail closed).
+  for (const inv of [
+    '[ "${{ needs.j.result }}" != success ]',
+    '! [ "${{ needs.j.result }}" = success ]',
+    '[ "${{ needs.j.result }}" = success ] || true',
+    'if [ "${{ needs.j.result }}" = success ]; then echo ok; fi',
+  ]) {
+    assert.match(run(clippy + agg('[changes, j]', inv)), /not a required check/, inv);
+  }
 });
 
 test('cfg predicate extraction + reachability', () => {
