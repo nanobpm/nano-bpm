@@ -30,9 +30,32 @@ test("the controlled clock is on (the reason the history TTL must be huge)", () 
   assert.equal(envValue("CAMUNDA_SYSTEM_CLOCK_CONTROLLED"), "true");
 });
 
-for (const ttl of ["DEFAULT_HISTORY_TTL", "DECISION_INSTANCE_TTL", "DEFAULT_BATCH_OPERATION_HISTORY_TTL"]) {
+const H = "CAMUNDA_DATA_SECONDARYSTORAGE_RDBMS_HISTORY_";
+
+// The history settings are camelCase Java fields (RdbmsHistory.defaultHistoryTTL,
+// ...). Spring binds an env var to one only as the field name uppercased with no
+// inner underscores; `HISTORY_DEFAULT_HISTORY_TTL` binds to nothing and is
+// silently ignored (#2446 shipped exactly that). Fail on any such name.
+test("every RDBMS history env var uses the bindable (no inner underscore) form", () => {
+  const names = [...script.matchAll(/-e '?(CAMUNDA_DATA_SECONDARY_?STORAGE_RDBMS_HISTORY_\w+)=/g)].map((m) => m[1]);
+  assert.ok(names.length > 0, "no RDBMS history env vars found");
+  for (const n of names) {
+    assert.ok(n.startsWith(H), `${n} must start with ${H}`);
+    assert.match(n.slice(H.length), /^[A-Z]+$/, `${n}: the field segment must have no underscores`);
+  }
+});
+
+for (const ttl of [
+  "DEFAULTHISTORYTTL",
+  "DECISIONINSTANCETTL",
+  "DEFAULTBATCHOPERATIONHISTORYTTL",
+  "BATCHOPERATIONCANCELPROCESSINSTANCEHISTORYTTL",
+  "BATCHOPERATIONMIGRATEPROCESSINSTANCEHISTORYTTL",
+  "BATCHOPERATIONMODIFYPROCESSINSTANCEHISTORYTTL",
+  "BATCHOPERATIONRESOLVEINCIDENTHISTORYTTL",
+]) {
   test(`RDBMS history ${ttl} outlives a clock pinned at the epoch`, () => {
-    const v = envValue(`CAMUNDA_DATA_SECONDARY_STORAGE_RDBMS_HISTORY_${ttl}`);
+    const v = envValue(`${H}${ttl}`);
     const d = days(v);
     assert.ok(d != null, `${ttl} must be set as P<n>D, got ${JSON.stringify(v)}`);
     // Since the epoch, with 10 years of headroom.
@@ -41,7 +64,8 @@ for (const ttl of ["DEFAULT_HISTORY_TTL", "DECISION_INSTANCE_TTL", "DEFAULT_BATC
   });
 }
 
-test("the history cleanup runs every second, so a TTL regression fails every run", () => {
-  assert.equal(envValue("CAMUNDA_DATA_SECONDARY_STORAGE_RDBMS_HISTORY_MIN_HISTORY_CLEANUP_INTERVAL"), "PT1S");
-  assert.equal(envValue("CAMUNDA_DATA_SECONDARY_STORAGE_RDBMS_HISTORY_MAX_HISTORY_CLEANUP_INTERVAL"), "PT1S");
+test("the history cleanup runs every 1-2 s, so a TTL regression fails every run", () => {
+  assert.equal(envValue(`${H}MINHISTORYCLEANUPINTERVAL`), "PT1S");
+  // The exporter rejects max <= min at startup (ExporterConfiguration.validate).
+  assert.equal(envValue(`${H}MAXHISTORYCLEANUPINTERVAL`), "PT2S");
 });
