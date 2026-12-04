@@ -21572,16 +21572,18 @@ impl ServerImpl {
         &self,
         timeout: std::time::Duration,
     ) -> Result<(), (u16, String)> {
-        let mut fences = Vec::new();
-        for handle in self.engine.all() {
-            if let Some(fence) = handle
-                .with(|journal: &mut Journal| journal.projection_fence())
-                .await
-            {
-                fences.push(fence);
+        // Fence acquisition is inside the timed future too: a busy or stalled
+        // partition actor must not hold the call past `timeout`.
+        let projected = async {
+            let mut fences = Vec::new();
+            for handle in self.engine.all() {
+                if let Some(fence) = handle
+                    .with(|journal: &mut Journal| journal.projection_fence())
+                    .await
+                {
+                    fences.push(fence);
+                }
             }
-        }
-        let projected = async move {
             for fence in fences {
                 fence.await.map_err(|_| ())?;
             }
