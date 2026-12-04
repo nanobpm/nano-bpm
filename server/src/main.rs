@@ -21442,7 +21442,7 @@ impl ServerImpl {
                 )
             })?;
             let res = link
-                .list_definition_instances(def_keys.clone(), suspended, terminating)
+                .list_definition_instances(def_keys.clone(), suspended, terminating, false)
                 .await
                 .map_err(|e| {
                     (
@@ -21578,11 +21578,14 @@ impl ServerImpl {
         // partition has projected everything it committed so far (every
         // instance end the live check above relied on), BEFORE anything is
         // deleted: a timeout is a 503 the client can simply retry.
-        if delete_history
-            && let Err(e) = self
-                .await_read_model_projection(DELETE_HISTORY_PROJECTION_TIMEOUT)
-                .await
-        {
+        //
+        // Cluster-wide preflight (#2281): every node — this one included —
+        // must enumerate its ended instances (live and archived) completely
+        // BEFORE anything is deleted, so an unreachable or older peer, or an
+        // unreadable archive, is a retryable 503 rather than a batch that
+        // reports completed while history remains. Each node runs its own
+        // projection barrier first.
+        if delete_history && let Err(e) = self.cluster_definition_history_keys(resource_key).await {
             return Ok(fail(e));
         }
         let kind = match self
@@ -21594,7 +21597,22 @@ impl ServerImpl {
         };
         let batch_operation =
             if delete_history && kind == nanobpmn_engine_core::DeletedResourceKind::Process {
-                let items = self.definition_history_batch_items(resource_key);
+                // Re-enumerated after the deletion's cross-partition start
+                // fence, so an instance that ended between the preflight and
+                // the fence is still covered. A failure here is reported, never
+                // degraded into a partial batch.
+                let items = match self.definition_history_batch_items(resource_key).await {
+                    Ok(items) => items,
+                    Err((status, detail)) => {
+                        return Ok(fail((
+                            status,
+                            format!(
+                                "resource '{resource_key}' was deleted, but its history could \
+                                 not be enumerated cluster-wide: {detail}"
+                            ),
+                        )));
+                    }
+                };
                 let key = self.drive_process_instance_batch(
                     models::BatchOperationTypeEnum::DeleteProcessInstance,
                     items,
@@ -21770,28 +21788,109 @@ impl ServerImpl {
         }
     }
 
-    /// The items of the `DELETE_PROCESS_INSTANCE` batch of a `deleteHistory`
-    /// resource deletion (#1954): every ENDED (COMPLETED or TERMINATED) instance of the
-    /// deleted process definition, live store and terminal archive alike, with
-    /// descendants covered by a selected ancestor dropped — the same selection
-    /// as `POST /v2/process-instances/deletion` (#1948).
-    fn definition_history_batch_items(&self, process_definition_key: u64) -> Vec<BatchItem> {
-        let def_key = process_definition_key.to_string();
-        let selected: Vec<u64> = self
-            .store
-            .try_process_instances_any()
-            .unwrap_or_else(|_| self.store.process_instances())
+    /// The ENDED (COMPLETED or TERMINATED) instances of
+    /// `process_definition_keys` this node's read model holds, live store AND
+    /// terminal archive (#1954, #2281), sorted — after waiting for this node's
+    /// own read-model projection (#2395). Fails (503 / 500) instead of
+    /// degrading to the live store when the archive cannot be read, so a
+    /// `deleteHistory` batch never silently skips archived history.
+    pub(crate) async fn local_definition_history_keys(
+        &self,
+        process_definition_keys: &[u64],
+    ) -> Result<Vec<u64>, (u16, String)> {
+        self.await_read_model_projection(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await?;
+        ended_definition_instance_keys(
+            self.store.try_process_instances_any(),
+            process_definition_keys,
+        )
+        .map_err(|e| (500, e))
+    }
+
+    /// The ENDED instances of `process_definition_key` across EVERY node
+    /// (#2281): this node's [`Self::local_definition_history_keys`] unioned
+    /// with every peer's `ListDefinitionInstances { ended: true }` answer. Any
+    /// peer that is unreachable, does not advertise
+    /// `FEATURE_DEFINITION_HISTORY_LISTING`, or cannot enumerate completely
+    /// fails the whole collection (503) — never a partial batch.
+    async fn cluster_definition_history_keys(
+        &self,
+        process_definition_key: u64,
+    ) -> Result<std::collections::BTreeSet<u64>, (u16, String)> {
+        let def_keys = vec![process_definition_key];
+        let mut all: std::collections::BTreeSet<u64> = self
+            .local_definition_history_keys(&def_keys)
+            .await?
             .into_iter()
-            .filter(|i| {
-                i.process_definition_key == def_key
-                    && matches!(
-                        i.state,
-                        ProcessInstanceState::Completed | ProcessInstanceState::Terminated
-                    )
-            })
-            .map(|i| i.key)
             .collect();
-        dedupe_selected_descendants(selected, |key| {
+        for node in self.engine.peer_nodes() {
+            let link = self.peer_link(node).await.map_err(|(_, m)| {
+                (
+                    503,
+                    format!("history collection: peer {node} unreachable: {m}"),
+                )
+            })?;
+            if !link
+                .supports(nano_falcon_protocol::cluster_join::FEATURE_DEFINITION_HISTORY_LISTING)
+            {
+                return Err((
+                    503,
+                    format!(
+                        "deleteHistory unavailable: peer {node} cannot list its history yet \
+                         (rolling upgrade in progress)"
+                    ),
+                ));
+            }
+            let res = link
+                .list_definition_instances(def_keys.clone(), false, false, true)
+                .await
+                .map_err(|e| {
+                    (
+                        503,
+                        format!("history collection from peer {node} failed: {e}"),
+                    )
+                })?;
+            if res.status != 200 {
+                return Err((
+                    503,
+                    format!(
+                        "history collection from peer {node} answered {}: {}",
+                        res.status,
+                        res.body.map(|b| b.to_string()).unwrap_or_default()
+                    ),
+                ));
+            }
+            let keys: Vec<u64> = res
+                .body
+                .map(serde_json::from_value)
+                .transpose()
+                .map_err(|e| {
+                    (
+                        502,
+                        format!("malformed history listing from peer {node}: {e}"),
+                    )
+                })?
+                .unwrap_or_default();
+            all.extend(keys);
+        }
+        Ok(all)
+    }
+
+    /// The items of the `DELETE_PROCESS_INSTANCE` batch of a `deleteHistory`
+    /// resource deletion (#1954, #2281): every ENDED instance of the deleted
+    /// process definition on EVERY node, live store and terminal archive
+    /// alike, with descendants covered by a selected ancestor dropped — the
+    /// same selection as `POST /v2/process-instances/deletion` (#1948).
+    async fn definition_history_batch_items(
+        &self,
+        process_definition_key: u64,
+    ) -> Result<Vec<BatchItem>, (u16, String)> {
+        let selected: Vec<u64> = self
+            .cluster_definition_history_keys(process_definition_key)
+            .await?
+            .into_iter()
+            .collect();
+        Ok(dedupe_selected_descendants(selected, |key| {
             self.store
                 .try_parent_process_instance_key_any(key)
                 .ok()
@@ -21799,7 +21898,7 @@ impl ServerImpl {
         })
         .into_iter()
         .map(BatchItem::process_instance)
-        .collect()
+        .collect())
     }
 
     /// The per-item step of every `DELETE_PROCESS_INSTANCE` batch (#1948,
@@ -75354,6 +75453,34 @@ fn history_state_body(state: ProcessInstanceState) -> serde_json::Value {
 /// `selected` (#1948): deleting an instance's history deletes its call-activity
 /// descendants, so enqueuing both would make the descendant's item fail with a
 /// 404 once its ancestor's deletion projected. Order of `selected` is kept.
+/// The keys of the ENDED (COMPLETED or TERMINATED) instances of
+/// `process_definition_keys` in `rows` — the live store plus terminal archive
+/// enumeration — sorted (#2281). A failed enumeration is an error, never a
+/// fallback to the live store alone: that would silently leave archived
+/// history behind while the batch reports completed.
+fn ended_definition_instance_keys<E: std::fmt::Display>(
+    rows: Result<Vec<readstore::ProcessInstanceRow>, E>,
+    process_definition_keys: &[u64],
+) -> Result<Vec<u64>, String> {
+    let rows = rows.map_err(|e| format!("history enumeration failed (archive unreadable): {e}"))?;
+    let keys: std::collections::BTreeSet<String> =
+        process_definition_keys.iter().map(u64::to_string).collect();
+    let mut out: Vec<u64> = rows
+        .into_iter()
+        .filter(|i| {
+            keys.contains(&i.process_definition_key)
+                && matches!(
+                    i.state,
+                    ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+                )
+        })
+        .map(|i| i.key)
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    Ok(out)
+}
+
 fn dedupe_selected_descendants(
     selected: Vec<u64>,
     parent_of: impl Fn(u64) -> Option<u64>,
@@ -75577,6 +75704,52 @@ mod process_instance_deletion_tests {
         // A corrupt parent cycle terminates.
         let cyclic = |k: u64| Some(k + 100);
         assert_eq!(dedupe_selected_descendants(vec![1], cyclic), vec![1]);
+    }
+
+    fn history_row(
+        key: u64,
+        def: &str,
+        state: ProcessInstanceState,
+    ) -> readstore::ProcessInstanceRow {
+        readstore::ProcessInstanceRow {
+            key,
+            process_id: "p".to_string(),
+            process_definition_id: "p".to_string(),
+            process_definition_key: def.to_string(),
+            version: 1,
+            state,
+            start_date_ms: 0,
+            has_incident: false,
+            tags: vec![],
+            business_id: None,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+            suspended_date_ms: None,
+        }
+    }
+
+    /// #2281: a failed live+archive enumeration FAILS the `deleteHistory`
+    /// selection — it must never degrade to the live store alone, which left
+    /// archived history behind while the batch reported completed.
+    #[test]
+    fn ended_history_selection_fails_when_the_archive_is_unreadable() {
+        let rows: Result<Vec<readstore::ProcessInstanceRow>, &str> = Err("archive unreadable");
+        let err = ended_definition_instance_keys(rows, &[7]).unwrap_err();
+        assert!(err.contains("archive unreadable"), "got {err}");
+    }
+
+    /// #2281: the selection keeps exactly the ENDED instances of the given
+    /// definitions, sorted and deduplicated.
+    #[test]
+    fn ended_history_selection_keeps_only_ended_instances_of_the_definition() {
+        let rows: Result<_, &str> = Ok(vec![
+            history_row(5, "7", ProcessInstanceState::Terminated),
+            history_row(1, "7", ProcessInstanceState::Completed),
+            history_row(2, "7", ProcessInstanceState::Active),
+            history_row(3, "8", ProcessInstanceState::Completed),
+            history_row(4, "7", ProcessInstanceState::Suspended),
+        ]);
+        assert_eq!(ended_definition_instance_keys(rows, &[7]), Ok(vec![1, 5]));
     }
 
     /// #1948 review: an ended instance that retention pruned into the

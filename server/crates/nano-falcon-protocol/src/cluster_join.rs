@@ -181,6 +181,14 @@ pub const FEATURE_RESOURCE_DELETION_FENCE: &str = "resource-deletion-fence-v1";
 /// does not.
 pub const FEATURE_RESOURCE_DELETION_HISTORY_INTENT: &str = "resource-deletion-history-intent-v1";
 
+/// Cluster-wide history listing for `deleteHistory` (#2281): this binary
+/// answers `ListDefinitionInstances { ended: true }` with every ended instance
+/// of the definitions across its live read model and terminal archive, failing
+/// rather than answering a partial list. A `deleteHistory` resource deletion is
+/// rejected with 503 while any peer does not advertise this, so a batch never
+/// reports completed while a peer's history remains.
+pub const FEATURE_DEFINITION_HISTORY_LISTING: &str = "definition-history-listing-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -203,6 +211,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_STAGED_DEPLOYMENT_INSTALL,
     FEATURE_RESOURCE_DELETION_FENCE,
     FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+    FEATURE_DEFINITION_HISTORY_LISTING,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

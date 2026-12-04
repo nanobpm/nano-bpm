@@ -1112,12 +1112,14 @@ impl PeerLink {
         process_definition_keys: Vec<u64>,
         suspended: bool,
         terminating: bool,
+        ended: bool,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::ListDefinitionInstances {
             corr,
             process_definition_keys,
             suspended,
             terminating,
+            ended,
         })
         .await
     }
