@@ -793,7 +793,9 @@ fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool 
         // not be readable: the live-instance gate must reject it with
         // `ResourceHasLiveInstances` on every replica, not fail one replica
         // with `InstanceUnavailable` (a committed entry failing to apply).
-        Command::DeleteResource { .. } => false,
+        Command::DeleteResource { .. }
+        | Command::BeginResourceDeletion { .. }
+        | Command::FenceResourceDeletion { .. } => false,
         _ => true,
     }
 }
@@ -2751,7 +2753,9 @@ impl Journal {
             | Command::UpdateUserTask { .. }
             | Command::SuspendInstance { .. }
             | Command::DeleteProcessInstanceHistory { .. }
-            | Command::DeleteResource { .. } => false,
+            | Command::DeleteResource { .. }
+            | Command::BeginResourceDeletion { .. }
+            | Command::FenceResourceDeletion { .. } => false,
             Command::CompleteJob { job_key, .. }
             | Command::FailJob { job_key, .. }
             | Command::ThrowJobError { job_key, .. } => {
@@ -3268,13 +3272,9 @@ impl Journal {
         // instance of the definition's PROCESS ID still blocks the deletion
         // (the resident gate counts it fail-closed); resolve the process id
         // here, where the deployed definitions are known.
-        if let Command::DeleteResource {
-            resource_key,
-            distributed: None,
-            ..
-        } = command
+        if let Some(resource_key) = command.live_instance_gate()
             && targets.is_empty()
-            && let Some(process) = self.engine.state().process_by_key(*resource_key)
+            && let Some(process) = self.engine.state().process_by_key(resource_key)
         {
             targets.extend(cold.index.legacy_deletion_witness(&process.definition.id));
         }
@@ -3339,7 +3339,7 @@ impl Journal {
         // this definition". A cold row found MISSING is a live instance whose
         // loss is not yet replicated, not proof of absence — a replica holding
         // it resident rejects the deletion, so this one must fail closed too.
-        let absent_blocks = matches!(command, Command::DeleteResource { .. });
+        let absent_blocks = command.live_instance_gate().is_some();
         // #2380: a cold row found missing EARLIER (e.g. by a job-selection
         // poll) has already lost its routing entry, so `targets` cannot name
         // it; its pending loss is tracked separately and blocks the deletion
@@ -3347,19 +3347,13 @@ impl Journal {
         // A distributed copy (`distributed: Some(_)`) applies an
         // already-decided deletion and bypasses live-instance validation, so
         // it must never be gated here (matches `ColdIndex::command_targets`).
-        if let Command::DeleteResource {
-            resource_key,
-            distributed: None,
-            ..
-        } = command
-        {
+        if let Some(resource_key) = command.live_instance_gate() {
             let process_id = self
                 .engine
                 .state()
-                .process_by_key(*resource_key)
+                .process_by_key(resource_key)
                 .map(|process| process.definition.id.clone());
-            if let Some(key) = self.pending_cold_loss_witness(*resource_key, process_id.as_deref())
-            {
+            if let Some(key) = self.pending_cold_loss_witness(resource_key, process_id.as_deref()) {
                 unavailable.get_or_insert(key);
             }
         }
@@ -8840,6 +8834,69 @@ mod tests {
             "{hot_err:?}"
         );
         assert_eq!(format!("{cold_err:?}"), format!("{hot_err:?}"));
+    }
+
+    /// #2447 review: every live-instance-gated command
+    /// (`Command::live_instance_gate`) — the deciding deletion, the attempt
+    /// begin and an installing fence — rejects a cold-spilled live instance
+    /// exactly as a resident one, and fails closed on a missing cold row, so
+    /// hot and cold replicas never journal different fences.
+    #[test]
+    fn every_live_instance_gated_command_is_residency_independent() {
+        let gated = |definition| {
+            [
+                Command::DeleteResource {
+                    resource_key: definition,
+                    distributed: None,
+                    attempt: 0,
+                },
+                Command::BeginResourceDeletion {
+                    resource_key: definition,
+                },
+                Command::FenceResourceDeletion {
+                    resource_key: definition,
+                    release: false,
+                    attempt: 1,
+                },
+            ]
+        };
+        for index in 0..3 {
+            let mut hot = cold_journal();
+            let mut cold = cold_journal();
+            let mut lost = cold_journal();
+            let mut definition = 0;
+            let mut lost_key = 0;
+            for journal in [&mut hot, &mut cold, &mut lost] {
+                let key = deploy_and_create(journal);
+                definition = journal.instance(key).unwrap().process_definition_key;
+                lost_key = key;
+            }
+            assert_eq!(cold.force_cold_spill_all(), 1);
+            assert_eq!(lost.force_cold_spill_all(), 1);
+            lost.cold
+                .as_ref()
+                .expect("cold spill configured")
+                .store
+                .forget(&[lost_key])
+                .unwrap();
+            let command = gated(definition)[index].clone();
+            let hot_err = hot.apply_synced(command.clone()).unwrap_err();
+            let cold_err = cold.apply_synced(command.clone()).unwrap_err();
+            assert!(
+                matches!(hot_err, EngineError::ResourceHasLiveInstances { .. }),
+                "{command:?}: {hot_err:?}"
+            );
+            assert_eq!(
+                format!("{cold_err:?}"),
+                format!("{hot_err:?}"),
+                "{command:?}"
+            );
+            let lost_err = lost.apply_synced(command.clone()).unwrap_err();
+            assert!(
+                matches!(lost_err, EngineError::InstanceUnavailable { instance_key } if instance_key == lost_key),
+                "{command:?}: {lost_err:?}"
+            );
+        }
     }
 
     /// #1954 review: a `DeleteResource` witnessed by a live (cold) child must

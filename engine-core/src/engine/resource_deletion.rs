@@ -113,13 +113,16 @@ pub fn fence_step(
 /// only while a fence is held. An attempt-scoped release emits whenever it
 /// is newer than every release recorded here, even with no fence held: the
 /// record raises the released high-water mark, so a fence copy of that
-/// attempt delayed past its release stays [`FenceStep::Stale`]. A repeated
-/// release is a no-op.
+/// attempt delayed past its release stays [`FenceStep::Stale`]. It also
+/// emits whenever it lifts the held fence, even at or below the watermark: a
+/// newer attempt's release may have raised the mark while an older attempt's
+/// fence is still held, and that older release is the only thing that can
+/// lift it. A repeated release is a no-op.
 pub fn release_emits(held: Option<u64>, released: u64, attempt: u64) -> bool {
     if attempt == 0 {
         held.is_some()
     } else {
-        attempt > released
+        attempt > released || release_lifts(held, attempt)
     }
 }
 
@@ -157,6 +160,43 @@ pub fn decide_admitted(held: Option<u64>, released: u64, attempt: u64) -> bool {
         held.is_some() || released == 0
     } else {
         held == Some(attempt)
+    }
+}
+
+/// What recovery does about a fence held on a partition other than the
+/// deployment partition (#2447 review). Recovery scans these fences on every
+/// pass, so a release fan-out interrupted after its abort committed (an owner
+/// crash, or a recovery abort that committed after its call timed out) is
+/// still finished once the abort has dropped partition 0's own attempt entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RemoteFenceRepair {
+    /// Leave the fence: its attempt may still be in flight, or it is a legacy
+    /// (attempt-less) fence recovery cannot attribute.
+    Keep,
+    /// Partition 0 holds the tombstone: re-drive the deletion copies.
+    RedriveDeletion,
+    /// The attempt has ended on partition 0 without deleting: release it.
+    Release(u64),
+}
+
+/// The decision for one remote fence (#2447 review). `remote_held` is the
+/// attempt fenced on the remote partition, and `tombstoned` / `released` are
+/// partition 0's tombstone and released high-water mark. Attempts on partition
+/// 0 run one at a time and each is opened above every released one, so an
+/// attempt at or below the high-water mark has ended there: decided (then the
+/// tombstone exists) or aborted. Both facts only grow, so a lagging read of
+/// partition 0 can only keep a fence, never release a live attempt's.
+pub fn remote_fence_repair(
+    tombstoned: bool,
+    released: u64,
+    remote_held: Option<u64>,
+) -> RemoteFenceRepair {
+    match remote_held {
+        None => RemoteFenceRepair::Keep,
+        Some(_) if tombstoned => RemoteFenceRepair::RedriveDeletion,
+        Some(0) => RemoteFenceRepair::Keep,
+        Some(a) if a <= released => RemoteFenceRepair::Release(a),
+        Some(_) => RemoteFenceRepair::Keep,
     }
 }
 

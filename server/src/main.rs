@@ -22201,6 +22201,17 @@ impl ServerImpl {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(RESOURCE_DELETION_BACKGROUND_RETRY).await;
+                // A node that no longer owns partition 0 cannot log the abort
+                // (#2447 review): stop, and leave the open attempt to the new
+                // leader's recovery pass, which sees it in partition 0's state.
+                if !server.leads_deployment_partition() {
+                    tracing::info!(
+                        resource_key,
+                        attempt,
+                        "deployment partition leadership moved; its recovery settles the attempt"
+                    );
+                    return;
+                }
                 if server
                     .try_abort_resource_deletion(
                         resource_key,
@@ -22271,20 +22282,14 @@ impl ServerImpl {
     /// tombstone is present, and then releases the attempt's fences on every
     /// other partition. Bounded by partition 0's commit: it proceeds exactly
     /// when quorum is back, and every replica applies the same logged abort.
+    ///
+    /// It runs on every configuration, single-partition and non-Raft included
+    /// (#2447 review): partition 0 is fenced there too, so a crash between
+    /// Begin and its decision would otherwise block creation for good. It
+    /// then finishes any release fan-out an abort left behind
+    /// ([`Self::repair_remote_resource_deletion_fences`]).
     async fn reconcile_resource_deletion_attempts(&self) -> usize {
-        if self.engine.partition_count() < 2 {
-            return 0;
-        }
-        if self.deploys_through_raft() {
-            let me = self.engine.topology().node_id as u64;
-            let leads = self
-                .raft
-                .get(0)
-                .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(me));
-            if !leads {
-                return 0;
-            }
-        } else if self.deploy_target_node() != self.engine.topology().node_id {
+        if !self.leads_deployment_partition() {
             return 0;
         }
         let Ok(_serial) = self.deploy_pipeline.clone().try_lock_owned() else {
@@ -22329,7 +22334,113 @@ impl ServerImpl {
                 aborted += 1;
             }
         }
+        self.repair_remote_resource_deletion_fences().await;
         aborted
+    }
+
+    /// Whether this node owns the deployment partition's decisions (#2447):
+    /// it leads partition 0 under Raft, or is the deploy target without it.
+    /// Recovery and abort retries act only here, so a node that lost the
+    /// leadership stops and the new leader's recovery takes over.
+    fn leads_deployment_partition(&self) -> bool {
+        if self.deploys_through_raft() {
+            let me = self.engine.topology().node_id as u64;
+            self.raft
+                .get(0)
+                .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(me))
+        } else {
+            self.deploy_target_node() == self.engine.topology().node_id
+        }
+    }
+
+    /// Finishes release fan-outs an abort left unfinished (#2447 review). A
+    /// committed abort drops partition 0's attempt entry, so an owner that
+    /// crashed during the release fan-out (or a recovery abort that committed
+    /// after its call timed out) leaves remote fences no attempt scan can
+    /// name. Instead, every fence held on another partition is judged against
+    /// partition 0's durable tombstone and released high-water mark by the
+    /// pure kernel [`nanobpmn_engine_core::remote_fence_repair`]: an attempt at
+    /// or below the mark has ended, so its fence is released (idempotent,
+    /// attempt-scoped), and a tombstoned resource re-drives its copies. Only
+    /// the leader of partition 0 runs it, with the deploy pipeline held.
+    async fn repair_remote_resource_deletion_fences(&self) -> usize {
+        use nanobpmn_engine_core::{RemoteFenceRepair, remote_fence_repair};
+        let mut held: Vec<(u64, Key, u64)> = Vec::new();
+        for p in 1..self.engine.partition_count() as u64 {
+            let Some(handle) = self.engine_handle_for(p) else {
+                continue;
+            };
+            let fences: Vec<(Key, u64)> = tokio::time::timeout(
+                ENGINE_HEALTH_PROBE_BOUND,
+                handle.try_with(|journal| {
+                    let state = journal.engine().state();
+                    state
+                        .deletion_fenced_resources
+                        .iter()
+                        .map(|k| (*k, state.deletion_fence_held_attempt(*k).unwrap_or(0)))
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+            held.extend(fences.into_iter().map(|(k, a)| (p, k, a)));
+        }
+        if held.is_empty() {
+            return 0;
+        }
+        let Some(handle) = self.engine_handle_for(0) else {
+            return 0;
+        };
+        let keys: Vec<Key> = held.iter().map(|(_, k, _)| *k).collect();
+        let deploy: Vec<(bool, u64)> = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(move |journal| {
+                let state = journal.engine().state();
+                keys.iter()
+                    .map(|k| {
+                        (
+                            state.deleted_resources.contains_key(k),
+                            state.deletion_fence_released_attempt(*k),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+        let mut repaired = 0;
+        for ((partition, resource_key, attempt), (tombstoned, released)) in
+            held.into_iter().zip(deploy)
+        {
+            match remote_fence_repair(tombstoned, released, Some(attempt)) {
+                RemoteFenceRepair::Keep => {}
+                RemoteFenceRepair::RedriveDeletion => {
+                    self.redrive_resource_deletion(resource_key, None).await;
+                    repaired += 1;
+                }
+                RemoteFenceRepair::Release(attempt) => {
+                    tracing::info!(
+                        resource_key,
+                        attempt,
+                        partition,
+                        "releasing a resource deletion fence its aborted attempt left held"
+                    );
+                    self.distribute_resource_deletion_copy(
+                        vec![partition],
+                        resource_key,
+                        ResourceDeletionCopy::ReleaseFence(attempt),
+                        None,
+                    )
+                    .await;
+                    repaired += 1;
+                }
+            }
+        }
+        repaired
     }
 
     /// Re-drives the per-partition copies of a deletion partition 0 has
@@ -27742,17 +27853,21 @@ impl ServerImpl {
     }
 
     /// Runs [`Self::reconcile_deployment_logs`] on a fixed tick for the life of
-    /// the server (#2284). A no-op unless Raft is enabled with more than one
+    /// the server (#2284). The log reconcile is a no-op unless Raft is enabled with more than one
     /// partition.
+    ///
+    /// Resource-deletion attempt recovery (#2447) runs on every configuration,
+    /// single-partition and non-Raft included: partition 0 is fenced there
+    /// too, so an attempt a crash left open must still be aborted.
     fn spawn_deployment_log_reconciler(&self) {
-        if !raft_enabled() || self.engine.partition_count() < 2 {
-            return;
-        }
+        let reconcile_logs = raft_enabled() && self.engine.partition_count() >= 2;
         let server = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(DEPLOYMENT_LOG_RECONCILE_INTERVAL).await;
-                server.reconcile_deployment_logs().await;
+                if reconcile_logs {
+                    server.reconcile_deployment_logs().await;
+                }
                 // #2447: abort deletion attempts an owner left open.
                 server.reconcile_resource_deletion_attempts().await;
             }
@@ -40954,6 +41069,121 @@ mod clustered_startup_tests {
         assert_eq!(err.0, 503, "{err:?}");
         assert!(!server.peers.requires_feature(F));
         assert!(!server.peers.requires_feature(FF));
+    }
+
+    /// Applies `command` on this server's partition `p`.
+    async fn apply_on_partition(server: &ServerImpl, p: u64, command: Command) {
+        server
+            .engine_handle_for(p)
+            .expect("partition hosted")
+            .with(move |journal| journal.apply_synced(command).map(|_| ()))
+            .await
+            .expect("command applies");
+    }
+
+    async fn fenced_on(server: &ServerImpl, p: u64, key: Key) -> Option<u64> {
+        server
+            .engine_handle_for(p)
+            .expect("partition hosted")
+            .with(move |journal| journal.engine().state().deletion_fence_held_attempt(key))
+            .await
+    }
+
+    fn single_node(num_partitions: u64) -> cluster::Topology {
+        cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://127.0.0.1:1".to_string()],
+            num_partitions,
+            replication_factor: 1,
+        }
+    }
+
+    /// #2447 review: a single-partition server fences partition 0 too, so an
+    /// attempt a crash left open (Begin committed, no decision) must still
+    /// be aborted by recovery rather than block creation for good.
+    #[tokio::test]
+    async fn single_partition_recovery_aborts_an_orphaned_deletion_attempt() {
+        let server = build_server_in_memory(vec![Journal::in_memory_partition(0)], single_node(1));
+        apply_on_partition(
+            &server,
+            0,
+            Command::BeginResourceDeletion { resource_key: 77 },
+        )
+        .await;
+        assert_eq!(fenced_on(&server, 0, 77).await, Some(1));
+        assert!(server.leads_deployment_partition());
+        assert_eq!(server.reconcile_resource_deletion_attempts().await, 1);
+        assert_eq!(fenced_on(&server, 0, 77).await, None);
+    }
+
+    /// #2447 review: a committed abort drops partition 0's attempt entry, so
+    /// a release fan-out interrupted after it (owner crash, or a late commit
+    /// of a timed-out recovery abort) leaves remote fences no attempt scan
+    /// names. Recovery still releases them from partition 0's durable
+    /// released watermark, and leaves an in-flight attempt's fence alone.
+    #[tokio::test]
+    async fn recovery_releases_remote_fences_an_aborted_attempt_left_held() {
+        let server = build_server_in_memory(
+            vec![
+                Journal::in_memory_partition(0),
+                Journal::in_memory_partition(1),
+            ],
+            single_node(2),
+        );
+        // Attempt 1 began, fenced partition 1, and its abort committed on
+        // partition 0; the release fan-out to partition 1 never ran.
+        apply_on_partition(
+            &server,
+            0,
+            Command::BeginResourceDeletion { resource_key: 77 },
+        )
+        .await;
+        let fence = |release, attempt| Command::FenceResourceDeletion {
+            resource_key: 77,
+            release,
+            attempt,
+        };
+        apply_on_partition(&server, 1, fence(false, 1)).await;
+        apply_on_partition(&server, 0, fence(true, 1)).await;
+        // Attempt 1 of another resource is still in flight (no abort).
+        apply_on_partition(
+            &server,
+            0,
+            Command::BeginResourceDeletion { resource_key: 88 },
+        )
+        .await;
+        apply_on_partition(
+            &server,
+            1,
+            Command::FenceResourceDeletion {
+                resource_key: 88,
+                release: false,
+                attempt: 1,
+            },
+        )
+        .await;
+
+        assert_eq!(server.repair_remote_resource_deletion_fences().await, 1);
+        assert_eq!(fenced_on(&server, 1, 77).await, None);
+        assert_eq!(fenced_on(&server, 1, 88).await, Some(1), "in flight: kept");
+    }
+
+    /// #2447 review: a node that does not own the deployment partition never
+    /// runs recovery or keeps retrying an abort it cannot log.
+    #[tokio::test]
+    async fn a_node_off_the_deployment_partition_does_not_drive_attempts() {
+        let topology = cluster::Topology {
+            node_id: 1,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 2,
+            replication_factor: 1,
+        };
+        let server = build_server_in_memory(vec![Journal::in_memory_partition(1)], topology);
+        assert!(!server.leads_deployment_partition());
+        assert_eq!(server.reconcile_resource_deletion_attempts().await, 0);
     }
 
     /// #1954 review: a node recovering persisted resource-deletion tombstones

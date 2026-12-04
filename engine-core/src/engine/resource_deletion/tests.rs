@@ -182,7 +182,7 @@ fn release_is_attempt_scoped_over_every_input() {
                 let expected = if attempt == 0 {
                     held.is_some()
                 } else {
-                    attempt > released
+                    attempt > released || held.is_some_and(|h| h == 0 || h == attempt)
                 };
                 assert_eq!(emits, expected, "{held:?} {released} {attempt}");
                 let lifts = release_lifts(held, attempt);
@@ -227,4 +227,36 @@ fn attempts_increase_and_an_aborted_attempt_refuses_the_decision() {
         "legacy fence is not this attempt's"
     );
     assert!(!decide_admitted(None, 0, 1));
+}
+
+/// #2447 review: recovery releases a remote fence exactly when its attempt
+/// has ended on partition 0 without deleting, re-drives the copies once
+/// partition 0 is tombstoned, and never touches an in-flight or legacy fence.
+#[test]
+fn remote_fence_repair_over_every_input() {
+    for tombstoned in [false, true] {
+        for released in 0u64..4 {
+            for remote in [None, Some(0u64), Some(1), Some(2), Some(3), Some(4)] {
+                let got = remote_fence_repair(tombstoned, released, remote);
+                let expected = match remote {
+                    None => RemoteFenceRepair::Keep,
+                    Some(_) if tombstoned => RemoteFenceRepair::RedriveDeletion,
+                    Some(a) if a != 0 && a <= released => RemoteFenceRepair::Release(a),
+                    Some(_) => RemoteFenceRepair::Keep,
+                };
+                assert_eq!(got, expected, "{tombstoned} {released} {remote:?}");
+                // A release it orders always lifts that fence and emits.
+                if let RemoteFenceRepair::Release(a) = got {
+                    assert!(release_lifts(remote, a));
+                    assert!(release_emits(remote, released, a));
+                }
+            }
+        }
+    }
+    // The live attempt (opened above the watermark) is never released.
+    let live = next_attempt(None, 3);
+    assert_eq!(
+        remote_fence_repair(false, 3, Some(live)),
+        RemoteFenceRepair::Keep
+    );
 }

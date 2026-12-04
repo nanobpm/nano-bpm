@@ -422,32 +422,31 @@ impl ColdIndex {
             Command::BroadcastSignal { signal_name, .. } => {
                 targets.extend(self.instances_for_signal(signal_name));
             }
-            // Resource deletion (#1954) is gated on the definition's live
-            // instances; a cold-spilled instance is live but not resident, so
-            // a replica holding them cold must still reject a deletion a
-            // replica holding them resident rejects. One live instance is
-            // enough to reject, so page in a single pinned WITNESS — the
-            // lowest-keyed cold instance of the definition. Paging in every
-            // instance would load an unbounded set into memory just to reject
-            // the command. Legacy (unpinned) instances count against every
-            // version of their PROCESS ID, which this index cannot resolve
-            // from a definition key: the journal adds that witness through
-            // [`Self::legacy_deletion_witness`]. If the witness row is missing
-            // or unreadable the deletion fails closed (retryable) and the
-            // next attempt picks the next witness.
-            Command::DeleteResource {
-                resource_key,
-                distributed: None,
-                ..
-            } => {
-                targets.extend(
-                    self.by_definition
-                        .get(resource_key)
-                        .and_then(|set| set.iter().next())
-                        .copied(),
-                );
-            }
             _ => {}
+        }
+        // Resource deletion (#1954) is gated on the definition's live
+        // instances; a cold-spilled instance is live but not resident, so
+        // a replica holding them cold must still reject a deletion a
+        // replica holding them resident rejects. One live instance is
+        // enough to reject, so page in a single pinned WITNESS — the
+        // lowest-keyed cold instance of the definition. Paging in every
+        // instance would load an unbounded set into memory just to reject
+        // the command. Legacy (unpinned) instances count against every
+        // version of their PROCESS ID, which this index cannot resolve
+        // from a definition key: the journal adds that witness through
+        // [`Self::legacy_deletion_witness`]. If the witness row is missing
+        // or unreadable the deletion fails closed (retryable) and the
+        // next attempt picks the next witness.
+        // Every live-instance-gated command (`Command::live_instance_gate`:
+        // the deciding deletion, its begin and an installing fence, #2447)
+        // routes here, so no gated command is judged against spill residency.
+        if let Some(resource_key) = command.live_instance_gate() {
+            targets.extend(
+                self.by_definition
+                    .get(&resource_key)
+                    .and_then(|set| set.iter().next())
+                    .copied(),
+            );
         }
         targets
     }
@@ -1198,6 +1197,28 @@ mod tests {
         assert_eq!(idx.command_targets(&delete(50)), vec![800]);
         assert_eq!(idx.command_targets(&delete(60)), vec![820]);
         assert!(idx.command_targets(&delete(70)).is_empty());
+        // #2447 review: the begin and an installing fence are gated on the
+        // same live instances, so they route to the same witness; a release
+        // and a distributed copy are never gated.
+        assert_eq!(
+            idx.command_targets(&Command::BeginResourceDeletion { resource_key: 50 }),
+            vec![800]
+        );
+        let fence = |release| Command::FenceResourceDeletion {
+            resource_key: 50,
+            release,
+            attempt: 3,
+        };
+        assert_eq!(idx.command_targets(&fence(false)), vec![800]);
+        assert!(idx.command_targets(&fence(true)).is_empty());
+        assert!(
+            idx.command_targets(&Command::DeleteResource {
+                resource_key: 50,
+                distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+                attempt: 0,
+            })
+            .is_empty()
+        );
 
         idx.remove(800);
         assert_eq!(idx.command_targets(&delete(50)), vec![810]);

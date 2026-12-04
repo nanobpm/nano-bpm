@@ -149,8 +149,15 @@ fn resource_deletion_fence_attempts_exact() {
     if attempt != 0 && attempt > released {
         assert!(release_emits(held, released, attempt));
     }
-    if attempt != 0 && attempt <= released {
+    // A release that lifts the held fence always emits, even below the
+    // released watermark (fence(1), release(2), release(1)).
+    if lifts {
+        assert!(release_emits(held, released, attempt));
+    }
+    if attempt != 0 && attempt <= released && !lifts {
         assert!(!release_emits(held, released, attempt));
+    }
+    if attempt != 0 && attempt <= released {
         assert!(fence_step(false, held, released, attempt, 0) == FenceStep::Stale);
     }
     kani::assume(released < u64::MAX && held_attempt < u64::MAX);
@@ -168,5 +175,29 @@ fn resource_deletion_fence_attempts_exact() {
     }
     kani::cover!(decide_attempt != 0 && !admitted && held.is_some());
     kani::cover!(has_held && attempt != 0 && !lifts);
+    kani::cover!(lifts && attempt != 0 && attempt <= released);
     kani::cover!(has_held && lifts);
+}
+
+/// #2447 review: recovery never releases a fence whose attempt may still be
+/// in flight on partition 0 (above the released watermark), and a release it
+/// orders always lifts that fence.
+#[kani::proof]
+fn resource_deletion_remote_fence_repair_is_safe() {
+    let tombstoned: bool = kani::any();
+    let released: u64 = kani::any();
+    let has: bool = kani::any();
+    let a: u64 = kani::any();
+    let remote = if has { Some(a) } else { None };
+    let repair = remote_fence_repair(tombstoned, released, remote);
+    if let RemoteFenceRepair::Release(r) = repair {
+        assert!(r == a && a != 0 && a <= released && !tombstoned);
+        assert!(release_lifts(remote, r));
+    }
+    if has && a > released && !tombstoned {
+        assert!(repair == RemoteFenceRepair::Keep);
+    }
+    kani::cover!(matches!(repair, RemoteFenceRepair::Release(_)));
+    kani::cover!(repair == RemoteFenceRepair::RedriveDeletion);
+    kani::cover!(repair == RemoteFenceRepair::Keep && has);
 }

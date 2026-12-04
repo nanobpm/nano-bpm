@@ -1064,6 +1064,36 @@ fn fence_is_lifted_only_by_its_own_release_and_delayed_copies_are_stale() {
     assert!(engine.state().deletion_fenced_resources.is_empty());
 }
 
+/// #2447 review: a release of a NEWER attempt raises the released watermark
+/// without lifting an older held fence (a fence(2) copy may never arrive).
+/// The older attempt's delayed release must still lift its own fence, even
+/// though it is below the watermark, or creation stays blocked forever.
+#[test]
+fn a_release_below_the_watermark_still_lifts_its_own_held_fence() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    fence_attempt(&mut engine, v1, false, 1).unwrap();
+    // Release of attempt 2 overtakes its own fence copy: records watermark 2.
+    assert!(!fence_attempt(&mut engine, v1, true, 2).unwrap().is_empty());
+    assert_eq!(engine.state().deletion_fence_held_attempt(v1), Some(1));
+    // The delayed release of attempt 1 lifts attempt 1's fence.
+    let events = fence_attempt(&mut engine, v1, true, 1).unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ResourceDeletionFenceChanged {
+            fenced: false,
+            attempt: 1,
+            ..
+        }
+    )));
+    assert_eq!(engine.state().deletion_fence_held_attempt(v1), None);
+    create(&mut engine, Some(v1)).unwrap();
+    // Re-delivered, it is a no-op; the watermark did not move backwards.
+    assert!(fence_attempt(&mut engine, v1, true, 1).unwrap().is_empty());
+    assert_eq!(engine.state().deletion_fence_released_attempt(v1), 2);
+    assert!(fence_attempt(&mut engine, v1, false, 2).unwrap().is_empty());
+}
+
 /// #2279: the cross-partition start fence is decided at the partition's own
 /// log position. A live instance created before it rejects the fence (and
 /// installs nothing), so there is no window between the live check and the

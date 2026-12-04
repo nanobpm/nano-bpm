@@ -52,6 +52,7 @@ ALL_HARNESSES=(
   resource_deletion_dispatched_start_exact
   resource_deletion_fence_step_exact
   resource_deletion_fence_attempts_exact
+  resource_deletion_remote_fence_repair_is_safe
   inclusive_join_ready_iff_no_active_path
   gateway_route_exclusive_total_and_sound
   gateway_route_inclusive_total_and_sound

@@ -1421,6 +1421,31 @@ impl Command {
         }
     }
 
+    /// The definition whose live instances this command is gated on (#1954,
+    /// #2279, #2447): the deciding `DeleteResource`, `BeginResourceDeletion`
+    /// and an installing `FenceResourceDeletion` (`release: false`) all reject
+    /// while an instance of the definition is live at their log position. A
+    /// replica must judge that gate against the same instances whatever it
+    /// holds resident, so cold storage pages a witness in for exactly these
+    /// commands. The single source of truth for that routing: a new gated
+    /// command added here is routed everywhere at once.
+    pub fn live_instance_gate(&self) -> Option<Key> {
+        match self {
+            Command::DeleteResource {
+                resource_key,
+                distributed: None,
+                ..
+            }
+            | Command::BeginResourceDeletion { resource_key }
+            | Command::FenceResourceDeletion {
+                resource_key,
+                release: false,
+                ..
+            } => Some(*resource_key),
+            _ => None,
+        }
+    }
+
     /// Whether an EVENTLESS success of this command restates an earlier write
     /// that may still be awaiting fsync, so its acknowledgement must wait on a
     /// writer durability barrier rather than resolve immediately: a job
