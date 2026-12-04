@@ -58,17 +58,20 @@ function walk(dir, out) {
   return out;
 }
 
+/** Drop whole-line comments (`//`, `//!`, `///`, `#`, block-comment `*`
+ * lines) so a backticked doc-comment mention does not count as a read. Only
+ * whole-line comments are dropped: a trailing `// ...` after code is kept,
+ * because `//` also appears inside string literals (URLs) and stripping it
+ * would need a tokenizer. */
+export function stripComments(src) {
+  return src.replace(/^\s*(?:\/\/|#(?!!)|\/?\*).*$/gm, '');
+}
+
 /** Whether `name` is read somewhere: a quoted literal (`"NAME"`, `'NAME=`),
  * a shell expansion (`$NAME`, `${NAME`) or a shell assignment. A concrete
  * name must end at an identifier boundary, so a truncated doc name
  * (`NANOBPM_API_TOKE`) does not match the literal `"NANOBPM_API_TOKEN"`; a
  * prefix (ending in `_`) may be followed by more characters. */
-/** Drop whole-line comments (`//`, `//!`, `///`, `#`, block-comment `*`
- * lines) so a backticked doc-comment mention does not count as a read. */
-export function stripComments(src) {
-  return src.replace(/^\s*(?:\/\/|#(?!!)|\/?\*).*$/gm, '');
-}
-
 export function isReferenced(name, sources) {
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const end = name.endsWith('_') ? '' : '(?![A-Za-z0-9_])';
@@ -94,6 +97,9 @@ test('isReferenced needs a real use, not a comment mention', () => {
   assert.ok(!isReferenced('NANOBPM_LISTEN', ['/// "NANOBPM_LISTEN" binds']));
   assert.ok(!isReferenced('NANOBPM_LISTEN', ['# export NANOBPM_LISTEN=x']));
   assert.ok(!isReferenced('NANOBPM_LISTEN', [' * `NANOBPM_LISTEN`']));
+  // Documented limit: only whole-line comments are ignored.
+  assert.ok(isReferenced('NANOBPM_LISTEN', ['let x = 1; // "NANOBPM_LISTEN"']));
+  assert.ok(isReferenced('NANOBPM_LISTEN', ['let u = "http://x"; let n = "NANOBPM_LISTEN";']));
 });
 
 test('isReferenced rejects truncated names but accepts explicit prefixes', () => {
