@@ -134,11 +134,15 @@ const PUBLISH_STEP = { test: (t) => publishesBinaryAssets(t) };
 /** Steps that point consumers at a release: the plugin marker bump or an S3 mirror. */
 const POINTER = /\baws s3 (?:cp|sync|mv)\b|nanobpmn-binary\.json/;
 
+/** A YAML key spelled plain, double- or single-quoted, with optional space before `:` (#2462). */
+const YAML_KEY = (src) => `(?:${src}|"${src}"|'${src}')[ \\t]*:`;
 /** Matches a step-level key, whether it opens the step (`- key:`) or follows it. */
-const STEP_KEY = (key) => new RegExp(`^(?: {6}- | {8})${key.source}:`, 'm');
+const STEP_KEY = (key) => new RegExp(`^(?: {6}- | {8})${YAML_KEY(`(?:${key.source})`)}`, 'm');
+/** Source of a job-level (4-space) key matcher, any YAML spelling. */
+const JOB_KEY = (key) => `^ {4}${YAML_KEY(key)}`;
 /** A step-level key's value ('' when absent), folding block-scalar continuation lines (indent > 8). */
 function stepKeyValue(step, key) {
-  const m = new RegExp(`^(?: {6}- | {8})${key}:([^\\n]*(?:\\n {9,}[^\\n]*)*)`, 'm').exec(step);
+  const m = new RegExp(`^(?: {6}- | {8})${YAML_KEY(key)}([^\\n]*(?:\\n {9,}[^\\n]*)*)`, 'm').exec(step);
   return m ? m[1].replace(/\s+/g, ' ') : '';
 }
 
@@ -223,7 +227,7 @@ function stepWithValue(step, key) {
 /** A job-level key's value ('' when absent), folding block-scalar continuation lines. */
 function jobKeyValue(job, key) {
   // Blank lines inside a block scalar are part of it, so they must not end the value.
-  const m = new RegExp(`^ {4}${key}:([^\\n]*(?:\\n(?:[ \\t]*(?=\\n|$)| {5,}[^\\n]*))*)`, 'm').exec(job);
+  const m = new RegExp(`${JOB_KEY(key)}([^\\n]*(?:\\n(?:[ \\t]*(?=\\n|$)| {5,}[^\\n]*))*)`, 'm').exec(job);
   return m ? m[1].replace(/\s+/g, ' ').trim() : '';
 }
 
@@ -233,7 +237,7 @@ function jobKeyValue(job, key) {
  * the caller fails closed instead of silently skipping a dependency.
  */
 export function jobNeeds(job) {
-  const m = /^ {4}needs:([^\n]*(?:\n(?:[ \t]*(?=\n|$)| {5,}[^\n]*| {4}- [^\n]*| {4}\][^\n]*))*)/m.exec(job);
+  const m = new RegExp(`${JOB_KEY('needs')}([^\\n]*(?:\\n(?:[ \\t]*(?=\\n|$)| {5,}[^\\n]*| {4}- [^\\n]*| {4}\\][^\\n]*))*)`, 'm').exec(job);
   if (!m) return [];
   const raw = m[1].replace(/\s+/g, ' ').trim();
   const flow = /^\[(.*)\]$/.exec(raw);
@@ -263,7 +267,7 @@ export function jobGateViolations(jobs, name) {
     if (seen.has(n)) return;
     seen.add(n);
     if (!byName.has(n)) { why.push(`needs unknown job ${n}`); return; }
-    if (/^ {4}continue-on-error:/m.test(byName.get(n)))
+    if (new RegExp(JOB_KEY('continue-on-error'), 'm').test(byName.get(n)))
       why.push(n === name ? 'a publishing job must not set `continue-on-error:`'
         : `needed job ${n} must not set \`continue-on-error:\` (its failure must stop the publish)`);
     const deps = jobNeeds(byName.get(n));
@@ -1069,6 +1073,19 @@ test('binaryViolations: a publish job running past a failed, skipped or tolerate
     assert.match(binaryViolations(wf('', '    continue-on-error: true\n').replace('needs: [build]', `needs: ${spelled}`)).join('\n'),
       /needed job build must not set/, spelled);
   assert.match(binaryViolations(wf('').replace('needs: [build]', 'needs: [ghost]')).join('\n'), /needs unknown job ghost/);
+  // Quoted or spaced YAML keys are the same key: no key-formatting bypass of the gate.
+  for (const k of ['if :', "'if':", '"if":', 'if\t:'])
+    assert.match(binaryViolations(wf(`    ${k} always()\n`)).join('\n'), /a publishing job may only use/, k);
+  for (const k of ['continue-on-error :', "'continue-on-error':", '"continue-on-error":']) {
+    assert.match(binaryViolations(wf(`    ${k} true\n`)).join('\n'), /publish: a publishing job must not set/, k);
+    assert.match(binaryViolations(wf('', `    ${k} true\n`)).join('\n'), /needed job build must not set/, k);
+  }
+  for (const k of ['needs :', "'needs':", '"needs":'])
+    assert.match(binaryViolations(wf('', '    continue-on-error: true\n').replace('needs:', k)).join('\n'), /needed job build must not set/, k);
+  // Step-level keys likewise.
+  for (const k of ['if :', "'if':", '"if":'])
+    assert.match(binaryViolations(GOOD.replace('      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x', `$&\n        ${k} always()`)).join('\n'),
+      /may only use `success\(\)`/, k);
   // A blank line inside a block-scalar `if:` must not truncate the condition.
   assert.match(binaryViolations(wf("    if: >-\n      github.ref_type == 'tag'\n\n      || always()\n")).join('\n'),
     /a publishing job may only use/);
