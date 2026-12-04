@@ -4232,7 +4232,6 @@ pub struct ServerImpl {
     deploy_pipeline: Arc<tokio::sync::Mutex<()>>,
     /// The partition-0 leader term whose release watermarks were last swept
     /// to partitions this node does not host (#2447 review).
-    remote_release_sweep_term: Arc<std::sync::Mutex<Option<u64>>>,
     /// The deployment-log reconciler's state (#2284).
     deployment_log_reconcile: Arc<DeploymentLogReconcile>,
     /// Bounds the number of queued + running deploy owners (#1932). A permit is
@@ -5284,7 +5283,6 @@ impl ServerImpl {
             jobs_available: Arc::new(tokio::sync::Notify::new()),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
             deploy_pipeline: Arc::new(tokio::sync::Mutex::new(())),
-            remote_release_sweep_term: Arc::new(std::sync::Mutex::new(None)),
             deployment_log_reconcile: Arc::new(DeploymentLogReconcile::default()),
             deploy_owners: Arc::new(tokio::sync::Semaphore::new(deploy_owner_cap_from_env())),
             instances_changed: Arc::new(tokio::sync::Notify::new()),
@@ -5887,9 +5885,10 @@ enum ResourceDeletionCopy {
     /// Install the cross-partition start fence of a deletion attempt (before
     /// deciding).
     Fence(u64),
-    /// Lift the fence of a deletion attempt, after the attempt's abort is
-    /// logged on the deployment partition (#2447).
-    ReleaseFence(u64),
+    /// Lift every fence at or below a watermark (the monotone, idempotent
+    /// `ReleaseResourceDeletionFenceThrough`), after the abort is logged on
+    /// the deployment partition and queued in its release outbox (#2447).
+    ReleaseThrough(u64),
     /// Apply the committed deletion (which also completes the fence).
     Delete(nanobpmn_engine_core::DeletedResourceKind),
 }
@@ -5900,7 +5899,7 @@ impl ResourceDeletionCopy {
     fn fence_args(self) -> Option<(bool, u64)> {
         match self {
             ResourceDeletionCopy::Fence(attempt) => Some((false, attempt)),
-            ResourceDeletionCopy::ReleaseFence(attempt) => Some((true, attempt)),
+            ResourceDeletionCopy::ReleaseThrough(attempt) => Some((true, attempt)),
             ResourceDeletionCopy::Delete(_) => None,
         }
     }
@@ -22042,14 +22041,11 @@ impl ServerImpl {
             // and every fence lifted. No attempt opened means partition 0
             // already holds the tombstone: the deciding command then 404s and
             // re-drives the copies.
-            let fenced = match attempt {
-                Some(attempt) => {
-                    owner
-                        .fence_resource_deletion(resource_key, attempt, operation_reference)
-                        .await?
-                }
-                None => Vec::new(),
-            };
+            if let Some(attempt) = attempt {
+                owner
+                    .fence_resource_deletion(resource_key, attempt, operation_reference)
+                    .await?;
+            }
             // The `deleteHistory` cleanup intent rides the deciding command
             // into the `ResourceDeleted` record (#2280), so it is durable from
             // the moment the deletion is. Bound to its attempt (#2447): admitted only while this
@@ -22072,7 +22068,6 @@ impl ServerImpl {
                         .settle_rejected_resource_deletion(
                             resource_key,
                             attempt.unwrap_or(0),
-                            fenced,
                             operation_reference,
                         )
                         .await;
@@ -22142,23 +22137,20 @@ impl ServerImpl {
 
     /// Installs the cross-partition start fence of deletion `attempt`
     /// (#2279, #2447) on every partition other than the deployment
-    /// partition, through each partition's own replicated funnel, and
-    /// returns the partitions it fenced. Fail-fast: the first partition that
-    /// rejects (409 while instances of the definition are live there) or
-    /// cannot be reached aborts the attempt, and every fence already
-    /// installed is lifted once the abort is logged. Fences are idempotent
+    /// partition, through each partition's own replicated funnel.
+    /// Fail-fast: the first partition that rejects (409 while instances of
+    /// the definition are live there) or cannot be reached aborts the
+    /// attempt; the abort queues the release of every other partition (the
+    /// failing one included, since a timeout may have fenced it) in the
+    /// durable release outbox. Fences are idempotent
     /// per attempt, so a retried deletion simply re-fences under a new one.
     async fn fence_resource_deletion(
         &self,
         resource_key: Key,
         attempt: u64,
         operation_reference: Option<i64>,
-    ) -> Result<Vec<u64>, (u16, String)> {
-        let mut fenced: Vec<u64> = Vec::new();
+    ) -> Result<(), (u16, String)> {
         for p in 1..self.engine.partition_count() as u64 {
-            // The failing partition is lifted too: a rejected fence committed
-            // nothing, but an unknown outcome (a timeout) may have fenced it.
-            fenced.push(p);
             if let Err(e) = self
                 .apply_resource_deletion_copy_on(
                     p,
@@ -22168,12 +22160,12 @@ impl ServerImpl {
                 )
                 .await
             {
-                self.abort_resource_deletion(resource_key, attempt, fenced, operation_reference)
+                self.abort_resource_deletion(resource_key, attempt, operation_reference)
                     .await;
                 return Err(e);
             }
         }
-        Ok(fenced)
+        Ok(())
     }
 
     /// Settles the fences of a deletion whose deciding command failed
@@ -22184,7 +22176,6 @@ impl ServerImpl {
         &self,
         resource_key: Key,
         attempt: u64,
-        fenced: Vec<u64>,
         operation_reference: Option<i64>,
     ) {
         if attempt == 0 {
@@ -22194,17 +22185,19 @@ impl ServerImpl {
                 .await;
             return;
         }
-        self.abort_resource_deletion(resource_key, attempt, fenced, operation_reference)
+        self.abort_resource_deletion(resource_key, attempt, operation_reference)
             .await;
     }
 
     /// Ends deletion `attempt` without deleting (#2447). The abort is logged
     /// on the deployment partition FIRST: after it commits, partition 0
     /// refuses the attempt's deciding entry, so lifting the other partitions'
-    /// fences can never race a deletion. Only then are the fences on
-    /// `partitions` released (attempt-scoped, so a later attempt's fences are
-    /// untouched). If partition 0 already holds the tombstone the deletion
-    /// won the race, and its copies are re-driven instead.
+    /// fences can never race a deletion. The same entry queues, in partition
+    /// 0's durable release outbox, the monotone release every other partition
+    /// is owed, which [`Self::drain_resource_deletion_release_outbox`]
+    /// delivers until each is acknowledged (it never lifts a later attempt's
+    /// fence). If partition 0 already holds the tombstone the deletion won
+    /// the race, and its copies are re-driven instead.
     ///
     /// Safety over liveness: while partition 0 cannot commit the abort (it
     /// lost quorum), every fence stays held, so creations of the definition
@@ -22216,7 +22209,6 @@ impl ServerImpl {
         &self,
         resource_key: Key,
         attempt: u64,
-        partitions: Vec<u64>,
         operation_reference: Option<i64>,
     ) {
         let mut delay = std::time::Duration::from_millis(50);
@@ -22226,12 +22218,7 @@ impl ServerImpl {
                 delay = delay.saturating_mul(2);
             }
             if self
-                .try_abort_resource_deletion(
-                    resource_key,
-                    attempt,
-                    &partitions,
-                    operation_reference,
-                )
+                .try_abort_resource_deletion(resource_key, attempt, operation_reference)
                 .await
             {
                 return;
@@ -22253,12 +22240,7 @@ impl ServerImpl {
                     return;
                 }
                 if server
-                    .try_abort_resource_deletion(
-                        resource_key,
-                        attempt,
-                        &partitions,
-                        operation_reference,
-                    )
+                    .try_abort_resource_deletion(resource_key, attempt, operation_reference)
                     .await
                 {
                     return;
@@ -22274,7 +22256,6 @@ impl ServerImpl {
         &self,
         resource_key: Key,
         attempt: u64,
-        partitions: &[u64],
         operation_reference: Option<i64>,
     ) -> bool {
         let abort = Command::FenceResourceDeletion {
@@ -22298,18 +22279,13 @@ impl ServerImpl {
         // The abort is committed on partition 0, so every partition-0 entry
         // ordered before it is applied here: the tombstone, if present, is
         // final, and otherwise no deciding entry of this attempt can follow.
-        if !self
-            .redrive_resource_deletion(resource_key, operation_reference)
-            .await
-        {
-            self.distribute_resource_deletion_copy(
-                partitions.to_vec(),
-                resource_key,
-                ResourceDeletionCopy::ReleaseFence(attempt),
-                operation_reference,
-            )
+        // The committed abort queued, in the same entry, the release every
+        // other partition is owed (or, when the deletion won, its copies):
+        // deliver them now; whatever is not acknowledged stays queued and the
+        // recovery tick keeps draining it.
+        self.redrive_resource_deletion(resource_key, operation_reference)
             .await;
-        }
+        self.drain_resource_deletion_release_outbox().await;
         true
     }
 
@@ -22326,8 +22302,8 @@ impl ServerImpl {
     /// It runs on every configuration, single-partition and non-Raft included
     /// (#2447 review): partition 0 is fenced there too, so a crash between
     /// Begin and its decision would otherwise block creation for good. It
-    /// then finishes any release fan-out an abort left behind
-    /// ([`Self::repair_remote_resource_deletion_fences`]).
+    /// then drains the durable release outbox
+    /// ([`Self::drain_resource_deletion_release_outbox`]).
     async fn reconcile_resource_deletion_attempts(&self) -> usize {
         if !self.leads_deployment_partition() {
             return 0;
@@ -22359,7 +22335,6 @@ impl ServerImpl {
         .ok()
         .flatten()
         .unwrap_or_default();
-        let partitions: Vec<u64> = (1..self.engine.partition_count() as u64).collect();
         let mut aborted = 0;
         for (resource_key, attempt) in open {
             tracing::info!(
@@ -22368,13 +22343,13 @@ impl ServerImpl {
                 "aborting an orphaned resource deletion attempt on the deployment partition"
             );
             if self
-                .try_abort_resource_deletion(resource_key, attempt, &partitions, None)
+                .try_abort_resource_deletion(resource_key, attempt, None)
                 .await
             {
                 aborted += 1;
             }
         }
-        self.repair_remote_resource_deletion_fences().await;
+        self.drain_resource_deletion_release_outbox().await;
         aborted
     }
 
@@ -22431,223 +22406,108 @@ impl ServerImpl {
             .unwrap_or(false)
     }
 
-    /// Finishes release fan-outs an abort left unfinished (#2447 review). A
-    /// committed abort drops partition 0's attempt entry, so an owner that
-    /// crashed during the release fan-out (or a recovery abort that committed
-    /// after its call timed out) leaves remote fences no attempt scan can
-    /// name. Instead, every fence held on another partition is judged against
-    /// partition 0's durable tombstone and released high-water mark by the
-    /// pure kernel [`nanobpmn_engine_core::remote_fence_repair`]: an attempt at
-    /// or below the mark has ended, so its fence is released (idempotent,
-    /// attempt-scoped), and a tombstoned resource re-drives its copies. Only
-    /// the leader of partition 0 runs it, with the deploy pipeline held.
-    async fn repair_remote_resource_deletion_fences(&self) -> usize {
-        use nanobpmn_engine_core::{RemoteFenceRepair, remote_fence_repair};
-        let mut held: Vec<(u64, Key, u64)> = Vec::new();
-        let mut unhosted: Vec<u64> = Vec::new();
-        for p in 1..self.engine.partition_count() as u64 {
-            let Some(handle) = self.engine_handle_for(p) else {
-                unhosted.push(p);
-                continue;
-            };
-            let fences: Vec<(Key, u64)> = tokio::time::timeout(
-                ENGINE_HEALTH_PROBE_BOUND,
-                handle.try_with(|journal| {
-                    let state = journal.engine().state();
-                    state
-                        .deletion_fenced_resources
-                        .iter()
-                        .map(|k| (*k, state.deletion_fence_held_attempt(*k).unwrap_or(0)))
-                        .collect::<Vec<_>>()
-                }),
-            )
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default();
-            held.extend(fences.into_iter().map(|(k, a)| (p, k, a)));
-        }
-        let swept_remote = self.sweep_unhosted_release_watermarks(&unhosted).await;
-        if held.is_empty() {
-            return swept_remote;
+    /// Drains the durable release outbox of the deployment partition (#2447):
+    /// every deletion or abort of an attempt queued, in the same partition-0
+    /// entry, what each other partition is owed — the monotone release
+    /// through the attempt (`ReleaseResourceDeletionFenceThrough`), or the
+    /// deletion copy once the tombstone is committed. Each owed record is
+    /// delivered through the target's own log and, once applied there,
+    /// acknowledged on partition 0 (`AckResourceDeletionRelease`), which
+    /// drops it exactly when the acknowledgement covers it. Every step is
+    /// idempotent, so a duplicate or late delivery or acknowledgement is
+    /// harmless.
+    ///
+    /// Only partition 0's leader drains, from its own replica of the outbox,
+    /// so a leadership change mid-drain resumes on the new leader from the
+    /// committed records (nothing lives only in this node's memory). One
+    /// delivery per record per pass, and a target that fails is skipped for
+    /// the rest of the pass, so an unreachable partition costs one bounded
+    /// proposal per tick and is retried on the next one until it is back.
+    /// Returns the number of records acknowledged.
+    async fn drain_resource_deletion_release_outbox(&self) -> usize {
+        if !self.leads_deployment_partition() {
+            return 0;
         }
         let Some(handle) = self.engine_handle_for(0) else {
             return 0;
         };
-        let keys: Vec<Key> = held.iter().map(|(_, k, _)| *k).collect();
-        let deploy: Vec<(bool, u64)> = tokio::time::timeout(
+        type Owed = (
+            Key,
+            u64,
+            nanobpmn_engine_core::ReleaseOutboxEntry,
+            Option<nanobpmn_engine_core::DeletedResourceKind>,
+        );
+        let owed: Vec<Owed> = tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
-            handle.try_with(move |journal| {
+            handle.try_with(|journal| {
                 let state = journal.engine().state();
-                keys.iter()
-                    .map(|k| {
-                        (
-                            state.deleted_resources.contains_key(k),
-                            state.deletion_fence_released_attempt(*k),
-                        )
-                    })
-                    .collect::<Vec<_>>()
+                let mut owed = Vec::new();
+                for (key, targets) in &state.deletion_release_outbox {
+                    let kind = state.deleted_resources.get(key).copied();
+                    for (target, entry) in targets {
+                        owed.push((*key, *target, *entry, kind));
+                    }
+                }
+                owed
             }),
         )
         .await
         .ok()
         .flatten()
         .unwrap_or_default();
-        let mut repaired = 0;
-        for ((partition, resource_key, attempt), (tombstoned, released)) in
-            held.into_iter().zip(deploy)
-        {
-            match remote_fence_repair(tombstoned, released, Some(attempt)) {
-                RemoteFenceRepair::Keep => {}
-                RemoteFenceRepair::RedriveDeletion => {
-                    self.redrive_resource_deletion(resource_key, None).await;
-                    repaired += 1;
-                }
-                RemoteFenceRepair::Release(attempt) => {
-                    tracing::info!(
+        let mut down: Vec<u64> = Vec::new();
+        let mut acked = 0;
+        for (resource_key, target, entry, kind) in owed {
+            if down.contains(&target) {
+                continue;
+            }
+            let copy = match release_outbox_copy(entry, kind) {
+                Some(copy) => copy,
+                None => {
+                    // A queued tombstone always follows the committed
+                    // tombstone in the same entry; never reached.
+                    tracing::warn!(
                         resource_key,
-                        attempt,
-                        partition,
-                        "releasing a resource deletion fence its aborted attempt left held"
+                        target,
+                        "owed deletion copy without a tombstone"
                     );
-                    self.distribute_resource_deletion_copy(
-                        vec![partition],
-                        resource_key,
-                        ResourceDeletionCopy::ReleaseFence(attempt),
-                        None,
-                    )
-                    .await;
-                    repaired += 1;
+                    continue;
                 }
-            }
-        }
-        repaired
-    }
-
-    /// Releases, on partitions this node does not host, every fence partition
-    /// 0's durable release watermarks say has ended (#2447 review). Their
-    /// fences cannot be read from here, so an owner that crashed between
-    /// committing an abort and its release fan-out would leave a remote fence
-    /// no scan discovers. A release is idempotent and attempt-scoped
-    /// (`release_lifts`), so re-sending each watermark is safe; it runs once
-    /// per partition-0 leadership term ([`remote_release_sweep_due`]), which
-    /// covers every takeover after a crash, and the fan-out retries until each
-    /// partition is reached.
-    async fn sweep_unhosted_release_watermarks(&self, unhosted: &[u64]) -> usize {
-        if unhosted.is_empty() {
-            return 0;
-        }
-        let term = self.deployment_partition_term();
-        {
-            let mut swept = self
-                .remote_release_sweep_term
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !remote_release_sweep_due(*swept, term) {
-                return 0;
-            }
-            // No partition-0 engine yet: leave the term unswept so the next
-            // tick retries, like the unreadable path below.
-            if self.engine_handle_for(0).is_none() {
-                return 0;
-            }
-            *swept = Some(term);
-        }
-        let Some(handle) = self.engine_handle_for(0) else {
-            *self
-                .remote_release_sweep_term
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            return 0;
-        };
-        let released: Vec<(Key, u64)> = tokio::time::timeout(
-            ENGINE_HEALTH_PROBE_BOUND,
-            handle.try_with(|journal| {
-                let state = journal.engine().state();
-                state
-                    .deletion_fence_released
-                    .iter()
-                    .map(|(k, a)| (*k, *a))
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| {
-            // Unreadable: retry the sweep on the next tick.
-            *self
-                .remote_release_sweep_term
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = None;
-            Vec::new()
-        });
-        // One single-attempt pass, no inline backoff: an unreachable partition
-        // must not stall the recovery tick for N keys x the inline budget.
-        let mut unreached: Vec<(Key, u64, Vec<u64>)> = Vec::new();
-        let sent = released.len();
-        for (resource_key, attempt) in released {
-            tracing::info!(
-                resource_key,
-                attempt,
-                ?unhosted,
-                "re-sending a resource deletion release to partitions hosted elsewhere"
-            );
-            let left = self
-                .distribute_resource_deletion_round(
-                    unhosted.to_vec(),
+            };
+            if let Err((status, detail)) = self
+                .apply_resource_deletion_copy_on(target, resource_key, copy, None)
+                .await
+            {
+                tracing::warn!(
+                    partition = target,
                     resource_key,
-                    ResourceDeletionCopy::ReleaseFence(attempt),
-                    None,
-                    1,
-                )
-                .await;
-            if !left.is_empty() {
-                unreached.push((resource_key, attempt, left));
+                    status,
+                    "owed resource deletion release not yet delivered; retrying: {detail}"
+                );
+                down.push(target);
+                continue;
+            }
+            let ack = Command::AckResourceDeletionRelease {
+                resource_key,
+                target,
+                through: entry.through,
+                tombstone: entry.tombstone,
+            };
+            match self.apply_on_deploy_partition(ack, None).await {
+                Ok(_) => acked += 1,
+                Err((status, detail)) => {
+                    tracing::warn!(
+                        resource_key,
+                        target,
+                        status,
+                        "resource deletion release delivered but not yet acknowledged: {detail}"
+                    );
+                    // Partition 0 cannot commit now: stop this pass.
+                    break;
+                }
             }
         }
-        if !unreached.is_empty() {
-            // One retry loop per sweep (not per key), bound to this term: it
-            // stops as soon as this node loses partition-0 leadership or the
-            // term moves on, where the next term's sweep takes over.
-            let server = self.clone();
-            tokio::spawn(async move {
-                while !unreached.is_empty() {
-                    tokio::time::sleep(RESOURCE_DELETION_BACKGROUND_RETRY).await;
-                    if !release_retry_still_owned(
-                        server.leads_deployment_partition(),
-                        server.deployment_partition_term(),
-                        term,
-                    ) {
-                        return;
-                    }
-                    let mut next = Vec::new();
-                    for (resource_key, attempt, pending) in unreached {
-                        let left = server
-                            .distribute_resource_deletion_round(
-                                pending,
-                                resource_key,
-                                ResourceDeletionCopy::ReleaseFence(attempt),
-                                None,
-                                1,
-                            )
-                            .await;
-                        if !left.is_empty() {
-                            next.push((resource_key, attempt, left));
-                        }
-                    }
-                    unreached = next;
-                }
-            });
-        }
-        sent
-    }
-
-    /// Partition 0's current Raft term on this node (0 without Raft).
-    fn deployment_partition_term(&self) -> u64 {
-        self.raft
-            .get(0)
-            .map_or(0, |part| part.raft.metrics().borrow().current_term)
+        acked
     }
 
     /// Re-drives the per-partition copies of a deletion partition 0 has
@@ -22887,7 +22747,7 @@ impl ServerImpl {
                         .await
                 }
                 ResourceDeletionCopy::Fence(attempt)
-                | ResourceDeletionCopy::ReleaseFence(attempt) => {
+                | ResourceDeletionCopy::ReleaseThrough(attempt) => {
                     self.apply_resource_deletion_fence_local(
                         p,
                         resource_key,
@@ -22920,7 +22780,8 @@ impl ServerImpl {
                 link.apply_resource_deletion(p, resource_key, kind, operation_reference)
                     .await
             }
-            ResourceDeletionCopy::Fence(attempt) | ResourceDeletionCopy::ReleaseFence(attempt) => {
+            ResourceDeletionCopy::Fence(attempt)
+            | ResourceDeletionCopy::ReleaseThrough(attempt) => {
                 link.apply_resource_deletion_fence(
                     p,
                     resource_key,
@@ -22979,17 +22840,26 @@ impl ServerImpl {
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
         let key = nanobpmn_engine_core::compose_key(p, 0);
-        self.apply_partition_command_ref(
-            key,
+        // A release is always delivered as the monotone release through the
+        // attempt (#2447 review): partition 0 logged the abort first, so every
+        // attempt at or below it has ended, and lifting all of them recovers
+        // a fence whose own release was lost. Idempotent; never lifts a newer
+        // attempt's fence.
+        let command = if release {
+            Command::ReleaseResourceDeletionFenceThrough {
+                resource_key,
+                through: attempt,
+            }
+        } else {
             Command::FenceResourceDeletion {
                 resource_key,
                 release,
                 attempt,
-            },
-            operation_reference,
-        )
-        .await
-        .map(|_| ())
+            }
+        };
+        self.apply_partition_command_ref(key, command, operation_reference)
+            .await
+            .map(|_| ())
     }
 
     /// `POST /v2/process-definitions/suspension` (`suspendProcessDefinitions`,
@@ -41571,13 +41441,67 @@ mod clustered_startup_tests {
         assert_eq!(fenced_on(&server, 0, key).await, None);
     }
 
-    /// #2447 review: a committed abort drops partition 0's attempt entry, so
-    /// a release fan-out interrupted after it (owner crash, or a late commit
-    /// of a timed-out recovery abort) leaves remote fences no attempt scan
-    /// names. Recovery still releases them from partition 0's durable
-    /// released watermark, and leaves an in-flight attempt's fence alone.
+    async fn apply_logged(
+        server: &ServerImpl,
+        p: u64,
+        command: Command,
+        log: &mut Vec<Event>,
+    ) -> Vec<Event> {
+        let events = server
+            .engine_handle_for(p)
+            .expect("partition hosted")
+            .with(move |journal| journal.apply_synced(command))
+            .await
+            .expect("command applies");
+        log.extend(events.iter().cloned());
+        events.to_vec()
+    }
+
+    async fn release_outbox_bytes(server: &ServerImpl) -> String {
+        server
+            .engine_handle_for(0)
+            .expect("partition hosted")
+            .with(|journal| {
+                let state = journal.engine().state();
+                serde_json::to_string(&(
+                    &state.deletion_release_outbox,
+                    &state.deletion_fence_released,
+                    &state.deletion_fenced_resources,
+                ))
+                .expect("serializes")
+            })
+            .await
+    }
+
+    /// Deploys on partition 0 through `apply_logged`, returning the key.
+    async fn deploy_logged(server: &ServerImpl, id: &'static str, log: &mut Vec<Event>) -> Key {
+        let process = nanobpmn_engine_core::ProcessBuilder::new(id)
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("valid process");
+        apply_logged(server, 0, Command::DeployProcess(process), log)
+            .await
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .expect("deployed")
+    }
+
+    /// #2447 review regression: partition 1 still holds attempt 1's fence
+    /// (its release was lost) while partition 0's watermark has moved on to
+    /// attempt 2. The owed release in the durable outbox is the monotone
+    /// release through 2, which lifts the older fence; the record is then
+    /// acknowledged and dropped, and another resource's in-flight attempt is
+    /// never touched.
     #[tokio::test]
-    async fn recovery_releases_remote_fences_an_aborted_attempt_left_held() {
+    async fn outbox_release_through_watermark_lifts_an_older_held_fence() {
         let server = build_server_in_memory(
             vec![
                 Journal::in_memory_partition(0),
@@ -41585,92 +41509,159 @@ mod clustered_startup_tests {
             ],
             single_node(2),
         );
-        let k77 = deploy_on_zero(&server, "aborted").await;
-        let k88 = deploy_on_zero(&server, "in_flight").await;
-        // Attempt 1 began, fenced partition 1, and its abort committed on
-        // partition 0; the release fan-out to partition 1 never ran.
-        apply_on_partition(
-            &server,
-            0,
-            Command::BeginResourceDeletion { resource_key: k77 },
-        )
-        .await;
-        let fence = |release, attempt| Command::FenceResourceDeletion {
-            resource_key: k77,
+        let mut log = Vec::new();
+        let k77 = deploy_logged(&server, "aborted", &mut log).await;
+        let k88 = deploy_logged(&server, "in_flight", &mut log).await;
+        let begin = |k| Command::BeginResourceDeletion { resource_key: k };
+        let fence = |k, release, attempt| Command::FenceResourceDeletion {
+            resource_key: k,
             release,
             attempt,
         };
-        apply_on_partition(&server, 1, fence(false, 1)).await;
-        apply_on_partition(&server, 0, fence(true, 1)).await;
-        // Attempt 1 of another resource is still in flight (no abort).
+        apply_logged(&server, 0, begin(k77), &mut log).await;
+        apply_on_partition(&server, 1, fence(k77, false, 1)).await;
+        apply_logged(&server, 0, fence(k77, true, 1), &mut log).await;
+        apply_logged(&server, 0, begin(k77), &mut log).await;
+        apply_logged(&server, 0, fence(k77, true, 2), &mut log).await;
+        apply_logged(&server, 0, begin(k88), &mut log).await;
+        apply_on_partition(&server, 1, fence(k88, false, 1)).await;
+        assert_eq!(fenced_on(&server, 1, k77).await, Some(1));
+
+        assert_eq!(server.drain_resource_deletion_release_outbox().await, 1);
+        assert_eq!(fenced_on(&server, 1, k77).await, None);
+        assert_eq!(fenced_on(&server, 1, k88).await, Some(1), "in flight: kept");
+        // Drained: a repeat pass delivers and acknowledges nothing.
+        assert_eq!(server.drain_resource_deletion_release_outbox().await, 0);
+    }
+
+    /// #2447: the release owed to a target partition that is down stays
+    /// queued in partition 0's committed outbox; a new deployment-partition
+    /// leader that replays the same log (a leadership change mid-drain)
+    /// holds a byte-identical outbox and, once the target is reachable
+    /// again, delivers and acknowledges it.
+    #[tokio::test]
+    async fn outbox_survives_a_down_target_and_a_leader_change_mid_drain() {
+        // The first owner hosts partition 0 only; partition 1's node is down.
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:1".to_string(),
+            ],
+            num_partitions: 2,
+            replication_factor: 1,
+        };
+        let first = build_server_in_memory(vec![Journal::in_memory_partition(0)], topology);
+        let mut log = Vec::new();
+        let key = deploy_logged(&first, "orders", &mut log).await;
+        apply_logged(
+            &first,
+            0,
+            Command::BeginResourceDeletion { resource_key: key },
+            &mut log,
+        )
+        .await;
+        let abort = Command::FenceResourceDeletion {
+            resource_key: key,
+            release: true,
+            attempt: 1,
+        };
+        apply_logged(&first, 0, abort, &mut log).await;
+        assert!(first.leads_deployment_partition());
+        assert_eq!(
+            first.drain_resource_deletion_release_outbox().await,
+            0,
+            "target down"
+        );
+        assert_eq!(
+            first.drain_resource_deletion_release_outbox().await,
+            0,
+            "still down"
+        );
+        let owed = release_outbox_bytes(&first).await;
+        assert!(
+            owed.contains(&key.to_string()),
+            "the release stays owed: {owed}"
+        );
+
+        // A new leader replays partition 0's log and reaches partition 1,
+        // which still holds the attempt's fence.
+        let second = build_server_in_memory(
+            vec![
+                Journal::in_memory_from_events(0, log),
+                Journal::in_memory_partition(1),
+            ],
+            single_node(2),
+        );
+        assert_eq!(
+            release_outbox_bytes(&second).await,
+            owed,
+            "replicas byte-identical"
+        );
         apply_on_partition(
+            &second,
+            1,
+            Command::FenceResourceDeletion {
+                resource_key: key,
+                release: false,
+                attempt: 1,
+            },
+        )
+        .await;
+        assert_eq!(fenced_on(&second, 1, key).await, Some(1));
+        assert_eq!(second.drain_resource_deletion_release_outbox().await, 1);
+        assert_eq!(fenced_on(&second, 1, key).await, None);
+        assert_eq!(second.drain_resource_deletion_release_outbox().await, 0);
+    }
+
+    /// #2447: a deciding deletion queues the deletion copy each other
+    /// partition is owed; draining tombstones the target (which also ends
+    /// its fence) and acknowledges it, and a tombstoned target is never
+    /// re-sent anything.
+    #[tokio::test]
+    async fn outbox_delivers_owed_tombstones() {
+        let server = build_server_in_memory(
+            vec![
+                Journal::in_memory_partition(0),
+                Journal::in_memory_partition(1),
+            ],
+            single_node(2),
+        );
+        let mut log = Vec::new();
+        let key = deploy_logged(&server, "deleted", &mut log).await;
+        apply_logged(
             &server,
             0,
-            Command::BeginResourceDeletion { resource_key: k88 },
+            Command::BeginResourceDeletion { resource_key: key },
+            &mut log,
         )
         .await;
         apply_on_partition(
             &server,
             1,
             Command::FenceResourceDeletion {
-                resource_key: k88,
+                resource_key: key,
                 release: false,
                 attempt: 1,
             },
         )
         .await;
-
-        assert_eq!(server.repair_remote_resource_deletion_fences().await, 1);
-        assert_eq!(fenced_on(&server, 1, k77).await, None);
-        assert_eq!(fenced_on(&server, 1, k88).await, Some(1), "in flight: kept");
-    }
-
-    /// #2447 review: the remote release sweep runs once per partition-0
-    /// leadership term, so every takeover re-sends the watermarks to
-    /// partitions the leader cannot read, without resending on each tick.
-    #[test]
-    fn remote_release_sweep_runs_once_per_leadership_term() {
-        assert!(remote_release_sweep_due(None, 0));
-        assert!(remote_release_sweep_due(None, 5));
-        assert!(!remote_release_sweep_due(Some(5), 5));
-        assert!(remote_release_sweep_due(Some(5), 6));
-        assert!(remote_release_sweep_due(Some(6), 5));
-        assert!(release_retry_still_owned(true, 5, 5));
-        assert!(!release_retry_still_owned(false, 5, 5));
-        assert!(!release_retry_still_owned(true, 6, 5));
-    }
-
-    /// #2447 review: a deployment leader that does not host a fenced
-    /// partition still releases the fence an aborted attempt left there,
-    /// from partition 0's release watermark.
-    #[tokio::test]
-    async fn recovery_sends_release_watermarks_to_unhosted_partitions() {
-        let server = build_server_in_memory(
-            vec![
-                Journal::in_memory_partition(0),
-                Journal::in_memory_partition(1),
-            ],
-            single_node(2),
-        );
-        let k77 = deploy_on_zero(&server, "aborted").await;
-        apply_on_partition(
-            &server,
-            0,
-            Command::BeginResourceDeletion { resource_key: k77 },
-        )
-        .await;
-        let fence = |release, attempt| Command::FenceResourceDeletion {
-            resource_key: k77,
-            release,
-            attempt,
+        let decide = Command::DeleteResource {
+            resource_key: key,
+            distributed: None,
+            attempt: 1,
+            delete_history: false,
         };
-        apply_on_partition(&server, 1, fence(false, 1)).await;
-        apply_on_partition(&server, 0, fence(true, 1)).await;
-        // Treat partition 1 as hosted elsewhere: the sweep must still send
-        // it the release, and only once per term.
-        assert_eq!(server.sweep_unhosted_release_watermarks(&[1]).await, 1);
-        assert_eq!(fenced_on(&server, 1, k77).await, None);
-        assert_eq!(server.sweep_unhosted_release_watermarks(&[1]).await, 0);
+        apply_logged(&server, 0, decide, &mut log).await;
+        assert_eq!(server.drain_resource_deletion_release_outbox().await, 1);
+        let tombstoned = server
+            .engine_handle_for(1)
+            .expect("hosted")
+            .with(move |j| j.engine().state().deleted_resources.contains_key(&key))
+            .await;
+        assert!(tombstoned);
+        assert_eq!(fenced_on(&server, 1, key).await, None);
+        assert_eq!(server.drain_resource_deletion_release_outbox().await, 0);
     }
 
     /// #2447 review: a node that does not own the deployment partition never
@@ -41689,15 +41680,7 @@ mod clustered_startup_tests {
         let server = build_server_in_memory(vec![Journal::in_memory_partition(1)], topology);
         assert!(!server.leads_deployment_partition());
         assert_eq!(server.reconcile_resource_deletion_attempts().await, 0);
-        // Without a partition-0 engine the sweep must not mark the term swept.
-        assert_eq!(server.sweep_unhosted_release_watermarks(&[1]).await, 0);
-        assert_eq!(
-            *server
-                .remote_release_sweep_term
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()),
-            None
-        );
+        assert_eq!(server.drain_resource_deletion_release_outbox().await, 0);
     }
 
     /// #2387 review: a failed partition-0 latch proposal must NOT yield
@@ -77478,19 +77461,19 @@ mod read_exporter_cfg_log_tests {
     }
 }
 
-/// Whether the deployment leader should re-send partition 0's release
-/// watermarks to partitions it does not host (#2447 review): once per
-/// partition-0 leadership term. Pure, so the gate is testable without a
-/// cluster.
-fn remote_release_sweep_due(last_swept: Option<u64>, term: u64) -> bool {
-    last_swept != Some(term)
-}
-
-/// Whether a background release retry started in `started_term` should keep
-/// running: only while this node still leads partition 0 in that same term
-/// (#2447 review), so loops never outlive or duplicate across terms.
-fn release_retry_still_owned(leads: bool, current_term: u64, started_term: u64) -> bool {
-    leads && current_term == started_term
+/// The per-partition copy that delivers one owed release-outbox record
+/// (#2447): the deletion copy for an owed tombstone (it also lifts any
+/// fence), else the monotone release through the owed watermark. `None` for
+/// an owed tombstone without a committed one (never queued that way).
+fn release_outbox_copy(
+    entry: nanobpmn_engine_core::ReleaseOutboxEntry,
+    kind: Option<nanobpmn_engine_core::DeletedResourceKind>,
+) -> Option<ResourceDeletionCopy> {
+    match (entry.tombstone, kind) {
+        (true, Some(kind)) => Some(ResourceDeletionCopy::Delete(kind)),
+        (true, None) => None,
+        (false, _) => Some(ResourceDeletionCopy::ReleaseThrough(entry.through)),
+    }
 }
 
 /// The outcome of a committed install batch (#2387). A `Commit` that emitted

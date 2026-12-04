@@ -136,6 +136,77 @@ pub fn release_lifts(held: Option<u64>, attempt: u64) -> bool {
     }
 }
 
+/// Whether a monotone release through attempt `through` lifts the held
+/// fence (#2447): any fence of an attempt at or below the watermark (a legacy
+/// fence, attempt `0`, included), never a newer attempt's.
+pub fn release_through_lifts(held: Option<u64>, through: u64) -> bool {
+    match held {
+        None => false,
+        Some(h) => h <= through,
+    }
+}
+
+/// Whether a `ReleaseResourceDeletionFenceThrough` emits
+/// `ResourceDeletionFenceReleasedThrough` (#2447): when it lifts the held
+/// fence or raises the released high-water mark. A watermark of `0` names no
+/// attempt and a repeated or lower release is a no-op, so the operation is
+/// idempotent and order-insensitive.
+pub fn release_through_emits(held: Option<u64>, released: u64, through: u64) -> bool {
+    through != 0 && (through > released || release_through_lifts(held, through))
+}
+
+/// Whether a decision on `partition` queues the releases it owes the other
+/// partitions (#2447): only an attempt-bound decision (abort or deciding
+/// deletion) on the deployment partition. Legacy, attempt-less decisions
+/// predate the outbox, so a replica that never emits it stays byte-identical.
+pub fn queues_releases(partition: u64, attempt: u64) -> bool {
+    partition == 0 && attempt != 0
+}
+
+/// One owed entry of the deployment partition's release outbox (#2447): the
+/// release watermark owed to a target partition, and whether the deletion
+/// copy itself (the tombstone) is owed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ReleaseOutboxEntry {
+    pub through: u64,
+    pub tombstone: bool,
+}
+
+/// Merges a newly queued release into the outbox entry for one target
+/// (#2447): the watermark only rises and an owed tombstone is sticky, so a
+/// later abort never weakens an owed deletion copy.
+pub fn outbox_merge(
+    existing: Option<ReleaseOutboxEntry>,
+    through: u64,
+    tombstone: bool,
+) -> ReleaseOutboxEntry {
+    match existing {
+        None => ReleaseOutboxEntry { through, tombstone },
+        Some(e) => ReleaseOutboxEntry {
+            through: if through > e.through {
+                through
+            } else {
+                e.through
+            },
+            tombstone: e.tombstone || tombstone,
+        },
+    }
+}
+
+/// Whether an acknowledgement clears the outbox entry for one target
+/// (#2447): a tombstone acknowledgement settles anything (the target holds
+/// the tombstone, which lifts every fence for good); a release
+/// acknowledgement settles only a release-only entry at or below its
+/// watermark. A duplicate, a late lower acknowledgement, or one for a missing
+/// entry clears nothing.
+pub fn outbox_ack_clears(entry: Option<ReleaseOutboxEntry>, through: u64, tombstone: bool) -> bool {
+    match entry {
+        None => false,
+        Some(e) => tombstone || (!e.tombstone && e.through <= through),
+    }
+}
+
 /// The attempt a `BeginResourceDeletion` opens on the deployment partition
 /// (#2447): one above every attempt it has fenced or released, so attempts
 /// are unique and increasing per resource. Saturating, so the kernel is total.
@@ -160,43 +231,6 @@ pub fn decide_admitted(held: Option<u64>, released: u64, attempt: u64) -> bool {
         held.is_some() || released == 0
     } else {
         held == Some(attempt)
-    }
-}
-
-/// What recovery does about a fence held on a partition other than the
-/// deployment partition (#2447 review). Recovery scans these fences on every
-/// pass, so a release fan-out interrupted after its abort committed (an owner
-/// crash, or a recovery abort that committed after its call timed out) is
-/// still finished once the abort has dropped partition 0's own attempt entry.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum RemoteFenceRepair {
-    /// Leave the fence: its attempt may still be in flight, or it is a legacy
-    /// (attempt-less) fence recovery cannot attribute.
-    Keep,
-    /// Partition 0 holds the tombstone: re-drive the deletion copies.
-    RedriveDeletion,
-    /// The attempt has ended on partition 0 without deleting: release it.
-    Release(u64),
-}
-
-/// The decision for one remote fence (#2447 review). `remote_held` is the
-/// attempt fenced on the remote partition, and `tombstoned` / `released` are
-/// partition 0's tombstone and released high-water mark. Attempts on partition
-/// 0 run one at a time and each is opened above every released one, so an
-/// attempt at or below the high-water mark has ended there: decided (then the
-/// tombstone exists) or aborted. Both facts only grow, so a lagging read of
-/// partition 0 can only keep a fence, never release a live attempt's.
-pub fn remote_fence_repair(
-    tombstoned: bool,
-    released: u64,
-    remote_held: Option<u64>,
-) -> RemoteFenceRepair {
-    match remote_held {
-        None => RemoteFenceRepair::Keep,
-        Some(_) if tombstoned => RemoteFenceRepair::RedriveDeletion,
-        Some(0) => RemoteFenceRepair::Keep,
-        Some(a) if a <= released => RemoteFenceRepair::Release(a),
-        Some(_) => RemoteFenceRepair::Keep,
     }
 }
 

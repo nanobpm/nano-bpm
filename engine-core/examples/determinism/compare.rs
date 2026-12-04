@@ -297,6 +297,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("deletion_fenced_resources", FieldRule::KeySet),
     ("deletion_fence_attempt", FieldRule::EntityMap),
     ("deletion_fence_released", FieldRule::EntityMap),
+    ("deletion_release_outbox", FieldRule::EntityMap),
     ("resource_deletion_fence_used", FieldRule::Exact),
     ("deleted_resource_archive", FieldRule::Exact),
     ("jobs_by_instance", FieldRule::KeyIndex),

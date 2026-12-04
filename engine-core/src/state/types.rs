@@ -3089,6 +3089,16 @@ pub struct State {
     /// tombstone. `serde(default)` so older snapshots deserialize with none.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deletion_fence_released: BTreeMap<Key, u64>,
+    /// #2447: the deployment partition's durable release outbox: per
+    /// resource, per target partition, the release (or deletion copy) still
+    /// owed there. Appended by `ResourceDeletionReleaseQueued` in the same
+    /// command as the abort or the deciding deletion, drained by
+    /// `ResourceDeletionReleaseAcked`. Survives the tombstone (the deletion
+    /// copies are owed then). Only ever populated on the deployment
+    /// partition. `serde(default)` so older snapshots deserialize with none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deletion_release_outbox:
+        BTreeMap<Key, BTreeMap<u64, crate::engine::resource_deletion::ReleaseOutboxEntry>>,
     /// One-way latch (#2279): this partition has applied a
     /// `ResourceDeletionFenceChanged` record. See
     /// `Engine::resource_deletion_fence_ever_used`. `serde(default)` so older
@@ -4930,6 +4940,19 @@ impl State {
 
     /// The highest deletion attempt released on `key` here (#2447), `0` when
     /// none was.
+    /// #2447: the outbox entry the deployment partition still owes `target`
+    /// for `key`, if any.
+    pub fn deletion_release_owed(
+        &self,
+        key: Key,
+        target: u64,
+    ) -> Option<crate::engine::resource_deletion::ReleaseOutboxEntry> {
+        self.deletion_release_outbox
+            .get(&key)
+            .and_then(|m| m.get(&target))
+            .copied()
+    }
+
     pub fn deletion_fence_released_attempt(&self, key: Key) -> u64 {
         self.deletion_fence_released.get(&key).copied().unwrap_or(0)
     }

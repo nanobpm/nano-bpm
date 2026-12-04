@@ -508,6 +508,48 @@ pub enum Event {
         attempt: u64,
     },
 
+    /// #2447: every deletion fence on `partition` up to and including
+    /// attempt `through` is lifted, and the partition's released high-water
+    /// mark is raised to `through`. The monotone release a deployment
+    /// partition's release outbox delivers: it lifts whatever older attempt
+    /// is still held (a lost release of attempt 1 is recovered by a later
+    /// release through 2) and never a newer attempt's fence. Per-partition,
+    /// routed by the explicit `partition`. Additive, replay-safe new variant.
+    ResourceDeletionFenceReleasedThrough {
+        partition: u64,
+        resource_key: Key,
+        through: u64,
+    },
+
+    /// #2447: the deployment partition (`partition`) owes partition `target`
+    /// the release of every deletion fence of `resource_key` through attempt
+    /// `through` (`tombstone: true`: the deletion copy itself). Appended in
+    /// the same command as the abort or the deciding deletion, so the owed
+    /// release is durable the moment the decision is; a retry loop on the
+    /// deployment partition's leader drains it until `target` acknowledges.
+    /// Entries merge: the watermark only rises and a tombstone is sticky.
+    /// Additive, replay-safe new variant.
+    ResourceDeletionReleaseQueued {
+        partition: u64,
+        resource_key: Key,
+        target: u64,
+        through: u64,
+        tombstone: bool,
+    },
+
+    /// #2447: `target` acknowledged the release (or deletion copy) the
+    /// deployment partition owed it. Emitted only when the acknowledgement
+    /// covers the queued entry (a tombstone, or a release at or above its
+    /// watermark), which it then removes; a duplicate or late
+    /// acknowledgement emits nothing. Additive, replay-safe new variant.
+    ResourceDeletionReleaseAcked {
+        partition: u64,
+        resource_key: Key,
+        target: u64,
+        through: u64,
+        tombstone: bool,
+    },
+
     /// A cluster variable was created (#1657; Zeebe `ClusterVariableIntent.CREATED`)
     /// — or, for a distributed fan-out copy, upserted (an existing variable keeps
     /// its id). `tenant_id` `None` is the global scope. Partition-agnostic
@@ -2950,6 +2992,9 @@ impl Event {
             | Event::DeploymentInstallStagingActivated { .. }
             | Event::ResourceDeleted { .. }
             | Event::ResourceDeletionFenceChanged { .. }
+            | Event::ResourceDeletionFenceReleasedThrough { .. }
+            | Event::ResourceDeletionReleaseQueued { .. }
+            | Event::ResourceDeletionReleaseAcked { .. }
             | Event::MessageStartLockAcquired { .. }
             | Event::MessageStartDeferred { .. }
             | Event::MessageStartDeferredRemoved { .. }
@@ -3164,7 +3209,10 @@ impl Event {
             | Event::MessageCorrelationAckV2Activated { partition }
             | Event::DeploymentInstallStagingActivated { partition }
             // #2279: names a FOREIGN (deployment-partition) resource key.
-            | Event::ResourceDeletionFenceChanged { partition, .. } => *partition,
+            | Event::ResourceDeletionFenceChanged { partition, .. }
+            | Event::ResourceDeletionFenceReleasedThrough { partition, .. }
+            | Event::ResourceDeletionReleaseQueued { partition, .. }
+            | Event::ResourceDeletionReleaseAcked { partition, .. } => *partition,
             // A message key is a PUBLICATION identity shared by every partition
             // the publish fans out to (#1434): it may have been minted on another
             // partition, so it never identifies the record's owner. Route by the

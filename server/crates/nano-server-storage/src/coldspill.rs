@@ -1217,6 +1217,7 @@ mod tests {
                 resource_key: 50,
                 distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
                 attempt: 0,
+                delete_history: false,
             })
             .is_empty()
         );

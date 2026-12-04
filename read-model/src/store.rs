@@ -9734,7 +9734,10 @@ fn project_event(
         // Engine-internal cross-partition deletion fence (#2279): transient
         // per-partition state; the deletion itself projects via
         // `ResourceDeleted`.
-        | Event::ResourceDeletionFenceChanged { .. } => {}
+        | Event::ResourceDeletionFenceChanged { .. }
+        | Event::ResourceDeletionFenceReleasedThrough { .. }
+        | Event::ResourceDeletionReleaseQueued { .. }
+        | Event::ResourceDeletionReleaseAcked { .. } => {}
     }
     Ok(delta)
 }

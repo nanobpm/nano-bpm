@@ -210,6 +210,24 @@ pub enum Command {
     /// `DeleteResource` or with its logged abort (`FenceResourceDeletion`
     /// `release: true` with the attempt, on this partition).
     BeginResourceDeletion { resource_key: Key },
+    /// Lifts, on this partition, every deletion fence of `resource_key` up to
+    /// and including attempt `through`, and raises the released high-water
+    /// mark to it (#2447). The monotone release the deployment partition's
+    /// release outbox delivers: it recovers a lost release of an older
+    /// attempt and never lifts a newer attempt's fence. Idempotent; emits
+    /// nothing on a tombstoned partition or when it changes nothing.
+    ReleaseResourceDeletionFenceThrough { resource_key: Key, through: u64 },
+    /// Acknowledges, on the deployment partition, that `target` applied the
+    /// release through `through` (or, with `tombstone: true`, the deletion
+    /// copy) its release outbox owed it (#2447). Removes the entry it covers;
+    /// a duplicate or late acknowledgement emits nothing.
+    AckResourceDeletionRelease {
+        resource_key: Key,
+        target: u64,
+        through: u64,
+        #[cfg_attr(feature = "serde", serde(default))]
+        tombstone: bool,
+    },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
     /// [`crate::EngineError::ClusterVariableAlreadyExists`] when one already
@@ -1499,6 +1517,8 @@ impl Command {
                 }
                 | Command::FenceResourceDeletion { .. }
                 | Command::BeginResourceDeletion { .. }
+                | Command::ReleaseResourceDeletionFenceThrough { .. }
+                | Command::AckResourceDeletionRelease { .. }
         ) || self.routed_delivery_key().is_some()
     }
 
@@ -1598,6 +1618,24 @@ impl Command {
             }
             Command::BeginResourceDeletion { resource_key } => {
                 h.key(*resource_key);
+            }
+            Command::ReleaseResourceDeletionFenceThrough {
+                resource_key,
+                through,
+            } => {
+                h.key(*resource_key);
+                h.key(*through);
+            }
+            Command::AckResourceDeletionRelease {
+                resource_key,
+                target,
+                through,
+                tombstone,
+            } => {
+                h.key(*resource_key);
+                h.key(*target);
+                h.key(*through);
+                h.str(if *tombstone { "tombstone" } else { "release" });
             }
             Command::CreateClusterVariable {
                 tenant_id, name, ..
@@ -1882,6 +1920,10 @@ impl Command {
             Command::DeleteResource { .. } => "delete_resource",
             Command::FenceResourceDeletion { .. } => "fence_resource_deletion",
             Command::BeginResourceDeletion { .. } => "begin_resource_deletion",
+            Command::ReleaseResourceDeletionFenceThrough { .. } => {
+                "release_resource_deletion_fence_through"
+            }
+            Command::AckResourceDeletionRelease { .. } => "ack_resource_deletion_release",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",

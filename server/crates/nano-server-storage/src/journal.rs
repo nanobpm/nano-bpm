@@ -795,6 +795,8 @@ fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool 
         // with `InstanceUnavailable` (a committed entry failing to apply).
         Command::DeleteResource { .. }
         | Command::BeginResourceDeletion { .. }
+        | Command::ReleaseResourceDeletionFenceThrough { .. }
+        | Command::AckResourceDeletionRelease { .. }
         | Command::FenceResourceDeletion { .. } => false,
         _ => true,
     }
@@ -2755,6 +2757,8 @@ impl Journal {
             | Command::DeleteProcessInstanceHistory { .. }
             | Command::DeleteResource { .. }
             | Command::BeginResourceDeletion { .. }
+            | Command::ReleaseResourceDeletionFenceThrough { .. }
+            | Command::AckResourceDeletionRelease { .. }
             | Command::FenceResourceDeletion { .. } => false,
             Command::CompleteJob { job_key, .. }
             | Command::FailJob { job_key, .. }
@@ -8851,6 +8855,7 @@ mod tests {
                     resource_key: definition,
                     distributed: None,
                     attempt: 0,
+                    delete_history: false,
                 },
                 Command::BeginResourceDeletion {
                     resource_key: definition,

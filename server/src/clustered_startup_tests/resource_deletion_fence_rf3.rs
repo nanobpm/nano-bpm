@@ -294,9 +294,7 @@ async fn rf3_fence_held_across_quorum_loss_then_aborted_on_recovery() {
     // The abort cannot be logged without partition 0's quorum, so nothing
     // is released: the fences stay held on every replica.
     assert!(
-        !owner
-            .try_abort_resource_deletion(held, attempt, &[1, 2], None)
-            .await,
+        !owner.try_abort_resource_deletion(held, attempt, None).await,
         "an abort cannot commit without quorum"
     );
     for n in nodes {

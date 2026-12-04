@@ -179,25 +179,56 @@ fn resource_deletion_fence_attempts_exact() {
     kani::cover!(has_held && lifts);
 }
 
-/// #2447 review: recovery never releases a fence whose attempt may still be
-/// in flight on partition 0 (above the released watermark), and a release it
-/// orders always lifts that fence.
+/// #2447: the release outbox and the monotone release. A release through a
+/// watermark lifts exactly the fences at or below it (never a newer
+/// attempt's) and emits only when it changes something; queued entries only
+/// strengthen (watermark rises, tombstone sticky); an acknowledgement clears
+/// an entry exactly when it covers it, so a late lower or release-only
+/// acknowledgement never drops an owed deletion copy or a higher release.
 #[kani::proof]
-fn resource_deletion_remote_fence_repair_is_safe() {
-    let tombstoned: bool = kani::any();
+fn resource_deletion_release_outbox_exact() {
+    let held: Option<u64> = kani::any();
     let released: u64 = kani::any();
-    let has: bool = kani::any();
-    let a: u64 = kani::any();
-    let remote = if has { Some(a) } else { None };
-    let repair = remote_fence_repair(tombstoned, released, remote);
-    if let RemoteFenceRepair::Release(r) = repair {
-        assert!(r == a && a != 0 && a <= released && !tombstoned);
-        assert!(release_lifts(remote, r));
+    let through: u64 = kani::any();
+    let lifts = release_through_lifts(held, through);
+    assert!(lifts == matches!(held, Some(h) if h <= through));
+    let emits = release_through_emits(held, released, through);
+    if emits {
+        assert!(through != 0 && (through > released || lifts));
     }
-    if has && a > released && !tombstoned {
-        assert!(repair == RemoteFenceRepair::Keep);
+    // Idempotent: after applying, a repeat emits nothing.
+    let held_after = if lifts { None } else { held };
+    let released_after = if through > released {
+        through
+    } else {
+        released
+    };
+    assert!(!release_through_emits(held_after, released_after, through));
+
+    let existing: Option<ReleaseOutboxEntry> = if kani::any() {
+        Some(ReleaseOutboxEntry {
+            through: kani::any(),
+            tombstone: kani::any(),
+        })
+    } else {
+        None
+    };
+    let q_through: u64 = kani::any();
+    let q_tomb: bool = kani::any();
+    let merged = outbox_merge(existing, q_through, q_tomb);
+    assert!(merged.through >= q_through);
+    assert!(merged.tombstone || !q_tomb);
+    if let Some(e) = existing {
+        assert!(merged.through >= e.through);
+        assert!(merged.tombstone || !e.tombstone);
     }
-    kani::cover!(matches!(repair, RemoteFenceRepair::Release(_)));
-    kani::cover!(repair == RemoteFenceRepair::RedriveDeletion);
-    kani::cover!(repair == RemoteFenceRepair::Keep && has);
+    let a_through: u64 = kani::any();
+    let a_tomb: bool = kani::any();
+    let clears = outbox_ack_clears(Some(merged), a_through, a_tomb);
+    assert!(clears == (a_tomb || (!merged.tombstone && merged.through <= a_through)));
+    assert!(!outbox_ack_clears(None, a_through, a_tomb));
+    kani::cover!(lifts && emits);
+    kani::cover!(!lifts && emits);
+    kani::cover!(clears);
+    kani::cover!(!clears && merged.tombstone);
 }

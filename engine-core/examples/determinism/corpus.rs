@@ -1335,6 +1335,18 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         release: false,
         attempt: 1,
     });
+    // #2447: the monotone release through a watermark, and an outbox
+    // acknowledgement (a no-op on a single partition: nothing was queued).
+    g.push(Command::ReleaseResourceDeletionFenceThrough {
+        resource_key: fenced_key,
+        through: 2,
+    });
+    g.push(Command::AckResourceDeletionRelease {
+        resource_key: fenced_key,
+        target: 1,
+        through: 1,
+        tombstone: false,
+    });
 
     // ---- Suspend then cancel (#1863) ---------------------------------------
     // A SUSPENDED root: the legacy cancel (the gate-closed, mixed-version

@@ -295,6 +295,70 @@ pub(super) fn apply_resource_deletion_fence(
     }
 }
 
+/// Applies [`Event::ResourceDeletionFenceReleasedThrough`] (#2447): lifts a
+/// held fence of any attempt at or below `through` and raises the released
+/// high-water mark. Idempotent and monotone.
+pub(super) fn apply_resource_deletion_fence_through(
+    state: &mut State,
+    resource_key: Key,
+    through: u64,
+) {
+    state.resource_deletion_fence_used = true;
+    let held = state.deletion_fence_held_attempt(resource_key);
+    if crate::engine::resource_deletion::release_through_lifts(held, through) {
+        state.deletion_fenced_resources.remove(&resource_key);
+        state.deletion_fence_attempt.remove(&resource_key);
+    }
+    if through != 0 {
+        let released = state
+            .deletion_fence_released
+            .entry(resource_key)
+            .or_insert(0);
+        if through > *released {
+            *released = through;
+        }
+    }
+}
+
+/// Applies [`Event::ResourceDeletionReleaseQueued`] (#2447): merges the owed
+/// release into the deployment partition's outbox.
+pub(super) fn apply_release_queued(
+    state: &mut State,
+    resource_key: Key,
+    target: u64,
+    through: u64,
+    tombstone: bool,
+) {
+    let owed = state.deletion_release_owed(resource_key, target);
+    let merged = crate::engine::resource_deletion::outbox_merge(owed, through, tombstone);
+    state
+        .deletion_release_outbox
+        .entry(resource_key)
+        .or_default()
+        .insert(target, merged);
+}
+
+/// Applies [`Event::ResourceDeletionReleaseAcked`] (#2447): removes the
+/// outbox entry the acknowledgement covers.
+pub(super) fn apply_release_acked(
+    state: &mut State,
+    resource_key: Key,
+    target: u64,
+    through: u64,
+    tombstone: bool,
+) {
+    let owed = state.deletion_release_owed(resource_key, target);
+    if !crate::engine::resource_deletion::outbox_ack_clears(owed, through, tombstone) {
+        return;
+    }
+    if let Some(targets) = state.deletion_release_outbox.get_mut(&resource_key) {
+        targets.remove(&target);
+        if targets.is_empty() {
+            state.deletion_release_outbox.remove(&resource_key);
+        }
+    }
+}
+
 /// Applies [`Event::ResourceDeleted`] (#1954): removes the deleted version,
 /// re-points the latest-by-id index at the highest remaining version, retracts
 /// a process version's start subscriptions and timers, and records the

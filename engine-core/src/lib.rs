@@ -121,7 +121,7 @@ pub use command::{
     UserTaskChangeset, VariableInstruction,
 };
 pub use command::{OrphanIncidentStamp, OrphanKind};
-pub use engine::resource_deletion::{remote_fence_repair, DeletedResourceKind, RemoteFenceRepair};
+pub use engine::resource_deletion::{DeletedResourceKind, ReleaseOutboxEntry};
 #[cfg(feature = "serde")]
 pub use engine::EngineSnapshot;
 pub use engine::SNAPSHOT_FORMAT_VERSION;

@@ -40,6 +40,25 @@ pub fn apply(state: &mut State, event: &Event) {
             attempt,
             ..
         } => resource::apply_resource_deletion_fence(state, *resource_key, *fenced, *attempt),
+        Event::ResourceDeletionFenceReleasedThrough {
+            resource_key,
+            through,
+            ..
+        } => resource::apply_resource_deletion_fence_through(state, *resource_key, *through),
+        Event::ResourceDeletionReleaseQueued {
+            resource_key,
+            target,
+            through,
+            tombstone,
+            ..
+        } => resource::apply_release_queued(state, *resource_key, *target, *through, *tombstone),
+        Event::ResourceDeletionReleaseAcked {
+            resource_key,
+            target,
+            through,
+            tombstone,
+            ..
+        } => resource::apply_release_acked(state, *resource_key, *target, *through, *tombstone),
         Event::DecisionRequirementsDeployed { .. }
         | Event::DecisionDeployed { .. }
         | Event::FormDeployed { .. }

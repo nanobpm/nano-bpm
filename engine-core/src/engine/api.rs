@@ -162,6 +162,8 @@ impl Engine {
             | Command::DeleteResource { .. }
             | Command::FenceResourceDeletion { .. }
             | Command::BeginResourceDeletion { .. }
+            | Command::ReleaseResourceDeletionFenceThrough { .. }
+            | Command::AckResourceDeletionRelease { .. }
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }

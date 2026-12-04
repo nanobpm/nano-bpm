@@ -229,34 +229,69 @@ fn attempts_increase_and_an_aborted_attempt_refuses_the_decision() {
     assert!(!decide_admitted(None, 0, 1));
 }
 
-/// #2447 review: recovery releases a remote fence exactly when its attempt
-/// has ended on partition 0 without deleting, re-drives the copies once
-/// partition 0 is tombstoned, and never touches an in-flight or legacy fence.
+/// #2447: the release-outbox kernels over every small input, against
+/// closed-form oracles (the Kani harness `resource_deletion_release_outbox_exact`
+/// proves the same over all `u64`s).
 #[test]
-fn remote_fence_repair_over_every_input() {
-    for tombstoned in [false, true] {
-        for released in 0u64..4 {
-            for remote in [None, Some(0u64), Some(1), Some(2), Some(3), Some(4)] {
-                let got = remote_fence_repair(tombstoned, released, remote);
-                let expected = match remote {
-                    None => RemoteFenceRepair::Keep,
-                    Some(_) if tombstoned => RemoteFenceRepair::RedriveDeletion,
-                    Some(a) if a != 0 && a <= released => RemoteFenceRepair::Release(a),
-                    Some(_) => RemoteFenceRepair::Keep,
-                };
-                assert_eq!(got, expected, "{tombstoned} {released} {remote:?}");
-                // A release it orders always lifts that fence and emits.
-                if let RemoteFenceRepair::Release(a) = got {
-                    assert!(release_lifts(remote, a));
-                    assert!(release_emits(remote, released, a));
+fn release_outbox_kernels_over_every_input() {
+    let helds = [None, Some(0), Some(1), Some(2), Some(3)];
+    for held in helds {
+        for released in 0..4 {
+            for through in 0..4 {
+                let lifts = release_through_lifts(held, through);
+                assert_eq!(lifts, matches!(held, Some(h) if h <= through));
+                let emits = release_through_emits(held, released, through);
+                assert_eq!(emits, through != 0 && (through > released || lifts));
+                let held_after = if lifts { None } else { held };
+                assert!(!release_through_emits(
+                    held_after,
+                    released.max(through),
+                    through
+                ));
+            }
+        }
+    }
+    // Held attempt 1 while the watermark has advanced to 2: a release through
+    // 2 recovers the lost release of 1; a newer attempt 3 is never lifted.
+    assert!(release_through_lifts(Some(1), 2));
+    assert!(release_through_emits(Some(1), 2, 2));
+    assert!(!release_through_lifts(Some(3), 2));
+
+    let entries = [
+        None,
+        Some(ReleaseOutboxEntry {
+            through: 1,
+            tombstone: false,
+        }),
+        Some(ReleaseOutboxEntry {
+            through: 2,
+            tombstone: true,
+        }),
+    ];
+    for existing in entries {
+        for through in 0..4 {
+            for tombstone in [false, true] {
+                let m = outbox_merge(existing, through, tombstone);
+                assert!(m.through >= through && (m.tombstone || !tombstone));
+                if let Some(e) = existing {
+                    assert!(m.through >= e.through && (m.tombstone || !e.tombstone));
+                }
+                for a_through in 0..4 {
+                    for a_tomb in [false, true] {
+                        assert_eq!(
+                            outbox_ack_clears(Some(m), a_through, a_tomb),
+                            a_tomb || (!m.tombstone && m.through <= a_through)
+                        );
+                        assert!(!outbox_ack_clears(None, a_through, a_tomb));
+                    }
                 }
             }
         }
     }
-    // The live attempt (opened above the watermark) is never released.
-    let live = next_attempt(None, 3);
-    assert_eq!(
-        remote_fence_repair(false, 3, Some(live)),
-        RemoteFenceRepair::Keep
+    assert!(queues_releases(0, 1));
+    assert!(!queues_releases(0, 0), "legacy decisions queue nothing");
+    assert!(
+        !queues_releases(1, 1),
+        "only the deployment partition queues"
     );
 }

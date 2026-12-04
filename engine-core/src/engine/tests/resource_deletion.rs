@@ -1539,3 +1539,237 @@ fn resource_deleted_without_intent_keeps_the_legacy_wire_shape() {
         }
     ));
 }
+
+fn queued(events: &[Event]) -> Vec<(u64, u64, bool)> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            Event::ResourceDeletionReleaseQueued {
+                target,
+                through,
+                tombstone,
+                ..
+            } => Some((*target, *through, *tombstone)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn ack(engine: &mut Engine, key: Key, target: u64, through: u64, tombstone: bool) -> Vec<Event> {
+    engine
+        .apply_command(Command::AckResourceDeletionRelease {
+            resource_key: key,
+            target,
+            through,
+            tombstone,
+        })
+        .unwrap()
+}
+
+/// #2447 (human decision A): the abort of an attempt on the deployment
+/// partition queues, in the same command, the release it owes every other
+/// partition, so the owed release is durable the moment the abort is. An
+/// acknowledgement drains it; a duplicate or late one changes nothing.
+#[test]
+fn abort_queues_a_durable_release_for_every_target_and_acks_drain_it() {
+    let mut engine = Engine::new();
+    engine.set_num_partitions(3);
+    let v1 = deploy(&mut engine, orders("a"));
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let first = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
+    let abort = fence_attempt(&mut engine, v1, true, first).unwrap();
+    assert_eq!(queued(&abort), vec![(1, first, false), (2, first, false)]);
+    // A repeated abort queues nothing new.
+    assert!(queued(&fence_attempt(&mut engine, v1, true, first).unwrap()).is_empty());
+    let owed = |e: &Engine, t| e.state().deletion_release_owed(v1, t);
+    assert_eq!(owed(&engine, 1).map(|e| e.through), Some(first));
+
+    // A late, lower acknowledgement does not drain the entry.
+    assert!(ack(&mut engine, v1, 1, 0, false).is_empty());
+    assert!(owed(&engine, 1).is_some());
+    assert_eq!(ack(&mut engine, v1, 1, first, false).len(), 1);
+    assert!(owed(&engine, 1).is_none());
+    // Duplicate acknowledgement: nothing.
+    assert!(ack(&mut engine, v1, 1, first, false).is_empty());
+    assert!(owed(&engine, 2).is_some(), "target 2 is still owed");
+
+    // A second attempt's abort raises target 2's owed watermark.
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let second = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
+    fence_attempt(&mut engine, v1, true, second).unwrap();
+    assert_eq!(owed(&engine, 2).map(|e| e.through), Some(second));
+    // The acknowledgement of the older release no longer covers it.
+    assert!(ack(&mut engine, v1, 2, first, false).is_empty());
+    assert_eq!(ack(&mut engine, v1, 2, second, false).len(), 1);
+    assert!(engine
+        .state()
+        .deletion_release_outbox
+        .get(&v1)
+        .is_none_or(|m| m.get(&2).is_none()));
+}
+
+/// #2447: the deciding deletion of an attempt queues the deletion copy
+/// (tombstone) every other partition is owed, which survives the tombstone
+/// itself and a release-only acknowledgement; only a tombstone ack drains it.
+#[test]
+fn deciding_deletion_queues_tombstones_that_only_a_tombstone_ack_drains() {
+    let mut engine = Engine::new();
+    engine.set_num_partitions(2);
+    let v1 = deploy(&mut engine, orders("a"));
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let attempt = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
+    let decided = delete_attempt(&mut engine, v1, attempt).unwrap();
+    assert_eq!(queued(&decided), vec![(1, attempt, true)]);
+    assert!(engine.state().deleted_resources.contains_key(&v1));
+    assert!(engine
+        .state()
+        .deletion_release_owed(v1, 1)
+        .is_some_and(|e| e.tombstone));
+    assert!(ack(&mut engine, v1, 1, u64::MAX, false).is_empty());
+    assert_eq!(ack(&mut engine, v1, 1, attempt, true).len(), 1);
+    assert!(engine.state().deletion_release_owed(v1, 1).is_none());
+}
+
+/// #2447: legacy (attempt-less) decisions and every decision on a
+/// single-partition host queue nothing.
+#[test]
+fn legacy_and_single_partition_decisions_queue_nothing() {
+    let mut engine = Engine::new();
+    engine.set_num_partitions(3);
+    let v1 = deploy(&mut engine, orders("a"));
+    fence(&mut engine, v1, false).unwrap();
+    assert!(queued(&fence(&mut engine, v1, true).unwrap()).is_empty());
+    assert!(queued(&delete(&mut engine, v1).unwrap()).is_empty());
+
+    let mut single = Engine::new();
+    let v2 = deploy(&mut single, orders("a"));
+    let begin = Command::BeginResourceDeletion { resource_key: v2 };
+    let a = fenced_attempt(&single.apply_command(begin).unwrap()).unwrap();
+    assert!(queued(&fence_attempt(&mut single, v2, true, a).unwrap()).is_empty());
+}
+
+/// #2447 review: a remote partition still holding attempt 1's fence after
+/// partition 0's watermark advanced to 2 is lifted by the monotone release
+/// through 2; a newer attempt's fence is never lifted by it; repeats are
+/// no-ops; a delayed fence copy at or below the watermark stays stale.
+#[test]
+fn release_through_lifts_older_fences_and_never_a_newer_one() {
+    let mut target = Engine::with_partition(1);
+    target.set_num_partitions(2);
+    let key = 77;
+    fence_attempt(&mut target, key, false, 1).unwrap();
+    let through = |e: &mut Engine, t| {
+        e.apply_command(Command::ReleaseResourceDeletionFenceThrough {
+            resource_key: key,
+            through: t,
+        })
+        .unwrap()
+    };
+    assert_eq!(
+        through(&mut target, 2),
+        vec![Event::ResourceDeletionFenceReleasedThrough {
+            partition: 1,
+            resource_key: key,
+            through: 2,
+        }]
+    );
+    assert!(target.state().deletion_fence_held_attempt(key).is_none());
+    assert!(through(&mut target, 2).is_empty(), "idempotent");
+    assert!(
+        through(&mut target, 1).is_empty(),
+        "a lower release is a no-op"
+    );
+    // A delayed fence copy of attempt 2 (released) installs nothing.
+    assert!(fence_attempt(&mut target, key, false, 2)
+        .unwrap()
+        .is_empty());
+    // A newer attempt's fence survives a release through an older mark.
+    fence_attempt(&mut target, key, false, 3).unwrap();
+    assert!(through(&mut target, 2).is_empty());
+    assert_eq!(target.state().deletion_fence_held_attempt(key), Some(3));
+    // Never acts on a tombstoned partition.
+    target
+        .apply_command(Command::DeleteResource {
+            resource_key: key,
+            distributed: Some(DeletedResourceKind::Resource),
+            attempt: 0,
+            delete_history: false,
+        })
+        .unwrap();
+    assert!(through(&mut target, 9).is_empty());
+}
+
+/// #2447: replicas are byte-identical after replay: replaying the deployment
+/// partition's journal (aborts, queued releases, acks, the deletion and its
+/// queued tombstones) rebuilds the same outbox and fence state.
+#[cfg(feature = "serde")]
+#[test]
+fn release_outbox_replays_byte_identically() {
+    let mut engine = Engine::new();
+    engine.set_num_partitions(3);
+    let mut journal = Vec::new();
+    let mut run = |engine: &mut Engine, c: Command| {
+        let evs = engine.apply_command(c).unwrap();
+        journal.extend(evs.clone());
+        evs
+    };
+    let v1 = {
+        let evs = run(&mut engine, Command::DeployProcess(orders("a")));
+        evs.iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let a1 = fenced_attempt(&run(&mut engine, begin.clone())).unwrap();
+    run(
+        &mut engine,
+        Command::FenceResourceDeletion {
+            resource_key: v1,
+            release: true,
+            attempt: a1,
+        },
+    );
+    run(
+        &mut engine,
+        Command::AckResourceDeletionRelease {
+            resource_key: v1,
+            target: 1,
+            through: a1,
+            tombstone: false,
+        },
+    );
+    let a2 = fenced_attempt(&run(&mut engine, begin)).unwrap();
+    run(
+        &mut engine,
+        Command::DeleteResource {
+            resource_key: v1,
+            distributed: None,
+            attempt: a2,
+            delete_history: false,
+        },
+    );
+    let mut replica = Engine::replay(journal.clone());
+    replica.set_num_partitions(3);
+    let bytes = |e: &Engine| {
+        (
+            serde_json::to_string(&e.state().deletion_release_outbox).unwrap(),
+            serde_json::to_string(&e.state().deletion_fence_released).unwrap(),
+            serde_json::to_string(&e.state().deletion_fenced_resources).unwrap(),
+        )
+    };
+    assert_eq!(bytes(&engine), bytes(&replica));
+    assert!(engine
+        .state()
+        .deletion_release_owed(v1, 1)
+        .is_some_and(|e| e.tombstone));
+    assert!(engine
+        .state()
+        .deletion_release_owed(v1, 2)
+        .is_some_and(|e| e.tombstone && e.through == a2));
+}
