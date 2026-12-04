@@ -845,7 +845,9 @@ export function coverageGaps({ root = ROOT, matrix = loadMatrix(root), crates, w
         gaps.push(`clippy-matrix job ${job} is not a ci.yml job`);
         continue;
       }
-      if (!requiredJobNames.has(j.name)) gaps.push(`clippy-matrix job ${job} ("${j.name}") is not a required check`);
+      if (!isRequiredJob(jobs, job, requiredJobNames)) {
+        gaps.push(`clippy-matrix job ${job} ("${j.name}") is not a required check`);
+      }
       if (!j.body.includes(`scripts/clippy-matrix.mjs run --job ${job}`)) {
         gaps.push(`ci.yml job ${job} does not run \`node scripts/clippy-matrix.mjs run --job ${job}\``);
       }
@@ -857,6 +859,57 @@ export function coverageGaps({ root = ROOT, matrix = loadMatrix(root), crates, w
     }
   }
   return gaps;
+}
+
+/**
+ * A job gates the merge when its own `name:` is a required check, or when a
+ * required aggregator job lists it in `needs:` and fails unless it succeeded
+ * (the split `server` gate, #2422). The aggregator must (a) run even after the
+ * job fails — a job-level `if:` containing `always()`, since a skipped required
+ * check counts as satisfied — and (b) enforce success through the one
+ * fail-closed gate, `scripts/ci-needs-gate.mjs` (self-tested in
+ * ci-needs-gate.test.mjs): a step `run: node scripts/ci-needs-gate.mjs <jobs>`
+ * naming this job, fed `NEEDS: ${{ toJSON(needs) }}`. Hand-written shell
+ * comparisons are not recognised (fail closed): their semantics cannot be
+ * proven by a pattern match. A `continue-on-error` (job or step) or a step
+ * `if:` on the gate neutralises it, so either disqualifies the aggregator.
+ */
+export function isRequiredJob(jobs, key, requiredJobNames) {
+  const j = jobs.get(key);
+  if (j && requiredJobNames.has(j.name)) return true;
+  for (const [other, a] of jobs) {
+    if (other === key || !requiredJobNames.has(a.name)) continue;
+    const needs = a.body.match(/^ {4}needs:\s*(.*)$/m);
+    const list = needs ? needs[1].replace(/[[\]]/g, '').split(',').map((s) => s.trim()) : [];
+    if (!list.includes(key)) continue;
+    const runsAfterFailure = /^ {4}if:.*\balways\(\)/m.test(a.body);
+    // A job-level continue-on-error turns the aggregator's failure into success.
+    const swallowsFailure = /^ {4}continue-on-error:/m.test(a.body);
+    if (runsAfterFailure && !swallowsFailure && gatesOn(a.body, key)) return true;
+  }
+  return false;
+}
+
+/** True when a step of `body` runs the fail-closed needs gate over `key`. */
+export function gatesOn(body, key) {
+  const lines = body.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^\s*(?:-\s+)?run:\s+node scripts\/ci-needs-gate\.mjs((?:\s+[A-Za-z0-9_-]+)+)\s*$/);
+    if (!m || !m[1].trim().split(/\s+/).includes(key)) continue;
+    // Delimit the step: back to its `- `, forward to the next item at that indent (or a dedent).
+    let s = i;
+    while (s > 0 && !/^\s*-\s/.test(lines[s])) s--;
+    const indent = lines[s].match(/^(\s*)/)[1].length;
+    let e = i + 1;
+    while (e < lines.length && (lines[e].trim() === '' || lines[e].match(/^(\s*)/)[1].length > indent)) e++;
+    const step = lines.slice(s, e);
+    // The NEEDS env must belong to the same step, and nothing may neutralise it:
+    // a step `if:` can skip it, `continue-on-error` swallows its failure (fail closed).
+    const hasEnv = step.some((l) => /^\s*NEEDS:\s*\$\{\{\s*toJSON\(needs\)\s*\}\}\s*$/.test(l));
+    const neutralised = step.some((l) => /^\s*(?:-\s+)?(?:if|continue-on-error)\s*:/.test(l));
+    if (hasEnv && !neutralised) return true;
+  }
+  return false;
 }
 
 /** ci.yml `jobs:` → Map(key → { name, body }). Indentation-based, no YAML dep. */
