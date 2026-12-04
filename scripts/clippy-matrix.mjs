@@ -871,7 +871,8 @@ export function coverageGaps({ root = ROOT, matrix = loadMatrix(root), crates, w
  * ci-needs-gate.test.mjs): a step `run: node scripts/ci-needs-gate.mjs <jobs>`
  * naming this job, fed `NEEDS: ${{ toJSON(needs) }}`. Hand-written shell
  * comparisons are not recognised (fail closed): their semantics cannot be
- * proven by a pattern match.
+ * proven by a pattern match. A `continue-on-error` (job or step) or a step
+ * `if:` on the gate neutralises it, so either disqualifies the aggregator.
  */
 export function isRequiredJob(jobs, key, requiredJobNames) {
   const j = jobs.get(key);
@@ -882,7 +883,9 @@ export function isRequiredJob(jobs, key, requiredJobNames) {
     const list = needs ? needs[1].replace(/[[\]]/g, '').split(',').map((s) => s.trim()) : [];
     if (!list.includes(key)) continue;
     const runsAfterFailure = /^ {4}if:.*\balways\(\)/m.test(a.body);
-    if (runsAfterFailure && gatesOn(a.body, key)) return true;
+    // A job-level continue-on-error turns the aggregator's failure into success.
+    const swallowsFailure = /^ {4}continue-on-error:/m.test(a.body);
+    if (runsAfterFailure && !swallowsFailure && gatesOn(a.body, key)) return true;
   }
   return false;
 }
@@ -893,11 +896,18 @@ export function gatesOn(body, key) {
   for (let i = 0; i < lines.length; i++) {
     const m = lines[i].match(/^\s*(?:-\s+)?run:\s+node scripts\/ci-needs-gate\.mjs((?:\s+[A-Za-z0-9_-]+)+)\s*$/);
     if (!m || !m[1].trim().split(/\s+/).includes(key)) continue;
-    // The NEEDS env must belong to the same step: scan back to the step's `- `.
-    for (let k = i; k >= 0; k--) {
-      if (/^\s*NEEDS:\s*\$\{\{\s*toJSON\(needs\)\s*\}\}\s*$/.test(lines[k])) return true;
-      if (/^\s*-\s/.test(lines[k])) break;
-    }
+    // Delimit the step: back to its `- `, forward to the next item at that indent (or a dedent).
+    let s = i;
+    while (s > 0 && !/^\s*-\s/.test(lines[s])) s--;
+    const indent = lines[s].match(/^(\s*)/)[1].length;
+    let e = i + 1;
+    while (e < lines.length && (lines[e].trim() === '' || lines[e].match(/^(\s*)/)[1].length > indent)) e++;
+    const step = lines.slice(s, e);
+    // The NEEDS env must belong to the same step, and nothing may neutralise it:
+    // a step `if:` can skip it, `continue-on-error` swallows its failure (fail closed).
+    const hasEnv = step.some((l) => /^\s*NEEDS:\s*\$\{\{\s*toJSON\(needs\)\s*\}\}\s*$/.test(l));
+    const neutralised = step.some((l) => /^\s*(?:-\s+)?(?:if|continue-on-error)\s*:/.test(l));
+    if (hasEnv && !neutralised) return true;
   }
   return false;
 }

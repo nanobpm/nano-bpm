@@ -366,6 +366,15 @@ test('RED→GREEN: a clippy job counts as required through a required aggregator
   // Without the toJSON(needs) env, the gate sees nothing (and fails) — but the guard must not count it.
   bad(clippy + agg('[changes, j]', gate('j', 'NEEDS: "{}"')));
   bad(clippy + agg('[changes, j]', `- env:\n          NEEDS: \${{ toJSON(needs) }}\n        run: echo\n      - run: node scripts/ci-needs-gate.mjs j`));
+  // Step- or job-level execution modifiers neutralise the gate (fail closed).
+  const env = 'NEEDS: ${{ toJSON(needs) }}';
+  for (const mod of ['continue-on-error: true', 'if: false', 'if: success()', "if: ${{ github.ref == 'x' }}"]) {
+    bad(clippy + agg('[changes, j]', `- name: gate\n        ${mod}\n        env:\n          ${env}\n        run: node scripts/ci-needs-gate.mjs j`));
+    bad(clippy + agg('[changes, j]', `- name: gate\n        env:\n          ${env}\n        run: node scripts/ci-needs-gate.mjs j\n        ${mod}`));
+  }
+  bad(clippy + agg('[changes, j]', gate('j')).replace('    steps:', '    continue-on-error: true\n    steps:'));
+  // A modifier on a different step does not count against the gate step.
+  ok(clippy + agg('[changes, j]', `- run: echo hi\n        if: false\n      ${gate('j')}`));
   // Hand-written shell comparisons and wrapped gate calls are never recognised (fail closed).
   for (const step of [
     '- run: echo ${{ needs.j.result }}',
