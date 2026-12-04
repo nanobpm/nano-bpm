@@ -166,6 +166,17 @@ Afterwards an older retained DRG version is queryable and deletable through
 partition through that partition's own Raft log (`Command::DeleteResource`
 with a `distributed` kind), never by an out-of-log install.
 
+### 1f. Release notes draft
+
+Gateway release bodies are written by hand: the publish workflows create the
+release with a fixed one-line body. Draft the notes in
+`docs/releases/<tag>.md` (for example [`docs/releases/v0.16.0.md`](docs/releases/v0.16.0.md))
+in the release PR, with a "Breaking changes / Upgrade notes" section first,
+and paste that file into the GitHub release after the tag workflow creates it.
+User-facing upgrade steps go in [`docs/upgrading.md`](docs/upgrading.md).
+`scripts/docs-env-drift.test.mjs` (CI) fails if these documents name an
+environment variable the code does not read.
+
 ### 2. Tag every bumped train from the merge commit
 
 ```bash

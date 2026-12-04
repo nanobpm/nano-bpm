@@ -66,6 +66,30 @@ pub fn admit(used: u32, max: u32) -> (Admission, u32) {
     }
 }
 
+/// The budget root a message-start instance created during a drain is
+/// charged to (#2391), and the drain's shared message-start root after it.
+///
+/// A message-start instance is a call-tree root of its own, so under
+/// [`BudgetScope::CallTree`] every such instance one drain creates (the chain
+/// of deferred message starts a released lock starts, each ending and
+/// releasing the next) shares one budget: the first one created becomes the
+/// shared root, and later ones are charged to it. Under
+/// [`BudgetScope::Instance`] (pre-#2370 entries) each instance keeps its own
+/// budget and the shared root is left untouched. Total: no panic.
+pub fn message_start_root(
+    scope: BudgetScope,
+    shared: Option<u64>,
+    created: u64,
+) -> (u64, Option<u64>) {
+    match scope {
+        BudgetScope::Instance => (created, shared),
+        BudgetScope::CallTree => match shared {
+            Some(root) => (root, Some(root)),
+            None => (created, Some(created)),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
