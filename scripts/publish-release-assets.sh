@@ -12,6 +12,7 @@
 # with GitHub's immutable-releases setting (a published release takes no new
 # assets). Assets are never overwritten (`--clobber` is banned by
 # scripts/release-supply-chain.test.mjs). On a re-run (fail closed):
+#   * every SHA256SUMS line must be exactly `<sha256> <space|*><name>` (#2462),
 #   * <dir> must hold exactly SHA256SUMS and the files it lists (no extras),
 #   * a published SHA256SUMS must equal ours byte for byte, so a different
 #     build can never fill in an asset an interrupted run did not upload,
@@ -38,6 +39,10 @@ create_flags=("$@")
 fail() { echo "::error::$*" >&2; exit 1; }
 
 [ -f "$dir/SHA256SUMS" ] || fail "$dir/SHA256SUMS is missing"
+# Whole-line format (#2462): each line is exactly `<64 hex> <space|*><name>`, the name
+# free of whitespace and `/`, so the manifest parsed below is the manifest that is checked.
+bad_line="$(grep -nvE '^[0-9a-f]{64} [ *][^[:space:]/]+$' "$dir/SHA256SUMS" | head -1 || true)"
+[ -z "$bad_line" ] || fail "$dir/SHA256SUMS has a malformed line (want '<sha256>  <name>'): $bad_line"
 (cd "$dir" && sha256sum --check --strict SHA256SUMS)
 
 # Names listed in our manifest (`*` binary markers dropped), plus SHA256SUMS.

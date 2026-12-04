@@ -31,6 +31,10 @@
 //      (fails on a digest mismatch) and checks a pattern download against the
 //      run's build legs (scripts/verify-release-artifacts.sh) before signing;
 //      only publishing jobs hold `contents: write`.
+//   7. A publishing job runs only when every job it needs SUCCEEDED: no
+//      job-level `continue-on-error:` on it or any job it (transitively) needs,
+//      its `if:` keeps the success() gate, and `needs.<job>.result` is only ever
+//      compared `== 'success'` (#2462).
 //   Rule 1 is ordered: SHA256SUMS is written, then attested, before the first
 //   publishing step of the job.
 //
@@ -216,6 +220,49 @@ function stepWithValue(step, key) {
   return m ? m[1].trim().replace(/^["']|["']$/g, '') : undefined;
 }
 
+/** A job-level key's value ('' when absent), folding block-scalar continuation lines. */
+function jobKeyValue(job, key) {
+  const m = new RegExp(`^ {4}${key}:([^\\n]*(?:\\n {5,}[^\\n]*)*)`, 'm').exec(job);
+  return m ? m[1].replace(/\s+/g, ' ').trim() : '';
+}
+
+/** The job names listed in a job's `needs:` (inline scalar, flow list or block list). */
+export function jobNeeds(job) {
+  const m = /^ {4}needs:[ \t]*([^\n]*)\n((?: {6,}- [^\n]*\n?)*)/m.exec(job);
+  if (!m) return [];
+  const inline = m[1].replace(/[[\]]/g, '').split(',').map((x) => x.trim()).filter(Boolean);
+  const block = [...m[2].matchAll(/- ([\w-]+)/g)].map((x) => x[1]);
+  return [...inline, ...block];
+}
+
+/**
+ * Why a publishing job's job-level gate lets it run past a failed, skipped or tolerated
+ * dependency (#2462): neither it nor any (transitive) needed job may set
+ * `continue-on-error:`, and its `if:` must keep the implicit success() gate; any
+ * `needs.<job>.result` it reads must be compared `== 'success'`.
+ */
+export function jobGateViolations(jobs, name) {
+  const why = [];
+  const byName = new Map(jobs.map((j) => [j.name, j.text]));
+  const seen = new Set();
+  const walk = (n) => {
+    if (seen.has(n) || !byName.has(n)) return;
+    seen.add(n);
+    if (/^ {4}continue-on-error:/m.test(byName.get(n)))
+      why.push(n === name ? 'a publishing job must not set `continue-on-error:`'
+        : `needed job ${n} must not set \`continue-on-error:\` (its failure must stop the publish)`);
+    for (const d of jobNeeds(byName.get(n))) walk(d);
+  };
+  walk(name);
+  const cond = jobKeyValue(byName.get(name) ?? '', 'if');
+  if (!keepsSuccessGate(cond)) why.push('a publishing job may only use `success()` as its status check');
+  for (const m of cond.matchAll(/needs\.([\w-]+)\.result\s*(==|!=)\s*'?(\w+)'?/g))
+    if (m[2] !== '==' || m[3] !== 'success') why.push(`requires needs.${m[1]}.result == 'success'`);
+  if (/needs\.[\w-]+\.result/.test(cond.replace(/needs\.[\w-]+\.result\s*(?:==|!=)\s*'?\w+'?/g, '')))
+    why.push('compare every needs.<job>.result to \'success\'');
+  return why;
+}
+
 /** Why a workflow breaks rules 1-4 (empty when it is clean). */
 export function binaryViolations(text) {
   const why = [];
@@ -276,6 +323,10 @@ export function binaryViolations(text) {
       if (!grants(perms, 'id-token') || !grants(perms, 'attestations'))
         why.push(`${name}: attestation needs \`id-token: write\` and \`attestations: write\` on this job`);
     }
+    // Job-level gate (#2462): a publishing job, and every job it needs, may not tolerate
+    // failure, and the publishing job may only run when every needed job SUCCEEDED, so a
+    // failed or skipped build/signing job can never be published around.
+    if (publishesBinaryAssets(job)) for (const d of jobGateViolations(jobs, name)) why.push(`${name}: ${d}`);
     // Jobs that feed a publisher (a build leg downloading sources) must also fail on a digest
     // mismatch, or a tampered input is built into a binary that is then validly attested.
     if (!publishesBinaryAssets(job) && publishesBinaryAssets(text))
@@ -976,4 +1027,29 @@ test('verify-published-release: a valid subset (asset + manifest line removed) f
   assert.match(runVerifyPublished({ 'a.bin': 'a' }, { expected: built }).stderr, /differs from the verified build set/);
   // Same names, replaced content (consistent manifest) also fails.
   assert.match(runVerifyPublished({ 'a.bin': 'a', 'b.bin': 'X' }, { expected: built }).stderr, /differs from the verified build set|SHA256SUMS/);
+});
+
+test('binaryViolations: a publish job running past a failed, skipped or tolerated needed job is flagged (#2462)', () => {
+  const wf = (pubHead, buildHead = '') => GOOD.replace('jobs:\n', `jobs:\n  build:\n${buildHead}    steps:\n      - run: make\n`)
+    .replace('  publish:\n', `  publish:\n    needs: [build]\n${pubHead}`);
+  assert.deepEqual(binaryViolations(wf('')), []);
+  assert.deepEqual(binaryViolations(wf("    if: github.ref_type == 'tag'\n")), []);
+  assert.deepEqual(binaryViolations(wf("    if: needs.build.result == 'success'\n")), []);
+  for (const cond of ['always()', '${{ !cancelled() }}', "needs.build.result != 'failure'", "${{ always() && needs.build.result == 'skipped' }}", 'failure()'])
+    assert.match(binaryViolations(wf(`    if: ${cond}\n`)).join('\n'), /publish: (a publishing job may only use|requires needs\.build\.result)/, cond);
+  assert.match(binaryViolations(wf('    continue-on-error: true\n')).join('\n'), /publish: a publishing job must not set `continue-on-error:`/);
+  assert.match(binaryViolations(wf('', '    continue-on-error: true\n')).join('\n'), /needed job build must not set `continue-on-error:`/);
+  // Transitive: a signing job the build depends on.
+  const chain = wf('', '    needs: sign\n').replace('jobs:\n', 'jobs:\n  sign:\n    continue-on-error: true\n    steps:\n      - run: sign\n');
+  assert.match(binaryViolations(chain).join('\n'), /needed job sign must not set/);
+  assert.deepEqual(jobNeeds('    needs:\n      - a\n      - b\n'), ['a', 'b']);
+});
+
+test('publish-release-assets: a malformed SHA256SUMS line fails before any release change (#2462)', () => {
+  for (const bad of [(s) => s.replace(/a\.bin\n/, 'a.bin junk\n'), (s) => `${s}# comment\n`, (s) => s.replace(/^([0-9a-f]{64}) /m, '$1\t')]) {
+    const r = runPublish((rel, dist) => writeFileSync(join(dist, 'SHA256SUMS'), bad(readFileSync(join(dist, 'SHA256SUMS'), 'utf8'))));
+    assert.notEqual(r.status, 0);
+    assert.equal(r.created, '', 'no draft may be created when the manifest is malformed');
+    assert.deepEqual(r.files, []);
+  }
 });
