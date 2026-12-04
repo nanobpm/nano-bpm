@@ -2891,10 +2891,10 @@ mod cluster_variable_tests {
         let candidates = super::install_route_candidates(0, None, &[1, 2, 3]);
         assert_eq!(candidates.first(), Some(&Peer(1)));
         assert!(candidates.contains(&Peer(2)));
-        assert!(super::deletion_copy_tries_next_candidate(503));
-        assert!(super::deletion_copy_tries_next_candidate(500));
-        assert!(!super::deletion_copy_tries_next_candidate(409));
-        assert!(!super::deletion_copy_tries_next_candidate(404));
+        assert!(super::route_tries_next_candidate(503));
+        assert!(super::route_tries_next_candidate(500));
+        assert!(!super::route_tries_next_candidate(409));
+        assert!(!super::route_tries_next_candidate(404));
     }
 
     /// #2241 legacy-state regression: a pre-#2229 partition-0 replica
@@ -8310,12 +8310,16 @@ enum InstallRoute {
     Peer(u32),
 }
 
-/// Whether a per-partition resource-deletion copy that failed with `status`
-/// on one replica candidate should be retried on the next (#2279 review): a
-/// non-leader (503) or any server-side failure moves on, but a definitive
-/// client rejection (e.g. the 409 fence on live instances) is the leader's
-/// answer and must not be masked by a later candidate's 503.
-fn deletion_copy_tries_next_candidate(status: u16) -> bool {
+/// Whether a write routed over [`InstallRoute`] candidates that failed with
+/// `status` on one candidate should be retried on the next: a non-leader
+/// (503) or any server-side failure moves on, but a definitive client
+/// rejection is the leader's answer and must not be masked by a later
+/// candidate's 503. Shared by every candidate loop — the per-partition
+/// resource-deletion copy (#2279 review: the 409 fence on live instances)
+/// and the deployment install (#2471: a staged unit over the byte cap is a
+/// 400, a superseded `Commit` a 409; masked as a 503, the reconciler retried
+/// the refused batch forever).
+fn route_tries_next_candidate(status: u16) -> bool {
     !(400..500).contains(&status)
 }
 
@@ -22335,7 +22339,7 @@ impl ServerImpl {
                 Ok(()) => return Ok(()),
                 // A definitive rejection (e.g. a 409 fence on live instances)
                 // came from the leader; do not mask it with a later 503.
-                Err(e) if !deletion_copy_tries_next_candidate(e.0) => return Err(e),
+                Err(e) if !route_tries_next_candidate(e.0) => return Err(e),
                 Err(e) => last = e,
             }
         }
@@ -27524,6 +27528,7 @@ impl ServerImpl {
             };
             match outcome {
                 Ok(()) => return Ok(()),
+                Err(e) if !route_tries_next_candidate(e.0) => return Err(e),
                 Err(e) => last = e,
             }
         }
@@ -39595,6 +39600,7 @@ mod clustered_startup_tests {
     mod message_delivery_rf3;
     mod rf3_harness;
     mod signal_broadcast_rf3;
+    mod staged_install_rf3;
 
     // Generous poll budget for cluster-test *preconditions* that gate on
     // background raft replication shipping a leader-durable create to a
@@ -75807,7 +75813,7 @@ mod resource_deletion_tests {
             .await
             .expect_err("a stalled proposal must not wait forever");
         assert_eq!(err.0, 503);
-        assert!(deletion_copy_tries_next_candidate(err.0));
+        assert!(route_tries_next_candidate(err.0));
         assert_eq!(
             bounded_deletion_copy(3, std::time::Duration::from_secs(5), async {
                 Err((409, "live".to_string()))
