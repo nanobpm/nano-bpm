@@ -1,0 +1,103 @@
+//! Guard (issue #2422): the nextest profile CI runs must terminate a hung
+//! test. Without `terminate-after`, one test that never finishes runs until the
+//! hosted runner is lost, with no log naming the culprit.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "non-production target (integration tests / examples)"
+)]
+
+#[test]
+fn default_nextest_profile_terminates_hung_tests() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(".config/nextest.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let line = text
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with("slow-timeout"))
+        .expect("server/.config/nextest.toml must set slow-timeout (#2422)");
+    let section_ok = text
+        .split("[profile.default]")
+        .nth(1)
+        .is_some_and(|rest| rest.split("\n[").next().unwrap_or("").contains(line));
+    assert!(
+        section_ok,
+        "slow-timeout must live in [profile.default]: {line}"
+    );
+    assert!(
+        line.contains("terminate-after"),
+        "slow-timeout must terminate hung tests (terminate-after), got: {line}"
+    );
+}
+
+/// Guard (issue #2422): CI runs every server test process under an
+/// address-space cap, so a test whose memory grows without bound fails with its
+/// name instead of starving the hosted runner. CI exports
+/// `NANO_TEST_AS_LIMIT_KB` next to its `ulimit -v`; when it is set, the cap must
+/// actually be in force on this test process.
+#[test]
+fn ci_test_processes_run_under_a_memory_cap() {
+    let Ok(expected_kb) = std::env::var("NANO_TEST_AS_LIMIT_KB") else {
+        return;
+    };
+    let expected: u64 = expected_kb
+        .parse()
+        .expect("NANO_TEST_AS_LIMIT_KB is a number");
+    let limits = std::fs::read_to_string("/proc/self/limits").unwrap();
+    let line = limits
+        .lines()
+        .find(|l| l.starts_with("Max address space"))
+        .expect("/proc/self/limits lists Max address space");
+    let soft = line.split_whitespace().nth(3).unwrap();
+    assert_eq!(
+        soft.parse::<u64>().ok(),
+        Some(expected * 1024),
+        "test process must run under the CI memory cap (#2422): {line}"
+    );
+}
+
+/// The CI workflow's server test step sets the cap the runtime guard checks.
+#[test]
+fn ci_workflow_caps_server_test_memory() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("ulimit -v 3500000")
+            && text.contains("export NANO_TEST_AS_LIMIT_KB=3500000\n")
+            && text.contains("-- cargo nextest run --workspace"),
+        "ci.yml server Test step must cap test memory with ulimit -v (#2422)"
+    );
+}
+
+/// The server test step logs resources and fails with its log before the
+/// hosted runner is lost (#2422): a background monitor, a step timeout below
+/// ~50 min, and a pinned test-thread count.
+#[test]
+fn ci_workflow_server_test_step_is_observable_and_bounded() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let step = text
+        .split("      - name: Test\n        working-directory: server\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n  console:").next())
+        .expect("server Test step present");
+    assert!(
+        step.contains("ci-resource-monitor.sh 30 &"),
+        "monitor missing"
+    );
+    assert!(step.contains("--test-threads 4"), "test threads not pinned");
+    let minutes: u32 = step
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("timeout-minutes:"))
+        .expect("step timeout-minutes")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        minutes < 50,
+        "step timeout must stay below 50 min, got {minutes}"
+    );
+    let monitor =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/ci-resource-monitor.sh");
+    assert!(monitor.exists(), "scripts/ci-resource-monitor.sh missing");
+}

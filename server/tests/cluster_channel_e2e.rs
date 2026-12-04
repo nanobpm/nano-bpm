@@ -105,12 +105,21 @@ fn base_command(scratch: &ScratchDir, port: u16, env: &[(&str, &str)]) -> std::p
     cmd
 }
 
+/// A loopback connection whose connect, read and write are each bounded
+/// (issue #2422), so a peer that never answers fails the probe instead of
+/// hanging the test.
+fn connect_bounded(port: u16) -> Option<TcpStream> {
+    let bound = Duration::from_secs(10);
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+    let stream = TcpStream::connect_timeout(&addr, bound).ok()?;
+    stream.set_read_timeout(Some(bound)).unwrap();
+    stream.set_write_timeout(Some(bound)).unwrap();
+    Some(stream)
+}
+
 /// Raw HTTP/1.1 request; returns the status code, or `None` on a connection error.
 fn status_of(port: u16, request: &str) -> Option<u16> {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
+    let mut stream = connect_bounded(port)?;
     stream.write_all(request.as_bytes()).ok()?;
     let mut buf = [0u8; 64];
     let n = stream.read(&mut buf).ok()?;
@@ -328,8 +337,7 @@ fn tls_cluster_upgrade(port: u16, who: Option<&str>) -> Option<u16> {
     let config = client_config(&paths).unwrap();
     let name = rustls::pki_types::ServerName::try_from("localhost").unwrap();
     let conn = rustls::ClientConnection::new(config, name).unwrap();
-    let tcp = TcpStream::connect(("127.0.0.1", port)).ok()?;
-    tcp.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let tcp = connect_bounded(port)?;
     let mut tls = rustls::StreamOwned::new(conn, tcp);
     tls.write_all(
         b"GET /cluster HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\n\
