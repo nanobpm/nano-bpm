@@ -21709,6 +21709,68 @@ impl ServerImpl {
             || self.store.process_definition_by_key(resource_key).is_some()
     }
 
+    /// The deploy-partition owner's authoritative process-definition
+    /// classification for the `deleteHistory` preflight. Reads partition 0
+    /// only after its bounded read barrier proves this leader has applied
+    /// every entry committed before its term: a newly elected leader may not
+    /// yet have applied its predecessor's committed deployment, and a read then
+    /// would skip the history preflight. Fails closed with a 503.
+    async fn is_process_definition_key_authoritative(
+        &self,
+        resource_key: u64,
+    ) -> Result<bool, (u16, String)> {
+        let barrier = async {
+            let Some(part) = self.raft.get(0) else {
+                // Only a genuinely non-Raft deployment (whose local actor
+                // applies synchronously) may skip the barrier; in the Raft
+                // boot window fail closed.
+                return !self.deploys_through_raft();
+            };
+            matches!(
+                tokio::time::timeout(
+                    DEPLOYMENT_LOG_BARRIER_TIMEOUT,
+                    part.raft.ensure_linearizable()
+                )
+                .await,
+                Ok(Ok(_))
+            )
+        };
+        self.is_process_definition_key_authoritative_with(resource_key, barrier)
+            .await
+    }
+
+    /// [`Self::is_process_definition_key_authoritative`] with partition 0's
+    /// read barrier injected. A failed or timed-out barrier fails closed.
+    async fn is_process_definition_key_authoritative_with(
+        &self,
+        resource_key: u64,
+        barrier: impl std::future::Future<Output = bool>,
+    ) -> Result<bool, (u16, String)> {
+        if !barrier.await {
+            return Err((
+                503,
+                "resource deletion unavailable: partition 0 could not confirm it has applied \
+                 every committed deployment, so it cannot classify the resource authoritatively"
+                    .to_string(),
+            ));
+        }
+        let Some(handle) = self.engine_handle_for(0) else {
+            return Err((
+                503,
+                "resource deletion unavailable: this node does not serve partition 0, \
+                 so it cannot classify the resource authoritatively"
+                    .to_string(),
+            ));
+        };
+        Ok(Self::deployed_kind_is(
+            &handle,
+            resource_key,
+            nanobpmn_engine_core::DeletedResourceKind::Process,
+        )
+        .await
+            || self.store.process_definition_by_key(resource_key).is_some())
+    }
+
     async fn deployed_kind_is(
         handle: &DeepthiHandle,
         resource_key: u64,
@@ -22077,9 +22139,13 @@ impl ServerImpl {
             // `DeleteResource` straight here, skipping the gateway's
             // cluster-wide history preflight and its listing-capability check,
             // so the owner must not delete a process definition whose history
-            // it cannot then enumerate on every node. Classified after the
-            // authoritative partition-0 barrier above.
-            if delete_history && owner.is_process_definition_key(resource_key).await {
+            // it cannot then enumerate on every node. Classified only after
+            // partition 0's bounded read barrier (fails closed with a 503).
+            if delete_history
+                && owner
+                    .is_process_definition_key_authoritative(resource_key)
+                    .await?
+            {
                 owner.cluster_definition_history_keys(resource_key).await?;
             }
             // Sticky (#1954), latched BEFORE the command is proposed or
@@ -68158,6 +68224,26 @@ mod subscription_placement_tests {
             "precondition: ended history lives on both nodes"
         );
         assert!(n0.is_process_definition_key(def_key).await);
+        // Review r4807135589: the owner's classification fails closed (503)
+        // when partition 0's read barrier fails, e.g. a newly elected leader
+        // that has not applied its predecessor's committed deployment — it
+        // must never answer "not a process" and skip the history preflight.
+        assert_eq!(
+            n0.is_process_definition_key_authoritative_with(def_key, async { false })
+                .await
+                .map_err(|(code, _)| code),
+            Err(503)
+        );
+        assert_eq!(
+            n0.is_process_definition_key_authoritative_with(def_key, async { true })
+                .await,
+            Ok(true)
+        );
+        assert_eq!(
+            n0.is_process_definition_key_authoritative(def_key).await,
+            Ok(true),
+            "the real barrier passes on a settled node"
+        );
         assert!(
             !n0.is_process_definition_key(def_key.wrapping_add(1_000_000))
                 .await
