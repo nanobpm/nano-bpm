@@ -178,6 +178,9 @@ pub fn run(
     // head-only-marked lines (see scripts/determinism-ci.sh) from its copy
     // only when it lacks the named fn (#2097).
     engine.set_event_gateway_runtime(opts.event_gateway_runtime); // determinism:head-only(set_event_gateway_runtime)
+                                                                  // The post-latch corpus also runs under the `start-dispatch-ack-v1`
+                                                                  // envelope (#2404), so the acknowledgement protocol is determinism-checked.
+    engine.set_start_dispatch_ack(opts.event_gateway_runtime); // determinism:head-only(set_start_dispatch_ack)
     if opts.canary {
         canary_permute(&mut entries);
     }

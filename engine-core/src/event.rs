@@ -20,6 +20,16 @@ fn is_zero_key(k: &Key) -> bool {
     *k == 0
 }
 
+/// `skip_serializing_if` predicate for an additive `bool` field defaulting to `false`.
+#[cfg(feature = "serde")]
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if signature"
+)]
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// `skip_serializing_if` predicate for an additive `u64` field whose zero is
 /// the legacy/absent sentinel.
 #[cfg(feature = "serde")]
@@ -1134,6 +1144,17 @@ pub enum Event {
         /// close tombstone for `subscription_key`.
         #[cfg_attr(feature = "serde", serde(default))]
         close_tombstone: bool,
+        /// `true` for a keyed start-instance dispatch (#2404): the entry is
+        /// pinned outside the ledger cap until the sender acknowledges the
+        /// receipt ([`Event::StartInstanceDispatchSettled`]), because the
+        /// sender re-drives the dispatch until then and an evicted entry
+        /// would let the re-drive mint a second instance. Additive, omitted
+        /// when `false`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        awaiting_ack: bool,
     },
     /// A job's remaining retries were updated (e.g. by an operator recovering a
     /// parked job before resolving its incident). Does not change job state.
@@ -2424,6 +2445,14 @@ pub enum Event {
     /// element. One-way latch, recorded in the journal so replay restores it.
     /// Partition-level; names no instance.
     MessageCorrelationAckV2Activated { partition: u64 },
+    /// A replicated envelope enabled `start-dispatch-ack-v1` on this
+    /// partition for the first time (#2404): every cluster member runs the
+    /// start-dispatch acknowledgement protocol, so from here on a keyed
+    /// [`Event::StartInstanceDispatched`] is retained until acknowledged and
+    /// a target answers every keyed delivery. One-way latch, recorded in the
+    /// journal so replay restores it: the rolling-upgrade boundary of the
+    /// protocol. Partition-level; names no instance.
+    StartDispatchAckActivated { partition: u64 },
     /// A process-level message start subscription was opened at deploy time: a
     /// later [`Event::MessagePublished`] with a matching `message_name` creates a
     /// new instance of `process_id`. Carried on the log so replay reconstructs
@@ -2515,7 +2544,46 @@ pub enum Event {
         /// digest (r4781698748).
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
         source_definition_key: Key,
+        /// Whether the sender runs the durable acknowledgement protocol
+        /// (#2404): only such a dispatch is retained in
+        /// [`crate::State::pending_start_dispatches`] until
+        /// [`Event::StartInstanceDispatchAcknowledged`]. `false` on an older
+        /// record — its sender never wrote an acknowledgement, so retaining it
+        /// on replay would re-drive an already-delivered start whose target
+        /// dedup entry may be evicted (r4786571174). Omitted on the wire when
+        /// `false`, so a legacy frame keeps its historical digest.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_false"))]
+        ack_protocol: bool,
     },
+    /// The target partition processed a keyed routed
+    /// [`crate::Command::DispatchStartInstance`] (#2404): it minted the
+    /// instance, suppressed it terminally (deleted / suspended definition), or
+    /// found the delivery already recorded (a re-delivery). Either way the
+    /// sender need not re-deliver it any more. The host routes it as a
+    /// [`crate::Command::AcknowledgeStartInstanceDispatch`] to the sender
+    /// (`partition_of(delivery_key)`: the key was minted there), which drops
+    /// the dispatch from its durable pending set. State-neutral here;
+    /// `partition` is this (target) partition: the delivery key is foreign.
+    StartInstanceDispatchDelivered { delivery_key: Key, partition: u64 },
+    /// The sender received [`Event::StartInstanceDispatchDelivered`] (#2404):
+    /// the keyed [`Event::StartInstanceDispatched`] `delivery_key` leaves
+    /// [`crate::State::pending_start_dispatches`], so no restart re-drives it.
+    /// Also a routing record: the host routes it as a
+    /// [`crate::Command::SettleStartInstanceDispatch`] to the target
+    /// `partition`, which unpins its dedup entry. Owned by the sender (the
+    /// delivery key was minted there).
+    StartInstanceDispatchAcknowledged {
+        delivery_key: Key,
+        /// The target partition that processed the dispatch.
+        #[cfg_attr(feature = "serde", serde(default))]
+        partition: u64,
+    },
+    /// The target applied the sender's acknowledgement (#2404): the
+    /// dispatch's routed-delivery ledger entry, pinned outside the ledger cap
+    /// since delivery (the sender could still re-drive it), becomes an
+    /// ordinary cap-bounded entry. `partition` is this (target) partition:
+    /// the delivery key is foreign.
+    StartInstanceDispatchSettled { delivery_key: Key, partition: u64 },
 
     /// An engine-native AgentInstance was created (Camunda `AgentInstanceIntent.CREATED`,
     /// stable/8.10). Emitted when an [`crate::model::ElementKind::AgentTask`]
@@ -2834,9 +2902,13 @@ impl Event {
             | Event::MessageSubscriptionResumed { .. }
             | Event::MessageCorrelationSettled { .. }
             | Event::MessageCorrelationReceiptSettled { .. }
+            | Event::StartInstanceDispatchDelivered { .. }
+            | Event::StartInstanceDispatchAcknowledged { .. }
+            | Event::StartInstanceDispatchSettled { .. }
             | Event::RemoteBufferedDeliveryActivated { .. }
             | Event::EventGatewayRuntimeActivated { .. }
             | Event::MessageCorrelationAckV2Activated { .. }
+            | Event::StartDispatchAckActivated { .. }
             | Event::SignalBroadcast { .. }
             | Event::MessageStartSubscriptionCreated { .. }
             | Event::ProcessStartTimerArmed { .. }
@@ -2937,6 +3009,8 @@ impl Event {
                 | Event::MessageCorrelationSettled { .. }
                 | Event::MessageSubscriptionClosing { .. }
                 | Event::StartInstanceDispatched { .. }
+                | Event::StartInstanceDispatchDelivered { .. }
+                | Event::StartInstanceDispatchAcknowledged { .. }
                 | Event::MessageStartLockReleaseDispatched { .. }
         )
     }
@@ -3059,9 +3133,22 @@ impl Event {
             | Event::MessageCorrelationAcknowledged { partition, .. }
             | Event::MessageSubscriptionResumed { partition, .. }
             | Event::MessageCorrelationSettled { partition, .. }
+            | Event::StartInstanceDispatchDelivered { partition, .. }
+            | Event::StartInstanceDispatchSettled { partition, .. }
             | Event::RemoteBufferedDeliveryActivated { partition }
             | Event::EventGatewayRuntimeActivated { partition }
-            | Event::MessageCorrelationAckV2Activated { partition } => *partition,
+            | Event::MessageCorrelationAckV2Activated { partition }
+            | Event::StartDispatchAckActivated { partition } => *partition,
+            // The acknowledgement is recorded on the SENDER, which minted the
+            // delivery key; `partition` names the target (r4786571419).
+            Event::StartInstanceDispatchAcknowledged { delivery_key, .. } => {
+                crate::state::partition_of(*delivery_key)
+            }
+            // A dispatch is retained on the SENDER, which minted its delivery
+            // key (r4788183702); a legacy record (`0`) carries no such key.
+            Event::StartInstanceDispatched { delivery_key, .. } if *delivery_key != 0 => {
+                crate::state::partition_of(*delivery_key)
+            }
             // A message key is a PUBLICATION identity shared by every partition
             // the publish fans out to (#1434): it may have been minted on another
             // partition, so it never identifies the record's owner. Route by the

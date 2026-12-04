@@ -2487,6 +2487,12 @@ pub const SETTLED_TOKENS_PER_JOB_CAP: usize = 8;
 /// consumed — a duplicate correlation, not a degraded dedup. The pinned set is
 /// bounded by the deliveries still awaiting their ack on a message partition
 /// (at most one per subscription).
+///
+/// A keyed start-instance dispatch is pinned the same way (#2404,
+/// [`RoutedDelivery::awaiting_ack`]) until its sender acknowledges the
+/// receipt: the sender re-drives the dispatch from durable state until then,
+/// so evicting its dedup entry would let a re-drive mint a second instance.
+/// That pinned set is bounded by the dispatches still awaiting an ack.
 pub const ROUTED_DELIVERY_LEDGER_CAP: usize = 65_536;
 
 /// One routed-delivery ledger entry (#1497): the source-minted `delivery_key`
@@ -2524,6 +2530,17 @@ pub struct RoutedDelivery {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub settled: bool,
+    /// A keyed start-instance dispatch whose sender has not yet acknowledged
+    /// the receipt (#2404): pinned outside the cap, because the sender
+    /// re-drives the dispatch until it sees the receipt, and an evicted entry
+    /// would let that re-drive mint a second process instance. Cleared by
+    /// [`RoutedDeliveries::settle_start_dispatch`]. Additive, omitted when
+    /// `false`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub awaiting_ack: bool,
 }
 
 /// The durable answer to one ack-paced buffered delivery (#1949): see
@@ -2650,6 +2667,42 @@ impl RoutedDeliveries {
                 .map(|r| (e.delivery_key, e.subscription_key.unwrap_or(0), r))
         })
     }
+    /// Delivery keys of every start-instance dispatch still awaiting its
+    /// sender's acknowledgement (#2404), in applied order.
+    pub fn unacknowledged_start_dispatches(&self) -> impl Iterator<Item = Key> + '_ {
+        self.order
+            .values()
+            .filter(|e| e.awaiting_ack)
+            .map(|e| e.delivery_key)
+    }
+    /// Whether `delivery_key` is a start dispatch still awaiting its sender's
+    /// acknowledgement (#2404).
+    pub fn is_awaiting_ack(&self, delivery_key: Key) -> bool {
+        self.keys
+            .get(&delivery_key)
+            .and_then(|seq| self.order.get(seq))
+            .is_some_and(|e| e.awaiting_ack)
+    }
+    /// The sender acknowledged start dispatch `delivery_key` (#2404): it no
+    /// longer re-drives it, so the entry becomes an ordinary, cap-bounded
+    /// dedup entry. Returns whether it was pinned.
+    pub fn settle_start_dispatch(&mut self, delivery_key: Key) -> bool {
+        let Some(&seq) = self.keys.get(&delivery_key) else {
+            return false;
+        };
+        let Some(entry) = self.order.get_mut(&seq) else {
+            return false;
+        };
+        if !entry.awaiting_ack {
+            return false;
+        }
+        entry.awaiting_ack = false;
+        if entry.receipt.is_none() {
+            self.evictable.insert(seq);
+        }
+        self.evict();
+        true
+    }
     /// Number of unpinned (evictable) entries; exposed for invariant tests.
     pub fn evictable_len(&self) -> usize {
         self.evictable.len()
@@ -2696,8 +2749,10 @@ impl RoutedDeliveries {
             if let Some(entry) = self.order.get_mut(&seq) {
                 entry.receipt = None;
                 entry.settled = true;
+                if !entry.awaiting_ack {
+                    self.evictable.insert(seq);
+                }
             }
-            self.evictable.insert(seq);
         }
         self.evict();
         true
@@ -2717,13 +2772,11 @@ impl RoutedDeliveries {
                 self.tombstones.insert(sub, entry.delivery_key);
             }
         }
-        match &entry.receipt {
-            Some(receipt) => {
-                self.receipts.insert(entry.delivery_key, receipt.clone());
-            }
-            None => {
-                self.evictable.insert(seq);
-            }
+        if let Some(receipt) = &entry.receipt {
+            self.receipts.insert(entry.delivery_key, receipt.clone());
+        }
+        if entry.receipt.is_none() && !entry.awaiting_ack {
+            self.evictable.insert(seq);
         }
         self.order.insert(seq, entry);
         self.evict();
@@ -3119,6 +3172,22 @@ pub struct State {
         serde(default, skip_serializing_if = "BTreeMap::is_empty")
     )]
     pub message_start_locks: BTreeMap<String, BTreeMap<String, Key>>,
+    /// Keyed cross-partition start dispatches this (sender) partition
+    /// emitted but whose delivery the target has not yet acknowledged (#2404):
+    /// `delivery_key` → the exact [`crate::Event::StartInstanceDispatched`].
+    /// The routing pump only holds a dispatch in memory, so without this a
+    /// sender restart before delivery lost the start (and could leave a
+    /// message-start correlation key locked). Derived only from
+    /// [`crate::Event::StartInstanceDispatched`] (insert, non-zero key) and
+    /// [`crate::Event::StartInstanceDispatchAcknowledged`] (remove); the host
+    /// re-drives every entry ([`crate::Engine::pending_start_dispatches`]),
+    /// and the target deduplicates by delivery key. `serde(default)`:
+    /// snapshots written before #2404 load with none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub pending_start_dispatches: BTreeMap<Key, crate::Event>,
     /// Message starts waiting for a held lock (#2137), in publish order:
     /// `process_id` → `correlation_key` → queue. Derived only from
     /// [`crate::Event::MessageStartDeferred`] /
@@ -3228,6 +3297,17 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub message_correlation_ack_v2_latched: bool,
+    /// Whether a replicated envelope has EVER enabled `start-dispatch-ack-v1`
+    /// on this partition (#2404): from then on a keyed start dispatch is
+    /// retained until acknowledged and every delivery is answered. One-way
+    /// and snapshotted; set only by applying
+    /// [`crate::Event::StartDispatchAckActivated`], so journal replay
+    /// restores it too. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub start_dispatch_ack_latched: bool,
     /// Open and settled **signal** subscriptions, keyed by subscription key. A
     /// correlated subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) as an audit trail.
@@ -5636,6 +5716,7 @@ mod routed_ledger_eviction_tests {
             close_tombstone: false,
             receipt,
             settled: false,
+            awaiting_ack: false,
         }
     }
 

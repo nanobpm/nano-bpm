@@ -70,7 +70,8 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::ProcessInstanceMigrated { .. }
         | Event::ProcessInstanceModified { .. }
         | Event::ProcessInstanceTerminated { .. }
-        | Event::StartInstanceDispatched { .. } => instance::apply_instance(state, event),
+        | Event::StartInstanceDispatched { .. }
+        | Event::StartInstanceDispatchAcknowledged { .. } => instance::apply_instance(state, event),
         Event::ElementActivating { .. }
         | Event::ElementCompleting { .. }
         | Event::ElementActivated { .. }
@@ -155,6 +156,7 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::RemoteBufferedDeliveryActivated { .. }
         | Event::EventGatewayRuntimeActivated { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
+        | Event::StartDispatchAckActivated { .. }
         | Event::MessageStartSubscriptionCreated { .. }
         | Event::RoutedDeliveryRecorded { .. } => subscription::apply_subscription(state, event),
         // A history-only record (#1300): the instance it names was already
@@ -183,6 +185,13 @@ pub fn apply(state: &mut State, event: &Event) {
         // The resume handshake (#1949) is a routing record only: the state it
         // re-offers lives on the message partition.
         Event::MessageSubscriptionResuming { .. } | Event::MessageCorrelationSettled { .. } => {}
+        // The target's delivery receipt (#2404) is a routing record only: the
+        // pending dispatch it clears lives on the sender partition.
+        Event::StartInstanceDispatchDelivered { .. } => {}
+        // The sender's acknowledgement (#2404) unpins the target's dedup entry.
+        Event::StartInstanceDispatchSettled { delivery_key, .. } => {
+            state.routed_deliveries.settle_start_dispatch(*delivery_key);
+        }
         // A Raft applied-entry record (#1405): state-neutral bookkeeping the
         // replay loop folds into the engine's `raft_applied` (see
         // `Engine::replay_partition` / `apply_replayed_events`); it mutates no

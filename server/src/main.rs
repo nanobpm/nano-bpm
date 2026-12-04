@@ -4838,6 +4838,9 @@ impl ServerImpl {
             journal.set_event_gateway_runtime(topology.is_single_node());
             // The same gate for the v2 ack output (#2037).
             journal.set_message_correlation_ack_v2(topology.is_single_node());
+            // The same gate for the start-dispatch acknowledgement protocol
+            // (#2404).
+            journal.set_start_dispatch_ack(topology.is_single_node());
         }
         // The deployment partition (id 0) is the only one that seeds the demo
         // process and owns the message-/timer-start subscriptions. In a clustered
@@ -8156,6 +8159,44 @@ fn parse_handoff_write_pause(v: Option<&str>) -> std::time::Duration {
         .and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(HANDOFF_WRITE_PAUSE_DEFAULT_MS);
     std::time::Duration::from_millis(ms)
+}
+
+/// Bound on one partition's durability barrier in the in-flight re-drive
+/// scan (#2404): past it the partition is withheld for that pass.
+const IN_FLIGHT_SCAN_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Resolves `true` only if `durable` reports durability within `bound`; a
+/// barrier still pending at the bound, or one that failed, is `false`
+/// (fail closed: nothing derived from the unconfirmed state is exposed).
+async fn durable_within(durable: impl std::future::Future<Output = bool>, bound: Duration) -> bool {
+    tokio::time::timeout(bound, durable).await.unwrap_or(false)
+}
+
+/// Gates each partition's scanned events on its durability barrier: every
+/// barrier is awaited concurrently and bounded by `bound`, so a writer
+/// stalled on one partition neither stalls the others nor the caller
+/// (#2404). A partition not durable in time contributes nothing this pass.
+async fn gate_on_durability<P, E, F>(scanned: Vec<(P, Vec<E>, F)>, bound: Duration) -> Vec<E>
+where
+    P: std::fmt::Debug,
+    F: std::future::Future<Output = bool>,
+{
+    let gated = scanned.into_iter().map(|(p, events, durable)| async move {
+        if durable_within(durable, bound).await {
+            events
+        } else {
+            tracing::warn!(
+                partition = ?p,
+                "in-flight re-drive skipped this pass: the partition's journal writes are not durable"
+            );
+            Vec::new()
+        }
+    });
+    futures_util::future::join_all(gated)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// How often the deployment-log reconciler checks partition 0's leadership
@@ -14860,12 +14901,13 @@ impl ServerImpl {
 
     /// The ack-paced buffered deliveries (#1949) still awaiting their ack on
     /// every partition this node writes (leads under Raft, owns otherwise),
-    /// plus the resume handshakes still owed after a deferral and the
-    /// answers whose settlement is still unseen (pinned receipts), rebuilt
-    /// from durable engine state.
+    /// plus the resume handshakes still owed after a deferral, the
+    /// answers whose settlement is still unseen (pinned receipts) and the
+    /// keyed start dispatches not yet acknowledged (#2404), rebuilt from
+    /// durable engine state.
     async fn in_flight_buffered_deliveries(&self) -> Vec<Event> {
         let topology = self.engine.topology();
-        let mut in_flight = Vec::new();
+        let mut scanned = Vec::new();
         for p in 0..topology.num_partitions {
             if self.partition_write_node(p) != topology.node_id {
                 continue;
@@ -14873,20 +14915,39 @@ impl ServerImpl {
             let Some(handle) = self.engine_handle_for(p) else {
                 continue;
             };
-            if let Some(events) = handle
+            if let Some((events, commit)) = handle
                 .try_with(|journal| {
                     let engine = journal.engine();
                     let mut events = engine.pending_buffered_deliveries();
                     events.extend(engine.pending_resume_handshakes());
                     events.extend(engine.pending_unsettled_receipts());
-                    events
+                    // Keyed start dispatches not yet acknowledged (#2404):
+                    // rebuilt from replicated state, so a dispatch held only
+                    // by a pump that died with a restart or a leader change
+                    // is re-driven, on every node that writes the sender.
+                    events.extend(engine.pending_start_dispatches());
+                    // …and the receipts of delivered ones whose sender has
+                    // not yet acknowledged them, pinning their dedup entry.
+                    events.extend(engine.pending_start_dispatch_receipts());
+                    // The live state may include writes still in flight to
+                    // this journal's writer: capture a durability barrier
+                    // with the read so nothing derived from it (a receipt
+                    // that clears the sender's pending dispatch, a re-drive)
+                    // outruns the write it restates (#2404, Copilot
+                    // r4789934964).
+                    (events, journal.barrier())
                 })
                 .await
             {
-                in_flight.extend(events);
+                scanned.push((p, events, commit.wait_durable()));
             }
         }
-        in_flight
+        // Await every partition's barrier concurrently, each bounded: a
+        // writer stalled (e.g. in fsync) on one partition must neither stall
+        // the scan of the others nor the shared re-drive loop (#2404,
+        // Copilot r4790466091). A partition whose barrier is not durable in
+        // time is withheld for this pass and retried on the next one.
+        gate_on_durability(scanned, IN_FLIGHT_SCAN_BARRIER_TIMEOUT).await
     }
 
     /// Re-drives every buffered delivery still unacknowledged since the
@@ -14983,6 +15044,13 @@ impl ServerImpl {
                 self.route_redrives.fetch_add(1, Ordering::Relaxed);
                 tokio::time::sleep(ROUTE_REDRIVE.backoff(attempt)).await;
             }
+            // The sender's durable pending set is authoritative for a keyed
+            // start dispatch (#2404, r4786571325): once acknowledged, the
+            // target may unpin and evict its dedup entry, so a stale queued
+            // retry or a late-finishing pump must not deliver it again.
+            if self.start_dispatch_acknowledged(&event).await {
+                return Ok(Vec::new());
+            }
             let outcome = match self
                 .apply_routed_command(target, command.clone(), operation_reference)
                 .await
@@ -15011,6 +15079,34 @@ impl ServerImpl {
             "subscription routing on partition {target} not delivered after {max_attempts} attempts: {last}"
         );
         Err(RouteFailure::Exhausted)
+    }
+
+    /// Whether `event` is an acknowledgement-protocol start dispatch its
+    /// sender partition no longer holds as pending (#2404): it was already
+    /// acknowledged, so delivering it again could mint a second instance once
+    /// the target's dedup entry is evicted. `false` for any other event, or
+    /// when this node holds no replica of the sender partition.
+    async fn start_dispatch_acknowledged(&self, event: &Event) -> bool {
+        let Event::StartInstanceDispatched {
+            delivery_key,
+            ack_protocol: true,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        let delivery_key = *delivery_key;
+        if delivery_key == 0 {
+            return false;
+        }
+        let sender = partition_of(delivery_key);
+        let Some(handle) = self.engine_handle_for(sender) else {
+            return false;
+        };
+        handle
+            .try_with(move |journal| !journal.engine().is_start_dispatch_pending(delivery_key))
+            .await
+            .unwrap_or(false)
     }
 
     /// How many delivery attempts the re-drive may make for `command`: the
@@ -15158,6 +15254,7 @@ impl ServerImpl {
                 message_start,
                 delivery_key,
                 source_definition_key,
+                ack_protocol,
             } => {
                 let command = Command::DispatchStartInstance {
                     process_id: process_id.clone(),
@@ -15168,9 +15265,34 @@ impl ServerImpl {
                     message_start: message_start.clone(),
                     delivery_key: *delivery_key,
                     source_definition_key: *source_definition_key,
+                    ack_protocol: *ack_protocol,
                 };
                 Some((*target_partition, command))
             }
+            // The target's receipt of a keyed start dispatch (#2404) goes
+            // back to the sender (the delivery key was minted there), ending
+            // its durable re-drive.
+            Event::StartInstanceDispatchDelivered {
+                delivery_key,
+                partition,
+            } => Some((
+                nanobpmn_engine_core::partition_of(*delivery_key),
+                Command::AcknowledgeStartInstanceDispatch {
+                    delivery_key: *delivery_key,
+                    partition: *partition,
+                },
+            )),
+            // The sender's answer (#2404) goes back to the target, unpinning
+            // the dispatch's dedup entry there.
+            Event::StartInstanceDispatchAcknowledged {
+                delivery_key,
+                partition,
+            } => Some((
+                *partition,
+                Command::SettleStartInstanceDispatch {
+                    delivery_key: *delivery_key,
+                },
+            )),
             // A message-start instance ended on this partition while its
             // one-active-instance-per-key lock lives on the publishing
             // partition (#2137): route the release back to it.
@@ -15307,6 +15429,11 @@ impl ServerImpl {
                     | Command::ResumeMessageSubscription { .. }
                     | Command::ConfirmMessageSubscriptionResume { .. }
                     | Command::SettleMessageCorrelationReceipt { .. }
+                    // A start-dispatch receipt (#2404) only re-answers and
+                    // drops a still-pending dispatch; its settlement only
+                    // unpins a still-pinned dedup entry.
+                    | Command::AcknowledgeStartInstanceDispatch { .. }
+                    | Command::SettleStartInstanceDispatch { .. }
                     // A lock release (#2137) applies only while that exact
                     // holder (message AND instance key) holds the lock.
                     | Command::ReleaseMessageStartLock { .. }
@@ -26086,6 +26213,7 @@ impl ServerImpl {
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
             FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
+            FEATURE_START_DISPATCH_ACK as SDA,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
@@ -26094,7 +26222,7 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 7] = [LC, CV, MB, MCA, EGR, MCA2, RD];
+        const FEATURES: [&str; 8] = [LC, CV, MB, MCA, EGR, MCA2, RD, SDA];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
@@ -26123,6 +26251,7 @@ impl ServerImpl {
                         engine.event_gateway_runtime_latched(),
                         engine.message_correlation_ack_v2_required(),
                         engine.resource_deletion_ever_used(),
+                        engine.start_dispatch_ack_required(),
                     ]
                 }),
             )
@@ -27667,6 +27796,12 @@ impl ServerImpl {
                 nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
             )
             .await;
+            let start_ack = cluster_feature_gate(
+                self.engine.topology(),
+                &self.peers,
+                nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
+            )
+            .await;
             let gateway_runtime =
                 event_gateway_runtime_gate(self.engine.topology(), &self.peers).await;
             futures_util::future::join_all(self.engine.all().iter().map(|handle| {
@@ -27680,6 +27815,8 @@ impl ServerImpl {
                     // The cluster-wide #2004 capability gate.
                     journal.set_event_gateway_runtime(gateway_runtime);
                     journal.set_message_correlation_ack_v2(ack_v2);
+                    // The cluster-wide #2404 capability gate.
+                    journal.set_start_dispatch_ack(start_ack);
                     let (fired, commit) = journal.trigger_timers(now);
                     // Fire-and-forget tick: nothing reads disk after it and
                     // follow-ups are re-derived from engine state (#1855).
@@ -38955,6 +39092,7 @@ mod clustered_startup_tests {
     mod message_delivery_rf3;
     mod rf3_harness;
     mod signal_broadcast_rf3;
+    mod start_dispatch_rf3;
 
     // Generous poll budget for cluster-test *preconditions* that gate on
     // background raft replication shipping a leader-durable create to a
@@ -54621,8 +54759,8 @@ mod clustered_startup_tests {
         // upgrade also opened the cluster-wide #1949 gate, so the entries
         // committed since carry ack-paced remote delivery and require that
         // capability too (one-way, like lenience) — and likewise latched the
-        // #2037 v2 ack output and the #2004 event-gateway runtime, so both
-        // are required as well.
+        // #2037 v2 ack output, the #2004 event-gateway runtime and the #2404
+        // start-dispatch acknowledgement protocol, so all are required too.
         assert_eq!(
             n0.required_cluster_features().await,
             Some(vec![
@@ -54630,6 +54768,7 @@ mod clustered_startup_tests {
                 nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK,
                 nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME,
                 nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
+                nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
             ])
         );
         assert!(
@@ -64916,14 +65055,9 @@ mod subscription_placement_tests {
         );
     }
 
-    /// #1949 (Copilot r4693719423): an ack-paced buffered delivery lost to
-    /// exhausted routing retries must not leave the subscription awaiting an
-    /// ack forever. The in-flight delivery is durable message-partition state;
-    /// the background re-drive re-sends it (same delivery key) once it has
-    /// been in flight for a full pass, and the instance completes.
-    #[tokio::test]
-    async fn lost_buffered_delivery_is_redriven_in_the_background() {
-        let server = single_node_multi_partition();
+    /// Stages one ack-paced buffered delivery left in flight on the message
+    /// partition (its send lost), returning `(instance, message_partition)`.
+    async fn stage_lost_buffered_delivery(server: &ServerImpl) -> (u64, u64) {
         server
             .deploy_centralized(
                 vec![("await-payment.bpmn".into(), MESSAGE_CATCH_BPMN.into())],
@@ -64968,7 +65102,7 @@ mod subscription_placement_tests {
         server
             .fail_routing_pump_for_test
             .store(true, std::sync::atomic::Ordering::SeqCst);
-        let instance = create_await_payment_detached(&server, &order).await;
+        let instance = create_await_payment_detached(server, &order).await;
         for _ in 0..100 {
             if server.failed_opens.len() == 1 {
                 break;
@@ -64998,6 +65132,89 @@ mod subscription_placement_tests {
             "the open sends the buffered message: {produced:?}"
         );
         assert_eq!(server.in_flight_buffered_deliveries().await.len(), 1);
+        (instance, message_partition)
+    }
+
+    /// A barrier that never resolves (a writer stalled in fsync) is bounded
+    /// and fails closed, while a durable or failed one passes through (#2404,
+    /// Copilot r4790466091).
+    #[tokio::test(start_paused = true)]
+    async fn durable_within_bounds_a_pending_barrier_and_fails_closed() {
+        let bound = Duration::from_secs(5);
+        assert!(!durable_within(std::future::pending::<bool>(), bound).await);
+        assert!(durable_within(async { true }, bound).await);
+        assert!(!durable_within(async { false }, bound).await);
+    }
+
+    /// A partition whose barrier stalls must not hold back the others: they
+    /// resolve concurrently, so the stalled one costs one bound, not a hang.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_barrier_does_not_block_other_partitions() {
+        let bound = Duration::from_secs(5);
+        let start = tokio::time::Instant::now();
+        let stalled: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> =
+            Box::pin(std::future::pending::<bool>());
+        let healthy: std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> =
+            Box::pin(async { true });
+        let events = gate_on_durability(
+            vec![(0u32, vec!["a"], stalled), (1, vec!["b"], healthy)],
+            bound,
+        )
+        .await;
+        assert_eq!(events, vec!["b"]);
+        assert!(start.elapsed() <= bound + Duration::from_millis(1));
+    }
+
+    /// #2404 (Copilot r4789934964): the re-drive scan reads live engine
+    /// state, which may run ahead of its journal write. Nothing it yields may
+    /// be exposed before that write is durable: with the partition's writer
+    /// gone (the write can never persist) the scan exposes nothing.
+    #[tokio::test]
+    async fn in_flight_scan_exposes_nothing_before_its_journal_write_is_durable() {
+        let dir = std::env::temp_dir().join(format!(
+            "nano-2404-durable-scan-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://n0".into()],
+            num_partitions: 4,
+            replication_factor: 1,
+        };
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| {
+                Journal::open_partition(dir.join(format!("p{p}.log")), *p).expect("durable journal")
+            })
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        let (_instance, message_partition) = stage_lost_buffered_delivery(&server).await;
+        server
+            .engine_handle_for(message_partition)
+            .expect("message partition")
+            .with(|journal| journal.kill_writer())
+            .await;
+        assert!(
+            server.in_flight_buffered_deliveries().await.is_empty(),
+            "a scan whose journal write cannot become durable must expose nothing"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #1949 (Copilot r4693719423): an ack-paced buffered delivery lost to
+    /// exhausted routing retries must not leave the subscription awaiting an
+    /// ack forever. The in-flight delivery is durable message-partition state;
+    /// the background re-drive re-sends it (same delivery key) once it has
+    /// been in flight for a full pass, and the instance completes.
+    #[tokio::test]
+    async fn lost_buffered_delivery_is_redriven_in_the_background() {
+        let server = single_node_multi_partition();
+        let (instance, message_partition) = stage_lost_buffered_delivery(&server).await;
 
         // A fresh in-flight delivery is not re-sent on the first pass…
         server.redrive_stalled_buffered_deliveries().await;
@@ -66730,6 +66947,156 @@ mod subscription_placement_tests {
             .await_completion_for_stream(instance_key, None, Some(2000))
             .await;
         assert!(completed, "instance completes after the correlation");
+    }
+
+    /// #2404 regression: a keyed cross-partition `StartInstanceDispatched`
+    /// that was committed on the sender but never routed — its routing pump
+    /// (and any `FailedOpens` entry) lived only in the memory of a process
+    /// that restarted — is not lost. The dispatch is replicated sender state,
+    /// so the background re-drive rebuilds it, the target mints the instance,
+    /// and the target's receipt clears it on the sender.
+    #[tokio::test]
+    async fn unrouted_start_dispatch_is_redriven_from_durable_state() {
+        const START_BPMN: &str = r#"
+          <bpmn:definitions
+              xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+              xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:process id="on-order">
+              <bpmn:startEvent id="s">
+                <bpmn:messageEventDefinition messageRef="Message_1" />
+              </bpmn:startEvent>
+              <bpmn:endEvent id="e" />
+              <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="e" />
+            </bpmn:process>
+            <bpmn:message id="Message_1" name="order-placed" />
+          </bpmn:definitions>"#;
+        let server = single_node_multi_partition();
+        server
+            .deploy_centralized(
+                vec![("on-order.bpmn".into(), START_BPMN.into())],
+                "<default>".into(),
+            )
+            .await
+            .expect("deploy");
+        // Publish on partition 0 (where message starts live) WITHOUT routing
+        // the follow-ups: exactly the state a sender restart leaves behind.
+        let mut dispatch = None;
+        for i in 0..16 {
+            let RoutedApply::Applied(events) = server
+                .apply_routed_command(
+                    0,
+                    Command::CorrelateMessage {
+                        message_name: "order-placed".into(),
+                        correlation_key: format!("k{i}"),
+                        variables: Default::default(),
+                        business_id: None,
+                        message_key: None,
+                        time_to_live: Some(0),
+                        message_id: None,
+                        deadline: None,
+                    },
+                    None,
+                )
+                .await
+            else {
+                panic!("the publish applies on partition 0");
+            };
+            dispatch = events.into_iter().find(|e| {
+                matches!(e, Event::StartInstanceDispatched { delivery_key, .. } if *delivery_key != 0)
+            });
+            if dispatch.is_some() {
+                break;
+            }
+        }
+        let dispatch = dispatch.expect("a publish dispatches a keyed start off partition 0");
+        let Event::StartInstanceDispatched {
+            delivery_key,
+            target_partition,
+            ..
+        } = dispatch.clone()
+        else {
+            unreachable!()
+        };
+        assert!(server.failed_opens.is_empty(), "nothing held in memory");
+        assert!(
+            server
+                .in_flight_buffered_deliveries()
+                .await
+                .contains(&dispatch),
+            "the undelivered dispatch is rebuilt from durable state"
+        );
+        let target = server.engine_handle_for(target_partition).unwrap();
+        let sender = server.engine_handle_for(0).unwrap();
+        let delivered = || {
+            let target = target.clone();
+            async move {
+                target
+                    .with(move |j| j.engine().state().routed_deliveries.contains(delivery_key))
+                    .await
+            }
+        };
+        // A fresh dispatch is not re-sent on the first pass (its pump may
+        // still be routing it)…
+        server.redrive_stalled_buffered_deliveries().await;
+        assert!(!delivered().await, "not re-sent on the first pass");
+        // …but one still pending on the next pass is, and its receipt clears
+        // it on the sender.
+        server.redrive_stalled_buffered_deliveries().await;
+        let mut cleared = false;
+        for _ in 0..500 {
+            cleared = sender
+                .with(|j| j.engine().pending_start_dispatches().is_empty())
+                .await;
+            if cleared {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(delivered().await, "the re-driven start reached its target");
+        assert!(cleared, "the target's receipt cleared the pending dispatch");
+        // The sender's answer settles the target's pinned dedup entry, so no
+        // receipt is re-driven any more.
+        let mut settled = false;
+        for _ in 0..500 {
+            settled = target
+                .with(|j| j.engine().pending_start_dispatch_receipts().is_empty())
+                .await;
+            if settled {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            settled,
+            "the sender's acknowledgement unpinned the target's entry"
+        );
+        assert!(
+            !server
+                .in_flight_buffered_deliveries()
+                .await
+                .contains(&dispatch)
+        );
+        // r4786571325: a stale copy of the settled dispatch — queued in
+        // `failed_opens`, or held by a late-finishing pump — is never
+        // delivered again: the target's dedup entry is unpinned now and may
+        // be evicted, so a delivery could mint a second instance. Without the
+        // sender-state check the target would apply it (and answer with a
+        // fresh receipt).
+        let (route_target, command) =
+            ServerImpl::route_event(&dispatch, server.engine.topology().num_partitions)
+                .expect("a start dispatch routes");
+        let produced = server
+            .route_with_redrive(route_target, command, dispatch.clone(), None)
+            .await
+            .expect("an acknowledged dispatch is treated as delivered");
+        assert!(
+            produced.is_empty(),
+            "not re-applied on the target: {produced:?}"
+        );
+        server
+            .failed_opens
+            .record(std::slice::from_ref(&dispatch), None);
+        assert!(server.start_dispatch_acknowledged(&dispatch).await);
     }
 
     #[tokio::test]

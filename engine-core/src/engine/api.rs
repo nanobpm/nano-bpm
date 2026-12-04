@@ -184,6 +184,8 @@ impl Engine {
             | Command::InstallDeployment { .. }
             | Command::DispatchStartInstance { .. }
             | Command::ReleaseMessageStartLock { .. }
+            | Command::AcknowledgeStartInstanceDispatch { .. }
+            | Command::SettleStartInstanceDispatch { .. }
             | Command::CreateAgentInstance { .. }
             | Command::UpdateAgentInstance { .. }
             | Command::CompleteAgentInstance { .. }

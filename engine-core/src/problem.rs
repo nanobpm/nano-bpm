@@ -101,7 +101,9 @@ impl EngineError {
             // Off-heap state transiently unreadable (#1388): retryable, never 404.
             // A routed start whose definition has not reached this partition
             // yet (#1954): retryable, but deterministic (not environmental).
-            E::InstanceUnavailable { .. } | E::DefinitionNotYetInstalled { .. } => K::Unavailable,
+            E::InstanceUnavailable { .. }
+            | E::DefinitionNotYetInstalled { .. }
+            | E::StartDispatchAckPending { .. } => K::Unavailable,
 
             E::DecisionNotFound { .. }
             | E::ResourceNotFound { .. }
@@ -452,7 +454,11 @@ mod tests {
 
         assert_eq!(
             unavailable,
-            ["DefinitionNotYetInstalled", "InstanceUnavailable"]
+            [
+                "DefinitionNotYetInstalled",
+                "InstanceUnavailable",
+                "StartDispatchAckPending"
+            ]
         );
         assert_eq!(environmental, ["InstanceUnavailable"]);
         assert!(environmental.iter().all(|e| unavailable.contains(e)));

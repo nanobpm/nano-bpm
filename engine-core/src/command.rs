@@ -914,6 +914,14 @@ pub enum Command {
         /// (legacy record).
         #[cfg_attr(feature = "serde", serde(default))]
         source_definition_key: Key,
+        /// The sender's [`crate::Event::StartInstanceDispatched::ack_protocol`]
+        /// marker (#2404): the sender re-drives this dispatch until it sees a
+        /// receipt, so the target must pin its dedup entry. A target whose own
+        /// `start-dispatch-ack-v1` latch is not active rejects it retryably
+        /// ([`crate::EngineError::StartDispatchAckPending`]) instead of recording
+        /// an unpinned (evictable) entry. `false` for legacy records.
+        #[cfg_attr(feature = "serde", serde(default))]
+        ack_protocol: bool,
     },
     /// Release the message-start lock `(process_id, correlation_key)` held by
     /// message `message_key` on this partition (#2137), routed by the host
@@ -928,6 +936,28 @@ pub enum Command {
         message_key: Key,
         instance_key: Key,
     },
+    /// The target partition's receipt (#2404), applied on the **sender**
+    /// partition (routed from [`crate::Event::StartInstanceDispatchDelivered`]),
+    /// that it processed the keyed dispatch `delivery_key`: the sender drops
+    /// it from [`crate::State::pending_start_dispatches`] so no restart
+    /// re-drives it, and answers with
+    /// [`crate::Event::StartInstanceDispatchAcknowledged`] (routed back to the
+    /// target `partition`) so the target can unpin its dedup entry. Every
+    /// receipt is answered, pending or not: the target re-drives its receipt
+    /// until it sees the answer.
+    AcknowledgeStartInstanceDispatch {
+        delivery_key: Key,
+        /// The target partition that processed the dispatch.
+        #[cfg_attr(feature = "serde", serde(default))]
+        partition: u64,
+    },
+    /// The sender's answer to a start-dispatch receipt (#2404), applied on
+    /// the **target** partition (routed from
+    /// [`crate::Event::StartInstanceDispatchAcknowledged`]): the sender no
+    /// longer re-drives `delivery_key`, so its dedup entry is unpinned and
+    /// becomes an ordinary, cap-bounded ledger entry. Idempotent: a no-op
+    /// unless the entry is still pinned.
+    SettleStartInstanceDispatch { delivery_key: Key },
     /// External "activate ad-hoc activities" command (#614 gap 3, Zeebe
     /// `AdHocSubProcessInstructionActivateProcessor` — REST
     /// `POST /element-instances/ad-hoc-activities/{key}/activation`): activate
@@ -1679,6 +1709,14 @@ impl Command {
                 h.key(*message_key);
                 h.key(*instance_key);
             }
+            Command::AcknowledgeStartInstanceDispatch {
+                delivery_key,
+                partition,
+            } => {
+                h.key(*delivery_key);
+                h.key(*partition);
+            }
+            Command::SettleStartInstanceDispatch { delivery_key } => h.key(*delivery_key),
             Command::ActivateAdHocActivities {
                 ad_hoc_instance_key,
                 ..
@@ -1764,6 +1802,10 @@ impl Command {
             Command::ModifyInstance { .. } => "modify_instance",
             Command::DispatchStartInstance { .. } => "dispatch_start_instance",
             Command::ReleaseMessageStartLock { .. } => "release_message_start_lock",
+            Command::AcknowledgeStartInstanceDispatch { .. } => {
+                "acknowledge_start_instance_dispatch"
+            }
+            Command::SettleStartInstanceDispatch { .. } => "settle_start_instance_dispatch",
             Command::ActivateAdHocActivities { .. } => "activate_ad_hoc_sub_process_activities",
             Command::CreateAgentInstance { .. } => "create_agent_instance",
             Command::UpdateAgentInstance { .. } => "update_agent_instance",

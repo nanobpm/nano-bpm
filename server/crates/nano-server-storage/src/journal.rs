@@ -5158,6 +5158,16 @@ impl Journal {
         self.engine.set_message_correlation_ack_v2(enabled);
     }
 
+    /// Sets, for the NEXT applied command, the replicated
+    /// `start-dispatch-ack-v1` envelope bit (#2404; see
+    /// [`Engine::set_start_dispatch_ack`]). Refused outside a Raft entry on a
+    /// replicated-apply journal, like
+    /// [`set_message_correlation_ack_v2`](Self::set_message_correlation_ack_v2).
+    pub fn set_start_dispatch_ack(&mut self, enabled: bool) {
+        let enabled = enabled && self.capability_envelope_armable();
+        self.engine.set_start_dispatch_ack(enabled);
+    }
+
     /// Whether the replicated capability envelopes (#1949, #2037) may be armed
     /// now: always on a non-replicated journal (its local tick is the only
     /// arbiter), only inside an open Raft entry on a replicated one (#2054).
@@ -5171,6 +5181,7 @@ impl Journal {
         if self.replicated_apply || self.raft_entry.is_some() {
             self.engine.set_remote_buffered_delivery(false);
             self.engine.set_message_correlation_ack_v2(false);
+            self.engine.set_start_dispatch_ack(false);
             self.engine.set_event_gateway_runtime(false);
             self.engine
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
@@ -6968,6 +6979,7 @@ mod tests {
             message_start: None,
             delivery_key: 777,
             source_definition_key: 0,
+            ack_protocol: false,
         };
         let (events, original) = journal.apply_command_at(dispatch.clone(), 1).unwrap();
         assert!(!events.is_empty(), "the first delivery really applies");

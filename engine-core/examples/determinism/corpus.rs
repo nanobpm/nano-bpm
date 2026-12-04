@@ -110,6 +110,9 @@ impl Gen {
     pub fn with_runtime(runtime: Runtime) -> Self {
         let mut engine = Engine::new();
         engine.set_event_gateway_runtime(runtime.event_gateway_runtime());
+        // #2404: the post-latch corpus also latches the start-dispatch
+        // acknowledgement protocol, exactly as the runner replays it.
+        engine.set_start_dispatch_ack(runtime.event_gateway_runtime());
         Self {
             engine,
             now: T0,
@@ -790,6 +793,11 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "process_id": "starters", "correlation_key": "k", "message_key": 1,
         "instance_key": 1
     }}));
+    // A routed start-dispatch receipt (#2404) for a dispatch this partition
+    // does not hold pending: the idempotent no-op path of the sender.
+    g.push_json(json!({"AcknowledgeStartInstanceDispatch": { "delivery_key": 1, "partition": 1 }}));
+    // Its settlement on a target holding no pinned entry: the no-op path.
+    g.push_json(json!({"SettleStartInstanceDispatch": { "delivery_key": 1 }}));
 
     // ---- Scalar-list routing (#1755) ---------------------------------------
     // `list contains` coerces a non-null scalar to a singleton list (DMN: a
@@ -1459,6 +1467,40 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
             "a propagating child journals its retained call-release output"
         );
     }
+
+    // ---- Keyed start dispatch (#2404) ----------------------------------------
+    // A KEYED cross-partition start (minted on partition 1, as a real sender
+    // does), its lost-ack re-delivery, and the settlement of its dedup entry.
+    // The acknowledgement protocol is feature-gated behind the replicated
+    // `start-dispatch-ack-v1` latch: in the pre-latch corpus (the
+    // previous-release comparison) head journals exactly the previous
+    // release's events, and the post-latch corpus additionally pins the entry
+    // and answers each delivery with `StartInstanceDispatchDelivered`, checked
+    // by the same-release cells. The re-delivery is deduplicated either way:
+    // no second instance.
+    g.scenario("keyed-start-dispatch");
+    let keyed_dispatch = json!({"DispatchStartInstance": {
+        "process_id": "starters", "start_element_id": "ms", "variables": {},
+        "tags": [], "business_id": null,
+        "delivery_key": nanobpmn_engine_core::compose_key(1, 2404)
+    }});
+    let mut keyed_starts = 0;
+    for _ in 0..2 {
+        keyed_starts += g
+            .push_json(keyed_dispatch.clone())
+            .iter()
+            .filter(|e| e.get("ProcessInstanceCreated").is_some())
+            .count();
+    }
+    if g.exclude.is_empty() {
+        assert_eq!(
+            keyed_starts, 1,
+            "a keyed re-delivery mints no second instance"
+        );
+    }
+    g.push_json(json!({"SettleStartInstanceDispatch": {
+        "delivery_key": nanobpmn_engine_core::compose_key(1, 2404)
+    }}));
 
     let outcomes = std::mem::take(&mut g.outcomes);
     let labels = std::mem::take(&mut g.labels);
