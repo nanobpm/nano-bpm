@@ -139,7 +139,11 @@ fn resource_deletion_fence_lapse_exact() {
     assert!(active == (held && (!has_deadline || now < deadline)));
     let installed: u64 = kani::any();
     kani::assume(installed < u64::MAX - RESOURCE_DELETION_FENCE_TTL_MS);
-    assert!(fence_active(true, Some(fence_deadline(installed)), installed));
+    assert!(fence_active(
+        true,
+        Some(fence_deadline(installed)),
+        installed
+    ));
     kani::cover!(held && has_deadline && !active);
     kani::cover!(held && has_deadline && active);
     kani::cover!(held && !has_deadline);

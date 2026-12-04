@@ -21977,9 +21977,26 @@ impl ServerImpl {
             // instances at its own log position and then refuses new ones, so
             // no instance can be created between the check and the deletion.
             // A live instance anywhere rejects (409) with every fence lifted.
+            let fencing_started = std::time::Instant::now();
             let fenced = owner
                 .fence_resource_deletion(resource_key, operation_reference)
                 .await?;
+            // The fences lapse on their own at a logged deadline (#2447), so
+            // that a quorum loss or a crash here can never leave a partition
+            // refusing new instances forever. Decide only while every fence is
+            // well inside that window; a fencing phase that dragged on (a
+            // partition that just recovered quorum) releases and retries.
+            if !resource_deletion_decide_in_budget(fencing_started.elapsed()) {
+                owner
+                    .release_resource_deletion_fence(resource_key, fenced, operation_reference)
+                    .await;
+                return Err((
+                    503,
+                    "resource deletion fencing took too long; the fences were released, retry \
+                     the deletion"
+                        .to_string(),
+                ));
+            }
             let command = Command::DeleteResource {
                 resource_key,
                 distributed: None,
@@ -35108,6 +35125,22 @@ fn raft_enabled() -> bool {
 /// Single source of truth: the same deadline the peer layer applies to every
 /// fast forward ([`peer::fast_forward_timeout`], #2094), so the gateway's create
 /// budget and the job complete/fail/throw forward budget can never drift apart.
+/// How long the owner may spend fencing before it must stop and release
+/// rather than decide a resource deletion (#2447): a quarter of the engine's
+/// fence lapse window ([`nanobpmn_engine_core::RESOURCE_DELETION_FENCE_TTL_MS`],
+/// the single source of truth), so the deciding command and its per-partition
+/// copies run with the fences still in force on every partition, with ample
+/// headroom for clock skew between the owner and the partition leaders that
+/// stamped the fences' log times.
+const RESOURCE_DELETION_DECIDE_BUDGET: std::time::Duration =
+    std::time::Duration::from_millis(nanobpmn_engine_core::RESOURCE_DELETION_FENCE_TTL_MS / 4);
+
+/// Whether a resource deletion whose fencing phase took `elapsed` may still
+/// be decided (#2447). See [`RESOURCE_DELETION_DECIDE_BUDGET`].
+fn resource_deletion_decide_in_budget(elapsed: std::time::Duration) -> bool {
+    elapsed <= RESOURCE_DELETION_DECIDE_BUDGET
+}
+
 fn write_forward_timeout() -> std::time::Duration {
     peer::fast_forward_timeout()
 }
@@ -39476,6 +39509,7 @@ mod clustered_startup_tests {
     use super::*;
 
     mod message_delivery_rf3;
+    mod resource_deletion_fence_rf3;
     mod rf3_harness;
     mod signal_broadcast_rf3;
 
@@ -75426,6 +75460,25 @@ mod resource_deletion_tests {
             )
             .await
             .expect("handler returns a response")
+    }
+
+    /// #2447: the owner decides a deletion only while its fences are well
+    /// inside the engine's lapse window, derived from the engine constant.
+    #[test]
+    fn resource_deletion_decide_budget_stays_inside_the_fence_lapse_window() {
+        let ttl =
+            std::time::Duration::from_millis(nanobpmn_engine_core::RESOURCE_DELETION_FENCE_TTL_MS);
+        assert!(RESOURCE_DELETION_DECIDE_BUDGET * 2 <= ttl);
+        assert!(RESOURCE_DELETION_DECIDE_BUDGET > write_forward_timeout() * 3);
+        assert!(resource_deletion_decide_in_budget(
+            std::time::Duration::ZERO
+        ));
+        assert!(resource_deletion_decide_in_budget(
+            RESOURCE_DELETION_DECIDE_BUDGET
+        ));
+        assert!(!resource_deletion_decide_in_budget(
+            RESOURCE_DELETION_DECIDE_BUDGET + std::time::Duration::from_millis(1)
+        ));
     }
 
     #[tokio::test]

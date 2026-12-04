@@ -587,7 +587,8 @@ impl Engine {
         // resolving it re-drives the spawn; if the deletion completes, the
         // callee is gone and the re-drive reports it as unknown.
         if super::resource_deletion::creation_fenced(
-            self.state.deletion_fence_active(process_definition_key, self.now),
+            self.state
+                .deletion_fence_active(process_definition_key, self.now),
         ) {
             let incident_key = self.mint_key();
             return (

@@ -974,10 +974,17 @@ fn fence_rejects_live_instances_and_refuses_creation_until_released() {
         Event::ResourceDeletionFenceChanged { resource_key, fenced: true, .. } if *resource_key == v1
     )));
     // A retried fence only refreshes its deadline (#2447): still fenced.
-    assert!(fence(&mut engine, v1, false).unwrap().iter().all(|e| matches!(
-        e,
-        Event::ResourceDeletionFenceChanged { fenced: true, expires_at: Some(_), .. }
-    )));
+    assert!(fence(&mut engine, v1, false)
+        .unwrap()
+        .iter()
+        .all(|e| matches!(
+            e,
+            Event::ResourceDeletionFenceChanged {
+                fenced: true,
+                expires_at: Some(_),
+                ..
+            }
+        )));
 
     for key in [Some(v1), None] {
         let err = create(&mut engine, key).unwrap_err();
@@ -1243,7 +1250,12 @@ fn create_at(engine: &mut Engine, key: Key, now: u64) -> Result<Vec<Event>, Engi
     )
 }
 
-fn fence_at(engine: &mut Engine, key: Key, release: bool, now: u64) -> Result<Vec<Event>, EngineError> {
+fn fence_at(
+    engine: &mut Engine,
+    key: Key,
+    release: bool,
+    now: u64,
+) -> Result<Vec<Event>, EngineError> {
     engine.apply_command_at(
         Command::FenceResourceDeletion {
             resource_key: key,

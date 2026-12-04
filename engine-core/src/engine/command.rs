@@ -4025,7 +4025,8 @@ impl Engine {
                 // create does, so a target fenced by an in-flight deletion
                 // refuses it retryably (#2279).
                 if resource_deletion::creation_fenced(
-                    self.state.deletion_fence_active(target_process_definition_key, self.now),
+                    self.state
+                        .deletion_fence_active(target_process_definition_key, self.now),
                 ) {
                     return Err(EngineError::ResourceDeletionInProgress {
                         resource_key: target_process_definition_key,
