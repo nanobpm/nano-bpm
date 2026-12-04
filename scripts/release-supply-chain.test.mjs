@@ -154,7 +154,15 @@ function stepKeyValue(step, key) {
  * `success() == false` cannot reopen publishing after a failed signing step).
  */
 export function keepsSuccessGate(cond) {
-  const expr = cond.replace(/\$\{\{|\}\}/g, ' ').trim().replace(/^[>|][-+]?\s*/, '');
+  // The checks below read raw YAML. Anything YAML would decode first (an escape, an alias,
+  // an anchor or a tag) can resolve to `always()`, so fail closed on it; a plainly quoted
+  // scalar is unwrapped (#2462).
+  let raw = cond.trim();
+  if (raw.includes('\\') || /^[*&!]/.test(raw)) return false;
+  const q = /^"([^"]*)"$/.exec(raw) ?? /^'((?:[^']|'')*)'$/.exec(raw);
+  if (q) raw = q[0][0] === "'" ? q[1].replace(/''/g, "'") : q[1];
+  else if (/^["']/.test(raw)) return false;
+  const expr = raw.replace(/\$\{\{|\}\}/g, ' ').trim().replace(/^[>|][-+]?\s*/, '');
   const calls = [...expr.matchAll(/(!?)\s*\b(success|failure|always|cancelled)\s*\(/gi)];
   if (!calls.every(([, neg, fn]) => fn.toLowerCase() === 'success' && !neg)) return false;
   if (calls.length === 0) return true;
@@ -648,6 +656,18 @@ test('binaryViolations: a publish step overriding the success() gate is flagged'
   }
   for (const ok of ['success()', '${{ success() && github.ref == \'refs/heads/main\' }}', '>-\n          success()'])
     assert.deepEqual(binaryViolations(GOOD.replace(pub, `${pub}\n        if: ${ok}`)), [], ok);
+});
+
+test('keepsSuccessGate: YAML encodings it cannot decode fail closed (#2462)', () => {
+  // An escape, alias, anchor or tag can resolve to always(): the guard checks raw text, so reject them.
+  for (const cond of ['"always\\u0028\\u0029"', '"\\x61lways()"', '*publish_gate', '&gate always()', '!!str always()', '!custom success()', "'success()' \\", '"success\\(\\)"'])
+    assert.equal(keepsSuccessGate(cond), false, cond);
+  for (const ok of ['success()', '"success()"', "'success()'", "${{ success() && !contains(github.ref, 'x') }}", '${{ success() && a != b }}', ''])
+    assert.equal(keepsSuccessGate(ok), true, ok);
+  const jobs = (cond) => [{ name: 'publish', text: `    if: ${cond}\n    steps: []\n` }];
+  for (const cond of ['"always\\u0028\\u0029"', '*publish_gate'])
+    assert.match(jobGateViolations(jobs(cond), 'publish').join('\n'), /may only use `success\(\)`/, cond);
+  assert.deepEqual(jobGateViolations(jobs('"success()"'), 'publish'), []);
 });
 
 test('binaryViolations: build legs must not inherit workflow-level contents: write', () => {
