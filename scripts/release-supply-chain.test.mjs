@@ -141,7 +141,13 @@ export function parseWorkflow(raw) {
     },
   });
   const doc = d.toJS({ maxAliasCount: 1000 }) ?? {};
-  const text = joinContinuations(stringify(doc, { lineWidth: 0, minContentWidth: 0, indent: 2, indentSeq: true }));
+  // Shell comments never execute and a continuation never crosses a step: strip comments and
+  // join continuations inside each step's decoded `run:` only, so a commented-out safeguard is
+  // not counted and a trailing `\` cannot swallow the next step's line.
+  for (const job of isMap(doc) && isMap(doc.jobs) ? Object.values(doc.jobs) : [])
+    for (const st of isMap(job) && Array.isArray(job.steps) ? job.steps : [])
+      if (isMap(st) && typeof st.run === 'string') st.run = stripComments(st.run);
+  const text = (stringify(doc, { lineWidth: 0, minContentWidth: 0, indent: 2, indentSeq: true }));
   return { doc: isMap(doc) ? doc : {}, text, errors, hazards };
 }
 
@@ -1203,4 +1209,23 @@ test('publish-release-assets: a malformed SHA256SUMS line fails before any relea
     assert.equal(r.created, '', 'no draft may be created when the manifest is malformed');
     assert.deepEqual(r.files, []);
   }
+});
+
+test('binaryViolations: a commented-out safeguard in run: does not count (#2462)', () => {
+  const verify = GOOD.replace('      - run: scripts/verify-release-dir.sh dist .github/workflows/w.yml',
+    '      - run: |\n          # scripts/verify-release-dir.sh dist .github/workflows/w.yml\n          true');
+  assert.notEqual(verify, GOOD);
+  assert.match(binaryViolations(verify).join('\n'), /verify-release-dir/);
+  const sums = GOOD.replace('      - run: (cd dist && sha256sum -- * > SHA256SUMS)',
+    '      - run: |\n          # (cd dist && sha256sum -- * > SHA256SUMS)\n          true');
+  assert.notEqual(sums, GOOD);
+  assert.notDeepEqual(binaryViolations(sums), []);
+});
+
+test('binaryViolations: a trailing continuation cannot swallow the next step (#2462)', () => {
+  const bad = ['jobs:', '  up:', '    steps:', '      - run: |', '          true \\',
+    '      - run: aws s3 cp dist/a s3://b/a', '        if: always()'].join('\n');
+  const steps = parseWorkflow(bad).doc.jobs.up.steps;
+  assert.equal(steps.length, 2);
+  assert.match(binaryViolations(bad).join('\n'), /publishing step may only use `success\(\)`/);
 });
