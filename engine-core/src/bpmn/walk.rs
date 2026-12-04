@@ -18,6 +18,27 @@ pub(crate) fn parse_with_captures(
     xml: &str,
 ) -> Result<Vec<(crate::validate::ProcessCapture, ProcessDefinition)>, ParseError> {
     let tokens = tokenize(xml).map_err(|e| ParseError::MalformedXml(e.0))?;
+    // Refuse absurdly deep nesting before any per-element work (#2377): no
+    // real model nests this deep, and it bounds every depth-indexed scan.
+    let mut depth: usize = 0;
+    for token in &tokens {
+        match token {
+            Token::Start {
+                self_closing: false,
+                ..
+            } => {
+                depth += 1;
+                if depth > super::MAX_ELEMENT_DEPTH {
+                    return Err(ParseError::MalformedXml(format!(
+                        "element nesting exceeds the maximum depth of {}",
+                        super::MAX_ELEMENT_DEPTH
+                    )));
+                }
+            }
+            Token::End { .. } => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
 
     let mut processes: Vec<ProcessAcc> = Vec::new();
     let mut current: Option<ProcessAcc> = None;

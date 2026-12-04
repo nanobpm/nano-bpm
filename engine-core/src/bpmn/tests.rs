@@ -7448,3 +7448,59 @@ fn over_deep_stray_completion_condition_and_user_task_extensions_still_deploy() 
         parse_bpmn(&xml).unwrap_or_else(|e| panic!("{ext} should deploy: {e:?}"));
     }
 }
+
+/// #2377: a hostile, absurdly deep document is refused as malformed before
+/// any per-element scan (a single linear pass).
+#[test]
+fn rejects_absurdly_deep_nesting_quickly() {
+    let n = 200_000;
+    let body = format!("{}{}", "<a>".repeat(n), "</a>".repeat(n));
+    let xml = ORDER_BPMN.replace(
+        r#"<zeebe:taskDefinition type="payment" />"#,
+        &format!(r#"<zeebe:taskDefinition type="payment" />{body}"#),
+    );
+    match parse_bpmn(&xml) {
+        Err(ParseError::MalformedXml(reason)) => assert!(reason.contains("depth"), "{reason}"),
+        other => panic!("expected MalformedXml, got {other:?}"),
+    }
+    // Nesting just within the cap, with expression-named elements at every
+    // level, still scans linearly and deploys.
+    let n = super::MAX_ELEMENT_DEPTH - 20;
+    let body = format!(
+        "<bpmn:conditionExpression>{}1{}</bpmn:conditionExpression>",
+        "<bpmn:conditionExpression>".repeat(n),
+        "</bpmn:conditionExpression>".repeat(n)
+    );
+    let xml = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done">{body}</bpmn:sequenceFlow>"#
+        ),
+    );
+    assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
+}
+
+/// #2377: documentation and diagram interchange are never executed, so an
+/// over-deep expression-shaped element inside them does not block deploy.
+#[test]
+fn over_deep_content_in_documentation_and_diagram_still_deploys() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let xml = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done"><bpmn:documentation><bpmn:conditionExpression>{deep}</bpmn:conditionExpression><zeebe:taskDefinition type="{deep}" /></bpmn:documentation></bpmn:sequenceFlow>"#
+        ),
+    );
+    assert_ne!(xml, ORDER_BPMN);
+    assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
+    let diagram = format!(
+        r#"<bpmndi:BPMNDiagram xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI"><bpmn:conditionExpression>{deep}</bpmn:conditionExpression></bpmndi:BPMNDiagram></bpmn:definitions>"#
+    );
+    let xml = ORDER_BPMN.replace("</bpmn:definitions>", &diagram);
+    assert_ne!(xml, ORDER_BPMN);
+    assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
+}

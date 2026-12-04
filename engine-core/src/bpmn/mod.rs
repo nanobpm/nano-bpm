@@ -344,6 +344,10 @@ pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
         .collect()
 }
 
+/// The deepest element nesting a BPMN document may have (#2377). Deeper
+/// documents are rejected as malformed before any other scan.
+pub(crate) const MAX_ELEMENT_DEPTH: usize = 512;
+
 /// How a field's value is read at runtime, for the deploy-time depth check.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum FeelField {
@@ -432,13 +436,23 @@ fn attr_field_rule(local: &str, attr: &str, in_extension: bool) -> FeelField {
 /// never evaluated and so never rejected.
 fn over_deep_expression(xml: &str) -> Option<String> {
     let tokens = crate::xml::tokenize(xml).ok()?;
-    // (element id, local name, text rule, accumulated text) of every open
-    // element. Text is accumulated across comment / CDATA splits and nested
-    // descendants and checked once at the element's end, exactly as the
-    // walker appends every text token to each active expression buffer
-    // (#2377).
-    let mut open: Vec<(Option<String>, String, FeelField, String)> = Vec::new();
+    // (element id, local name, text rule) of every open element. Each step is
+    // O(1) amortised, so the scan is linear in the document even when it nests
+    // deeply (#2377): container membership is a per-name open count, not a
+    // walk up the stack, and text accumulates into ONE buffer.
+    let mut open: Vec<(Option<String>, String, FeelField)> = Vec::new();
+    let mut open_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     let mut extension_depth: usize = 0;
+    // Depth of an ignored, non-executable subtree (documentation, diagram
+    // interchange): nothing inside it is evaluated, so nothing is checked.
+    let mut ignored_depth: usize = 0;
+    // The outermost open expression-bearing element (its index in `open`) and
+    // its accumulated text. The walker appends every descendant text token to
+    // the open expression, so the outermost buffer holds the concatenation of
+    // the expression and everything nested in it (comment / CDATA splits and
+    // nested children); nested expression elements are part of that text.
+    let mut active: Option<(usize, String)> = None;
     // `tokenize` already decodes entities in attribute values and ordinary
     // text, and keeps CDATA verbatim, so the value is judged as-is: decoding
     // again would inspect a different expression than the runtime (#2377).
@@ -450,11 +464,11 @@ fn over_deep_expression(xml: &str) -> Option<String> {
         };
         feel && crate::feel::exceeds_max_nesting_depth(v)
     };
-    let owner = |open: &[(Option<String>, String, FeelField, String)]| {
+    let owner = |open: &[(Option<String>, String, FeelField)]| {
         open.iter().rev().find_map(|(id, ..)| id.clone())
     };
-    let inside = |open: &[(Option<String>, String, FeelField, String)], container: &str| {
-        open.iter().any(|(_, local, ..)| local == container)
+    let inside = |counts: &std::collections::BTreeMap<String, usize>, container: &str| {
+        counts.get(container).is_some_and(|n| *n > 0)
     };
     for token in tokens {
         match token {
@@ -466,6 +480,12 @@ fn over_deep_expression(xml: &str) -> Option<String> {
                 let local = crate::xml::local_name(&name).to_string();
                 let id = crate::xml::attr(&attrs, "id").map(str::to_string);
                 let in_extension = extension_depth > 0;
+                // Documentation and diagram interchange are never executed;
+                // their subtree is skipped (#2377). Documentation nested in an
+                // open expression is still part of that expression's text.
+                let ignored = ignored_depth > 0
+                    || (active.is_none()
+                        && matches!(local.as_str(), "documentation" | "BPMNDiagram"));
                 // The walker only captures these extension children inside
                 // their container; a stray lookalike is ignored metadata, so
                 // its attributes are literal (#2377).
@@ -484,8 +504,9 @@ fn over_deep_expression(xml: &str) -> Option<String> {
                     "assignmentDefinition" | "taskSchedule" if in_extension => &["userTask"],
                     _ => &[],
                 };
-                let captured = required_containers.is_empty()
-                    || required_containers.iter().any(|c| inside(&open, c));
+                let captured = !ignored
+                    && (required_containers.is_empty()
+                        || required_containers.iter().any(|c| inside(&open_counts, c)));
                 // A `zeebe:script` is kept only when it carries BOTH
                 // `expression` and `resultVariable` (`walk.rs`); otherwise the
                 // task stays job-based and never evaluates the expression.
@@ -507,9 +528,12 @@ fn over_deep_expression(xml: &str) -> Option<String> {
                     if local == "extensionElements" || extension_depth > 0 {
                         extension_depth += 1;
                     }
+                    if ignored {
+                        ignored_depth += 1;
+                    }
                     // The walker captures these BPMN text fields only while
                     // their owning element is open (`walk.rs`); a lookalike
-                    // elsewhere (e.g. in documentation) is ignored (#2377).
+                    // elsewhere is ignored (#2377).
                     let text_containers: &[&str] = match local.as_str() {
                         "conditionExpression" => &["sequenceFlow"],
                         "condition" | "timeDuration" | "timeDate" => {
@@ -523,30 +547,44 @@ fn over_deep_expression(xml: &str) -> Option<String> {
                         }
                         _ => &[],
                     };
-                    let rule = if text_containers.is_empty()
-                        || text_containers.iter().any(|c| inside(&open, c))
+                    let rule = if !ignored
+                        && (text_containers.is_empty()
+                            || text_containers.iter().any(|c| inside(&open_counts, c)))
                     {
                         text_field_rule(&local, in_extension)
                     } else {
                         FeelField::Literal
                     };
-                    open.push((id, local, rule, String::new()));
+                    if rule != FeelField::Literal && active.is_none() {
+                        active = Some((open.len(), String::new()));
+                    }
+                    *open_counts.entry(local.clone()).or_insert(0) += 1;
+                    open.push((id, local, rule));
                 }
             }
             crate::xml::Token::End { .. } => {
-                if let Some((_, _, rule, text)) = open.last() {
-                    if is_over_deep(text, *rule) {
-                        return Some(owner(&open).unwrap_or_default());
+                let depth = open.len().saturating_sub(1);
+                if let Some((at, text)) = &active {
+                    if *at == depth {
+                        if let Some((_, _, rule)) = open.last() {
+                            if is_over_deep(text, *rule) {
+                                return Some(owner(&open).unwrap_or_default());
+                            }
+                        }
+                        active = None;
                     }
                 }
                 extension_depth = extension_depth.saturating_sub(1);
-                open.pop();
+                ignored_depth = ignored_depth.saturating_sub(1);
+                if let Some((_, local, _)) = open.pop() {
+                    if let Some(n) = open_counts.get_mut(&local) {
+                        *n = n.saturating_sub(1);
+                    }
+                }
             }
             crate::xml::Token::Text(text) => {
-                for (_, _, rule, buf) in open.iter_mut() {
-                    if *rule != FeelField::Literal {
-                        buf.push_str(&text);
-                    }
+                if let Some((_, buf)) = active.as_mut() {
+                    buf.push_str(&text);
                 }
             }
         }
