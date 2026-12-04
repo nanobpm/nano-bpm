@@ -78,6 +78,17 @@ fn is_self_host(host: &str) -> bool {
 /// Returns `(node_id, base_url)` pairs in broker order.
 fn node_urls_from_topology(wire: &WireTopology, queried_url: &str) -> Vec<(u32, String)> {
     let queried = queried_url.trim_end_matches('/');
+    // Peers inherit the seed's scheme: a cluster reached over HTTPS is TLS-only,
+    // so downgrading discovered peers to `http://` would send the bearer in
+    // plaintext (or fail against TLS-only listeners).
+    let scheme = if queried
+        .get(..8)
+        .is_some_and(|p| p.eq_ignore_ascii_case("https://"))
+    {
+        "https"
+    } else {
+        "http"
+    };
     let mut self_used = false;
     wire.brokers
         .iter()
@@ -86,7 +97,7 @@ fn node_urls_from_topology(wire: &WireTopology, queried_url: &str) -> Vec<(u32, 
                 self_used = true;
                 queried.to_string()
             } else {
-                format!("http://{}:{}", b.host, b.port)
+                format!("{scheme}://{}:{}", b.host, b.port)
             };
             (b.node_id, url)
         })
@@ -410,17 +421,61 @@ pub fn router(cluster: Arc<RemoteCluster>) -> Router {
 pub async fn run(peers: Vec<String>) {
     let cluster = Arc::new(RemoteCluster::new(peers));
     let peer_list = cluster.seeds.join(", ");
-    let app = router(cluster);
+    // Same local-operator boundary as the gateway console (issue #2299).
+    let app = crate::local_operator::apply_console_access_policy(router(cluster));
 
     let port: u16 = std::env::var("PORT")
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(8080);
-    let addr = std::net::SocketAddr::from(([0, 0, 0, 0], port));
+    // Loopback by default (issue #2299); same opt-in as the gateway.
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let listen_ip = match nano_server_runtime::net_exposure::resolve_listen_ip(
+        std::env::var(nano_server_runtime::net_exposure::LISTEN_ENV)
+            .ok()
+            .as_deref(),
+        &args,
+    ) {
+        Ok(ip) => ip,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    // Non-loopback exposure needs NANOBPM_API_TOKEN, and remote peers must
+    // present it (issue #2299) — the same layer as the gateway.
+    let token = match nano_server_net::remote_auth::resolve_api_token(
+        listen_ip,
+        std::env::var(nano_server_net::remote_auth::API_TOKEN_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    };
+    let app = nano_server_net::remote_auth::apply_remote_auth(
+        app,
+        nano_server_net::remote_auth::RemoteAuth {
+            token: token.map(Arc::from),
+            cluster_secret: None,
+            exempt: crate::local_operator::is_webhook_ingress_path,
+            allowed_origins: Vec::new(),
+            allowed_hosts: nano_server_net::remote_auth::parse_allowed_hosts(
+                std::env::var(nano_server_net::remote_auth::ALLOWED_HOSTS_ENV)
+                    .ok()
+                    .as_deref(),
+            ),
+        },
+    );
+    let addr = std::net::SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|e| panic!("failed to bind {addr}: {e}"));
     let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    crate::local_operator::register_self_port(local_port);
     println!("LISTENING_PORT={local_port}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
@@ -441,7 +496,12 @@ pub async fn run(peers: Vec<String>) {
                   process's terminal task, so an unexpected serve error is fatal"
     )]
     {
-        axum::serve(listener, app).await.expect("server error");
+        axum::serve(
+            nano_server_net::NoDelayListener(listener),
+            app.into_make_service_with_connect_info::<nano_server_net::PeerAddr>(),
+        )
+        .await
+        .expect("server error");
     }
 }
 
@@ -483,6 +543,16 @@ mod tests {
             (1, "http://10.0.0.11:8080".to_string()),
             "peer => advertised"
         );
+    }
+
+    #[test]
+    fn https_seed_discovers_https_peers() {
+        let w = wire(TOPO);
+        for seed in ["https://seed:8080", "HTTPS://seed:8080/"] {
+            let urls = node_urls_from_topology(&w, seed);
+            assert_eq!(urls[1], (1, "https://10.0.0.11:8080".to_string()));
+            assert!(urls.iter().all(|(_, u)| !u.starts_with("http://")));
+        }
     }
 
     #[test]

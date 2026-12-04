@@ -48,9 +48,10 @@
       "scope": "all-targets",
       "features": [
         "serde",
-        "ffi"
+        "ffi",
+        "test-hooks"
       ],
-      "why": "serde is REQUIRED (the golden_serde_drift guard #1069 only exists under it); ffi lints src/ffi.rs, which no other crate selects."
+      "why": "test-hooks lints the test-only engine knobs (#2370). serde is REQUIRED (the golden_serde_drift guard #1069 only exists under it); ffi lints src/ffi.rs, which no other crate selects."
     },
     {
       "id": "engine-wasm-wasm32",
@@ -135,7 +136,7 @@
     },
     {
       "id": "server-all-features",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server",
       "workspace": true,
       "target": "host",
@@ -150,7 +151,7 @@
     },
     {
       "id": "server-default",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server",
       "workspace": true,
       "target": "host",
@@ -160,7 +161,7 @@
     },
     {
       "id": "server-windows-all-features",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server",
       "workspace": true,
       "target": "x86_64-pc-windows-msvc",
@@ -176,7 +177,7 @@
     },
     {
       "id": "server-windows-default",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server",
       "workspace": true,
       "target": "x86_64-pc-windows-msvc",
@@ -187,7 +188,7 @@
     },
     {
       "id": "server-runtime-isolated",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server/crates/nano-server-runtime",
       "target": "host",
       "scope": "all-targets",
@@ -196,7 +197,7 @@
     },
     {
       "id": "server-storage-isolated",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server/crates/nano-server-storage",
       "target": "host",
       "scope": "all-targets",
@@ -205,7 +206,7 @@
     },
     {
       "id": "server-falcon-protocol-isolated",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server/crates/nano-falcon-protocol",
       "target": "host",
       "scope": "all-targets",
@@ -252,6 +253,13 @@
       "trackedIn": 1960
     },
     {
+      "file": "engine-core/src/engine/resource_deletion.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the resource-deletion decision Kani harnesses (engine/resource_deletion/kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 1960
+    },
+    {
       "file": "engine-core/src/engine/publication_decision.rs",
       "pred": "kani",
       "count": 1,
@@ -291,6 +299,13 @@
       "pred": "kani",
       "count": 1,
       "reason": "gates the queued-step liveness Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 1960
+    },
+    {
+      "file": "engine-core/src/engine/step_budget.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the per-command activation-budget admission Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 1960
     },
     {

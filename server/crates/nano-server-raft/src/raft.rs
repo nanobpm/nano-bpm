@@ -103,8 +103,8 @@ openraft::declare_raft_types!(
 /// body (`{"UpdateJobRetries":{…,"operation_reference":N}}`); deserialization
 /// promotes that legacy nested value to this envelope field (outer wins) so a
 /// retained historical entry re-applied after upgrade keeps its reference.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(from = "ReplicatedCommandWire")]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "ReplicatedCommandWire")]
 pub struct ReplicatedCommand {
     pub command: Command,
     pub now: u64,
@@ -143,7 +143,143 @@ pub struct ReplicatedCommand {
     /// as `false`, omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub message_correlation_ack_v2: bool,
+    /// Replicated entry format version (#2284), DERIVED from the command by
+    /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
+    /// wire) is the legacy format, byte-identical to pre-#2284 entries.
+    /// [`ENTRY_VERSION_DEPLOYMENT_INSTALL`] marks an entry carrying a
+    /// [`Command::InstallDeployment`]: deployments now reach every partition
+    /// through its own log, and the version is the explicit upgrade boundary.
+    /// A version this build does not know, or one that disagrees with its
+    /// command, is rejected at decode time (fail closed), never applied with
+    /// its semantics guessed. No capability gate or latch.
+    #[serde(
+        default = "legacy_entry_version",
+        skip_serializing_if = "is_legacy_entry_version"
+    )]
+    pub entry_version: u32,
+    /// The activation-budget semantics this entry is applied under (#2370),
+    /// stamped by the proposing leader and applied as written on every
+    /// replica: the upgrade boundary of the shared call-tree budget.
+    ///
+    /// The stamp is carried by the command's KEY on the wire, not by an
+    /// additive field: a [`BUDGET_SEMANTICS_PER_INSTANCE`] entry carries its
+    /// command under `command` (byte-identical to every pre-#2370 entry), a
+    /// [`BUDGET_SEMANTICS_CALL_TREE`] entry under [`CALL_TREE_COMMAND_KEY`].
+    /// A previous-release decoder ignores unknown fields but REQUIRES
+    /// `command`, so it rejects a call-tree entry (fail closed) instead of
+    /// silently applying it with per-instance budgets. Old and new members can
+    /// therefore never apply the same entry under different semantics. No
+    /// capability gate or latch.
+    pub budget_semantics: u32,
 }
+
+/// Wire key of the command in a [`BUDGET_SEMANTICS_CALL_TREE`] entry (#2370).
+/// Deliberately NOT `command`: decoders that predate the call-tree budget
+/// require `command` and so fail closed on these entries.
+pub const CALL_TREE_COMMAND_KEY: &str = "call_tree_command";
+
+/// Borrowed serialization shape of a [`ReplicatedCommand`]: field order and
+/// skip rules match the historical derived encoding, so a per-instance entry
+/// is byte-identical to a pre-#2370 one.
+#[derive(Serialize)]
+struct ReplicatedCommandWireOut<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command: Option<&'a Command>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_tree_command: Option<&'a Command>,
+    now: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    operation_reference: Option<i64>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    terminal_deadlines: &'a std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    remote_buffered_delivery: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    event_gateway_runtime: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    message_correlation_ack_v2: bool,
+    #[serde(skip_serializing_if = "is_legacy_entry_version")]
+    entry_version: u32,
+}
+
+impl Serialize for ReplicatedCommand {
+    /// Fails (rather than writing a guessed shape) on a budget stamp this
+    /// build does not know.
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::Error as _;
+        let (command, call_tree_command) = match budget_scope_for(self.budget_semantics) {
+            Some(nanobpmn_engine_core::BudgetScope::Instance) => (Some(&self.command), None),
+            Some(nanobpmn_engine_core::BudgetScope::CallTree) => (None, Some(&self.command)),
+            None => {
+                return Err(S::Error::custom(format!(
+                    "unsupported budget semantics {}",
+                    self.budget_semantics
+                )));
+            }
+        };
+        ReplicatedCommandWireOut {
+            command,
+            call_tree_command,
+            now: self.now,
+            operation_reference: self.operation_reference,
+            terminal_deadlines: &self.terminal_deadlines,
+            remote_buffered_delivery: self.remote_buffered_delivery,
+            event_gateway_runtime: self.event_gateway_runtime,
+            message_correlation_ack_v2: self.message_correlation_ack_v2,
+            entry_version: self.entry_version,
+        }
+        .serialize(serializer)
+    }
+}
+
+/// Budget semantics of a pre-#2370 entry: one activation budget per process
+/// instance per drain.
+pub const BUDGET_SEMANTICS_PER_INSTANCE: u32 = 1;
+/// #2370: one activation budget per call tree per drain.
+pub const BUDGET_SEMANTICS_CALL_TREE: u32 = 2;
+/// The budget semantics this build's leader stamps into every entry.
+pub const BUDGET_SEMANTICS_CURRENT: u32 = BUDGET_SEMANTICS_CALL_TREE;
+
+/// The engine budget scope a stamped `budget_semantics` selects (#2370), or
+/// `None` for a value this build does not know. The single mapping used both
+/// to validate a decoded entry and to apply it, so the two cannot drift.
+pub fn budget_scope_for(budget_semantics: u32) -> Option<nanobpmn_engine_core::BudgetScope> {
+    match budget_semantics {
+        BUDGET_SEMANTICS_PER_INSTANCE => Some(nanobpmn_engine_core::BudgetScope::Instance),
+        BUDGET_SEMANTICS_CALL_TREE => Some(nanobpmn_engine_core::BudgetScope::CallTree),
+        _ => None,
+    }
+}
+
+/// The legacy replicated entry format.
+pub const ENTRY_VERSION_LEGACY: u32 = 1;
+/// The entry format carrying a [`Command::InstallDeployment`] (#2284).
+pub const ENTRY_VERSION_DEPLOYMENT_INSTALL: u32 = 2;
+
+fn legacy_entry_version() -> u32 {
+    ENTRY_VERSION_LEGACY
+}
+
+fn is_legacy_entry_version(version: &u32) -> bool {
+    *version == ENTRY_VERSION_LEGACY
+}
+
+/// The entry format version `command` is replicated under (#2284): the single
+/// derivation used both when building an entry and when validating a decoded
+/// one, so the two cannot drift.
+pub fn entry_version_for(command: &Command) -> u32 {
+    if matches!(command, Command::InstallDeployment { .. }) {
+        ENTRY_VERSION_DEPLOYMENT_INSTALL
+    } else {
+        ENTRY_VERSION_LEGACY
+    }
+}
+
+/// Extra serialized size of `"call_tree_command"` over `"command"` (#2370).
+const CALL_TREE_COMMAND_KEY_EXTRA_BYTES: u64 = 10;
+
+/// Serialized size of `,"entry_version":2` (#2284).
+const ENTRY_VERSION_FIELD_BYTES: u64 = 18;
 
 /// Serialized-size estimate of one `terminal_deadlines` entry: a JSON
 /// `"<key>":<deadline>,` pair with both numbers at full `u64` width (#1856
@@ -186,7 +322,17 @@ impl ReplicatedCommand {
         } else {
             0
         };
-        self.command.approx_bytes() + stamps + remote + gateway + ack_v2
+        let version = if is_legacy_entry_version(&self.entry_version) {
+            0
+        } else {
+            ENTRY_VERSION_FIELD_BYTES
+        };
+        let budget = if self.budget_semantics == BUDGET_SEMANTICS_PER_INSTANCE {
+            0
+        } else {
+            CALL_TREE_COMMAND_KEY_EXTRA_BYTES
+        };
+        self.command.approx_bytes() + stamps + remote + gateway + ack_v2 + version + budget
     }
 
     /// Drops the envelope deadline stamps (#1856 review): emitted only while
@@ -252,7 +398,12 @@ impl ReplicatedCommand {
 /// `operation_reference` out of the command body (see the type docs).
 #[derive(Deserialize)]
 struct ReplicatedCommandWire {
-    command: LegacyCommand,
+    /// A per-instance-budget entry's command (#2370).
+    #[serde(default)]
+    command: Option<LegacyCommand>,
+    /// A call-tree-budget entry's command (#2370, [`CALL_TREE_COMMAND_KEY`]).
+    #[serde(default)]
+    call_tree_command: Option<LegacyCommand>,
     now: u64,
     #[serde(default)]
     operation_reference: Option<i64>,
@@ -264,6 +415,8 @@ struct ReplicatedCommandWire {
     event_gateway_runtime: bool,
     #[serde(default)]
     message_correlation_ack_v2: bool,
+    #[serde(default = "legacy_entry_version")]
+    entry_version: u32,
 }
 
 /// A [`Command`] plus any legacy (pre-#1556) `operation_reference` that was
@@ -296,17 +449,49 @@ impl<'de> Deserialize<'de> for LegacyCommand {
     }
 }
 
-impl From<ReplicatedCommandWire> for ReplicatedCommand {
-    fn from(wire: ReplicatedCommandWire) -> Self {
-        Self {
-            command: wire.command.command,
+impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
+    type Error = String;
+
+    /// Fails closed on an entry format this build does not know, or one whose
+    /// version disagrees with its command (#2284).
+    fn try_from(wire: ReplicatedCommandWire) -> Result<Self, String> {
+        // #2370: the command's key IS the budget stamp; exactly one is legal.
+        let (legacy_command, budget_semantics) = match (wire.command, wire.call_tree_command) {
+            (Some(c), None) => (c, BUDGET_SEMANTICS_PER_INSTANCE),
+            (None, Some(c)) => (c, BUDGET_SEMANTICS_CALL_TREE),
+            (None, None) => {
+                return Err(format!(
+                    "replicated entry carries neither `command` nor `{CALL_TREE_COMMAND_KEY}`"
+                ));
+            }
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "replicated entry carries both `command` and `{CALL_TREE_COMMAND_KEY}`"
+                ));
+            }
+        };
+        let nested_reference = legacy_command.nested_reference;
+        let command = legacy_command.command;
+        let expected = entry_version_for(&command);
+        if wire.entry_version != expected {
+            return Err(format!(
+                "replicated entry version {} does not match its `{}` command (expected {expected}; \
+                 this build supports versions {ENTRY_VERSION_LEGACY}..={ENTRY_VERSION_DEPLOYMENT_INSTALL})",
+                wire.entry_version,
+                command.kind()
+            ));
+        }
+        Ok(Self {
+            command,
             now: wire.now,
-            operation_reference: wire.operation_reference.or(wire.command.nested_reference),
+            operation_reference: wire.operation_reference.or(nested_reference),
             terminal_deadlines: wire.terminal_deadlines,
             remote_buffered_delivery: wire.remote_buffered_delivery,
             event_gateway_runtime: wire.event_gateway_runtime,
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
-        }
+            entry_version: wire.entry_version,
+            budget_semantics,
+        })
     }
 }
 
@@ -314,6 +499,7 @@ impl ReplicatedCommand {
     /// A replicated command without an `operationReference`.
     pub fn new(command: Command, now: u64) -> Self {
         Self {
+            entry_version: entry_version_for(&command),
             command,
             now,
             operation_reference: None,
@@ -321,6 +507,7 @@ impl ReplicatedCommand {
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
             message_correlation_ack_v2: false,
+            budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
 }
@@ -531,6 +718,12 @@ pub struct ReplicatedItem {
     pub events: Vec<Event>,
     #[serde(default)]
     pub error: Option<(u16, String)>,
+    /// For a successfully applied `DeployBundle`: the requested resources'
+    /// metadata, resolved in the SAME engine turn as the apply (#2244), so a
+    /// concurrent redeploy can never interleave between the apply and the
+    /// read-back. `None` for every other command.
+    #[serde(default)]
+    pub deployment: Option<crate::deploy_resolution::DeploymentResolution>,
 }
 
 /// Why a [`RaftPartition::propose_result`] failed before the command could be
@@ -2724,7 +2917,13 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                     // The command `kind` is captured alongside each outcome so the
                     // error-mapping phase below can apply the command-specific HTTP
                     // status contract (`engine_error_status_for`).
-                    type ApplyOutcome = Result<Arc<Vec<Event>>, nanobpmn_engine_core::EngineError>;
+                    type ApplyOutcome = Result<
+                        (
+                            Arc<Vec<Event>>,
+                            Option<crate::deploy_resolution::DeploymentResolution>,
+                        ),
+                        nanobpmn_engine_core::EngineError,
+                    >;
                     // Divergence digest (ADR 0066 slice 5, #1664): compare the
                     // leader's claimed chain with ours at the same index BEFORE
                     // applying anything more — never continue on diverged state.
@@ -2769,8 +2968,24 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 remote_buffered_delivery,
                                 event_gateway_runtime,
                                 message_correlation_ack_v2,
+                                // Validated against the command at decode.
+                                entry_version: _,
+                                budget_semantics,
                             } in batch.items
                             {
+                                // #2370: the budget semantics the leader
+                                // stamped, applied as written. Validated at
+                                // decode; an unknown stamp that got here
+                                // anyway fails the entry closed rather than
+                                // run under guessed semantics.
+                                let Some(scope) = budget_scope_for(budget_semantics) else {
+                                    journal.abort_raft_entry();
+                                    return Err(std::io::Error::other(format!(
+                                        "unsupported budget semantics \
+                                         {budget_semantics} in committed batch"
+                                    )));
+                                };
+                                journal.set_budget_scope(scope);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -2785,6 +3000,12 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // delta by command kind, on the engine thread.
                                 let timer = crate::cmd_profile::start();
                                 let kind = command.kind();
+                                // #2244: capture a deployment's requested ids
+                                // so its metadata resolves atomically below.
+                                let deploy_ids =
+                                    crate::deploy_resolution::DeploymentRequestIds::of_command(
+                                        &command,
+                                    );
                                 let outcome = journal.apply_command_stamped_at(
                                     command,
                                     now,
@@ -2800,7 +3021,19 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                              batch: {e}"
                                         )));
                                     }
-                                    outcome => outcomes.push((kind, outcome.map(|(ev, _)| ev))),
+                                    outcome => {
+                                        let resolution = match (&outcome, deploy_ids) {
+                                            (Ok(_), Some(ids)) => {
+                                                Some(crate::deploy_resolution::resolve_deployment(
+                                                    journal.state(),
+                                                    &ids,
+                                                ))
+                                            }
+                                            _ => None,
+                                        };
+                                        outcomes
+                                            .push((kind, outcome.map(|(ev, _)| (ev, resolution))))
+                                    }
                                 }
                             }
                             // Fold exactly the events this entry journals
@@ -2850,7 +3083,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                     let mut terminal: Vec<nanobpmn_engine_core::Key> = Vec::new();
                     for outcome in outcomes {
                         match outcome {
-                            (_, Ok(events)) => {
+                            (_, Ok((events, deployment))) => {
                                 if evict_terminal {
                                     terminal.extend(
                                         events.iter().filter_map(|e| e.terminal_instance_key()),
@@ -2859,6 +3092,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 items.push(ReplicatedItem {
                                     events: events.to_vec(),
                                     error: None,
+                                    deployment,
                                 });
                             }
                             // A rejected command produced no events; the log entry is
@@ -2870,6 +3104,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 items.push(ReplicatedItem {
                                     events: Vec::new(),
                                     error: Some(engine_error_status_for(kind, &e)),
+                                    deployment: None,
                                 });
                             }
                         }
@@ -3537,6 +3772,254 @@ fn submission_bytes(item: &ReplicatedCommand) -> u64 {
     serialized_len(item).max(item.approx_bytes())
 }
 
+/// The largest replicated command this node's batcher admits (#2284): the
+/// same `command_limit_bytes` [`admit_submission`] enforces.
+pub fn replicated_command_limit_bytes() -> u64 {
+    replication_bounds().command_limit_bytes
+}
+
+/// Splits ordered deployment records into consecutive
+/// [`Command::InstallDeployment`] batches whose replicated entry each fits
+/// `limit` as [`admit_submission`] measures it (#2284).
+///
+/// **A deployment is not split across batches** (#2284 round 8) unless it
+/// interleaves with another in a unit too large for one batch: each
+/// batch applies — and publishes — atomically, so a deployment spread over
+/// two batches would let a create observe its process before the co-deployed
+/// form / resource / DRG of the same deployment arrives. Records are grouped
+/// by [`install_group`] (same deployment key, or for a key-less DMN seed the
+/// same DRG), groups keep their first-appearance order and each group keeps
+/// its internal order (a DRG still precedes its decisions). The seed leads with
+/// suspension records, so they land no later than the versions they govern.
+/// Groups whose seed spans interleave
+/// are merged into one unit kept in seed order (#2284 round 10), so a batch
+/// boundary never publishes a record ahead of one the seed placed before it
+/// (e.g. a caller ahead of its callee); a merged unit too large for one batch
+/// is cut record by record in seed order (#2284 round 13), never reordered.
+/// Whole units are packed greedily.
+/// Only a group that ALONE exceeds the limit — which deploy admission
+/// ([`oversized_install_record`]) refuses for every new deployment, so only a
+/// legacy one can — is split per record, since it could otherwise never be
+/// installed at all. The bound is computed per record from the same two
+/// measures admission takes the max of — the exact serialized length and the
+/// `approx_bytes` estimate — plus the empty envelope, so a batch built here is
+/// never rejected for size.
+pub fn chunk_install_deployment(
+    events: Vec<nanobpmn_engine_core::Event>,
+    limit: u64,
+) -> Vec<Vec<nanobpmn_engine_core::Event>> {
+    let (env_exact, env_approx) = install_envelope_bytes();
+    // Group by deployment, in first-appearance order.
+    let mut index: std::collections::HashMap<InstallGroup, usize> =
+        std::collections::HashMap::new();
+    let mut raw: Vec<Vec<(usize, nanobpmn_engine_core::Event, u64, u64)>> = Vec::new();
+    for (i, event) in events.into_iter().enumerate() {
+        let (e_exact, e_approx) = install_record_bytes(&event);
+        let slot = *index.entry(install_group(&event, i)).or_insert_with(|| {
+            raw.push(Vec::new());
+            raw.len() - 1
+        });
+        if let Some(group) = raw.get_mut(slot) {
+            group.push((i, event, e_exact, e_approx));
+        }
+    }
+    // Interleaved groups merge into one atomic unit (#2284 round 10): if a
+    // group's seed span `[first, last]` overlaps a later group's, publishing
+    // either whole group first would expose a record before something the
+    // seed placed ahead of it (e.g. `[form(D2), callee(D1), caller(D2)]`
+    // would publish the caller before its callee). Merging overlapping spans
+    // and keeping seed order inside each unit means every batch boundary is a
+    // prefix cut of the seed, so the seed's dependency order is preserved.
+    // A merged unit that cannot fit one batch is cut per record in seed
+    // order: dependency order outranks keeping its deployments whole.
+    type Rec = (usize, nanobpmn_engine_core::Event, u64, u64);
+    let mut units: Vec<Vec<Vec<Rec>>> = Vec::new();
+    let mut unit_last = 0usize;
+    for group in raw {
+        let first = group.first().map_or(0, |r| r.0);
+        let last = group.last().map_or(0, |r| r.0);
+        match units.last_mut() {
+            Some(unit) if first <= unit_last => unit.push(group),
+            _ => units.push(vec![group]),
+        }
+        unit_last = unit_last.max(last);
+    }
+    let mut groups: Vec<Vec<(nanobpmn_engine_core::Event, u64, u64)>> = Vec::new();
+    for unit in units {
+        let (u_exact, u_approx) = unit.iter().flatten().fold((0u64, 0u64), |(x, a), r| {
+            (x.saturating_add(r.2), a.saturating_add(r.3))
+        });
+        let strip = |g: Vec<Rec>| g.into_iter().map(|(_, e, x, a)| (e, x, a)).collect();
+        if unit.len() > 1
+            && env_exact.saturating_add(u_exact) <= limit
+            && env_approx.saturating_add(u_approx) <= limit
+        {
+            let mut merged: Vec<Rec> = unit.into_iter().flatten().collect();
+            merged.sort_by_key(|r| r.0);
+            groups.push(strip(merged));
+        } else if unit.len() > 1 {
+            // Too large for one batch (#2284 round 13): cut the unit in SEED
+            // order, record by record, so every batch boundary is still a
+            // prefix cut of the seed. Falling back to whole groups instead
+            // would publish e.g. a caller's deployment before its callee. The
+            // seed emits every form / resource / DRG before any process, so a
+            // seed-order cut never exposes a process ahead of the records of
+            // its own deployment either.
+            let mut merged: Vec<Rec> = unit.into_iter().flatten().collect();
+            merged.sort_by_key(|r| r.0);
+            groups.extend(merged.into_iter().map(|r| strip(vec![r])));
+        } else {
+            groups.extend(unit.into_iter().map(strip));
+        }
+    }
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let (mut exact, mut approx) = (env_exact, env_approx);
+    for group in groups {
+        let (g_exact, g_approx) = group.iter().fold((0u64, 0u64), |(x, a), (_, e, p)| {
+            (x.saturating_add(*e), a.saturating_add(*p))
+        });
+        // Conservative (per-record) accounting packs groups together.
+        if exact.saturating_add(g_exact) <= limit && approx.saturating_add(g_approx) <= limit {
+            exact = exact.saturating_add(g_exact);
+            approx = approx.saturating_add(g_approx);
+            current.extend(group.into_iter().map(|(e, _, _)| e));
+            continue;
+        }
+        if !current.is_empty() {
+            batches.push(std::mem::take(&mut current));
+            (exact, approx) = (env_exact, env_approx);
+        }
+        if env_exact.saturating_add(g_exact) <= limit
+            && env_approx.saturating_add(g_approx) <= limit
+        {
+            exact = exact.saturating_add(g_exact);
+            approx = approx.saturating_add(g_approx);
+            current.extend(group.into_iter().map(|(e, _, _)| e));
+            continue;
+        }
+        // The group alone, measured EXACTLY as admission (and deploy-time
+        // [`oversized_install_record`]) measures it: its own batch.
+        let records: Vec<_> = group.iter().map(|(e, _, _)| e.clone()).collect();
+        let item = ReplicatedCommand::new(
+            Command::InstallDeployment {
+                events: records.clone(),
+            },
+            u64::MAX,
+        );
+        if submission_bytes(&item) <= limit {
+            batches.push(records);
+            continue;
+        }
+        // An oversized (legacy) group: split per record, on fresh batches so
+        // no other deployment shares a batch with its partial publication.
+        for (event, e_exact, e_approx) in group {
+            let over =
+                exact.saturating_add(e_exact) > limit || approx.saturating_add(e_approx) > limit;
+            if !current.is_empty() && over {
+                batches.push(std::mem::take(&mut current));
+                (exact, approx) = (env_exact, env_approx);
+            }
+            exact = exact.saturating_add(e_exact);
+            approx = approx.saturating_add(e_approx);
+            current.push(event);
+        }
+        batches.push(std::mem::take(&mut current));
+        (exact, approx) = (env_exact, env_approx);
+    }
+    if !current.is_empty() {
+        batches.push(current);
+    }
+    batches
+}
+
+/// The unit [`chunk_install_deployment`] keeps whole (#2284 round 8), unless
+/// it interleaves with another group in a unit too large for one batch, which
+/// is then cut record by record in seed order (round 13).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum InstallGroup {
+    /// Every record of one deployment (its non-zero deployment key).
+    Deployment(u64),
+    /// A key-less (`deployment_key: 0`) DRG and its decisions, as the
+    /// reconciliation seed emits them.
+    Drg(u64),
+    /// Any other record, on its own (by input position).
+    Solo(usize),
+}
+
+fn install_group(event: &nanobpmn_engine_core::Event, position: usize) -> InstallGroup {
+    use nanobpmn_engine_core::Event as E;
+    match event {
+        E::ProcessDeployed { deployment_key, .. }
+        | E::FormDeployed { deployment_key, .. }
+        | E::GenericResourceDeployed { deployment_key, .. }
+        | E::DecisionRequirementsDeployed { deployment_key, .. }
+        | E::DecisionDeployed { deployment_key, .. }
+            if *deployment_key != 0 =>
+        {
+            InstallGroup::Deployment(*deployment_key)
+        }
+        E::DecisionRequirementsDeployed {
+            decision_requirements_key,
+            ..
+        }
+        | E::DecisionDeployed {
+            decision_requirements_key,
+            ..
+        } => InstallGroup::Drg(*decision_requirements_key),
+        _ => InstallGroup::Solo(position),
+    }
+}
+
+/// The empty [`Command::InstallDeployment`] envelope, in both admission
+/// measures (exact serialized length, `approx_bytes`).
+fn install_envelope_bytes() -> (u64, u64) {
+    let empty = ReplicatedCommand::new(Command::InstallDeployment { events: Vec::new() }, u64::MAX);
+    (serialized_len(&empty), empty.approx_bytes())
+}
+
+/// One record's contribution to an install batch, in both admission measures.
+fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
+    // `+ 1` for the array separator.
+    let exact = serde_json::to_vec(event).map_or(u64::MAX, |v| v.len() as u64 + 1);
+    let approx = Command::InstallDeployment {
+        events: vec![event.clone()],
+    }
+    .approx_bytes();
+    (exact, approx)
+}
+
+/// The bound of a deployment that could never be installed into another
+/// partition's log (#2284): its deployment records together in ONE
+/// [`Command::InstallDeployment`] envelope — the atomic unit
+/// [`chunk_install_deployment`] keeps whole (round 8; split only when it
+/// interleaves in an over-limit unit, round 13) — would exceed `limit`
+/// as [`admit_submission`] measures it, so every fan-out and reconcile would
+/// have to split (and partially publish) it. `headroom` is added per record to
+/// cover key/version digits differing between a dry run and the real deploy.
+/// Returns that bound in bytes. Deploy admission calls this BEFORE partition 0
+/// commits, so such a deployment is refused instead of being stranded on
+/// partition 0 or published piecemeal.
+pub fn oversized_install_record(
+    events: &[nanobpmn_engine_core::Event],
+    limit: u64,
+    headroom: u64,
+) -> Option<u64> {
+    let records: Vec<_> = events
+        .iter()
+        .filter(|e| e.is_deployment())
+        .cloned()
+        .collect();
+    if records.is_empty() {
+        return None;
+    }
+    let count = records.len() as u64;
+    // Measure exactly as admission does.
+    let item = ReplicatedCommand::new(Command::InstallDeployment { events: records }, u64::MAX);
+    let need = submission_bytes(&item).saturating_add(headroom.saturating_mul(count));
+    (need > limit).then_some(need)
+}
+
 /// One queued command awaiting placement into a batched Raft entry, plus the
 /// one-shot the batcher fulfils with that command's [`ReplicatedItem`] (or a
 /// propose error) once the entry commits and applies.
@@ -3988,6 +4471,7 @@ impl Batcher {
         };
         tx.send(Submission {
             item: ReplicatedCommand {
+                entry_version: entry_version_for(&command),
                 command,
                 now,
                 operation_reference,
@@ -3997,6 +4481,7 @@ impl Batcher {
                 // Decided by the batcher at proposal time (#2004).
                 event_gateway_runtime: false,
                 message_correlation_ack_v2: false,
+                budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
         })
@@ -5754,6 +6239,440 @@ mod tests {
         assert!(plain.terminal_deadlines.is_empty());
     }
 
+    /// #2284: a reconciliation set larger than the replicated command limit
+    /// is split into ordered install batches that EACH pass admission, so a
+    /// deployment missed during fan-out can always be repaired.
+    #[test]
+    fn install_deployment_batches_each_fit_the_admission_limit() {
+        let def = |id: &str, pad: usize| nanobpmn_engine_core::Event::ProcessDeployed {
+            // One deployment per record, so the set CAN be split (#2284
+            // round 8: a single deployment never is, unless it alone is
+            // oversized).
+            deployment_key: id.trim_start_matches('p').parse::<u64>().unwrap() + 1,
+            process_definition_key: 2,
+            version: 1,
+            process: ProcessBuilder::new(format!("{id}{}", "x".repeat(pad)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let events: Vec<_> = (0..6).map(|i| def(&format!("p{i}"), 4_000)).collect();
+        let whole = ReplicatedCommand::new(
+            Command::InstallDeployment {
+                events: events.clone(),
+            },
+            0,
+        );
+        let limit = submission_bytes(&whole) / 3;
+        let batches = chunk_install_deployment(events.clone(), limit);
+        assert!(batches.len() >= 3, "{} batches", batches.len());
+        for batch in &batches {
+            let item = ReplicatedCommand::new(
+                Command::InstallDeployment {
+                    events: batch.clone(),
+                },
+                u64::MAX,
+            );
+            let mut subs = Vec::new();
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            assert!(
+                admit_submission(Submission { item, resp: tx }, limit, &mut subs) > 0,
+                "every batch passes admission"
+            );
+        }
+        // Order is preserved exactly.
+        assert_eq!(batches.concat(), events);
+        // Under a generous limit it stays one batch; empty input yields none.
+        assert_eq!(chunk_install_deployment(events.clone(), u64::MAX).len(), 1);
+        assert!(chunk_install_deployment(Vec::new(), limit).is_empty());
+    }
+
+    /// #2284 round 8 / 13: records of one deployment, interleaved with
+    /// another's in the seed, are never published AHEAD of what the seed
+    /// placed before them: a too-large interleaved unit is cut in seed order,
+    /// and since the seed emits every form / DRG before any process, a
+    /// process never lands before its own deployment's records.
+    #[test]
+    fn install_batches_never_publish_a_process_before_its_deployment() {
+        use nanobpmn_engine_core::Event as E;
+        let process = |dk: u64, id: &str| E::ProcessDeployed {
+            deployment_key: dk,
+            process_definition_key: dk * 10,
+            version: 1,
+            process: ProcessBuilder::new(format!("{id}{}", "x".repeat(3_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let form = |dk: u64| E::FormDeployed {
+            deployment_key: dk,
+            form_key: dk * 10 + 1,
+            version: 1,
+            form_id: format!("f{dk}"),
+            resource_name: "f.form".to_string(),
+            schema: "y".repeat(3_000),
+            version_tag: None,
+        };
+        let drg = |k: u64| E::DecisionRequirementsDeployed {
+            deployment_key: 0,
+            decision_requirements_key: k,
+            version: 1,
+            drg: nanobpmn_engine_core::dmn::DecisionRequirementsGraph {
+                id: format!("drg{k}"),
+                name: "z".repeat(3_000),
+                namespace: String::new(),
+                decisions: Vec::new(),
+                xml: String::new(),
+            },
+        };
+        let decision = |k: u64| E::DecisionDeployed {
+            deployment_key: 0,
+            decision_requirements_key: k,
+            decision_key: k + 1,
+            decision_id: format!("d{k}"),
+            decision_name: "d".to_string(),
+            version: 1,
+        };
+        // Reconciler shape: DRGs (+decisions) and forms, then every process.
+        let events = vec![
+            drg(100),
+            decision(100),
+            form(1),
+            form(2),
+            process(1, "a"),
+            process(2, "b"),
+        ];
+        let one = |evs: Vec<E>| {
+            submission_bytes(&ReplicatedCommand::new(
+                Command::InstallDeployment { events: evs },
+                u64::MAX,
+            ))
+        };
+        // Room for roughly one deployment per batch.
+        let limit = one(vec![process(1, "a"), form(1)]) + 2_000;
+        let batches = chunk_install_deployment(events.clone(), limit);
+        assert!(batches.len() >= 2, "{} batches", batches.len());
+        let flat: Vec<E> = batches.iter().flatten().cloned().collect();
+        assert_eq!(flat, events, "seed order must be preserved");
+        let batch_of =
+            |pred: &dyn Fn(&E) -> bool| batches.iter().position(|b| b.iter().any(pred)).unwrap();
+        for dk in [1u64, 2] {
+            let p = batch_of(
+                &|e| matches!(e, E::ProcessDeployed { deployment_key, .. } if *deployment_key == dk),
+            );
+            let f = batch_of(
+                &|e| matches!(e, E::FormDeployed { deployment_key, .. } if *deployment_key == dk),
+            );
+            assert!(
+                f <= p,
+                "deployment {dk}'s process published before its form"
+            );
+        }
+        let d = batch_of(&|e| matches!(e, E::DecisionRequirementsDeployed { .. }));
+        let c = batch_of(&|e| matches!(e, E::DecisionDeployed { .. }));
+        assert!(d <= c, "a DRG lands no later than its decisions");
+        // Nothing lost or duplicated, and every batch passes admission.
+        assert_eq!(batches.iter().map(Vec::len).sum::<usize>(), events.len());
+        for batch in &batches {
+            assert!(one(batch.clone()) <= limit);
+        }
+    }
+
+    /// #2284 round 10: interleaved deployments must not be reordered — a
+    /// caller published before its callee would let a create between batches
+    /// raise a called-element incident.
+    #[test]
+    fn chunk_install_deployment_keeps_seed_order_across_interleaved_deployments() {
+        use nanobpmn_engine_core::Event as E;
+        let process = |dk: u64, id: &str| E::ProcessDeployed {
+            deployment_key: dk,
+            process_definition_key: dk * 10,
+            version: 1,
+            process: ProcessBuilder::new(format!("{id}{}", "x".repeat(3_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let form = |dk: u64| E::FormDeployed {
+            deployment_key: dk,
+            form_key: dk * 10 + 1,
+            version: 1,
+            form_id: format!("f{dk}"),
+            resource_name: "f.form".to_string(),
+            schema: "y".repeat(3_000),
+            version_tag: None,
+        };
+        let events = vec![
+            form(2),
+            process(1, "callee"),
+            process(2, "caller"),
+            process(3, "other"),
+        ];
+        let one = |evs: Vec<E>| {
+            submission_bytes(&ReplicatedCommand::new(
+                Command::InstallDeployment { events: evs },
+                u64::MAX,
+            ))
+        };
+        // Room for the interleaved unit but not for the extra deployment too.
+        let limit = one(events[..3].to_vec()) + 1_000;
+        let batches = chunk_install_deployment(events.clone(), limit);
+        assert!(batches.len() >= 2, "{batches:?}");
+        // Every batch boundary is a prefix cut of the seed.
+        let flat: Vec<E> = batches.iter().flatten().cloned().collect();
+        assert_eq!(flat, events, "seed order must be preserved");
+        for batch in &batches {
+            assert!(one(batch.clone()) <= limit);
+        }
+        // #2284 round 13: an interleaved unit too large for ONE batch must
+        // still be cut in seed order — falling back to whole groups would
+        // publish the caller's deployment (form + caller) before its callee.
+        let tight = one(events[..2].to_vec()) + 100;
+        assert!(one(events[..3].to_vec()) > tight);
+        let batches = chunk_install_deployment(events.clone(), tight);
+        let flat: Vec<E> = batches.iter().flatten().cloned().collect();
+        assert_eq!(flat, events, "over-limit unit must keep seed order");
+        for batch in &batches {
+            assert!(one(batch.clone()) <= tight);
+        }
+    }
+
+    /// #2284 round 8: deploy admission sizes the WHOLE deployment as one
+    /// install envelope, so it refuses a bundle whose records each fit but
+    /// together could only be installed (and published) piecemeal.
+    #[test]
+    fn oversized_install_record_measures_the_whole_deployment() {
+        let def = |id: &str| nanobpmn_engine_core::Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 2,
+            version: 1,
+            process: ProcessBuilder::new(format!("{id}{}", "x".repeat(4_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let both = vec![def("a"), def("b")];
+        let single = submission_bytes(&ReplicatedCommand::new(
+            Command::InstallDeployment {
+                events: vec![def("a")],
+            },
+            u64::MAX,
+        ));
+        let limit = single + 100;
+        assert!(oversized_install_record(&both[..1], limit, 0).is_none());
+        assert!(oversized_install_record(&both, limit, 0).is_some());
+    }
+
+    /// #2284 (round 6): an indivisible deployment record whose install
+    /// envelope exceeds the limit is detected exactly at the admission
+    /// boundary, so deploy can refuse it before partition 0 commits.
+    #[test]
+    fn oversized_install_record_matches_admission_at_the_boundary() {
+        let ev = nanobpmn_engine_core::Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 2,
+            version: 1,
+            process: ProcessBuilder::new(format!("p{}", "x".repeat(4_000)))
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let item = ReplicatedCommand::new(
+            Command::InstallDeployment {
+                events: vec![ev.clone()],
+            },
+            u64::MAX,
+        );
+        let need = submission_bytes(&item);
+        let admits = |limit: u64| {
+            let (tx, _rx) = tokio::sync::oneshot::channel();
+            let item = ReplicatedCommand::new(
+                Command::InstallDeployment {
+                    events: vec![ev.clone()],
+                },
+                u64::MAX,
+            );
+            admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
+        };
+        // Without headroom the check agrees with admission on both sides.
+        for limit in [need.saturating_sub(64), need - 1, need, need + 64] {
+            let flagged = oversized_install_record(std::slice::from_ref(&ev), limit, 0).is_some();
+            assert_eq!(flagged, !admits(limit), "limit {limit} (need {need})");
+        }
+        // Headroom only makes the check stricter.
+        assert!(oversized_install_record(std::slice::from_ref(&ev), need, 1).is_some());
+        // Non-deployment records are ignored.
+        let other = nanobpmn_engine_core::Event::ProcessInstanceCreated {
+            instance_key: 1,
+            process_id: "x".repeat(10_000),
+            variables: Default::default(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        assert!(oversized_install_record(&[other], 16, 0).is_none());
+    }
+
+    /// #2284: the entry format version is derived from the command. A legacy
+    /// entry stays byte-identical (no version field); an install entry carries
+    /// version 2; and a decoded entry whose version is unknown or disagrees
+    /// with its command fails closed instead of being applied.
+    #[test]
+    fn entry_version_is_derived_from_the_command_and_validated_on_decode() {
+        let legacy = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        assert_eq!(legacy.entry_version, ENTRY_VERSION_LEGACY);
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("entry_version"), "{legacy_json}");
+
+        let install = ReplicatedCommand::new(Command::InstallDeployment { events: Vec::new() }, 10);
+        assert_eq!(install.entry_version, ENTRY_VERSION_DEPLOYMENT_INSTALL);
+        let install_json = serde_json::to_string(&install).unwrap();
+        assert!(
+            install_json.contains(r#""entry_version":2"#),
+            "{install_json}"
+        );
+        let decoded: ReplicatedCommand = serde_json::from_str(&install_json).unwrap();
+        assert_eq!(decoded.entry_version, ENTRY_VERSION_DEPLOYMENT_INSTALL);
+        assert!(install.approx_bytes() > legacy.approx_bytes());
+
+        // An install without its version, a legacy command claiming the
+        // install version, and an unknown future version are all rejected.
+        let rejected = [
+            r#"{"command":{"InstallDeployment":{"events":[]}},"now":1}"#.to_string(),
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"entry_version":2}"#
+                .to_string(),
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"entry_version":3}"#
+                .to_string(),
+        ];
+        for line in rejected {
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&line).is_err(),
+                "must fail closed: {line}"
+            );
+        }
+    }
+
+    /// #2370: every entry this build proposes carries its command under the
+    /// call-tree key; an entry under `command` (every pre-#2370 leader's wire
+    /// shape) decodes as per-instance semantics and re-encodes byte-identically;
+    /// an entry with neither or both keys fails closed.
+    #[test]
+    fn budget_semantics_is_stamped_and_validated_on_decode() {
+        let current = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        assert_eq!(current.budget_semantics, BUDGET_SEMANTICS_CALL_TREE);
+        let json = serde_json::to_string(&current).unwrap();
+        assert!(json.starts_with(r#"{"call_tree_command":"#), "{json}");
+        assert!(!json.contains(r#""command":"#), "{json}");
+        let decoded: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded.budget_semantics, BUDGET_SEMANTICS_CALL_TREE);
+        assert!(current.approx_bytes() >= json.len() as u64);
+
+        let legacy_line = r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1}"#;
+        let legacy: ReplicatedCommand = serde_json::from_str(legacy_line).unwrap();
+        assert_eq!(legacy.budget_semantics, BUDGET_SEMANTICS_PER_INSTANCE);
+        assert_eq!(serde_json::to_string(&legacy).unwrap(), legacy_line);
+        let mut stamped = legacy.clone();
+        stamped.budget_semantics = BUDGET_SEMANTICS_CALL_TREE;
+        assert!(stamped.approx_bytes() > legacy.approx_bytes());
+        assert!(stamped.approx_bytes() >= serde_json::to_string(&stamped).unwrap().len() as u64);
+        assert_eq!(
+            budget_scope_for(legacy.budget_semantics),
+            Some(nanobpmn_engine_core::BudgetScope::Instance)
+        );
+        assert_eq!(
+            budget_scope_for(BUDGET_SEMANTICS_CURRENT),
+            Some(nanobpmn_engine_core::BudgetScope::CallTree)
+        );
+        for bad in [
+            r#"{"now":1}"#,
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"call_tree_command":{"ResolveIncident":{"incident_key":7}},"now":1}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(bad).is_err(),
+                "must fail closed: {bad}"
+            );
+        }
+        let mut unknown = legacy;
+        unknown.budget_semantics = BUDGET_SEMANTICS_CURRENT + 1;
+        assert!(
+            serde_json::to_string(&unknown).is_err(),
+            "never encodes a guessed shape"
+        );
+    }
+
+    /// The previous release's (v0.15.0) replicated-entry decoder, verbatim
+    /// from `git show v0.15.0:server/crates/nano-server-raft/src/raft.rs`
+    /// (#2370 cross-release test). It ignores unknown fields and requires
+    /// `command`, which is exactly what the call-tree stamp relies on.
+    mod previous_release {
+        use super::LegacyCommand;
+
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "verbatim previous-release wire shape")]
+        pub(super) struct ReplicatedCommandWire {
+            pub(super) command: LegacyCommand,
+            pub(super) now: u64,
+            #[serde(default)]
+            pub(super) operation_reference: Option<i64>,
+            #[serde(default)]
+            pub(super) terminal_deadlines:
+                std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
+            #[serde(default)]
+            pub(super) remote_buffered_delivery: bool,
+            #[serde(default)]
+            pub(super) event_gateway_runtime: bool,
+            #[serde(default)]
+            pub(super) message_correlation_ack_v2: bool,
+        }
+
+        #[derive(serde::Deserialize)]
+        pub(super) struct ReplicatedBatch {
+            pub(super) items: Vec<ReplicatedCommandWire>,
+        }
+    }
+
+    /// #2370 HEAD -> previous release: every entry a HEAD leader writes is
+    /// REJECTED by the previous release's decoder (fail closed), so an old
+    /// follower can never apply a call-tree entry with per-instance budgets.
+    /// Before the stamp moved into the command key this test was red: the old
+    /// decoder silently dropped an additive `budget_semantics` field.
+    #[test]
+    fn previous_release_decoder_rejects_every_head_entry() {
+        for command in [
+            Command::create_instance("chain-parent"),
+            Command::cancel_instance(42),
+            deploy_command(),
+        ] {
+            let batch = ReplicatedBatch::new(vec![ReplicatedCommand::new(command, 1)]);
+            let bytes = serde_json::to_vec(&batch).unwrap();
+            assert!(
+                serde_json::from_slice::<previous_release::ReplicatedBatch>(&bytes).is_err(),
+                "previous release must fail closed on {}",
+                String::from_utf8_lossy(&bytes)
+            );
+        }
+        // Previous release -> HEAD still works: a per-instance entry decodes on both.
+        let mut legacy = ReplicatedCommand::new(Command::cancel_instance(42), 1);
+        legacy.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
+        let bytes = serde_json::to_vec(&ReplicatedBatch::new(vec![legacy])).unwrap();
+        assert!(serde_json::from_slice::<previous_release::ReplicatedBatch>(&bytes).is_ok());
+        assert!(serde_json::from_slice::<ReplicatedBatch>(&bytes).is_ok());
+    }
+
     /// #1856 review: the batcher's size estimate counts the envelope deadline
     /// map, and each entry's estimate is an upper bound on its real
     /// serialized size, so a stamped batch cannot overshoot
@@ -5761,7 +6680,10 @@ mod tests {
     #[test]
     fn replicated_command_size_estimate_counts_terminal_deadlines() {
         let plain = ReplicatedCommand::new(Command::cancel_instance(42), 10);
-        assert_eq!(plain.approx_bytes(), plain.command.approx_bytes());
+        assert_eq!(
+            plain.approx_bytes(),
+            plain.command.approx_bytes() + CALL_TREE_COMMAND_KEY_EXTRA_BYTES
+        );
         let mut stamped = plain.clone();
         for k in 0..1_000u64 {
             stamped
@@ -5876,6 +6798,106 @@ mod tests {
             stamped.approx_bytes() - plain.approx_bytes() >= extra,
             "estimate undercounts the stamp ({extra} bytes)"
         );
+    }
+
+    /// #2244: a deployment's resource metadata is resolved in the SAME engine
+    /// turn as its apply and returned with the proposal's result. Concurrent
+    /// redeploys of one process id (which the batcher may coalesce into one
+    /// entry, and which a new leader after a failover may apply between a
+    /// deploy's apply and a later read-back) must each report THEIR OWN
+    /// `(key, version)` — never a sibling's. A post-apply read of state (the
+    /// pre-#2244 shape) reports only the latest version for all of them.
+    #[tokio::test]
+    async fn concurrent_redeploys_each_resolve_their_own_metadata() {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let part = Arc::new(
+            RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+                .await
+                .expect("bootstrap single-voter raft"),
+        );
+        // Distinct content per deploy so every one mints a new version.
+        let bundle = |i: usize| {
+            let proc = ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event(format!("e{i}"))
+                .connect("s", format!("e{i}"))
+                .build()
+                .expect("valid process");
+            Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle {
+                processes: vec![proc],
+                decisions: Vec::new(),
+                forms: Vec::new(),
+                resources: Vec::new(),
+            })
+        };
+        const N: usize = 8;
+        let mut tasks = Vec::with_capacity(N);
+        for i in 0..N {
+            let part = part.clone();
+            let command = bundle(i);
+            tasks.push(tokio::spawn(async move {
+                part.propose_result(command, 100).await
+            }));
+        }
+        let mut versions = BTreeSet::new();
+        for t in tasks {
+            let item = t.await.expect("join").expect("propose");
+            assert!(item.error.is_none(), "deploy rejected: {:?}", item.error);
+            let (own_key, own_version) = item
+                .events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ProcessDeployed {
+                        process_definition_key,
+                        version,
+                        ..
+                    } => Some((*process_definition_key, *version)),
+                    _ => None,
+                })
+                .expect("each distinct deploy mints a version");
+            let resolution = item.deployment.expect("deploy carries its resolution");
+            assert_eq!(
+                resolution.processes,
+                vec![("p".to_string(), own_key, own_version)],
+                "resolution must be the deploy's own, not a concurrent sibling's"
+            );
+            versions.insert(own_version);
+        }
+        assert_eq!(versions.len(), N, "every deploy minted a distinct version");
+        // The pre-#2244 post-apply read would have reported the latest version
+        // for every deploy — the mixing this guards against.
+        let latest = engine
+            .with(|j| j.state().processes.get("p").map(|d| d.version))
+            .await;
+        assert_eq!(latest, versions.last().copied());
+
+        // An idempotent redeploy emits no definition event yet still resolves
+        // to the existing (latest) metadata, atomically.
+        // Concurrent proposals need not apply in task-index order, so first
+        // establish a known latest bundle sequentially, then redeploy it.
+        let known = part.propose_result(bundle(N), 150).await.expect("propose");
+        let known_resolution = known.deployment.expect("resolution");
+        assert!(
+            known
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::ProcessDeployed { .. }))
+        );
+        let again = part.propose_result(bundle(N), 200).await.expect("propose");
+        assert!(
+            !again
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::ProcessDeployed { .. })),
+            "identical redeploy must be idempotent"
+        );
+        assert_eq!(again.deployment.expect("resolution"), known_resolution);
+        // A non-deployment command carries no resolution.
+        let other = part
+            .propose_result(Command::create_instance("p"), 300)
+            .await
+            .expect("propose");
+        assert!(other.deployment.is_none());
     }
 
     /// #1570: proposing `CancelInstance` through `RaftPartition::propose`
@@ -9068,6 +10090,247 @@ mod tests {
         };
         let mut sm = sm.clone();
         RaftStateMachine::apply(&mut sm, vec![entry]).await
+    }
+
+    /// `parent` calls `child`, which runs a chain of `len` pass-through
+    /// gateways: each instance fits a small budget the call tree exceeds.
+    fn budget_call_chain(len: usize) -> Vec<Command> {
+        let mut child = nanobpmn_engine_core::ProcessBuilder::new("chain-child").start_event("cs");
+        let mut prev = "cs".to_string();
+        for i in 0..len {
+            let id = format!("t{i}");
+            child = child.exclusive_gateway(&id).connect(&prev, &id);
+            prev = id;
+        }
+        let child = child.end_event("ce").connect(&prev, "ce").build().unwrap();
+        let parent = nanobpmn_engine_core::ProcessBuilder::new("chain-parent")
+            .start_event("ps")
+            .call_activity("call", "chain-child")
+            .end_event("pe")
+            .connect("ps", "call")
+            .connect("call", "pe")
+            .build()
+            .unwrap();
+        vec![
+            Command::DeployProcess(child),
+            Command::DeployProcess(parent),
+        ]
+    }
+
+    /// #2370 upgrade boundary, RF3 mixed membership (two HEAD members, one
+    /// previous-release member) replaying the same log of wire bytes: a
+    /// previous-release leader's per-instance entry, then a HEAD leader's
+    /// call-tree entry. Every member decodes each entry's bytes with its OWN
+    /// release's decoder. Where a member can apply an entry, it records events
+    /// and keys identical to every other member's; where it cannot (the
+    /// previous-release member on a call-tree entry), it fails closed and
+    /// applies nothing, never different events. The previous-release member's
+    /// apply is modelled by HEAD's apply path under the per-instance scope,
+    /// which is what the stamp selects; its decoder is the verbatim v0.15.0
+    /// wire shape. The two entries really differ in behaviour (per-instance
+    /// completes, call-tree parks), so the stamp alone decides the semantics.
+    #[tokio::test]
+    async fn budget_semantics_stamp_yields_identical_events_on_every_replica() {
+        const BUDGET: u32 = 12;
+        let mut legacy = ReplicatedCommand::new(Command::create_instance("chain-parent"), 3);
+        legacy.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
+        let mut deploys: Vec<ReplicatedCommand> = budget_call_chain(8)
+            .into_iter()
+            .map(|c| ReplicatedCommand::new(c, 1))
+            .collect();
+        for d in &mut deploys {
+            d.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
+        }
+        let log: Vec<Vec<u8>> = [
+            deploys,
+            vec![legacy],
+            vec![ReplicatedCommand::new(
+                Command::create_instance("chain-parent"),
+                4,
+            )],
+        ]
+        .into_iter()
+        .map(|items| serde_json::to_vec(&ReplicatedBatch::new(items)).unwrap())
+        .collect();
+
+        let mut replicas: Vec<Vec<Option<Vec<Vec<Event>>>>> = Vec::new();
+        for previous in [false, false, true] {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            engine
+                .with(|j| j.set_activation_budget_for_test(BUDGET))
+                .await;
+            let sm: Arc<PartitionStateMachine> =
+                Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
+            let mut out = Vec::new();
+            for (index, bytes) in log.iter().enumerate() {
+                if previous
+                    && serde_json::from_slice::<previous_release::ReplicatedBatch>(bytes).is_err()
+                {
+                    out.push(None);
+                    continue;
+                }
+                let batch: ReplicatedBatch = serde_json::from_slice(bytes).expect("HEAD decodes");
+                let applied = apply_entry(&sm, index as u64 + 1, batch.items)
+                    .await
+                    .expect("apply");
+                out.push(Some(
+                    applied
+                        .into_iter()
+                        .flat_map(|r| r.items.into_iter().map(|i| i.events))
+                        .collect(),
+                ));
+            }
+            replicas.push(out);
+        }
+        let (head, prev) = (&replicas[0], &replicas[2]);
+        assert_eq!(replicas[0], replicas[1], "HEAD members agree");
+        assert_eq!(
+            prev[..2],
+            head[..2],
+            "previous release agrees on its entries"
+        );
+        assert!(
+            prev[2].is_none(),
+            "previous release fails closed on the call-tree entry"
+        );
+        let incident = |events: &Option<Vec<Vec<Event>>>| {
+            events
+                .iter()
+                .flatten()
+                .flatten()
+                .any(|e| matches!(e, Event::IncidentRaised { .. }))
+        };
+        assert!(
+            !incident(&head[1]),
+            "the legacy entry applies per-instance budgets"
+        );
+        assert!(
+            incident(&head[2]),
+            "the stamped entry shares the call-tree budget"
+        );
+    }
+
+    /// #2370 cross-release replica test (previous release <-> HEAD, RF3,
+    /// mixed membership). The previous-release member's events are NOT
+    /// modelled by HEAD code: they are the checked-in output of the previous
+    /// release's own engine (`fixtures/budget_cross_release.json`, generated by
+    /// `scripts/budget-cross-release/gen.sh` from the last pre-#2370 build —
+    /// v0.15.0 predates the activation budget altogether). The same command
+    /// log is replayed through every member:
+    ///
+    /// - entries a previous-release leader proposed (per-instance stamp, the
+    ///   legacy `command` key): the two HEAD members apply them through the
+    ///   real Raft apply path and must produce events — and therefore keys —
+    ///   identical to the previous release's;
+    /// - an entry a HEAD leader proposed (call-tree stamp): both HEAD members
+    ///   agree, and the previous-release member's own decoder refuses it
+    ///   (upgrade boundary, fail closed), so it never applies different events.
+    #[tokio::test]
+    async fn budget_semantics_cross_release_events_and_keys_match_previous_release() {
+        const BUDGET: u32 = 12;
+        let fixture: serde_json::Value =
+            serde_json::from_str(include_str!("../fixtures/budget_cross_release.json"))
+                .expect("fixture");
+        let previous_entries = fixture["entries"].as_array().expect("entries");
+        assert_eq!(previous_entries.len(), 3);
+
+        // The log: the previous release's commands as its leader wrote them,
+        // then the same create under a HEAD leader's call-tree stamp.
+        let mut log: Vec<Vec<u8>> = Vec::new();
+        let mut previous_events: Vec<Option<serde_json::Value>> = Vec::new();
+        for entry in previous_entries {
+            let command: Command =
+                serde_json::from_value(entry["command"].clone()).expect("previous command");
+            let mut item = ReplicatedCommand::new(command, entry["now"].as_u64().expect("now"));
+            item.budget_semantics = BUDGET_SEMANTICS_PER_INSTANCE;
+            log.push(serde_json::to_vec(&ReplicatedBatch::new(vec![item])).unwrap());
+            previous_events.push(Some(entry["events"].clone()));
+        }
+        let head_command: Command =
+            serde_json::from_value(previous_entries[2]["command"].clone()).expect("create command");
+        log.push(
+            serde_json::to_vec(&ReplicatedBatch::new(vec![ReplicatedCommand::new(
+                head_command,
+                4,
+            )]))
+            .unwrap(),
+        );
+        // The previous-release member decodes with its own (verbatim) decoder.
+        for (index, bytes) in log.iter().enumerate() {
+            let decodes =
+                serde_json::from_slice::<previous_release::ReplicatedBatch>(bytes).is_ok();
+            assert_eq!(
+                decodes,
+                index < 3,
+                "previous-release decode of entry {index}"
+            );
+        }
+        previous_events.push(None);
+
+        let mut head_members: Vec<Vec<serde_json::Value>> = Vec::new();
+        for _ in 0..2 {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            engine
+                .with(|j| j.set_activation_budget_for_test(BUDGET))
+                .await;
+            let sm: Arc<PartitionStateMachine> =
+                Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
+            let mut out = Vec::new();
+            for (index, bytes) in log.iter().enumerate() {
+                let batch: ReplicatedBatch = serde_json::from_slice(bytes).expect("HEAD decodes");
+                let applied = apply_entry(&sm, index as u64 + 1, batch.items)
+                    .await
+                    .expect("apply");
+                let events: Vec<&Event> = applied
+                    .iter()
+                    .flat_map(|r| r.items.iter().flat_map(|i| i.events.iter()))
+                    .collect();
+                out.push(serde_json::to_value(events).unwrap());
+            }
+            head_members.push(out);
+        }
+        assert_eq!(head_members[0], head_members[1], "HEAD members agree");
+        for (index, previous) in previous_events.iter().enumerate() {
+            match previous {
+                Some(previous) => assert_eq!(
+                    &head_members[0][index], previous,
+                    "entry {index}: HEAD must produce the previous release's events and keys"
+                ),
+                None => {
+                    let incident = |events: &serde_json::Value| {
+                        events
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .any(|e| e.get("IncidentRaised").is_some())
+                    };
+                    assert!(
+                        !incident(&head_members[0][2]) && incident(&head_members[0][index]),
+                        "the stamp alone selects the semantics: the legacy create completes, \
+                         the call-tree create parks"
+                    );
+                }
+            }
+        }
+    }
+
+    /// #2370: an entry carrying a budget stamp this build does not know (one
+    /// built in memory, bypassing the decode check) fails closed at apply and
+    /// journals nothing, instead of running under guessed semantics.
+    #[tokio::test]
+    async fn unknown_budget_semantics_fails_the_entry_closed() {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let sm: Arc<PartitionStateMachine> =
+            Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
+        let mut item = ReplicatedCommand::new(deploy_command(), 1);
+        item.budget_semantics = BUDGET_SEMANTICS_CURRENT + 1;
+        assert!(apply_entry(&sm, 1, vec![item]).await.is_err());
+        assert!(
+            engine
+                .with(|j| j.engine().state().processes.is_empty())
+                .await,
+            "the failed entry journals nothing"
+        );
     }
 
     /// Boots a single-partition state machine over a fresh engine backed by a

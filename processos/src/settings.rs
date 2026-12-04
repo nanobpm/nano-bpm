@@ -173,6 +173,13 @@ fn non_empty(s: String) -> Option<String> {
     (!t.is_empty()).then(|| t.to_string())
 }
 
+/// Whether applying `patch` to a field currently holding `current` would change it,
+/// using the same normalisation the patch is applied with ([`non_empty`]). Lets a
+/// guard on a protected field ignore a client resending the unchanged value (#2300).
+pub fn patch_changes(current: Option<&str>, patch: Option<&String>) -> bool {
+    patch.is_some_and(|v| non_empty(v.clone()).as_deref() != current)
+}
+
 /// The persisted settings: the profile list, the active profile id, and the (global)
 /// Python interpreter for the analysis escape hatch.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -570,7 +577,11 @@ impl SettingsStore {
     /// Open the store, loading + migrating the persisted file if present, else seeding a
     /// default local profile. A malformed file degrades to the seeded default.
     pub fn open() -> Self {
-        let path = settings_path();
+        Self::open_at(settings_path())
+    }
+
+    /// Open the store backed by an explicit file (tests and [`open`](Self::open)).
+    pub fn open_at(path: PathBuf) -> Self {
         let settings = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| migrate(&s))

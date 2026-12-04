@@ -309,6 +309,12 @@ export async function manifestWorkers(
 /// Accepts `file:./app.db`, `file:app.db`, `file:/abs/app.db`, a bare relative
 /// or absolute path, or `:memory:`. Relative paths resolve against the project
 /// root so `file:./app.db` is the same file wherever the consumer's cwd is.
+///
+/// Every form the previous release accepted still opens unchanged (issue
+/// #2299 review): the datasource URL is authored by the same principal that
+/// authors the project's executable code, so confining it adds no boundary,
+/// while refusing a working absolute or `..` path would strand existing
+/// databases. The connection-level lockdown below is what #2299 adds.
 export function sqlitePath(url: string, root: string): string {
   let p = url.startsWith("file:") ? url.slice("file:".length) : url;
   if (p === "" || p === ":memory:") return ":memory:";
@@ -319,7 +325,122 @@ export function sqlitePath(url: string, root: string): string {
 
 // --- SQLite driver (core) --------------------------------------------------
 
+import * as nodeSqlite from "node:sqlite";
 import { DatabaseSync } from "node:sqlite";
+
+/// Statements a datasource connection may never run (issue #2299): reaching
+/// another database file (`ATTACH`, which also backs `VACUUM INTO`) and
+/// `DETACH`. Used as a lexical guard only on Node builds whose `node:sqlite`
+/// lacks `setAuthorizer` (< 24.10).
+///
+/// Matched by *position*, not by word: `ATTACH`, `DETACH` and `VACUUM … INTO`
+/// only as the leading keyword of a statement (start of text or after `;`,
+/// optionally behind `EXPLAIN [QUERY PLAN]`). So columns and tables named
+/// `attach`, `detach` or `vacuum` stay usable, exactly as they are under the
+/// authorizer.
+///
+/// Native code loading (`load_extension(...)`) is deliberately *not* matched
+/// here: the connection is opened with `allowExtension: false`, which makes
+/// SQLite itself refuse every `load_extension` call on every Node version,
+/// whatever its spelling. A lexical arm would only add false positives
+/// (a table named `load_extension` is valid SQL).
+const STMT_START = String.raw`(?:^|;)\s*(?:explain\s+(?:query\s+plan\s+)?)?`;
+const FORBIDDEN_SQL = new RegExp(
+  String.raw`${STMT_START}(?:attach|detach)\b|${STMT_START}vacuum\b[^;]*\binto\b`,
+  "i",
+);
+
+/// Whether the lexical fallback guard refuses `sql` (exported for tests).
+export function sqlIsForbidden(sql: string): boolean {
+  return FORBIDDEN_SQL.test(sqlCodeOnly(sql));
+}
+
+/// The executable part of `sql`: string literals, quoted identifiers and
+/// comments blanked out (replaced by a space), so the lexical fallback guard
+/// matches only keywords SQLite would execute — `SELECT 'attach'` or
+/// `/* detach */` stay usable. An unterminated quote or comment swallows the
+/// rest, which SQLite rejects anyway.
+export function sqlCodeOnly(sql: string): string {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const c = sql[i];
+    if (c === "-" && sql[i + 1] === "-") {
+      const nl = sql.indexOf("\n", i);
+      i = nl < 0 ? sql.length : nl;
+      out += " ";
+    } else if (c === "/" && sql[i + 1] === "*") {
+      const end = sql.indexOf("*/", i + 2);
+      i = end < 0 ? sql.length : end + 2;
+      out += " ";
+    } else if (c === "'" || c === '"' || c === "`" || c === "[") {
+      const close = c === "[" ? "]" : c;
+      let j = i + 1;
+      for (;;) {
+        const k = sql.indexOf(close, j);
+        if (k < 0) {
+          j = sql.length;
+          break;
+        }
+        // A doubled quote is an escaped quote inside the token.
+        if (close !== "]" && sql[k + 1] === close) {
+          j = k + 2;
+          continue;
+        }
+        j = k + 1;
+        break;
+      }
+      i = j;
+      out += " ";
+    } else {
+      out += c;
+      i++;
+    }
+  }
+  return out;
+}
+
+/// Deny the [`FORBIDDEN_SQL`] capabilities on `db`: through SQLite's
+/// authorizer where available (it sees every statement, whatever the
+/// spelling), else by refusing statement text that names them.
+function lockDown(db: DatabaseSync): (sql: string) => void {
+  const withAuth = db as DatabaseSync & {
+    setAuthorizer?: (
+      cb: (action: number, a: string | null, b: string | null) => number,
+    ) => void;
+  };
+  // A namespace read, not a named import: `constants` is absent on the oldest
+  // supported Node, where a missing named export would fail module load.
+  const SQLITE = (nodeSqlite as { constants?: Record<string, number> }).constants;
+  if (typeof withAuth.setAuthorizer === "function" && SQLITE) {
+    withAuth.setAuthorizer((action, a, b) => {
+      // Plain `VACUUM` is authorized as an ATTACH of an empty-string
+      // filename (a private temp database); only that exact value is
+      // exempt. A null filename means a parameterized or computed ATTACH
+      // (`ATTACH ? AS x`), whose target is unknown here, so it is denied
+      // along with every named file (issue #2299).
+      if (action === SQLITE.SQLITE_ATTACH && a !== "") {
+        return SQLITE.SQLITE_DENY;
+      }
+      if (action === SQLITE.SQLITE_DETACH) {
+        return SQLITE.SQLITE_DENY;
+      }
+      if (
+        action === SQLITE.SQLITE_FUNCTION &&
+        (a ?? b ?? "").toLowerCase() === "load_extension"
+      ) {
+        return SQLITE.SQLITE_DENY;
+      }
+      return SQLITE.SQLITE_OK;
+    });
+    return () => {};
+  }
+  return (sql: string) => {
+    if (sqlIsForbidden(sql)) {
+      throw new Error("not authorized: ATTACH, DETACH, VACUUM INTO and load_extension are disabled");
+    }
+  };
+}
 
 /** How long a connection waits for a contended SQLite lock before failing (#1287). */
 export const SQLITE_BUSY_TIMEOUT_MS = 5000;
@@ -452,8 +573,13 @@ class SqliteDataSource implements DataSource {
   #db: DatabaseSync;
   #onClose?: () => void;
 
+  #guard: (sql: string) => void;
+
   constructor(path: string, onClose?: () => void) {
-    this.#db = new DatabaseSync(path);
+    // Extension loading stays off (the node:sqlite default, pinned here), and
+    // ATTACH/DETACH/VACUUM INTO are denied (issue #2299).
+    this.#db = new DatabaseSync(path, { allowExtension: false } as never);
+    this.#guard = lockDown(this.#db);
     // Every data op runs in its own process with its own connection, so a
     // project DB routinely has concurrent writers (a webhook enqueue racing an
     // inbox poll). node:sqlite's default busy timeout is 0, which fails the
@@ -467,11 +593,13 @@ class SqliteDataSource implements DataSource {
   }
 
   query(sql: string, params: unknown[] = []): Promise<Row[]> {
+    this.#guard(sql);
     const rows = this.#db.prepare(sql).all(...(params as never[]));
     return Promise.resolve(rows as Row[]);
   }
 
   exec(sql: string, params: unknown[] = []): Promise<ExecResult> {
+    this.#guard(sql);
     const r = this.#db.prepare(sql).run(...(params as never[]));
     return Promise.resolve({
       changed: Number(r.changes),

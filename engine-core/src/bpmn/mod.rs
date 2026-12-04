@@ -287,7 +287,51 @@ fn is_ignorable_tag(tag: &str) -> bool {
 /// assert_eq!(defs[0].start_event, "s");
 /// ```
 pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
-    parse_with_captures(xml)?
+    let parsed = parse_with_captures(xml)?;
+    if let (Some((_, def)), Some(element_id)) = (parsed.first(), over_deep_expression(xml)) {
+        return Err(ParseError::InvalidProcess {
+            process_id: def.id.clone(),
+            reason: format!(
+                "element '{element_id}' has a FEEL expression nested deeper than the \
+                 maximum depth of {}",
+                crate::feel::MAX_NESTING_DEPTH
+            ),
+        });
+    }
+    // A literal repeating zero-period `timeCycle` would re-fire in a tight
+    // loop (#2301): refuse it at deploy, naming the element.
+    for (_, def) in &parsed {
+        for (element_id, element) in &def.elements {
+            // Every place a timer definition lives: the element's own timer
+            // and an event sub-process's timer trigger (#2301).
+            let esp_timer = match &element.kind {
+                crate::model::ElementKind::EventSubProcess {
+                    trigger: crate::model::EventSubProcessTrigger::Timer(t),
+                    ..
+                } => Some(t),
+                _ => None,
+            };
+            for timer in element.timer.iter().chain(esp_timer) {
+                let crate::model::TimerDef {
+                    kind: crate::model::TimerDefKind::Cycle,
+                    expr,
+                } = timer
+                else {
+                    continue;
+                };
+                if crate::engine::timer_cycle::TimerCycle::is_repeating_zero_period_literal(expr) {
+                    return Err(ParseError::InvalidProcess {
+                        process_id: def.id.clone(),
+                        reason: format!(
+                            "element '{element_id}' has the timeCycle '{expr}', a repeating \
+                             zero-length interval; use a positive period"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    parsed
         .into_iter()
         .map(|(capture, def)| {
             // Run the post-parse validators (deploy-validation parity, #850).
@@ -298,6 +342,47 @@ pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
             Ok(def)
         })
         .collect()
+}
+
+/// The id of the innermost element carrying a FEEL expression (an attribute
+/// value or element text with a leading `=`) that nests deeper than the FEEL
+/// parser's maximum depth, if any (#2301). Such an expression could never
+/// evaluate, so deploy rejects it instead of parking every instance on an
+/// incident.
+fn over_deep_expression(xml: &str) -> Option<String> {
+    let tokens = crate::xml::tokenize(xml).ok()?;
+    let mut owners: Vec<Option<String>> = Vec::new();
+    let is_over_deep = |v: &str| {
+        let v = crate::xml::unescape(v);
+        v.trim_start().starts_with('=') && crate::feel::exceeds_max_nesting_depth(&v)
+    };
+    let owner = |owners: &[Option<String>]| owners.iter().rev().flatten().next().cloned();
+    for token in tokens {
+        match token {
+            crate::xml::Token::Start {
+                attrs,
+                self_closing,
+                ..
+            } => {
+                let id = crate::xml::attr(&attrs, "id").map(str::to_string);
+                if attrs.iter().any(|(_, v)| is_over_deep(v)) {
+                    return Some(id.or_else(|| owner(&owners)).unwrap_or_default());
+                }
+                if !self_closing {
+                    owners.push(id);
+                }
+            }
+            crate::xml::Token::End { .. } => {
+                owners.pop();
+            }
+            crate::xml::Token::Text(text) => {
+                if is_over_deep(&text) {
+                    return Some(owner(&owners).unwrap_or_default());
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Returns a FEEL [`crate::model::TimerDef`] of `kind` when `trimmed` is a FEEL

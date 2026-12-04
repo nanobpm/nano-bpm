@@ -75,6 +75,35 @@ pub(crate) enum Schedule {
 impl TimerCycle {
     /// Parses a `timeCycle` string (see the module docs for the forms).
     pub(crate) fn parse(raw: &str) -> Option<TimerCycle> {
+        Self::parse_any_period(raw).filter(|c| !c.is_repeating_zero_period())
+    }
+
+    /// A zero-length interval that fires more than once (#2301): every re-arm
+    /// lands at `now`, so it would fire in a tight loop. Zeebe accepts it and
+    /// spins; nano rejects it at parse (a literal fails deploy, a FEEL result
+    /// raises the timer's incident). `R0`/`R1` fire once and stay valid.
+    fn is_repeating_zero_period(&self) -> bool {
+        let zero = matches!(
+            self.schedule,
+            Schedule::Interval {
+                period: Period {
+                    months: 0,
+                    millis: 0
+                },
+                ..
+            }
+        );
+        zero && !matches!(self.repetitions, Some(0 | 1))
+    }
+
+    /// Whether `raw` is a well-formed cycle that [`Self::parse`] refuses only
+    /// because it is a repeating zero period (#2301) — the deploy-time check
+    /// for a literal `timeCycle`.
+    pub(crate) fn is_repeating_zero_period_literal(raw: &str) -> bool {
+        Self::parse_any_period(raw).is_some_and(|c| c.is_repeating_zero_period())
+    }
+
+    fn parse_any_period(raw: &str) -> Option<TimerCycle> {
         // Zeebe does not trim the cycle string: surrounding whitespace fails
         // `RepeatingInterval.parse` / the cron parser.
         let s = raw;
@@ -1147,6 +1176,28 @@ mod tests {
         }
         for bad in [" PT1H", "R/PT1H\n", " @hourly", "0 0 * * * ", " "] {
             assert_eq!(TimerCycle::parse(bad), None, "{bad:?} must be rejected");
+        }
+    }
+
+    /// #2301: a zero-length period that repeats would re-fire at `now` on
+    /// every re-arm — a tight timer loop. It is rejected (deploy rejection
+    /// for a literal, an incident for a FEEL result); a single fire (`R0`/`R1`)
+    /// is harmless and stays valid.
+    #[test]
+    fn repeating_zero_period_cycles_are_rejected() {
+        for raw in [
+            "R/PT0S",
+            "R-1/PT0S",
+            "R2/PT0S",
+            "R5/P0D",
+            "R/P0Y0M",
+            "PT0S",
+            "R/2026-01-01T00:00:00Z/PT0S",
+        ] {
+            assert_eq!(TimerCycle::parse(raw), None, "{raw}");
+        }
+        for raw in ["R0/PT0S", "R1/PT0S", "R/PT0.001S"] {
+            assert!(TimerCycle::parse(raw).is_some(), "{raw}");
         }
     }
 

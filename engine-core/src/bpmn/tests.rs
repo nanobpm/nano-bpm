@@ -3937,6 +3937,61 @@ fn should_parse_a_non_interrupting_cycle_timer_boundary_event() {
     );
 }
 
+/// #2301: a repeating zero-period cycle would re-fire in a tight loop, so a
+/// literal one fails deploy instead of running.
+#[test]
+fn should_reject_a_repeating_zero_period_cycle_at_deploy() {
+    let xml = r#"
+          <bpmn:definitions
+              xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+            <bpmn:process id="p">
+              <bpmn:startEvent id="s" />
+              <bpmn:serviceTask id="charge" />
+              <bpmn:endEvent id="done" />
+              <bpmn:boundaryEvent id="tick" attachedToRef="charge" cancelActivity="false">
+                <bpmn:timerEventDefinition>
+                  <bpmn:timeCycle>R/PT0S</bpmn:timeCycle>
+                </bpmn:timerEventDefinition>
+              </bpmn:boundaryEvent>
+              <bpmn:endEvent id="ticked" />
+              <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="charge" />
+              <bpmn:sequenceFlow id="f1" sourceRef="charge" targetRef="done" />
+              <bpmn:sequenceFlow id="f2" sourceRef="tick" targetRef="ticked" />
+            </bpmn:process>
+          </bpmn:definitions>"#;
+    assert!(parse_bpmn(xml).is_err());
+}
+
+/// #2301 review: the same rule covers an event sub-process timer trigger,
+/// whose definition lives on the trigger, not on `element.timer`.
+#[test]
+fn should_reject_a_repeating_zero_period_event_subprocess_cycle_at_deploy() {
+    let xml = r#"
+          <bpmn:definitions
+              xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+            <bpmn:process id="p">
+              <bpmn:startEvent id="s" />
+              <bpmn:serviceTask id="work" />
+              <bpmn:endEvent id="done" />
+              <bpmn:sequenceFlow id="f0" sourceRef="s" targetRef="work" />
+              <bpmn:sequenceFlow id="f1" sourceRef="work" targetRef="done" />
+              <bpmn:subProcess id="esp" triggeredByEvent="true">
+                <bpmn:startEvent id="esp_start" isInterrupting="false">
+                  <bpmn:timerEventDefinition>
+                    <bpmn:timeCycle>R/PT0S</bpmn:timeCycle>
+                  </bpmn:timerEventDefinition>
+                </bpmn:startEvent>
+                <bpmn:endEvent id="esp_end" />
+                <bpmn:sequenceFlow id="ef" sourceRef="esp_start" targetRef="esp_end" />
+              </bpmn:subProcess>
+            </bpmn:process>
+          </bpmn:definitions>"#;
+    let err = parse_bpmn(xml).unwrap_err();
+    assert!(format!("{err:?}").contains("zero-length"), "{err:?}");
+    // A positive cycle on the same shape still deploys.
+    assert!(parse_bpmn(&xml.replace("R/PT0S", "R/PT1S")).is_ok());
+}
+
 #[test]
 fn should_reject_a_message_event_referencing_an_unknown_message() {
     // given
@@ -6904,4 +6959,42 @@ fn should_reject_a_dangling_error_ref_on_a_start_event_outside_an_event_subproce
             "expected a dangling-errorRef rejection, got {err:?}"
         );
     }
+}
+
+/// #2301: an expression nested past the FEEL parser's depth limit can never
+/// evaluate, so deploy rejects it, naming the element — in an attribute
+/// (`zeebe:taskDefinition type`) or in element text (a flow condition).
+#[test]
+fn rejects_over_deep_feel_expression_at_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let in_attr = ORDER_BPMN.replace("type=\"payment\"", &format!("type=\"{deep}\""));
+    match parse_bpmn(&in_attr) {
+        Err(ParseError::InvalidProcess { process_id, reason }) => {
+            assert_eq!(process_id, "order");
+            assert!(
+                reason.contains("'charge'") && reason.contains("depth"),
+                "{reason}"
+            );
+        }
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+    let in_text = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done"><bpmn:conditionExpression>{deep}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+        ),
+    );
+    match parse_bpmn(&in_text) {
+        Err(ParseError::InvalidProcess { reason, .. }) => {
+            assert!(reason.contains("'f2'"), "{reason}")
+        }
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+    // At the limit it still deploys.
+    let ok = format!("={}1{}", "(".repeat(100), ")".repeat(100));
+    assert!(parse_bpmn(&ORDER_BPMN.replace("type=\"payment\"", &format!("type=\"{ok}\""))).is_ok());
 }

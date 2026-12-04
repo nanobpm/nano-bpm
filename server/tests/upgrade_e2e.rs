@@ -83,7 +83,7 @@ impl Bin {
                 std::env::var("NANO_UPGRADE_OLD_BIN")
                     .expect("NANO_UPGRADE_OLD_BIN must name the previous release's server binary"),
             ),
-            Bin::New => PathBuf::from(common::SERVER_BIN),
+            Bin::New => common::server_bin(),
         }
     }
 }
@@ -172,6 +172,8 @@ impl Cluster {
         };
         cmd.env("NANOBPMN_DATA_DIR", &m.data)
             .env("NANOBPMN_NODES", &self.nodes)
+            // #2302: a multi-node topology refuses to start without a secret.
+            .env("NANOBPMN_CLUSTER_SECRET", "e2e-cluster-secret")
             .env("NANOBPMN_NODE_ID", id.to_string())
             .env("NANOBPMN_RF", NODES.to_string())
             .env("NANOBPMN_PARTITIONS", PARTITIONS.to_string())
@@ -1335,4 +1337,217 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
     keys.extend(create_instances(&c, 0, 2));
     c.kill(2);
     c.assert_no_divergence("after the rollback attempts");
+}
+
+/// A one-step BPMN process (with DI) whose instances complete on creation.
+fn straight_through_bpmn(id: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="defs-{id}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:endEvent id="end"><bpmn:incoming>f1</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{id}">
+    <bpmndi:BPMNPlane id="pl-{id}" bpmnElement="{id}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="200" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="200" y="118" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+/// Deploys one named resource through `via` as multipart, retrying transient
+/// errors (a leader election after a member swap) until it is accepted.
+fn deploy_resource(c: &Cluster, via: usize, filename: &str, content: &str) {
+    let boundary = "----nanoUpgradeBoundary";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"resources\"; \
+         filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n{content}\r\n\
+         --{boundary}--\r\n"
+    );
+    wait_for(
+        &format!("deployment of {filename} through node {via}"),
+        Duration::from_secs(90),
+        || {
+            let Ok(mut s) = TcpStream::connect(("127.0.0.1", c.port(via))) else {
+                return false;
+            };
+            let _ = s.set_read_timeout(Some(Duration::from_secs(30)));
+            let req = format!(
+                "POST /v2/deployments HTTP/1.1\r\nHost: localhost\r\n\
+                 Content-Type: multipart/form-data; boundary={boundary}\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            if s.write_all(req.as_bytes()).is_err() {
+                return false;
+            }
+            let mut raw = Vec::new();
+            let _ = s.read_to_end(&mut raw);
+            String::from_utf8_lossy(&raw).split_whitespace().nth(1) == Some("200")
+        },
+        c,
+    );
+}
+
+/// Creates instances of `process` through `via` until the created keys cover
+/// every partition (each create may land on any partition), so a definition
+/// missing from ANY partition's engine fails the call instead of hiding behind
+/// another partition. Returns the keys.
+fn create_on_every_partition(c: &Cluster, via: usize, process: &str) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut covered = vec![false; PARTITIONS as usize];
+    let body = format!(r#"{{"processDefinitionId":"{process}"}}"#);
+    let mut attempts = 0;
+    while !covered.iter().all(|c| *c) {
+        attempts += 1;
+        assert!(
+            attempts <= 20 * PARTITIONS as usize,
+            "creates of {process} through node {via} never covered every partition \
+             ({covered:?})\n{}",
+            tail(&c.all_logs())
+        );
+        let mut key = None;
+        wait_for(
+            &format!("a committed create of {process} through node {via}"),
+            Duration::from_secs(90),
+            || match request(c.port(via), "POST", "/v2/process-instances", Some(&body)) {
+                Some((200, resp)) => {
+                    let v: serde_json::Value = serde_json::from_str(&resp).unwrap();
+                    key = v["processInstanceKey"].as_str().map(str::to_string);
+                    key.is_some()
+                }
+                _ => false,
+            },
+            c,
+        );
+        let key = key.unwrap();
+        let p = nanobpmn_engine_core::partition_of(key.parse::<u64>().unwrap());
+        covered[p as usize] = true;
+        keys.push(key);
+    }
+    keys
+}
+
+/// #2284: deployments delivered through every partition's own Raft log stay
+/// correct across a REAL previous-release → HEAD upgrade of an RF3 cluster.
+/// HEAD crosses the 0.16.0 `deployment-raft-log (#2229)` determinism boundary,
+/// so the ledger mandates a quiesced all-members upgrade (the join gate refuses
+/// a mixed cluster across it); this drives exactly that, then a rolling
+/// restart on HEAD over the retained logs. It covers every finding of the
+/// PR's review round 5:
+///
+/// - the snapshot cutover of legacy NONZERO partitions: each owner compacts
+///   its pre-upgrade log to a snapshot and every other replica resyncs from it,
+///   so pre-upgrade instances stay visible and the legacy definition keeps
+///   resolving on every partition, with no replica divergence;
+/// - the versioned partition-install frame, leader discovery through the
+///   replica set, the partition-0 barrier and the batched reconciler: a
+///   deployment made after the upgrade — and one made while a member is down
+///   (deferred, then reconciled) — reaches every partition, through every
+///   member;
+/// - the deduplicated resource listing (one row per resource, not one per
+///   owned partition).
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn partition_log_deployments_survive_a_real_quiesced_upgrade() {
+    let mut c = Cluster::new("deploy-log");
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    // Pre-upgrade: a legacy deployment, used on every partition.
+    deploy_resource(&c, 0, "legacy.bpmn", &straight_through_bpmn("legacy_proc"));
+    for id in 0..NODES {
+        create_on_every_partition(&c, id, "legacy_proc");
+    }
+    let mut keys = create_instances(&c, 0, 6);
+    assert_visible_everywhere(&mut c, &keys);
+
+    // Quiesced all-members upgrade over the retained legacy logs.
+    for id in 0..NODES {
+        c.kill(id);
+    }
+    for id in 0..NODES {
+        c.start(id, Bin::New);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    assert_visible_everywhere(&mut c, &keys);
+    for id in 0..NODES {
+        create_on_every_partition(&c, id, "legacy_proc");
+    }
+    c.assert_no_divergence("after the upgrade");
+
+    // A deployment after the upgrade, and one made while a member is down.
+    let mut deployed = vec!["after_upgrade".to_string()];
+    deploy_resource(
+        &c,
+        1,
+        "after_upgrade.bpmn",
+        &straight_through_bpmn("after_upgrade"),
+    );
+    kill_and_await_reelection(&mut c, 2);
+    deploy_resource(
+        &c,
+        0,
+        "while_down.bpmn",
+        &straight_through_bpmn("while_down"),
+    );
+    deployed.push("while_down".to_string());
+    c.start(2, Bin::New);
+    wait_ready(&c, 2);
+    wait_all_partitions_led(&c);
+    for process in &deployed {
+        for id in 0..NODES {
+            create_on_every_partition(&c, id, process);
+        }
+    }
+
+    // One resource row per resource, through every member.
+    deploy_resource(&c, 0, "notes.txt", "hello");
+    for id in 0..NODES {
+        wait_for(
+            &format!("one notes.txt row through node {id}"),
+            Duration::from_secs(60),
+            || {
+                let found = request(
+                    c.port(id),
+                    "POST",
+                    "/v2/resources/search",
+                    Some(r#"{"filter":{"resourceId":"notes.txt"}}"#),
+                );
+                matches!(&found, Some((200, body))
+                    if serde_json::from_str::<serde_json::Value>(body)
+                        .is_ok_and(|v| v["page"]["totalItems"] == 1
+                            && v["items"].as_array().is_some_and(|a| a.len() == 1)))
+            },
+            &c,
+        );
+    }
+
+    // Rolling restart on HEAD over the retained logs (pre-upgrade entries
+    // included): every definition still resolves on every partition.
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_all_partitions_led(&c);
+        create_on_every_partition(&c, id, "legacy_proc");
+        for process in &deployed {
+            create_on_every_partition(&c, id, process);
+        }
+        keys.extend(create_instances(&c, id, 2));
+        assert_visible_everywhere(&mut c, &keys);
+        c.assert_no_divergence(&format!("after restarting node {id} on HEAD"));
+    }
 }

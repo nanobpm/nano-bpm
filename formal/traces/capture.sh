@@ -41,13 +41,15 @@ if [ ! -d "$src/.git" ]; then
   git -C "$src" fetch -q --depth 1 origin "$sha"
   git -C "$src" checkout -q FETCH_HEAD
 fi
+# `-e`: a failed cold Maven run (e.g. an unresolvable core extension, #2286)
+# must print its full cause chain, not just "Failed to read artifact descriptor".
 if [ ! -f "$src/.nano-traces-built" ]; then
-  (cd "$src" && ./mvnw -q -B install -Dquickly -T1C -pl zeebe/engine -am)
+  (cd "$src" && ./mvnw -q -e -B install -Dquickly -T1C -pl zeebe/engine -am)
   touch "$src/.nano-traces-built"
 fi
 cp_file="$src/.nano-traces-classpath"
 if [ ! -f "$cp_file" ]; then
-  (cd "$src" && ./mvnw -q -B -o dependency:build-classpath -Dquickly -pl zeebe/engine \
+  (cd "$src" && ./mvnw -q -e -B -o dependency:build-classpath -Dquickly -pl zeebe/engine \
     -Dmdep.includeScope=test -Dmdep.outputFile="$cp_file")
 fi
 cp="$src/zeebe/engine/target/classes:$src/zeebe/engine/target/test-classes:$(cat "$cp_file")"

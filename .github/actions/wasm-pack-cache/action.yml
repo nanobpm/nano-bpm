@@ -7,6 +7,15 @@ description: >-
   keyed on the wasm-pack version (which fixes the binaryen version) plus
   engine-wasm/Cargo.lock (which fixes the wasm-bindgen version). Every job that
   runs `make console-wasm` must use this action (scripts/release-download-cache.test.mjs).
+inputs:
+  cache-scope:
+    description: >-
+      Cache policy (#2286). 'ci' (default) restores and saves the shared CI
+      caches. Any other value (release and publish workflows pass 'release')
+      disables every cache restore, so the job starts cold: actions/cache
+      extracts with `tar -P`, so a poisoned entry could overwrite files outside
+      its path (including any verifier), and no post-restore check is safe.
+    default: 'ci'
 runs:
   using: composite
   steps:
@@ -26,13 +35,17 @@ runs:
         else
           echo "binaryen=cached" >> "$GITHUB_OUTPUT"
         fi
+    # Release scope (#2286) restores no cache at all: wasm-pack is installed
+    # fresh and downloads its tools from upstream.
     - name: Cache the wasm-pack binary
-      uses: actions/cache@v4
+      if: inputs.cache-scope == 'ci'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.cargo/bin/wasm-pack
         key: wasm-pack-${{ runner.os }}-${{ steps.wasmpack.outputs.version }}
     - name: Cache wasm-pack's downloaded tools (wasm-bindgen, binaryen/wasm-opt)
-      uses: actions/cache@v4
+      if: inputs.cache-scope == 'ci'
+      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
       with:
         path: ~/.cache/nanobpm-wasm-pack
         key: wasm-pack-tools-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.wasmpack.outputs.binaryen }}-${{ steps.wasmpack.outputs.version }}-${{ hashFiles('engine-wasm/Cargo.lock') }}

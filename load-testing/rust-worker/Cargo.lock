@@ -1043,6 +1043,7 @@ name = "rust-worker"
 version = "0.1.0"
 dependencies = [
  "camunda-orchestration-sdk",
+ "reqwest",
  "serde_json",
  "tokio",
 ]

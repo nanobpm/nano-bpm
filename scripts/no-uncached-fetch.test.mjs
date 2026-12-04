@@ -183,7 +183,10 @@ test('cargo tools are installed only through the cached cargo-tool action, pinne
 });
 
 test('Maven jobs cache ~/.m2 and retry transfers', () => {
-  for (const p of ciFiles().filter((f) => f.startsWith(join('.github', 'workflows')))) {
+  // Release/publish workflows start cold by design: they must not restore a
+  // cache main-branch CI can write (#2286, guarded by workflow-hardening.test.mjs).
+  const release = (f) => /^(release|publish)-/.test(f.split(/[\\/]/).pop());
+  for (const p of ciFiles().filter((f) => f.startsWith(join('.github', 'workflows')) && !release(f))) {
     assert.deepEqual(uncachedMavenJobs(readFileSync(join(root, p), 'utf8')), [], `${p}: every Maven job needs setup-java cache: maven`);
   }
   const cfg = readFileSync(join(root, 'clients', 'nano-bernd-jvm', '.mvn', 'maven.config'), 'utf8');
