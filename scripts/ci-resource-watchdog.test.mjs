@@ -247,8 +247,15 @@ test('reports 128+signo when the command dies by signal', { skip: !linux }, () =
 
 test('the server Test step runs nextest under the watchdog', () => {
   const ci = readFileSync(join(here, '..', '.github', 'workflows', 'ci.yml'), 'utf8');
-  const job = ci.slice(ci.indexOf("name: server (clippy + test)"));
-  const step = job.slice(job.indexOf('- name: Test'), job.indexOf('\n  console:'));
+  // Bound the search to the `server-test` job: from its key to the next top-level job key.
+  const start = ci.indexOf('\n  server-test:\n');
+  assert.notEqual(start, -1, 'ci.yml must define a server-test job');
+  const rest = ci.slice(start + 1);
+  const next = rest.slice(1).search(/\n  [A-Za-z0-9_-]+:\n/);
+  const job = next === -1 ? rest : rest.slice(0, next + 1);
+  const at = job.indexOf('- name: Test');
+  assert.notEqual(at, -1, 'server-test job must have a Test step');
+  const step = job.slice(at);
   assert.match(step, /node \.\.\/scripts\/ci-resource-watchdog\.mjs[^\n]*-- cargo nextest run/);
   assert.match(ci, /node --test scripts\/ci-resource-watchdog\.test\.mjs/);
 });

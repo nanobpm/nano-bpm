@@ -17,8 +17,27 @@ non-#[test] code under tests/, including shared tests/common modules"
 
 use std::process::{Command, Stdio};
 
-/// Path to the compiled server binary, provided by Cargo for integration tests.
-pub const SERVER_BIN: &str = env!("CARGO_BIN_EXE_nanobpm-gateway-rest-server");
+/// Path to the compiled server binary.
+///
+/// Resolved at runtime: under `cargo nextest run --archive-file` (CI's
+/// `server (test)` job, #2422) the archive is extracted into a fresh target
+/// dir, so the compile-time `CARGO_BIN_EXE_*` path (the build runner's
+/// `server/target/...`) does not exist. nextest exports the remapped path as
+/// `NEXTEST_BIN_EXE_<name>`; we prefer it and fall back to Cargo's baked path
+/// for plain `cargo test` / non-archived runs.
+pub fn server_bin() -> std::path::PathBuf {
+    resolve_server_bin(std::env::var_os(
+        "NEXTEST_BIN_EXE_nanobpm-gateway-rest-server",
+    ))
+}
+
+/// Pure resolution kernel for [`server_bin`] (testable without env mutation).
+pub fn resolve_server_bin(nextest: Option<std::ffi::OsString>) -> std::path::PathBuf {
+    match nextest {
+        Some(p) if !p.is_empty() => std::path::PathBuf::from(p),
+        _ => std::path::PathBuf::from(env!("CARGO_BIN_EXE_nanobpm-gateway-rest-server")),
+    }
+}
 
 /// Builds a `Command` for the server binary with the shared spawn defaults every
 /// e2e harness uses:
@@ -35,7 +54,7 @@ pub const SERVER_BIN: &str = env!("CARGO_BIN_EXE_nanobpm-gateway-rest-server");
 ///
 /// Callers layer their env vars on top, then `.spawn()`.
 pub fn server_command() -> Command {
-    let mut command = Command::new(SERVER_BIN);
+    let mut command = Command::new(server_bin());
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
