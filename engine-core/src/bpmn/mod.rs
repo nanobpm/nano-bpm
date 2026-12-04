@@ -469,17 +469,27 @@ fn over_deep_expression(xml: &str) -> Option<String> {
                 // The walker only captures these extension children inside
                 // their container; a stray lookalike is ignored metadata, so
                 // its attributes are literal (#2377).
-                let required_container = match local.as_str() {
-                    "input" | "output" => Some("ioMapping"),
-                    "executionListener" => Some("executionListeners"),
-                    "taskListener" => Some("taskListeners"),
-                    "subscription" => Some("message"),
+                let required_containers: &[&str] = match local.as_str() {
+                    "input" | "output" => &["ioMapping"],
+                    "executionListener" => &["executionListeners"],
+                    "taskListener" => &["taskListeners"],
+                    "subscription" => &["message"],
                     // `zeebe:loopCharacteristics` is read only inside an
                     // activity's `multiInstanceLoopCharacteristics`.
-                    "loopCharacteristics" => Some("multiInstanceLoopCharacteristics"),
-                    _ => None,
+                    "loopCharacteristics" => &["multiInstanceLoopCharacteristics"],
+                    // `zeebe:adHoc` is retained only on an ad-hoc subprocess.
+                    "adHoc" if in_extension => &["adHocSubProcess"],
+                    _ => &[],
                 };
-                let captured = required_container.is_none_or(|c| inside(&open, c));
+                let captured = required_containers.is_empty()
+                    || required_containers.iter().any(|c| inside(&open, c));
+                // A `zeebe:script` is kept only when it carries BOTH
+                // `expression` and `resultVariable` (`walk.rs`); otherwise the
+                // task stays job-based and never evaluates the expression.
+                let captured = captured
+                    && !(local == "script"
+                        && in_extension
+                        && crate::xml::attr(&attrs, "resultVariable").is_none());
                 if captured
                     && attrs.iter().any(|(k, v)| {
                         is_over_deep(
@@ -494,7 +504,24 @@ fn over_deep_expression(xml: &str) -> Option<String> {
                     if local == "extensionElements" || extension_depth > 0 {
                         extension_depth += 1;
                     }
-                    let rule = text_field_rule(&local, in_extension);
+                    // The walker captures these BPMN text fields only while
+                    // their owning element is open (`walk.rs`); a lookalike
+                    // elsewhere (e.g. in documentation) is ignored (#2377).
+                    let text_containers: &[&str] = match local.as_str() {
+                        "conditionExpression" => &["sequenceFlow"],
+                        "condition" | "timeDuration" | "timeDate" => {
+                            &["intermediateCatchEvent", "boundaryEvent", "startEvent"]
+                        }
+                        "timeCycle" => &["boundaryEvent", "startEvent"],
+                        _ => &[],
+                    };
+                    let rule = if text_containers.is_empty()
+                        || text_containers.iter().any(|c| inside(&open, c))
+                    {
+                        text_field_rule(&local, in_extension)
+                    } else {
+                        FeelField::Literal
+                    };
                     open.push((id, local, rule, String::new()));
                 }
             }

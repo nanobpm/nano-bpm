@@ -7185,8 +7185,6 @@ fn rejects_markerless_over_deep_collection_attributes_at_deploy() {
         mi(format!(
             r#"<zeebe:loopCharacteristics inputCollection="=xs" outputElement="{deep}" />"#
         )),
-        format!(r#"<zeebe:adHoc activeElementsCollection="{deep}" />"#),
-        format!(r#"<zeebe:adHoc outputElement="{deep}" />"#),
         format!(r#"<zeebe:script expression="{deep}" resultVariable="r" />"#),
     ];
     for ext in cases {
@@ -7225,6 +7223,73 @@ fn over_deep_stray_loop_characteristics_still_deploy() {
     );
     assert_ne!(xml, ORDER_BPMN);
     parse_bpmn(&xml).expect("stray loopCharacteristics is ignored metadata");
+}
+
+/// #2377: content the walker ignores must not block deployment: `zeebe:adHoc`
+/// on a non-ad-hoc task, a `zeebe:script` without `resultVariable`, and a
+/// condition-named element inside documentation.
+#[test]
+fn over_deep_ignored_adhoc_script_and_documentation_still_deploy() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let cases = [
+        format!(r#"<zeebe:adHoc activeElementsCollection="{deep}" />"#),
+        format!(r#"<zeebe:adHoc outputElement="{deep}" />"#),
+        format!(r#"<zeebe:script expression="{deep}" />"#),
+        format!(
+            r#"</bpmn:extensionElements><bpmn:documentation><vendor:condition xmlns:vendor="urn:v">{deep}</vendor:condition></bpmn:documentation><bpmn:extensionElements>"#
+        ),
+    ];
+    for ext in cases {
+        let xml = ORDER_BPMN.replace(
+            r#"<zeebe:taskDefinition type="payment" />"#,
+            &format!(r#"<zeebe:taskDefinition type="payment" />{ext}"#),
+        );
+        assert_ne!(xml, ORDER_BPMN);
+        parse_bpmn(&xml).unwrap_or_else(|e| panic!("{ext} should deploy: {e:?}"));
+    }
+}
+
+/// #2377: `zeebe:adHoc` collection attributes on a real ad-hoc subprocess are
+/// FEEL without a marker, so an over-deep one is rejected.
+#[test]
+fn rejects_over_deep_adhoc_attributes_on_adhoc_subprocess() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    for adhoc in [
+        format!(r#"activeElementsCollection="{deep}""#),
+        format!(r#"outputCollection="out" outputElement="{deep}""#),
+    ] {
+        let xml = format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="d">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:adHocSubProcess id="ah">
+      <bpmn:extensionElements><zeebe:adHoc {adhoc} /></bpmn:extensionElements>
+      <bpmn:serviceTask id="t"><bpmn:extensionElements><zeebe:taskDefinition type="w" /></bpmn:extensionElements></bpmn:serviceTask>
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="ah" />
+    <bpmn:sequenceFlow id="f2" sourceRef="ah" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#
+        );
+        match parse_bpmn(&xml) {
+            Err(ParseError::InvalidProcess { reason, .. }) => {
+                assert!(
+                    reason.contains("'ah'") && reason.contains("depth"),
+                    "{reason}"
+                )
+            }
+            other => panic!("expected InvalidProcess for {adhoc}, got {other:?}"),
+        }
+    }
 }
 
 /// #2377: the walker concatenates an element's text across comment and CDATA
