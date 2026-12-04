@@ -17,7 +17,7 @@ import {
   useIsNarrow,
 } from "@nanobpm/process-explorer/ui";
 import { cssVar, TOKEN_KEYS } from "../theme/themes";
-import { decideAppViewMessage } from "../lib/appViewMessage";
+import { decideAppViewMessage, isOnAppRoute } from "../lib/appViewMessage";
 
 // The console-integrated control surface for a supervised app (ADR 0057, issue
 // #638 — Slice 5). Reached from the left-rail running-apps entry. Headless apps
@@ -269,7 +269,8 @@ export default function AppView({
       if (!action) return;
       if (action.kind === "theme") postTheme();
       else {
-        if (!activeRef.current) return;
+        if (!activeRef.current || !isOnAppRoute(window.location.pathname, name))
+          return;
         if ("stash" in action && action.stash) {
           try {
             sessionStorage.setItem(action.stash.key, action.stash.value);
@@ -289,7 +290,7 @@ export default function AppView({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [postTheme, navigate]);
+  }, [postTheme, navigate, name]);
 
   // Re-push whenever the resolved theme on <html> changes — its inline token
   // overrides (theme packs / imports, which ThemeProvider may apply *async* as

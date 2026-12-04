@@ -70,6 +70,7 @@ OVERRIDES: dict[tuple[str, str], str] = {
     ("process_definition", "get_process_definition_xml"): "self.get_process_definition_xml_impl(path_params).await",
     ("process_definition", "get_start_process_form"): "self.get_start_process_form_impl(path_params).await",
     ("process_definition", "suspend_process_definitions"): "self.suspend_process_definitions_impl(body).await",
+    ("resource", "delete_resource"): "self.delete_resource_impl(path_params, body).await",
     ("process_definition", "resume_process_definitions"): "self.resume_process_definitions_impl(body).await",
     ("job", "search_jobs"): "self.search_jobs_impl(body).await",
     ("process_instance", "get_process_instance"): "self.get_process_instance_impl(path_params).await",

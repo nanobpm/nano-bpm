@@ -16,6 +16,8 @@
 
 pub mod coldspill;
 pub mod digest;
+pub mod disk_pressure;
+pub mod history_archive;
 pub mod journal;
 pub mod memory;
 pub mod metrics;

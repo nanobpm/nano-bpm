@@ -807,7 +807,8 @@ Build: `0.0.3-stress` (commit `21d954a`), release profile.
   replicated to the other two). Each node owns/leads one partition; the
   leader/follower labels are a static replica-set map, not live replication.
 - Config per node: `NANOBPMN_NODES=<3 internal IPs>:8080`, `NANOBPMN_NODE_ID`,
-  `NANOBPMN_RF=3`, `NANOBPMN_PARTITIONS=3`, `NANOBPMN_DATA_DIR` on the SSD,
+  `NANOBPMN_RF=3`, `NANOBPMN_PARTITIONS=3`, `NANOBPMN_CLUSTER_SECRET` (the same
+  shared secret on every node; multi-node boot fails closed without it), `NANOBPMN_DATA_DIR` on the SSD,
   `PORT=8080`. Segmented multi-partition journal, snapshot/compaction every 60s.
 - **Load placement:** `loadgen` **co-located on each node**, hitting
   `localhost:8080`. This is the design-intended topology — every node is a
@@ -889,6 +890,7 @@ gcloud compute instances create nano-node-0 nano-node-1 nano-node-2 \
 
 # On each node-N (N=0,1,2), launch the gateway (durable via systemd-run):
 NANOBPMN_NODES='http://<ip0>:8080,http://<ip1>:8080,http://<ip2>:8080' \
+NANOBPMN_CLUSTER_SECRET='<shared secret>' \
 NANOBPMN_NODE_ID=N NANOBPMN_RF=3 NANOBPMN_PARTITIONS=3 \
 NANOBPMN_DATA_DIR=$HOME/run/data PORT=8080 ./nano-gw
 
@@ -967,6 +969,7 @@ to spread engine-actor work. Memory and disk remain non-constraints.
 ```bash
 # Build 0.0.3-shard; launch each node with 12 partitions, RF=3:
 NANOBPMN_NODES='http://<ip0>:8080,http://<ip1>:8080,http://<ip2>:8080' \
+NANOBPMN_CLUSTER_SECRET='<shared secret>' \
 NANOBPMN_NODE_ID=N NANOBPMN_RF=3 NANOBPMN_PARTITIONS=12 \
 NANOBPMN_JOURNAL=segmented NANOBPMN_DATA_DIR=$HOME/nano-data PORT=8080 ./nano-gw
 
@@ -1244,6 +1247,9 @@ the whole second steady phase — the disk overshoot is fixed.
 
 ### Tuning guidance (users)
 
+- (Since https://github.com/nanobpm/nano-bpm/issues/1781 the default is `off`
+  unless an archive directory is configured, and `adaptive` is an alias of the
+  opt-in `drop` mode — see `docs/history-retention.md`.)
 - `NANOBPMN_HISTORY_RETENTION=adaptive` + `NANOBPMN_HISTORY_RETENTION_MB=<n>`
   caps **live** read-model data per shard near `<n>` MB. Budget is per shard;
   a node owning K partitions uses up to `K × <n>` MB of live history.

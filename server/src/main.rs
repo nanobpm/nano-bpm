@@ -15,6 +15,7 @@ mod console_api;
 // `nanobpm_job_type_workers` gauge on every build — only the console *routes*
 // that render the data stay feature-gated (issue #1294).
 mod consumers;
+mod deploy_leader_probe;
 mod error_parity;
 mod falcon;
 mod mcp;
@@ -2773,6 +2774,103 @@ mod cluster_variable_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// #2284 upgrade cutover: a NONZERO partition's legacy member directory
+    /// (its log predates deployments reaching it through its own log, so a
+    /// replay of its retained creates would miss their definitions) takes the
+    /// same repair as partition 0 — the static owner keeps its state for
+    /// compaction to a snapshot, a non-owner's state is moved aside so the
+    /// member resyncs from that snapshot, and a stamped dir resumes.
+    #[test]
+    fn legacy_nonzero_partition_dir_takes_the_snapshot_cutover() {
+        let root = std::env::temp_dir().join(format!(
+            "nanobpmn-2284-legacy-p1-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("raft").join("p1");
+        let legacy = |dir: &std::path::Path| {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("log.bin"), b"legacy").unwrap();
+        };
+        legacy(&dir);
+        assert_eq!(
+            super::repair_legacy_partition0_log_dir(Some(dir.clone()), true),
+            super::P0Hosting::OwnerLegacy(dir.clone()),
+            "the owner of partition 1 compacts its legacy log before replicating"
+        );
+        assert_eq!(
+            super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
+            super::P0Hosting::Host(Some(dir.clone()))
+        );
+        assert!(
+            !dir.exists(),
+            "a non-owner replica of partition 1 boots empty"
+        );
+        assert!(root.join("raft").join("p1.deploy-raft-log").exists());
+        let moved: Vec<String> = std::fs::read_dir(root.join("raft"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("p1.legacy-"))
+            .collect();
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        legacy(&dir);
+        assert_eq!(
+            super::repair_legacy_partition0_log_dir(Some(dir.clone()), false),
+            super::P0Hosting::Host(Some(dir.clone())),
+            "a stamped partition-1 member resumes its state"
+        );
+        assert!(dir.join("log.bin").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #2284 round 6: an install into a partition that lost quorum must not
+    /// hold `deploy_pipeline` forever. A stalled attempt becomes a retryable
+    /// 503 (the reconciler's deferral path); a prompt one passes through.
+    #[tokio::test(start_paused = true)]
+    async fn bounded_install_turns_a_stall_into_a_retryable_503() {
+        let limit = std::time::Duration::from_secs(10);
+        let stalled = super::bounded_install(limit, 3, std::future::pending()).await;
+        assert_eq!(stalled.map_err(|(s, _)| s), Err(503));
+        assert_eq!(
+            super::bounded_install(limit, 3, async { Ok(()) }).await,
+            Ok(())
+        );
+        let refused = super::bounded_install(limit, 3, async { Err((409, "x".into())) }).await;
+        assert_eq!(refused.map_err(|(s, _)| s), Err(409));
+    }
+
+    /// #2284 review: an install targets the partition's CURRENT leader,
+    /// discovered through its replica set. In a four-node RF3 cluster node 0
+    /// can lead partition 0 without hosting partition 1 (replicas 1, 2, 3); with
+    /// node 1 down and node 2 leading, the candidates must reach node 2 and 3,
+    /// not retry the dead static owner forever.
+    #[test]
+    fn install_routes_reach_every_replica_not_only_the_static_owner() {
+        use super::InstallRoute::{Local, Peer};
+        // Node 0 hosts no member of partition 1.
+        assert_eq!(
+            super::install_route_candidates(0, None, &[1, 2, 3]),
+            vec![Peer(1), Peer(2), Peer(3)]
+        );
+        // A hosted member that knows the leader tries it first.
+        assert_eq!(
+            super::install_route_candidates(3, Some(Some(2)), &[1, 2, 3]),
+            vec![Peer(2), Peer(1), Local]
+        );
+        // This node leads: local only.
+        assert_eq!(
+            super::install_route_candidates(2, Some(Some(2)), &[1, 2, 3]),
+            vec![Local]
+        );
+        // Leader unknown mid-election: every replica, this one included.
+        assert_eq!(
+            super::install_route_candidates(1, Some(None), &[1, 2, 3]),
+            vec![Local, Peer(2), Peer(3)]
+        );
+    }
+
     /// #2241 legacy-state regression: a pre-#2229 partition-0 replica
     /// directory on a non-owner is moved aside (kept, never deleted) so the
     /// member boots empty and installs the owner's state; the owner, a marked
@@ -3026,17 +3124,35 @@ mod cluster_variable_tests {
     }
 
     #[test]
-    fn log_deployed_partitions_is_partition_0_exactly_when_deploys_go_through_raft() {
-        // #2241: recovery/rebuild seeding exclusion derives from the same
-        // decision as the deploy path, for every input.
-        for bits in 0u8..8 {
-            let (a, b, c) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
-            let expected: Vec<u64> = if super::deploys_through_raft_decision(a, b, c) {
-                vec![0]
-            } else {
-                Vec::new()
-            };
-            assert_eq!(super::log_deployed_partitions(a, b, c), expected);
+    fn legacy_deploy_source_is_the_partition_that_journaled_the_copy() {
+        // #2284 round 8: six partitions on three nodes (round-robin owners).
+        // Node 0 journals deployments under partition 0; nodes 1 and 2 under
+        // their lowest owned partition (1, 2), holding 4 / 5 only in memory —
+        // so the legacy cutover of 4 / 5 must restore from 1 / 2, never skip.
+        let topo = |node: u64| -> Vec<u64> { (0..6u64).filter(|p| p % 3 == node).collect() };
+        assert_eq!(super::legacy_deploy_source_partition(&topo(0)), Some(0));
+        assert_eq!(super::legacy_deploy_source_partition(&topo(1)), Some(1));
+        assert_eq!(super::legacy_deploy_source_partition(&topo(2)), Some(2));
+        // Order-independent, and a node owning nothing has no source.
+        assert_eq!(super::legacy_deploy_source_partition(&[4, 1]), Some(1));
+        assert_eq!(super::legacy_deploy_source_partition(&[]), None);
+    }
+
+    #[test]
+    fn log_deployed_partitions_is_every_partition_exactly_when_deploys_go_through_raft() {
+        // #2241, #2284: recovery/rebuild seeding exclusion derives from the
+        // same decision as the deploy path, for every input: under Raft every
+        // partition takes its deployments through its own log.
+        for n in [1u64, 2, 4] {
+            for bits in 0u8..8 {
+                let (a, b, c) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0);
+                let expected: Vec<u64> = if b || super::deploys_through_raft_decision(a, b, c) {
+                    (0..n).collect()
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(super::log_deployed_partitions(a, b, c, n), expected);
+            }
         }
     }
 
@@ -4012,20 +4128,25 @@ pub(crate) fn deploys_through_raft_decision(
 }
 
 /// The partitions whose engines fold every deployment ONLY from their own
-/// replicated log (#2224, #2229, #2241): partition 0 when deployments go
-/// through its Raft log on this node (see [`deploys_through_raft_decision`]),
-/// else none. Durable recovery and rebuild seeding never install a deployment
-/// copy journaled under a sibling partition into these — the copy carries no
-/// start subscriptions or timer arming, and a lagging partition-0 replica that
-/// already held the definition would apply the later logged deploy as an
-/// idempotent no-op. The single source for every recovery/seed site.
+/// replicated log (#2224, #2229, #2241, #2284): EVERY partition when
+/// deployments go through Raft on this node (see
+/// [`deploys_through_raft_decision`]) — partition 0 takes the deploy itself,
+/// every other partition a `Command::InstallDeployment` in its own log — else
+/// none. Durable recovery and rebuild seeding never install a deployment copy
+/// journaled under a sibling partition into these: a replica that already held
+/// a definition its log had not delivered would diverge from its leader. The
+/// single source for every recovery/seed site.
 pub(crate) fn log_deployed_partitions(
     p0_registered: bool,
     raft_replicated: bool,
     p0_replica: bool,
+    num_partitions: u64,
 ) -> Vec<u64> {
-    if deploys_through_raft_decision(p0_registered, raft_replicated, p0_replica) {
-        vec![0]
+    // Raft is cluster-wide: once it replicates partitions, every partition's
+    // log delivers its deployments, whether or not this node hosts partition 0.
+    if raft_replicated || deploys_through_raft_decision(p0_registered, raft_replicated, p0_replica)
+    {
+        (0..num_partitions.max(1)).collect()
     } else {
         Vec::new()
     }
@@ -4074,6 +4195,8 @@ pub struct ServerImpl {
     /// an identical retry (which emits no events) cannot return success while a
     /// cancelled predecessor's fan-out of the same definition is still running.
     deploy_pipeline: Arc<tokio::sync::Mutex<()>>,
+    /// The deployment-log reconciler's state (#2284).
+    deployment_log_reconcile: Arc<DeploymentLogReconcile>,
     /// Bounds the number of queued + running deploy owners (#1932). A permit is
     /// taken with `try_acquire_owned` BEFORE the owner is spawned and moved into
     /// it, so it is released only when the owner finishes. When none is left
@@ -4754,7 +4877,9 @@ impl ServerImpl {
         // sole copy of each message-start / timer-start subscription. Only the
         // node owning partition 0 can do this locally; cross-node replication to
         // peers is stage-1 broadcast.
-        if owns_deploy_partition && journals.len() > 1 {
+        // Under Raft every partition takes its deployments through its own
+        // log instead (#2284), so no out-of-log sibling copy is installed.
+        if owns_deploy_partition && journals.len() > 1 && !raft_enabled() {
             let replication = deployment_replication_events(&journals[0]);
             if !replication.is_empty() {
                 for journal in journals.iter_mut().skip(1) {
@@ -5121,6 +5246,7 @@ impl ServerImpl {
             jobs_available: Arc::new(tokio::sync::Notify::new()),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
             deploy_pipeline: Arc::new(tokio::sync::Mutex::new(())),
+            deployment_log_reconcile: Arc::new(DeploymentLogReconcile::default()),
             deploy_owners: Arc::new(tokio::sync::Semaphore::new(deploy_owner_cap_from_env())),
             instances_changed: Arc::new(tokio::sync::Notify::new()),
             backpressure,
@@ -5374,6 +5500,25 @@ fn seed_versions<'a, T>(
 /// Serialized-size budget for one `InstallDeployment` seed batch. Kept well
 /// under the cluster WebSocket handler's 16 MiB default frame limit so frame
 /// envelope overhead (and JSON escaping) never pushes a batch over it.
+/// [`seed_versions`] plus the versions a resource deletion removed (#1954,
+/// `State::deleted_resource_archive`): a replica rebuilt empty replays its
+/// partition log against the deployment seed, and an entry committed before
+/// the deletion may still reference the deleted version. The log's own
+/// deletion copy removes it afterwards, and a replica already holding the
+/// tombstone ignores it. Seed-only: live resolution never sees the archive.
+fn seed_versions_with_archived<'a, T>(
+    versions: &'a std::collections::BTreeMap<Key, T>,
+    latest: &'a std::collections::BTreeMap<String, T>,
+    archived: &'a std::collections::BTreeMap<Key, T>,
+    key: impl Fn(&T) -> Key,
+) -> std::collections::BTreeMap<Key, &'a T> {
+    let mut all = seed_versions(versions, latest, key);
+    for (k, v) in archived {
+        all.entry(*k).or_insert(v);
+    }
+    all
+}
+
 const SEED_BATCH_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// Splits ordered seed events into consecutive batches whose JSON-serialized
@@ -5530,18 +5675,39 @@ fn check_replication_event_sizes(
 /// The pure state → seed-events derivation behind
 /// [`deployment_replication_events`].
 fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State) -> Vec<Event> {
-    let mut events: Vec<Event> =
-        seed_versions(&state.process_versions, &state.processes, |d| d.key)
-            .into_values()
-            .map(|deployed| Event::ProcessDeployed {
-                // The deployment key anchors `deployment`-bound form/resource
-                // resolution (#1193), so it must replicate faithfully.
-                deployment_key: deployed.deployment_key,
-                process_definition_key: deployed.key,
-                version: deployed.version,
-                process: deployed.definition.clone(),
-            })
-            .collect();
+    // Every process version's suspension state (#2177) is emitted BEFORE any
+    // deployment record (#2284 round 12), through the engine's single seed
+    // derivation (#2186): every version that ever transitioned (including a
+    // legacy revision-0 suspension or resumption) or is suspended, stamped
+    // with its revision so applying it never overrides a newer transition.
+    // The applier is keyed and needs no definition present, so leading with
+    // it means a reconciliation split into several install batches can never
+    // publish a suspended version before its suspension (a create between
+    // batches would otherwise start it). A never-transitioned version is
+    // omitted, so a never-suspended seed stays decodable by OLD-binary peers
+    // in a mixed-binary rolling upgrade.
+    // Dependency order (#2284 round 9): the seed is installed in sequentially
+    // applied batches and DMN records carry no deployment key, so every
+    // resource a process may bind (decisions, forms, generic resources) is
+    // emitted BEFORE any process. A process thus never becomes visible on a
+    // partition ahead of the resources it references.
+    let process_events: Vec<Event> = seed_versions_with_archived(
+        &state.process_versions,
+        &state.processes,
+        &state.deleted_resource_archive.processes,
+        |d| d.key,
+    )
+    .into_values()
+    .map(|deployed| Event::ProcessDeployed {
+        // The deployment key anchors `deployment`-bound form/resource
+        // resolution (#1193), so it must replicate faithfully.
+        deployment_key: deployed.deployment_key,
+        process_definition_key: deployed.key,
+        version: deployed.version,
+        process: deployed.definition.clone(),
+    })
+    .collect();
+    let mut events: Vec<Event> = Vec::new();
     // Re-emit each deployed DRG version followed by its decision versions so a
     // freshly seeded replica can evaluate business rule tasks pinned to any
     // historical key. DecisionRequirementsDeployed must precede its
@@ -5550,17 +5716,23 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // Decisions are bucketed by DRG key once (O(n log n)), not rescanned per DRG.
     let mut decisions_by_drg: std::collections::HashMap<Key, Vec<_>> =
         std::collections::HashMap::new();
-    for decision in
-        seed_versions(&state.decision_versions, &state.decisions, |d| d.key).into_values()
+    for decision in seed_versions_with_archived(
+        &state.decision_versions,
+        &state.decisions,
+        &state.deleted_resource_archive.decisions,
+        |d| d.key,
+    )
+    .into_values()
     {
         decisions_by_drg
             .entry(decision.decision_requirements_key)
             .or_default()
             .push(decision);
     }
-    for drg in seed_versions(
+    for drg in seed_versions_with_archived(
         &state.decision_requirements_versions,
         &state.decision_requirements,
+        &state.deleted_resource_archive.drgs,
         |d| d.key,
     )
     .into_values()
@@ -5587,7 +5759,14 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // it via GetFormByKey. Forms are independent (no sub-resources). The
     // deployment key and version tag anchor `deployment`/`versionTag`-bound
     // user-task form resolution (#1193), so they replicate faithfully.
-    for form in seed_versions(&state.form_versions, &state.forms, |f| f.key).into_values() {
+    for form in seed_versions_with_archived(
+        &state.form_versions,
+        &state.forms,
+        &state.deleted_resource_archive.forms,
+        |f| f.key,
+    )
+    .into_values()
+    {
         events.push(Event::FormDeployed {
             deployment_key: form.deployment_key,
             form_key: form.key,
@@ -5602,8 +5781,13 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
     // replica can serve it via GetResourceByKey / searchResources. The
     // deployment key and version tag anchor `deployment`/`versionTag`-bound
     // linked-resource resolution (#1193), so they replicate faithfully.
-    for resource in
-        seed_versions(&state.resource_versions, &state.resources, |r| r.key).into_values()
+    for resource in seed_versions_with_archived(
+        &state.resource_versions,
+        &state.resources,
+        &state.deleted_resource_archive.resources,
+        |r| r.key,
+    )
+    .into_values()
     {
         events.push(Event::GenericResourceDeployed {
             deployment_key: resource.deployment_key,
@@ -5615,16 +5799,29 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
             version_tag: resource.version_tag.clone(),
         });
     }
-    // Re-emit every process version's suspension state (#2177) after the
-    // versions themselves, through the engine's single seed derivation
-    // (#2186): every version that ever transitioned (including a legacy
-    // revision-0 suspension or resumption) or is suspended, stamped with its
-    // revision so applying it never overrides a newer transition. A
-    // never-transitioned version is omitted, so a never-suspended seed stays
-    // decodable by OLD-binary peers in a mixed-binary rolling upgrade.
-    events.extend(state.definition_suspension_seed());
-    events
+    events.extend(process_events);
+    // Suspension state goes FIRST (see the head of this function), so put it
+    // ahead of every deployment record collected above.
+    // Resource-deletion tombstones (#1954) deliberately do NOT ride the seed:
+    // a seed is installed outside a partition's log, so a tombstone in it
+    // could reach a replica ahead of a `CreateInstance` its leader committed
+    // before the deletion, and that replica would reject an entry the others
+    // applied. Every partition learns a deletion only from its own log (the
+    // per-partition copy `ServerImpl::distribute_resource_deletion` proposes).
+    // For the same reason the deleted VERSIONS do ride it (from
+    // `deleted_resource_archive`): a replica rebuilt empty must still resolve
+    // the entries its log committed before that copy.
+    let mut seeded = state.definition_suspension_seed();
+    seeded.extend(events);
+    seeded
 }
+
+/// Inline passes of the per-partition resource-deletion fan-out (#1954)
+/// before the remaining partitions are handed to the detached retry loop.
+const RESOURCE_DELETION_INLINE_ATTEMPTS: u32 = 5;
+
+/// Pause between passes of the detached resource-deletion retry loop.
+const RESOURCE_DELETION_BACKGROUND_RETRY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// The parsed content of a deploy request: BPMN process definitions and DMN
 /// decision requirements graphs, each with a map from its id back to the
@@ -6263,6 +6460,12 @@ enum ReadExporterCfg {
 }
 
 impl ReadExporterCfg {
+    /// The configured endpoint, credentials redacted, for logging. The only
+    /// way a log site should render the endpoint (issue #2302).
+    fn endpoint_for_log(endpoint: Option<&str>) -> String {
+        endpoint.map_or_else(|| "<unset>".to_string(), remote_sink::redact_endpoint)
+    }
+
     fn from_env() -> Self {
         let endpoint = std::env::var("NANOBPMN_EXPORTER_ENDPOINT")
             .ok()
@@ -6312,10 +6515,41 @@ impl ReadExporterCfg {
             .max(1)
     }
 
+    /// Shared secret sent on every export POST (`NANOBPMN_EXPORTER_SECRET`,
+    /// matching the exporter's `NANO_EXPORTER_SECRET`; issue #2302). The
+    /// exporter refuses unauthenticated batches, so a missing secret is logged
+    /// as an error. A clear-text `http://` endpoint off loopback is warned
+    /// about: batches and the secret would cross the network unencrypted.
+    fn transport_secret(endpoint: &str) -> Option<String> {
+        if remote_sink::endpoint_is_insecure(endpoint) {
+            tracing::warn!(
+                "read-model exporter: NANOBPMN_EXPORTER_ENDPOINT {} is plain http to a non-loopback host; export batches and the exporter secret travel unencrypted — use https://",
+                ReadExporterCfg::endpoint_for_log(Some(endpoint))
+            );
+        }
+        let raw = std::env::var("NANOBPMN_EXPORTER_SECRET").ok();
+        match raw.as_deref().map(remote_sink::validate_exporter_secret) {
+            Some(Ok(s)) => Some(s.to_string()),
+            Some(Err(e)) => {
+                tracing::error!(
+                    "read-model exporter: NANOBPMN_EXPORTER_SECRET invalid ({e}); not sending it, nano-exporter will reject every batch (401) — fix the configured value"
+                );
+                None
+            }
+            None => {
+                tracing::error!(
+                    "read-model exporter: NANOBPMN_EXPORTER_SECRET unset; nano-exporter will reject every batch (401)"
+                );
+                None
+            }
+        }
+    }
+
     fn transport(endpoint: &Option<String>) -> std::sync::Arc<dyn remote_sink::BatchTransport> {
         match endpoint {
             Some(ep) => std::sync::Arc::new(remote_sink::HttpBatchTransport::new(
                 ep.clone(),
+                Self::transport_secret(ep),
                 Self::transport_capacity(),
                 Self::transport_concurrency(),
             )),
@@ -6381,23 +6615,83 @@ fn build_server(
     // own field); drop ours so each shard's receiver closes on server shutdown.
     drop(senders);
     let shard_count = pending.len().max(1);
-    // Read-model retention (opt-in): split the budget across shards so the TOTAL
-    // retained history stays bounded by the configured maximum.
-    let shard_retention = match retention_from_env() {
+    // Read-model retention (#1781): measure the disk, derive the reserve and the
+    // budget from FREE space (not capacity alone), resolve the mode, and split
+    // the budget across shards so the TOTAL retained history stays bounded.
+    let read_model_bytes: u64 = pending
+        .iter()
+        .map(|(_, shard, _, _)| shard.db_page_stats().0)
+        .sum();
+    let disk_inputs = history_disk_inputs(read_model_bytes);
+    let history_reserve = history_reserve_bytes(&disk_inputs);
+    let retention = retention_from_env(adaptive_history_high_bytes_from_env(
+        &disk_inputs,
+        history_reserve,
+    ));
+    let mib = |b: u64| b / 1024 / 1024;
+    tracing::info!(
+        mode = retention.mode_label(),
+        capacity_mib = disk_inputs.capacity.map(mib),
+        free_mib = disk_inputs.free.map(mib),
+        read_model_mib = mib(read_model_bytes),
+        reserve_mib = mib(history_reserve),
+        "read-model retention inputs"
+    );
+    nano_server_storage::metrics::set_history_retention_mode(retention.mode_label());
+    nano_server_storage::metrics::set_history_storage_bytes("read_model", read_model_bytes);
+    let disk_pressure = nano_server_storage::disk_pressure::global();
+    disk_pressure.set_reserve(if disk_pressure_shed_enabled() {
+        history_reserve
+    } else {
+        0
+    });
+    // Every volume holding durable state is protected, sampled the same way at
+    // startup and afterwards (journal-independent: also with the segmented
+    // journal off), so the rail never judges one volume and then another.
+    observe_disk_pressure(disk_pressure, protected_disk_free());
+    spawn_disk_pressure_sampler();
+    let mut archive_dir: Option<std::path::PathBuf> = None;
+    let shard_retention = match retention {
         RetentionCfg::Off => ShardRetention::Off,
         RetentionCfg::Fixed(cap) => ShardRetention::Fixed((cap / shard_count).max(1)),
-        RetentionCfg::Adaptive { total_high_bytes } => ShardRetention::Adaptive {
-            high_bytes: (total_high_bytes / shard_count as u64).max(1),
-        },
+        RetentionCfg::Drop { total_high_bytes } => {
+            nano_server_storage::metrics::set_history_storage_bytes("budget", total_high_bytes);
+            ShardRetention::Adaptive {
+                high_bytes: (total_high_bytes / shard_count as u64).max(1),
+            }
+        }
+        RetentionCfg::Archive {
+            total_high_bytes,
+            dir,
+        } => {
+            nano_server_storage::metrics::set_history_storage_bytes("budget", total_high_bytes);
+            archive_dir = Some(dir);
+            ShardRetention::Adaptive {
+                high_bytes: (total_high_bytes / shard_count as u64).max(1),
+            }
+        }
     };
-    match shard_retention {
-        ShardRetention::Off => {}
-        ShardRetention::Fixed(cap) => tracing::info!(
-            "read-model retention: fixed, {cap} terminal instance(s)/shard ({shard_count} shard(s))"
+    match (&shard_retention, &archive_dir) {
+        (ShardRetention::Off, _) => tracing::info!(
+            "read-model retention: off — history is never deleted; creates are rejected \
+             once free disk falls below the {} MiB reserve (set NANOBPMN_HISTORY_ARCHIVE_DIR \
+             to archive-then-prune, or NANOBPMN_HISTORY_RETENTION=drop to opt in to deleting)",
+            mib(history_reserve)
         ),
-        ShardRetention::Adaptive { high_bytes } => tracing::info!(
-            "read-model retention: adaptive, {} MiB/shard budget ({shard_count} shard(s))",
-            high_bytes / 1024 / 1024
+        (ShardRetention::Fixed(cap), _) => tracing::warn!(
+            "read-model retention: fixed, {cap} terminal instance(s)/shard ({shard_count} \
+             shard(s)) — evicted history is DELETED without an archive"
+        ),
+        (ShardRetention::Adaptive { high_bytes }, Some(dir)) => tracing::info!(
+            "read-model retention: archive, {} MiB/shard budget ({shard_count} shard(s)), \
+             archiving to {} before eviction",
+            mib(*high_bytes),
+            dir.display()
+        ),
+        (ShardRetention::Adaptive { high_bytes }, None) => tracing::warn!(
+            "read-model retention: drop, {} MiB/shard budget ({shard_count} shard(s)) — \
+             evicted history is DELETED without an archive",
+            mib(*high_bytes)
         ),
     }
     // Exporter-queue backpressure (adaptive by default): the per-shard byte
@@ -6432,11 +6726,11 @@ fn build_server(
         ReadExporterCfg::Sqlite => {}
         ReadExporterCfg::Tee { endpoint } => tracing::info!(
             "read-model exporter: tee (local SQLite + remote {})",
-            endpoint.as_deref().unwrap_or("<unset>")
+            ReadExporterCfg::endpoint_for_log(endpoint.as_deref())
         ),
         ReadExporterCfg::Remote { endpoint } => tracing::info!(
             "read-model exporter: remote-only ({}); local shard kept as compaction watermark",
-            endpoint.as_deref().unwrap_or("<unset>")
+            ReadExporterCfg::endpoint_for_log(endpoint.as_deref())
         ),
     }
     for (pid, shard, rx, queued) in pending {
@@ -6444,10 +6738,11 @@ fn build_server(
         // thread so eviction does not compete for CPU with projection inside the
         // saturated exporter thread. `Off`/`Fixed` need no such thread.
         if let ShardRetention::Adaptive { high_bytes } = shard_retention {
-            spawn_adaptive_pruner(shard.clone(), high_bytes);
+            spawn_adaptive_pruner(shard.clone(), pid, high_bytes, archive_dir.as_deref());
         }
         let sink = exporter_mode.build_sink(pid, shard);
         spawn_exporter(
+            pid,
             rx,
             sink,
             queued,
@@ -6538,6 +6833,7 @@ fn retry_until_ok<T, E>(
     reason = "startup-only: OS thread spawn at boot; inability to spawn the supporting thread is an unrecoverable boot failure"
 )]
 fn spawn_exporter(
+    partition: u64,
     rx: mpsc::Receiver<ExportBatch>,
     store: Arc<dyn ProjectionSink>,
     queued: Arc<AtomicU64>,
@@ -6735,10 +7031,7 @@ fn spawn_exporter(
                     };
                     if target_keep != 0 {
                         match store.prune_terminal(target_keep, PRUNE_BATCH_MAX) {
-                            Ok(n) if n > 0 => {
-                                tracing::debug!("history retention: evicted {n} terminal instances")
-                            }
-                            Ok(_) => {}
+                            Ok(summary) => record_history_eviction(partition, &summary, false),
                             Err(e) => tracing::warn!("history retention prune failed: {e}"),
                         }
                     }
@@ -6781,20 +7074,97 @@ fn spawn_exporter(
         .expect("spawn read-model exporter thread");
 }
 
-/// Spawns the decoupled adaptive-retention pruner for one shard (opening #1
-/// follow-up). Disk-pressure pruning is expensive relative to a single insert
-/// (it must find and delete the oldest terminal instances), and the exporter
-/// thread is already saturated projecting events at the single-writer ceiling —
-/// so pruning inline there loses the race and the store grows past budget. This
-/// thread owns a *second* SQLite connection to the same shard file and evicts on
-/// its own timer; its small delete transactions interleave with the exporter's
-/// inserts at SQLite's write-lock granularity, giving eviction a fair share of
-/// the writer regardless of the export backlog. Exits when the store is dropped.
+/// Whether disk-pressure degradation (#1781) is armed:
+/// `NANOBPMN_DISK_PRESSURE_SHED=off`/`false`/`0` disables it (the reserve is then
+/// only reported, never enforced). On by default.
+fn disk_pressure_shed_enabled() -> bool {
+    !matches!(
+        std::env::var("NANOBPMN_DISK_PRESSURE_SHED")
+            .ok()
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref(),
+        Some("off") | Some("false") | Some("0") | Some("disabled")
+    )
+}
+
+/// Renders an epoch-milliseconds instant as RFC 3339 for eviction logs.
+fn fmt_epoch_ms(ms: Option<u64>) -> String {
+    ms.and_then(|m| i64::try_from(m).ok())
+        .and_then(chrono::DateTime::from_timestamp_millis)
+        .map(|t| t.to_rfc3339())
+        .unwrap_or_else(|| "-".to_string())
+}
+
+/// Records one retention eviction batch (#1781) so history loss is never
+/// silent: counts it in `nanobpm_history_evicted_instances_total{mode}` and logs
+/// how many instances, which key range and which start-time span. A drop
+/// (no archive) logs at WARN; an archived eviction at INFO.
+fn record_history_eviction(
+    partition: u64,
+    summary: &nanobpmn_read_model::EvictionSummary,
+    archived: bool,
+) {
+    if summary.count == 0 {
+        return;
+    }
+    nano_server_storage::metrics::record_history_eviction(archived, summary.count as u64);
+    let (from, to) = (
+        fmt_epoch_ms(summary.min_start_ms),
+        fmt_epoch_ms(summary.max_start_ms),
+    );
+    if archived {
+        tracing::info!(
+            partition,
+            instances = summary.count,
+            min_key = summary.min_key,
+            max_key = summary.max_key,
+            started_from = %from,
+            started_to = %to,
+            "history retention: archived and evicted terminal instances"
+        );
+    } else {
+        tracing::warn!(
+            partition,
+            instances = summary.count,
+            min_key = summary.min_key,
+            max_key = summary.max_key,
+            started_from = %from,
+            started_to = %to,
+            "history retention: DELETED terminal instances without an archive"
+        );
+    }
+}
+
+fn unix_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Spawns the decoupled adaptive-retention pruner for one shard. Disk-pressure
+/// pruning is expensive relative to a single insert (it must find and delete the
+/// oldest terminal instances), and the exporter thread is already saturated
+/// projecting events at the single-writer ceiling — so pruning inline there loses
+/// the race and the store grows past budget. This thread owns a *second* SQLite
+/// connection to the same shard file and evicts on its own timer; its small
+/// delete transactions interleave with the exporter's inserts at SQLite's
+/// write-lock granularity. Exits when the store is dropped. With an
+/// `archive_dir` (archive-then-prune, #1781) every eviction batch is durably
+/// appended to the shard's [`DirArchive`] before it is deleted; an archive
+/// failure rolls the batch back, so the store keeps the history (and, if the
+/// disk keeps filling, disk-pressure degradation takes over).
 #[allow(
     clippy::expect_used,
     reason = "startup-only: OS thread spawn at boot; inability to spawn the supporting thread is an unrecoverable boot failure"
 )]
-fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
+fn spawn_adaptive_pruner(
+    store: Arc<ReadStore>,
+    partition: u64,
+    high_bytes: u64,
+    archive_dir: Option<&std::path::Path>,
+) {
+    use nano_server_storage::history_archive::{BoundedArchive, DEFAULT_SEGMENT_BYTES, DirArchive};
     // Hold live data between `low_bytes` and `high_bytes` (7/8 hysteresis, matching
     // the former keep-target). Small per-batch/per-wake bounds keep each write-lock
     // acquisition short so the exporter is never starved; the wake cadence lets the
@@ -6803,6 +7173,25 @@ fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
     const BATCH: usize = 4_096;
     const MAX_DELETES_PER_WAKE: usize = 65_536;
     let interval = std::time::Duration::from_millis(200);
+    let mut archive = match archive_dir {
+        None => None,
+        Some(dir) => match DirArchive::open(dir, partition, DEFAULT_SEGMENT_BYTES)
+            .and_then(|a| BoundedArchive::new(a, history_archive_timeout(), unix_now_ms))
+        {
+            Ok(a) => Some(a),
+            Err(e) => {
+                // Fail closed: no archive, no pruning. Disk-pressure degradation
+                // bounds growth instead.
+                tracing::error!(
+                    partition,
+                    dir = %dir.display(),
+                    "history archive unavailable ({e}); retention disabled for this shard — \
+                     nothing will be deleted"
+                );
+                return;
+            }
+        },
+    };
     let mut conn = match store.prune_connection() {
         Ok(Some(c)) => c,
         // In-memory store (tests): a second connection is a distinct database, so
@@ -6816,6 +7205,7 @@ fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
     std::thread::Builder::new()
         .name("nanobpmn-pruner".into())
         .spawn(move || {
+            let mut archive_failing = false;
             loop {
                 std::thread::sleep(interval);
                 // The store is dropped on shutdown; nothing else holds a strong ref
@@ -6824,18 +7214,83 @@ fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
                 if Arc::strong_count(&store) <= 1 {
                     break;
                 }
-                match store.adaptive_prune_once(
-                    &mut conn,
-                    high_bytes,
-                    low_bytes,
-                    BATCH,
-                    MAX_DELETES_PER_WAKE,
-                ) {
-                    Ok(n) if n > 0 => {
-                        tracing::debug!("adaptive retention: evicted {n} terminal instances")
+                if let Some(a) = archive.as_mut() {
+                    // While an earlier append is still blocked (#2304), every
+                    // append fails fast; skip the pass instead of re-selecting and
+                    // re-serializing the same history each wake. A dead worker
+                    // (`Err`) falls through so the append surfaces and logs it.
+                    if matches!(a.stalled(), Ok(true)) {
+                        nano_server_storage::metrics::set_history_archive_stalled(partition, true);
+                        store.maybe_checkpoint_wal(&conn);
+                        continue;
                     }
-                    Ok(_) => {}
-                    Err(e) => tracing::warn!("adaptive retention prune failed: {e}"),
+                }
+                let archived = archive.is_some();
+                let result = match archive.as_mut() {
+                    Some(a) => {
+                        // Bounded (#2304): a hung target times out instead of
+                        // stalling this thread, which also reclaims the WAL below.
+                        let mut hook = |lines: &[String]| a.append(lines);
+                        store.adaptive_prune_once(
+                            &mut conn,
+                            high_bytes,
+                            low_bytes,
+                            BATCH,
+                            MAX_DELETES_PER_WAKE,
+                            Some(&mut hook),
+                        )
+                    }
+                    None => store.adaptive_prune_once(
+                        &mut conn,
+                        high_bytes,
+                        low_bytes,
+                        BATCH,
+                        MAX_DELETES_PER_WAKE,
+                        None,
+                    ),
+                };
+                // A failed pass may still have committed earlier chunks: record
+                // them first so no committed eviction goes unreported.
+                let (summary, error) = match result {
+                    Ok(summary) => (summary, None),
+                    Err(e) => (e.committed, Some(e.error)),
+                };
+                if summary.count > 0 {
+                    if archived {
+                        nano_server_storage::metrics::record_history_archive_success(
+                            unix_now_ms() / 1000,
+                        );
+                    }
+                    if archive_failing && error.is_none() {
+                        archive_failing = false;
+                        tracing::info!(partition, "history archive recovered");
+                    }
+                    record_history_eviction(partition, &summary, archived);
+                }
+                if let Some(a) = archive.as_mut() {
+                    // A dead worker is surfaced by the next append; report it as stalled.
+                    nano_server_storage::metrics::set_history_archive_stalled(
+                        partition,
+                        a.stalled().unwrap_or(true),
+                    );
+                }
+                match error {
+                    None => {}
+                    Some(nanobpmn_read_model::PruneError::Archive(e)) => {
+                        nano_server_storage::metrics::record_history_archive_failure();
+                        if !archive_failing {
+                            archive_failing = true;
+                            tracing::error!(
+                                partition,
+                                committed = summary.count,
+                                "history archive did not acknowledge an eviction batch ({e}); \
+                                 that batch was not deleted, retrying (WAL reclamation \
+                                 continues; gauge nanobpm_history_archive_stalled=1 while the \
+                                 target is blocked)"
+                            );
+                        }
+                    }
+                    Some(e) => tracing::warn!("adaptive retention prune failed: {e}"),
                 }
                 // Size-gated WAL checkpoint on the pruner thread, every wake and
                 // independent of whether we pruned: concentrates all checkpoint
@@ -6846,6 +7301,49 @@ fn spawn_adaptive_pruner(store: Arc<ReadStore>, high_bytes: u64) {
             }
         })
         .expect("spawn read-model pruner thread");
+}
+
+/// Bound on one history archive append (#2304), from
+/// `NANOBPMN_HISTORY_ARCHIVE_TIMEOUT_SECS` (default 30 s, minimum 1 s).
+fn history_archive_timeout() -> std::time::Duration {
+    parse_history_archive_timeout(
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_TIMEOUT_SECS")
+            .ok()
+            .as_deref(),
+    )
+}
+
+fn parse_history_archive_timeout(raw: Option<&str>) -> std::time::Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok()).map_or(
+        nano_server_storage::history_archive::DEFAULT_APPEND_TIMEOUT,
+        |secs| std::time::Duration::from_secs(secs.max(1)),
+    )
+}
+
+#[cfg(test)]
+mod history_archive_timeout_tests {
+    use std::time::Duration;
+
+    use nano_server_storage::history_archive::DEFAULT_APPEND_TIMEOUT;
+
+    use super::parse_history_archive_timeout;
+
+    #[test]
+    fn parses_seconds_with_a_floor_and_default() {
+        assert_eq!(parse_history_archive_timeout(None), DEFAULT_APPEND_TIMEOUT);
+        assert_eq!(
+            parse_history_archive_timeout(Some("x")),
+            DEFAULT_APPEND_TIMEOUT
+        );
+        assert_eq!(
+            parse_history_archive_timeout(Some("5")),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            parse_history_archive_timeout(Some("0")),
+            Duration::from_secs(1)
+        );
+    }
 }
 
 impl AsRef<ServerImpl> for ServerImpl {
@@ -7660,6 +8158,120 @@ fn parse_handoff_write_pause(v: Option<&str>) -> std::time::Duration {
     std::time::Duration::from_millis(ms)
 }
 
+/// How often the deployment-log reconciler checks partition 0's leadership
+/// term (#2284).
+const DEPLOYMENT_LOG_RECONCILE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Bound on partition 0's read barrier before a reconcile pass (#2284): a
+/// barrier that cannot complete (leadership lost mid-pass, a stalled quorum)
+/// leaves the pass for the next tick instead of parking the reconciler.
+const DEPLOYMENT_LOG_BARRIER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Bound on one local [`Command::InstallDeployment`] proposal (#2284). The
+/// fan-out and reconciler hold `deploy_pipeline` across it, so a partition
+/// that lost quorum must not wedge every later deployment: the attempt times
+/// out as a retryable 503 and the reconciler retries (installs are
+/// idempotent, so a late commit of the timed-out attempt is harmless).
+const DEPLOYMENT_INSTALL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Per-record safety slack added to the worst-case install record sizes
+/// (#2284); the worst-case shapes already carry maximal keys/versions.
+const INSTALL_RECORD_HEADROOM_BYTES: u64 = 256;
+
+/// Runs one install attempt under `limit`, mapping a timeout to a retryable
+/// 503 so the caller defers to the reconciler instead of blocking (#2284).
+async fn bounded_install(
+    limit: Duration,
+    p: u64,
+    attempt: impl std::future::Future<Output = Result<(), (u16, String)>>,
+) -> Result<(), (u16, String)> {
+    match tokio::time::timeout(limit, attempt).await {
+        Ok(r) => r,
+        Err(_) => Err((
+            503,
+            format!("install into partition {p}'s log did not commit within {limit:?}"),
+        )),
+    }
+}
+
+/// What one deployment-log reconcile pass did (#2284).
+#[derive(Debug, PartialEq, Eq)]
+enum ReconcileOutcome {
+    /// Not due: not partition 0's leader, already reconciled this term, or
+    /// Raft/multi-partition is off.
+    Skipped,
+    /// Partition 0's read barrier failed, leadership changed, or its
+    /// bounded seed read failed (stalled or dead actor): nothing was
+    /// read or proposed, and the term was not recorded.
+    BarrierFailed,
+    /// The whole deployment set was re-proposed to every partition.
+    Ran,
+}
+
+/// Where to propose a partition-log install (#2284).
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum InstallRoute {
+    /// This node leads (or may lead) the partition: propose locally.
+    Local,
+    /// Forward to this peer, which proposes if it leads the partition.
+    Peer(u32),
+}
+
+/// The ordered targets to try for an install into a partition whose replica
+/// set is `replicas` (static owner first), from node `me`. `hosted_leader` is
+/// `None` when `me` hosts no member of the partition, else the leader its
+/// member knows (if any). A known remote leader goes first, then every replica
+/// in placement order — so when the static owner is down, the survivor leading
+/// the partition is still reached even from a node outside its replica set
+/// (#2284 review). `Local` appears only when `me` hosts a member: if `me` is
+/// the known leader, it is the sole target.
+fn install_route_candidates(
+    me: u32,
+    hosted_leader: Option<Option<u32>>,
+    replicas: &[u32],
+) -> Vec<InstallRoute> {
+    let mut out = Vec::new();
+    match hosted_leader {
+        Some(Some(l)) if l == me => return vec![InstallRoute::Local],
+        Some(Some(l)) => out.push(InstallRoute::Peer(l)),
+        _ => {}
+    }
+    for &node in replicas {
+        let route = if node == me {
+            if hosted_leader.is_none() {
+                continue;
+            }
+            InstallRoute::Local
+        } else {
+            InstallRoute::Peer(node)
+        };
+        if !out.contains(&route) {
+            out.push(route);
+        }
+    }
+    out
+}
+
+/// State of the deployment-log reconciler (#2284): the partition-0 leadership
+/// term of the last completed pass, and whether a deferred install needs
+/// another pass. `term` starts at `u64::MAX` (no pass yet), so the first term
+/// this node leads partition 0 always reconciles — the upgrade boundary from
+/// out-of-log installs included.
+#[derive(Debug)]
+struct DeploymentLogReconcile {
+    term: std::sync::atomic::AtomicU64,
+    pending: std::sync::atomic::AtomicBool,
+}
+
+impl Default for DeploymentLogReconcile {
+    fn default() -> Self {
+        Self {
+            term: std::sync::atomic::AtomicU64::new(u64::MAX),
+            pending: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
 /// Cross-pass state for the leader-durable recovery supervisor
 /// ([`ServerImpl::leader_durable_recovery_tick`]). One instance lives for the
 /// whole supervisor loop (or a test's drive sequence).
@@ -8182,19 +8794,165 @@ fn spill_reserve_from_limit(limit_bytes: u64) -> u64 {
     limit_bytes / 100 * SPILL_RESERVE_FRACTION_PCT
 }
 
-/// Fallback read-model retention budget in MiB when adaptive mode is selected but
-/// the data-dir filesystem capacity can't be detected (non-Unix, or no data dir).
+/// Fallback read-model retention budget in MiB, used ONLY when the data-dir
+/// filesystem can't be measured (non-Unix, or no data dir). When it can be
+/// measured the budget derives from capacity and free space (#1781) and this
+/// floor does not apply — on a small disk it alone exceeded the free space.
 const DEFAULT_HISTORY_MB: u64 = 8192;
-/// Adaptive read-model retention budget as a percentage of the data-dir
-/// filesystem capacity. Leaves headroom for the journal, the WAL, the
-/// variable-spill store, and the OS before the disk fills (an ENOSPC would abort
-/// the node to preserve durability — see the journal write-failure path).
+/// Upper bound on the retention budget as a percentage of the data-dir
+/// filesystem capacity. The effective budget is further capped by the free
+/// space above the reserve (see [`history_budget_bytes`]).
 const HISTORY_DISK_FRACTION_PCT: u64 = 60;
+/// Default history reserve: this percentage of the data-dir capacity, floored at
+/// [`MIN_HISTORY_RESERVE_BYTES`] and capped at half the disk. Free space below
+/// the reserve is kept for the journal, snapshots, WAL and the OS (an ENOSPC
+/// aborts the node to preserve durability); reaching it puts the node into
+/// disk-pressure degradation (creates rejected) instead (#1781).
+const HISTORY_RESERVE_PCT: u64 = 10;
+/// Floor of the default history reserve (2 GiB).
+const MIN_HISTORY_RESERVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-/// Total filesystem capacity (bytes) of the volume holding `path`, or `None`
-/// when it can't be read. Derived from [`disk_space_bytes`].
-fn detect_disk_capacity_bytes(path: &std::path::Path) -> Option<u64> {
-    disk_space_bytes(path).map(|(_, total)| total)
+/// The default history reserve for a volume of `capacity` bytes (#1781):
+/// [`HISTORY_RESERVE_PCT`]% of it, at least [`MIN_HISTORY_RESERVE_BYTES`], but
+/// never more than half the volume (so a tiny dev disk is not permanently
+/// "under pressure"). Pure.
+fn default_history_reserve_bytes(capacity: u64) -> u64 {
+    (capacity / 100 * HISTORY_RESERVE_PCT)
+        .max(MIN_HISTORY_RESERVE_BYTES)
+        .min(capacity / 2)
+}
+
+/// The adaptive retention budget (#1781): at most
+/// `min(HISTORY_DISK_FRACTION_PCT% × capacity, read_model + (free − reserve))`.
+/// Capacity alone over-promised: on a 25 GB root with 10 GB free the old
+/// capacity share (with its 8 GiB floor) was 15 GB, more than the disk had
+/// free, so ENOSPC came before retention. Counting only the free space above
+/// the reserve (plus what the read model already occupies, which eviction can
+/// reuse) keeps the budget reachable. Pure, saturating.
+fn history_budget_bytes(capacity: u64, free: u64, read_model_bytes: u64, reserve: u64) -> u64 {
+    let share = capacity / 100 * HISTORY_DISK_FRACTION_PCT;
+    let reachable = read_model_bytes.saturating_add(free.saturating_sub(reserve));
+    share.min(reachable)
+}
+
+#[cfg(test)]
+mod disk_pressure_rail_tests {
+    use nano_server_storage::disk_pressure::DiskPressure;
+
+    use super::{disk_pressure_shed_reason, observe_disk_pressure};
+
+    #[test]
+    fn creates_are_rejected_only_while_below_the_reserve() {
+        // A local tracker, never the process-global one, so this cannot shed
+        // creates in concurrently running tests.
+        let p = DiskPressure::new();
+        p.set_reserve(2 * 1024 * 1024 * 1024);
+        observe_disk_pressure(&p, Some(10 * 1024 * 1024 * 1024));
+        assert_eq!(disk_pressure_shed_reason(&p), None);
+        observe_disk_pressure(&p, Some(1024 * 1024 * 1024));
+        let reason = disk_pressure_shed_reason(&p).expect("below reserve sheds");
+        assert!(reason.contains("1024 MiB"), "{reason}");
+        assert!(reason.contains("2048 MiB"), "{reason}");
+        observe_disk_pressure(&p, Some(3 * 1024 * 1024 * 1024));
+        assert_eq!(disk_pressure_shed_reason(&p), None);
+    }
+
+    #[test]
+    fn the_tightest_measurable_volume_decides() {
+        assert_eq!(super::min_known_free(&[Some(10), Some(3)]), Some(3));
+        assert_eq!(super::min_known_free(&[None, Some(7)]), Some(7));
+        assert_eq!(super::min_known_free(&[None, None]), None);
+        assert_eq!(super::min_known_free(&[]), None);
+    }
+
+    #[test]
+    fn forwarded_creates_obey_disk_pressure_without_placement_protection() {
+        let p = DiskPressure::new();
+        p.set_reserve(2 * 1024 * 1024 * 1024);
+        observe_disk_pressure(&p, Some(1024 * 1024 * 1024));
+        let (status, reason) = super::forwarded_create_admission(false, || None, &p)
+            .expect("degraded owner rejects forwarded creates");
+        assert_eq!(status, 503);
+        assert!(reason.starts_with("Disk pressure"), "{reason}");
+        // Placement protection on: the full gate (which includes the rail)
+        // decides and its shed is rerouteable.
+        let (_, rerouted) =
+            super::forwarded_create_admission(true, || Some("x".to_string()), &p).unwrap();
+        assert!(
+            rerouted.starts_with(super::PLACEMENT_SHED_MARKER),
+            "{rerouted}"
+        );
+        observe_disk_pressure(&p, Some(3 * 1024 * 1024 * 1024));
+        assert_eq!(super::forwarded_create_admission(false, || None, &p), None);
+    }
+
+    #[test]
+    fn an_unarmed_rail_never_sheds() {
+        let p = DiskPressure::new();
+        observe_disk_pressure(&p, Some(0));
+        assert_eq!(disk_pressure_shed_reason(&p), None);
+    }
+}
+
+#[cfg(test)]
+mod history_budget_tests {
+    use super::{default_history_reserve_bytes, history_budget_bytes};
+
+    const GB: u64 = 1_000_000_000;
+    const GIB: u64 = 1024 * 1024 * 1024;
+
+    #[test]
+    fn merlin_budget_fits_in_free_space() {
+        // #1781 observed: 25 GB root, 10 GB free, 1.5 GB read model. The old
+        // formula gave ~15 GB (> free). Now: 1.5 + (10 - 2.5) = 9 GB.
+        let cap = 25 * GB;
+        let reserve = default_history_reserve_bytes(cap);
+        assert_eq!(reserve, cap / 100 * 10);
+        let budget = history_budget_bytes(cap, 10 * GB, 1_500_000_000, reserve);
+        assert!(budget < 10 * GB, "budget {budget} must fit in free space");
+        assert_eq!(budget, 1_500_000_000 + 10 * GB - reserve);
+    }
+
+    #[test]
+    fn capacity_share_caps_a_mostly_empty_disk() {
+        let cap = 1000 * GB;
+        let budget = history_budget_bytes(cap, 990 * GB, 0, 100 * GB);
+        assert_eq!(budget, cap / 100 * 60);
+    }
+
+    #[test]
+    fn free_below_reserve_leaves_only_the_current_store() {
+        assert_eq!(history_budget_bytes(100 * GB, GB, 3 * GB, 10 * GB), 3 * GB);
+    }
+
+    #[test]
+    fn saturates_instead_of_overflowing() {
+        assert_eq!(
+            history_budget_bytes(u64::MAX, u64::MAX, u64::MAX, 0),
+            u64::MAX / 100 * 60
+        );
+    }
+
+    #[test]
+    fn volume_dir_of_bare_relative_file_is_measurable() {
+        let d = super::volume_dir_of(std::path::Path::new("read-model.sqlite"));
+        assert_eq!(d, std::path::PathBuf::from("."));
+        #[cfg(unix)]
+        assert!(super::disk_space_bytes(&d).is_some());
+        assert_eq!(
+            super::volume_dir_of(std::path::Path::new("a/b.db")),
+            std::path::PathBuf::from("a")
+        );
+    }
+
+    #[test]
+    fn reserve_is_floored_and_capped() {
+        assert_eq!(default_history_reserve_bytes(1000 * GB), 100 * GB);
+        assert_eq!(default_history_reserve_bytes(10 * GB), 2 * GIB);
+        // A 3 GiB dev disk: the 2 GiB floor is capped to half the volume.
+        assert_eq!(default_history_reserve_bytes(3 * GIB), 3 * GIB / 2);
+        assert_eq!(default_history_reserve_bytes(0), 0);
+    }
 }
 
 /// `(available, total)` bytes of the volume holding `path`, via `statvfs`, or
@@ -8220,38 +8978,101 @@ fn disk_space_bytes(_path: &std::path::Path) -> Option<(u64, u64)> {
     None
 }
 
-/// The default read-model retention byte budget (total, across all shards) when
-/// no explicit `NANOBPMN_HISTORY_RETENTION_MB` override is set: a fraction of the
-/// data-dir filesystem capacity, else [`DEFAULT_HISTORY_MB`].
-fn default_history_high_bytes() -> u64 {
+/// Disk figures the history budget and reserve derive from (#1781), measured
+/// once at startup on the data-dir volume.
+#[derive(Debug, Clone, Copy)]
+struct HistoryDiskInputs {
+    /// Volume capacity, if measurable.
+    capacity: Option<u64>,
+    /// Free bytes an unprivileged writer can use, if measurable.
+    free: Option<u64>,
+    /// On-disk size of the read model already (reusable by eviction).
+    read_model_bytes: u64,
+}
+
+/// Measures [`HistoryDiskInputs`] for the read-model data dir.
+fn history_disk_inputs(read_model_bytes: u64) -> HistoryDiskInputs {
     let (_, db) = resolve_data_paths();
-    let cap = db
+    let space = db
         .as_deref()
-        .and_then(|p| p.parent())
-        .and_then(detect_disk_capacity_bytes);
-    match cap {
-        Some(bytes) => {
-            (bytes / 100 * HISTORY_DISK_FRACTION_PCT).max(DEFAULT_HISTORY_MB * 1024 * 1024)
+        .map(volume_dir_of)
+        .and_then(|d| disk_space_bytes(&d));
+    HistoryDiskInputs {
+        capacity: space.map(|(_, total)| total),
+        free: space.map(|(free, _)| free),
+        read_model_bytes,
+    }
+}
+
+/// The history reserve (#1781): `NANOBPMN_HISTORY_RESERVE_MB` when set (`0`
+/// disables the reserve and with it disk-pressure degradation), else
+/// [`default_history_reserve_bytes`] of the measured capacity, else `0` (an
+/// unmeasurable volume cannot be guarded).
+fn history_reserve_bytes(inputs: &HistoryDiskInputs) -> u64 {
+    match std::env::var("NANOBPMN_HISTORY_RESERVE_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        Some(mb) => mb.saturating_mul(1024 * 1024),
+        None => inputs
+            .capacity
+            .map(default_history_reserve_bytes)
+            .unwrap_or(0),
+    }
+}
+
+/// The default adaptive retention budget (total, across all shards) when no
+/// explicit `NANOBPMN_HISTORY_RETENTION_MB` is set: [`history_budget_bytes`]
+/// over the measured disk, or [`DEFAULT_HISTORY_MB`] only when the volume
+/// can't be measured.
+fn default_history_high_bytes(inputs: &HistoryDiskInputs, reserve: u64) -> u64 {
+    match (inputs.capacity, inputs.free) {
+        (Some(cap), Some(free)) => {
+            history_budget_bytes(cap, free, inputs.read_model_bytes, reserve).max(1)
         }
-        None => DEFAULT_HISTORY_MB * 1024 * 1024,
+        _ => DEFAULT_HISTORY_MB * 1024 * 1024,
     }
 }
 
 /// Resolved read-model history retention policy (see [`retention_from_env`]).
 #[derive(Debug, PartialEq, Eq)]
 enum RetentionCfg {
-    /// No pruning — history grows with cumulative throughput. Opt-in via
-    /// `NANOBPMN_HISTORY_RETENTION=off` (the adaptive policy is the default).
+    /// No pruning (**the default when no archive target is configured**,
+    /// #1781): history is never deleted without the operator's consent. Disk
+    /// growth is bounded by disk-pressure degradation instead (creates are
+    /// rejected once free space reaches the reserve).
     Off,
-    /// Cap the retained terminal set at a fixed total instance count.
+    /// Cap the retained terminal set at a fixed total instance count, deleting
+    /// the oldest without archiving (legacy opt-in history loss).
     Fixed(usize),
-    /// Prune terminal instances under disk pressure so the read-model store's
-    /// total on-disk size tracks `total_high_bytes` instead of growing without
-    /// bound. The default when nothing is configured.
-    Adaptive { total_high_bytes: u64 },
+    /// Disk-pressure pruning that DELETES evicted history without archiving it.
+    /// Opt-in only (`NANOBPMN_HISTORY_RETENTION=drop`); every batch is logged
+    /// and counted.
+    Drop { total_high_bytes: u64 },
+    /// Archive-then-prune (#1781): disk-pressure pruning where every batch is
+    /// durably written to `dir` before it is deleted. The default whenever
+    /// `NANOBPMN_HISTORY_ARCHIVE_DIR` is set.
+    Archive {
+        total_high_bytes: u64,
+        dir: std::path::PathBuf,
+    },
 }
 
-/// Per-shard slice of a [`RetentionCfg`], handed to each exporter thread.
+impl RetentionCfg {
+    /// The mode label used in logs and the `nanobpm_history_retention_mode`
+    /// metric.
+    fn mode_label(&self) -> &'static str {
+        match self {
+            RetentionCfg::Off => "off",
+            RetentionCfg::Fixed(_) => "fixed",
+            RetentionCfg::Drop { .. } => "drop",
+            RetentionCfg::Archive { .. } => "archive",
+        }
+    }
+}
+
+/// Per-shard slice of a [`RetentionCfg`], handed to each exporter thread. The
+/// archive directory (if any) is passed to the shard's pruner separately.
 #[derive(Clone, Copy)]
 enum ShardRetention {
     Off,
@@ -8267,93 +9088,139 @@ enum ShardRetention {
 /// sweeps delete far fewer than this cap.
 const PRUNE_BATCH_MAX: usize = 16_384;
 
-/// Resolves the read-model retention policy from the environment.
+/// Resolves the read-model retention policy from the environment (#1781).
 ///
-/// Retention bounds the *read model* (projected completed-instance history),
-/// which is otherwise unbounded and — under sustained high throughput — the
-/// dominant memory/disk consumer (each terminal instance keeps its full variable
-/// payload; the journal is compacted independently). It defaults to **adaptive**
-/// (disk-pressure-driven) so the read model is bounded out of the box; a
-/// large-payload workload that previously grew the store without limit now holds
-/// near a disk-fraction budget instead.
+/// Principle: never delete history the operator has neither archived nor
+/// explicitly agreed to lose; under disk pressure, degrade (shed creates)
+/// before deleting or crashing.
 ///
-/// - `NANOBPMN_HISTORY_RETENTION=adaptive`/`auto`/`dynamic` (**default**):
-///   disk-pressure-driven pruning. The store's total on-disk size is held near
-///   `NANOBPMN_HISTORY_RETENTION_MB` (default: [`HISTORY_DISK_FRACTION_PCT`]% of
-///   the data-dir filesystem capacity, or [`DEFAULT_HISTORY_MB`] MiB when the
-///   capacity can't be detected).
-/// - `NANOBPMN_HISTORY_RETENTION=off`/`none`/`disabled`: no pruning — full
-///   history retained, growing without bound (the pre-1.0 behaviour). Opt-in.
-/// - `NANOBPMN_HISTORY_MAX_INSTANCES=<n>` (`n > 0`): legacy fixed cap — retain at
-///   most `n` terminal instances (takes precedence over the adaptive default).
-fn retention_from_env() -> RetentionCfg {
+/// - `NANOBPMN_HISTORY_ARCHIVE_DIR=<dir>`: a local or mounted directory that
+///   evicted history is archived to (gzip NDJSON segments + manifest). When set,
+///   `archive` is the default mode.
+/// - `NANOBPMN_HISTORY_RETENTION=archive`: archive-then-prune, held near
+///   `NANOBPMN_HISTORY_RETENTION_MB` (default [`history_budget_bytes`]). Without
+///   an archive directory it resolves to `off` (nothing is deleted).
+/// - `NANOBPMN_HISTORY_RETENTION=drop` (legacy aliases `adaptive`/`auto`/
+///   `dynamic`): the same budget, but evicted history is deleted without an
+///   archive. Opt-in.
+/// - `NANOBPMN_HISTORY_RETENTION=off`/`none`/`disabled`/`0`: no pruning.
+/// - `NANOBPMN_HISTORY_MAX_INSTANCES=<n>` (`n > 0`): legacy fixed cap (drops).
+/// - Unset: `archive` when an archive directory is configured, else the fixed
+///   cap when set, else `off`.
+fn retention_from_env(high_bytes: u64) -> RetentionCfg {
     resolve_retention(
         std::env::var("NANOBPMN_HISTORY_RETENTION")
             .ok()
             .as_deref()
             .map(str::trim),
         history_max_instances_from_env(),
-        adaptive_history_high_bytes_from_env(),
+        std::env::var("NANOBPMN_HISTORY_ARCHIVE_DIR")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        high_bytes,
     )
 }
 
-/// Pure policy selection for [`retention_from_env`] (extracted so the default and
-/// opt-out branches are unit-testable without mutating process env):
-/// - explicit `off`/`none`/`disabled`/`0` -> [`RetentionCfg::Off`] (unbounded);
-/// - explicit `adaptive`/`auto`/`dynamic` -> [`RetentionCfg::Adaptive`];
-/// - else a positive `max_instances` -> [`RetentionCfg::Fixed`];
-/// - else (unset / unrecognised, no fixed cap) -> the adaptive default.
+/// Pure policy selection for [`retention_from_env`] (unit-testable without
+/// mutating process env). See there for the table.
 fn resolve_retention(
     retention: Option<&str>,
     max_instances: usize,
+    archive_dir: Option<&str>,
     high_bytes: u64,
 ) -> RetentionCfg {
-    match retention {
+    let archive = archive_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .map(std::path::PathBuf::from);
+    let archive_cfg = |dir: std::path::PathBuf| RetentionCfg::Archive {
+        total_high_bytes: high_bytes,
+        dir,
+    };
+    match retention.map(str::to_ascii_lowercase).as_deref() {
         Some("off") | Some("none") | Some("disabled") | Some("0") => RetentionCfg::Off,
-        Some("adaptive") | Some("auto") | Some("dynamic") => RetentionCfg::Adaptive {
+        Some("drop") | Some("adaptive") | Some("auto") | Some("dynamic") => RetentionCfg::Drop {
             total_high_bytes: high_bytes,
         },
-        // Unset (or any other value): honour the legacy fixed cap when explicitly
-        // set, otherwise fall through to the adaptive default so the read model is
-        // bounded without any configuration.
-        _ => match max_instances {
-            0 => RetentionCfg::Adaptive {
-                total_high_bytes: high_bytes,
-            },
-            cap => RetentionCfg::Fixed(cap),
+        // Archive requested but no target: never fall back to deleting.
+        Some("archive") => archive.map_or(RetentionCfg::Off, archive_cfg),
+        // Unset (or unrecognised): archive when a target exists, then the
+        // explicit legacy fixed cap, else off — never a silent drop.
+        _ => match (archive, max_instances) {
+            (Some(dir), _) => archive_cfg(dir),
+            (None, 0) => RetentionCfg::Off,
+            (None, cap) => RetentionCfg::Fixed(cap),
         },
     }
 }
 
 #[cfg(test)]
 mod retention_policy_tests {
+    use std::path::PathBuf;
+
     use super::{RetentionCfg, resolve_retention};
 
     const BUDGET: u64 = 4096;
 
+    fn archive(dir: &str) -> RetentionCfg {
+        RetentionCfg::Archive {
+            total_high_bytes: BUDGET,
+            dir: PathBuf::from(dir),
+        }
+    }
+
     #[test]
-    fn unset_defaults_to_adaptive() {
+    fn unset_without_archive_target_never_deletes() {
+        // #1781: the old default (adaptive) silently deleted history.
+        assert_eq!(resolve_retention(None, 0, None, BUDGET), RetentionCfg::Off);
         assert_eq!(
-            resolve_retention(None, 0, BUDGET),
-            RetentionCfg::Adaptive {
-                total_high_bytes: BUDGET
-            }
+            resolve_retention(None, 0, Some("  "), BUDGET),
+            RetentionCfg::Off
+        );
+    }
+
+    #[test]
+    fn unset_with_archive_target_defaults_to_archive() {
+        assert_eq!(
+            resolve_retention(None, 0, Some("/nas/history"), BUDGET),
+            archive("/nas/history")
+        );
+        // The archive target wins over a legacy drop cap when the mode is unset.
+        assert_eq!(
+            resolve_retention(None, 500, Some("/nas/history"), BUDGET),
+            archive("/nas/history")
+        );
+    }
+
+    #[test]
+    fn archive_without_target_resolves_to_off_not_drop() {
+        assert_eq!(
+            resolve_retention(Some("archive"), 0, None, BUDGET),
+            RetentionCfg::Off
+        );
+        assert_eq!(
+            resolve_retention(Some("ARCHIVE"), 0, Some("/a"), BUDGET),
+            archive("/a")
         );
     }
 
     #[test]
     fn explicit_off_disables_pruning() {
         for v in ["off", "none", "disabled", "0"] {
-            assert_eq!(resolve_retention(Some(v), 0, BUDGET), RetentionCfg::Off);
+            assert_eq!(
+                resolve_retention(Some(v), 500, Some("/a"), BUDGET),
+                RetentionCfg::Off
+            );
         }
     }
 
     #[test]
-    fn explicit_adaptive_uses_budget() {
-        for v in ["adaptive", "auto", "dynamic"] {
+    fn drop_is_explicit_opt_in_and_legacy_adaptive_aliases_it() {
+        for v in ["drop", "adaptive", "auto", "dynamic"] {
             assert_eq!(
-                resolve_retention(Some(v), 0, BUDGET),
-                RetentionCfg::Adaptive {
+                resolve_retention(Some(v), 0, Some("/a"), BUDGET),
+                RetentionCfg::Drop {
                     total_high_bytes: BUDGET
                 }
             );
@@ -8362,41 +9229,30 @@ mod retention_policy_tests {
 
     #[test]
     fn positive_max_instances_takes_the_fixed_cap() {
-        // No retention var set, but a legacy fixed cap is configured.
         assert_eq!(
-            resolve_retention(None, 500, BUDGET),
+            resolve_retention(None, 500, None, BUDGET),
             RetentionCfg::Fixed(500)
-        );
-    }
-
-    #[test]
-    fn explicit_off_beats_a_fixed_cap() {
-        assert_eq!(
-            resolve_retention(Some("off"), 500, BUDGET),
-            RetentionCfg::Off
         );
     }
 
     #[test]
     fn unrecognised_value_falls_through_to_the_default() {
         assert_eq!(
-            resolve_retention(Some("bogus"), 0, BUDGET),
-            RetentionCfg::Adaptive {
-                total_high_bytes: BUDGET
-            }
+            resolve_retention(Some("bogus"), 0, None, BUDGET),
+            RetentionCfg::Off
         );
     }
 }
 
 /// The adaptive read-model retention byte budget: `NANOBPMN_HISTORY_RETENTION_MB`
 /// when set (`> 0`), else [`default_history_high_bytes`].
-fn adaptive_history_high_bytes_from_env() -> u64 {
+fn adaptive_history_high_bytes_from_env(inputs: &HistoryDiskInputs, reserve: u64) -> u64 {
     std::env::var("NANOBPMN_HISTORY_RETENTION_MB")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|n| *n > 0)
         .map(|mb| mb * 1024 * 1024)
-        .unwrap_or_else(default_history_high_bytes)
+        .unwrap_or_else(|| default_history_high_bytes(inputs, reserve))
 }
 
 /// The resolved exporter-queue backpressure policy (see
@@ -13902,13 +14758,7 @@ impl ServerImpl {
             owned.lock().unwrap_or_else(|e| e.into_inner()).extend(
                 events
                     .iter()
-                    .filter(|e| {
-                        matches!(
-                            e,
-                            Event::MessageSubscriptionOpening { .. }
-                                | Event::MessageSubscriptionClosing { .. }
-                        )
-                    })
+                    .filter(|e| publication_gate::is_background_redriven(e))
                     .cloned(),
             );
         };
@@ -14307,6 +15157,7 @@ impl ServerImpl {
                 target_partition,
                 message_start,
                 delivery_key,
+                source_definition_key,
             } => {
                 let command = Command::DispatchStartInstance {
                     process_id: process_id.clone(),
@@ -14316,6 +15167,7 @@ impl ServerImpl {
                     business_id: business_id.clone(),
                     message_start: message_start.clone(),
                     delivery_key: *delivery_key,
+                    source_definition_key: *source_definition_key,
                 };
                 Some((*target_partition, command))
             }
@@ -16089,10 +16941,12 @@ impl ServerImpl {
         // marker) so ingress can reroute it to an owner with headroom, instead of
         // being overrun by work placed on it. This closes the gap where forwarded
         // creates bypassed the owner's own admission gates. Off by default.
-        if self.placement_mode.protects()
-            && let Some(reason) = self.create_should_shed()
-        {
-            return Err((503, format!("{PLACEMENT_SHED_MARKER} {reason}")));
+        if let Some(err) = forwarded_create_admission(
+            self.placement_mode.protects(),
+            || self.create_should_shed(),
+            nano_server_storage::disk_pressure::global(),
+        ) {
+            return Err(err);
         }
         // ADR-0020 Tier-1: a forwarded create is still subject to the owner node's
         // global engine-saturation guard (the shared write path is this node's).
@@ -19118,9 +19972,10 @@ impl ServerImpl {
             .map_err(|e| match e {
                 // A leadership race (ForwardToLeader while the batched write was
                 // queued) is retryable, not an internal fault. #1306.
-                crate::raft::ProposeError::Leader => {
-                    (503, format!("partition {p} leader unavailable; retry"))
-                }
+                crate::raft::ProposeError::Leader => (
+                    503,
+                    crate::deploy_leader_probe::leader_unavailable_detail(p),
+                ),
                 other => (500, other.to_string()),
             })?;
         if let Some((status, message)) = response.error {
@@ -20179,7 +21034,10 @@ impl ServerImpl {
         if owner != self.engine.topology().node_id {
             return Err((
                 503,
-                format!("this node does not own the deploy partition; the owner is node {owner}"),
+                format!(
+                    "{}; the owner is node {owner}",
+                    crate::deploy_leader_probe::NOT_OWNER_DETAIL_PREFIX
+                ),
             ));
         }
         // Admission (#1932): the detached owner task below is bounded by the
@@ -20241,10 +21099,11 @@ impl ServerImpl {
                     }
                 }
                 if !events.is_empty() {
-                    let events = Arc::new(events);
-                    owner.replicate_deployment(&events).await;
-                    owner.install_into_raft_replicas(&events).await;
-                    owner.broadcast_deployment(&events, None).await;
+                    // Every other partition takes the change through its OWN
+                    // Raft log (#2284), never an out-of-log install.
+                    owner
+                        .install_through_partition_logs(&Arc::new(events))
+                        .await;
                 }
                 if let Some(err) = failure {
                     return Err(err);
@@ -20334,7 +21193,20 @@ impl ServerImpl {
         selection: DefinitionSelection,
         suspend: bool,
     ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
-        let owner = self.deploy_target_node();
+        let order = self.deploy_forward_order();
+        deploy_leader_probe::probe_forward(&order, |owner| {
+            self.forward_definition_suspension_to(owner, selection.clone(), suspend)
+        })
+        .await
+    }
+
+    /// One suspension forward attempt to `owner` (#2179, #2245).
+    async fn forward_definition_suspension_to(
+        &self,
+        owner: u32,
+        selection: DefinitionSelection,
+        suspend: bool,
+    ) -> Result<Vec<DefinitionSuspensionOutcome>, (u16, String)> {
         let link = self.peers.link(owner).await.map_err(|e| {
             (
                 503,
@@ -20436,11 +21308,30 @@ impl ServerImpl {
         from: ProcessInstanceState,
     ) -> Result<Vec<BatchItem>, (u16, String)> {
         let def_keys: Vec<u64> = outcomes.iter().map(|o| o.process_definition_key).collect();
+        Ok(self
+            .cluster_definition_instance_keys(&def_keys, from)
+            .await?
+            .into_iter()
+            .map(BatchItem::process_instance)
+            .collect())
+    }
+
+    /// The keys of every instance of `def_keys` in state `from` (`ACTIVE` or
+    /// `SUSPENDED`), collected from EVERY node's read model (#2205) — each node
+    /// projects only its own partitions. Any peer that cannot answer fails the
+    /// collection (503).
+    async fn cluster_definition_instance_keys(
+        &self,
+        def_keys: &[u64],
+        from: ProcessInstanceState,
+    ) -> Result<std::collections::BTreeSet<u64>, (u16, String)> {
+        let def_keys: Vec<u64> = def_keys.to_vec();
         let mut all: std::collections::BTreeSet<u64> = self
             .local_definition_instance_keys(&def_keys, from)
             .into_iter()
             .collect();
         let suspended = from == ProcessInstanceState::Suspended;
+        let terminating = from == ProcessInstanceState::Terminating;
         for node in self.engine.peer_nodes() {
             let link = self.peer_link(node).await.map_err(|(_, m)| {
                 (
@@ -20449,7 +21340,7 @@ impl ServerImpl {
                 )
             })?;
             let res = link
-                .list_definition_instances(def_keys.clone(), suspended)
+                .list_definition_instances(def_keys.clone(), suspended, terminating)
                 .await
                 .map_err(|e| {
                     (
@@ -20479,7 +21370,560 @@ impl ServerImpl {
                 .unwrap_or_default();
             all.extend(keys);
         }
-        Ok(all.into_iter().map(BatchItem::process_instance).collect())
+        Ok(all)
+    }
+
+    /// `POST /v2/resources/{resourceKey}/deletion` (`deleteResource`, #1954):
+    /// deletes a deployed process definition, decision requirements
+    /// definition, form or generic resource with Camunda 8.8 semantics — a
+    /// process definition with live (`ACTIVE` or `SUSPENDED`) instances
+    /// anywhere in the cluster is rejected 409, never drained. With
+    /// `deleteHistory: true` on a process definition, a
+    /// `DELETE_PROCESS_INSTANCE` batch then deletes the history of its ENDED
+    /// instances through the shared batch seam and
+    /// [`Self::delete_process_instance_history_core`], and is returned in
+    /// `batchOperation`. On a decision requirements definition the flag is
+    /// rejected 400 before anything is deleted (not supported yet,
+    /// https://github.com/nanobpm/nano-bpm/issues/2306); on forms and generic
+    /// resources it is ignored.
+    pub(crate) async fn delete_resource_impl(
+        &self,
+        path_params: &models::DeleteResourcePathParams,
+        body: &Option<models::DeleteResourceRequest>,
+    ) -> Result<apis::resource::DeleteResourceResponse, ()> {
+        use apis::resource::DeleteResourceResponse as Resp;
+        let fail = |(status, detail): (u16, String)| match status {
+            400 => Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            )),
+            404 => Resp::Status404_TheResourceIsNotFound(rejection(ProblemKind::NotFound, detail)),
+            409 => Resp::Status409_TheProcessDefinitionStillHasRunningInstances(rejection(
+                ProblemKind::InvalidState,
+                detail,
+            )),
+            503 => Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                ProblemKind::Unavailable,
+                detail,
+            )),
+            _ => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                "Internal error",
+                500,
+                detail,
+            )),
+        };
+        let raw = &path_params.resource_key;
+        let Ok(resource_key) = raw.parse::<u64>() else {
+            return Ok(fail((
+                400,
+                format!("Expected a numeric resourceKey, but got '{raw}'"),
+            )));
+        };
+        let delete_history = body
+            .as_ref()
+            .and_then(|b| b.delete_history)
+            .unwrap_or(false);
+        let operation_reference = body.as_ref().and_then(|b| b.operation_reference);
+        // `deleteHistory` on a decision requirements definition is not
+        // supported yet (follow-up
+        // https://github.com/nanobpm/nano-bpm/issues/2306): reject it BEFORE
+        // anything is deleted, never silently ignore the flag. Classified
+        // from the deployed definitions (every node holds them) and the read
+        // model, so either view naming a DRD rejects.
+        if delete_history && self.is_decision_requirements_key(resource_key).await {
+            return Ok(fail(drd_delete_history_rejection(resource_key)));
+        }
+        // Rolling-upgrade gate (ADR 0066): the `ResourceDeleted` event fans out
+        // to every node, so every peer must decode it (and the forward frame).
+        if !self
+            .peers
+            .all_peers_support(nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION)
+            .await
+        {
+            return Ok(fail((
+                503,
+                "resource deletion unavailable: a peer does not support it yet \
+                 (rolling upgrade in progress) or is unreachable"
+                    .to_string(),
+            )));
+        }
+        // The engine rejects a definition with live instances on the deploy
+        // partition; instances on every other partition are checked here,
+        // cluster-wide, before the definition is removed. The live set is
+        // the engine's own (`LIVE_FOR_DELETION`), so the two checks cannot
+        // drift. Known window: an instance created on another partition
+        // between this check and the `ResourceDeleted` fan-out survives with
+        // a deleted definition (the engine re-checks only the deploy
+        // partition).
+        let mut live = 0usize;
+        for from in ProcessInstanceState::LIVE_FOR_DELETION {
+            match self
+                .cluster_definition_instance_keys(&[resource_key], from)
+                .await
+            {
+                Ok(keys) => live = live.saturating_add(keys.len()),
+                Err(e) => return Ok(fail(e)),
+            }
+        }
+        if live > 0 {
+            return Ok(fail((
+                409,
+                format!(
+                    "Expected to delete resource with key '{resource_key}', but there are \
+                     {live} running instances of it"
+                ),
+            )));
+        }
+        let kind = match self
+            .apply_resource_deletion(resource_key, operation_reference, delete_history)
+            .await
+        {
+            Ok(kind) => kind,
+            Err(e) => return Ok(fail(e)),
+        };
+        let batch_operation =
+            if delete_history && kind == nanobpmn_engine_core::DeletedResourceKind::Process {
+                let items = self.definition_history_batch_items(resource_key);
+                let key = self.drive_process_instance_batch(
+                    models::BatchOperationTypeEnum::DeleteProcessInstance,
+                    items,
+                    move |server, instance| async move {
+                        server
+                            .delete_history_batch_item(instance, operation_reference)
+                            .await
+                    },
+                );
+                types::Nullable::Present(models::BatchOperationCreatedResult::new(
+                    key.to_string(),
+                    models::BatchOperationTypeEnum::DeleteProcessInstance,
+                ))
+            } else {
+                types::Nullable::Null
+            };
+        Ok(Resp::Status200_TheResourceIsDeleted(
+            models::DeleteResourceResponse::new(
+                models::ResourceKey(resource_key.to_string()),
+                batch_operation,
+            ),
+        ))
+    }
+
+    /// Whether `resource_key` names a deployed decision requirements
+    /// definition, by the engine's own classifier
+    /// ([`nanobpmn_engine_core::State::deployed_resource_kind`]) on the local
+    /// deploy partition, or by the read model.
+    async fn is_decision_requirements_key(&self, resource_key: u64) -> bool {
+        // Partition 0 when hosted here, else any local partition (each holds
+        // the fanned-out deployed definitions). Never `deploy_partition()`:
+        // on a gateway that does not host partition 0 it hits the router's
+        // remote-partition `debug_assert!` before the deletion is forwarded.
+        let engine_kind = self
+            .engine
+            .local_for_partition(0)
+            .unwrap_or_else(|| &self.engine.all()[0])
+            .with(move |journal: &mut Journal| {
+                journal
+                    .engine()
+                    .state()
+                    .deployed_resource_kind(resource_key)
+            })
+            .await;
+        engine_kind == Some(nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements)
+            || self
+                .store
+                .decision_requirements_by_key(resource_key)
+                .is_some()
+    }
+
+    /// The items of the `DELETE_PROCESS_INSTANCE` batch of a `deleteHistory`
+    /// resource deletion (#1954): every ENDED (COMPLETED or TERMINATED) instance of the
+    /// deleted process definition, live store and terminal archive alike, with
+    /// descendants covered by a selected ancestor dropped — the same selection
+    /// as `POST /v2/process-instances/deletion` (#1948).
+    fn definition_history_batch_items(&self, process_definition_key: u64) -> Vec<BatchItem> {
+        let def_key = process_definition_key.to_string();
+        let selected: Vec<u64> = self
+            .store
+            .try_process_instances_any()
+            .unwrap_or_else(|_| self.store.process_instances())
+            .into_iter()
+            .filter(|i| {
+                i.process_definition_key == def_key
+                    && matches!(
+                        i.state,
+                        ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+                    )
+            })
+            .map(|i| i.key)
+            .collect();
+        dedupe_selected_descendants(selected, |key| {
+            self.store
+                .try_parent_process_instance_key_any(key)
+                .ok()
+                .flatten()
+        })
+        .into_iter()
+        .map(BatchItem::process_instance)
+        .collect()
+    }
+
+    /// The per-item step of every `DELETE_PROCESS_INSTANCE` batch (#1948,
+    /// #1954): delete one ended instance's history through
+    /// [`Self::delete_process_instance_history_core`].
+    async fn delete_history_batch_item(
+        &self,
+        instance: u64,
+        operation_reference: Option<i64>,
+    ) -> Result<(), String> {
+        match self
+            .delete_process_instance_history_core(instance, operation_reference)
+            .await
+        {
+            TransitionInstanceOutcome::Ok => Ok(()),
+            TransitionInstanceOutcome::Conflict(d)
+            | TransitionInstanceOutcome::NotFound(d)
+            | TransitionInstanceOutcome::Unavailable(d)
+            | TransitionInstanceOutcome::Internal(d) => Err(d),
+        }
+    }
+
+    /// Deletes `resource_key` on the deploy-partition owner (#1954),
+    /// forwarding over the peer link when this node is not the owner.
+    pub(crate) async fn apply_resource_deletion(
+        &self,
+        resource_key: u64,
+        operation_reference: Option<i64>,
+        delete_history: bool,
+    ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+        let owner = self.deploy_target_node();
+        if owner == self.engine.topology().node_id {
+            return self
+                .delete_resource_local(resource_key, operation_reference, delete_history)
+                .await;
+        }
+        let order = self.deploy_forward_order();
+        deploy_leader_probe::probe_forward(&order, |owner| {
+            self.forward_resource_deletion_to(
+                owner,
+                resource_key,
+                operation_reference,
+                delete_history,
+            )
+        })
+        .await
+    }
+
+    /// One resource-deletion forward attempt to `owner` (#1954, #2245).
+    async fn forward_resource_deletion_to(
+        &self,
+        owner: u32,
+        resource_key: u64,
+        operation_reference: Option<i64>,
+        delete_history: bool,
+    ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+        let link = self.peers.link(owner).await.map_err(|e| {
+            (
+                503,
+                format!("deploy-partition owner (node {owner}) unreachable: {e}"),
+            )
+        })?;
+        let res = link
+            .delete_resource(resource_key, operation_reference, delete_history)
+            .await
+            .map_err(|e| {
+                // An unknown outcome is safe to retry: a repeated deletion is a
+                // deterministic 404.
+                (503, format!("resource deletion forward failed: {e}"))
+            })?;
+        if res.status != 200 {
+            let detail = res
+                .body
+                .as_ref()
+                .and_then(|b| b.as_str().map(str::to_string))
+                .unwrap_or_else(|| "resource deletion rejected by owner".to_string());
+            return Err((res.status, detail));
+        }
+        let body = res.body.ok_or((
+            502u16,
+            "owner returned no resource deletion body".to_string(),
+        ))?;
+        serde_json::from_value(body)
+            .map_err(|e| (502u16, format!("malformed resource deletion response: {e}")))
+    }
+
+    /// Applies `Command::DeleteResource` on this node only, as the
+    /// deploy-partition owner, and fans the `ResourceDeleted` event out like a
+    /// deployment; never forwards (the peer-frame handler calls this, so two
+    /// nodes that disagree on the owner cannot loop the frame). Serialized
+    /// with deployments through `deploy_pipeline`.
+    pub(crate) async fn delete_resource_local(
+        &self,
+        resource_key: u64,
+        operation_reference: Option<i64>,
+        delete_history: bool,
+    ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+        let owner = self.deploy_target_node();
+        if owner != self.engine.topology().node_id {
+            return Err((
+                503,
+                format!(
+                    "{}; the owner is node {owner}",
+                    crate::deploy_leader_probe::NOT_OWNER_DETAIL_PREFIX
+                ),
+            ));
+        }
+        let Ok(owner_permit) = self.deploy_owners.clone().try_acquire_owned() else {
+            return Err((
+                503,
+                "Too many deployments are in flight; retry later".to_string(),
+            ));
+        };
+        let owner = self.clone();
+        let task = tokio::spawn(async move {
+            let _owner_permit = owner_permit;
+            // Detached like the deploy owner (#1855): a cancelled caller must not
+            // leave partition 0 changed but the other partitions unreplicated.
+            let _serial = owner.deploy_pipeline.clone().lock_owned().await;
+            // Re-checked on the owner, under the deploy pipeline (#1954): the
+            // gateway's preflight may run on a node that has not received the
+            // DRG deployment yet, so the owner is the authoritative guard that
+            // `deleteHistory` never deletes a DRD it cannot clean up.
+            if delete_history && owner.is_decision_requirements_key(resource_key).await {
+                return Err(drd_delete_history_rejection(resource_key));
+            }
+            // Sticky (#1954), latched BEFORE the command is proposed or
+            // applied: once committed, `ResourceDeleted` replicates through
+            // Raft and the tombstone rides every deployment seed, so no peer
+            // that cannot decode it may be admitted from the first moment it
+            // can exist (the periodic sync re-derives it from the persisted
+            // tombstones after a restart). A deletion that then fails leaves
+            // the requirement set, which is only conservative.
+            owner
+                .peers
+                .require_feature(nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION)
+                .await;
+            let command = Command::DeleteResource {
+                resource_key,
+                distributed: None,
+            };
+            let events: Vec<Event> = if owner.deploys_through_raft() {
+                let proposed = owner
+                    .propose_partition_command_ref(0, command, false, operation_reference)
+                    .await;
+                match proposed {
+                    Ok((evs, _commit)) => evs.iter().cloned().collect(),
+                    Err(e) => {
+                        owner
+                            .redrive_resource_deletion(resource_key, operation_reference)
+                            .await;
+                        return Err(e);
+                    }
+                }
+            } else {
+                let applied = owner
+                    .engine
+                    .deploy_partition()
+                    .with(move |journal: &mut Journal| {
+                        journal
+                            .apply_command_ref_at(command, now_millis(), operation_reference)
+                            .map(|(evs, commit)| (evs.iter().cloned().collect::<Vec<_>>(), commit))
+                            .map_err(|e| (e.problem_kind().status(), e.to_string()))
+                    })
+                    .await;
+                let (evs, commit) = match applied {
+                    Ok(applied) => applied,
+                    Err(e) => {
+                        owner
+                            .redrive_resource_deletion(resource_key, operation_reference)
+                            .await;
+                        return Err(e);
+                    }
+                };
+                commit.wait().await;
+                evs
+            };
+            let kind = events.iter().find_map(|e| match e {
+                Event::ResourceDeleted { kind, .. } => Some(*kind),
+                _ => None,
+            });
+            // Never installed outside a log (#1954 review): every other
+            // partition applies its own copy at its own log position.
+            if let Some(kind) = kind {
+                owner
+                    .distribute_resource_deletion(resource_key, kind, operation_reference)
+                    .await;
+            }
+            kind.ok_or((
+                500,
+                format!("deleting resource '{resource_key}' emitted no ResourceDeleted event"),
+            ))
+        });
+        match task.await {
+            Ok(r) => r,
+            Err(e) => Err((500, format!("resource deletion task failed: {e}"))),
+        }
+    }
+
+    /// Re-drives the per-partition copies of a deletion partition 0 has
+    /// already committed (#1954): a retried `DELETE` of a tombstoned key is a
+    /// 404 on partition 0, but it still converges every partition an earlier,
+    /// interrupted fan-out missed. A no-op for a key partition 0 never deleted.
+    async fn redrive_resource_deletion(&self, resource_key: Key, operation_reference: Option<i64>) {
+        let Some(handle) = self.engine_handle_for(0) else {
+            return;
+        };
+        let kind = handle
+            .try_with(move |journal| {
+                journal
+                    .engine()
+                    .state()
+                    .deleted_resources
+                    .get(&resource_key)
+                    .copied()
+            })
+            .await
+            .flatten();
+        if let Some(kind) = kind {
+            self.distribute_resource_deletion(resource_key, kind, operation_reference)
+                .await;
+        }
+    }
+
+    /// Orders a committed deletion into every other partition (#1954 review):
+    /// proposes `DeleteResource { distributed: Some(kind) }` through each
+    /// partition's own Raft log (via its leader, locally or over the
+    /// `ApplyResourceDeletion` frame) — or, without Raft, through the owning
+    /// partition's journal — so every replica removes the resource at the same
+    /// log position and a lagging follower replays a `CreateInstance` committed
+    /// before the deletion exactly as its leader did. The copy is idempotent,
+    /// so failures are retried with backoff; partitions still unreached after
+    /// the inline attempts are handed to a detached retry loop, and a retried
+    /// `DELETE` re-drives them too ([`Self::redrive_resource_deletion`]).
+    async fn distribute_resource_deletion(
+        &self,
+        resource_key: Key,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        operation_reference: Option<i64>,
+    ) {
+        let pending: Vec<u64> = (1..self.engine.partition_count() as u64).collect();
+        let pending = self
+            .distribute_resource_deletion_round(
+                pending,
+                resource_key,
+                kind,
+                operation_reference,
+                RESOURCE_DELETION_INLINE_ATTEMPTS,
+            )
+            .await;
+        if pending.is_empty() {
+            return;
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            let mut pending = pending;
+            while !pending.is_empty() {
+                tokio::time::sleep(RESOURCE_DELETION_BACKGROUND_RETRY).await;
+                pending = server
+                    .distribute_resource_deletion_round(
+                        pending,
+                        resource_key,
+                        kind,
+                        operation_reference,
+                        1,
+                    )
+                    .await;
+            }
+        });
+    }
+
+    /// Up to `attempts` passes over `pending`, with exponential backoff
+    /// between passes; returns the partitions still unreached.
+    async fn distribute_resource_deletion_round(
+        &self,
+        mut pending: Vec<u64>,
+        resource_key: Key,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        operation_reference: Option<i64>,
+        attempts: u32,
+    ) -> Vec<u64> {
+        let mut delay = std::time::Duration::from_millis(50);
+        for attempt in 0..attempts {
+            if attempt > 0 {
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2);
+            }
+            let mut unreached = Vec::new();
+            for p in pending {
+                if let Err((status, detail)) = self
+                    .apply_resource_deletion_on(p, resource_key, kind, operation_reference)
+                    .await
+                {
+                    tracing::warn!(
+                        partition = p,
+                        resource_key,
+                        status,
+                        "resource deletion copy not yet applied on partition {p}; retrying: \
+                         {detail}"
+                    );
+                    unreached.push(p);
+                }
+            }
+            pending = unreached;
+            if pending.is_empty() {
+                break;
+            }
+        }
+        pending
+    }
+
+    /// Applies the per-partition deletion copy on global partition `p`:
+    /// locally when this node leads (or, without Raft, owns) it, else
+    /// forwarded to its leader.
+    async fn apply_resource_deletion_on(
+        &self,
+        p: u64,
+        resource_key: Key,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        let Some(node) = self.route_by_leader(key) else {
+            return self
+                .apply_resource_deletion_local(p, resource_key, kind, operation_reference)
+                .await;
+        };
+        let link = self.peer_link(node).await?;
+        match link
+            .apply_resource_deletion(p, resource_key, kind, operation_reference)
+            .await
+        {
+            Ok(r) if r.status == 200 => Ok(()),
+            Ok(r) => Err((r.status, peer_detail(&r))),
+            Err(e) => Err((503, e.to_string())),
+        }
+    }
+
+    /// Commits the per-partition deletion copy on local partition `p` through
+    /// its replicated funnel (its Raft log, or its journal without Raft). Also
+    /// the handler behind the intra-cluster `ApplyResourceDeletion` frame.
+    pub(crate) async fn apply_resource_deletion_local(
+        &self,
+        p: u64,
+        resource_key: Key,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        self.apply_partition_command_ref(
+            key,
+            Command::DeleteResource {
+                resource_key,
+                distributed: Some(kind),
+            },
+            operation_reference,
+        )
+        .await
+        .map(|_| ())
     }
 
     /// `POST /v2/process-definitions/suspension` (`suspendProcessDefinitions`,
@@ -20958,8 +22402,12 @@ impl ServerImpl {
                 )))),
             }
         } else {
+            let order = self.deploy_forward_order();
             Ok(forward_deploy_response(
-                self.forward_deploy(target, resources, tenant_id).await,
+                deploy_leader_probe::probe_forward(&order, |node| {
+                    self.forward_deploy(node, resources.clone(), tenant_id.clone())
+                })
+                .await,
             ))
         }
     }
@@ -21140,16 +22588,9 @@ impl ServerImpl {
     ) -> Result<(models::DeploymentResult, Arc<Vec<Event>>), (&'static str, String)> {
         check_replication_event_sizes(&processes, &decisions, &forms, &generic_resources)
             .map_err(|detail| ("Deployment too large", detail))?;
-        let requested_ids: Vec<String> = processes.iter().map(|p| p.id.clone()).collect();
-        let requested_drg_ids: Vec<String> = decisions.iter().map(|d| d.id.clone()).collect();
-        let requested_form_ids: Vec<String> = forms.iter().map(|f| f.id.clone()).collect();
-        let requested_resource_ids: Vec<String> = generic_resources
-            .iter()
-            .map(|r| r.resource_id.clone())
-            .collect();
-        // The closure returns, besides the emitted events and commit, the
-        // resolved (key, version) for every *requested* process id read back from
-        // post-apply state. An idempotent redeploy emits no event but must still
+        // The owner returns, besides the emitted events and commit, the
+        // resolved (key, version) for every *requested* resource, read from the
+        // state the deployment's own apply produced (#2244). An idempotent redeploy emits no event but must still
         // be reported with its existing version, so the response is built from
         // this resolution rather than from the events alone.
         type Resolved = Vec<(String, u64, i32)>;
@@ -21173,157 +22614,132 @@ impl ServerImpl {
                 ResolvedResources,
             ),
             (&'static str, String),
-        > =
-            {
-                // The actor round-trip, commit wait, and deployment fan-out run in
-                // ONE detached owner task (#1855, mirroring the create path's #1582
-                // owner): the deploy actor applies a queued command even after its
-                // reply receiver is dropped, so awaiting any of these inline let a
-                // cancelled caller persist a definition on partition 0 that was
-                // never replicated — and an identical retry emits no definition
-                // events, so it could not repair that. Awaiting the JoinHandle here
-                // only OBSERVES the outcome; dropping it leaves the task running.
-                // Admission (#1932): reserve an owner slot before spawning, or
-                // shed the deploy without spawning anything.
-                let Ok(owner_permit) = self.deploy_owners.clone().try_acquire_owned() else {
-                    return Err((
-                        DEPLOY_OWNERS_SATURATED,
-                        "Too many deployments are in flight; retry later".to_string(),
-                    ));
-                };
-                let owner = self.clone();
-                // Read back, from the post-apply deployment-partition state, the
-                // resolved (key, version) of every REQUESTED resource. Shared by
-                // the local apply and the Raft path (#2224), so both report the
-                // same resolution.
-                #[allow(clippy::type_complexity)]
-                let resolve =
-                    move |engine: &Journal| -> (
-                        Resolved,
-                        ResolvedDrgs,
-                        ResolvedDecisions,
-                        ResolvedForms,
-                        ResolvedResources,
-                    ) {
-                        let resolved: Resolved = requested_ids
-                            .iter()
-                            .filter_map(|id| {
-                                engine
-                                    .state()
-                                    .processes
-                                    .get(id)
-                                    .map(|d| (id.clone(), d.key, d.version))
-                            })
-                            .collect();
-                        let resolved_drgs: ResolvedDrgs = requested_drg_ids
-                            .iter()
-                            .filter_map(|id| {
-                                engine
-                                    .state()
-                                    .decision_requirements
-                                    .get(id)
-                                    .map(|d| (id.clone(), d.drg.name.clone(), d.key, d.version))
-                            })
-                            .collect();
-                        let resolved_decisions: ResolvedDecisions = requested_drg_ids
-                            .iter()
-                            .filter_map(|id| engine.state().decision_requirements.get(id))
-                            .flat_map(|drg| {
-                                drg.drg
-                                    .decisions
-                                    .iter()
-                                    .filter_map(|d| {
-                                        engine.state().decisions.get(&d.id).map(|dep| {
-                                            (
-                                                dep.decision_id.clone(),
-                                                dep.decision_name.clone(),
-                                                dep.key,
-                                                dep.version,
-                                                drg.drg.id.clone(),
-                                                drg.key,
-                                            )
-                                        })
-                                    })
-                                    .collect::<Vec<_>>()
-                            })
-                            .collect();
-                        let resolved_forms: ResolvedForms = requested_form_ids
-                            .iter()
-                            .filter_map(|id| {
-                                engine.state().forms.get(id).map(|f| {
-                                    (id.clone(), f.key, f.version, f.resource_name.clone())
-                                })
-                            })
-                            .collect();
-                        let resolved_resources: ResolvedResources = requested_resource_ids
-                            .iter()
-                            .filter_map(|id| {
-                                engine.state().resources.get(id).map(|r| {
-                                    (id.clone(), r.key, r.version, r.resource_name.clone())
-                                })
-                            })
-                            .collect();
-                        (
-                            resolved,
-                            resolved_drgs,
-                            resolved_decisions,
-                            resolved_forms,
-                            resolved_resources,
+        > = {
+            // The actor round-trip, commit wait, and deployment fan-out run in
+            // ONE detached owner task (#1855, mirroring the create path's #1582
+            // owner): the deploy actor applies a queued command even after its
+            // reply receiver is dropped, so awaiting any of these inline let a
+            // cancelled caller persist a definition on partition 0 that was
+            // never replicated — and an identical retry emits no definition
+            // events, so it could not repair that. Awaiting the JoinHandle here
+            // only OBSERVES the outcome; dropping it leaves the task running.
+            // Admission (#1932): reserve an owner slot before spawning, or
+            // shed the deploy without spawning anything.
+            let Ok(owner_permit) = self.deploy_owners.clone().try_acquire_owned() else {
+                return Err((
+                    DEPLOY_OWNERS_SATURATED,
+                    "Too many deployments are in flight; retry later".to_string(),
+                ));
+            };
+            let owner = self.clone();
+            // One mixed deployment = ONE command = ONE deployment key shared
+            // by every co-deployed resource, so `bindingType: deployment`
+            // forms / linked resources resolve (#1193). Never split it into
+            // per-kind commands.
+            // Worst-case install records (maximal keys/versions), derived
+            // from the bundle itself for the size admission below (#2284).
+            let worst_install: Vec<Event> =
+                worst_case_replication_events(&processes, &decisions, &forms, &generic_resources)
+                    .into_iter()
+                    .map(|(_, e)| e)
+                    .collect();
+            let command = Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle {
+                processes,
+                decisions,
+                forms,
+                resources: generic_resources,
+            });
+            // The requested ids, resolved against the state the deployment's
+            // OWN apply produced (#2244) — never a later read that a
+            // concurrent redeploy could interleave with.
+            let requested =
+                nano_server_raft::deploy_resolution::DeploymentRequestIds::of_command(&command)
+                    .unwrap_or_default();
+            let task = tokio::spawn(async move {
+                // Released when this owner finishes (#1932).
+                let _owner_permit = owner_permit;
+                // Held until the fan-out finishes: a retry's owner queues
+                // behind any in-flight (possibly cancelled) deploy, so its
+                // success implies every earlier apply is fully replicated.
+                let _serial = owner.deploy_pipeline.clone().lock_owned().await;
+                let (events, resolution) = if owner.deploys_through_raft() {
+                    // Under Raft (#2224, #2229) the deployment is a command in
+                    // partition 0's log: every replica of partition 0 folds
+                    // the SAME events (message-start subscriptions and
+                    // timer-start arming included), so a leader change can
+                    // never leave a replica without them.
+                    // Refuse a deployment whose install record could never
+                    // reach another partition's log (#2284): partition 0
+                    // would commit it and every fan-out/reconcile would be
+                    // rejected for size forever. Size the worst-case record
+                    // shapes (maximal keys/versions) derived from the bundle
+                    // itself, never a context-free dry run: a scratch engine
+                    // lacks cluster state (e.g. variables a timer start
+                    // reads), so a dry run can fail on a deployment the real
+                    // engine accepts and silently skip this check.
+                    if owner.engine.partition_count() > 1
+                        && let Some(need) = crate::raft::oversized_install_record(
+                            &worst_install,
+                            crate::raft::replicated_command_limit_bytes(),
+                            INSTALL_RECORD_HEADROOM_BYTES,
                         )
+                    {
+                        return Err((
+                            DEPLOY_INVALID,
+                            format!(
+                                "a deployed resource's install record (~{need} bytes) \
+                                         exceeds the replicated command limit of {} bytes \
+                                         (derived from NANOBPMN_RAFT_MAX_RPC_BYTES)",
+                                crate::raft::replicated_command_limit_bytes()
+                            ),
+                        ));
+                    }
+                    // The resolution rides the proposal's result: it was
+                    // computed in the same engine turn as the apply (#2244).
+                    let (events, resolution) = owner
+                        .propose_deployment(command)
+                        .await
+                        .map_err(|(status, detail)| (deploy_error_title(status), detail))?;
+                    let Some(resolution) = resolution else {
+                        return Err((
+                            DEPLOY_PARTITION_UNAVAILABLE,
+                            "the deployment's apply returned no resource resolution".to_string(),
+                        ));
                     };
-                // One mixed deployment = ONE command = ONE deployment key shared
-                // by every co-deployed resource, so `bindingType: deployment`
-                // forms / linked resources resolve (#1193). Never split it into
-                // per-kind commands.
-                let command = Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle {
-                    processes,
-                    decisions,
-                    forms,
-                    resources: generic_resources,
-                });
-                let task = tokio::spawn(async move {
-                    // Released when this owner finishes (#1932).
-                    let _owner_permit = owner_permit;
-                    // Held until the fan-out finishes: a retry's owner queues
-                    // behind any in-flight (possibly cancelled) deploy, so its
-                    // success implies every earlier apply is fully replicated.
-                    let _serial = owner.deploy_pipeline.clone().lock_owned().await;
-                    let (events, resolution) = if owner.deploys_through_raft() {
-                        // Under Raft (#2224, #2229) the deployment is a command in
-                        // partition 0's log: every replica of partition 0 folds
-                        // the SAME events (message-start subscriptions and
-                        // timer-start arming included), so a leader change can
-                        // never leave a replica without them.
-                        let (events, _commit) = owner
-                            .propose_partition_command(0, command, false)
-                            .await
-                            .map_err(|(status, detail)| (deploy_error_title(status), detail))?;
-                        let Some(handle) = owner.engine_handle_for(0) else {
-                            return Err((DEPLOY_PARTITION_UNAVAILABLE, raft_group_missing(0).1));
-                        };
-                        (events, handle.with(move |journal| resolve(journal)).await)
-                    } else {
-                        let (events, commit, resolution) = owner
-                            .engine
-                            .deploy_partition()
-                            .with(move |engine: &mut Journal| {
-                                let (events, commit) =
-                                    engine.apply_command(command).map_err(|e| e.to_string())?;
-                                Ok::<_, String>((events, commit, resolve(engine)))
-                            })
-                            .await
-                            .map_err(|detail| (DEPLOY_INVALID, detail))?;
-                        // Durability first.
-                        commit.wait().await;
-                        (events, resolution)
-                    };
-                    // Replicate the new definition(s) to the other local
-                    // partitions so any of them can instantiate the process (the
-                    // deployment itself is journaled only on partition 0;
-                    // replication is in-memory and re-derived on restart), and
-                    // under Raft (RF>1) into any follower replica engine actors of
-                    // the OTHER partitions. An idempotent redeploy emits no
-                    // events, so these are no-ops.
+                    (events, resolution)
+                } else {
+                    let (events, commit, resolution) = owner
+                        .engine
+                        .deploy_partition()
+                        .with(move |engine: &mut Journal| {
+                            let (events, commit) =
+                                engine.apply_command(command).map_err(|e| e.to_string())?;
+                            let resolution =
+                                nano_server_raft::deploy_resolution::resolve_deployment(
+                                    engine.state(),
+                                    &requested,
+                                );
+                            Ok::<_, String>((events, commit, resolution))
+                        })
+                        .await
+                        .map_err(|detail| (DEPLOY_INVALID, detail))?;
+                    // Durability first.
+                    commit.wait().await;
+                    (events, resolution)
+                };
+                // Replicate the new definition(s) to the other local
+                // partitions so any of them can instantiate the process (the
+                // deployment itself is journaled only on partition 0;
+                // replication is in-memory and re-derived on restart), and
+                // under Raft (RF>1) into any follower replica engine actors of
+                // the OTHER partitions. An idempotent redeploy emits no
+                // events, so these are no-ops.
+                if owner.deploys_through_raft() {
+                    // Under Raft every other partition takes the deployment
+                    // through its OWN log (#2284): no replica of any
+                    // partition holds a definition its log did not deliver.
+                    owner.install_through_partition_logs(&events).await;
+                } else {
                     owner.replicate_deployment(&events).await;
                     owner.install_into_raft_replicas(&events).await;
                     // Peer broadcast belongs to the same detached, serialized
@@ -21333,28 +22749,29 @@ impl ServerImpl {
                     // deployment request carries no `operationReference` yet
                     // (camunda#67491 re-sync) — `None`.
                     owner.broadcast_deployment(&events, None).await;
-                    let (
-                        resolved,
-                        resolved_drgs,
-                        resolved_decisions,
-                        resolved_forms,
-                        resolved_resources,
-                    ) = resolution;
-                    Ok((
-                        events,
-                        Commit::ready(),
-                        resolved,
-                        resolved_drgs,
-                        resolved_decisions,
-                        resolved_forms,
-                        resolved_resources,
-                    ))
-                });
-                match task.await {
-                    Ok(r) => r,
-                    Err(e) => Err((DEPLOY_INVALID, format!("deployment owner task failed: {e}"))),
                 }
-            };
+                let nano_server_raft::deploy_resolution::DeploymentResolution {
+                    processes: resolved,
+                    drgs: resolved_drgs,
+                    decisions: resolved_decisions,
+                    forms: resolved_forms,
+                    resources: resolved_resources,
+                } = resolution;
+                Ok((
+                    events,
+                    Commit::ready(),
+                    resolved,
+                    resolved_drgs,
+                    resolved_decisions,
+                    resolved_forms,
+                    resolved_resources,
+                ))
+            });
+            match task.await {
+                Ok(r) => r,
+                Err(e) => Err((DEPLOY_INVALID, format!("deployment owner task failed: {e}"))),
+            }
+        };
         let (
             events,
             _durable,
@@ -21537,6 +22954,18 @@ impl ServerImpl {
         // the caller mid-install must neither drop a pending `Commit` nor
         // abandon the fan-out. The owner runs to completion regardless; the
         // caller merely awaits its handle.
+        // Under Raft every partition takes its deployments through its own log
+        // (#2284): an out-of-log broadcast install (a legacy frame from a
+        // pre-#2284 sender) would hand replicas definitions their logs never
+        // delivered, so it is refused — the deployment log reconciler delivers
+        // the deployment instead.
+        if !self.log_deployed_partitions_now().is_empty() {
+            tracing::warn!(
+                "ignoring an out-of-log deployment broadcast under Raft (#2284); partition \
+                 logs deliver deployments"
+            );
+            return;
+        }
         let owner = self.clone();
         let task = tokio::spawn(async move {
             // Partition 0 folds deployments from its Raft log once this node
@@ -21675,6 +23104,21 @@ impl ServerImpl {
             return leader;
         }
         topology.owner_of(0)
+    }
+
+    /// The nodes a forwarded deploy-partition request is tried on, in order
+    /// (#2245). A node hosting a Raft member of partition 0 knows its leader,
+    /// so it forwards to [`deploy_target_node`](Self::deploy_target_node)
+    /// only. A Raft-replicated gateway outside partition 0's replica set
+    /// cannot see the leader: it probes the static owner first, then the rest
+    /// of the replica set, each at most once — the peers never re-forward, so
+    /// the probe is bounded and cannot loop.
+    fn deploy_forward_order(&self) -> Vec<u32> {
+        let preferred = self.deploy_target_node();
+        if self.raft.get(0).is_some() || !self.raft_replicated() {
+            return vec![preferred];
+        }
+        deploy_leader_probe::probe_order(preferred, &self.engine.topology().replicas_of(0))
     }
 
     /// Broadcasts an already-minted deployment's `ProcessDeployed` events to every
@@ -21849,9 +23293,6 @@ impl ServerImpl {
             // under RF>1), there is no owned actor, so we build a dedicated
             // replica engine actor here (seeded with the current deployments) for
             // the state machine to apply the replicated log into.
-            // #2241: set when this node owns partition 0 and its dir holds
-            // unmarked legacy state (hosted held, then compacted).
-            let mut p0_owner_legacy = false;
             for p in topology.replica_partitions() {
                 // Phase E hand-off (NANOBPMN_RECLAIM_HANDOFF): defer hosting a
                 // partition this node OWNS until AFTER the incumbent probe below.
@@ -21915,24 +23356,25 @@ impl ServerImpl {
                 } else {
                     raft_log_dir_for(p)
                 };
-                // #2241 upgrade repair: a legacy partition-0 replica that never
-                // folded deployments from the Raft log resyncs from the owner.
-                let log_dir = if p == 0 {
-                    match repair_partition0_or_bar_gc(
-                        log_dir,
-                        topology.is_local(0),
-                        &server.gc_recovery_incomplete,
-                    ) {
-                        P0Hosting::Host(dir) => dir,
-                        P0Hosting::OwnerLegacy(dir) => {
-                            p0_owner_legacy = true;
-                            Some(dir)
-                        }
-                        // The helper already barred the GC sweep (#2241).
-                        P0Hosting::Fenced => continue,
+                // #2241/#2284 upgrade cutover: a legacy replica of ANY
+                // partition (its log never delivered deployments, which
+                // reached it out of the log) resyncs from the static owner's
+                // snapshot; the owner compacts its legacy log first, so no
+                // replica ever replays retained pre-upgrade creates without
+                // the definitions they resolved.
+                let mut owner_legacy = false;
+                let log_dir = match repair_partition0_or_bar_gc(
+                    log_dir,
+                    topology.is_local(p),
+                    &server.gc_recovery_incomplete,
+                ) {
+                    P0Hosting::Host(dir) => dir,
+                    P0Hosting::OwnerLegacy(dir) => {
+                        owner_legacy = true;
+                        Some(dir)
                     }
-                } else {
-                    log_dir
+                    // The helper already barred the GC sweep (#2241).
+                    P0Hosting::Fenced => continue,
                 };
                 // One core per partition (issue #1455): construct + register under
                 // the partition's rebuild lock, and skip if a concurrent
@@ -21942,17 +23384,19 @@ impl ServerImpl {
                 if server.raft_registry().get(p).is_some() {
                     continue;
                 }
-                let hosted = if p == 0 && p0_owner_legacy {
+                let hosted = if owner_legacy {
                     // #2241: replication held until the legacy log is compacted.
                     let Some(dir) = log_dir else {
                         continue;
                     };
-                    host_legacy_partition0_owner(
+                    host_legacy_partition_owner(
                         topology.node_id as u64,
+                        p,
                         engine,
                         transport.clone(),
                         dir.clone(),
                         evict_terminal,
+                        server.legacy_deploy_source(),
                     )
                     .await
                 } else {
@@ -22059,11 +23503,11 @@ impl ServerImpl {
                             false,
                         )
                         .await
-                    } else if p == 0 {
-                        // #2241: resuming the owner's on-disk lineage takes the
-                        // same legacy repair as the non-deferred hosting loop.
+                    } else {
+                        // #2241/#2284: resuming the owner's on-disk lineage takes
+                        // the same legacy cutover as the non-deferred loop.
                         match repair_partition0_or_bar_gc(
-                            raft_log_dir_for(0),
+                            raft_log_dir_for(p),
                             true,
                             &server.gc_recovery_incomplete,
                         ) {
@@ -22079,28 +23523,20 @@ impl ServerImpl {
                                 .await
                             }
                             P0Hosting::OwnerLegacy(dir) => {
-                                host_legacy_partition0_owner(
+                                host_legacy_partition_owner(
                                     me,
+                                    p,
                                     engine,
                                     transport.clone(),
                                     dir,
                                     false,
+                                    server.legacy_deploy_source(),
                                 )
                                 .await
                             }
                             // The helper already barred the GC sweep (#2241).
                             P0Hosting::Fenced => continue,
                         }
-                    } else {
-                        crate::raft::RaftPartition::bootstrap_member(
-                            me,
-                            p,
-                            engine,
-                            transport.clone(),
-                            raft_log_dir_for(p),
-                            false,
-                        )
-                        .await
                     };
                     match hosted {
                         Ok(part) => {
@@ -24187,11 +25623,7 @@ impl ServerImpl {
             // Under Raft, partition 0 folds deployments only from its own log:
             // neither the recovery broadcast nor the rebuild seed may install a
             // sibling's deployment copy into it (#2241).
-            let log_deployed = log_deployed_partitions(
-                self.raft.get(0).is_some(),
-                self.raft_replicated(),
-                self.engine.topology().is_replica(0),
-            );
+            let log_deployed = self.log_deployed_partitions_now();
             let recovery = seglog::recover_multi_scoped_log_deployed(
                 &dir,
                 &owned,
@@ -24653,7 +26085,7 @@ impl ServerImpl {
             FEATURE_CLUSTER_VARIABLES as CV, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
             FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
-            FEATURE_REPLICATED_LENIENT_COMPLETION as LC,
+            FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
@@ -24662,7 +26094,7 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 6] = [LC, CV, MB, MCA, EGR, MCA2];
+        const FEATURES: [&str; 7] = [LC, CV, MB, MCA, EGR, MCA2, RD];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
@@ -24690,6 +26122,7 @@ impl ServerImpl {
                         engine.message_correlation_ack_required(),
                         engine.event_gateway_runtime_latched(),
                         engine.message_correlation_ack_v2_required(),
+                        engine.resource_deletion_ever_used(),
                     ]
                 }),
             )
@@ -24775,7 +26208,16 @@ impl ServerImpl {
         {
             return Some(h.clone());
         }
-        let Some(seed) = self.current_deployment_events().await else {
+        // A partition whose log delivers its deployments (#2224, #2284) is
+        // never seeded: seeding would hand the replica definitions its log
+        // has not delivered yet and diverge it from its leader.
+        let log_deployed = self.log_deployed_partitions_now().contains(&p);
+        let seed = if log_deployed {
+            Some(Vec::new())
+        } else {
+            self.current_deployment_events().await
+        };
+        let Some(seed) = seed else {
             tracing::error!(
                 partition = p,
                 "raft: cannot build a replica engine for partition {p}: the deployment seed \
@@ -24818,11 +26260,11 @@ impl ServerImpl {
         // would turn the logged deploy into an idempotent no-op on this replica
         // (no message-start subscription, no timer-start arming) and diverge it
         // from its leader.
-        if p != 0 && !seed.is_empty() {
+        if !log_deployed && !seed.is_empty() {
             journal.install_deployment(&seed);
         }
         let handle = DeepthiHandle::spawn(journal, p, None);
-        if p == 0 {
+        if log_deployed {
             // Partition 0's replica takes no fan-in and no re-seed (#2224), so
             // it is fully initialized at construction.
             return Some(
@@ -25342,6 +26784,261 @@ impl ServerImpl {
         }
     }
 
+    /// Delivers deployment records committed on partition 0 to every other
+    /// partition THROUGH THAT PARTITION'S OWN RAFT LOG (#2284), as a
+    /// [`Command::InstallDeployment`]: each replica of the partition installs
+    /// the definitions at the same log index, so no replica ever holds a
+    /// definition (or suspension state) its log did not deliver — the
+    /// structural cure for definition-lag divergence. Proposed locally when
+    /// this node leads the partition, else forwarded to its leader.
+    ///
+    /// Partition 0 has already committed, so a partition that cannot take the
+    /// install right now (no leader mid-election, unreachable peer) does not
+    /// fail the caller: it marks the deployment log reconciler pending, which
+    /// re-proposes partition 0's whole deployment set to every partition
+    /// (idempotent, applied in log order) until one pass lands everywhere.
+    async fn install_through_partition_logs(&self, events: &Arc<Vec<Event>>) {
+        let carried: Vec<Event> = events
+            .iter()
+            .filter(|e| e.is_deployment())
+            .cloned()
+            .collect();
+        if carried.is_empty() {
+            return;
+        }
+        // Ordered batches that each pass Raft admission (#2284): an
+        // accumulated reconciliation set can exceed one command's limit.
+        let batches = crate::raft::chunk_install_deployment(
+            carried,
+            crate::raft::replicated_command_limit_bytes(),
+        );
+        let partition_count = self.engine.partition_count() as u64;
+        for p in 1..partition_count {
+            // Batches go in order; a later batch may depend on an earlier one
+            // (a DRG before its decisions), so a failure stops this partition.
+            for batch in &batches {
+                if let Err((status, detail)) =
+                    self.install_through_partition_log(p, batch.clone()).await
+                {
+                    tracing::warn!(
+                        partition = p,
+                        status,
+                        "deployment install through partition {p}'s log deferred to the \
+                         reconciler: {detail}"
+                    );
+                    self.deployment_log_reconcile
+                        .pending
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Proposes one [`Command::InstallDeployment`] into partition `p`'s log on
+    /// `p`'s CURRENT leader, discovered through `p`'s replica set (#2284): the
+    /// locally known leader first, then the static owner, then every other
+    /// replica (see [`install_route_candidates`]). A candidate that is not the
+    /// leader answers a retryable 503 and the next is tried, so a partition led
+    /// by a survivor this node does not replicate with is still reached while
+    /// its static owner is down.
+    async fn install_through_partition_log(
+        &self,
+        p: u64,
+        events: Vec<Event>,
+    ) -> Result<(), (u16, String)> {
+        let topology = self.engine.topology();
+        let me = topology.node_id;
+        let hosted_leader = self.raft.get(p).map(|part| {
+            part.raft
+                .metrics()
+                .borrow()
+                .current_leader
+                .and_then(|l| u32::try_from(l).ok())
+        });
+        let candidates = install_route_candidates(me, hosted_leader, &topology.replicas_of(p));
+        let mut last = (503, format!("no replica of partition {p} to install into"));
+        for target in candidates {
+            let outcome = match target {
+                InstallRoute::Local => {
+                    self.propose_deployment_install_local(p, events.clone())
+                        .await
+                }
+                // The peer bounds its own proposal; this outer bound also
+                // covers a hung link, with slack for the peer's answer.
+                InstallRoute::Peer(node) => {
+                    bounded_install(DEPLOYMENT_INSTALL_TIMEOUT * 2, p, async {
+                        match self.peer_link(node).await {
+                            Ok(link) => match link
+                                .install_deployment_into_partition(events.clone(), p)
+                                .await
+                            {
+                                Ok(r) if r.status == 200 => Ok(()),
+                                Ok(r) => Err((r.status, peer_detail(&r))),
+                                Err(e) => Err((503, e.to_string())),
+                            },
+                            Err(e) => Err(e),
+                        }
+                    })
+                    .await
+                }
+            };
+            match outcome {
+                Ok(()) => return Ok(()),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// Proposes a [`Command::InstallDeployment`] into partition `p`'s log on
+    /// this node, which must lead `p` (else a retryable 503). Also the handler
+    /// behind a partition-scoped `InstallDeployment` frame (#2284).
+    pub(crate) async fn propose_deployment_install_local(
+        &self,
+        p: u64,
+        events: Vec<Event>,
+    ) -> Result<(), (u16, String)> {
+        if self.raft.get(p).is_none() {
+            return Err((503, format!("this node hosts no member of partition {p}")));
+        }
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        bounded_install(DEPLOYMENT_INSTALL_TIMEOUT, p, async {
+            let (_events, commit) = self
+                .propose_partition_command(key, Command::InstallDeployment { events }, false)
+                .await?;
+            commit.wait().await;
+            Ok(())
+        })
+        .await
+    }
+
+    /// One deployment-log reconcile pass (#2284): while this node leads
+    /// partition 0, re-proposes partition 0's whole current deployment set
+    /// (definitions, DRGs, forms, resources and suspension state) into every
+    /// other partition's log. Runs once per partition-0 leadership term — which
+    /// covers a leader that crashed mid-fan-out and the upgrade boundary from
+    /// out-of-log installs — and again after any deferred install. Serialized
+    /// with deployments (`deploy_pipeline`), so it never interleaves with a
+    /// fan-out. Idempotent: every install is applied in log order and never
+    /// regresses newer state.
+    async fn reconcile_deployment_logs(&self) -> ReconcileOutcome {
+        let barrier = async {
+            let Some(part) = self.raft.get(0) else {
+                return false;
+            };
+            matches!(
+                tokio::time::timeout(
+                    DEPLOYMENT_LOG_BARRIER_TIMEOUT,
+                    part.raft.ensure_linearizable()
+                )
+                .await,
+                Ok(Ok(_))
+            )
+        };
+        self.reconcile_deployment_logs_with(barrier).await
+    }
+
+    /// [`Self::reconcile_deployment_logs`] with partition 0's read barrier
+    /// injected. The deployment set is read only AFTER the barrier proves this
+    /// leader has applied every entry committed before its term — a new leader
+    /// can be elected before applying its predecessor's committed deployment,
+    /// and a set read then would omit it while the pass still recorded the
+    /// term. A failed or timed-out barrier leaves the pass uncompleted (term
+    /// unrecorded, `pending` kept), so the next tick retries.
+    async fn reconcile_deployment_logs_with(
+        &self,
+        barrier: impl std::future::Future<Output = bool>,
+    ) -> ReconcileOutcome {
+        use std::sync::atomic::Ordering;
+        let reconcile = &self.deployment_log_reconcile;
+        if !self.deploys_through_raft() || self.engine.partition_count() < 2 {
+            return ReconcileOutcome::Skipped;
+        }
+        let me = self.engine.topology().node_id as u64;
+        let leader_term = || {
+            self.raft.get(0).and_then(|part| {
+                let metrics = part.raft.metrics();
+                let m = metrics.borrow();
+                (m.current_leader == Some(me)).then_some(m.current_term)
+            })
+        };
+        let Some(term) = leader_term() else {
+            return ReconcileOutcome::Skipped;
+        };
+        if reconcile.term.load(Ordering::SeqCst) == term
+            && !reconcile.pending.load(Ordering::SeqCst)
+        {
+            return ReconcileOutcome::Skipped;
+        }
+        let _serial = self.deploy_pipeline.clone().lock_owned().await;
+        if !barrier.await || leader_term() != Some(term) {
+            return ReconcileOutcome::BarrierFailed;
+        }
+        let Some(handle) = self.engine_handle_for(0) else {
+            return ReconcileOutcome::Skipped;
+        };
+        // Bounded, non-panicking read (#2284 round 12), as in
+        // `current_deployment_events`: a stalled or dead partition-0 actor must
+        // neither hold `deploy_pipeline` forever nor panic this detached
+        // reconciler. On failure the state is left untouched (`pending` stays
+        // set, `term` unadvanced) so a later tick retries.
+        if !handle.is_alive() {
+            return ReconcileOutcome::BarrierFailed;
+        }
+        let Some(events) = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(|journal| deployment_replication_events(journal)),
+        )
+        .await
+        .ok()
+        .flatten() else {
+            return ReconcileOutcome::BarrierFailed;
+        };
+        reconcile.pending.store(false, Ordering::SeqCst);
+        let events = Arc::new(events);
+        // A deferral during this pass re-arms `pending`.
+        self.install_through_partition_logs(&events).await;
+        reconcile.term.store(term, Ordering::SeqCst);
+        ReconcileOutcome::Ran
+    }
+
+    /// Runs [`Self::reconcile_deployment_logs`] on a fixed tick for the life of
+    /// the server (#2284). A no-op unless Raft is enabled with more than one
+    /// partition.
+    fn spawn_deployment_log_reconciler(&self) {
+        if !raft_enabled() || self.engine.partition_count() < 2 {
+            return;
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(DEPLOYMENT_LOG_RECONCILE_INTERVAL).await;
+                server.reconcile_deployment_logs().await;
+            }
+        });
+    }
+
+    /// This node's legacy deployment-copy journal, as `(partition, handle)`
+    /// (#2284 round 8): see [`legacy_deploy_source_partition`]. Both legacy
+    /// cutover call sites restore unjournaled sibling copies from it, so a
+    /// node that does not own partition 0 still restores them.
+    fn legacy_deploy_source(&self) -> Option<(u64, DeepthiHandle)> {
+        let p = legacy_deploy_source_partition(&self.engine.topology().local_partitions())?;
+        self.engine.local_for_partition(p).cloned().map(|h| (p, h))
+    }
+
+    /// [`log_deployed_partitions`] for this node's live topology and Raft
+    /// registry (#2284): the single source for every runtime seed site.
+    fn log_deployed_partitions_now(&self) -> Vec<u64> {
+        log_deployed_partitions(
+            self.raft.get(0).is_some(),
+            self.raft_replicated(),
+            self.engine.topology().is_replica(0),
+            self.engine.partition_count() as u64,
+        )
+    }
+
     /// Fans a deployment into every replica engine actor (followers under RF>1) so
     /// a replicated `CreateInstance` for the new definition applies successfully on
     /// every replica. A no-op (and zero overhead) when this node hosts no replica
@@ -25351,10 +27048,11 @@ impl ServerImpl {
         // deployment from partition 0's Raft log (#2224, #2229), and an engine
         // that already held the definition would apply the logged deploy as an
         // idempotent no-op and diverge from its leader.
+        let log_deployed = self.log_deployed_partitions_now();
         let handles: Vec<DeepthiHandle> = {
             let map = self.raft_replicas.lock().unwrap_or_else(|e| e.into_inner());
             map.iter()
-                .filter(|(p, _)| **p != 0)
+                .filter(|(p, _)| **p != 0 && !log_deployed.contains(p))
                 .map(|(_, h)| h.clone())
                 .collect()
         };
@@ -26914,7 +28612,7 @@ impl ServerImpl {
                 .map_err(|e| match e {
                     // Leadership race on the batched write is retryable, not 500. #1306.
                     crate::raft::ProposeError::Leader => {
-                        (503, format!("partition {p} leader unavailable; retry"))
+                        (503, crate::deploy_leader_probe::leader_unavailable_detail(p))
                     }
                     other => (500, other.to_string()),
                 })
@@ -27104,6 +28802,47 @@ impl ServerImpl {
         record_stream_outcome: bool,
         operation_reference: Option<i64>,
     ) -> Result<(Arc<Vec<Event>>, Commit), (u16, String)> {
+        self.propose_partition_outcome(key, command, record_stream_outcome, operation_reference)
+            .await
+            .map(|(events, _)| (events, Commit::ready()))
+    }
+
+    /// Proposes a deployment through partition 0's log (#2224), returning its
+    /// events AND the requested resources' metadata resolved in the SAME
+    /// engine turn as the apply (#2244) — so a concurrent redeploy (e.g. on a
+    /// new leader after a failover) can never interleave between the apply and
+    /// the read-back and mix metadata across deployments.
+    async fn propose_deployment(
+        &self,
+        command: Command,
+    ) -> Result<
+        (
+            Arc<Vec<Event>>,
+            Option<nano_server_raft::deploy_resolution::DeploymentResolution>,
+        ),
+        (u16, String),
+    > {
+        self.propose_partition_outcome(0, command, false, None)
+            .await
+    }
+
+    /// The shared Raft propose funnel behind
+    /// [`propose_partition_command_ref`](Self::propose_partition_command_ref)
+    /// and [`propose_deployment`](Self::propose_deployment): the committed
+    /// events plus any apply-time deployment resolution.
+    async fn propose_partition_outcome(
+        &self,
+        key: Key,
+        command: Command,
+        record_stream_outcome: bool,
+        operation_reference: Option<i64>,
+    ) -> Result<
+        (
+            Arc<Vec<Event>>,
+            Option<nano_server_raft::deploy_resolution::DeploymentResolution>,
+        ),
+        (u16, String),
+    > {
         let p = partition_of(key);
         // Bounded completion write-pause (ADR 0019): while this node is handing
         // `p` back to its returning owner, pause job-mutation writes so the raft
@@ -27123,7 +28862,10 @@ impl ServerImpl {
             if record_stream_outcome {
                 crate::metrics::record_complete_outcome("leader_reject");
             }
-            return Err((503, format!("partition {p} leader unavailable; retry")));
+            return Err((
+                503,
+                crate::deploy_leader_probe::leader_unavailable_detail(p),
+            ));
         }
         let response = part
             .propose_result_ref(command, now_millis(), operation_reference)
@@ -27137,9 +28879,10 @@ impl ServerImpl {
                     // `client_write`, so leadership can still turn over while the
                     // command is queued. That `ForwardToLeader` race is retryable
                     // (503), not an internal fault (500). #1306.
-                    crate::raft::ProposeError::Leader => {
-                        (503, format!("partition {p} leader unavailable; retry"))
-                    }
+                    crate::raft::ProposeError::Leader => (
+                        503,
+                        crate::deploy_leader_probe::leader_unavailable_detail(p),
+                    ),
                     other => (500, other.to_string()),
                 }
             })?;
@@ -27152,7 +28895,7 @@ impl ServerImpl {
         self.spawn_routing_if_needed(&response.events, operation_reference);
         self.observe_job_sojourn(&response.events, now_millis());
         self.record_adhoc_events(&response.events);
-        Ok((Arc::new(response.events), Commit::ready()))
+        Ok((Arc::new(response.events), response.deployment))
     }
 
     async fn job_worker_metadata(&self, job_key: Key) -> Option<(String, Option<String>)> {
@@ -27502,9 +29245,9 @@ impl ServerImpl {
     /// [`crate::drain_guard::DrainGuard::take_credits`], not by rejecting creates —
     /// so only the hard valve surfaces as an admission shed. Returns the
     /// client-facing retry reason.
-    fn drain_guard_shed(&self) -> Option<String> {
+    fn drain_guard_shed(&self, probe: ShedProbe) -> Option<String> {
         if self.drain_guard.is_halted() {
-            crate::metrics::record_admission_shed("drain_halt");
+            probe.record("drain_halt");
             return Some(
                 "Admission control: completion drain stalled (~0 completions/s while a \
                  large active backlog is held); halting new instance creation until the \
@@ -27683,6 +29426,13 @@ impl ServerImpl {
     ///   disk, so in admission mode these rails bite far later than the
     ///   latency gate would have.
     pub(crate) fn admission_shed(&self) -> Option<String> {
+        self.admission_shed_probe(ShedProbe::Enforce)
+    }
+
+    /// [`Self::admission_shed`] with an explicit [`ShedProbe`]: an
+    /// [`ShedProbe::Observe`] evaluation (placement load polling) decides
+    /// identically but never counts a shed, since nothing was rejected.
+    pub(crate) fn admission_shed_probe(&self, probe: ShedProbe) -> Option<String> {
         // Drain-stall guard hard valve (always on, both SLA modes): the liveness
         // rail. If the completion drain has fully stalled with a large backlog
         // held, shed new creates *first* — before any latency/memory rail — so
@@ -27690,7 +29440,17 @@ impl ServerImpl {
         // the drain can recover. (The soft servo does not shed here; it paces
         // intake at the submission-credit layer.) Cheapest possible check (a
         // relaxed atomic load on a flag the ~1 Hz monitor publishes).
-        if let Some(reason) = self.drain_guard_shed() {
+        if let Some(reason) = self.drain_guard_shed(probe) {
+            return Some(reason);
+        }
+        // Disk-pressure rail (#1781, always on, both SLA modes): free disk is
+        // below the history reserve, so stop starting new instances (in-flight
+        // work keeps completing) rather than run into an ENOSPC abort or delete
+        // history the operator never agreed to lose. One relaxed load.
+        if let Some(reason) =
+            disk_pressure_shed_reason(nano_server_storage::disk_pressure::global())
+        {
+            probe.record("disk_pressure");
             return Some(reason);
         }
         let cq_limit = self.admission_max_create_queue;
@@ -27719,7 +29479,7 @@ impl ServerImpl {
         // gathered in memory toward an OOM — the coarse resident-byte rails below
         // are the late backstop, this is the early one.
         if cq_limit > 0 && create_queue >= cq_limit {
-            crate::metrics::record_admission_shed("create_queue");
+            probe.record("create_queue");
             return Some(format!(
                 "Admission control: create queue depth {create_queue} at or above the \
                  configured limit of {cq_limit}. Retry after a backoff."
@@ -27740,7 +29500,7 @@ impl ServerImpl {
         if latency_mode && backlog_limit > 0 {
             let backlog = self.runnable_backlog.load(Ordering::Relaxed);
             if backlog >= backlog_limit {
-                crate::metrics::record_admission_shed("active_backlog");
+                probe.record("active_backlog");
                 return Some(format!(
                     "Admission control: {backlog} runnable jobs at or above the \
                      active-backlog cap of {backlog_limit}.{}",
@@ -27748,7 +29508,7 @@ impl ServerImpl {
                 ));
             }
             if create_queue >= backlog_limit {
-                crate::metrics::record_admission_shed("create_backlog");
+                probe.record("create_backlog");
                 return Some(format!(
                     "Admission control: create backlog {create_queue} at or above the \
                      active-backlog cap of {backlog_limit}.{}",
@@ -27775,7 +29535,7 @@ impl ServerImpl {
         if self.pipeline_bytes_watermark > 0 {
             let bytes = self.pipeline_bytes.load(Ordering::Relaxed);
             if bytes >= self.pipeline_bytes_watermark {
-                crate::metrics::record_admission_shed("pipeline_bytes");
+                probe.record("pipeline_bytes");
                 return Some(format!(
                     "Admission control: in-flight create payload {} MiB at or above the \
                      configured watermark of {} MiB. Retry after a backoff.",
@@ -27798,7 +29558,7 @@ impl ServerImpl {
         if self.mem_watermark_bytes > 0 {
             let resident = self.mem_pressure_bytes.load(Ordering::Relaxed);
             if resident >= self.mem_watermark_bytes {
-                crate::metrics::record_admission_shed("mem_watermark");
+                probe.record("mem_watermark");
                 return Some(format!(
                     "Admission control: resident memory {} MiB at or above the \
                      configured watermark of {} MiB. Retry after a backoff.",
@@ -27822,10 +29582,15 @@ impl ServerImpl {
     /// by the receiving-peer create path (to shed back to the ingress node for
     /// rerouting) and by [`create_load_index`](Self::create_load_index).
     pub(crate) fn create_should_shed(&self) -> Option<String> {
+        self.create_should_shed_probe(ShedProbe::Enforce)
+    }
+
+    /// [`Self::create_should_shed`] with an explicit [`ShedProbe`].
+    pub(crate) fn create_should_shed_probe(&self, probe: ShedProbe) -> Option<String> {
         if self.submission_pressure() {
             return Some("Backpressure: create-processing concurrency at capacity.".to_string());
         }
-        self.admission_shed()
+        self.admission_shed_probe(probe)
     }
 
     /// ADR-0020 **Tier-2** per-process-definition admission gate. Given a create's
@@ -28027,7 +29792,10 @@ impl ServerImpl {
     /// of relaxed atomic loads plus the admission-gate checks, no engine
     /// round-trip beyond the create-queue gauge.
     pub(crate) fn create_load_index(&self) -> i64 {
-        if self.create_should_shed().is_some() {
+        // Observe: polling the load index rejects nothing, so it must not
+        // count admission sheds (it would inflate nanobpm_admission_shed_total
+        // on every gossip/placement poll while a rail is tripped).
+        if self.create_should_shed_probe(ShedProbe::Observe).is_some() {
             crate::placement::SHED_LOAD
         } else {
             self.create_occupancy_index()
@@ -28498,16 +30266,9 @@ impl ServerImpl {
         let operation_reference = body.operation_reference;
         let key =
             self.drive_process_instance_batch(op_type, items, move |server, instance| async move {
-                match server
-                    .delete_process_instance_history_core(instance, operation_reference)
+                server
+                    .delete_history_batch_item(instance, operation_reference)
                     .await
-                {
-                    TransitionInstanceOutcome::Ok => Ok(()),
-                    TransitionInstanceOutcome::Conflict(d)
-                    | TransitionInstanceOutcome::NotFound(d)
-                    | TransitionInstanceOutcome::Unavailable(d)
-                    | TransitionInstanceOutcome::Internal(d) => Err(d),
-                }
             });
         Ok(Resp::Status200_TheBatchOperationRequestWasCreated(
             models::BatchOperationCreatedResult::new(key.to_string(), op_type),
@@ -31674,6 +33435,129 @@ pub(crate) fn recovery_counts(server: &ServerImpl) -> RecoveryCounts {
     c
 }
 
+/// One local Raft replica's progress, as read from openraft's metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RaftProgressRow {
+    partition: u64,
+    last_applied: u64,
+    last_log: u64,
+    /// openraft's committed index, reported only by the partition's leader
+    /// (`None` on followers). Committed entries are never
+    /// truncated, so this is a safe post-load catch-up target, unlike the
+    /// longest `last_log`, whose uncommitted suffix a new leader may discard.
+    committed: Option<u64>,
+}
+
+/// Upper bound on the `/metrics` scrape's round-trip to the openraft core for
+/// the leader's committed index (#2296 review). This is ONE deadline shared by
+/// every locally led partition, not a per-partition budget: N wedged cores must
+/// not add N timeouts and overrun the console's 1.5 s peer-scrape timeout.
+const RAFT_PROGRESS_COMMITTED_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Collects [`RaftProgressRow`]s for every Raft partition replica hosted on
+/// this node. The Raft registry is the single source of truth: a group
+/// registered without `NANOBPMN_RAFT` (e.g. RF>1) is still reported, and a
+/// node with no registered group reports nothing.
+///
+/// The leader's `committed` is read from openraft's own committed state
+/// (`with_raft_state`, as `compact_to_applied` does), never re-derived from the
+/// replication matches: openraft's commit rule also requires the entry to be
+/// from the leader's term and separate majorities for joint voter sets, so a
+/// match-majority can name a discardable suffix (#2296 review).
+async fn raft_progress_rows(server: &ServerImpl) -> Vec<RaftProgressRow> {
+    let mut rows = Vec::new();
+    let deadline = tokio::time::Instant::now() + RAFT_PROGRESS_COMMITTED_TIMEOUT;
+    for p in 0..server.engine.topology().num_partitions {
+        let Some(part) = server.raft_registry().get(p) else {
+            continue;
+        };
+        let (last_applied, last_log, is_leader) = {
+            let metrics = part.raft.metrics();
+            let m = metrics.borrow();
+            (
+                m.last_applied.map(|l| l.index).unwrap_or(0),
+                m.last_log_index.unwrap_or(0),
+                m.current_leader == Some(m.id),
+            )
+        };
+        let committed = if is_leader && tokio::time::Instant::now() < deadline {
+            // Bounded by the scrape-wide deadline: a saturated or wedged Raft
+            // core (the stalled-replica case these gauges expose) must never
+            // block the whole scrape. On timeout, an expired deadline or Fatal
+            // we emit no `committed` row; applied/log rows are always kept.
+            tokio::time::timeout_at(
+                deadline,
+                part.raft
+                    .with_raft_state(|st| st.committed.map(|l| l.index).unwrap_or(0)),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+        } else {
+            None
+        };
+        rows.push(RaftProgressRow {
+            partition: p,
+            last_applied,
+            last_log,
+            committed,
+        });
+    }
+    rows
+}
+
+/// Renders the per-replica Raft progress gauges (#2296). Empty input renders
+/// nothing, so a non-Raft node exposes no series.
+fn render_raft_progress(rows: &[RaftProgressRow]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if rows.is_empty() {
+        return out;
+    }
+    out.push_str(
+        "# HELP nanobpm_raft_last_applied_index Raft log index applied to this \
+         replica's state machine, per partition (computed on scrape).\n\
+         # TYPE nanobpm_raft_last_applied_index gauge\n",
+    );
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "nanobpm_raft_last_applied_index{{partition=\"{}\"}} {}",
+            r.partition, r.last_applied
+        );
+    }
+    out.push_str(
+        "# HELP nanobpm_raft_last_log_index Last Raft log index appended to this \
+         replica's log, per partition (computed on scrape).\n\
+         # TYPE nanobpm_raft_last_log_index gauge\n",
+    );
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "nanobpm_raft_last_log_index{{partition=\"{}\"}} {}",
+            r.partition, r.last_log
+        );
+    }
+    if rows.iter().any(|r| r.committed.is_some()) {
+        out.push_str(
+            "# HELP nanobpm_raft_committed_index Raft committed log index (openraft's \
+             commit state), per partition, reported by the partition leader only \
+             (computed on scrape).\n\
+             # TYPE nanobpm_raft_committed_index gauge\n",
+        );
+        for r in rows {
+            if let Some(c) = r.committed {
+                let _ = writeln!(
+                    out,
+                    "nanobpm_raft_committed_index{{partition=\"{}\"}} {}",
+                    r.partition, c
+                );
+            }
+        }
+    }
+    out
+}
+
 /// Builds the Prometheus text-exposition body for `GET /metrics`, including the
 /// base registry, jemalloc gauges, and two **scrape-computed** gauges promoted
 /// so console-less nodes report full fidelity (ADR 0035): the live active
@@ -31681,7 +33565,7 @@ pub(crate) fn recovery_counts(server: &ServerImpl) -> RecoveryCounts {
 /// computed here, on scrape — never in the engine tick loop — so a scrape is
 /// full-fidelity yet imposes zero steady-state cost and never perturbs a running
 /// perf demo.
-fn metrics_body(server: &ServerImpl) -> String {
+async fn metrics_body(server: &ServerImpl) -> String {
     use std::fmt::Write as _;
     let mut body = metrics::gather();
     // jemalloc memory decomposition: resident (≈RSS) vs allocated (true live
@@ -31741,6 +33625,13 @@ fn metrics_body(server: &ServerImpl) -> String {
              nanobpm_handoff_lag_entries {lag}\n",
         );
     }
+
+    // Per-replica Raft progress (#2296): every local partition replica's
+    // applied and last-log index, computed on scrape. HTTP readiness and
+    // aggregate throughput can mask a stalled replica; comparing these across
+    // nodes (and over time) exposes it.
+    let progress = raft_progress_rows(server).await;
+    body.push_str(&render_raft_progress(&progress));
 
     // Deprecation-window (#1283) observability. Count of requests that supplied a
     // job lease token under a pre-8.10 legacy field name (`leaseToken` /
@@ -32201,8 +34092,158 @@ fn sample_storage_usage(
     }
     let (segments, bytes) = shared.uncompacted_usage();
     health.set_journal_usage(segments, bytes);
-    health.set_disk(disk_space_bytes(&shared.dir));
+    let disk = disk_space_bytes(&shared.dir);
+    health.set_disk(disk);
     log_health_alert_transitions(health, thresholds);
+}
+
+/// The directory whose volume holds the file `path`. A bare relative file name
+/// (`read-model.sqlite`) has an EMPTY parent, which `statvfs` cannot measure —
+/// that silently made the volume unmeasurable and disabled disk-pressure
+/// shedding (#1781). Every volume probe goes through this one helper.
+fn volume_dir_of(path: &std::path::Path) -> PathBuf {
+    match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+/// The directories whose volumes hold durable state: the journal's and the
+/// read model's (they may be separate filesystems via `NANOBPMN_READ_DB`).
+fn protected_data_dirs() -> Vec<PathBuf> {
+    let (journal, db) = resolve_data_paths();
+    let mut dirs: Vec<PathBuf> = [journal, db]
+        .into_iter()
+        .flatten()
+        .map(|p| volume_dir_of(&p))
+        .collect();
+    dirs.dedup();
+    dirs
+}
+
+/// The smallest measurable free space across `samples` — the rail degrades
+/// when ANY protected volume is below the reserve. `None` only when no volume
+/// could be measured.
+fn min_known_free(samples: &[Option<u64>]) -> Option<u64> {
+    samples.iter().flatten().copied().min()
+}
+
+/// Free bytes on the tightest protected volume (see [`protected_data_dirs`]).
+fn protected_disk_free() -> Option<u64> {
+    let samples: Vec<Option<u64>> = protected_data_dirs()
+        .iter()
+        .map(|d| disk_space_bytes(d).map(|(free, _)| free))
+        .collect();
+    min_known_free(&samples)
+}
+
+/// Refreshes the disk-pressure rail (#1781) on its own thread for every
+/// persistent deployment, independent of the journal mode, so a node both
+/// enters degradation as the disk fills and leaves it once space is freed.
+fn spawn_disk_pressure_sampler() {
+    if protected_data_dirs().is_empty() {
+        return; // in-memory: nothing on disk to protect
+    }
+    let spawned = std::thread::Builder::new()
+        .name("disk-pressure".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(STORAGE_USAGE_SAMPLE_INTERVAL);
+                observe_disk_pressure(
+                    nano_server_storage::disk_pressure::global(),
+                    protected_disk_free(),
+                );
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::error!("could not start the disk-pressure sampler: {e}");
+    }
+}
+
+/// Feeds a free-space sample to the disk-pressure rail (#1781) and logs each
+/// transition once: ERROR on entering degradation, INFO on leaving it.
+fn observe_disk_pressure(
+    pressure: &nano_server_storage::disk_pressure::DiskPressure,
+    free: Option<u64>,
+) {
+    if pressure.note_measurability(free) {
+        tracing::warn!(
+            "DISK PRESSURE UNMEASURABLE: free space of no protected data volume could be \
+             read — the disk-pressure rail fails open and cannot reject creates before \
+             the disk fills (gauge nanobpm_disk_pressure_unmeasurable=1)"
+        );
+    }
+    match pressure.observe(free) {
+        Some(true) => tracing::error!(
+            free_mib = pressure.free() / 1024 / 1024,
+            reserve_mib = pressure.reserve() / 1024 / 1024,
+            "DISK PRESSURE: free disk below the history reserve — rejecting new process \
+             instances (in-flight work continues). Add disk, configure \
+             NANOBPMN_HISTORY_ARCHIVE_DIR, or opt in to NANOBPMN_HISTORY_RETENTION=drop"
+        ),
+        Some(false) => tracing::info!(
+            free_mib = pressure.free() / 1024 / 1024,
+            "disk pressure cleared — accepting new process instances again"
+        ),
+        None => {}
+    }
+}
+
+/// The owner-side admission decision for a forwarded create. With placement
+/// protection on, the full [`ServerImpl::create_should_shed`] gate applies and a
+/// shed carries [`PLACEMENT_SHED_MARKER`] so ingress reroutes. With it off, the
+/// disk-pressure rail (#1781) still applies: it is always on, so a forwarded
+/// create must never bypass it just because placement protection is disabled.
+fn forwarded_create_admission(
+    placement_protects: bool,
+    should_shed: impl FnOnce() -> Option<String>,
+    pressure: &nano_server_storage::disk_pressure::DiskPressure,
+) -> Option<(u16, String)> {
+    if placement_protects {
+        return should_shed().map(|reason| (503, format!("{PLACEMENT_SHED_MARKER} {reason}")));
+    }
+    disk_pressure_shed_reason(pressure).map(|reason| {
+        ShedProbe::Enforce.record("disk_pressure");
+        (503, reason)
+    })
+}
+
+/// Whether an admission-gate evaluation is a real create rejection
+/// ([`Enforce`](ShedProbe::Enforce): counted in `nanobpm_admission_shed_total`)
+/// or an observational poll such as the placement load index
+/// ([`Observe`](ShedProbe::Observe): same decision, never counted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ShedProbe {
+    Enforce,
+    Observe,
+}
+
+impl ShedProbe {
+    /// Counts a shed under `reason`: an enforcing evaluation in
+    /// `nanobpm_admission_shed_total` (a rejected create), an observational one
+    /// separately in `nanobpm_admission_shed_probe_total` (#2304), so load probes
+    /// never inflate the rejected-create count.
+    fn record(self, reason: &str) {
+        match self {
+            ShedProbe::Enforce => crate::metrics::record_admission_shed(reason),
+            ShedProbe::Observe => crate::metrics::record_admission_shed_probe(reason),
+        }
+    }
+}
+
+/// The create-admission rejection message while the node is in disk-pressure
+/// degradation (#1781), else `None`.
+fn disk_pressure_shed_reason(
+    pressure: &nano_server_storage::disk_pressure::DiskPressure,
+) -> Option<String> {
+    pressure.degraded().then(|| {
+        format!(
+            "Disk pressure: free disk ({} MiB) is below the history reserve ({} MiB); new \
+             process instances are rejected until space is freed. Retry after a backoff.",
+            pressure.free() / 1024 / 1024,
+            pressure.reserve() / 1024 / 1024,
+        )
+    })
 }
 
 /// Logs each degraded cause once on entry (WARN) and once on exit (INFO).
@@ -32405,7 +34446,7 @@ fn apply_snapshot_health_tick(
     reason = "infallible by construction: builds an http::Response from validated parts; the builder only errs on invalid header/status inputs, none of which occur here"
 )]
 async fn metrics_handler(server: ServerImpl) -> Response {
-    let body = metrics_body(&server);
+    let body = metrics_body(&server).await;
     Response::builder()
         .status(StatusCode::OK)
         .header(
@@ -32654,6 +34695,8 @@ const CONSOLE_AUTHORING_PREFIXES: &[&str] = &[
     "/console/api/worker-sdk",
     "/console/api/urban-types",
     "/console/api/config/ide",
+    // Server-side HTTP client to arbitrary gateways (issue #2299).
+    "/console/api/gateway-proxy",
 ];
 
 /// True when `path` is (or is nested under) an authoring prefix. Matches on a
@@ -32803,6 +34846,10 @@ mod console_observe_guard_tests {
         // config/server is observability; config/ide is authoring
         assert!(!is_console_authoring_path("/console/api/config/server"));
         assert!(is_console_authoring_path("/console/api/config/ide"));
+        // the server-side HTTP client (issue #2299) is refused in observe mode
+        assert!(is_console_authoring_path(
+            "/console/api/gateway-proxy/v2/topology"
+        ));
     }
 }
 
@@ -33581,7 +35628,7 @@ mod snapshot_health_tick_tests {
         let (free, total) = disk_space_bytes(&std::env::temp_dir()).expect("statvfs");
         assert!(total > 0 && free <= total);
         assert_eq!(
-            detect_disk_capacity_bytes(&std::env::temp_dir()),
+            disk_space_bytes(&std::env::temp_dir()).map(|(_, total)| total),
             Some(total)
         );
     }
@@ -33843,6 +35890,34 @@ fn handle_cli_flags() {
     }
 }
 
+/// The bind IP (issue #2299): loopback unless `--listen-all`, `--listen <ip>`
+/// or `NANOBPM_LISTEN` opts in. An invalid value exits rather than guessing.
+fn listen_ip_or_exit() -> std::net::IpAddr {
+    use nano_server_runtime::net_exposure::{LISTEN_ENV, resolve_listen_ip};
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match resolve_listen_ip(std::env::var(LISTEN_ENV).ok().as_deref(), &args) {
+        Ok(ip) => ip,
+        Err(e) => {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
+}
+
+/// Paths the remote-peer bearer layer exempts (issue #2299): the liveness
+/// probe, and the webhook ingresses, which authenticate producers with their
+/// own per-trigger secret.
+fn remote_auth_exempt(path: &str) -> bool {
+    if path == "/health" {
+        return true;
+    }
+    #[cfg(feature = "console")]
+    if nano_server_console::local_operator::is_webhook_ingress_path(path) {
+        return true;
+    }
+    false
+}
+
 /// Help text. The gateway is a long-running server configured entirely through
 /// environment variables; this lists the most common ones and points at the
 /// docs for the full set.
@@ -33857,6 +35932,8 @@ fn gateway_usage() -> String {
          OPTIONS:\n  \
          -h, --help       Print this help\n  \
          -V, --version    Print version\n  \
+         --listen <ip>    IP address to listen on (default 127.0.0.1; also NANOBPM_LISTEN)\n  \
+         --listen-all     Listen on all interfaces (0.0.0.0)\n  \
          --config <path>  Path to a YAML config file (also NANOBPMN_CONFIG)\n  \
          --metrics <on|off>  Serve the Prometheus /metrics endpoint (default on)\n  \
          --no-metrics     Disable the Prometheus /metrics endpoint\n  \
@@ -33867,6 +35944,13 @@ fn gateway_usage() -> String {
          observability | full studio IDE (default studio; ADR 0035 §C)\n\n\
          COMMON ENVIRONMENT VARIABLES:\n  \
          PORT                  TCP port to listen on (default 8080)\n  \
+         NANOBPM_LISTEN        IP address to listen on (default 127.0.0.1, loopback)\n  \
+         NANOBPM_API_TOKEN     Bearer token remote peers must send (>= 32 chars);\n                        \
+         required to listen on a non-loopback address\n  \
+         NANOBPM_CORS_ORIGINS  Comma-separated browser origins allowed cross-origin\n                        \
+         (default: CORS off; `*` = any origin)\n  \
+         NANOBPM_CONSOLE_REMOTE  on — let non-local peers use the console API\n                        \
+         (default off: the console API is local-operator only)\n  \
          NANOBPMN_METRICS      on (default) | off — serve the /metrics endpoint\n  \
          NANOBPMN_CONSOLE      off | observe | studio (default) — console run mode\n  \
          NANOBPMN_CONSOLE_STANDALONE  Comma-separated peer URLs — run as a standalone\n                        \
@@ -34071,7 +36155,12 @@ async fn main() {
                         &owned,
                         partitions as u64,
                         varstore.as_deref(),
-                        &log_deployed_partitions(false, raft_enabled(), topology.is_replica(0)),
+                        &log_deployed_partitions(
+                            false,
+                            raft_enabled(),
+                            topology.is_replica(0),
+                            partitions as u64,
+                        ),
                     )
                     .unwrap_or_else(|e| {
                         panic!(
@@ -34178,7 +36267,12 @@ async fn main() {
                         &owned,
                         partitions as u64,
                         varstore.as_deref(),
-                        &log_deployed_partitions(false, raft_enabled(), topology.is_replica(0)),
+                        &log_deployed_partitions(
+                            false,
+                            raft_enabled(),
+                            topology.is_replica(0),
+                            partitions as u64,
+                        ),
                     )
                     .unwrap_or_else(|e| {
                         panic!(
@@ -34758,20 +36852,46 @@ async fn main() {
     // isolation) or merged into the public app behind the shared secret.
     let cluster_secret = falcon::cluster_secret_from_env();
     let internal_addr = falcon::internal_addr_from_env();
-    if cluster_secret.is_none() && !server.engine.topology().is_single_node() {
+    // Peer TLS (#2302 item 4): optional (mutual) TLS on the internal listener.
+    let cluster_tls_paths = nano_server_net::cluster_tls::ClusterTlsPaths::from_env();
+    let cluster_tls = match nano_server_net::cluster_tls::server_config(&cluster_tls_paths) {
+        Ok(config) => config,
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        }
+    };
+    let cluster_mount = match falcon::plan_cluster_channel(
+        server.engine.topology().is_single_node(),
+        cluster_secret.is_some(),
+        internal_addr.is_some(),
+        cluster_tls.is_some(),
+    ) {
+        Ok(mount) => mount,
+        Err(e) => {
+            tracing::error!("{e}");
+            eprintln!("nanobpm: refusing to start: {e}");
+            std::process::exit(2);
+        }
+    };
+    if cluster_mount == falcon::ClusterMount::Public {
         tracing::warn!(
-            "intra-cluster /cluster channel is UNAUTHENTICATED: set NANOBPMN_CLUSTER_SECRET \
-             (and ideally NANOBPMN_INTERNAL_ADDR) to gate peer traffic — see ADR 0039"
+            "intra-cluster /cluster channel is served on the PUBLIC listener (secret-gated). \
+             To isolate it, NANOBPMN_INTERNAL_ADDR alone is NOT enough: peers still dial \
+             each node's NANOBPMN_NODES address + /cluster, so you must also route that \
+             path to the internal listener (e.g. a proxy); direct internal-address \
+             dialing is deferred (ADR 0039)"
         );
     }
+    // The cluster router lives in at most one place: a dedicated internal
+    // listener, the public app, or nowhere (single node).
     let cluster_router =
-        falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone());
-    // The cluster router lives in exactly one place: a dedicated internal
-    // listener when an internal address is configured, else merged into the
-    // public app.
-    let (public_cluster_router, internal_cluster_router) = match internal_addr {
-        Some(_) => (None, Some(cluster_router)),
-        None => (Some(cluster_router), None),
+        || falcon::cluster_router(server.clone(), cs_registry, cluster_secret.clone());
+    let (public_cluster_router, internal_cluster_router) = match cluster_mount {
+        falcon::ClusterMount::None => (None, None),
+        falcon::ClusterMount::Internal => (None, Some(cluster_router())),
+        falcon::ClusterMount::Public => (Some(cluster_router()), None),
     };
 
     // Clustered partition-0 owner: push the seeded/recovered deployment
@@ -34822,6 +36942,7 @@ async fn main() {
     // leader loss — this supervisor app-promotes a deterministic survivor. No-op
     // in every other configuration (single node / RF=1 / quorum mode).
     server.spawn_leader_durable_recovery();
+    server.spawn_deployment_log_reconciler();
 
     // Create-load gossip (ADR 0014): in `balanced` placement mode, periodically
     // broadcast this node's composite create-load index to peers so their
@@ -35154,6 +37275,11 @@ async fn main() {
             } else {
                 tracing::info!("console enabled: web UI at /console, API under /console/api");
             }
+            // Local-operator boundary (issue #2299): one layer over the whole
+            // `/console/api/**` surface (except the webhook ingress, which has
+            // its own secret), so every current and future route is covered.
+            // Outermost, so a remote peer learns nothing from inner guards.
+            console = nano_server_console::local_operator::apply_console_access_policy(console);
             app = app.merge(console);
         }
     }
@@ -35184,28 +37310,86 @@ async fn main() {
         tracing::info!("DEBUG_REST enabled: logging every REST request and response");
     }
 
-    // CORS: the gateway is often addressed cross-origin (Nano IDE GUI on
-    // its own port, vite dev at :5173, a hosted console). The REST /v2 surface
-    // is a *dev-target* API — the same-origin restriction browsers apply by
-    // default is more friction than protection here (the alternative is asking
-    // every consumer to run its own proxy). Permissive by default; disable
-    // with NANOBPM_CORS=off if you're deploying to an untrusted origin.
-    if std::env::var("NANOBPM_CORS")
-        .map(|v| v.to_ascii_lowercase())
-        .ok()
-        .as_deref()
-        != Some("off")
+    // Remote-peer authentication (issue #2299): loopback is the default bind;
+    // a non-loopback bind refuses to start without NANOBPM_API_TOKEN, and any
+    // request not straight from a loopback peer must send that bearer token.
+    // Inside CORS (added below, so outer) so a browser preflight still gets
+    // its CORS answer; outside every route, so no current or future route is
+    // reachable from the network unauthenticated.
+    let listen_ip = listen_ip_or_exit();
     {
-        use tower_http::cors::{Any, CorsLayer};
-        let cors = CorsLayer::new()
-            .allow_origin(Any)
-            .allow_methods(Any)
-            .allow_headers(Any)
-            .expose_headers(Any);
-        app = app.layer(cors);
-        tracing::info!(
-            "CORS enabled on all routes (Access-Control-Allow-Origin: *). Set NANOBPM_CORS=off to disable."
+        use nano_server_net::remote_auth::{API_TOKEN_ENV, RemoteAuth, resolve_api_token};
+        let token = match resolve_api_token(listen_ip, std::env::var(API_TOKEN_ENV).ok().as_deref())
+        {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("error: {e}");
+                std::process::exit(2);
+            }
+        };
+        app = nano_server_net::remote_auth::apply_remote_auth(
+            app,
+            RemoteAuth {
+                token: token.map(std::sync::Arc::from),
+                cluster_secret: falcon::cluster_secret_from_env()
+                    .map(|s| (falcon::CLUSTER_SECRET_HEADER, std::sync::Arc::from(s))),
+                exempt: remote_auth_exempt,
+                allowed_origins: {
+                    use nano_server_runtime::net_exposure::{
+                        CORS_ORIGINS_ENV, CorsPolicy, resolve_cors,
+                    };
+                    match resolve_cors(std::env::var(CORS_ORIGINS_ENV).ok().as_deref()) {
+                        CorsPolicy::Off => Vec::new(),
+                        CorsPolicy::Any => vec!["*".to_string()],
+                        CorsPolicy::Origins(list) => list,
+                    }
+                },
+                allowed_hosts: nano_server_net::remote_auth::parse_allowed_hosts(
+                    std::env::var(nano_server_net::remote_auth::ALLOWED_HOSTS_ENV)
+                        .ok()
+                        .as_deref(),
+                ),
+            },
         );
+    }
+
+    // CORS (issue #2299): OFF by default — browsers apply the same-origin
+    // policy, so a page on another origin cannot drive this gateway from a
+    // victim's browser. Allow specific origins (the Nano IDE GUI on its own
+    // port, vite dev at :5173, a hosted console) with
+    // `NANOBPM_CORS_ORIGINS=<origin,origin>`; `*` allows any origin.
+    {
+        use nano_server_runtime::net_exposure::{CORS_ORIGINS_ENV, CorsPolicy, resolve_cors};
+        use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+        let base = || {
+            CorsLayer::new()
+                .allow_methods(Any)
+                .allow_headers(Any)
+                .expose_headers(Any)
+        };
+        match resolve_cors(std::env::var(CORS_ORIGINS_ENV).ok().as_deref()) {
+            CorsPolicy::Off => {
+                tracing::info!("CORS off (set {CORS_ORIGINS_ENV}=<origin,...> to allow origins)");
+            }
+            CorsPolicy::Any => {
+                app = app.layer(base().allow_origin(Any));
+                tracing::warn!("CORS enabled for ANY origin ({CORS_ORIGINS_ENV}=*)");
+            }
+            CorsPolicy::Origins(list) => {
+                let values: Vec<axum::http::HeaderValue> = list
+                    .iter()
+                    .filter_map(|o| match o.parse() {
+                        Ok(v) => Some(v),
+                        Err(_) => {
+                            tracing::warn!("ignoring invalid CORS origin '{o}'");
+                            None
+                        }
+                    })
+                    .collect();
+                app = app.layer(base().allow_origin(AllowOrigin::list(values)));
+                tracing::info!("CORS enabled for origins: {}", list.join(", "));
+            }
+        }
     }
 
     // Background "tick": drives the host clock into the engine so timers fire and
@@ -35940,7 +38124,7 @@ async fn main() {
         .ok()
         .and_then(|p| p.parse().ok())
         .unwrap_or(8080);
-    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    let addr = SocketAddr::new(listen_ip, port);
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .unwrap_or_else(|e| panic!("failed to bind {addr}: {e}"));
@@ -35949,6 +38133,9 @@ async fn main() {
     // assigns a free one). Print it on stdout so a supervising process (the e2e
     // harness) can learn it without racing on a pre-reserved port.
     let local_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+    // The proxies refuse to forward to this server itself (issue #2299).
+    #[cfg(feature = "console")]
+    nano_server_console::local_operator::register_self_port(local_port);
     println!("LISTENING_PORT={local_port}");
     let _ = std::io::Write::flush(&mut std::io::stdout());
 
@@ -35964,20 +38151,47 @@ async fn main() {
             .unwrap_or_else(|e| {
                 panic!("failed to bind internal cluster addr {internal_addr}: {e}")
             });
+        #[cfg(feature = "console")]
+        if let Ok(a) = internal_listener.local_addr() {
+            nano_server_console::local_operator::register_self_port(a.port());
+        }
         let bound = internal_listener
             .local_addr()
             .map(|a| a.to_string())
             .unwrap_or_else(|_| internal_addr.to_string());
-        tracing::info!("intra-cluster /cluster channel on dedicated internal listener {bound}");
-        tokio::spawn(async move {
+        if let Some(tls) = cluster_tls {
+            tracing::info!(
+                mutual = cluster_tls_paths.is_mutual(),
+                "intra-cluster /cluster channel on dedicated internal TLS listener {bound}"
+            );
             #[allow(
                 clippy::expect_used,
-                reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
+                reason = "startup-only: wrapping the freshly bound internal listener; failure is an unrecoverable boot error"
             )]
-            axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
-                .await
-                .expect("internal cluster server error");
-        });
+            let tls_listener =
+                nano_server_net::cluster_tls::TlsListener::new(internal_listener, tls)
+                    .expect("internal cluster TLS listener");
+            tokio::spawn(async move {
+                #[allow(
+                    clippy::expect_used,
+                    reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
+                )]
+                axum::serve(tls_listener, internal_cluster_router)
+                    .await
+                    .expect("internal cluster server error");
+            });
+        } else {
+            tracing::info!("intra-cluster /cluster channel on dedicated internal listener {bound}");
+            tokio::spawn(async move {
+                #[allow(
+                    clippy::expect_used,
+                    reason = "startup-only: the internal cluster listener is bound at boot; a serve error on it is an unrecoverable supervisor failure"
+                )]
+                axum::serve(NoDelayListener(internal_listener), internal_cluster_router)
+                    .await
+                    .expect("internal cluster server error");
+            });
+        }
     }
 
     // Tell the console worker supervisor which port to dial for the command
@@ -36010,6 +38224,49 @@ async fn main() {
         }
         println!();
         let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+
+    // Internal clients (workers, trigger drivers, the console proxies) dial
+    // `127.0.0.1:<port>`. When the operator bound `::1` or one specific
+    // interface, keep that reachable with a loopback-only companion listener
+    // on the same port (issue #2299) rather than stranding them. An IPv6
+    // wildcard bind may be IPv6-only, so probe it: the bound socket already
+    // accepts into its backlog, so a dual-stack `::` answers the connect.
+    let loopback = SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), local_port);
+    let companion_needed =
+        match nano_server_runtime::net_exposure::needs_loopback_companion(listen_ip) {
+            nano_server_runtime::net_exposure::LoopbackCompanion::No => false,
+            nano_server_runtime::net_exposure::LoopbackCompanion::Yes => true,
+            nano_server_runtime::net_exposure::LoopbackCompanion::IfUnreachable => !matches!(
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    tokio::net::TcpStream::connect(loopback),
+                )
+                .await,
+                Ok(Ok(_))
+            ),
+        };
+    if companion_needed {
+        match tokio::net::TcpListener::bind(loopback).await {
+            Ok(companion) => {
+                let companion_app = app.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = axum::serve(
+                        NoDelayListener(companion),
+                        companion_app.into_make_service_with_connect_info::<PeerAddr>(),
+                    )
+                    .await
+                    {
+                        tracing::error!("loopback companion listener {loopback} failed: {e}");
+                    }
+                });
+                tracing::info!("internal clients reach the gateway on {loopback}");
+            }
+            Err(e) => tracing::warn!(
+                "could not bind loopback companion {loopback} ({e}); workers and \
+                 trigger drivers dial 127.0.0.1 and will not reach this gateway"
+            ),
+        }
     }
 
     #[allow(
@@ -36273,6 +38530,16 @@ fn sync_marker_parent_dir(parent: Option<&Path>) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The local partition whose durable journal holds this node's legacy
+/// (pre-#2284) deployment copy (#2284 round 8): partition 0 when the node owns
+/// it (the deploy partition journals every deployment), else the node's
+/// lowest owned partition — the one `install_into_owned_partitions_durably`
+/// journaled the broadcast copy under, while every other owned sibling held it
+/// only in memory. `None` when the node owns no partition.
+fn legacy_deploy_source_partition(local_partitions: &[u64]) -> Option<u64> {
+    local_partitions.iter().copied().min()
+}
+
 /// Whether partition 0's member must be resynced from the owner at boot
 /// rather than resume its local state (#2241) — the pure upgrade-repair
 /// decision. Before #2229 a deployment was applied outside partition 0's Raft
@@ -36309,8 +38576,9 @@ enum P0Hosting {
     Fenced,
 }
 
-/// Hosts this node's partition-0 member from its unmarked legacy (pre-#2229)
-/// directory (#2241) with outbound replication HELD, compacts its log to a
+/// Hosts this node's member of `partition` — which it statically owns — from
+/// its unmarked legacy directory (#2241; every partition since #2284, whose
+/// legacy logs predate deployments reaching them through their own log) with outbound replication HELD, compacts its log to a
 /// freshly built snapshot, and only then releases replication. The legacy log
 /// lacks pre-#2229 deployments, so a resyncing replica must reach the owner's
 /// state through that snapshot, never by replaying the log — and a restored
@@ -36318,22 +38586,45 @@ enum P0Hosting {
 /// closed: if compaction fails the member is retired and NOT returned, so
 /// partition 0 is not hosted on this node this boot (the next boot retries)
 /// rather than replicating a log that rebuilds replicas without deployments.
-async fn host_legacy_partition0_owner(
+async fn host_legacy_partition_owner(
     node_id: u64,
+    partition: u64,
     engine: DeepthiHandle,
     transport: Arc<dyn crate::raft_net::RaftTransport>,
     dir: PathBuf,
     evict_terminal: bool,
+    deploy_source: Option<(u64, DeepthiHandle)>,
 ) -> anyhow::Result<crate::raft::RaftPartition> {
+    let seed_target = engine.clone();
     let part = crate::raft::RaftPartition::bootstrap_member_held(
         node_id,
-        0,
+        partition,
         engine,
         transport,
         Some(dir.clone()),
         evict_terminal,
     )
     .await?;
+    // A legacy SIBLING's definitions reached it out of the log (#2284 round
+    // 6): durably they live only in the node's deployment-copy journal —
+    // partition 0's on its owner, else the node's FIRST owned partition's
+    // (round 8, see [`legacy_deploy_source_partition`]) — and this boot no
+    // longer installs them out of the log. Restore them from that locally
+    // recovered state BEFORE the cutover snapshot, so the snapshot (what
+    // every replica resyncs from) never holds retained instances without the
+    // definitions they resolve. Version-guarded: never regresses newer state.
+    if let Some((source_partition, source)) = deploy_source
+        && source_partition != partition
+    {
+        let events = source
+            .with(|journal| deployment_replication_events(journal))
+            .await;
+        if !events.is_empty() {
+            seed_target
+                .with(move |journal| journal.install_deployment_if_newer(&events))
+                .await;
+        }
+    }
     // Stamp the marker BEFORE replication is released (fail closed): once the
     // member votes or acks, an unmarked dir would be moved aside on a later
     // non-owner boot, discarding acknowledged entries and its vote.
@@ -36353,22 +38644,24 @@ async fn host_legacy_partition0_owner(
     match compacted {
         Ok(index) => {
             tracing::info!(
-                "raft: compacted partition 0's legacy log through index {index} so replicas \
-                 resync from the owner's snapshot (#2241)"
+                "raft: compacted partition {partition}'s legacy log through index {index} so \
+                 replicas resync from the owner's snapshot (#2241, #2284)"
             );
             if let Err(e) = part.release_outbound().await {
-                tracing::warn!("raft: releasing partition 0 replication: {e} (#2241)");
+                tracing::warn!("raft: releasing partition {partition} replication: {e} (#2241)");
             }
             Ok(part)
         }
         Err(e) => {
             if let Err(re) = part.retire().await {
-                tracing::error!("raft: retiring partition 0 after a failed compaction: {re}");
+                tracing::error!(
+                    "raft: retiring partition {partition} after a failed compaction: {re}"
+                );
             }
             anyhow::bail!(
-                "could not compact partition 0's legacy log ({e}); not hosting it this boot \
-                 so no replica replays it without pre-#2229 deployments, retried on the next \
-                 boot (#2241)"
+                "could not compact partition {partition}'s legacy log ({e}); not hosting it \
+                 this boot so no replica replays it without its pre-upgrade deployments, \
+                 retried on the next boot (#2241, #2284)"
             )
         }
     }
@@ -37230,6 +39523,31 @@ mod clustered_startup_tests {
             .position(|e| matches!(e, Event::DecisionDeployed { decision_key, .. } if *decision_key == dk))
             .expect("decision seeded");
         assert!(drg_pos < dec_pos, "DRG must precede its decision");
+        // Dependency order (#2284 round 9): the seed is chunked into
+        // sequentially applied install batches, and DMN seed records carry no
+        // deployment key, so a process could otherwise become visible in an
+        // earlier batch than the decisions/forms/resources it binds. Every
+        // process record must follow every resource record it may depend on.
+        let first_process = events
+            .iter()
+            .position(|e| matches!(e, Event::ProcessDeployed { .. }))
+            .expect("process seeded");
+        let last_dependency = events
+            .iter()
+            .rposition(|e| {
+                matches!(
+                    e,
+                    Event::DecisionRequirementsDeployed { .. }
+                        | Event::DecisionDeployed { .. }
+                        | Event::FormDeployed { .. }
+                        | Event::GenericResourceDeployed { .. }
+                )
+            })
+            .expect("dependencies seeded");
+        assert!(
+            last_dependency < first_process,
+            "processes must be seeded after the resources they bind"
+        );
     }
 
     /// Mixed-binary rolling upgrade (#2177): the deployment seed broadcast
@@ -37271,6 +39589,154 @@ mod clustered_startup_tests {
                 .any(|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. })),
             "a never-suspended seed must stay decodable by old-binary peers"
         );
+    }
+
+    /// #1954: a deleted version keeps riding the deployment seed (from the
+    /// engine's deletion archive), without its tombstone, so a replica rebuilt
+    /// empty can still replay a `CreateInstance` its partition log committed
+    /// before the deletion; the replica learns the deletion from its own log.
+    #[tokio::test]
+    async fn deployment_seed_carries_deleted_versions_without_tombstones() {
+        let node0 = clustered_node(0);
+        let build = |end: &str| {
+            ProcessBuilder::new("deleted-proc")
+                .start_event("s")
+                .end_event(end)
+                .connect("s", end)
+                .build()
+                .expect("valid process")
+        };
+        let (v1, v2) = (build("e1"), build("e2"));
+        let state = node0
+            .engine
+            .deploy_partition()
+            .with(move |journal| {
+                for process in [v1, v2] {
+                    journal
+                        .apply_command(Command::DeployResources(vec![process]))
+                        .expect("deploy process")
+                        .1
+                        .blocking_wait();
+                }
+                let v2_key = journal.state().processes["deleted-proc"].key;
+                journal
+                    .apply_command(Command::DeleteResource {
+                        resource_key: v2_key,
+                        distributed: None,
+                    })
+                    .expect("delete v2")
+                    .1
+                    .blocking_wait();
+                journal.state().clone()
+            })
+            .await;
+        let v2_key = *state
+            .deleted_resource_archive
+            .processes
+            .keys()
+            .next()
+            .expect("the deleted version is archived");
+        assert!(state.process_by_key(v2_key).is_none(), "v2 is not live");
+        let events = deployment_replication_events_from_state(&state);
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::ProcessDeployed { process_definition_key, .. } if *process_definition_key == v2_key
+            )),
+            "the deleted version rides the seed"
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ResourceDeleted { .. })),
+            "tombstones never ride the out-of-log seed"
+        );
+
+        // A fresh replica seeded with it resolves the deleted version, and
+        // the log's deletion copy then removes it; a replica that already
+        // holds the tombstone ignores the seeded version.
+        let mut fresh = Journal::in_memory_partition(1);
+        fresh.install_deployment(&events);
+        assert!(fresh.engine().state().process_by_key(v2_key).is_some());
+        fresh
+            .apply_command(Command::DeleteResource {
+                resource_key: v2_key,
+                distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+            })
+            .expect("deletion copy applies")
+            .1
+            .blocking_wait();
+        assert!(fresh.engine().state().process_by_key(v2_key).is_none());
+        fresh.install_deployment(&events);
+        assert!(
+            fresh.engine().state().process_by_key(v2_key).is_none(),
+            "the tombstone keeps a re-seed from resurrecting it"
+        );
+    }
+
+    /// #2284 round 12: a reconciliation split into several install batches
+    /// must never publish a suspended version before its suspension, or a
+    /// create between batch commits starts it. The seed leads with every
+    /// suspension record, so the first batch carries them all.
+    #[tokio::test]
+    async fn deployment_seed_emits_suspension_before_any_definition() {
+        let node0 = clustered_node(0);
+        let process = ProcessBuilder::new("susp-proc")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("valid process");
+        let state = node0
+            .engine
+            .deploy_partition()
+            .with(move |journal| {
+                journal
+                    .apply_command(Command::DeployResources(vec![process]))
+                    .expect("deploy process")
+                    .1
+                    .blocking_wait();
+                let key = journal
+                    .state()
+                    .latest_active_process("susp-proc")
+                    .expect("deployed")
+                    .key;
+                journal
+                    .apply_command(Command::SetProcessDefinitionSuspension {
+                        process_definition_key: key,
+                        suspended: true,
+                    })
+                    .expect("suspend")
+                    .1
+                    .blocking_wait();
+                journal.state().clone()
+            })
+            .await;
+        let events = deployment_replication_events_from_state(&state);
+        let susp = events
+            .iter()
+            .position(|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. }))
+            .expect("suspension seeded");
+        let first_def = events
+            .iter()
+            .position(|e| matches!(e, Event::ProcessDeployed { .. }))
+            .expect("process seeded");
+        assert!(
+            susp < first_def,
+            "suspension must precede definitions: {events:?}"
+        );
+        // Even at the tightest per-record batching, the suspension's batch is
+        // published no later than the definition's.
+        let batches = crate::raft::chunk_install_deployment(events, 1);
+        let batch_of = |f: &dyn Fn(&Event) -> bool| {
+            batches
+                .iter()
+                .position(|b| b.iter().any(f))
+                .expect("present")
+        };
+        let s = batch_of(&|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. }));
+        let d = batch_of(&|e| matches!(e, Event::ProcessDeployed { .. }));
+        assert!(s <= d, "suspension batch {s} after definition batch {d}");
     }
 
     /// #1467 finding F1 (reworked in #1338): every journal SHARES one spill
@@ -37701,6 +40167,40 @@ mod clustered_startup_tests {
         );
         assert!(
             journal.engine().message_correlation_ack_v2_required(),
+            "precondition"
+        );
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![journal], topology);
+        assert!(!server.peers.requires_feature(F), "precondition");
+        let _transport = server.raft_transport_for_start().await;
+        assert!(server.peers.requires_feature(F));
+        assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+    }
+
+    /// #1954 review: a node recovering persisted resource-deletion tombstones
+    /// re-establishes the sticky `resource-deletion-v1` requirement before
+    /// Raft start / peer admission, so an older peer is never admitted and
+    /// handed a seed carrying `ResourceDeleted` it cannot decode.
+    #[tokio::test]
+    async fn raft_start_requires_resource_deletion_from_recovered_tombstones() {
+        use nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION as F;
+        let journal = Journal::in_memory_from_events(
+            0,
+            vec![Event::ResourceDeleted {
+                resource_key: 7,
+                kind: nanobpmn_engine_core::DeletedResourceKind::Form,
+            }],
+        );
+        assert!(
+            journal.engine().resource_deletion_ever_used(),
             "precondition"
         );
         let topology = cluster::Topology {
@@ -38929,6 +41429,37 @@ mod clustered_startup_tests {
             node.create_load_index(),
             crate::placement::SHED_LOAD,
             "a node past its memory watermark must still hard-shed"
+        );
+    }
+
+    #[test]
+    fn create_load_index_polling_never_counts_admission_sheds() {
+        // Defect class: an observational evaluation of the admission rails
+        // (placement load polling) recorded `nanobpm_admission_shed_total` as if
+        // a create had been rejected, inflating the metric on every poll while
+        // a rail was tripped. Only an enforcing evaluation may count.
+        let mut node = clustered_node(0);
+        node.mem_watermark_bytes = 1;
+        node.mem_pressure_bytes.store(1 << 20, Ordering::Relaxed);
+        let before = crate::metrics::provisioning_signals().admission_shed_total;
+        let probes_before = crate::metrics::admission_shed_probe_count("mem_watermark");
+        for _ in 0..5 {
+            assert_eq!(node.create_load_index(), crate::placement::SHED_LOAD);
+        }
+        assert_eq!(
+            crate::metrics::provisioning_signals().admission_shed_total,
+            before,
+            "polling the load index must not count sheds"
+        );
+        // #2304: the polls are counted, but separately as probes.
+        assert!(
+            crate::metrics::admission_shed_probe_count("mem_watermark") >= probes_before + 5,
+            "each tripped load probe is counted in nanobpm_admission_shed_probe_total"
+        );
+        assert!(node.admission_shed().is_some());
+        assert!(
+            crate::metrics::provisioning_signals().admission_shed_total > before,
+            "an enforcing evaluation still counts the shed"
         );
     }
 
@@ -51128,6 +53659,239 @@ mod clustered_startup_tests {
         }
     }
 
+    /// #1954 review: a resource deletion reaches every other partition only
+    /// through that partition's own Raft log. A follower of partition 1 that
+    /// is DOWN while partition 1 commits a `CreateInstance` of the definition
+    /// and then the deletion catches up afterwards and applies both in log
+    /// order: the create still finds the definition, the tombstone lands
+    /// after it, and the follower's engine ends byte-identical to its peers'.
+    /// (Under the old out-of-log fan-in the tombstone reached the lagging
+    /// replica first, which then rejected the committed create.)
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_resource_deletion_orders_through_each_partition_log() {
+        use crate::raft::RaftPartition;
+
+        let mut listeners = Vec::new();
+        let mut ports = Vec::new();
+        for i in 0..3u32 {
+            let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap_or_else(|_| panic!("bind node {i}"));
+            ports.push(l.local_addr().expect("addr").port());
+            listeners.push(l);
+        }
+        let peers: Vec<String> = ports
+            .iter()
+            .map(|p| format!("http://127.0.0.1:{p}"))
+            .collect();
+        let build_node = |node_id: u32| {
+            let topology = cluster::Topology {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: 3,
+                replication_factor: 3,
+            };
+            let journals: Vec<Journal> = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            build_server_in_memory(journals, topology)
+        };
+        let nodes = [build_node(0), build_node(1), build_node(2)];
+        for server in &nodes {
+            let listener = listeners.remove(0);
+            let registry = falcon::Registry::new();
+            falcon::spawn_dispatcher(server.clone(), registry.clone());
+            let app = peer_facing_app(server.clone(), registry);
+            tokio::spawn(async move {
+                axum::serve(listener, app).await.ok();
+            });
+        }
+        tokio::join!(
+            nodes[0].raft_bootstrap(),
+            nodes[1].raft_bootstrap(),
+            nodes[2].raft_bootstrap()
+        );
+        let leader_of = |node: &ServerImpl, p: u64| -> Option<u64> {
+            node.raft_registry()
+                .get(p)
+                .and_then(|part: Arc<RaftPartition>| part.raft.metrics().borrow().current_leader)
+        };
+        let applied = |node: &ServerImpl, p: u64| -> u64 {
+            node.raft_registry()
+                .get(p)
+                .and_then(|part| part.raft.metrics().borrow().last_applied.map(|l| l.index))
+                .unwrap_or(0)
+        };
+        let mut leaders = [None, None];
+        for _ in 0..500 {
+            leaders = [leader_of(&nodes[0], 0), leader_of(&nodes[0], 1)];
+            if leaders.iter().all(Option::is_some) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let p0_leader = &nodes[leaders[0].expect("partition 0 elects a leader") as usize];
+        let p1_leader_id = leaders[1].expect("partition 1 elects a leader") as usize;
+        let p1_leader = &nodes[p1_leader_id];
+
+        // A start->end process: its instances complete at once, so the
+        // cluster-wide live check never blocks the deletion.
+        let proc = ProcessBuilder::new("fast")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .expect("valid process");
+        let mut names = std::collections::HashMap::new();
+        names.insert("fast".to_string(), "fast.bpmn".to_string());
+        p0_leader
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy through partition 0's leader");
+        let definition = p0_leader
+            .engine_handle_for(0)
+            .expect("p0 leader hosts p0")
+            .with(|journal| journal.engine().state().processes["fast"].key)
+            .await;
+        // Every replica of partition 1 holds the deployment before the lag.
+        for node in &nodes {
+            let handle = node.engine_handle_for(1).expect("RF3 hosts p1 everywhere");
+            let mut seen = false;
+            for _ in 0..500 {
+                if handle
+                    .with(move |j| j.engine().state().process_by_key(definition).is_some())
+                    .await
+                {
+                    seen = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(seen, "every p1 replica learns the deployment");
+        }
+
+        // Stall a follower's partition-1 state machine: its engine actor is
+        // parked, so it keeps receiving the log but applies nothing until
+        // released — a lagging follower.
+        let lagging_id = (0..3).find(|n| *n != p1_leader_id).expect("a follower");
+        let lagging = &nodes[lagging_id];
+        let (release, parked) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let stalled = lagging
+            .raft_registry()
+            .get(1)
+            .expect("follower hosts p1")
+            .sm_engine()
+            .clone();
+        let stall = tokio::spawn(async move {
+            stalled
+                .with(move |_| {
+                    entered_tx.send(()).ok();
+                    parked.recv().ok();
+                })
+                .await
+        });
+        entered_rx.await.expect("the follower's engine is parked");
+        let lag_start = applied(lagging, 1);
+
+        // Partition 1 commits a create of the definition, then the deletion.
+        p1_leader
+            .propose_partition_command_ref(
+                nanobpmn_engine_core::compose_key(1, 0),
+                Command::CreateInstance {
+                    process_id: String::new(),
+                    variables: Default::default(),
+                    tags: Vec::new(),
+                    business_id: None,
+                    process_definition_key: Some(definition),
+                    version: None,
+                },
+                false,
+                None,
+            )
+            .await
+            .expect("create commits on partition 1 with the lagging follower down")
+            .1
+            .wait()
+            .await;
+        let kind = p0_leader
+            .delete_resource_local(definition, None, false)
+            .await
+            .expect("deletion commits and fans out through each partition log");
+        assert_eq!(kind, nanobpmn_engine_core::DeletedResourceKind::Process);
+        let p1_head = applied(p1_leader, 1);
+        assert!(
+            applied(lagging, 1) < p1_head && applied(lagging, 1) <= lag_start,
+            "the follower lagged across the create and the deletion"
+        );
+
+        // Release the follower: it applies the backlog in log order.
+        release.send(()).expect("release the parked follower");
+        stall.await.expect("the stall task ends");
+        let mut caught_up = false;
+        for _ in 0..1000 {
+            if applied(lagging, 1) >= p1_head {
+                caught_up = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            caught_up,
+            "the lagging follower catches up: {} < {p1_head} (divergence {:?})",
+            applied(lagging, 1),
+            lagging.raft_registry().get(1).and_then(|p| p.divergence())
+        );
+
+        // Every replica of partition 1 ends byte-identical, holding the
+        // tombstone, with no divergence latched.
+        let mut images = Vec::new();
+        for (n, node) in nodes.iter().enumerate() {
+            let part = node.raft_registry().get(1).expect("hosts p1");
+            assert!(part.divergence().is_none(), "node {n} p1 diverged");
+            let target = applied(p1_leader, 1);
+            for _ in 0..500 {
+                if applied(node, 1) >= target {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            let (tombstoned, image) = part
+                .sm_engine()
+                .with(move |j| {
+                    let state = j.engine().state();
+                    (
+                        state.deleted_resources.contains_key(&definition)
+                            && state.process_by_key(definition).is_none(),
+                        serde_json::to_vec(&j.engine().snapshot()).expect("snapshot encodes"),
+                    )
+                })
+                .await;
+            assert!(tombstoned, "node {n} p1 applied the deletion");
+            images.push(image);
+        }
+        assert!(
+            images.windows(2).all(|w| w[0] == w[1]),
+            "every partition-1 replica ends byte-identical"
+        );
+
+        for node in &nodes {
+            for p in 0..3u64 {
+                if let Some(part) = node.raft_registry().get(p) {
+                    part.raft.shutdown().await.ok();
+                }
+            }
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn killing_the_leader_keeps_the_partition_serving_on_the_new_leader() {
         // s3-failover continuity: a 3-node RF=3 group commits an instance through
@@ -51613,8 +54377,8 @@ mod clustered_startup_tests {
         );
         // Deploy through partition 0's Raft log, as production does once the
         // groups are formed (#2224): every replica of partition 0 folds the
-        // deployment from the log; the other partitions get it through the
-        // peer broadcast.
+        // deployment from the log; every other partition takes it through its
+        // own log as an `InstallDeployment` (#2284).
         node0
             .deploy_resources_locally(
                 procs,
@@ -52371,6 +55135,347 @@ mod clustered_startup_tests {
         for h in handles {
             h.abort();
         }
+    }
+
+    // --- #2284: deployments reach every partition through its own Raft log ---
+    //
+    // Defect class: a replica holding a definition (version, DRG, suspension
+    // state) its partition's log did not deliver diverges from its leader the
+    // moment a create resolves it differently. Under Raft every partition takes
+    // deployments and suspension changes through its OWN log, so every replica
+    // of a partition holds exactly the same definitions at the same index.
+
+    /// Every hosted replica's deployment set (definitions, DRGs, forms,
+    /// resources and suspension state) of partition `p`, per node.
+    async fn deployment_sets(nodes: [&ServerImpl; 3], p: u64) -> Vec<Vec<Event>> {
+        let mut sets = Vec::new();
+        for node in nodes {
+            let handle = node.engine_handle_for(p).expect("every node replicates p");
+            sets.push(handle.with(|j| deployment_replication_events(j)).await);
+        }
+        sets
+    }
+
+    /// Asserts every replica of every partition holds partition 0's leader's
+    /// deployment set, after an applied-index barrier. Returns that set.
+    async fn assert_deployment_parity(nodes: [&ServerImpl; 3]) -> Vec<Event> {
+        parity_barrier(nodes).await;
+        let reference = deployment_sets(nodes, 0).await.remove(0);
+        for p in 0..3u64 {
+            for (n, set) in deployment_sets(nodes, p).await.into_iter().enumerate() {
+                assert_eq!(
+                    set, reference,
+                    "node {n} partition {p} holds exactly partition 0's deployment set"
+                );
+            }
+        }
+        reference
+    }
+
+    fn rf3_callee() -> ProcessDefinition {
+        ProcessBuilder::new("callee")
+            .start_event("start")
+            .service_task("work", "callee-work")
+            .end_event("end")
+            .connect("start", "work")
+            .connect("work", "end")
+            .build()
+            .expect("valid callee")
+    }
+
+    fn rf3_caller() -> ProcessDefinition {
+        ProcessBuilder::new("caller")
+            .start_event("start")
+            .call_activity("call", "callee")
+            .end_event("end")
+            .connect("start", "call")
+            .connect("call", "end")
+            .build()
+            .expect("valid caller")
+    }
+
+    fn rf3_drg() -> nanobpmn_engine_core::dmn::DecisionRequirementsGraph {
+        nanobpmn_engine_core::dmn::parse_dmn(
+            r##"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="rf3-drg" name="RF3 DRG">
+              <decision id="rf3-decision" name="RF3 Decision">
+                <decisionTable hitPolicy="FIRST">
+                  <input id="i"><inputExpression id="ie" typeRef="string"><text>lang</text></inputExpression></input>
+                  <output id="o" name="result" typeRef="string" />
+                  <rule id="r1"><inputEntry id="ie1"><text>-</text></inputEntry>
+                    <outputEntry id="oe1"><text>"ok"</text></outputEntry></rule>
+                </decisionTable>
+              </decision>
+            </definitions>"##,
+        )
+        .expect("valid DMN")
+    }
+
+    async fn rf3_deploy(
+        node: &ServerImpl,
+        processes: Vec<ProcessDefinition>,
+        drgs: Vec<nanobpmn_engine_core::dmn::DecisionRequirementsGraph>,
+    ) -> Arc<Vec<Event>> {
+        let names = processes
+            .iter()
+            .map(|p| (p.id.clone(), format!("{}.bpmn", p.id)))
+            .collect();
+        let drg_names = drgs
+            .iter()
+            .map(|d| (d.id.clone(), format!("{}.dmn", d.id)))
+            .collect();
+        node.deploy_resources_locally(processes, &names, drgs, &drg_names, "<default>")
+            .await
+            .expect("deploy through partition 0's leader")
+            .1
+    }
+
+    /// Creates a `process_id` instance on partition `p` through its leader
+    /// (node `p`), as the create path does.
+    async fn rf3_create_on(nodes: [&ServerImpl; 3], p: u64, process_id: &str) {
+        nodes[p as usize]
+            .propose_partition_command(
+                nanobpmn_engine_core::compose_key(p, 0),
+                Command::create_instance(process_id),
+                false,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("create {process_id} on partition {p}: {e:?}"))
+            .1
+            .wait()
+            .await;
+    }
+
+    /// #2284: a DMN, a call-activity callee and its caller deployed after boot
+    /// reach every replica of EVERY partition through that partition's own log
+    /// (no replica holds a definition its log did not deliver), and callers
+    /// created on partitions 1 and 2 spawn the same callee instances on every
+    /// replica.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_dmn_and_callee_reach_every_partition_through_its_log() {
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        rf3_deploy(&n0, vec![rf3_callee(), rf3_caller()], vec![rf3_drg()]).await;
+        let set = assert_deployment_parity(nodes).await;
+        assert!(
+            set.iter()
+                .any(|e| matches!(e, Event::DecisionRequirementsDeployed { .. }))
+                && set
+                    .iter()
+                    .any(|e| matches!(e, Event::DecisionDeployed { .. })),
+            "the DRG and its decision are in the replicated set"
+        );
+        for p in 0..3u64 {
+            for node in nodes {
+                let has = node
+                    .engine_handle_for(p)
+                    .expect("replica")
+                    .with(|j| {
+                        let s = j.engine().state();
+                        s.decision_version("rf3-decision", 1).is_some()
+                            && s.latest_active_process("callee").is_some()
+                            && s.latest_active_process("caller").is_some()
+                    })
+                    .await;
+                assert!(has, "partition {p}: DMN, callee and caller are installed");
+            }
+        }
+        for p in [1u64, 2] {
+            rf3_create_on(nodes, p, "caller").await;
+        }
+        parity_barrier(nodes).await;
+        let active = assert_replica_parity(nodes).await;
+        assert!(
+            active >= 4,
+            "two callers + two callees are Active on every replica ({active})"
+        );
+        parity_shutdown(nodes, serve).await;
+    }
+
+    /// #2284: suspending a definition reaches every replica of every partition
+    /// through its log, so a create resolving the suspended callee fails (or
+    /// succeeds) identically on the leader and every follower.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_definition_suspension_reaches_every_partition_through_its_log() {
+        use apis::process_definition::SuspendProcessDefinitionsResponse as Suspend;
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        rf3_deploy(&n0, vec![rf3_callee(), rf3_caller()], Vec::new()).await;
+        let mut by_id = models::ProcessDefinitionSuspensionInstructionById::new("callee".into());
+        by_id.include_process_instances = Some(false);
+        match n0
+            .suspend_process_definitions_impl(
+                &models::ProcessDefinitionSuspensionInstruction::ProcessDefinitionSuspensionInstructionById(by_id),
+            )
+            .await
+            .unwrap()
+        {
+            Suspend::Status200_TheSuspensionRequestWasAccepted(_) => {}
+            other => panic!("expected 200 suspension, got {other:?}"),
+        }
+        let set = assert_deployment_parity(nodes).await;
+        assert!(
+            set.iter().any(|e| matches!(
+                e,
+                Event::ProcessDefinitionSuspensionChanged {
+                    suspended: true,
+                    ..
+                }
+            )),
+            "the suspension is in the replicated set"
+        );
+        for p in 0..3u64 {
+            for node in nodes {
+                let suspended = node
+                    .engine_handle_for(p)
+                    .expect("replica")
+                    .with(|j| j.engine().state().latest_active_process("callee").is_none())
+                    .await;
+                assert!(
+                    suspended,
+                    "partition {p}: the callee is suspended on every replica"
+                );
+            }
+        }
+        for p in [1u64, 2] {
+            rf3_create_on(nodes, p, "caller").await;
+        }
+        parity_barrier(nodes).await;
+        assert_replica_parity(nodes).await;
+        parity_shutdown(nodes, serve).await;
+    }
+
+    /// #2284 review: the reconcile pass reads partition 0's deployment set only
+    /// after partition 0's read barrier. A failed barrier (a new leader that
+    /// has not applied its predecessor's committed deployment) must leave the
+    /// pass uncompleted — term unrecorded, `pending` kept — so a later tick
+    /// re-runs it; a passing barrier completes it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_reconcile_waits_for_partition0_barrier_before_reading() {
+        use std::sync::atomic::Ordering;
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        rf3_deploy(&n0, vec![rf3_callee()], Vec::new()).await;
+        let reconcile = &n0.deployment_log_reconcile;
+        reconcile.term.store(u64::MAX, Ordering::SeqCst);
+        reconcile.pending.store(true, Ordering::SeqCst);
+        assert_eq!(
+            n0.reconcile_deployment_logs_with(async { false }).await,
+            ReconcileOutcome::BarrierFailed
+        );
+        assert_eq!(reconcile.term.load(Ordering::SeqCst), u64::MAX);
+        assert!(reconcile.pending.load(Ordering::SeqCst));
+        assert_eq!(
+            n0.reconcile_deployment_logs().await,
+            ReconcileOutcome::Ran,
+            "the real barrier passes on a settled leader"
+        );
+        assert_ne!(reconcile.term.load(Ordering::SeqCst), u64::MAX);
+        assert!(!reconcile.pending.load(Ordering::SeqCst));
+        assert_eq!(
+            n0.reconcile_deployment_logs().await,
+            ReconcileOutcome::Skipped,
+            "once per term"
+        );
+        assert_deployment_parity(nodes).await;
+        parity_shutdown(nodes, serve).await;
+    }
+
+    /// #2284 review: a partition-log install reaches partition `p`'s leader
+    /// even when the caller's first candidate is not it — a non-leader replica
+    /// answers a retryable 503 and the next candidate is tried.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_install_from_a_non_leader_reaches_the_partition_leader() {
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        let events = rf3_deploy(&n0, vec![rf3_callee()], Vec::new()).await;
+        let carried: Vec<Event> = events
+            .iter()
+            .filter(|e| e.is_deployment())
+            .cloned()
+            .collect();
+        // Pick a follower of partition 1: proposing locally there is refused,
+        // and the routed install still lands on the leader.
+        let leader = n0
+            .raft_registry()
+            .get(1)
+            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .expect("partition 1 has a leader");
+        let follower = nodes
+            .into_iter()
+            .find(|n| n.engine.topology().node_id as u64 != leader)
+            .expect("RF3 has a follower");
+        assert!(
+            follower
+                .propose_deployment_install_local(1, carried.clone())
+                .await
+                .is_err()
+        );
+        follower
+            .install_through_partition_log(1, carried)
+            .await
+            .expect("the install reaches partition 1's leader");
+        assert_deployment_parity(nodes).await;
+        parity_shutdown(nodes, serve).await;
+    }
+
+    /// #2284: a LATE delivery of an older deployment (the reconciler
+    /// re-proposing the whole set, or an install that lost a race with a newer
+    /// one) is applied idempotently in log order: it never regresses the newer
+    /// version, never wedges a replica's apply, and every replica of every
+    /// partition stays in parity.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_late_older_deployment_replays_idempotently_in_log_order() {
+        let (n0, n1, n2, serve) =
+            boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+        let nodes = [&n0, &n1, &n2];
+        let v1 = rf3_deploy(&n0, vec![rf3_callee()], vec![rf3_drg()]).await;
+        let v2_proc = ProcessBuilder::new("callee")
+            .start_event("start")
+            .service_task("work2", "callee-work-v2")
+            .end_event("end")
+            .connect("start", "work2")
+            .connect("work2", "end")
+            .build()
+            .expect("valid callee v2");
+        rf3_deploy(&n0, vec![v2_proc], Vec::new()).await;
+        // Late, older: re-deliver v1's records into partitions 1 and 2 AFTER v2.
+        for p in [1u64, 2] {
+            nodes[p as usize]
+                .propose_deployment_install_local(p, v1.iter().cloned().collect())
+                .await
+                .unwrap_or_else(|e| panic!("late install on partition {p}: {e:?}"));
+        }
+        // And the reconciler re-proposing the whole current set.
+        n0.deployment_log_reconcile
+            .pending
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        n0.reconcile_deployment_logs().await;
+        assert_deployment_parity(nodes).await;
+        for p in 0..3u64 {
+            for node in nodes {
+                let latest = node
+                    .engine_handle_for(p)
+                    .expect("replica")
+                    .with(|j| {
+                        j.engine()
+                            .state()
+                            .latest_active_process("callee")
+                            .map(|d| d.version)
+                    })
+                    .await;
+                assert_eq!(latest, Some(2), "partition {p}: v2 stays the latest");
+            }
+        }
+        for p in [1u64, 2] {
+            rf3_create_on(nodes, p, "callee").await;
+        }
+        parity_barrier(nodes).await;
+        assert!(assert_replica_parity(nodes).await >= 2);
+        parity_shutdown(nodes, serve).await;
     }
 
     /// #100 guard: under leader-durable RF=3 with leader-local activation and
@@ -63004,6 +66109,7 @@ mod subscription_placement_tests {
         let item = crate::raft::ReplicatedItem {
             events: vec![opening, other.clone()],
             error: None,
+            deployment: None,
         };
         let stripped = ServerImpl::strip_routable(Ok(item)).expect("ok preserved");
         assert_eq!(stripped.events, vec![other]);
@@ -67797,7 +70903,7 @@ mod call_activity_hierarchy_read_model_tests {
         //    operators can watch legacy-name usage drain to zero across the
         //    fleet before the aliases are dropped. Step 2 above recorded at
         //    least one legacy use.
-        let scraped = metrics_body(&srv);
+        let scraped = metrics_body(&srv).await;
         assert!(
             scraped.contains("# TYPE nanobpm_legacy_lease_name_uses counter"),
             "the legacy-lease-name metric is exposed as a Prometheus counter"
@@ -67809,6 +70915,43 @@ mod call_activity_hierarchy_read_model_tests {
             )),
             "the /metrics counter reflects the recorded legacy-name uses"
         );
+    }
+
+    /// The per-replica Raft progress gauges (#2296) render one labelled series
+    /// per partition for applied and last-log index, and nothing without Raft.
+    #[test]
+    fn render_raft_progress_emits_per_partition_gauges() {
+        assert_eq!(render_raft_progress(&[]), "");
+        let body = render_raft_progress(&[
+            RaftProgressRow {
+                partition: 0,
+                last_applied: 7,
+                last_log: 9,
+                committed: Some(8),
+            },
+            RaftProgressRow {
+                partition: 11,
+                last_applied: 0,
+                last_log: 0,
+                committed: None,
+            },
+        ]);
+        assert!(body.contains("# TYPE nanobpm_raft_committed_index gauge\n"));
+        assert!(body.contains("nanobpm_raft_committed_index{partition=\"0\"} 8\n"));
+        assert!(!body.contains("nanobpm_raft_committed_index{partition=\"11\"}"));
+        let follower_only = render_raft_progress(&[RaftProgressRow {
+            partition: 0,
+            last_applied: 1,
+            last_log: 1,
+            committed: None,
+        }]);
+        assert!(!follower_only.contains("nanobpm_raft_committed_index"));
+        assert!(body.contains("# TYPE nanobpm_raft_last_applied_index gauge\n"));
+        assert!(body.contains("# TYPE nanobpm_raft_last_log_index gauge\n"));
+        assert!(body.contains("nanobpm_raft_last_applied_index{partition=\"0\"} 7\n"));
+        assert!(body.contains("nanobpm_raft_last_applied_index{partition=\"11\"} 0\n"));
+        assert!(body.contains("nanobpm_raft_last_log_index{partition=\"0\"} 9\n"));
+        assert!(body.contains("nanobpm_raft_last_log_index{partition=\"11\"} 0\n"));
     }
 
     /// The deprecation-window counter must reflect *every* accepted request that
@@ -70363,6 +73506,11 @@ mod no_direct_engine_apply_guard {
         // (`replicate_deployment` / `install_into_raft_replicas` /
         // `broadcast_deployment`).
         "ServerImpl::apply_definition_suspension_local",
+        // Resource deletion (#1954): the same deployment-class partition-0
+        // owner path as a definition suspension — owner-guarded, serialized
+        // through `deploy_pipeline`, proposed through Raft when deploys go
+        // through Raft, and fanned out like a deployment.
+        "ServerImpl::delete_resource_local",
         // The partition-indexed Raft-aware funnel the cross-partition routing
         // pump (`correlate_message_everywhere`, `drive_subscription_routing`)
         // applies through: proposes via the target's Raft leader, applies
@@ -71645,6 +74793,458 @@ mod process_instance_deletion_tests {
     }
 }
 
+/// `POST /v2/resources/{resourceKey}/deletion` (#1954).
+#[cfg(test)]
+mod resource_deletion_tests {
+    use apis::resource::DeleteResourceResponse as Resp;
+
+    use super::*;
+
+    async fn eventually(what: &str, mut ok: impl FnMut() -> bool) {
+        for _ in 0..3000 {
+            if ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for: {what}");
+    }
+
+    async fn deploy(server: &ServerImpl, proc: ProcessDefinition) {
+        let id = proc.id.clone();
+        let mut names = std::collections::HashMap::new();
+        names.insert(id.clone(), format!("{id}.bpmn"));
+        server
+            .deploy_resources_locally(
+                vec![proc],
+                &names,
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                "<default>",
+            )
+            .await
+            .expect("deploy succeeds");
+    }
+
+    async fn create(server: &ServerImpl, id: &str) -> u64 {
+        server
+            .create_for_stream(Some(id.into()), None, std::collections::BTreeMap::new())
+            .await
+            .expect("create the instance")
+            .0
+    }
+
+    fn model(id: &str, user_task: bool, end: &str) -> ProcessDefinition {
+        let b = ProcessBuilder::new(id).start_event("s");
+        let b = if user_task {
+            b.user_task("wait")
+                .end_event(end)
+                .connect("s", "wait")
+                .connect("wait", end)
+        } else {
+            b.end_event(end).connect("s", end)
+        };
+        b.build().expect("valid process")
+    }
+
+    /// The key of the (only) deployed version `version` of `id`, once the
+    /// asynchronous read-model projection has caught up with the deploy (a
+    /// bare read right after the deploy races the exporter).
+    async fn definition_key(server: &ServerImpl, id: &str, version: i32) -> u64 {
+        let find = || {
+            server
+                .store
+                .process_definitions()
+                .into_iter()
+                .find(|d| d.process_id == id && d.version == version)
+                .map(|d| d.key)
+        };
+        eventually("definition projects", || find().is_some()).await;
+        find().expect("definition projected")
+    }
+
+    async fn delete(server: &ServerImpl, key: &str, delete_history: bool) -> Resp {
+        let mut body = models::DeleteResourceRequest::new();
+        body.delete_history = Some(delete_history);
+        server
+            .delete_resource_impl(
+                &models::DeleteResourcePathParams {
+                    resource_key: key.to_string(),
+                },
+                &Some(body),
+            )
+            .await
+            .expect("handler returns a response")
+    }
+
+    /// #1954 review: the request's `operationReference` is stamped on the
+    /// journaled `ResourceDeleted` record (spec/keys.yaml: every record a
+    /// request produces carries it). Disk-backed: asserts the persisted
+    /// envelope, so a regression back to `None` turns this red.
+    #[tokio::test]
+    async fn resource_deletion_stamps_operation_reference() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-1954-delete-resource-ref-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://n0".into()],
+            num_partitions: 4,
+            replication_factor: 1,
+        };
+        let owned = topology.local_partitions();
+        let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+        let (writer, recovery) =
+            SharedWriter::open_segmented(&dir, &owned, 4, Some(&varstore)).unwrap();
+        let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+            recovery.engines.into_iter().collect();
+        let journals: Vec<Journal> = owned
+            .iter()
+            .map(|&p| {
+                let engine = engines
+                    .remove(&p)
+                    .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+                Journal::from_engine_shared(p, engine, true, &writer)
+            })
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        deploy(&server, model("refd", false, "e")).await;
+        let def = definition_key(&server, "refd", 1).await;
+
+        const DELETE_REF: i64 = 0x0019_5401;
+        let mut body = models::DeleteResourceRequest::new();
+        body.operation_reference = Some(DELETE_REF);
+        let resp = server
+            .delete_resource_impl(
+                &models::DeleteResourcePathParams {
+                    resource_key: def.to_string(),
+                },
+                &Some(body),
+            )
+            .await
+            .expect("handler returns a response");
+        assert!(
+            matches!(resp, Resp::Status200_TheResourceIsDeleted(_)),
+            "delete must succeed: {resp:?}"
+        );
+
+        drop(server);
+        let records: Vec<nanobpmn_engine_core::Record> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("journal") && n.ends_with(".jsonl"))
+            })
+            .flat_map(|p| seglog::read_segment_records(&p).unwrap())
+            .collect();
+        let refs: Vec<Option<i64>> = records
+            .iter()
+            .filter(|r| {
+                matches!(&r.event, Event::ResourceDeleted { resource_key, .. } if *resource_key == def)
+            })
+            .map(|r| r.operation_reference)
+            .collect();
+        assert!(
+            !refs.is_empty(),
+            "no ResourceDeleted journaled: {records:?}"
+        );
+        assert!(
+            refs.iter().all(|r| *r == Some(DELETE_REF)),
+            "the deletion record carries the request's reference: {refs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A definition with a live instance is rejected 409 and stays deployed;
+    /// once the instance ended it is deleted (200, no batch), the read model
+    /// drops it, no new instance can be created from it, and a second
+    /// deletion is 404. A malformed key is 400.
+    #[tokio::test]
+    async fn rejects_live_definition_then_deletes_it() {
+        let server = ServerImpl::default();
+        deploy(&server, model("waiting", true, "e")).await;
+        let def = definition_key(&server, "waiting", 1).await;
+        let key = create(&server, "waiting").await;
+        eventually("instance projects", || {
+            server.store.process_instance(key).is_some()
+        })
+        .await;
+
+        let live = delete(&server, &def.to_string(), false).await;
+        assert!(
+            matches!(
+                live,
+                Resp::Status409_TheProcessDefinitionStillHasRunningInstances(_)
+            ),
+            "live definition must be 409, got {live:?}"
+        );
+        assert!(server.store.process_definition_by_key(def).is_some());
+
+        assert!(matches!(
+            server.cancel_instance_core(key, None).await,
+            CancelInstanceOutcome::Canceled
+        ));
+        eventually("instance terminates", || {
+            server
+                .store
+                .process_instance(key)
+                .is_some_and(|r| r.state == ProcessInstanceState::Terminated)
+        })
+        .await;
+
+        match delete(&server, &def.to_string(), false).await {
+            Resp::Status200_TheResourceIsDeleted(r) => {
+                assert_eq!(r.resource_key.0, def.to_string());
+                assert_eq!(r.batch_operation, types::Nullable::Null);
+            }
+            other => panic!("expected 200, got {other:?}"),
+        }
+        eventually("definition leaves the read model", || {
+            server.store.process_definition_by_key(def).is_none()
+        })
+        .await;
+        assert!(
+            server
+                .create_for_stream(Some("waiting".into()), None, Default::default())
+                .await
+                .is_err(),
+            "a deleted definition cannot start instances"
+        );
+        // History is kept without deleteHistory.
+        assert!(server.store.process_instance(key).is_some());
+
+        let again = delete(&server, &def.to_string(), false).await;
+        assert!(
+            matches!(again, Resp::Status404_TheResourceIsNotFound(_)),
+            "a deleted resource is 404, got {again:?}"
+        );
+        let bad = delete(&server, "not-a-key", false).await;
+        assert!(
+            matches!(bad, Resp::Status400_TheProvidedDataIsNotValid(_)),
+            "got {bad:?}"
+        );
+    }
+
+    /// Deleting the latest version re-resolves `latest` to the previous one:
+    /// a create by id then starts the older version.
+    #[tokio::test]
+    async fn deleting_latest_version_re_resolves_latest() {
+        let server = ServerImpl::default();
+        deploy(&server, model("versioned", false, "e1")).await;
+        deploy(&server, model("versioned", false, "e2")).await;
+        let v1 = definition_key(&server, "versioned", 1).await;
+        let v2 = definition_key(&server, "versioned", 2).await;
+        assert!(matches!(
+            delete(&server, &v2.to_string(), false).await,
+            Resp::Status200_TheResourceIsDeleted(_)
+        ));
+        let key = create(&server, "versioned").await;
+        eventually("instance projects on v1", || {
+            server
+                .store
+                .process_instance(key)
+                .is_some_and(|r| r.process_definition_key == v1.to_string())
+        })
+        .await;
+    }
+
+    /// #1954 review: classifying a `deleteHistory` target on a gateway that
+    /// does not host partition 0 must not touch partition 0's (remote)
+    /// handle: `deploy_partition()` there trips the router's remote-partition
+    /// `debug_assert!` and panics a debug server before the deletion is
+    /// forwarded. It reads any local partition instead.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn drd_classification_on_a_node_without_partition_0_does_not_panic() {
+        let topology = cluster::Topology {
+            node_id: 1,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 2,
+            replication_factor: 1,
+        };
+        assert!(!topology.is_local(0), "node 1 does not host partition 0");
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        assert!(!server.is_decision_requirements_key(4242).await);
+    }
+
+    /// https://github.com/nanobpm/nano-bpm/issues/2381: the whole
+    /// `deleteResource` handler (not just the DRD classifier) on a gateway
+    /// that does not host partition 0 must never touch partition 0's remote
+    /// handle (`deploy_partition()` → the router's remote-partition
+    /// `debug_assert!`). With the deploy-partition owner unreachable it fails
+    /// closed with a typed 503, for both `deleteHistory` values, instead of
+    /// panicking a debug server; the owner-only entry point refuses too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn deletion_via_a_gateway_without_partition_0_fails_closed_without_panicking() {
+        let topology = cluster::Topology {
+            node_id: 1,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 2,
+            replication_factor: 1,
+        };
+        assert!(!topology.is_local(0), "node 1 does not host partition 0");
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        for delete_history in [false, true] {
+            let resp = delete(&server, "4242", delete_history).await;
+            assert!(
+                matches!(resp, Resp::Status503_TheServiceIsCurrentlyUnavailable(_)),
+                "deleteHistory={delete_history}: expected 503, got {resp:?}"
+            );
+        }
+        let local = server.delete_resource_local(4242, None, false).await;
+        assert!(matches!(local, Err((503, _))), "got {local:?}");
+    }
+
+    /// #1954 review: `deleteHistory: true` on a decision requirements
+    /// definition is not supported yet (follow-up
+    /// https://github.com/nanobpm/nano-bpm/issues/2306), so it is rejected
+    /// 400 BEFORE anything is deleted — never silently ignored. The DRD stays
+    /// deployed, and the same deletion without the flag then succeeds.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_history_on_a_drd_is_rejected_and_deletes_nothing() {
+        let server = ServerImpl::default();
+        let dmn_xml = r##"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="greeting-drg" name="Greeting DRG">
+          <decision id="greeting" name="Greeting">
+            <decisionTable hitPolicy="UNIQUE">
+              <input id="i1"><inputExpression id="e1" typeRef="string"><text>lang</text></inputExpression></input>
+              <output id="o1" name="result" typeRef="string" />
+              <rule id="r1"><inputEntry id="ie1"><text>"en"</text></inputEntry>
+                <outputEntry id="oe1"><text>"hello"</text></outputEntry></rule>
+            </decisionTable>
+          </decision>
+        </definitions>"##;
+        let drg = nanobpmn_engine_core::dmn::parse_dmn(dmn_xml).expect("valid DMN");
+        let mut drg_names = std::collections::HashMap::new();
+        drg_names.insert(drg.id.clone(), "greeting.dmn".to_string());
+        server
+            .deploy_resources_locally(
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                vec![drg],
+                &drg_names,
+                "<default>",
+            )
+            .await
+            .expect("dmn deploy succeeds");
+        let find = || {
+            server
+                .store
+                .decision_requirements()
+                .into_iter()
+                .find(|d| d.drg_id == "greeting-drg")
+                .map(|d| d.drg_key)
+        };
+        eventually("drd projects", || find().is_some()).await;
+        let drd = find().expect("drd projected").to_string();
+        match delete(&server, &drd, true).await {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => {
+                let detail = format!("{p:?}");
+                assert!(
+                    detail.contains("2306"),
+                    "detail links the follow-up: {detail}"
+                );
+            }
+            other => panic!("expected 400, got {other:?}"),
+        }
+        assert!(find().is_some(), "a rejected deletion deletes nothing");
+        // The deploy-partition owner re-validates too (#1954 review): a
+        // forwarded deletion whose gateway preflight missed the DRD (that
+        // gateway had not received the deployment yet) is still rejected
+        // before anything is deleted.
+        let key: u64 = drd.parse().expect("numeric key");
+        match server.delete_resource_local(key, None, true).await {
+            Err((400, detail)) => assert!(detail.contains("2306"), "{detail}"),
+            other => panic!("owner must reject deleteHistory on a DRD, got {other:?}"),
+        }
+        assert!(
+            find().is_some(),
+            "an owner-rejected deletion deletes nothing"
+        );
+        match delete(&server, &drd, false).await {
+            Resp::Status200_TheResourceIsDeleted(r) => {
+                assert!(matches!(r.batch_operation, types::Nullable::Null));
+            }
+            other => panic!("expected 200, got {other:?}"),
+        }
+    }
+
+    /// `deleteHistory` on a process definition mints a
+    /// `DELETE_PROCESS_INSTANCE` batch that deletes every ended instance's
+    /// history (#1948 seam) and returns it in `batchOperation`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_history_mints_a_batch_deleting_ended_instances() {
+        use apis::batch_operation::GetBatchOperationResponse as GetResp;
+        let server = ServerImpl::default();
+        deploy(&server, model("straight", false, "e")).await;
+        let def = definition_key(&server, "straight", 1).await;
+        let a = create(&server, "straight").await;
+        let b = create(&server, "straight").await;
+        eventually("both instances complete", || {
+            [a, b].iter().all(|k| {
+                server
+                    .store
+                    .process_instance(*k)
+                    .is_some_and(|r| r.state == ProcessInstanceState::Completed)
+            })
+        })
+        .await;
+        let batch = match delete(&server, &def.to_string(), true).await {
+            Resp::Status200_TheResourceIsDeleted(r) => match r.batch_operation {
+                types::Nullable::Present(b) => b,
+                types::Nullable::Null => panic!("deleteHistory must return a batch"),
+            },
+            other => panic!("expected 200, got {other:?}"),
+        };
+        assert_eq!(
+            batch.batch_operation_type,
+            models::BatchOperationTypeEnum::DeleteProcessInstance
+        );
+        let path = models::GetBatchOperationPathParams {
+            batch_operation_key: batch.batch_operation_key,
+        };
+        let mut settled = None;
+        for _ in 0..2_000 {
+            let GetResp::Status200_TheBatchOperationWasFound(r) =
+                server.get_batch_operation_impl(&path).await.unwrap()
+            else {
+                panic!("batch must be found");
+            };
+            if r.state != models::BatchOperationStateEnum::Active {
+                settled = Some(r);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let settled = settled.expect("batch settles");
+        assert_eq!(settled.state, models::BatchOperationStateEnum::Completed);
+        assert_eq!(settled.operations_total_count, 2);
+        eventually("history is gone", || {
+            server.store.process_instance(a).is_none() && server.store.process_instance(b).is_none()
+        })
+        .await;
+    }
+}
+
 /// Definition a correlated subscription is reported against (#2045): the
 /// consumption-time snapshot when its definition still resolves, else the
 /// owning instance's current definition. An unresolvable snapshot (deleted
@@ -71680,5 +75280,35 @@ mod correlation_attribution_tests {
             "an unresolvable snapshot falls back instead of dropping the row"
         );
         assert_eq!(attr(None, &ids, "current", "2"), current);
+    }
+}
+
+/// The 400 for `deleteHistory` on a decision requirements definition (not
+/// supported yet, https://github.com/nanobpm/nano-bpm/issues/2306). One
+/// source for the gateway preflight and the deploy-partition owner's re-check.
+fn drd_delete_history_rejection(resource_key: u64) -> (u16, String) {
+    (
+        400,
+        format!(
+            "Expected to delete resource with key '{resource_key}' with deleteHistory, \
+             but deleting the history of a decision requirements definition is not \
+             supported yet (see https://github.com/nanobpm/nano-bpm/issues/2306); \
+             retry without deleteHistory"
+        ),
+    )
+}
+
+#[cfg(test)]
+mod read_exporter_cfg_log_tests {
+    use super::ReadExporterCfg;
+
+    /// Every exporter-endpoint log site renders through `endpoint_for_log`,
+    /// which must never leak userinfo or query credentials (issue #2302).
+    #[test]
+    fn endpoint_for_log_redacts_credentials() {
+        let shown =
+            ReadExporterCfg::endpoint_for_log(Some("https://user:pw@exp.example/ingest?token=abc"));
+        assert!(!shown.contains("pw") && !shown.contains("abc") && !shown.contains("user"));
+        assert_eq!(ReadExporterCfg::endpoint_for_log(None), "<unset>");
     }
 }
