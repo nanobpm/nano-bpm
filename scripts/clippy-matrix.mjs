@@ -864,8 +864,11 @@ export function coverageGaps({ root = ROOT, matrix = loadMatrix(root), crates, w
 /**
  * A job gates the merge when its own `name:` is a required check, or when a
  * required aggregator job lists it in `needs:` and fails unless it succeeded
- * (the split `server` gate, #2422): the aggregator must read
- * `needs.<job>.result`, so a mere ordering dependency does not count.
+ * (the split `server` gate, #2422). The aggregator must (a) run even after the
+ * job fails — a job-level `if:` containing `always()`, since a skipped required
+ * check counts as satisfied — and (b) compare `needs.<job>.result` against
+ * `success`. A mere ordering dependency, or a step that only echoes the
+ * result, does not count.
  */
 export function isRequiredJob(jobs, key, requiredJobNames) {
   const j = jobs.get(key);
@@ -874,7 +877,10 @@ export function isRequiredJob(jobs, key, requiredJobNames) {
     if (other === key || !requiredJobNames.has(a.name)) continue;
     const needs = a.body.match(/^ {4}needs:\s*(.*)$/m);
     const list = needs ? needs[1].replace(/[[\]]/g, '').split(',').map((s) => s.trim()) : [];
-    if (list.includes(key) && a.body.includes(`needs.${key}.result`)) return true;
+    if (!list.includes(key) || !a.body.includes(`needs.${key}.result`)) continue;
+    const runsAfterFailure = /^ {4}if:.*\balways\(\)/m.test(a.body);
+    const enforcesSuccess = /(?:==?|!=)\s*['"]?success\b|['"]?success\b['"]?\s*(?:==?|!=)|\bsuccess success\b/.test(a.body);
+    if (runsAfterFailure && enforcesSuccess) return true;
   }
   return false;
 }

@@ -343,11 +343,20 @@ test('RED: ci.yml drift — raw cargo clippy, unrequired job, job not invoking i
 test('RED→GREEN: a clippy job counts as required through a required aggregator that checks its result (#2422)', () => {
   const root = fixture({ cargo: '', lib: '', entries: [{}] });
   const clippy = '  j:\n    name: J clippy\n    steps:\n      - run: node scripts/clippy-matrix.mjs run --job j\n';
-  const agg = (needs, step) => `  gate:\n    name: Gate\n    needs: ${needs}\n    steps:\n      - run: ${step}\n`;
+  const agg = (needs, step, cond = '${{ always() }}') =>
+    `  gate:\n    name: Gate\n    needs: ${needs}\n${cond ? `    if: ${cond}\n` : ''}    steps:\n      - run: ${step}\n`;
   const run = (w) => coverageGaps({ root, workflow: `jobs:\n${w}`, requiredJobNames: new Set(['Gate']) }).join('\n');
   assert.match(run(clippy), /not a required check/);
   assert.match(run(clippy + agg('[changes, j]', 'echo ok')), /not a required check/);
   assert.match(run(clippy + agg('[changes, k]', 'echo ${{ needs.j.result }}')), /not a required check/);
+  // Echoing the result does not enforce it: the gate succeeds after clippy fails.
+  assert.match(run(clippy + agg('[changes, j]', 'echo ${{ needs.j.result }}')), /not a required check/);
+  // Without always() the gate is skipped when clippy fails, and skipped counts as satisfied.
+  assert.match(run(clippy + agg('[changes, j]', '[ "${{ needs.j.result }}" = success ]', '')), /not a required check/);
+  assert.match(
+    run(clippy + agg('[changes, j]', '[ "${{ needs.j.result }}" = success ]', "github.ref == 'x'")),
+    /not a required check/,
+  );
   assert.equal(run(clippy + agg('[changes, j]', '[ "${{ needs.j.result }}" = success ]')), '');
   assert.equal(run(agg('j', '[ "${{ needs.j.result }}" = success ]') + clippy), '');
 });
