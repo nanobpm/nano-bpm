@@ -7173,9 +7173,18 @@ fn rejects_markerless_over_deep_collection_attributes_at_deploy() {
         "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
         ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
     );
+    let mi = |lc: String| {
+        format!(
+            r#"</bpmn:extensionElements><bpmn:multiInstanceLoopCharacteristics><bpmn:extensionElements>{lc}</bpmn:extensionElements></bpmn:multiInstanceLoopCharacteristics><bpmn:extensionElements>"#
+        )
+    };
     let cases = [
-        format!(r#"<zeebe:loopCharacteristics inputCollection="{deep}" />"#),
-        format!(r#"<zeebe:loopCharacteristics inputCollection="=xs" outputElement="{deep}" />"#),
+        mi(format!(
+            r#"<zeebe:loopCharacteristics inputCollection="{deep}" />"#
+        )),
+        mi(format!(
+            r#"<zeebe:loopCharacteristics inputCollection="=xs" outputElement="{deep}" />"#
+        )),
         format!(r#"<zeebe:adHoc activeElementsCollection="{deep}" />"#),
         format!(r#"<zeebe:adHoc outputElement="{deep}" />"#),
         format!(r#"<zeebe:script expression="{deep}" resultVariable="r" />"#),
@@ -7196,6 +7205,26 @@ fn rejects_markerless_over_deep_collection_attributes_at_deploy() {
             other => panic!("expected InvalidProcess for {ext}, got {other:?}"),
         }
     }
+}
+
+/// #2377: a `zeebe:loopCharacteristics` outside `multiInstanceLoopCharacteristics`
+/// is ignored by the walker, so its over-deep collection attributes must not
+/// block deployment of an ordinary service task.
+#[test]
+fn over_deep_stray_loop_characteristics_still_deploy() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let xml = ORDER_BPMN.replace(
+        r#"<zeebe:taskDefinition type="payment" />"#,
+        &format!(
+            r#"<zeebe:taskDefinition type="payment" /><zeebe:loopCharacteristics inputCollection="{deep}" outputElement="{deep}" />"#
+        ),
+    );
+    assert_ne!(xml, ORDER_BPMN);
+    parse_bpmn(&xml).expect("stray loopCharacteristics is ignored metadata");
 }
 
 /// #2377: the walker concatenates an element's text across comment and CDATA

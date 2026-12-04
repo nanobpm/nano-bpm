@@ -474,6 +474,9 @@ fn over_deep_expression(xml: &str) -> Option<String> {
                     "executionListener" => Some("executionListeners"),
                     "taskListener" => Some("taskListeners"),
                     "subscription" => Some("message"),
+                    // `zeebe:loopCharacteristics` is read only inside an
+                    // activity's `multiInstanceLoopCharacteristics`.
+                    "loopCharacteristics" => Some("multiInstanceLoopCharacteristics"),
                     _ => None,
                 };
                 let captured = required_container.is_none_or(|c| inside(&open, c));
