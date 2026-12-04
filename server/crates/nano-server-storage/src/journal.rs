@@ -85,6 +85,32 @@ type ExporterCell = Arc<Mutex<BTreeMap<u64, (Sender<ExportBatch>, Arc<AtomicU64>
 pub struct ExportBatch {
     pub events: Arc<Vec<Event>>,
     pub bytes: u32,
+    /// A read-model **projection fence** (#2395): `Some` only on the empty
+    /// marker batch [`Journal::projection_fence`] enqueues. The exporter signals
+    /// it once every batch queued ahead of it on this partition's channel is
+    /// projected, so the waiter knows the read model reflects every event this
+    /// partition committed before the fence. `None` on every event batch.
+    pub fence: Option<oneshot::Sender<()>>,
+}
+
+impl ExportBatch {
+    /// An event batch (no fence).
+    pub fn events(events: Arc<Vec<Event>>, bytes: u32) -> Self {
+        Self {
+            events,
+            bytes,
+            fence: None,
+        }
+    }
+
+    /// The empty marker batch of a projection fence (#2395).
+    fn fence(fence: oneshot::Sender<()>) -> Self {
+        Self {
+            events: Arc::new(Vec::new()),
+            bytes: 0,
+            fence: Some(fence),
+        }
+    }
 }
 
 struct WriteRequest {
@@ -100,6 +126,10 @@ struct WriteRequest {
     /// `exported_position` stays a true global prefix. `None` everywhere else
     /// (those paths forward from `persist()` directly).
     events_arc: Option<Arc<Vec<Event>>>,
+    /// A projection fence (#2395) the shared writer forwards to this
+    /// partition's exporter AFTER every write ahead of it in the queue has been
+    /// forwarded (see [`Journal::projection_fence`]). `None` on every real write.
+    fence: Option<oneshot::Sender<()>>,
     ack: oneshot::Sender<()>,
 }
 
@@ -787,32 +817,6 @@ pub const STRANDED_COLD_PAGE_BUDGET: usize = 64;
 
 const SPILL_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
-/// The background journal writer: blocks for the next request, drains every
-/// other request already queued, then **group-commits** the whole batch in a
-/// single `write` + `fsync` before signalling each command's commit. Batching
-/// amortizes one fsync across all concurrently in-flight writes.
-///
-/// `linger` is an optional group-commit delay (à la Postgres `commit_delay` /
-/// MySQL binlog group commit). When non-zero, after draining the instantly
-/// available writes the writer waits up to `linger` for *more* writes to arrive
-/// before committing. This breaks the closed-loop pathology where each client
-/// blocks on its own `fsync` ack, so only one write is ever queued at a time and
-/// the batch never grows past 1 — leaving throughput pinned at one commit per
-/// fsync latency. A small linger lets many in-flight clients coalesce into one
-/// fsync, trading a bounded latency increase for a large throughput gain on
-/// fsync-latency-bound workloads. Zero (the default) preserves the original
-/// drain-only behaviour exactly.
-///
-/// A write or fsync failure is unrecoverable — the in-memory engine has already
-/// advanced past the durable log — so the process is aborted rather than risk
-/// acknowledging or serving non-durable state (mirrors the previous
-/// panic-on-I/O-error contract).
-/// Forwards a shared-writer-backed command's events to the read-model exporter
-/// (if wired) in fsync/log order. A no-op when `events_arc` is `None` (the
-/// non-shared paths forward from `persist()` instead). An `events_arc` present
-/// with no wired exporter cell is an ordering bug: the exporter must be wired
-/// before any shared write is served; we debug-assert and skip (boot catch-up
-/// covers everything written before the wire, so this can only be a real bug).
 /// Forwards a shared-writer-backed command's events to the read-model exporter
 /// shard for `partition` (if wired) in fsync/log order. A no-op when `events_arc`
 /// is `None` (the non-shared paths forward from `persist()` instead). An
@@ -843,12 +847,53 @@ fn forward_shared_export(
         // never lags behind a queue the exporter has not yet drained; the
         // exporter subtracts the same amount once the batch is projected.
         queued.fetch_add(bytes as u64, Ordering::Relaxed);
-        let _ = tx.send(ExportBatch { events, bytes });
+        let _ = tx.send(ExportBatch::events(events, bytes));
     } else {
         debug_assert!(false, "shared write before exporter was set for partition");
     }
 }
 
+/// Forwards a projection fence (#2395) to `partition`'s exporter, behind every
+/// event batch the writer already forwarded for it. With no exporter wired for
+/// the partition the fence is dropped, which the waiter observes as a closed
+/// channel (fail closed, never a false "projected").
+fn forward_shared_fence(
+    exporter: &Option<ExporterCell>,
+    partition: u64,
+    fence: Option<oneshot::Sender<()>>,
+) {
+    let (Some(fence), Some(cell)) = (fence, exporter) else {
+        return;
+    };
+    if let Some((tx, _)) = cell
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&partition)
+    {
+        let _ = tx.send(ExportBatch::fence(fence));
+    }
+}
+
+/// The background journal writer: blocks for the next request, drains every
+/// other request already queued, then **group-commits** the whole batch in a
+/// single `write` + `fsync` before signalling each command's commit. Batching
+/// amortizes one fsync across all concurrently in-flight writes.
+///
+/// `linger` is an optional group-commit delay (à la Postgres `commit_delay` /
+/// MySQL binlog group commit). When non-zero, after draining the instantly
+/// available writes the writer waits up to `linger` for *more* writes to arrive
+/// before committing. This breaks the closed-loop pathology where each client
+/// blocks on its own `fsync` ack, so only one write is ever queued at a time and
+/// the batch never grows past 1 — leaving throughput pinned at one commit per
+/// fsync latency. A small linger lets many in-flight clients coalesce into one
+/// fsync, trading a bounded latency increase for a large throughput gain on
+/// fsync-latency-bound workloads. Zero (the default) preserves the original
+/// drain-only behaviour exactly.
+///
+/// A write or fsync failure is unrecoverable — the in-memory engine has already
+/// advanced past the durable log — so the process is aborted rather than risk
+/// acknowledging or serving non-durable state (mirrors the previous
+/// panic-on-I/O-error contract).
 fn writer_loop(
     mut seg: ActiveSegment,
     rx: Receiver<WriterMsg>,
@@ -948,6 +993,7 @@ fn writer_loop(
                 // the exporter-queue byte estimate for backpressure accounting.
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
                 forward_shared_export(&exporter, req.partition, req.events_arc, export_bytes);
+                forward_shared_fence(&exporter, req.partition, req.fence);
             }
 
             // Size-based segment seal (no-op in the legacy single-file path,
@@ -1126,6 +1172,7 @@ fn writer_loop_async(
                 let _ = req.ack.send(());
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
                 forward_shared_export(&exporter, req.partition, req.events_arc, export_bytes);
+                forward_shared_fence(&exporter, req.partition, req.fence);
             }
 
             if unsynced_bytes >= flush.max_bytes || last_fsync.elapsed() >= flush.interval {
@@ -3865,6 +3912,72 @@ impl Journal {
         self.fresh
     }
 
+    /// A read-model **projection fence** (#2395): the returned receiver
+    /// resolves once this partition's read-model exporter has projected every
+    /// event this journal journaled before the call. It is the
+    /// "projected-through" primitive a read that must see every committed
+    /// effect (for example the ended-instance enumeration of a `deleteHistory`
+    /// resource deletion) waits on.
+    ///
+    /// The fence rides the same strictly ordered path as the events it trails:
+    /// on the shared multi-partition writer it is queued on the writer (whose
+    /// exporter forwarding is log ordered), on every other path it goes straight
+    /// onto the exporter channel, which `persist` feeds in command order from
+    /// this same actor. Must run on the engine actor thread.
+    ///
+    /// `None` when no exporter is wired (nothing to wait for). A receiver whose
+    /// sender is dropped (writer or exporter gone) reports an error: callers
+    /// must treat that as "not projected", never as settled.
+    pub fn projection_fence(&self) -> Option<oneshot::Receiver<()>> {
+        let (fence, rx) = oneshot::channel();
+        if let Some(cell) = self.shared_exporter.as_ref() {
+            match self.writer.as_ref() {
+                Some(writer) => {
+                    let (ack, _ack_rx) = oneshot::channel();
+                    if writer
+                        .send(WriterMsg::Write(WriteRequest {
+                            bytes: Vec::new(),
+                            events: 0,
+                            partition: self.partition_id,
+                            events_arc: None,
+                            fence: Some(fence),
+                            ack,
+                        }))
+                        .is_ok()
+                    {
+                        // The writer decrements `inflight` once per processed
+                        // request, fences included.
+                        crate::metrics::inflight_inc();
+                    }
+                }
+                None => {
+                    forward_shared_fence(&Some(Arc::clone(cell)), self.partition_id, Some(fence))
+                }
+            }
+            return Some(rx);
+        }
+        let exporter = self.exporter.as_ref()?;
+        let _ = exporter.send(ExportBatch::fence(fence));
+        Some(rx)
+    }
+
+    /// The read-model exporter sender currently wired to this journal's
+    /// partition, if any (the shared writer's cell entry, or this journal's
+    /// own). Lets a caller re-wire the exporter (e.g. a test holding the
+    /// projection back) and restore it afterwards.
+    pub fn exporter_sender(&self) -> Option<(Sender<ExportBatch>, Arc<AtomicU64>)> {
+        if let Some(cell) = self.shared_exporter.as_ref() {
+            return cell
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&self.partition_id)
+                .cloned();
+        }
+        self.exporter
+            .as_ref()
+            .map(|tx| (tx.clone(), Arc::new(AtomicU64::new(0))))
+    }
+
     /// A **durability barrier** for a command that produced no events (#1181):
     /// the returned [`Commit`] resolves only after every write already enqueued
     /// on this journal's writer is durable (written and fsynced). An idempotent
@@ -3895,6 +4008,7 @@ impl Journal {
             events: 0,
             partition: self.partition_id,
             events_arc: None,
+            fence: None,
             ack,
         })) {
             Ok(()) => {
@@ -3940,10 +4054,7 @@ impl Journal {
             // Non-shared path (in-memory / legacy single-file): forward with a
             // zero byte estimate — this path has no exporter-queue backpressure
             // gauge, so it never accounts (and never sheds) here.
-            let _ = exporter.send(ExportBatch {
-                events: Arc::clone(events),
-                bytes: 0,
-            });
+            let _ = exporter.send(ExportBatch::events(Arc::clone(events), 0));
         }
 
         if self.writer.is_none() {
@@ -4030,6 +4141,7 @@ impl Journal {
             events: events_count,
             partition: self.partition_id,
             events_arc,
+            fence: None,
             ack,
         })) {
             Ok(()) => {
@@ -4230,10 +4342,7 @@ impl Journal {
                 compress,
             )?;
             if !shared_backed && let Some(exporter) = self.exporter.as_ref() {
-                let _ = exporter.send(ExportBatch {
-                    events: Arc::clone(&events),
-                    bytes: 0,
-                });
+                let _ = exporter.send(ExportBatch::events(Arc::clone(&events), 0));
             }
             self.send_write(frame, &events, shared_backed)
         } else {
@@ -10928,6 +11037,101 @@ mod tests {
         }
         assert_eq!(view(&snap), expected);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Drains `rx` until a projection fence arrives, returning how many events
+    /// the exporter channel carried ahead of it (#2395).
+    fn events_ahead_of_fence(rx: &Receiver<ExportBatch>) -> usize {
+        let mut ahead = 0;
+        loop {
+            let batch = rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the fence reaches the exporter channel");
+            if let Some(fence) = batch.fence {
+                assert!(batch.events.is_empty(), "a fence carries no events");
+                let _ = fence.send(());
+                return ahead;
+            }
+            ahead += batch.events.len();
+        }
+    }
+
+    /// Polls a fence until it settles (bounded): `Ok` once released, `Err`
+    /// once its sender was dropped. Panics if it never settles.
+    fn fence_outcome(mut fence: oneshot::Receiver<()>) -> Result<(), ()> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            match fence.try_recv() {
+                Ok(()) => return Ok(()),
+                Err(oneshot::error::TryRecvError::Closed) => return Err(()),
+                Err(oneshot::error::TryRecvError::Empty) => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
+        panic!("the fence never settled");
+    }
+
+    /// #2395: a projection fence trails every event the journal persisted
+    /// before it on the exporter channel (in-memory / non-shared path), and
+    /// its receiver resolves once the exporter releases it.
+    #[test]
+    fn projection_fence_trails_persisted_events_in_memory() {
+        let mut j = Journal::in_memory();
+        assert!(
+            j.projection_fence().is_none(),
+            "no exporter wired: nothing to wait for"
+        );
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        j.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        let events = j.apply_synced(Command::DeployProcess(demo())).unwrap();
+        let fence = j.projection_fence().expect("an exporter is wired");
+        assert_eq!(events_ahead_of_fence(&rx), events.len());
+        assert_eq!(
+            fence_outcome(fence),
+            Ok(()),
+            "the exporter released the fence"
+        );
+    }
+
+    /// #2395: on the shared multi-partition writer the fence rides the
+    /// writer queue, so it reaches the exporter only after every write queued
+    /// ahead of it was forwarded (in log order). A fence whose exporter is
+    /// gone resolves as an error, never as "projected".
+    #[test]
+    fn projection_fence_trails_writes_on_the_shared_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-journal-2395-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let (writer, recovery) = SharedWriter::open_segmented(&dir, &[0], 1, None).unwrap();
+            let mut engines: BTreeMap<u64, nanobpmn_engine_core::Engine> =
+                recovery.engines.into_iter().collect();
+            let mut j0 = Journal::from_engine_shared(0, engines.remove(&0).unwrap(), true, &writer);
+            let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+            j0.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+            let events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
+            let fence = j0.projection_fence().expect("an exporter is wired");
+            assert_eq!(events_ahead_of_fence(&rx), events.len());
+            assert_eq!(
+                fence_outcome(fence),
+                Ok(()),
+                "the exporter released the fence"
+            );
+
+            let fence = j0.projection_fence().expect("an exporter is wired");
+            drop(rx);
+            // The writer forwards asynchronously; once it tried, the
+            // receiver-less channel dropped the fence.
+            assert!(
+                fence_outcome(fence).is_err(),
+                "a dropped fence is never 'projected'"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

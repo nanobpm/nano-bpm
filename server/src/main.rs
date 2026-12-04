@@ -6907,6 +6907,9 @@ fn spawn_exporter(
                 // Total resident bytes this batch accounts for in the exporter
                 // queue gauge (0 on the non-shared path). Released once projected.
                 let batch_bytes: u64 = batch.iter().map(|b| b.bytes as u64).sum();
+                // Projection fences (#2395) ride this batch as empty markers;
+                // they are released once the batch is projected, below.
+                let fences: Vec<_> = batch.iter_mut().filter_map(|b| b.fence.take()).collect();
                 // Signal liveness to the idle-purge tick: a batch means at least
                 // one durable command was applied since the last check.
                 activity.fetch_add(1, Ordering::Relaxed);
@@ -6969,6 +6972,11 @@ fn spawn_exporter(
                 // release its bytes from the create-admission backpressure gauge.
                 if batch_bytes > 0 {
                     queued.fetch_sub(batch_bytes, Ordering::Relaxed);
+                }
+                // Projection fences (#2395): every batch queued ahead of a
+                // fence on this channel is now projected, so release its waiter.
+                for fence in fences {
+                    let _ = fence.send(());
                 }
                 if profile {
                     p_export += before_export.elapsed();
@@ -21493,6 +21501,21 @@ impl ServerImpl {
                 ),
             )));
         }
+        // Read-model barrier (#2395): the history batch below enumerates the
+        // ended instances from the read model, so an instance whose end is
+        // committed but not yet projected (a paused or lagging exporter) would
+        // be silently left out — and a retry of the deletion is then 404, so
+        // it could never be recovered. Wait, bounded, until every local
+        // partition has projected everything it committed so far (every
+        // instance end the live check above relied on), BEFORE anything is
+        // deleted: a timeout is a 503 the client can simply retry.
+        if delete_history
+            && let Err(e) = self
+                .await_read_model_projection(DELETE_HISTORY_PROJECTION_TIMEOUT)
+                .await
+        {
+            return Ok(fail(e));
+        }
         let kind = match self
             .apply_resource_deletion(resource_key, operation_reference, delete_history)
             .await
@@ -21627,6 +21650,55 @@ impl ServerImpl {
         self.store
             .decision_requirements_by_key(resource_key)
             .is_some()
+    }
+
+    /// Read-model barrier (#2395): resolves once every partition hosted on
+    /// this node has projected into the read model every event it committed
+    /// before the call, waiting at most `timeout`. Each partition enqueues a
+    /// projection fence ([`Journal::projection_fence`]) behind its committed
+    /// events, so the barrier is exact rather than a sleep. The read model it
+    /// guards is this node's (one shard per local partition), so the local
+    /// partitions are exactly the ones whose projection a local read sees.
+    ///
+    /// A 503 when the projection does not catch up in time, or when an
+    /// exporter is gone: the caller must not read the read model as complete.
+    async fn await_read_model_projection(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), (u16, String)> {
+        // Fence acquisition is inside the timed future too: a busy or stalled
+        // partition actor must not hold the call past `timeout`.
+        let projected = async {
+            let mut fences = Vec::new();
+            for handle in self.engine.all() {
+                if let Some(fence) = handle
+                    .with(|journal: &mut Journal| journal.projection_fence())
+                    .await
+                {
+                    fences.push(fence);
+                }
+            }
+            for fence in fences {
+                fence.await.map_err(|_| ())?;
+            }
+            Ok::<(), ()>(())
+        };
+        match tokio::time::timeout(timeout, projected).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(())) => Err((
+                503,
+                "the read model cannot confirm its projection (exporter stopped); retry later"
+                    .to_string(),
+            )),
+            Err(_) => Err((
+                503,
+                format!(
+                    "the read model has not projected every committed event within {} ms \
+                     (exporter paused or lagging); nothing was deleted, retry later",
+                    timeout.as_millis()
+                ),
+            )),
+        }
     }
 
     /// The items of the `DELETE_PROCESS_INSTANCE` batch of a `deleteHistory`
@@ -75439,6 +75511,134 @@ mod resource_deletion_tests {
         })
         .await;
     }
+
+    /// Holds partition 0's read-model projection back: re-wires its exporter
+    /// to a channel the test owns ("paused exporter"). Returns that channel
+    /// and the original exporter, for [`resume_exporter`].
+    async fn pause_exporter(
+        server: &ServerImpl,
+    ) -> (
+        std::sync::mpsc::Receiver<ExportBatch>,
+        (mpsc::Sender<ExportBatch>, Arc<AtomicU64>),
+    ) {
+        let (held_tx, held_rx) = mpsc::channel::<ExportBatch>();
+        let original = server.engine.all()[0]
+            .with(move |journal: &mut Journal| {
+                let original = journal.exporter_sender().expect("an exporter is wired");
+                journal.set_exporter(held_tx, Arc::new(AtomicU64::new(0)));
+                original
+            })
+            .await;
+        (held_rx, original)
+    }
+
+    /// Re-wires the original exporter and replays every held batch into it,
+    /// in order.
+    async fn resume_exporter(
+        server: &ServerImpl,
+        held: std::sync::mpsc::Receiver<ExportBatch>,
+        (tx, queued): (mpsc::Sender<ExportBatch>, Arc<AtomicU64>),
+    ) {
+        let replay = tx.clone();
+        server.engine.all()[0]
+            .with(move |journal: &mut Journal| {
+                while let Ok(batch) = held.try_recv() {
+                    let _ = replay.send(batch);
+                }
+                journal.set_exporter(tx, queued);
+            })
+            .await;
+    }
+
+    /// #2395 RED/GREEN: with the exporter paused, an ended instance whose
+    /// completion is committed but not projected must still have its history
+    /// deleted by `deleteHistory`. The deletion waits on the read-model
+    /// barrier instead of enumerating a stale read model (which used to leave
+    /// the instance out, after which a retry was 404 and the history
+    /// unrecoverable).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_history_waits_for_a_paused_exporter() {
+        use apis::batch_operation::GetBatchOperationResponse as GetResp;
+        let server = ServerImpl::default();
+        deploy(&server, model("lagging", false, "e")).await;
+        let def = definition_key(&server, "lagging", 1).await;
+        let (held, original) = pause_exporter(&server).await;
+        let ended = create(&server, "lagging").await;
+        assert!(
+            server.store.process_instance(ended).is_none(),
+            "the paused exporter has not projected the ended instance"
+        );
+
+        let deleting = {
+            let server = server.clone();
+            tokio::spawn(async move { delete(&server, &def.to_string(), true).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !deleting.is_finished(),
+            "deleteHistory must wait for the read model to project the ended instance"
+        );
+        resume_exporter(&server, held, original).await;
+
+        let batch = match deleting.await.expect("the deletion task") {
+            Resp::Status200_TheResourceIsDeleted(r) => match r.batch_operation {
+                types::Nullable::Present(b) => b,
+                types::Nullable::Null => panic!("deleteHistory must return a batch"),
+            },
+            other => panic!("expected 200, got {other:?}"),
+        };
+        let path = models::GetBatchOperationPathParams {
+            batch_operation_key: batch.batch_operation_key,
+        };
+        let mut settled = None;
+        for _ in 0..2_000 {
+            let GetResp::Status200_TheBatchOperationWasFound(r) =
+                server.get_batch_operation_impl(&path).await.unwrap()
+            else {
+                panic!("batch must be found");
+            };
+            if r.state != models::BatchOperationStateEnum::Active {
+                settled = Some(r);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let settled = settled.expect("batch settles");
+        assert_eq!(settled.state, models::BatchOperationStateEnum::Completed);
+        assert_eq!(
+            settled.operations_total_count, 1,
+            "the ended-but-unprojected instance is in the batch"
+        );
+        eventually("history is gone", || {
+            server.store.process_instance(ended).is_none()
+        })
+        .await;
+    }
+
+    /// #2395: the read-model barrier is bounded — while the exporter stays
+    /// paused it gives up with a retryable 503 instead of hanging, and
+    /// resolves once the projection caught up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn read_model_barrier_is_bounded_and_resolves_once_projected() {
+        let server = ServerImpl::default();
+        deploy(&server, model("stalled", false, "e")).await;
+        let (held, original) = pause_exporter(&server).await;
+        let ended = create(&server, "stalled").await;
+        let timeout = std::time::Duration::from_millis(100);
+        match server.await_read_model_projection(timeout).await {
+            Err((503, _)) => {}
+            other => panic!("a paused exporter must time the barrier out with 503, got {other:?}"),
+        }
+        resume_exporter(&server, held, original).await;
+        server
+            .await_read_model_projection(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await
+            .expect("the barrier resolves once the exporter resumed");
+        assert!(
+            server.store.process_instance(ended).is_some(),
+            "past the barrier the read model reflects the committed instance"
+        );
+    }
 }
 
 /// Definition a correlated subscription is reported against (#2045): the
@@ -75478,6 +75678,10 @@ mod correlation_attribution_tests {
         assert_eq!(attr(None, &ids, "current", "2"), current);
     }
 }
+
+/// Bound on the read-model projection barrier a `deleteHistory` resource
+/// deletion waits on before enumerating the history to delete (#2395).
+const DELETE_HISTORY_PROJECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The 400 for `deleteHistory` on a decision requirements definition (not
 /// supported yet, https://github.com/nanobpm/nano-bpm/issues/2306). One
