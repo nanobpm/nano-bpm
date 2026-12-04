@@ -591,6 +591,14 @@ and publish of a shared npm package.
 
 ## Merging PRs
 
+**One exception: Dependabot.** A Dependabot PR whose checks have all finished
+with none failing is queued automatically (`pull_request_rules` in
+`.mergify.yml`). It still goes through the queue and the required gates. A red
+Dependabot PR stays open for triage: fix it on its branch, or close it and add an
+`ignore` to `.github/dependabot.yml` if the bump is not wanted.
+`console/scripts/merge-gates.test.mjs` guards that no other author is
+auto-queued.
+
 This repository does **not** auto-merge pull requests. Opening a PR is *not* the
 same as committing to `main` — a PR sits open until a human or agent deliberately
 merges it:
