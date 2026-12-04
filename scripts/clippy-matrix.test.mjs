@@ -359,6 +359,14 @@ test('RED→GREEN: a clippy job counts as required through a required aggregator
   );
   assert.equal(run(clippy + agg('[changes, j]', '[ "${{ needs.j.result }}" = success ]')), '');
   assert.equal(run(agg('j', '[ "${{ needs.j.result }}" = success ]') + clippy), '');
+  // A success check bound to ANOTHER job's result does not enforce j's.
+  const twoSteps = 'echo ${{ needs.j.result }}\n      - run: [ "${{ needs.k.result }}" = success ]';
+  assert.match(run(clippy + agg('[changes, j, k]', twoSteps)), /not a required check/);
+  // Env-var form (the real `server` gate): bound when the var holding j's result is compared.
+  const envStep = (v) =>
+    `echo hi\n      - env:\n          R: \${{ needs.j.result }}\n          O: \${{ needs.k.result }}\n        run: [ "$${v}" = success ]`;
+  assert.equal(run(clippy + agg('[changes, j, k]', envStep('R'))), '');
+  assert.match(run(clippy + agg('[changes, j, k]', envStep('O'))), /not a required check/);
 });
 
 test('cfg predicate extraction + reachability', () => {

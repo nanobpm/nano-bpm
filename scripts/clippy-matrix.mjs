@@ -879,8 +879,30 @@ export function isRequiredJob(jobs, key, requiredJobNames) {
     const list = needs ? needs[1].replace(/[[\]]/g, '').split(',').map((s) => s.trim()) : [];
     if (!list.includes(key) || !a.body.includes(`needs.${key}.result`)) continue;
     const runsAfterFailure = /^ {4}if:.*\balways\(\)/m.test(a.body);
-    const enforcesSuccess = /(?:==?|!=)\s*['"]?success\b|['"]?success\b['"]?\s*(?:==?|!=)|\bsuccess success\b/.test(a.body);
+    const enforcesSuccess = comparesResultToSuccess(a.body, key);
     if (runsAfterFailure && enforcesSuccess) return true;
+  }
+  return false;
+}
+
+const SUCCESS_CMP = /(?:==?|!=)\s*['"]?success\b|['"]?success\b['"]?\s*(?:==?|!=)|\bsuccess success\b/;
+
+/**
+ * True when `needs.<key>.result` itself is compared against `success`: on the
+ * same line, or through an env var (`V: ${{ needs.<key>.result }} …`) whose
+ * `$V` is compared on another line. A success check on some other job's
+ * result does not count — it is bound to this job's result only.
+ */
+export function comparesResultToSuccess(body, key) {
+  const ref = `needs.${key}.result`;
+  const lines = body.split('\n');
+  for (const line of lines) {
+    if (!line.includes(ref)) continue;
+    if (SUCCESS_CMP.test(line)) return true;
+    const env = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*):/);
+    if (!env) continue;
+    const use = new RegExp(`\\$\\{?${env[1]}\\b`);
+    if (lines.some((l) => use.test(l) && SUCCESS_CMP.test(l))) return true;
   }
   return false;
 }
