@@ -35114,17 +35114,6 @@ fn raft_enabled() -> bool {
         .unwrap_or(false)
 }
 
-/// Per-attempt deadline for forwarding a (non-`await_completion`) create to a
-/// partition leader, env `NANOBPMN_WRITE_FORWARD_TIMEOUT_MS` (default 2500ms).
-/// Deliberately a little above the Raft election ceiling (election_timeout_max
-/// default 1000ms) so a create racing a leader failure can still land on the
-/// incumbent if it survives, yet fails fast — instead of pinning the producer
-/// for the 30s general peer timeout — when the leader is truly gone, so the
-/// write retries on the newly elected leader.
-///
-/// Single source of truth: the same deadline the peer layer applies to every
-/// fast forward ([`peer::fast_forward_timeout`], #2094), so the gateway's create
-/// budget and the job complete/fail/throw forward budget can never drift apart.
 /// How long the owner may spend fencing before it must stop and release
 /// rather than decide a resource deletion (#2447): a quarter of the engine's
 /// fence lapse window ([`nanobpmn_engine_core::RESOURCE_DELETION_FENCE_TTL_MS`],
@@ -35141,6 +35130,17 @@ fn resource_deletion_decide_in_budget(elapsed: std::time::Duration) -> bool {
     elapsed <= RESOURCE_DELETION_DECIDE_BUDGET
 }
 
+/// Per-attempt deadline for forwarding a (non-`await_completion`) create to a
+/// partition leader, env `NANOBPMN_WRITE_FORWARD_TIMEOUT_MS` (default 2500ms).
+/// Deliberately a little above the Raft election ceiling (election_timeout_max
+/// default 1000ms) so a create racing a leader failure can still land on the
+/// incumbent if it survives, yet fails fast — instead of pinning the producer
+/// for the 30s general peer timeout — when the leader is truly gone, so the
+/// write retries on the newly elected leader.
+///
+/// Single source of truth: the same deadline the peer layer applies to every
+/// fast forward ([`peer::fast_forward_timeout`], #2094), so the gateway's create
+/// budget and the job complete/fail/throw forward budget can never drift apart.
 fn write_forward_timeout() -> std::time::Duration {
     peer::fast_forward_timeout()
 }
