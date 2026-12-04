@@ -40,6 +40,8 @@
 //! ```text
 //! {"format_version":3,"incarnation":…,"engine_fingerprint":"…"}\n   (header)
 //! {"covered_events":…,"control":{…}}\n                              (control frame)
+//!   — or, once the stage latch is set (#2404), the same frame keyed
+//!   `"latched_control"` instead of `"control"`, so pre-#2404 readers refuse it
 //! {"instances":[<InstanceSnapshot>, …]}\n                           (chunk frame, ×N)
 //! {"instances":[],"end":true}\n                                     (terminal frame)
 //! ```
@@ -1229,9 +1231,6 @@ mod tests {
         }
     }
 
-    // #1337 red/green: a streaming snapshot must round-trip every resident
-    // instance's payload WITHOUT materializing the whole set at once, and a
-    // restore must rebuild an equivalent engine.
     /// #2404 rollback fence for the Raft snapshot path: a post-latch snapshot
     /// keys its control skeleton `latched_control`, which a pre-#2404 reader
     /// (whose `ControlFrame` requires `control` and whose Raft readers skip the
@@ -1277,6 +1276,9 @@ mod tests {
         }
     }
 
+    // #1337 red/green: a streaming snapshot must round-trip every resident
+    // instance's payload WITHOUT materializing the whole set at once, and a
+    // restore must rebuild an equivalent engine.
     #[test]
     fn streaming_snapshot_round_trips_all_instances() {
         let n = 200; // > STREAM_CHUNK_INSTANCES so multiple chunks are exercised.
