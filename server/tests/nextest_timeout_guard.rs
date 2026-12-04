@@ -64,7 +64,7 @@ fn ci_workflow_caps_server_test_memory() {
     assert!(
         text.contains("ulimit -v 3500000")
             && text.contains("export NANO_TEST_AS_LIMIT_KB=3500000\n")
-            && text.contains("-- cargo nextest run --workspace"),
+            && text.contains("-- cargo nextest run --archive-file"),
         "ci.yml server Test step must cap test memory with ulimit -v (#2422)"
     );
 }
@@ -79,11 +79,15 @@ fn ci_workflow_server_test_step_is_observable_and_bounded() {
     let step = text
         .split("      - name: Test\n        working-directory: server\n")
         .nth(1)
-        .and_then(|rest| rest.split("\n  console:").next())
+        .and_then(|rest| rest.split("\n  server:").next())
         .expect("server Test step present");
     assert!(
-        step.contains("ci-resource-monitor.sh 30 &"),
+        step.contains("ci-resource-monitor.sh 30 \"$RUNNER_TEMP/resource-monitor.log\" &"),
         "monitor missing"
+    );
+    assert!(
+        step.contains("name: server-test-resource-monitor") && step.contains("if: always()"),
+        "monitor log must be uploaded as an artifact"
     );
     assert!(step.contains("--test-threads 4"), "test threads not pinned");
     let minutes: u32 = step
@@ -100,4 +104,28 @@ fn ci_workflow_server_test_step_is_observable_and_bounded() {
     let monitor =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../scripts/ci-resource-monitor.sh");
     assert!(monitor.exists(), "scripts/ci-resource-monitor.sh missing");
+}
+
+/// The server gate is split into clippy / build / test jobs (#2422) and the
+/// required check `server (clippy + test)` aggregates them; it must run with
+/// `always()` so a failed member fails it instead of skipping it.
+#[test]
+fn ci_workflow_server_gate_is_split_and_aggregated() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    for job in [
+        "  server-clippy:\n",
+        "  server-build:\n",
+        "  server-test:\n",
+    ] {
+        assert!(text.contains(job), "missing job {job:?}");
+    }
+    let agg = text
+        .split("\n  server:\n    name: server (clippy + test)\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\n  ").next())
+        .expect("aggregate server job present");
+    assert!(agg.contains("needs: [changes, server-clippy, server-build, server-test]"));
+    assert!(agg.contains("if: ${{ always() && "));
+    assert!(agg.contains("\"success success success\""));
 }

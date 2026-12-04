@@ -1404,8 +1404,13 @@ jobs:
         # loses no coverage and gains process isolation.
         run: cargo nextest run --no-default-features
 
-  server:
-    name: server (clippy + test)
+  # The server gate is split into three jobs (#2422) so a lost runner names the
+  # phase that lost it: `server-clippy`, `server-build` (compiles the test
+  # binaries into a nextest archive) and `server-test` (runs the archive, no
+  # rustc on that runner). `server` aggregates them under the required check
+  # name `server (clippy + test)` (.mergify.yml, branch protection, AGENTS.md).
+  server-clippy:
+    name: server (clippy)
     runs-on: ubuntu-24.04
     needs: changes
     if: *code_gate
@@ -1491,6 +1496,104 @@ jobs:
         # the default headless build (the not(feature = "console") code). The
         # list lives in scripts/clippy-matrix.json (#1368), not here.
         run: node scripts/clippy-matrix.mjs run --job server
+
+  server-build:
+    name: server (build test archive)
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: *code_gate
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: ./.github/actions/sccache
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Vendored spec/ equals the pinned upstream (drift guard)
+        # spec/ must be byte-identical to camunda/camunda at the commit pinned in
+        # spec-patches/upstream.json (#1291); local changes live in
+        # spec-patches/patches.yaml. Sparse shallow fetch of the pinned path,
+        # then a byte-compare — seconds, not a full clone.
+        run: |
+          node --test scripts/vendor-spec.test.mjs
+          node scripts/vendor-spec.mjs --check
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server
+      - name: Install mold linker
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: ./.github/actions/cargo-tool
+        with:
+          tool: cargo-nextest
+          version: 0.9.152
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate REST layer + stub impls
+        # The server depends on the path crate ../generated and on
+        # server/src/stub_impls.rs, both produced by codegen (gitignored). Mirror
+        # the release `prepare` job's codegen (Java + uv); no Node/wasm needed.
+        run: |
+          set -euo pipefail
+          uv sync
+          make generate
+      - name: Stub console assets
+        # The `console` feature embeds ../console/dist via rust-embed, but that
+        # built frontend is gitignored. A stub satisfies the proc-macro so the
+        # gate can clippy/test the console code without a full npm build.
+        # `console-observe` (linted by the clippy matrix) embeds
+        # ../console/dist-observe instead, so stub both.
+        run: |
+          for d in console/dist console/dist-observe; do
+            mkdir -p "$d" && printf '<!doctype html>\n' > "$d/index.html"
+          done
+      - name: Build the test archive
+        working-directory: server
+        # Build only (rustc and the linker legitimately need more memory than a
+        # test); the archive carries every test binary plus the server binaries
+        # the e2e tests spawn, so server-test needs no compiler.
+        run: >-
+          cargo nextest archive --workspace
+          --features nanobpm-gateway-rest-server/console
+          --archive-file "$RUNNER_TEMP/server-tests.tar.zst"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: server-tests-archive
+          path: ${{ runner.temp }}/server-tests.tar.zst
+          retention-days: 1
+          compression-level: 0
+
+  server-test:
+    name: server (test)
+    runs-on: ubuntu-24.04
+    needs: [changes, server-build]
+    if: *code_gate
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - uses: ./.github/actions/cargo-tool
+        with:
+          tool: cargo-nextest
+          version: 0.9.152
+      - name: Stub console assets
+        run: |
+          for d in console/dist console/dist-observe; do
+            mkdir -p "$d" && printf '<!doctype html>\n' > "$d/index.html"
+          done
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: server-tests-archive
+          path: ${{ runner.temp }}
       - name: Test
         working-directory: server
         # Run with nextest so the heavy, timing-sensitive integration tests
@@ -1514,8 +1617,8 @@ jobs:
         #
         # Per-test-process memory cap (#2422): runs on this job were lost with
         # "hosted runner lost communication" and no log, i.e. the runner was
-        # starved rather than a test failing. Build first (rustc/the linker
-        # legitimately need more), then cap each test process's address space
+        # starved rather than a test failing. The build runs in server-build
+        # (rustc/the linker legitimately need more); here we cap each test process's address space
         # at 3.5 GB (4 test threads x 3.5 GB < the runner's 16 GB; the largest
         # test peaks near 0.2 GB RSS). A test that grows without bound now
         # FAILS with its name (allocation failure) instead of taking the runner
@@ -1523,7 +1626,9 @@ jobs:
         #
         # The cap alone did not save the runner, so the step also (#2422):
         # * logs df / free / top-RSS every 30 s (scripts/ci-resource-monitor.sh),
-        #   so a starved runner leaves a trail of what grew;
+        #   so a starved runner leaves a trail of what grew; the monitor also
+        #   writes $RUNNER_TEMP/resource-monitor.log, uploaded by the next step
+        #   whenever the runner survives to run it (failure, timeout, cancel);
         # * pins --test-threads 4 (the runner's cores) to limit concurrency.
         #   `ulimit -v` is per process, NOT an aggregate budget: a test and the
         #   servers it spawns each get their own cap. It exists to fail a
@@ -1537,13 +1642,37 @@ jobs:
         timeout-minutes: 40
         run: |
           set -euo pipefail
-          ../scripts/ci-resource-monitor.sh 30 &
+          ../scripts/ci-resource-monitor.sh 30 "$RUNNER_TEMP/resource-monitor.log" &
           MONITOR_PID=$!
           trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
-          cargo nextest run --workspace --features nanobpm-gateway-rest-server/console --no-run
           ulimit -v 3500000
           export NANO_TEST_AS_LIMIT_KB=3500000
-          node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --workspace --features nanobpm-gateway-rest-server/console --test-threads 4
+          node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --archive-file "$RUNNER_TEMP/server-tests.tar.zst" --workspace-remap . --test-threads 4
+      - name: Upload the resource-monitor log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: server-test-resource-monitor
+          path: ${{ runner.temp }}/resource-monitor.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  server:
+    name: server (clippy + test)
+    runs-on: ubuntu-24.04
+    needs: [changes, server-clippy, server-build, server-test]
+    # always(): a failed/cancelled member must FAIL this required check, not
+    # skip it (a skipped required check counts as satisfied). Still skipped
+    # when the code gate is off, exactly like its members.
+    if: ${{ always() && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true') }}
+    steps:
+      - name: All server jobs succeeded
+        env:
+          RESULTS: ${{ needs.server-clippy.result }} ${{ needs.server-build.result }} ${{ needs.server-test.result }}
+        run: |
+          echo "clippy / build / test: $RESULTS"
+          [ "$RESULTS" = "success success success" ]
+
   console:
     name: console (typecheck + test)
     runs-on: ubuntu-24.04
