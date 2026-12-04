@@ -1180,6 +1180,7 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
         wait_ready(&c, id);
     }
     wait_all_partitions_led(&c);
+    deploy_demo(&c, 0);
     let mut keys = create_instances(&c, 0, 6);
     assert_visible_everywhere(&mut c, &keys);
 
@@ -1466,6 +1467,7 @@ fn partition_log_deployments_survive_a_real_quiesced_upgrade() {
     wait_all_partitions_led(&c);
     // Pre-upgrade: a legacy deployment, used on every partition.
     deploy_resource(&c, 0, "legacy.bpmn", &straight_through_bpmn("legacy_proc"));
+    deploy_demo(&c, 0);
     for id in 0..NODES {
         create_on_every_partition(&c, id, "legacy_proc");
     }
@@ -1593,6 +1595,16 @@ fn message_start_bpmn() -> String {
   </bpmndi:BPMNDiagram>
 </bpmn:definitions>"#
     )
+}
+
+/// Deploys the `demo` process the shared workload helpers create (and expect
+/// to stay ACTIVE). A replicated cluster no longer seeds a built-in `demo`
+/// (#2224: a deployment is a command in partition 0's log), so an old build
+/// cut after #2224 — e.g. the merge base under `allow-unreleased` — starts
+/// without it and every create would 404. Older releases still seed one;
+/// deploying over it just adds a version with the same parked shape.
+fn deploy_demo(c: &Cluster, via: usize) {
+    deploy_resource(c, via, "demo.bpmn", &parked_bpmn("demo"));
 }
 
 /// `none start -> service task -> end`, with DI: its instances stay ACTIVE.
@@ -1828,10 +1840,7 @@ fn start_dispatch_latch_survives_a_real_rolling_upgrade() {
     }
     wait_all_partitions_led(&c);
     deploy_resource(&c, 0, "start-dispatch-probe.bpmn", &message_start_bpmn());
-    // A user deployment replaces the built-in `demo` definition the shared
-    // workload helpers create (and expect to stay ACTIVE), so deploy an
-    // equivalent parked process explicitly.
-    deploy_resource(&c, 0, "demo.bpmn", &parked_bpmn("demo"));
+    deploy_demo(&c, 0);
     let mut published = 0;
     publish_starts(&mut c, 0, &mut published, 6);
     let mut keys = create_instances(&c, 0, 3);

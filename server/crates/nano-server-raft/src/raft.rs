@@ -2721,10 +2721,14 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         // synchronous — no nested engine round-trip.
         let write_path = path.clone();
         let write_result = tokio::task::spawn_blocking(move || {
+            // A post-latch snapshot is written at the current format, which
+            // a pre-#2404 member refuses; before the latch an old member of
+            // the mixed cluster can still install it (#2404).
             let header = nano_server_storage::seglog::snapshot_envelope_header_line(
                 write_path
                     .parent()
                     .unwrap_or_else(|| std::path::Path::new(".")),
+                capture.control.state.start_dispatch_ack_latched,
             )?;
             nano_server_storage::snapstream::write_streaming_snapshot_from_stores(
                 &write_path,
@@ -8421,8 +8425,11 @@ mod tests {
             .await;
         let donor_body = journal_dir.join("leader-snapshot.bin");
         {
-            let header = nano_server_storage::seglog::snapshot_envelope_header_line(&journal_dir)
-                .expect("snapshot header");
+            let header = nano_server_storage::seglog::snapshot_envelope_header_line(
+                &journal_dir,
+                capture.control.state.start_dispatch_ack_latched,
+            )
+            .expect("snapshot header");
             nano_server_storage::snapstream::write_streaming_snapshot_from_stores(
                 &donor_body,
                 &header,

@@ -89,7 +89,10 @@ pub use limits::{
 };
 #[cfg(feature = "serde")]
 pub use memory::EngineSnapshot;
-pub use memory::SNAPSHOT_FORMAT_VERSION;
+pub use memory::{
+    snapshot_format_version, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION,
+    SNAPSHOT_FORMAT_VERSION,
+};
 use resolve::rearm_repetitions;
 pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
 pub(crate) use timers_catch::{event_gateway_race_index, is_intermediate_catch};
