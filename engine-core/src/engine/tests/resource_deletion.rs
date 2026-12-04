@@ -1286,11 +1286,17 @@ fn delete_history_intent_is_recorded_with_the_deletion() {
 /// tombstoned kind, so a retry re-drives the right cleanup.
 #[test]
 fn delete_history_intent_is_history_kinds_only_and_sticky() {
-    for (key, kind) in [
-        (20, DeletedResourceKind::Process),
-        (21, DeletedResourceKind::DecisionRequirements),
-        (22, DeletedResourceKind::Form),
-        (23, DeletedResourceKind::Resource),
+    // Explicit expectations (not derived from `has_deletable_history`), so a
+    // predicate regression that admits a form or generic resource fails here.
+    for (key, kind, expected) in [
+        (20, DeletedResourceKind::Process, Some(DeletedResourceKind::Process)),
+        (
+            21,
+            DeletedResourceKind::DecisionRequirements,
+            Some(DeletedResourceKind::DecisionRequirements),
+        ),
+        (22, DeletedResourceKind::Form, None),
+        (23, DeletedResourceKind::Resource, None),
     ] {
         let mut state = crate::state::State::default();
         crate::state::apply(
@@ -1301,7 +1307,6 @@ fn delete_history_intent_is_history_kinds_only_and_sticky() {
                 delete_history: true,
             },
         );
-        let expected = kind.has_deletable_history().then_some(kind);
         assert_eq!(state.history_cleanup_intent_kind(key), expected, "{kind:?}");
         assert_eq!(state.has_history_cleanup_intent(key), expected.is_some());
     }
