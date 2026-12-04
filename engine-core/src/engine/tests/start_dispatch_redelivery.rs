@@ -546,8 +546,6 @@ fn the_latch_is_recorded_once_and_is_one_way() {
         let restored = Engine::from_snapshot(sender.snapshot());
         assert!(restored.start_dispatch_ack_required());
     }
-    #[cfg(not(feature = "serde"))]
-    let _ = &sender;
 }
 
 /// The cluster-wide envelope flips while a pre-latch dispatch is in flight
