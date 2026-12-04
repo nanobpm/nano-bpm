@@ -340,6 +340,18 @@ test('RED: ci.yml drift — raw cargo clippy, unrequired job, job not invoking i
   assert.equal(run(wf('      - run: node scripts/clippy-matrix.mjs run --job j\n')), '');
 });
 
+test('RED→GREEN: a clippy job counts as required through a required aggregator that checks its result (#2422)', () => {
+  const root = fixture({ cargo: '', lib: '', entries: [{}] });
+  const clippy = '  j:\n    name: J clippy\n    steps:\n      - run: node scripts/clippy-matrix.mjs run --job j\n';
+  const agg = (needs, step) => `  gate:\n    name: Gate\n    needs: ${needs}\n    steps:\n      - run: ${step}\n`;
+  const run = (w) => coverageGaps({ root, workflow: `jobs:\n${w}`, requiredJobNames: new Set(['Gate']) }).join('\n');
+  assert.match(run(clippy), /not a required check/);
+  assert.match(run(clippy + agg('[changes, j]', 'echo ok')), /not a required check/);
+  assert.match(run(clippy + agg('[changes, k]', 'echo ${{ needs.j.result }}')), /not a required check/);
+  assert.equal(run(clippy + agg('[changes, j]', '[ "${{ needs.j.result }}" = success ]')), '');
+  assert.equal(run(agg('j', '[ "${{ needs.j.result }}" = success ]') + clippy), '');
+});
+
 test('cfg predicate extraction + reachability', () => {
   const src = '#[cfg(feature = "a")]\n#[cfg_attr(not(feature = "b"), allow(dead_code))]\n/// #[cfg(doc_only)] in a comment\n';
   assert.deepEqual(cfgPredicates(src), ['feature = "a"', 'not(feature = "b")']);

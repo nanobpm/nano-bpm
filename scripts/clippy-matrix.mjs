@@ -845,7 +845,9 @@ export function coverageGaps({ root = ROOT, matrix = loadMatrix(root), crates, w
         gaps.push(`clippy-matrix job ${job} is not a ci.yml job`);
         continue;
       }
-      if (!requiredJobNames.has(j.name)) gaps.push(`clippy-matrix job ${job} ("${j.name}") is not a required check`);
+      if (!isRequiredJob(jobs, job, requiredJobNames)) {
+        gaps.push(`clippy-matrix job ${job} ("${j.name}") is not a required check`);
+      }
       if (!j.body.includes(`scripts/clippy-matrix.mjs run --job ${job}`)) {
         gaps.push(`ci.yml job ${job} does not run \`node scripts/clippy-matrix.mjs run --job ${job}\``);
       }
@@ -857,6 +859,24 @@ export function coverageGaps({ root = ROOT, matrix = loadMatrix(root), crates, w
     }
   }
   return gaps;
+}
+
+/**
+ * A job gates the merge when its own `name:` is a required check, or when a
+ * required aggregator job lists it in `needs:` and fails unless it succeeded
+ * (the split `server` gate, #2422): the aggregator must read
+ * `needs.<job>.result`, so a mere ordering dependency does not count.
+ */
+export function isRequiredJob(jobs, key, requiredJobNames) {
+  const j = jobs.get(key);
+  if (j && requiredJobNames.has(j.name)) return true;
+  for (const [other, a] of jobs) {
+    if (other === key || !requiredJobNames.has(a.name)) continue;
+    const needs = a.body.match(/^ {4}needs:\s*(.*)$/m);
+    const list = needs ? needs[1].replace(/[[\]]/g, '').split(',').map((s) => s.trim()) : [];
+    if (list.includes(key) && a.body.includes(`needs.${key}.result`)) return true;
+  }
+  return false;
 }
 
 /** ci.yml `jobs:` → Map(key → { name, body }). Indentation-based, no YAML dep. */

@@ -1490,12 +1490,12 @@ jobs:
           for d in console/dist console/dist-observe; do
             mkdir -p "$d" && printf '<!doctype html>\n' > "$d/index.html"
           done
-      - name: Clippy (scripts/clippy-matrix.json, job server)
+      - name: Clippy (scripts/clippy-matrix.json, job server-clippy)
         # Two `--workspace` permutations (covering the ADR 0064 member crates):
         # every feature on (console, console-observe, heapprof, test-hooks) and
         # the default headless build (the not(feature = "console") code). The
         # list lives in scripts/clippy-matrix.json (#1368), not here.
-        run: node scripts/clippy-matrix.mjs run --job server
+        run: node scripts/clippy-matrix.mjs run --job server-clippy
 
   server-build:
     name: server (build test archive)
