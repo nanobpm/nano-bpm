@@ -1042,9 +1042,14 @@ fn npm_pack_extract(dir: &Path, pkg_spec: &str) -> Result<(), String> {
 /// that only need one member (e.g. [`fetch_published_changelog`]) share, so the
 /// download step can't drift between them. Requires `npm` on PATH.
 fn npm_pack_download(dir: &Path, pkg_spec: &str) -> Result<String, String> {
+    // Issue #2299: the one `npm pack` choke point validates the spec itself, so
+    // no caller can hand npm an option (`--foo`) or a non-registry source.
+    if !is_valid_pkg_spec(pkg_spec) {
+        return Err(format!("invalid package spec '{pkg_spec}'"));
+    }
     let npm = find_program("npm").ok_or("npm not found on PATH")?;
     let out = std::process::Command::new(&npm)
-        .args(["pack", pkg_spec, "--silent"])
+        .args(["pack", "--silent", "--", pkg_spec])
         .current_dir(dir)
         .output()
         .map_err(|e| format!("npm pack: {e}"))?;
@@ -1255,13 +1260,13 @@ pub fn template_source(template_id: &str) -> Option<(ExtManifest, PathBuf)> {
         };
         if m.kind == ExtKind::Example && m.id == template_id {
             let dir = base.join(m.app_dir.clone().unwrap_or_else(|| "app".into()));
-            if dir.is_dir() {
+            if template_dir_ok(&base, &dir) {
                 return Some((m, dir));
             }
         }
         if m.templates.iter().any(|t| t.id == template_id) {
             let dir = base.join("templates").join(template_id);
-            if dir.is_dir() {
+            if template_dir_ok(&base, &dir) {
                 return Some((m, dir));
             }
         }
@@ -1280,17 +1285,28 @@ pub fn template_dir_in_root(root: &Path, template_id: &str) -> Option<PathBuf> {
     let m: ExtManifest = serde_json::from_str(&txt).ok()?;
     if m.kind == ExtKind::Example && m.id == template_id {
         let dir = root.join(m.app_dir.clone().unwrap_or_else(|| "app".into()));
-        if dir.is_dir() {
+        if template_dir_ok(root, &dir) {
             return Some(dir);
         }
     }
     if m.templates.iter().any(|t| t.id == template_id) {
         let dir = root.join("templates").join(template_id);
-        if dir.is_dir() {
+        if template_dir_ok(root, &dir) {
             return Some(dir);
         }
     }
     None
+}
+
+/// A resolved template dir is usable only when it is a directory that stays
+/// inside its pack root once symlinks are resolved (issue #2299): a pack must
+/// not point `templates/<id>` (or a parent, or `appDir`) at a host directory
+/// and have it copied into the project.
+fn template_dir_ok(pack_root: &Path, dir: &Path) -> bool {
+    let (Ok(root), Ok(real)) = (pack_root.canonicalize(), dir.canonicalize()) else {
+        return false;
+    };
+    real.is_dir() && real.starts_with(&root)
 }
 
 /// Recursively copy a pack template dir into a project dir.
@@ -1298,6 +1314,11 @@ pub fn copy_tree(src: &PathBuf, dst: &PathBuf) -> std::io::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        // Issue #2299: a pack template must not smuggle a symlink (to a host
+        // file, or out of the project) into the scaffolded project.
+        if entry.file_type()?.is_symlink() {
+            continue;
+        }
         let from = entry.path();
         let to = dst.join(entry.file_name());
         if from.is_dir() {
@@ -1418,6 +1439,8 @@ fn is_valid_pkg_name(pkg: &str) -> bool {
     // whole extensions directory.
     fn is_valid_segment(seg: &str) -> bool {
         !seg.is_empty()
+            // Issue #2299: a leading `-` would make npm parse the name as an option.
+            && !seg.starts_with('-')
             && !seg.starts_with('.')
             && !seg.starts_with('_')
             && !seg.contains("..")
@@ -1438,12 +1461,31 @@ fn is_valid_pkg_name(pkg: &str) -> bool {
     }
 }
 
+/// Whether `spec` is `name` or `name@version` (scoped or not) with both parts
+/// passing [`is_valid_pkg_name`] / [`is_valid_pkg_version`] — the only shape
+/// ever handed to an `npm` positional argument (issue #2299).
+fn is_valid_pkg_spec(spec: &str) -> bool {
+    // The version separator is the last `@` that is not the scope's leading one.
+    let split = spec
+        .get(1..)
+        .and_then(|rest| rest.rfind('@'))
+        .map(|i| i + 1);
+    match split {
+        Some(i) => match (spec.get(..i), spec.get(i + 1..)) {
+            (Some(name), Some(version)) => is_valid_pkg_name(name) && is_valid_pkg_version(version),
+            _ => false,
+        },
+        None => is_valid_pkg_name(spec),
+    }
+}
+
 /// Whether a version / dist-tag token is safe to interpolate into an
 /// `npm pack <pkg>@<v>` spec. Restricts to the semver + dist-tag alphabet so a
 /// query param can't smuggle a second spec or a non-registry source via spaces,
 /// slashes, or specifier punctuation (`@`, `:`).
 fn is_valid_pkg_version(v: &str) -> bool {
     !v.is_empty()
+        && !v.starts_with('-')
         && v.chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+' | '_'))
 }
@@ -2386,8 +2428,17 @@ fn refresh_installed_latest(runner: &dyn NpmRunner, entries: &mut [MarketEntry],
                     else {
                         break;
                     };
-                    let out =
-                        runner.run(&["view", &name, "version", "--prefer-online", "--silent"]);
+                    if !is_valid_pkg_name(&name) {
+                        continue;
+                    }
+                    let out = runner.run(&[
+                        "view",
+                        "--prefer-online",
+                        "--silent",
+                        "--",
+                        &name,
+                        "version",
+                    ]);
                     if let Ok(o) = out
                         && o.status.success()
                     {
@@ -2441,9 +2492,12 @@ pub fn pack_readme(pkg: &str) -> Option<PackReadme> {
     }
     // Not installed (or no bundled README): fall back to the registry. npm's
     // `readme` field carries the full published README markdown.
+    if !is_valid_pkg_name(pkg) {
+        return None;
+    }
     let npm = find_program("npm")?;
     let out = std::process::Command::new(&npm)
-        .args(["view", pkg, "readme", "--silent"])
+        .args(["view", "--silent", "--", pkg, "readme"])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -2831,6 +2885,105 @@ mod tests {
     /// the top of any such test.
     fn env_lock() -> std::sync::MutexGuard<'static, ()> {
         crate::projects::env_lock()
+    }
+
+    #[test]
+    fn npm_specs_never_look_like_options() {
+        for bad in [
+            "-g",
+            "--prefix=/tmp",
+            "@-x/y",
+            "@scope/-y",
+            "pkg@--tag",
+            "pkg@1.0.0 --foo",
+            "file:../x",
+            "",
+            "@",
+            "pkg@",
+        ] {
+            assert!(!is_valid_pkg_spec(bad), "{bad:?} must be rejected");
+            assert!(npm_pack_download(Path::new("."), bad).is_err());
+        }
+        assert!(!is_valid_pkg_name("-rf"));
+        assert!(!is_valid_pkg_name("@scope/--x"));
+        for good in [
+            "nano-ide-ext-x",
+            "nano-ide-ext-x@1.2.3",
+            "@nanobpm/pack",
+            "@nanobpm/pack@latest",
+        ] {
+            assert!(is_valid_pkg_spec(good), "{good:?} must be accepted");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_tree_skips_symlinks() {
+        let root = std::env::temp_dir().join(format!("nano-ext-copytree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let src = root.join("src");
+        let dst = root.join("dst");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("a.txt"), "a").unwrap();
+        std::fs::write(src.join("sub/b.txt"), "b").unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", src.join("hosts")).unwrap();
+        std::os::unix::fs::symlink("/etc", src.join("etc")).unwrap();
+        copy_tree(&src, &dst).unwrap();
+        assert!(dst.join("a.txt").is_file());
+        assert!(dst.join("sub/b.txt").is_file());
+        assert!(std::fs::symlink_metadata(dst.join("hosts")).is_err());
+        assert!(std::fs::symlink_metadata(dst.join("etc")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    /// Issue #2299: a pack whose template dir, a parent of it (`templates`),
+    /// or an example `appDir` is a symlink out of the pack root resolves to no
+    /// template, so nothing outside the pack is ever copied.
+    #[cfg(unix)]
+    #[test]
+    fn template_dir_refuses_symlinks_out_of_the_pack() {
+        let tmp = std::env::temp_dir().join(format!("nano-ext-tplsym-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let outside = tmp.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret"), "s").unwrap();
+        let manifest =
+            r#"{"id":"p","kind":"app","displayName":"P","templates":[{"id":"demo","label":"D"}]}"#;
+
+        // 1. templates/demo -> outside
+        let a = tmp.join("a");
+        std::fs::create_dir_all(a.join("templates")).unwrap();
+        std::fs::write(a.join(manifest_name()), manifest).unwrap();
+        std::os::unix::fs::symlink(&outside, a.join("templates/demo")).unwrap();
+        assert_eq!(template_dir_in_root(&a, "demo"), None);
+
+        // 2. templates -> dir outside that holds demo/
+        let b = tmp.join("b");
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(outside.join("demo")).unwrap();
+        std::fs::write(b.join(manifest_name()), manifest).unwrap();
+        std::os::unix::fs::symlink(&outside, b.join("templates")).unwrap();
+        assert_eq!(template_dir_in_root(&b, "demo"), None);
+
+        // 3. example appDir -> outside
+        let c = tmp.join("c");
+        std::fs::create_dir_all(&c).unwrap();
+        std::fs::write(
+            c.join(manifest_name()),
+            r#"{"id":"ex","kind":"example","displayName":"E","appDir":"app"}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, c.join("app")).unwrap();
+        assert_eq!(template_dir_in_root(&c, "ex"), None);
+
+        // A real in-pack template still resolves.
+        let d = tmp.join("d");
+        std::fs::create_dir_all(d.join("templates/demo")).unwrap();
+        std::fs::write(d.join(manifest_name()), manifest).unwrap();
+        assert_eq!(
+            template_dir_in_root(&d, "demo"),
+            Some(d.join("templates/demo"))
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

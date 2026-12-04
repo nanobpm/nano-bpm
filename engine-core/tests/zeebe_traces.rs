@@ -398,6 +398,8 @@ fn zeebe_error_type(kind: IncidentKind) -> &'static str {
         // spilled variables were lost. No Zeebe analogue — maps to `UNKNOWN`,
         // matching the server's REST `incident_error_type_enum`.
         IncidentKind::VariablesLost => "UNKNOWN",
+        // The per-command activation budget (#2301): no Zeebe analogue either.
+        IncidentKind::StepBudgetExceeded => "UNKNOWN",
     }
 }
 

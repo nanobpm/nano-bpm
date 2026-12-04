@@ -127,6 +127,29 @@ pub enum Command {
     /// replica-local; the event's apply removes the root and every resident
     /// descendant from engine state, so snapshots and reseeds never resurrect it.
     DeleteProcessInstanceHistory { instance_key: Key },
+    /// Delete a deployed resource (#1954; Camunda 8.8 `POST
+    /// /resources/{resourceKey}/deletion`): a process-definition version, a
+    /// decision requirements graph (with every decision it contains), a form
+    /// version or a generic-resource version, named by its key. Rejected with
+    /// [`crate::EngineError::ResourceNotFound`] when the key names no deployed
+    /// resource, and with [`crate::EngineError::ResourceHasLiveInstances`] while
+    /// a process definition still has live instances on this partition. On
+    /// success emits [`Event::ResourceDeleted`], a deployment-class record that
+    /// is distributed to every partition exactly like the deploy it undoes.
+    ///
+    /// `distributed` is `None` for the deciding command (on the deployment
+    /// partition). `Some(kind)` is the per-partition copy the deciding node
+    /// proposes through every other partition's own Raft log once the
+    /// deletion has committed, so each replica removes the resource at the
+    /// same log position (never ahead of a `CreateInstance` committed before
+    /// it). A copy never rejects: it emits `ResourceDeleted` with `kind`, or
+    /// nothing when the partition already holds the tombstone, so it is
+    /// idempotent and safe to retry.
+    DeleteResource {
+        resource_key: Key,
+        #[cfg_attr(feature = "serde", serde(default))]
+        distributed: Option<crate::engine::resource_deletion::DeletedResourceKind>,
+    },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
     /// [`crate::EngineError::ClusterVariableAlreadyExists`] when one already
@@ -782,6 +805,25 @@ pub enum Command {
         process_definition_key: Key,
         suspended: bool,
     },
+    /// Install deployment records minted on the deployment partition (0) into
+    /// THIS partition's state, through this partition's own replicated log
+    /// (#2284). Under Raft every partition other than 0 receives each
+    /// deployment and definition-suspension change as this command in its own
+    /// log, so every replica of the partition holds exactly the definitions
+    /// its log has delivered at each index — no definition reaches a replica
+    /// outside the log.
+    ///
+    /// Only deployment records ([`crate::Event::is_deployment`]) are taken;
+    /// message-start subscriptions and timer-start arming stay owned by
+    /// partition 0. Every carried record is emitted (and so journaled), in
+    /// order, whatever this partition already holds: the outcome depends on
+    /// the command alone, never on replica-local state, and re-applying a
+    /// record is idempotent (each applier retains every version and guards
+    /// the latest-by-id pointer by version; a suspension change is guarded by
+    /// its revision). A late, OLDER deployment therefore installs in log order
+    /// without regressing a newer one. Never rejected, so it can never wedge
+    /// replay.
+    InstallDeployment { events: Vec<crate::event::Event> },
     /// Migrate a running process instance to a target process definition
     /// (Zeebe process-instance migration). Each active element instance whose
     /// element id appears as a `source_element_id` in `mapping_instructions` is
@@ -866,6 +908,12 @@ pub enum Command {
         /// instance after a lost acknowledgement.
         #[cfg_attr(feature = "serde", serde(default))]
         delivery_key: Key,
+        /// The process definition whose start event fired (#1954), carried
+        /// from [`crate::Event::StartInstanceDispatched`]: a start whose
+        /// definition was deleted before delivery mints nothing. `0` = unknown
+        /// (legacy record).
+        #[cfg_attr(feature = "serde", serde(default))]
+        source_definition_key: Key,
     },
     /// Release the message-start lock `(process_id, correlation_key)` held by
     /// message `message_key` on this partition (#2137), routed by the host
@@ -1322,6 +1370,26 @@ impl Command {
         }
     }
 
+    /// Whether an EVENTLESS success of this command restates an earlier write
+    /// that may still be awaiting fsync, so its acknowledgement must wait on a
+    /// writer durability barrier rather than resolve immediately: a job
+    /// settlement replay (#1181), a deduplicated routed redelivery (#1497), or
+    /// a retried per-partition resource-deletion copy that finds its tombstone
+    /// already applied (#1954). The single source of truth the journal keys its
+    /// eventless-success barrier on.
+    pub fn eventless_success_restates_earlier_write(&self) -> bool {
+        matches!(
+            self,
+            Command::CompleteJob { .. }
+                | Command::FailJob { .. }
+                | Command::ThrowJobError { .. }
+                | Command::DeleteResource {
+                    distributed: Some(_),
+                    ..
+                }
+        ) || self.routed_delivery_key().is_some()
+    }
+
     /// The routed-delivery identity (#1497) this command carries, when it is
     /// one of the four routed recipient commands with a non-zero
     /// `delivery_key`. A deduplicated redelivery of such a command applies
@@ -1379,6 +1447,20 @@ impl Command {
             }
             Command::DeleteProcessInstanceHistory { instance_key } => {
                 h.key(*instance_key);
+            }
+            Command::DeleteResource {
+                resource_key,
+                distributed,
+            } => {
+                h.key(*resource_key);
+                if let Some(kind) = distributed {
+                    h.str(match kind {
+                        crate::engine::resource_deletion::DeletedResourceKind::Process => "process",
+                        crate::engine::resource_deletion::DeletedResourceKind::DecisionRequirements => "drg",
+                        crate::engine::resource_deletion::DeletedResourceKind::Form => "form",
+                        crate::engine::resource_deletion::DeletedResourceKind::Resource => "resource",
+                    });
+                }
             }
             Command::CreateClusterVariable {
                 tenant_id, name, ..
@@ -1543,6 +1625,11 @@ impl Command {
                 h.key(*process_definition_key);
                 h.str(if *suspended { "1" } else { "0" });
             }
+            Command::InstallDeployment { events } => {
+                for event in events {
+                    h.key(event.max_key());
+                }
+            }
             Command::SuspendInstance { instance_key }
             | Command::ResumeInstance { instance_key }
             | Command::ModifyInstance { instance_key, .. }
@@ -1635,6 +1722,7 @@ impl Command {
             Command::DeployBundle(_) => "deploy_bundle",
             Command::DeleteDecisionInstance { .. } => "delete_decision_instance",
             Command::DeleteProcessInstanceHistory { .. } => "delete_process_instance_history",
+            Command::DeleteResource { .. } => "delete_resource",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",
@@ -1671,6 +1759,7 @@ impl Command {
             Command::SuspendInstance { .. } => "suspend_instance",
             Command::ResumeInstance { .. } => "resume_instance",
             Command::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
+            Command::InstallDeployment { .. } => "install_deployment",
             Command::MigrateInstance { .. } => "migrate_instance",
             Command::ModifyInstance { .. } => "modify_instance",
             Command::DispatchStartInstance { .. } => "dispatch_start_instance",
@@ -1779,6 +1868,21 @@ impl Command {
                     .sum();
                 tools + history
             }
+            // A deployment install carries whole definitions (#2284): count
+            // their verbatim sources so the batcher's byte budget sees them.
+            Command::InstallDeployment { events } => events
+                .iter()
+                .map(|event| match event {
+                    crate::event::Event::ProcessDeployed { process, .. } => {
+                        process.xml.len() as u64
+                    }
+                    crate::event::Event::FormDeployed { schema, .. } => schema.len() as u64,
+                    crate::event::Event::GenericResourceDeployed { content, .. } => {
+                        content.len() as u64
+                    }
+                    _ => 64,
+                })
+                .sum(),
             // Cluster-variable writes carry an arbitrary value and metadata map
             // (#1657 review): count them so the Raft batcher's byte budget sees
             // the real proposal size instead of the fixed base.

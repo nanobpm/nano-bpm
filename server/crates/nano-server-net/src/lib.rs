@@ -12,7 +12,12 @@
 //!
 //! [`Connected`]: axum::extract::connect_info::Connected
 
+pub mod cluster_tls;
+pub mod remote_auth;
+pub mod secret;
 use std::net::SocketAddr;
+
+pub use secret::secret_eq;
 
 /// An [`axum::serve::Listener`] wrapper that disables Nagle (`TCP_NODELAY`) on
 /// every accepted connection. The gateway's WebSocket surfaces — the SDK command

@@ -74,8 +74,8 @@ jobs:
       paritycoverage: ${{ steps.filter.outputs.paritycoverage }}
       code: ${{ steps.filter.outputs.code }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: dorny/paths-filter@v4.0.3
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
         id: filter
         with:
           # On a merge_group event the checkout HEAD is the batch branch; diff it
@@ -107,6 +107,8 @@ jobs:
               # The clippy matrix this job runs its Clippy step from (#1368).
               - 'scripts/clippy-matrix.json'
               - 'scripts/clippy-matrix.mjs'
+              # The fail-closed aggregate gate of `server (clippy + test)` (#2422).
+              - 'scripts/ci-needs-gate.mjs'
               - '.github/workflows/ci.yml'
             console:
               - 'console/**'
@@ -265,11 +267,11 @@ jobs:
     needs: changes
     if: &code_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       # Keep this version in lockstep with FMT_TOOLCHAIN in the Makefile. The
       # canonical style uses unstable rustfmt options, so a specific nightly is
       # pinned; bump it deliberately in a single style commit.
-      - uses: dtolnay/rust-toolchain@master
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: nightly-2026-06-26
           components: rustfmt
@@ -307,12 +309,13 @@ jobs:
     # wires it fail-open (a cache-backend outage degrades to an uncached build,
     # #1325) and sets CARGO_INCREMENTAL=0, which a compiler cache requires.
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: ./.github/actions/sccache
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: 1.99.0
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine-core
       - name: Install mold linker
@@ -371,9 +374,11 @@ jobs:
         profile: [debug, release]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@1.99.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine-core
           key: determinism-${{ matrix.profile }}
@@ -388,7 +393,7 @@ jobs:
         run: scripts/determinism-ci.sh cell "$RUNNER_TEMP/det" ${{ matrix.profile }}
       - name: Name the cell digest
         run: cp "$RUNNER_TEMP/det/digest.txt" "$RUNNER_TEMP/det/digest-${{ matrix.os }}-${{ matrix.profile }}.txt"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: determinism-digest-${{ matrix.os }}-${{ matrix.profile }}
           path: ${{ runner.temp }}/det/digest-*.txt
@@ -410,11 +415,13 @@ jobs:
         run: |
           echo "::error::determinism cell result: ${{ needs.determinism-cell.result }}"
           exit 1
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@1.99.0
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine-core
           key: determinism-debug
@@ -424,7 +431,7 @@ jobs:
         uses: ./.github/actions/build-tools
         with:
           mold: 'true'
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: determinism-digest-*
           path: ${{ runner.temp }}/digests
@@ -444,9 +451,9 @@ jobs:
     # console consumes the `engine-wasm-pkg` artifact this job builds (#1871).
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.console == 'true' || needs.changes.outputs.docs == 'true' }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: ./.github/actions/sccache
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Release-tagging script (one tag per push, derived tags, workflow drift)
@@ -485,6 +492,10 @@ jobs:
         # A failing emit/replay inside a `cell` command substitution must fail
         # the cell, not be masked by the digest printf.
         run: node --test scripts/determinism-ci.test.mjs
+      - name: deploy.sh validates node preconditions before the wipe (#2299)
+        # A missing/short API token or missing cluster secret must exit before
+        # any ssh stop+wipe, never after every node's journal is gone.
+        run: node --test scripts/deploy-guards.test.mjs
       - name: make fmt works in a fresh clone and leaves the tree clean (#2222)
         # with-fmt-stubs.sh must provide the codegen stubs, remove only the ones
         # it created (even on failure), and defer to an outer owner.
@@ -497,11 +508,23 @@ jobs:
         # .cargo/config.toml forces -fuse-ld=mold on x86_64-linux; a job that
         # installs Rust without mold dies with `cannot find 'ld'` (zeebe-fuzz).
         run: node --test scripts/rust-linker-provisioned.test.mjs
+      - name: Server Test step runs under the host-resource watchdog (#2425)
+        run: node --test scripts/ci-resource-watchdog.test.mjs
+      - name: Aggregate server gate fails closed (#2422)
+        # failure, cancelled and skipped members all fail `server (clippy + test)`.
+        run: node --test scripts/ci-needs-gate.test.mjs
       - name: No uncached GitHub Releases downloads in gates (#1461)
         # binaryen/wasm-bindgen (wasm-pack) and libduckdb must come through the
         # cached composites (.github/actions/wasm-pack-cache, libduckdb), so a
         # Releases outage cannot fail a required gate on a warm cache.
         run: node --test scripts/release-download-cache.test.mjs
+      - name: Actions pinned to commit SHAs + workflow permissions (#2286)
+        # Every third-party `uses:` must be a 40-hex SHA (version in a trailing
+        # comment) and every workflow must declare top-level `permissions:`.
+        # Also: no dispatch/caller input reaches a run: script via ${{ }}.
+        run: node --test scripts/workflow-hardening.test.mjs
+      - name: Bootstrap never runs a failed/partial installer download (#2286)
+        run: node --test scripts/bootstrap-fetch-installer.test.mjs
       - name: armv6 ARM-RTABI shim wired into every zigbuild (#1322)
         # Rust >= 1.99's strict-align armv6 libstd needs __aeabi_uread4 & co.,
         # which zig's compiler-rt lacks; every `cargo zigbuild` site must source
@@ -545,11 +568,12 @@ jobs:
         # tag-gated AND run .github/actions/assert-release-ref; a manual run
         # from a branch once shipped a side-branch server in the plugin.
         run: node --test scripts/release-ref-gate.test.mjs
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: 1.99.0
           targets: wasm32-unknown-unknown
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             engine-core
@@ -667,7 +691,7 @@ jobs:
         run: npm install && npm test
         working-directory: engine-wasm/tests/test-studio-record-loop
       - name: Upload engine-wasm/pkg artifact (the output the probes above tested)
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg/
@@ -684,7 +708,7 @@ jobs:
       - name: Show manifest
         run: cat dist/engine-wasm-ffi/manifest.json
       - name: Upload dist artifact
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: engine-wasm-ffi
           path: dist/engine-wasm-ffi/
@@ -697,12 +721,13 @@ jobs:
     needs: changes
     if: *code_gate
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: ./.github/actions/sccache
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: 1.99.0
           targets: wasm32-unknown-unknown
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine-wasm
           # Cache-key rider so this job doesn't fight the feature-off wasm caches
@@ -743,12 +768,12 @@ jobs:
       run:
         working-directory: clients/nano-bernd
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Download engine-wasm-ffi artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: engine-wasm-ffi
           path: dist/engine-wasm-ffi/
@@ -774,8 +799,8 @@ jobs:
       run:
         working-directory: clients/engine-testkit
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Install
@@ -796,14 +821,14 @@ jobs:
       run:
         working-directory: clients/nano-bernd-jvm
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '21'
           cache: maven
       - name: Download engine-wasm-ffi artifact
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: engine-wasm-ffi
           path: dist/engine-wasm-ffi/
@@ -821,8 +846,8 @@ jobs:
       run:
         working-directory: clients/ai-assert
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Install
@@ -847,8 +872,8 @@ jobs:
       run:
         working-directory: spec-app
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           # test:unit runs `node --test` importing the `.ts` source directly, so
           # this job needs a Node with TypeScript type-stripping on by default
@@ -874,8 +899,8 @@ jobs:
     name: schemas (nanobpm.io publish build)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           # website/build.mjs imports the .ts moddle descriptor directly, so it
           # needs a Node with TypeScript type-stripping on by default (>= 23.6).
@@ -913,8 +938,8 @@ jobs:
     name: website snippet (typecheck)
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Typecheck landing snippets against the published @nanobpm packages
@@ -942,12 +967,12 @@ jobs:
       run:
         working-directory: dap-adapter
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Download engine-wasm/pkg (built from this run's source)
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg
@@ -972,15 +997,15 @@ jobs:
     needs: changes
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.formal == 'true' }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '21'
       - name: Resolve pinned TLC version
         id: tla
         run: echo "version=$(sed -n 's/^TLA_VERSION="\(.*\)"$/\1/p' formal/tla/check.sh)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/nanobpm-formal
           key: tla2tools-${{ steps.tla.outputs.version }}
@@ -988,7 +1013,7 @@ jobs:
         # Keep every model's TLC log (with its -coverage statistics) for the
         # action-coverage gate below (#1248).
         run: FORMAL_LOG_DIR="$RUNNER_TEMP/tlc-logs" formal/tla/check.sh
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Corpus generator + bounded-exhaustive enumeration tests
@@ -1005,7 +1030,7 @@ jobs:
           node --test formal/tla/coverage.test.mjs formal/tla/mutate.test.mjs
           node formal/tla/coverage.mjs "$RUNNER_TEMP/tlc-logs" --extra "$RUNNER_TEMP/tlc-exhaustive-logs" | tee "$RUNNER_TEMP/coverage.txt"
           { echo '### TLC action coverage'; echo '```'; cat "$RUNNER_TEMP/coverage.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/nanobpm-parity
           key: zeebe-${{ hashFiles('formal/parity/zeebe-pin.json') }}
@@ -1085,7 +1110,7 @@ jobs:
       # (engine-wasm/pkg is a gitignored build output since #668).
       - name: Build engine-wasm/pkg (harvest scenarios run on its TestEngine)
         uses: ./.github/actions/engine-wasm-pkg
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/nanobpm-harvest
           key: zeebe-harvest-${{ hashFiles('formal/harvest/zeebe-test-pin.json') }}
@@ -1138,7 +1163,7 @@ jobs:
           echo "${ELAN_INIT_SHA256}  $RUNNER_TEMP/elan-init.sh" | sha256sum -c -
           sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           # elan installs the toolchain pinned in formal/lean/lean-toolchain on
           # first `lake` invocation; cache it plus the Lake build outputs. Key on
@@ -1147,8 +1172,10 @@ jobs:
             ~/.elan
             formal/lean/.lake
           key: lean-${{ hashFiles('formal/lean/lean-toolchain', 'formal/lean/lakefile.lean', 'formal/lean/lake-manifest.json') }}
-      - uses: dtolnay/rust-toolchain@1.99.0
-      - uses: actions/cache@v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.99.0
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           # feel-scala jar (formal/feel-scala/fetch-feel-scala.sh): its version is
           # derived from the Zeebe pin, so the pin's hash is the cache key.
@@ -1164,7 +1191,7 @@ jobs:
       # then build the proof that the extracted `join_ready` equals
       # `ZeebeJoinReady` for all graphs. A separate Lake package with its own
       # Lean/Mathlib pin (the Aeneas library's), so its own cache.
-      - uses: actions/cache@v4
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
             ~/.cache/nanobpm-aeneas
@@ -1203,12 +1230,12 @@ jobs:
       group: ${{ vars.RUN_CAMUNDA_PARITY == 'true' && 'parity-runtime-camunda' || format('parity-runtime-{0}', github.run_id) }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Download engine-wasm/pkg (built from this run's source)
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg
@@ -1265,14 +1292,15 @@ jobs:
     needs: changes
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || github.event_name == 'push' || needs.changes.outputs.paritycoverage == 'true' }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: 1.99.0
           components: llvm-tools-preview
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: engine-core
       - name: Install mold linker
@@ -1295,7 +1323,7 @@ jobs:
         run: node formal/parity/coverage/report.mjs --nano "$RUNNER_TEMP/nano-llvm-cov.json" --out "$RUNNER_TEMP/nano-coverage-report.json" --check
       - name: Upload the tagged uncovered-site report
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: parity-coverage-nano
           path: ${{ runner.temp }}/nano-coverage-report.json
@@ -1326,14 +1354,15 @@ jobs:
       # publish-processos-binaries.yml + processos/Cargo.toml).
       DUCKDB_DOWNLOAD_LIB: '1'
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: ./.github/actions/sccache
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: 1.99.0
           components: clippy
           # The Windows clippy-matrix entries (#1372) cross-check the MSVC target.
           targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: processos
       - name: Install mold linker
@@ -1380,15 +1409,20 @@ jobs:
         # loses no coverage and gains process isolation.
         run: cargo nextest run --no-default-features
 
-  server:
-    name: server (clippy + test)
+  # The server gate is split into three jobs (#2422) so a lost runner names the
+  # phase that lost it: `server-clippy`, `server-build` (compiles the test
+  # binaries into a nextest archive) and `server-test` (runs the archive, no
+  # rustc on that runner). `server` aggregates them under the required check
+  # name `server (clippy + test)` (.mergify.yml, branch protection, AGENTS.md).
+  server-clippy:
+    name: server (clippy)
     runs-on: ubuntu-24.04
     needs: changes
     if: *code_gate
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - uses: ./.github/actions/sccache
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Vendored spec/ equals the pinned upstream (drift guard)
@@ -1399,17 +1433,18 @@ jobs:
         run: |
           node --test scripts/vendor-spec.test.mjs
           node scripts/vendor-spec.mjs --check
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '17'
-      - uses: astral-sh/setup-uv@v7
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: 1.99.0
           components: clippy
           # The Windows clippy-matrix entries (#1372) cross-check the MSVC target.
           targets: x86_64-pc-windows-msvc
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: server
       - name: Install mold linker
@@ -1450,6 +1485,15 @@ jobs:
           set -euo pipefail
           uv sync
           make generate
+      - name: Every committed Cargo.lock is in sync with its manifests (#2418)
+        # A manifest change merged without regenerating a lockfile breaks every
+        # later `--locked` build (cargo deny (engine-wasm), #2418). Runs here, in
+        # a required job, after the REAL codegen the engine-wasm/server graphs
+        # need (stubs would prune deps and report a false mismatch). The
+        # lockfile list is derived from `git ls-files`, never hand-maintained.
+        run: |
+          node --test scripts/check-cargo-lockfiles.test.mjs
+          ./scripts/check-cargo-lockfiles.sh
       - name: Stub console assets
         # The `console` feature embeds ../console/dist via rust-embed, but that
         # built frontend is gitignored. A stub satisfies the proc-macro so the
@@ -1460,12 +1504,124 @@ jobs:
           for d in console/dist console/dist-observe; do
             mkdir -p "$d" && printf '<!doctype html>\n' > "$d/index.html"
           done
-      - name: Clippy (scripts/clippy-matrix.json, job server)
+      - name: Clippy (scripts/clippy-matrix.json, job server-clippy)
         # Two `--workspace` permutations (covering the ADR 0064 member crates):
         # every feature on (console, console-observe, heapprof, test-hooks) and
         # the default headless build (the not(feature = "console") code). The
         # list lives in scripts/clippy-matrix.json (#1368), not here.
-        run: node scripts/clippy-matrix.mjs run --job server
+        run: node scripts/clippy-matrix.mjs run --job server-clippy
+
+  server-build:
+    name: server (build test archive)
+    runs-on: ubuntu-24.04
+    needs: changes
+    if: *code_gate
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: ./.github/actions/sccache
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - name: Vendored spec/ equals the pinned upstream (drift guard)
+        # spec/ must be byte-identical to camunda/camunda at the commit pinned in
+        # spec-patches/upstream.json (#1291); local changes live in
+        # spec-patches/patches.yaml. Sparse shallow fetch of the pinned path,
+        # then a byte-compare — seconds, not a full clone.
+        run: |
+          node --test scripts/vendor-spec.test.mjs
+          node scripts/vendor-spec.mjs --check
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: 1.99.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: server
+      - name: Install mold linker
+        uses: ./.github/actions/build-tools
+        with:
+          mold: 'true'
+      - uses: ./.github/actions/cargo-tool
+        with:
+          tool: cargo-nextest
+          version: 0.9.152
+      - name: Restore the cached openapi-generator JAR (#1684)
+        uses: ./.github/actions/openapi-generator-cache
+      - name: Generate REST layer + stub impls
+        # The server depends on the path crate ../generated and on
+        # server/src/stub_impls.rs, both produced by codegen (gitignored). Mirror
+        # the release `prepare` job's codegen (Java + uv); no Node/wasm needed.
+        run: |
+          set -euo pipefail
+          uv sync
+          make generate
+      - name: Stub console assets
+        # The `console` feature embeds ../console/dist via rust-embed, but that
+        # built frontend is gitignored. A stub satisfies the proc-macro so the
+        # gate can clippy/test the console code without a full npm build.
+        # `console-observe` (linted by the clippy matrix) embeds
+        # ../console/dist-observe instead, so stub both.
+        run: |
+          for d in console/dist console/dist-observe; do
+            mkdir -p "$d" && printf '<!doctype html>\n' > "$d/index.html"
+          done
+      - name: Build the test archive
+        working-directory: server
+        # Build only (rustc and the linker legitimately need more memory than a
+        # test); the archive carries every test binary plus the server binaries
+        # the e2e tests spawn, so server-test needs no compiler.
+        run: >-
+          cargo nextest archive --workspace
+          --features nanobpm-gateway-rest-server/console
+          --archive-file "$RUNNER_TEMP/server-tests.tar.zst"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: server-tests-archive
+          path: ${{ runner.temp }}/server-tests.tar.zst
+          retention-days: 1
+          compression-level: 0
+      - name: Upload the preprocessed spec tree
+        # Gitignored build/spec/ (written by `make generate`) is read at runtime
+        # by optional_body_guard / request_field_guard, so the archive alone is
+        # not enough: server-test restores it to build/spec/ (#2422).
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: server-tests-build-spec
+          path: build/spec
+          if-no-files-found: error
+          retention-days: 1
+
+  server-test:
+    name: server (test)
+    runs-on: ubuntu-24.04
+    needs: [changes, server-build]
+    if: *code_gate
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: '24'
+      - uses: ./.github/actions/cargo-tool
+        with:
+          tool: cargo-nextest
+          version: 0.9.152
+      - name: Stub console assets
+        run: |
+          for d in console/dist console/dist-observe; do
+            mkdir -p "$d" && printf '<!doctype html>\n' > "$d/index.html"
+          done
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: server-tests-archive
+          path: ${{ runner.temp }}
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: server-tests-build-spec
+          path: build/spec
       - name: Test
         working-directory: server
         # Run with nextest so the heavy, timing-sensitive integration tests
@@ -1486,7 +1642,70 @@ jobs:
         # nextest anchors config discovery at the workspace root (server/Cargo.toml
         # declares its own [workspace]), so it reads server/.config/nextest.toml —
         # the same mechanism the serial-heavy test-group config above relies on.
-        run: cargo nextest run --workspace --features nanobpm-gateway-rest-server/console
+        #
+        # Per-test-process memory cap (#2422): runs on this job were lost with
+        # "hosted runner lost communication" and no log, i.e. the runner was
+        # starved rather than a test failing. The build runs in server-build
+        # (rustc/the linker legitimately need more); here we cap each test process's address space
+        # at 3.5 GB (4 test threads x 3.5 GB < the runner's 16 GB; the largest
+        # test peaks near 0.2 GB RSS). A test that grows without bound now
+        # FAILS with its name (allocation failure) instead of taking the runner
+        # down. Guarded by tests/nextest_timeout_guard.rs.
+        #
+        # The cap alone did not save the runner, so the step also (#2422):
+        # * logs df / free / top-RSS every 30 s (scripts/ci-resource-monitor.sh),
+        #   so a starved runner leaves a trail of what grew; the monitor also
+        #   writes $RUNNER_TEMP/resource-monitor.log, uploaded by the next step
+        #   whenever the runner survives to run it (failure, timeout, cancel);
+        # * pins --test-threads 4 (the runner's cores) to limit concurrency.
+        #   `ulimit -v` is per process, NOT an aggregate budget: a test and the
+        #   servers it spawns each get their own cap. It exists to fail a
+        #   runaway process fast; the timeout below is the runner backstop;
+        # * has timeout-minutes 40 (< the ~50 min at which runners were lost),
+        #   so the job fails WITH its log instead of losing the runner.
+        #
+        # Host-resource watchdog (#2425) wraps the test run: it prints a
+        # host-state heartbeat and, when a floor is breached, dumps the top
+        # processes and kills the run while the runner can still upload the log.
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          ../scripts/ci-resource-monitor.sh 30 "$RUNNER_TEMP/resource-monitor.log" &
+          MONITOR_PID=$!
+          trap 'kill "$MONITOR_PID" 2>/dev/null || true' EXIT
+          ulimit -v 3500000
+          export NANO_TEST_AS_LIMIT_KB=3500000
+          node ../scripts/ci-resource-watchdog.mjs -- cargo nextest run --archive-file "$RUNNER_TEMP/server-tests.tar.zst" --workspace-remap . --test-threads 4
+      - name: Upload the resource-monitor log
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: server-test-resource-monitor
+          path: ${{ runner.temp }}/resource-monitor.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  server:
+    name: server (clippy + test)
+    runs-on: ubuntu-24.04
+    needs: [changes, server-clippy, server-build, server-test]
+    # always(): a failed/cancelled/skipped member must FAIL this required check,
+    # not skip it (a skipped required check counts as satisfied). The gate is
+    # skipped only when `changes` SUCCEEDED and said no code changed — a failed
+    # or cancelled `changes` still runs it (and it fails, members skipped).
+    if: ${{ always() && (needs.changes.result != 'success' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true') }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: scripts
+      - name: All server jobs succeeded (fail closed, scripts/ci-needs-gate.mjs)
+        # Exits 1 unless EVERY listed job's result is exactly `success`:
+        # failure, cancelled and skipped (a lost runner) all fail the gate.
+        # Self-tested by scripts/ci-needs-gate.test.mjs.
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test
+
   console:
     name: console (typecheck + test)
     runs-on: ubuntu-24.04
@@ -1500,8 +1719,8 @@ jobs:
       run:
         working-directory: console
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           # `npm test` runs `node --test` over the `.ts` unit tests directly, so
           # this job needs a Node with TypeScript type-stripping on by default
@@ -1511,7 +1730,7 @@ jobs:
         # The console depends on @nanobpm/engine-wasm via `file:../engine-wasm/pkg`
         # — the same-commit build, never an npm range (#1871) — which npm ci
         # resolves from this artifact.
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg
@@ -1575,22 +1794,22 @@ jobs:
       run:
         working-directory: console
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Download engine-wasm/pkg (built from this run's source)
         # The console depends on @nanobpm/engine-wasm via `file:../engine-wasm/pkg`
         # — the same-commit build, never an npm range (#1871) — which npm ci
         # resolves from this artifact.
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg
       - name: Install (locked)
         run: npm ci
       - name: Cache Playwright browsers
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/ms-playwright
           # Keyed on the resolved @playwright/test version so a bump refetches.
@@ -1606,7 +1825,7 @@ jobs:
         run: npm run test:e2e
       - name: Upload trace on failure
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: playwright-traces
           path: console/test-results/
@@ -1624,8 +1843,8 @@ jobs:
     # otherwise, matching the other change-gated checks.
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.console == 'true' }}
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           # `node --experimental-strip-types --test` imports the `.ts` sources
           # directly, so this job needs a Node with TypeScript type-stripping on
@@ -1635,7 +1854,7 @@ jobs:
         # The console depends on @nanobpm/engine-wasm via `file:../engine-wasm/pkg`
         # — the same-commit build, never an npm range (#1871) — which npm ci
         # resolves from this artifact.
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: engine-wasm-pkg
           path: engine-wasm/pkg

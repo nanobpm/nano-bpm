@@ -1773,7 +1773,7 @@ mod tests {
     /// The MCP endpoint is on by default; only an explicit falsy
     /// `NANOBPM_MCP_ENABLED` value (`false`/`0`/`off`/`no`, case-insensitive)
     /// disables it. This mirrors the REST surface's env-gate pattern (e.g.
-    /// `NANOBPM_CORS`, which is likewise on unless set to `off`).
+    /// `NANOBPMN_METRICS`, which is likewise on unless set to `off`).
     ///
     /// Mutates the process env, so it serialises on a local lock — cargo runs
     /// tests in one process with shared env.
