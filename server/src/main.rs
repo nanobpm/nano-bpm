@@ -2674,6 +2674,16 @@ mod cluster_variable_tests {
     }
 
     #[test]
+    fn p0_barrier_fails_closed_in_raft_boot_window() {
+        // #2367: Raft-replicated owner, partition-0 group not yet registered.
+        let boot = super::deploys_through_raft_decision(false, true, true);
+        assert!(!super::p0_unregistered_barrier_passes(boot));
+        // Genuinely non-Raft (single-node / static owner): skip the barrier.
+        let static_owner = super::deploys_through_raft_decision(false, false, false);
+        assert!(super::p0_unregistered_barrier_passes(static_owner));
+    }
+
+    #[test]
     fn partition0_legacy_resync_only_for_unmarked_non_owner_state() {
         // #2241: only a non-owner with unmarked local state resyncs.
         for bits in 0u8..8 {
@@ -4125,6 +4135,15 @@ pub(crate) fn deploys_through_raft_decision(
     p0_replica: bool,
 ) -> bool {
     p0_registered || (raft_replicated && p0_replica)
+}
+
+/// Whether partition 0's read barrier may be skipped when no Raft group is
+/// registered for it (#2367): only when deployments do NOT go through Raft on
+/// this node. In the Raft boot window (replicated, group not yet registered)
+/// the local actor may not have applied committed deployments, so it fails
+/// closed.
+pub(crate) fn p0_unregistered_barrier_passes(deploys_through_raft: bool) -> bool {
+    !deploys_through_raft
 }
 
 /// The partitions whose engines fold every deployment ONLY from their own
@@ -21541,9 +21560,12 @@ impl ServerImpl {
     ) -> Result<bool, (u16, String)> {
         let barrier = async {
             let Some(part) = self.raft.get(0) else {
-                // No Raft group for partition 0 (single-node / static owner):
-                // the local actor applies synchronously, nothing to wait for.
-                return true;
+                // No Raft group for partition 0. Only a genuinely non-Raft
+                // deployment (single-node / static owner, whose local actor
+                // applies synchronously) may skip the barrier; in the Raft boot
+                // window (replicated, group not yet registered) the actor may
+                // not have applied committed deployments yet — fail closed.
+                return p0_unregistered_barrier_passes(self.deploys_through_raft());
             };
             matches!(
                 tokio::time::timeout(
