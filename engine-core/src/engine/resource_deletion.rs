@@ -25,6 +25,19 @@ pub enum DeletedResourceKind {
     Resource,
 }
 
+impl DeletedResourceKind {
+    /// Whether a `deleteHistory` deletion of this kind cleans up history
+    /// (#2280, #2306): process instances of a process definition, decision
+    /// instances of a DRD. The single source of truth for which deletions
+    /// record the durable cleanup intent.
+    pub const fn has_deletable_history(self) -> bool {
+        match self {
+            Self::Process | Self::DecisionRequirements => true,
+            Self::Form | Self::Resource => false,
+        }
+    }
+}
+
 /// What a `DeleteResource` command does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum DeletionStep {

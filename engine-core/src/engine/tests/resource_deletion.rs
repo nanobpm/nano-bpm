@@ -1280,10 +1280,31 @@ fn delete_history_intent_is_recorded_with_the_deletion() {
     assert!(!plain.state().has_history_cleanup_intent(def2));
 }
 
-/// #2280: the intent is only meaningful for a process definition; a form or
-/// a re-applied record without the flag never records or clears it.
+/// #2280/#2306: the intent is only meaningful for a kind with history (a
+/// process definition or a DRD); a form, a generic resource, or a re-applied
+/// record without the flag never records or clears it. The intent reports the
+/// tombstoned kind, so a retry re-drives the right cleanup.
 #[test]
-fn delete_history_intent_is_process_only_and_sticky() {
+fn delete_history_intent_is_history_kinds_only_and_sticky() {
+    for (key, kind) in [
+        (20, DeletedResourceKind::Process),
+        (21, DeletedResourceKind::DecisionRequirements),
+        (22, DeletedResourceKind::Form),
+        (23, DeletedResourceKind::Resource),
+    ] {
+        let mut state = crate::state::State::default();
+        crate::state::apply(
+            &mut state,
+            &Event::ResourceDeleted {
+                resource_key: key,
+                kind,
+                delete_history: true,
+            },
+        );
+        let expected = kind.has_deletable_history().then_some(kind);
+        assert_eq!(state.history_cleanup_intent_kind(key), expected, "{kind:?}");
+        assert_eq!(state.has_history_cleanup_intent(key), expected.is_some());
+    }
     let mut state = crate::state::State::default();
     crate::state::apply(
         &mut state,

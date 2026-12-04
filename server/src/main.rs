@@ -22326,39 +22326,42 @@ impl ServerImpl {
     /// A retried `deleteHistory` deletion (#2280): the deciding command
     /// rejected `rejection` — a 404 when partition 0 already holds the
     /// tombstone. When that earlier deletion recorded the durable
-    /// `deleteHistory` cleanup intent, the retry succeeds as a process
-    /// deletion instead, so the caller re-drives the cleanup batch that a
-    /// cancelled handler or a lost forwarded reply never scheduled (the batch
-    /// is idempotent: it re-selects the ENDED instances still present).
-    /// Otherwise the rejection stands.
+    /// `deleteHistory` cleanup intent, the retry succeeds as a deletion of the
+    /// tombstone's recorded kind (a process definition or a DRD, #2306), so
+    /// the caller re-drives the cleanup batch that a cancelled handler or a
+    /// lost forwarded reply never scheduled (the batch is idempotent: it
+    /// re-selects the history still present). Otherwise the rejection stands.
     async fn recover_history_cleanup_retry(
         &self,
         resource_key: Key,
         delete_history: bool,
         rejection: (u16, String),
     ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
-        let intent = delete_history
-            && rejection.0 == 404
-            && self.history_cleanup_intent_recorded(resource_key).await;
+        let intent = if delete_history && rejection.0 == 404 {
+            self.history_cleanup_intent_kind(resource_key).await
+        } else {
+            None
+        };
         history_cleanup_retry_outcome(intent, rejection)
     }
 
-    /// Whether partition 0 recorded the durable `deleteHistory` cleanup
-    /// intent for `resource_key` (#2280). `false` without a partition-0
-    /// handle (the owner always has one).
-    async fn history_cleanup_intent_recorded(&self, resource_key: Key) -> bool {
-        let Some(handle) = self.engine_handle_for(0) else {
-            return false;
-        };
+    /// The tombstoned kind of `resource_key` when partition 0 recorded the
+    /// durable `deleteHistory` cleanup intent for it (#2280). `None` without
+    /// a partition-0 handle (the owner always has one).
+    async fn history_cleanup_intent_kind(
+        &self,
+        resource_key: Key,
+    ) -> Option<nanobpmn_engine_core::DeletedResourceKind> {
+        let handle = self.engine_handle_for(0)?;
         handle
             .try_with(move |journal| {
                 journal
                     .engine()
                     .state()
-                    .has_history_cleanup_intent(resource_key)
+                    .history_cleanup_intent_kind(resource_key)
             })
             .await
-            .unwrap_or(false)
+            .flatten()
     }
 
     /// Lifts the cross-partition start fence on `partitions` (#2279), with
@@ -76968,17 +76971,102 @@ mod resource_deletion_tests {
         ));
     }
 
+    /// #2306 + #2280 RED/GREEN: a `deleteHistory` deletion of a DRD whose
+    /// cleanup batch was never scheduled (cancelled handler / lost reply) is
+    /// re-driven by a retry, as a DRD deletion minting a decision-instance
+    /// batch, instead of answering 404 forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_history_retry_on_a_drd_redrives_the_decision_batch() {
+        use nanobpm_gateway_rest::apis::decision_definition::EvaluateDecisionResponse as EvalResp;
+        let server = ServerImpl::default();
+        let xml = r##"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="retry-drg" name="retry-drg">
+          <decision id="retried" name="retried">
+            <decisionTable hitPolicy="UNIQUE">
+              <input id="i1"><inputExpression id="e1" typeRef="string"><text>lang</text></inputExpression></input>
+              <output id="o1" name="result" typeRef="string" />
+              <rule id="r1"><inputEntry id="ie1"><text>"en"</text></inputEntry>
+                <outputEntry id="oe1"><text>"hello"</text></outputEntry></rule>
+            </decisionTable>
+          </decision>
+        </definitions>"##;
+        let drg = nanobpmn_engine_core::dmn::parse_dmn(xml).expect("valid DMN");
+        let mut drg_names = std::collections::HashMap::new();
+        drg_names.insert(drg.id.clone(), "retry-drg.dmn".to_string());
+        server
+            .deploy_resources_locally(
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                vec![drg],
+                &drg_names,
+                "<default>",
+            )
+            .await
+            .expect("dmn deploy succeeds");
+        let drd_key = || {
+            server
+                .store
+                .decision_requirements()
+                .into_iter()
+                .find(|d| d.drg_id == "retry-drg")
+                .map(|d| d.drg_key)
+        };
+        eventually("drd projects", || drd_key().is_some()).await;
+        let drd = drd_key().expect("drd projected");
+        let mut variables = std::collections::HashMap::new();
+        variables.insert(
+            "lang".to_string(),
+            nanobpm_gateway_rest::types::Object(serde_json::json!("en")),
+        );
+        let mut by_id = models::DecisionEvaluationById::new("retried".to_string());
+        by_id.variables = Some(variables);
+        let body = models::DecisionEvaluationInstruction::DecisionEvaluationById(by_id);
+        match server
+            .evaluate_decision_impl(&body)
+            .await
+            .expect("response")
+        {
+            EvalResp::Status200_TheDecisionWasEvaluated(_) => {}
+            other => panic!("expected 200 evaluation, got {other:?}"),
+        }
+        let instances = || {
+            server
+                .store
+                .decision_instances()
+                .into_iter()
+                .filter(|r| r.decision_requirements_key == drd)
+                .count()
+        };
+        eventually("decision instance projects", || instances() == 1).await;
+        // The deletion commits, but its cleanup batch is never scheduled.
+        assert_eq!(
+            server.apply_resource_deletion(drd, None, true).await,
+            Ok(nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements)
+        );
+        assert_eq!(instances(), 1, "no cleanup was scheduled yet");
+        match delete(&server, &drd.to_string(), true).await {
+            Resp::Status200_TheResourceIsDeleted(r) => assert!(
+                matches!(r.batch_operation, types::Nullable::Present(_)),
+                "the retry must return the decision-instance cleanup batch"
+            ),
+            other => panic!("retry must re-drive the DRD cleanup, got {other:?}"),
+        }
+        eventually("decision history is gone", || instances() == 0).await;
+    }
+
     /// The pure retry decision (#2280): only a recorded intent turns the
-    /// rejection into a process deletion.
+    /// rejection into a deletion, of the tombstone's recorded kind (#2306).
     #[test]
     fn history_cleanup_retry_outcome_needs_the_recorded_intent() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
         let rejection = (404u16, "gone".to_string());
+        for kind in [K::Process, K::DecisionRequirements] {
+            assert_eq!(
+                super::history_cleanup_retry_outcome(Some(kind), rejection.clone()),
+                Ok(kind)
+            );
+        }
         assert_eq!(
-            super::history_cleanup_retry_outcome(true, rejection.clone()),
-            Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
-        );
-        assert_eq!(
-            super::history_cleanup_retry_outcome(false, rejection.clone()),
+            super::history_cleanup_retry_outcome(None, rejection.clone()),
             Err(rejection)
         );
     }
@@ -77155,18 +77243,14 @@ mod correlation_attribution_tests {
 const DELETE_HISTORY_PROJECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The pure decision of a retried `deleteHistory` deletion (#2280): with a
-/// recorded cleanup intent the retry is a successful process deletion (its
-/// caller re-drives the cleanup batch); otherwise the deciding command's
-/// rejection stands.
+/// recorded cleanup intent the retry is a successful deletion of the
+/// tombstone's recorded kind (its caller re-drives that kind's cleanup batch,
+/// #2306); otherwise the deciding command's rejection stands.
 fn history_cleanup_retry_outcome(
-    intent_recorded: bool,
+    intent: Option<nanobpmn_engine_core::DeletedResourceKind>,
     rejection: (u16, String),
 ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
-    if intent_recorded {
-        Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
-    } else {
-        Err(rejection)
-    }
+    intent.ok_or(rejection)
 }
 
 #[cfg(test)]
