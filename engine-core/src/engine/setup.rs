@@ -92,7 +92,8 @@ impl Engine {
     /// The resource whose live instances this command's decision actually
     /// reads at this log position (#2447 review), or `None` when it reads
     /// none. Refines [`Command::live_instance_gate`]: a stale or tombstoned
-    /// fence (or begin) is a no-op whatever is live, so the storage layer
+    /// fence (or begin) is a no-op whatever is live, and an inadmissible
+    /// deciding `DeleteResource` is rejected before reading it, so the storage layer
     /// must not page in a cold witness for it, or an unreadable witness row
     /// would reject (and, under Raft apply, halt the replica on) a command
     /// that never looks at it.
@@ -105,6 +106,18 @@ impl Engine {
             Command::FenceResourceDeletion { attempt, .. } => *attempt,
             Command::BeginResourceDeletion { .. } => {
                 super::resource_deletion::next_attempt(held, released)
+            }
+            // An inadmissible deciding entry (its attempt aborted or never
+            // fenced here) is rejected before the live count is read, so it
+            // consults no witness either (#2447 review).
+            Command::DeleteResource { attempt, .. } => {
+                return if tombstoned
+                    || super::resource_deletion::decide_admitted(held, released, *attempt)
+                {
+                    Some(resource_key)
+                } else {
+                    None
+                };
             }
             _ => return Some(resource_key),
         };

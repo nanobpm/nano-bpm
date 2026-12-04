@@ -8947,6 +8947,42 @@ mod tests {
         assert!(events.is_empty(), "{events:?}");
     }
 
+    /// #2447 review: a delayed deciding `DeleteResource` of an aborted
+    /// attempt is rejected before the live count is read, so an instance
+    /// created after the abort whose cold row is unreadable must not turn
+    /// the deterministic rejection into `InstanceUnavailable`.
+    #[test]
+    fn aborted_decision_never_reads_an_unreadable_cold_witness() {
+        let mut lost = cold_journal();
+        let first = deploy_and_create(&mut lost);
+        let definition = lost.instance(first).unwrap().process_definition_key;
+        lost.apply_synced(Command::FenceResourceDeletion {
+            resource_key: definition,
+            release: true,
+            attempt: 1,
+        })
+        .unwrap();
+        assert!(lost.force_cold_spill_all() >= 1);
+        lost.cold
+            .as_ref()
+            .expect("cold spill configured")
+            .store
+            .forget(&[first])
+            .unwrap();
+        let err = lost
+            .apply_synced(Command::DeleteResource {
+                resource_key: definition,
+                distributed: None,
+                attempt: 1,
+                delete_history: false,
+            })
+            .unwrap_err();
+        assert!(
+            format!("{err:?}").contains("ResourceDeletionInProgress"),
+            "{err:?}"
+        );
+    }
+
     /// #1954 review: a `DeleteResource` witnessed by a live (cold) child must
     /// not request ancestor-chain preparation — the deletion takes no
     /// completion cascade, so an unreadable ancestor must not turn the
