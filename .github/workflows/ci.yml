@@ -100,6 +100,10 @@ jobs:
               # still validate ProcessOS — without this it would skip the
               # processos job entirely (see #1294).
               - 'server/crates/nano-provisioning-advisor/**'
+              # processos/Cargo.toml also path-depends on the shared TLS crate
+              # (rustls provider + reqwest client), so changes to it must re-run
+              # ProcessOS's independently resolved build.
+              - 'server/crates/nano-tls/**'
               # The pinned Rust toolchain: a bump can change compile/clippy.
               - 'rust-toolchain.toml'
               # The fail-open sccache wiring the processos job uses (#1325).
