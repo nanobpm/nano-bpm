@@ -885,36 +885,45 @@ export function isRequiredJob(jobs, key, requiredJobNames) {
   return false;
 }
 
-const SUCCESS_EQ = /(?:^|\s)==?\s*['"]?success\b|\bsuccess\b['"]?\s*==?(?:\s|$)/;
+const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /**
- * Fail closed: only a bare, positive `[ … = success … ]` / `test … = success`
- * step — which exits non-zero unless the result IS success — counts. An
- * inverted (`!=`, `!`), conditional (`if`/`&&`/`||`) or trailing-command form
- * is not recognised as enforcing, since it may pass when Clippy fails.
+ * Fail closed: only a bare, positive `[ OPERAND = success ]` /
+ * `test OPERAND = success` step — exactly one comparison, whose operand is
+ * exactly `operand` (the job's result ref or its env var) — counts. Anything
+ * else (inverted `!=`/`!`, conditional `if`/`&&`/`||`, compound `-o`/`-a`,
+ * trailing commands or comments, another job's result) is not enforcing.
  */
-function assertsSuccess(line) {
+function assertsSuccess(line, operand, n = 1) {
   const cmd = line.replace(/^\s*(?:-\s*)?(?:run:\s*)?/, '').trim();
-  const bare = /^\[\s[^\]]*\s\]$/.test(cmd) || /^test\s[^;&|]*$/.test(cmd);
-  return bare && !/!/.test(cmd) && SUCCESS_EQ.test(cmd);
+  const want = Array(n).fill('success').join(' ');
+  const lit = n === 1 ? `(["']?)${want}\\2` : `(["'])${want}\\2`;
+  const cmp = `(["']?)${operand}\\1\\s+==?\\s+${lit}`;
+  return new RegExp(`^(?:\\[\\s+${cmp}\\s+\\]|test\\s+${cmp})$`).test(cmd);
 }
 
 /**
  * True when `needs.<key>.result` itself is compared against `success`: on the
- * same line, or through an env var (`V: ${{ needs.<key>.result }} …`) whose
- * `$V` is compared on another line. A success check on some other job's
- * result does not count — it is bound to this job's result only.
+ * same line, or through an env var whose value is nothing but `needs.*.result`
+ * refs (one of them this job's) and whose `$V` is compared on another line to
+ * exactly that many `success` words (the real `server` gate). A success check
+ * on some other job's result does not count — it is bound to this job only.
  */
 export function comparesResultToSuccess(body, key) {
   const ref = `needs.${key}.result`;
+  const refExpr = `\\$\\{\\{\\s*${esc(ref)}\\s*\\}\\}`;
+  const anyRef = /^\$\{\{\s*needs\.[A-Za-z0-9_-]+\.result\s*\}\}$/;
   const lines = body.split('\n');
   for (const line of lines) {
     if (!line.includes(ref)) continue;
-    if (assertsSuccess(line)) return true;
-    const env = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*):/);
+    if (assertsSuccess(line, refExpr)) return true;
+    const env = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*):\s*(.+?)\s*$/);
     if (!env) continue;
-    const use = new RegExp(`\\$\\{?${env[1]}\\b`);
-    if (lines.some((l) => use.test(l) && assertsSuccess(l))) return true;
+    const items = env[2].split(/\s+(?=\$\{\{)/);
+    if (!items.every((i) => anyRef.test(i))) continue;
+    if (!items.some((i) => new RegExp(`^${refExpr}$`).test(i))) continue;
+    const v = `\\$(?:${env[1]}|\\{${env[1]}\\})`;
+    if (lines.some((l) => assertsSuccess(l, v, items.length))) return true;
   }
   return false;
 }

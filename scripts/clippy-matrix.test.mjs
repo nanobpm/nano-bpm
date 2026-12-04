@@ -367,12 +367,23 @@ test('RED→GREEN: a clippy job counts as required through a required aggregator
     `echo hi\n      - env:\n          R: \${{ needs.j.result }}\n          O: \${{ needs.k.result }}\n        run: [ "$${v}" = success ]`;
   assert.equal(run(clippy + agg('[changes, j, k]', envStep('R'))), '');
   assert.match(run(clippy + agg('[changes, j, k]', envStep('O'))), /not a required check/);
+  // Multi-result env var: must be compared to exactly one `success` per ref.
+  const multi = (cmp) =>
+    `echo hi\n      - env:\n          R: \${{ needs.k.result }} \${{ needs.j.result }}\n        run: ${cmp}`;
+  assert.equal(run(clippy + agg('[changes, j, k]', multi('[ "$R" = "success success" ]'))), '');
+  assert.match(run(clippy + agg('[changes, j, k]', multi('[ "$R" = "success" ]'))), /not a required check/);
+  assert.match(run(clippy + agg('[changes, j, k]', multi('[ "$R" = "success success" -o 1 = 1 ]'))), /not a required check/);
   // Inverted / conditional comparisons pass when j FAILS: not enforcing (fail closed).
   for (const inv of [
     '[ "${{ needs.j.result }}" != success ]',
     '! [ "${{ needs.j.result }}" = success ]',
     '[ "${{ needs.j.result }}" = success ] || true',
     'if [ "${{ needs.j.result }}" = success ]; then echo ok; fi',
+    // Compound / unbound operands: always true, or another job's result.
+    '[ "${{ needs.j.result }}" = success -o 1 = 1 ]',
+    '[ "${{ needs.k.result }}" = success -a "${{ needs.j.result }}" = x ]',
+    '[ "${{ needs.k.result }}" = success ] # needs.j.result',
+    '[ x = success ] # ${{ needs.j.result }}',
   ]) {
     assert.match(run(clippy + agg('[changes, j]', inv)), /not a required check/, inv);
   }
