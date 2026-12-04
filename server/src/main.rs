@@ -41081,6 +41081,33 @@ mod clustered_startup_tests {
             .expect("command applies");
     }
 
+    /// Deploys a minimal process on partition 0 and returns its definition
+    /// key: `BeginResourceDeletion` rejects unknown keys (#2447 review).
+    async fn deploy_on_zero(server: &ServerImpl, id: &'static str) -> Key {
+        server
+            .engine_handle_for(0)
+            .expect("partition hosted")
+            .with(move |journal| {
+                let process = nanobpmn_engine_core::ProcessBuilder::new(id)
+                    .start_event("s")
+                    .end_event("e")
+                    .connect("s", "e")
+                    .build()
+                    .expect("valid process");
+                journal.apply_synced(Command::DeployProcess(process))?;
+                Ok::<_, nanobpmn_engine_core::EngineError>(
+                    journal
+                        .engine()
+                        .state()
+                        .latest_active_process(id)
+                        .map(|p| p.key)
+                        .expect("deployed"),
+                )
+            })
+            .await
+            .expect("deploy applies")
+    }
+
     async fn fenced_on(server: &ServerImpl, p: u64, key: Key) -> Option<u64> {
         server
             .engine_handle_for(p)
@@ -41104,16 +41131,17 @@ mod clustered_startup_tests {
     #[tokio::test]
     async fn single_partition_recovery_aborts_an_orphaned_deletion_attempt() {
         let server = build_server_in_memory(vec![Journal::in_memory_partition(0)], single_node(1));
+        let key = deploy_on_zero(&server, "orphaned").await;
         apply_on_partition(
             &server,
             0,
-            Command::BeginResourceDeletion { resource_key: 77 },
+            Command::BeginResourceDeletion { resource_key: key },
         )
         .await;
-        assert_eq!(fenced_on(&server, 0, 77).await, Some(1));
+        assert_eq!(fenced_on(&server, 0, key).await, Some(1));
         assert!(server.leads_deployment_partition());
         assert_eq!(server.reconcile_resource_deletion_attempts().await, 1);
-        assert_eq!(fenced_on(&server, 0, 77).await, None);
+        assert_eq!(fenced_on(&server, 0, key).await, None);
     }
 
     /// #2447 review: a committed abort drops partition 0's attempt entry, so
@@ -41130,16 +41158,18 @@ mod clustered_startup_tests {
             ],
             single_node(2),
         );
+        let k77 = deploy_on_zero(&server, "aborted").await;
+        let k88 = deploy_on_zero(&server, "in_flight").await;
         // Attempt 1 began, fenced partition 1, and its abort committed on
         // partition 0; the release fan-out to partition 1 never ran.
         apply_on_partition(
             &server,
             0,
-            Command::BeginResourceDeletion { resource_key: 77 },
+            Command::BeginResourceDeletion { resource_key: k77 },
         )
         .await;
         let fence = |release, attempt| Command::FenceResourceDeletion {
-            resource_key: 77,
+            resource_key: k77,
             release,
             attempt,
         };
@@ -41149,14 +41179,14 @@ mod clustered_startup_tests {
         apply_on_partition(
             &server,
             0,
-            Command::BeginResourceDeletion { resource_key: 88 },
+            Command::BeginResourceDeletion { resource_key: k88 },
         )
         .await;
         apply_on_partition(
             &server,
             1,
             Command::FenceResourceDeletion {
-                resource_key: 88,
+                resource_key: k88,
                 release: false,
                 attempt: 1,
             },
@@ -41164,8 +41194,8 @@ mod clustered_startup_tests {
         .await;
 
         assert_eq!(server.repair_remote_resource_deletion_fences().await, 1);
-        assert_eq!(fenced_on(&server, 1, 77).await, None);
-        assert_eq!(fenced_on(&server, 1, 88).await, Some(1), "in flight: kept");
+        assert_eq!(fenced_on(&server, 1, k77).await, None);
+        assert_eq!(fenced_on(&server, 1, k88).await, Some(1), "in flight: kept");
     }
 
     /// #2447 review: a node that does not own the deployment partition never

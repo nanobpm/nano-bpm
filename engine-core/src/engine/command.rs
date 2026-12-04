@@ -3874,6 +3874,13 @@ impl Engine {
             Command::BeginResourceDeletion { resource_key } => {
                 // Gather (#2447): as for a fence, on the deployment partition.
                 let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+                // An unknown key opens no attempt (#2447 review): its abort
+                // would leave released-attempt entries that only a tombstone
+                // clears, so distinct unknown keys would grow state forever.
+                // A tombstoned key still begins (retries re-drive the copies).
+                if !tombstoned && self.state.deployed_resource_kind(resource_key).is_none() {
+                    return Err(EngineError::ResourceNotFound { resource_key });
+                }
                 let held = self.state.deletion_fence_held_attempt(resource_key);
                 let released = self.state.deletion_fence_released_attempt(resource_key);
                 let attempt = resource_deletion::next_attempt(held, released);

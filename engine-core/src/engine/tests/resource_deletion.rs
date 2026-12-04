@@ -1404,3 +1404,26 @@ fn delayed_deciding_entry_of_an_aborted_attempt_is_refused_under_a_newer_attempt
     delete_attempt(&mut engine, v1, second).unwrap();
     assert!(engine.state().deleted_resources.contains_key(&v1));
 }
+
+/// #2447 review: an attempt opened for a key that names no deployed (or
+/// tombstoned) resource would leave a released-attempt entry behind on every
+/// contacted partition, so distinct unknown keys grew state without bound.
+/// `BeginResourceDeletion` rejects them before any state is written.
+#[test]
+fn begin_deletion_of_unknown_key_is_rejected_without_fence_state() {
+    let mut engine = Engine::new();
+    deploy(&mut engine, orders("a"));
+    let err = engine
+        .apply_command(Command::BeginResourceDeletion {
+            resource_key: 999_999,
+        })
+        .unwrap_err();
+    assert_eq!(
+        err,
+        EngineError::ResourceNotFound {
+            resource_key: 999_999
+        }
+    );
+    assert_eq!(engine.state().deletion_fence_released_attempt(999_999), 0);
+    assert!(engine.state().deletion_fence_held_attempt(999_999).is_none());
+}
