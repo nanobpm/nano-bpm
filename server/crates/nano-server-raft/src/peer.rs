@@ -2576,14 +2576,28 @@ mod tests {
         let url = format!("wss://localhost:{port}/cluster");
         let good =
             nano_server_net::cluster_tls::client_config(&cluster_tls_paths("client")).unwrap();
-        let (mut ws, _) = connect_cluster_ws(
-            url.as_str().into_client_request().unwrap(),
-            select_connector(&url, Some(good)).unwrap(),
+        // Every wait is bounded (issue #2422): a handshake or echo that never
+        // completes fails this test instead of hanging the suite.
+        let bound = std::time::Duration::from_secs(10);
+        let (mut ws, _) = tokio::time::timeout(
+            bound,
+            connect_cluster_ws(
+                url.as_str().into_client_request().unwrap(),
+                select_connector(&url, Some(good)).unwrap(),
+            ),
         )
         .await
+        .expect("mutual-TLS dial within bound")
         .unwrap();
-        ws.send(Message::Text("ping".into())).await.unwrap();
-        let echoed = ws.next().await.unwrap().unwrap();
+        tokio::time::timeout(bound, ws.send(Message::Text("ping".into())))
+            .await
+            .expect("send within bound")
+            .unwrap();
+        let echoed = tokio::time::timeout(bound, ws.next())
+            .await
+            .expect("echo within bound")
+            .unwrap()
+            .unwrap();
         assert_eq!(echoed.into_text().unwrap().as_str(), "ping");
 
         let rogue = nano_server_net::cluster_tls::client_config(
@@ -2593,11 +2607,15 @@ mod tests {
             },
         )
         .unwrap();
-        let refused = connect_cluster_ws(
-            url.as_str().into_client_request().unwrap(),
-            select_connector(&url, Some(rogue)).unwrap(),
+        let refused = tokio::time::timeout(
+            bound,
+            connect_cluster_ws(
+                url.as_str().into_client_request().unwrap(),
+                select_connector(&url, Some(rogue)).unwrap(),
+            ),
         )
-        .await;
+        .await
+        .expect("rogue dial resolves within bound");
         assert!(
             refused.is_err(),
             "a rogue client certificate must not open a peer link"
