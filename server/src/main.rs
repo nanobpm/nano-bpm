@@ -42052,6 +42052,107 @@ mod clustered_startup_tests {
         assert!(!completed);
     }
 
+    /// #2282: the `ResourceDeleted` fan-out to peers is acked and retried,
+    /// never fire-and-forget like a best-effort broadcast. A peer that is
+    /// down when the deletion is distributed (it disconnected after the
+    /// preflight) must still converge once it is reachable again: the copy
+    /// for its partitions keeps being retried until the peer acknowledges,
+    /// so it never keeps a definition the cluster reported deleted.
+    #[tokio::test]
+    async fn resource_deletion_fan_out_reaches_a_peer_that_was_down() {
+        // Node 1's endpoint is served, but refuses every request (503) until
+        // `up` flips, like a peer that disconnected after the preflight.
+        let node1 = clustered_node(1);
+        let up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(node1.clone(), registry.clone());
+        let gate = up.clone();
+        let app = peer_facing_app(node1.clone(), registry).layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let gate = gate.clone();
+                async move {
+                    if gate.load(std::sync::atomic::Ordering::SeqCst) {
+                        next.run(req).await
+                    } else {
+                        axum::response::IntoResponse::into_response(
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        )
+                    }
+                }
+            },
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let node1_url = format!("http://127.0.0.1:{port}");
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://unused".into(), node1_url],
+            num_partitions: 4,
+            replication_factor: 1,
+        };
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        let node0 = build_server_in_memory(journals, topology);
+        let events = node0
+            .engine
+            .deploy_partition()
+            .with(|journal| deployment_replication_events(journal))
+            .await;
+        let def = events
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .expect("the seeded demo deployment");
+        node1.install_replicated_deployment(events, None).await;
+
+        // The call returns once its inline attempts are exhausted; the peer
+        // was down for all of them, so only a retry can still reach it.
+        node0
+            .distribute_resource_deletion(
+                def,
+                nanobpmn_engine_core::DeletedResourceKind::Process,
+                None,
+            )
+            .await;
+        let deleted_on_node1 = || async {
+            let mut all = true;
+            for p in [1u64, 3] {
+                let handle = node1.engine_handle_for(p).expect("node 1 owns p");
+                all &= handle
+                    .with(move |j| j.engine().state().deleted_resources.contains_key(&def))
+                    .await;
+            }
+            all
+        };
+        assert!(
+            !deleted_on_node1().await,
+            "the peer is down: it cannot have applied the deletion yet"
+        );
+
+        // The peer comes back; the retried fan-out must reach it.
+        up.store(true, std::sync::atomic::Ordering::SeqCst);
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while !deleted_on_node1().await {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the retried fan-out reaches the recovered peer");
+    }
+
     /// #1855 review: the peer broadcast must survive caller cancellation too.
     /// A deploy cancelled mid-fan-out on the partition-0 owner, followed by an
     /// identical retry (which emits no definition events), must still leave
