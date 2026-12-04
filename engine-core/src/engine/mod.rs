@@ -369,6 +369,10 @@ pub struct Engine {
     /// call tree (#2370), whose counter in `activations_this_run` it shares.
     /// Transient like the counts; reset by each `run_with`.
     budget_roots: BTreeMap<Key, Key>,
+    /// The budget root every message-start instance created during this
+    /// drain shares (#2391; see [`step_budget::message_start_root`]).
+    /// Transient like `budget_roots`; reset by each `run_with`.
+    message_start_budget_root: Option<Key>,
     /// The budget semantics the next command is applied under (#2370):
     /// [`BudgetScope::CallTree`] unless a replicated entry stamped by a
     /// pre-#2370 leader says otherwise. Host-set per command from the Raft

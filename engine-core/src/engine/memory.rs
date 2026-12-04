@@ -151,6 +151,7 @@ impl Engine {
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),
             budget_roots: BTreeMap::new(),
+            message_start_budget_root: None,
             budget_scope: super::step_budget::BudgetScope::CallTree,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
