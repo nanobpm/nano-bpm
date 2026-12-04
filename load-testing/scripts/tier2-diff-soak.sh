@@ -26,6 +26,12 @@
 #   WARMUP_S DURATION_S DRAIN_S                        (10 / 120 / 5)
 #   LABEL                                              (tier2-diff)
 set -u
+# Non-loopback nodes require a bearer token (issue #2299): NANO_API_TOKEN is the
+# shared token deploy.sh forwards to every node. The SDK's command stream cannot
+# carry it, so diffgen drives a remote gateway over REST (TRANSPORT=rest).
+: "${NANO_API_TOKEN:?set NANO_API_TOKEN: the nodes listen beyond loopback and require a bearer token}"
+export NANO_API_TOKEN
+AUTH=(-H "Authorization: Bearer $NANO_API_TOKEN")
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 GW=${GW:-http://10.128.0.19:8080}
@@ -50,7 +56,7 @@ for f in orders-fast.bpmn orders-slow.bpmn; do
 done
 
 deploy() { # $1 = bpmn path -> prints processDefinitionKey
-  curl -s --max-time 10 -F resources=@"$1" "$GW/v2/deployments" \
+  curl -s --max-time 10 "${AUTH[@]}" -F resources=@"$1" "$GW/v2/deployments" \
     | grep -o "\"processDefinitionKey\":\"[0-9]*\"" | grep -o "[0-9]*" | head -1
 }
 
@@ -69,7 +75,7 @@ for base in $BASES; do
       FAST_RATE=$RATE SLOW_RATE=$RATE FAST_CONNS=$CONNS SLOW_CONNS=$CONNS \
       COMMON_WORKERS=$COMMON_WORKERS COMMON_MAXPAR=$COMMON_MAXPAR \
       SLOW_WORKERS=$SLOW_WORKERS SLOW_MAXPAR=$SLOW_MAXPAR SLOW_DELAY_MS=$SLOW_DELAY_MS \
-      WARMUP_S=$WARMUP_S DURATION_S=$DURATION_S DRAIN_S=$DRAIN_S TRANSPORT=stream PROGRESS=1 \
+      WARMUP_S=$WARMUP_S DURATION_S=$DURATION_S DRAIN_S=$DRAIN_S TRANSPORT=rest PROGRESS=1 \
       "$DG" > "$HOME/$LABEL-$i.out" 2>&1 &
   PIDS+=($!)
   i=$((i+1))
@@ -77,7 +83,7 @@ done
 
 # ── Sample Tier-2 pressure over the run ──────────────────────
 pressure() { # $1 = proc id -> per-mille (0 if absent)
-  curl -s --max-time 5 "$GW/metrics" \
+  curl -s --max-time 5 "${AUTH[@]}" "$GW/metrics" \
     | awk -v p="$1" '$0 ~ "^nanobpm_tier2_pressure{proc=\""p"\"}" {print $2; found=1} END{if(!found)print 0}' \
     | head -1
 }

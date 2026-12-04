@@ -159,6 +159,7 @@ impl Engine {
             | Command::DeployBundle(_)
             | Command::DeleteDecisionInstance { .. }
             | Command::DeleteProcessInstanceHistory { .. }
+            | Command::DeleteResource { .. }
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }
@@ -180,6 +181,7 @@ impl Engine {
             | Command::SettleMessageCorrelationReceipt { .. }
             | Command::SuspendInstance { .. }
             | Command::SetProcessDefinitionSuspension { .. }
+            | Command::InstallDeployment { .. }
             | Command::DispatchStartInstance { .. }
             | Command::ReleaseMessageStartLock { .. }
             | Command::CreateAgentInstance { .. }

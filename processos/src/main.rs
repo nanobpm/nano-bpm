@@ -9,6 +9,7 @@
 //! links or knows about ProcessOS. Run a Nano cluster without this binary and
 //! production is unaffected.
 
+mod access;
 mod advisor;
 mod agent;
 mod analysis;
@@ -385,6 +386,14 @@ async fn main() {
         .init();
 
     let cfg = Config::from_env();
+    // Local-only by default (#2300): loopback bind; a non-loopback bind needs a token.
+    let policy = match access::AccessPolicy::from_env() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("ProcessOS: {e}");
+            std::process::exit(2);
+        }
+    };
 
     // Seed the prompt library with the built-in default, then import any prompts the
     // operator dropped in PROCESSOS_PROMPTS_DIR.
@@ -426,44 +435,105 @@ async fn main() {
         None => cfg.own_url.clone(),
     };
 
-    let state = AppState {
-        target: NanoClient::new(&cfg.target_url),
-        own: NanoClient::new(&own_url),
-        prompts: Arc::new(RwLock::new(library)),
-        conversations: Arc::new(conversation::ConversationStore::open(&cfg.data_dir)),
+    let state = build_state(
+        &cfg.target_url,
+        &own_url,
+        library,
         pilot,
-        workspaces: workspace::WorkspaceCatalog::open(workspace::root_from_env(&cfg.data_dir)),
-        settings: settings::SettingsStore::open(),
-        nano_instances: Arc::new(nano_instances::NanoInstanceStore::open(
-            settings::config_dir().join("nano-instances.json"),
-            &cfg.target_url,
-        )),
-        chat: Arc::new(chat::ChatStore::open(cfg.data_dir.join("chat"))),
-        chat_prompts: Arc::new(chat_prompts::ChatPromptStore::open(
-            settings::config_dir().join("chat-prompts.json"),
-        )),
-        personas: Arc::new(personas::PersonaStore::open(
-            settings::config_dir().join("personas.json"),
-        )),
-        pairings: Arc::new(pairings::PairingStore::open(
-            settings::config_dir().join("pairings.json"),
-        )),
-        tools: Arc::new(tools::ToolStore::open(
-            settings::config_dir().join("tools.json"),
-        )),
-        chat_cancels: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
-        chat_steers: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
-        chat_cmpl_ids: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
-        chat_debug: Arc::new(chat::DebugStore::open(cfg.data_dir.join("chat"))),
-        chat_live: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
-        llama: llama::LlamaManager::new(),
-        advisor_prev: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
-    };
+        &cfg.data_dir,
+        &settings::config_dir(),
+        settings::SettingsStore::open(),
+        workspace::root_from_env(&cfg.data_dir),
+    );
 
     // A handle to stop the llama sidecar on shutdown (the router takes ownership of `state`).
     let llama_for_shutdown = state.llama.clone();
 
-    let app = Router::new()
+    let app =
+        build_router(state, policy.clone()).into_make_service_with_connect_info::<SocketAddr>();
+
+    let addr = policy.socket_addr(cfg.port);
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .unwrap_or_else(|e| panic!("ProcessOS could not bind {addr}: {e}"));
+
+    tracing::info!(
+        %addr,
+        target = %cfg.target_url,
+        own = %own_url,
+        data_dir = %cfg.data_dir.display(),
+        "ProcessOS listening; reading the client's production engine (target) over the public trace/metrics contract; running the pilot loop on its own engine"
+    );
+    println!("PROCESSOS_PORT={}", cfg.port);
+
+    #[allow(
+        clippy::expect_used,
+        reason = "top-level server run: a serve error is fatal and unrecoverable — panicking aborts the process, which is the intended behaviour at the binary's entry point"
+    )]
+    axum::serve(listener, app)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .expect("ProcessOS server error");
+
+    // Tear down the spawned engine (if any) so it doesn't outlive ProcessOS.
+    if let Some(engine) = own_engine {
+        engine.shutdown().await;
+    }
+    // Stop all local model sidecars (if any) so llama-server doesn't linger.
+    llama_for_shutdown.stop(None).await;
+}
+
+/// Assemble the server state from explicit locations (so tests can build it under a
+/// temp dir without touching the operator's config).
+#[allow(clippy::too_many_arguments)]
+fn build_state(
+    target_url: &str,
+    own_url: &str,
+    library: PromptLibrary,
+    pilot: Arc<pilot::PilotStore>,
+    data_dir: &std::path::Path,
+    config_dir: &std::path::Path,
+    settings: settings::SettingsStore,
+    workspaces_root: std::path::PathBuf,
+) -> AppState {
+    AppState {
+        target: NanoClient::new(target_url),
+        own: NanoClient::new(own_url),
+        prompts: Arc::new(RwLock::new(library)),
+        conversations: Arc::new(conversation::ConversationStore::open(data_dir)),
+        pilot,
+        workspaces: workspace::WorkspaceCatalog::open(workspaces_root),
+        settings,
+        nano_instances: Arc::new(nano_instances::NanoInstanceStore::open(
+            config_dir.join("nano-instances.json"),
+            target_url,
+        )),
+        chat: Arc::new(chat::ChatStore::open(data_dir.join("chat"))),
+        chat_prompts: Arc::new(chat_prompts::ChatPromptStore::open(
+            config_dir.join("chat-prompts.json"),
+        )),
+        personas: Arc::new(personas::PersonaStore::open(
+            config_dir.join("personas.json"),
+        )),
+        pairings: Arc::new(pairings::PairingStore::open(
+            config_dir.join("pairings.json"),
+        )),
+        tools: Arc::new(tools::ToolStore::open(config_dir.join("tools.json"))),
+        chat_cancels: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+        chat_steers: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+        chat_cmpl_ids: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+        chat_debug: Arc::new(chat::DebugStore::open(data_dir.join("chat"))),
+        chat_live: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+        llama: llama::LlamaManager::new(),
+        advisor_prev: Arc::new(std::sync::Mutex::new(std::collections::BTreeMap::new())),
+    }
+}
+
+/// The full HTTP surface, wrapped in the [`access`] policy guard (#2300). Every route
+/// goes through [`access::guard`], which needs the peer address as
+/// `ConnectInfo<SocketAddr>` (missing ⇒ treated as non-loopback, fail closed).
+fn build_router(state: AppState, policy: access::AccessPolicy) -> Router {
+    Router::new()
         .route("/", get(landing))
         .route("/features", get(features))
         .route("/guide", get(guide_index))
@@ -684,37 +754,11 @@ async fn main() {
         .route("/api/llama/logs", get(llama_logs))
         .route("/api/llama/reasoning-control", get(reasoning_control_status))
         .route("/api/system/dependencies", get(system_dependencies))
-        .with_state(state);
-
-    let addr = SocketAddr::from(([0, 0, 0, 0], cfg.port));
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .unwrap_or_else(|e| panic!("ProcessOS could not bind {addr}: {e}"));
-
-    tracing::info!(
-        %addr,
-        target = %cfg.target_url,
-        own = %own_url,
-        data_dir = %cfg.data_dir.display(),
-        "ProcessOS listening; reading the client's production engine (target) over the public trace/metrics contract; running the pilot loop on its own engine"
-    );
-    println!("PROCESSOS_PORT={}", cfg.port);
-
-    #[allow(
-        clippy::expect_used,
-        reason = "top-level server run: a serve error is fatal and unrecoverable — panicking aborts the process, which is the intended behaviour at the binary's entry point"
-    )]
-    axum::serve(listener, app)
-        .with_graceful_shutdown(shutdown_signal())
-        .await
-        .expect("ProcessOS server error");
-
-    // Tear down the spawned engine (if any) so it doesn't outlive ProcessOS.
-    if let Some(engine) = own_engine {
-        engine.shutdown().await;
-    }
-    // Stop all local model sidecars (if any) so llama-server doesn't linger.
-    llama_for_shutdown.stop(None).await;
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::new(policy),
+            access::guard,
+        ))
+        .with_state(state)
 }
 
 /// `processos gen <pack.json> <out-dir>` — generate a synthetic trace corpus.
@@ -2692,20 +2736,91 @@ async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
 /// interpreter. Absent fields are left unchanged.
 async fn put_settings(
     State(state): State<AppState>,
-    Json(patch): Json<settings::GlobalsPatch>,
+    peer: Option<axum::Extension<access::Peer>>,
+    Json(mut patch): Json<settings::GlobalsPatch>,
 ) -> impl IntoResponse {
+    let snap = state.settings.snapshot();
+    if let Some(denied) = deny_remote_bins(peer.as_ref(), &mut patch, &snap) {
+        return denied;
+    }
     match state.settings.update_globals(patch) {
         Ok(view) => Json(view).into_response(),
         Err(e) => unprocessable(e),
     }
 }
 
+/// Binary paths are executed by the server: local-operator-only (#2300). Clients resend
+/// every field, so only an actual change (against `snap`) is refused for a remote peer;
+/// an accepted remote patch has both binaries stripped, so a stale resend racing a
+/// concurrent local edit can never write an old value back.
+fn deny_remote_bins(
+    peer: Option<&axum::Extension<access::Peer>>,
+    patch: &mut settings::GlobalsPatch,
+    snap: &settings::Settings,
+) -> Option<axum::response::Response> {
+    if peer.is_some_and(|p| p.0.loopback) {
+        return None;
+    }
+    if settings::patch_changes(snap.python_bin.as_deref(), patch.python_bin.as_ref())
+        || settings::patch_changes(snap.llama_bin.as_deref(), patch.llama_bin.as_ref())
+    {
+        return Some(
+            (
+                StatusCode::FORBIDDEN,
+                Json(serde_json::json!({
+                    "error": "pythonBin/llamaBin can only be changed by a local (loopback) operator"
+                })),
+            )
+                .into_response(),
+        );
+    }
+    patch.python_bin = None;
+    patch.llama_bin = None;
+    None
+}
+
+/// `sidecarArgs` is appended verbatim to the spawned `llama-server` command line (e.g.
+/// `--host 0.0.0.0`, `--log-file <path>`), so — like `pythonBin`/`llamaBin` — only a local
+/// (loopback) operator may set it (#2300). Returns the 403 response for a remote peer.
+/// `current` is the profile's existing value (`None` for a new profile): resending it
+/// unchanged is not a change, so ordinary remote edits of other fields still save; the
+/// accepted remote patch has `sidecarArgs` stripped so it can never write that field.
+fn deny_remote_sidecar_args(
+    peer: Option<&axum::Extension<access::Peer>>,
+    patch: &mut settings::ProfilePatch,
+    current: Option<&str>,
+) -> Option<axum::response::Response> {
+    let local = peer.is_some_and(|p| p.0.loopback);
+    if local {
+        return None;
+    }
+    if !settings::patch_changes(current, patch.sidecar_args.as_ref()) {
+        // Validated as unchanged against a snapshot; drop it so a concurrent local edit
+        // landing before the write is never overwritten by this stale resend.
+        patch.sidecar_args = None;
+        return None;
+    }
+    Some(
+        (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "sidecarArgs can only be changed by a local (loopback) operator"
+            })),
+        )
+            .into_response(),
+    )
+}
+
 /// `POST /api/settings/profiles` — create a new LLM profile (optionally seeded from the
 /// body). Returns `{ id, settings }`.
 async fn post_profile(
     State(state): State<AppState>,
-    Json(patch): Json<settings::ProfilePatch>,
+    peer: Option<axum::Extension<access::Peer>>,
+    Json(mut patch): Json<settings::ProfilePatch>,
 ) -> impl IntoResponse {
+    if let Some(denied) = deny_remote_sidecar_args(peer.as_ref(), &mut patch, None) {
+        return denied;
+    }
     match state.settings.add_profile(patch) {
         Ok((id, view)) => Json(serde_json::json!({ "id": id, "settings": view })).into_response(),
         Err(e) => unprocessable(e),
@@ -2717,8 +2832,19 @@ async fn post_profile(
 async fn put_profile(
     State(state): State<AppState>,
     Path(id): Path<String>,
-    Json(patch): Json<settings::ProfilePatch>,
+    peer: Option<axum::Extension<access::Peer>>,
+    Json(mut patch): Json<settings::ProfilePatch>,
 ) -> impl IntoResponse {
+    let current = state
+        .settings
+        .snapshot()
+        .profiles
+        .into_iter()
+        .find(|p| p.id == id)
+        .and_then(|p| p.sidecar_args);
+    if let Some(denied) = deny_remote_sidecar_args(peer.as_ref(), &mut patch, current.as_deref()) {
+        return denied;
+    }
     match state.settings.update_profile(&id, patch) {
         Ok(view) => Json(view).into_response(),
         Err(e) => unprocessable(e),
@@ -7387,5 +7513,372 @@ mod speculator_gate_tests {
         assert_eq!(profile_model_spec(&p).as_deref(), Some("file.gguf"));
         p.model_file = None;
         assert_eq!(profile_model_spec(&p).as_deref(), Some("ignored"));
+    }
+}
+
+/// #2300: router-level access-policy tests over the REAL route table.
+#[cfg(test)]
+mod access_router_tests {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::{Method, Request, StatusCode};
+    use tower::ServiceExt;
+
+    use super::*;
+
+    #[test]
+    fn accepted_remote_patches_never_write_protected_fields() {
+        let remote = axum::Extension(access::Peer { loopback: false });
+        let local = axum::Extension(access::Peer { loopback: true });
+        let snap = settings::Settings {
+            python_bin: Some("/usr/bin/python3".into()),
+            ..Default::default()
+        };
+        // Unchanged resend from a remote peer is accepted but stripped, so a concurrent
+        // local edit cannot be overwritten by the stale value.
+        let mut g = settings::GlobalsPatch {
+            python_bin: Some("/usr/bin/python3".into()),
+            llama_bin: Some(String::new()),
+            ..Default::default()
+        };
+        assert!(deny_remote_bins(Some(&remote), &mut g, &snap).is_none());
+        assert!(g.python_bin.is_none() && g.llama_bin.is_none());
+        let mut p = settings::ProfilePatch {
+            sidecar_args: Some("-ngl 99".into()),
+            ..Default::default()
+        };
+        assert!(deny_remote_sidecar_args(Some(&remote), &mut p, Some("-ngl 99")).is_none());
+        assert!(p.sidecar_args.is_none());
+        // A local operator's patch is applied as sent.
+        let mut g = settings::GlobalsPatch {
+            python_bin: Some("/opt/py".into()),
+            ..Default::default()
+        };
+        assert!(deny_remote_bins(Some(&local), &mut g, &snap).is_none());
+        assert_eq!(g.python_bin.as_deref(), Some("/opt/py"));
+        let mut p = settings::ProfilePatch {
+            sidecar_args: Some("-c 1".into()),
+            ..Default::default()
+        };
+        assert!(deny_remote_sidecar_args(Some(&local), &mut p, None).is_none());
+        assert_eq!(p.sidecar_args.as_deref(), Some("-c 1"));
+    }
+
+    /// Every `(method, path)` registered in [`build_router`], derived from its source so a
+    /// newly added mutating route is covered automatically.
+    fn mutating_routes() -> Vec<(Method, String)> {
+        let src = include_str!("main.rs");
+        let start = src.find("fn build_router(").expect("build_router");
+        let end = start + src[start..].find(".with_state(state)").expect("end");
+        let body = &src[start..end];
+        let mut out = Vec::new();
+        for chunk in body.split(".route(").skip(1) {
+            let Some(q) = chunk.find('"') else { continue };
+            let rest = &chunk[q + 1..];
+            let path = &rest[..rest.find('"').expect("closing quote")];
+            let path: String = path
+                .split('/')
+                .map(|seg| if seg.starts_with('{') { "x" } else { seg })
+                .collect::<Vec<_>>()
+                .join("/");
+            for (needle, m) in [
+                ("post(", Method::POST),
+                ("put(", Method::PUT),
+                ("delete(", Method::DELETE),
+                ("patch(", Method::PATCH),
+            ] {
+                if chunk.contains(needle) {
+                    out.push((m, path.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    fn router(policy: access::AccessPolicy) -> (Router, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "processos-access-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg = dir.join("config");
+        std::fs::create_dir_all(&cfg).unwrap();
+        let state = build_state(
+            "http://127.0.0.1:1",
+            "http://127.0.0.1:1",
+            PromptLibrary::seeded(DEFAULT_SYSTEM_PROMPT),
+            Arc::new(pilot::PilotStore::open(&dir)),
+            &dir,
+            &cfg,
+            settings::SettingsStore::open_at(cfg.join("settings.json")),
+            dir.join("workspaces"),
+        );
+        (build_router(state, policy), dir)
+    }
+
+    fn req(
+        method: Method,
+        path: &str,
+        peer: &str,
+        origin: Option<&str>,
+        token: Option<&str>,
+        body: &str,
+    ) -> Request<Body> {
+        let mut b = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:8090")
+            .header("content-type", "application/json");
+        if let Some(o) = origin {
+            b = b.header("origin", o);
+        }
+        if let Some(t) = token {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        let mut r = b.body(Body::from(body.to_string())).unwrap();
+        r.extensions_mut()
+            .insert(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        r
+    }
+
+    #[tokio::test]
+    async fn every_mutating_route_refuses_remote_peer_and_foreign_origin() {
+        let routes = mutating_routes();
+        assert!(
+            routes.len() > 30,
+            "route derivation went vacuous: {routes:?}"
+        );
+        assert!(routes.contains(&(Method::POST, "/api/tools".to_string())));
+        let (app, dir) = router(access::AccessPolicy::default());
+        for (m, p) in &routes {
+            let r = app
+                .clone()
+                .oneshot(req(m.clone(), p, "192.168.1.20:5555", None, None, "{}"))
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::UNAUTHORIZED,
+                "remote peer reached {m} {p}"
+            );
+            let r = app
+                .clone()
+                .oneshot(req(
+                    m.clone(),
+                    p,
+                    "127.0.0.1:5555",
+                    Some("https://evil.example"),
+                    None,
+                    "{}",
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::FORBIDDEN,
+                "foreign origin reached {m} {p}"
+            );
+        }
+        // A request with no peer info at all fails closed.
+        let mut r = req(Method::POST, "/api/tools", "127.0.0.1:1", None, None, "{}");
+        r.extensions_mut().remove::<ConnectInfo<SocketAddr>>();
+        let r = app.clone().oneshot(r).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // A same-origin loopback request passes the guard (reaches the handler).
+        let r = app
+            .clone()
+            .oneshot(req(
+                Method::GET,
+                "/api/settings",
+                "127.0.0.1:5555",
+                Some("http://127.0.0.1:8090"),
+                None,
+                "",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn tool_registration_and_binary_settings_are_local_operator_only() {
+        let policy =
+            access::AccessPolicy::resolve(Some("0.0.0.0"), Some("tok".into()), None).unwrap();
+        let (app, dir) = router(policy);
+        let remote = "10.0.0.9:4000";
+        let send = |m: Method, p: &str, peer: &str, tok: Option<&str>, body: &str| {
+            app.clone().oneshot(req(m, p, peer, None, tok, body))
+        };
+        let tool = r#"{"id":"t","name":"t","backend":"subprocess","command":"/bin/sh"}"#;
+        assert_eq!(
+            send(Method::POST, "/api/tools", remote, Some("tok"), tool)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(Method::POST, "/api/tools/import", remote, Some("tok"), "[]")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(Method::DELETE, "/api/tools/t", remote, Some("tok"), "")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(Method::GET, "/api/tools", remote, Some("tok"), "")
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        for body in [
+            r#"{"pythonBin":"/tmp/evil"}"#,
+            r#"{"llamaBin":"/tmp/evil"}"#,
+        ] {
+            let r = send(Method::PUT, "/api/settings", remote, Some("tok"), body)
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{body}");
+        }
+        // A remote, authenticated operator may still change non-binary settings…
+        let r = send(
+            Method::PUT,
+            "/api/settings",
+            remote,
+            Some("tok"),
+            r#"{"modelsDir":"/m"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        // sidecarArgs reach the llama-server command line: local-operator-only too.
+        let r = send(
+            Method::POST,
+            "/api/settings/profiles",
+            remote,
+            Some("tok"),
+            r#"{"sidecarArgs":"--host 0.0.0.0"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let r = send(
+            Method::PUT,
+            "/api/settings/profiles/any",
+            remote,
+            Some("tok"),
+            r#"{"sidecarArgs":"--log-file /tmp/x"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let r = send(
+            Method::POST,
+            "/api/settings/profiles",
+            "127.0.0.1:4000",
+            None,
+            r#"{"sidecarArgs":"--ctx-size 4096"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        // Clients always resend the protected fields with their current values; an
+        // unchanged (no-op) value must not block an otherwise-permitted remote save.
+        let r = send(
+            Method::PUT,
+            "/api/settings",
+            remote,
+            Some("tok"),
+            r#"{"modelsDir":"/m2","llamaBin":"","pythonBin":" "}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "no-op binary fields");
+        let r = send(
+            Method::POST,
+            "/api/settings/profiles",
+            remote,
+            Some("tok"),
+            r#"{"name":"r","sidecarArgs":""}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "empty sidecarArgs on create");
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let pid = v["id"].as_str().unwrap().to_string();
+        let r = send(
+            Method::PUT,
+            &format!("/api/settings/profiles/{pid}"),
+            remote,
+            Some("tok"),
+            r#"{"name":"renamed","sidecarArgs":""}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::OK,
+            "unchanged sidecarArgs on update"
+        );
+        // The local profile created above has real args: a remote no-op resend passes,
+        // a remote clear or change is still refused.
+        let r = send(Method::GET, "/api/settings", "127.0.0.1:4000", None, "")
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(r.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let local_id = v["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["sidecarArgs"] == "--ctx-size 4096")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for (body, want) in [
+            (r#"{"sidecarArgs":"--ctx-size 4096"}"#, StatusCode::OK),
+            (r#"{"sidecarArgs":""}"#, StatusCode::FORBIDDEN),
+            (r#"{"sidecarArgs":"--host 0.0.0.0"}"#, StatusCode::FORBIDDEN),
+        ] {
+            let r = send(
+                Method::PUT,
+                &format!("/api/settings/profiles/{local_id}"),
+                remote,
+                Some("tok"),
+                body,
+            )
+            .await
+            .unwrap();
+            assert_eq!(r.status(), want, "{body}");
+        }
+        // …and the local operator may change the binaries.
+        let r = send(
+            Method::PUT,
+            "/api/settings",
+            "127.0.0.1:4000",
+            None,
+            r#"{"pythonBin":"/usr/bin/python3"}"#,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use super::error::FeelError;
 use super::eval::compare;
-use super::regex::Regex;
+use super::regex::{Regex, RegexError, STEP_BUDGET};
 use super::temporal::{civil_from_days, Date, DateTime, DtDuration, Time, YmDuration};
 use super::value::{FeelVal, Range};
 
@@ -241,7 +241,7 @@ fn want_list(v: &FeelVal, ctx: &str) -> Result<Vec<FeelVal>, FeelError> {
 /// `sum(1,2,3)` as well as `sum([1,2,3])`).
 fn list_or_varargs(args: &[FeelVal]) -> Vec<FeelVal> {
     if args.len() == 1 {
-        if let FeelVal::List(items) = &args[0] {
+        if let Some(FeelVal::List(items)) = args.first() {
             return items.clone();
         }
     }
@@ -310,7 +310,10 @@ pub fn call(
             let s = want_str(&arg(&args, 0), "substring after")?;
             let m = want_str(&arg(&args, 1), "substring after")?;
             Ok(Str(match s.find(&m) {
-                Some(i) => s[i + m.len()..].to_string(),
+                Some(i) => s
+                    .get(i.saturating_add(m.len())..)
+                    .unwrap_or_default()
+                    .to_string(),
                 None => String::new(),
             }))
         }
@@ -332,9 +335,9 @@ pub fn call(
                 Str(f) => f,
                 _ => String::new(),
             };
-            let re = Regex::new(&pattern, &flags)
-                .ok_or_else(|| FeelError(format!("invalid regex '{pattern}'")))?;
-            Ok(Bool(re.is_match(&input)))
+            let re = compile_regex(ctx, &pattern, &flags)?;
+            let found = regex_run(ctx, &pattern, |steps| re.is_match(&input, steps))?;
+            Ok(Bool(found))
         }
         "replace" => {
             let input = want_str(&arg(&args, 0), "replace")?;
@@ -344,25 +347,34 @@ pub fn call(
                 Str(f) => f,
                 _ => String::new(),
             };
-            let re = Regex::new(&pattern, &flags)
-                .ok_or_else(|| FeelError(format!("invalid regex '{pattern}'")))?;
-            Ok(Str(re.replace_all(&input, &replacement)))
+            let re = compile_regex(ctx, &pattern, &flags)?;
+            Ok(Str(regex_run(ctx, &pattern, |steps| {
+                re.replace_all(&input, &replacement, steps)
+            })?))
         }
         "split" => {
             let input = want_str(&arg(&args, 0), "split")?;
             let pattern = want_str(&arg(&args, 1), "split")?;
-            let re = Regex::new(&pattern, "")
-                .ok_or_else(|| FeelError(format!("invalid regex '{pattern}'")))?;
-            Ok(List(re.split(&input).into_iter().map(Str).collect()))
+            let re = compile_regex(ctx, &pattern, "")?;
+            Ok(List(
+                regex_run(ctx, &pattern, |steps| re.split(&input, steps))?
+                    .into_iter()
+                    .map(Str)
+                    .collect(),
+            ))
         }
-        "string join" => string_join(&args),
+        "string join" => string_join(&args, ctx),
         "trim" => Ok(Str(want_str(&arg(&args, 0), "trim")?.trim().to_string())),
         "extract" => {
             let input = want_str(&arg(&args, 0), "extract")?;
             let pattern = want_str(&arg(&args, 1), "extract")?;
-            let re = Regex::new(&pattern, "")
-                .ok_or_else(|| FeelError(format!("invalid regex '{pattern}'")))?;
-            Ok(List(re.find_all(&input).into_iter().map(Str).collect()))
+            let re = compile_regex(ctx, &pattern, "")?;
+            Ok(List(
+                regex_run(ctx, &pattern, |steps| re.find_all(&input, steps))?
+                    .into_iter()
+                    .map(Str)
+                    .collect(),
+            ))
         }
         "uuid" => Ok(Str(uuid_v4()?)),
         "to base64" => Ok(Str(base64_encode(
@@ -377,7 +389,14 @@ pub fn call(
         "list contains" => {
             let list = want_list(&arg(&args, 0), "list contains")?;
             let e = arg(&args, 1);
-            Ok(Bool(list.iter().any(|x| super::eval::feel_eq(x, &e))))
+            let mut found = false;
+            for x in &list {
+                if super::eval::feel_eq(x, &e, &mut ctx.budget)? {
+                    found = true;
+                    break;
+                }
+            }
+            Ok(Bool(found))
         }
         "count" => Ok(Int(want_list(&arg(&args, 0), "count")?.len() as i64)),
         "min" => reduce_num(&list_or_varargs(&args), "min", |a, b| a.min(b)),
@@ -414,7 +433,7 @@ pub fn call(
         }
         "median" => median(&list_or_varargs(&args)),
         "stddev" => stddev(&list_or_varargs(&args)),
-        "mode" => mode(&list_or_varargs(&args)),
+        "mode" => mode(&list_or_varargs(&args), ctx),
         "all" | "and" => bool_reduce(&list_or_varargs(&args), true),
         "any" | "or" => bool_reduce(&list_or_varargs(&args), false),
         "sublist" => sublist(&args),
@@ -434,15 +453,19 @@ pub fn call(
             let mut list = want_list(&arg(&args, 0), "insert before")?;
             let pos = want_num(&arg(&args, 1), "insert before")? as i64;
             let item = arg(&args, 2);
-            let idx = (pos - 1).clamp(0, list.len() as i64) as usize;
+            let idx = usize::try_from(pos.saturating_sub(1).max(0))
+                .unwrap_or(usize::MAX)
+                .min(list.len());
             list.insert(idx, item);
             Ok(List(list))
         }
         "remove" => {
             let mut list = want_list(&arg(&args, 0), "remove")?;
-            let pos = want_num(&arg(&args, 1), "remove")? as i64 - 1;
-            if pos >= 0 && (pos as usize) < list.len() {
-                list.remove(pos as usize);
+            let pos = (want_num(&arg(&args, 1), "remove")? as i64).saturating_sub(1);
+            if let Ok(pos) = usize::try_from(pos) {
+                if pos < list.len() {
+                    list.remove(pos);
+                }
             }
             Ok(List(list))
         }
@@ -454,19 +477,21 @@ pub fn call(
         "index of" => {
             let list = want_list(&arg(&args, 0), "index of")?;
             let m = arg(&args, 1);
-            let out: Vec<FeelVal> = list
-                .iter()
-                .enumerate()
-                .filter(|(_, x)| super::eval::feel_eq(x, &m))
-                .map(|(i, _)| Int(i as i64 + 1))
-                .collect();
+            let mut out: Vec<FeelVal> = Vec::new();
+            for (i, x) in list.iter().enumerate() {
+                if super::eval::feel_eq(x, &m, &mut ctx.budget)? {
+                    out.push(Int((i as i64).saturating_add(1)));
+                }
+            }
             Ok(List(out))
         }
         "union" => {
             let mut out: Vec<FeelVal> = Vec::new();
             for a in &args {
                 for x in want_list(a, "union")? {
-                    if !out.iter().any(|y| super::eval::feel_eq(&x, y)) {
+                    // The membership scan is quadratic: charge it (#2301).
+                    ctx.budget.work(out.len())?;
+                    if !contains_eq(&out, &x, ctx)? {
                         out.push(x);
                     }
                 }
@@ -477,7 +502,8 @@ pub fn call(
             let list = want_list(&arg(&args, 0), "distinct values")?;
             let mut out: Vec<FeelVal> = Vec::new();
             for x in list {
-                if !out.iter().any(|y| super::eval::feel_eq(&x, y)) {
+                ctx.budget.work(out.len())?;
+                if !contains_eq(&out, &x, ctx)? {
                     out.push(x);
                 }
             }
@@ -487,8 +513,14 @@ pub fn call(
             let list = want_list(&arg(&args, 0), "duplicate values")?;
             let mut out: Vec<FeelVal> = Vec::new();
             for x in &list {
-                let n = list.iter().filter(|y| super::eval::feel_eq(x, y)).count();
-                if n > 1 && !out.iter().any(|y| super::eval::feel_eq(x, y)) {
+                ctx.budget.work(list.len().saturating_add(out.len()))?;
+                let mut n = 0usize;
+                for y in &list {
+                    if super::eval::feel_eq(x, y, &mut ctx.budget)? {
+                        n = n.saturating_add(1);
+                    }
+                }
+                if n > 1 && !contains_eq(&out, x, ctx)? {
                     out.push(x.clone());
                 }
             }
@@ -536,8 +568,15 @@ pub fn call(
             }
         }
         "abs" => match arg(&args, 0) {
-            YmDur(d) => Ok(YmDur(YmDuration::new(d.months.abs()))),
-            DtDur(d) => Ok(DtDur(DtDuration::from_nanos(d.nanos.abs()))),
+            // The most negative duration has no positive twin: `null`.
+            YmDur(d) => Ok(d
+                .months
+                .checked_abs()
+                .map_or(Null, |m| YmDur(YmDuration::new(m)))),
+            DtDur(d) => Ok(d
+                .nanos
+                .checked_abs()
+                .map_or(Null, |n| DtDur(DtDuration::from_nanos(n)))),
             v => Ok(FeelVal::num(want_num(&v, "abs")?.abs())),
         },
         "modulo" => {
@@ -589,13 +628,11 @@ pub fn call(
         "now" => Ok(DateTime(now_datetime("now")?)),
         "today" => Ok(Date(now_datetime("today")?.date)),
         "day of week" => Ok(with_date(&arg(&args, 0), |d| {
-            Str(WEEKDAYS[(d.weekday() - 1) as usize].to_string())
+            name_at(&WEEKDAYS, d.weekday())
         })),
         "day of year" => Ok(with_date(&arg(&args, 0), |d| Int(d.day_of_year() as i64))),
         "week of year" => Ok(with_date(&arg(&args, 0), |d| Int(d.week_of_year() as i64))),
-        "month of year" => Ok(with_date(&arg(&args, 0), |d| {
-            Str(MONTHS[(d.month - 1) as usize].to_string())
-        })),
+        "month of year" => Ok(with_date(&arg(&args, 0), |d| name_at(&MONTHS, d.month))),
         "last day of month" => Ok(with_date(&arg(&args, 0), |d| {
             let last = days_in(d.year, d.month);
             match super::temporal::Date::new(d.year, d.month, last) {
@@ -679,8 +716,11 @@ fn reduce_num(
     if items.is_empty() {
         return Ok(FeelVal::Null);
     }
-    let mut acc = want_num(&items[0], ctx)?;
-    for it in &items[1..] {
+    let Some((first, rest)) = items.split_first() else {
+        return Ok(FeelVal::Null);
+    };
+    let mut acc = want_num(first, ctx)?;
+    for it in rest {
         acc = f(acc, want_num(it, ctx)?);
     }
     Ok(FeelVal::num(acc))
@@ -719,11 +759,14 @@ fn median(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
         .map(|v| want_num(v, "median"))
         .collect::<Result<_, _>>()?;
     nums.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let n = nums.len();
-    Ok(if n % 2 == 1 {
-        FeelVal::num(nums[n / 2])
-    } else {
-        FeelVal::num((nums[n / 2 - 1] + nums[n / 2]) / 2.0)
+    let mid = nums.len() / 2;
+    Ok(match (nums.len() % 2 == 1, mid.checked_sub(1)) {
+        (true, _) => nums.get(mid).copied().map_or(FeelVal::Null, FeelVal::num),
+        (false, Some(lo)) => match (nums.get(lo), nums.get(mid)) {
+            (Some(a), Some(b)) => FeelVal::num((a + b) / 2.0),
+            _ => FeelVal::Null,
+        },
+        (false, None) => FeelVal::Null,
     })
 }
 
@@ -741,7 +784,7 @@ fn stddev(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
     Ok(FeelVal::num(var.sqrt()))
 }
 
-fn mode(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
+fn mode(items: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     if items.is_empty() {
         return Ok(FeelVal::List(Vec::new()));
     }
@@ -751,8 +794,10 @@ fn mode(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
         .collect::<Result<_, _>>()?;
     let mut counts: Vec<(f64, usize)> = Vec::new();
     for &x in &nums {
+        // The count scan is quadratic: charge it (#2301).
+        ctx.budget.work(counts.len())?;
         if let Some(entry) = counts.iter_mut().find(|(v, _)| *v == x) {
-            entry.1 += 1;
+            entry.1 = entry.1.saturating_add(1);
         } else {
             counts.push((x, 1));
         }
@@ -770,11 +815,11 @@ fn mode(items: &[FeelVal]) -> Result<FeelVal, FeelError> {
 fn sublist(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
     let list = want_list(&arg(args, 0), "sublist")?;
     let start = want_num(&arg(args, 1), "sublist")? as i64;
-    let len = list.len() as i64;
+    let len = i64::try_from(list.len()).unwrap_or(i64::MAX);
     let from = if start > 0 {
-        start - 1
+        start.saturating_sub(1)
     } else if start < 0 {
-        len + start
+        len.saturating_add(start)
     } else {
         return Ok(FeelVal::List(Vec::new()));
     };
@@ -783,10 +828,16 @@ fn sublist(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
     }
     let count = match args.get(2) {
         Some(v) => want_num(v, "sublist")? as i64,
-        None => len - from,
+        None => len.saturating_sub(from),
     };
-    let to = (from + count).min(len).max(from);
-    Ok(FeelVal::List(list[from as usize..to as usize].to_vec()))
+    let to = from.saturating_add(count).min(len).max(from);
+    let (from, to) = (
+        usize::try_from(from).unwrap_or(0),
+        usize::try_from(to).unwrap_or(0),
+    );
+    Ok(FeelVal::List(
+        list.get(from..to).unwrap_or_default().to_vec(),
+    ))
 }
 
 fn flatten(v: &FeelVal, out: &mut Vec<FeelVal>) {
@@ -800,7 +851,7 @@ fn flatten(v: &FeelVal, out: &mut Vec<FeelVal>) {
     }
 }
 
-fn string_join(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
+fn string_join(args: &[FeelVal], ctx: &mut super::eval::Ctx) -> Result<FeelVal, FeelError> {
     let list = want_list(&arg(args, 0), "string join")?;
     let sep = match args.get(1) {
         Some(FeelVal::Str(s)) => s.clone(),
@@ -819,6 +870,13 @@ fn string_join(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
             }
         }
     }
+    // Preflight the joined size against the allocation budget before `join`
+    // allocates it: a long separator amplifies by the part count (#2301).
+    let seps = parts.len().saturating_sub(1).saturating_mul(sep.len());
+    let total = parts
+        .iter()
+        .fold(seps, |acc, p| acc.saturating_add(p.len()));
+    ctx.budget.charge(total)?;
     Ok(FeelVal::Str(parts.join(&sep)))
 }
 
@@ -879,14 +937,36 @@ fn context_put(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
     // context put(ctx, key, value) or context put(ctx, [keys], value) nested.
     match (arg(args, 1), args.get(2)) {
         (FeelVal::Str(k), Some(v)) => {
+            check_put_depth(1, v)?;
             map.insert(k, v.clone());
         }
         (FeelVal::List(keys), Some(v)) => {
+            // The key path drives `put_nested`'s recursion and the nesting of
+            // the result: bound it like any other evaluation depth (#2301).
+            if keys.len() > super::eval::MAX_EVAL_DEPTH {
+                return Err(FeelError(format!(
+                    "context put: key path longer than {} entries",
+                    super::eval::MAX_EVAL_DEPTH
+                )));
+            }
+            check_put_depth(keys.len(), v)?;
             put_nested(&mut map, &keys, v.clone());
         }
         _ => {}
     }
     Ok(FeelVal::Context(map))
+}
+
+/// Rejects a `context put` whose result would nest deeper than
+/// [`super::eval::MAX_VALUE_DEPTH`]: the key path plus the inserted value's
+/// own depth, so chaining puts of deep paths cannot compose an unbounded
+/// tree (#2301).
+fn check_put_depth(path_len: usize, v: &FeelVal) -> Result<(), FeelError> {
+    let limit = super::eval::MAX_VALUE_DEPTH.saturating_sub(path_len);
+    match super::eval::value_depth_within(v, limit) {
+        Some(_) => Ok(()),
+        None => Err(super::eval::value_too_deep()),
+    }
 }
 
 fn put_nested(map: &mut BTreeMap<String, FeelVal>, keys: &[FeelVal], value: FeelVal) {
@@ -900,7 +980,7 @@ fn put_nested(map: &mut BTreeMap<String, FeelVal>, keys: &[FeelVal], value: Feel
             .entry(k.clone())
             .or_insert_with(|| FeelVal::Context(BTreeMap::new()));
         if let FeelVal::Context(inner) = entry {
-            put_nested(inner, &keys[1..], value);
+            put_nested(inner, keys.get(1..).unwrap_or_default(), value);
         }
     }
 }
@@ -1001,11 +1081,11 @@ fn context_from(v: &FeelVal) -> Result<FeelVal, FeelError> {
 fn substring(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
     let s: Vec<char> = want_str(&arg(args, 0), "substring")?.chars().collect();
     let start = want_num(&arg(args, 1), "substring")? as i64;
-    let len = s.len() as i64;
+    let len = i64::try_from(s.len()).unwrap_or(i64::MAX);
     let from = if start > 0 {
-        start - 1
+        start.saturating_sub(1)
     } else if start < 0 {
-        len + start
+        len.saturating_add(start)
     } else {
         0
     };
@@ -1014,10 +1094,16 @@ fn substring(args: &[FeelVal]) -> Result<FeelVal, FeelError> {
     }
     let count = match args.get(2) {
         Some(v) if !matches!(v, FeelVal::Null) => want_num(v, "substring")? as i64,
-        _ => len - from,
+        _ => len.saturating_sub(from),
     };
-    let to = (from + count.max(0)).min(len);
-    Ok(FeelVal::Str(s[from as usize..to as usize].iter().collect()))
+    let to = from.saturating_add(count.max(0)).min(len);
+    let (from, to) = (
+        usize::try_from(from).unwrap_or(0),
+        usize::try_from(to).unwrap_or(0),
+    );
+    Ok(FeelVal::Str(
+        s.get(from..to).unwrap_or_default().iter().collect(),
+    ))
 }
 
 // --- temporal builtins ------------------------------------------------------
@@ -1106,12 +1192,14 @@ fn years_months_between(a: &FeelVal, b: &FeelVal) -> Result<FeelVal, FeelError> 
         (Some(x), Some(y)) => (x, y),
         _ => return Ok(FeelVal::Null),
     };
-    let mut months =
-        (to.year as i64 - from.year as i64) * 12 + (to.month as i64 - from.month as i64);
+    let mut months = (to.year as i64)
+        .saturating_sub(from.year as i64)
+        .saturating_mul(12)
+        .saturating_add((to.month as i64).saturating_sub(from.month as i64));
     if to.day < from.day && months > 0 {
-        months -= 1;
+        months = months.saturating_sub(1);
     } else if to.day > from.day && months < 0 {
-        months += 1;
+        months = months.saturating_add(1);
     }
     Ok(FeelVal::YmDur(YmDuration::new(months)))
 }
@@ -1197,7 +1285,7 @@ fn json_string(s: &str) -> String {
 fn from_json(s: &str) -> Option<FeelVal> {
     let chars: Vec<char> = s.chars().collect();
     let mut pos = 0;
-    let v = json_value(&chars, &mut pos)?;
+    let v = json_value(&chars, &mut pos, super::parser::MAX_NESTING_DEPTH)?;
     json_ws(&chars, &mut pos);
     if pos == chars.len() {
         Some(v)
@@ -1206,17 +1294,24 @@ fn from_json(s: &str) -> Option<FeelVal> {
     }
 }
 
+fn bump(pos: &mut usize) {
+    *pos = pos.saturating_add(1);
+}
+
 fn json_ws(c: &[char], pos: &mut usize) {
-    while *pos < c.len() && c[*pos].is_whitespace() {
-        *pos += 1;
+    while c.get(*pos).is_some_and(|ch| ch.is_whitespace()) {
+        bump(pos);
     }
 }
 
-fn json_value(c: &[char], pos: &mut usize) -> Option<FeelVal> {
+fn json_value(c: &[char], pos: &mut usize, depth: usize) -> Option<FeelVal> {
     json_ws(c, pos);
+    // Nesting is bounded so a deeply nested document is a parse failure
+    // (`null`), never a stack overflow (#2301).
+    let depth = depth.checked_sub(1)?;
     match c.get(*pos)? {
-        '{' => json_object(c, pos),
-        '[' => json_array(c, pos),
+        '{' => json_object(c, pos, depth),
+        '[' => json_array(c, pos, depth),
         '"' => Some(FeelVal::Str(json_str(c, pos)?)),
         't' => json_lit(c, pos, "true", FeelVal::Bool(true)),
         'f' => json_lit(c, pos, "false", FeelVal::Bool(false)),
@@ -1230,31 +1325,33 @@ fn json_lit(c: &[char], pos: &mut usize, lit: &str, v: FeelVal) -> Option<FeelVa
         if c.get(*pos) != Some(&ch) {
             return None;
         }
-        *pos += 1;
+        bump(pos);
     }
     Some(v)
 }
 
 fn json_number(c: &[char], pos: &mut usize) -> Option<FeelVal> {
     let start = *pos;
-    while *pos < c.len() && matches!(c[*pos], '0'..='9' | '-' | '+' | '.' | 'e' | 'E') {
-        *pos += 1;
+    while c
+        .get(*pos)
+        .is_some_and(|ch| matches!(ch, '0'..='9' | '-' | '+' | '.' | 'e' | 'E'))
+    {
+        bump(pos);
     }
-    let text: String = c[start..*pos].iter().collect();
+    let text: String = c.get(start..*pos)?.iter().collect();
     text.parse::<f64>().ok().map(FeelVal::num)
 }
 
 fn json_str(c: &[char], pos: &mut usize) -> Option<String> {
-    *pos += 1; // opening quote
+    bump(pos); // opening quote
     let mut s = String::new();
-    while *pos < c.len() {
-        let ch = c[*pos];
-        *pos += 1;
+    while let Some(&ch) = c.get(*pos) {
+        bump(pos);
         match ch {
             '"' => return Some(s),
             '\\' => {
                 let e = c.get(*pos)?;
-                *pos += 1;
+                bump(pos);
                 match e {
                     '"' => s.push('"'),
                     '\\' => s.push('\\'),
@@ -1263,8 +1360,8 @@ fn json_str(c: &[char], pos: &mut usize) -> Option<String> {
                     'r' => s.push('\r'),
                     't' => s.push('\t'),
                     'u' => {
-                        let hex: String = c.get(*pos..*pos + 4)?.iter().collect();
-                        *pos += 4;
+                        let hex: String = c.get(*pos..pos.saturating_add(4))?.iter().collect();
+                        *pos = pos.saturating_add(4);
                         let code = u32::from_str_radix(&hex, 16).ok()?;
                         s.push(char::from_u32(code)?);
                     }
@@ -1277,23 +1374,23 @@ fn json_str(c: &[char], pos: &mut usize) -> Option<String> {
     None
 }
 
-fn json_array(c: &[char], pos: &mut usize) -> Option<FeelVal> {
-    *pos += 1; // [
+fn json_array(c: &[char], pos: &mut usize, depth: usize) -> Option<FeelVal> {
+    bump(pos); // [
     let mut items = Vec::new();
     json_ws(c, pos);
     if c.get(*pos) == Some(&']') {
-        *pos += 1;
+        bump(pos);
         return Some(FeelVal::List(items));
     }
     loop {
-        items.push(json_value(c, pos)?);
+        items.push(json_value(c, pos, depth)?);
         json_ws(c, pos);
         match c.get(*pos) {
             Some(',') => {
-                *pos += 1;
+                bump(pos);
             }
             Some(']') => {
-                *pos += 1;
+                bump(pos);
                 return Some(FeelVal::List(items));
             }
             _ => return None,
@@ -1301,12 +1398,12 @@ fn json_array(c: &[char], pos: &mut usize) -> Option<FeelVal> {
     }
 }
 
-fn json_object(c: &[char], pos: &mut usize) -> Option<FeelVal> {
-    *pos += 1; // {
+fn json_object(c: &[char], pos: &mut usize, depth: usize) -> Option<FeelVal> {
+    bump(pos); // {
     let mut map = BTreeMap::new();
     json_ws(c, pos);
     if c.get(*pos) == Some(&'}') {
-        *pos += 1;
+        bump(pos);
         return Some(FeelVal::Context(map));
     }
     loop {
@@ -1319,16 +1416,16 @@ fn json_object(c: &[char], pos: &mut usize) -> Option<FeelVal> {
         if c.get(*pos) != Some(&':') {
             return None;
         }
-        *pos += 1;
-        let value = json_value(c, pos)?;
+        bump(pos);
+        let value = json_value(c, pos, depth)?;
         map.insert(key, value);
         json_ws(c, pos);
         match c.get(*pos) {
             Some(',') => {
-                *pos += 1;
+                bump(pos);
             }
             Some('}') => {
-                *pos += 1;
+                bump(pos);
                 return Some(FeelVal::Context(map));
             }
             _ => return None,
@@ -1391,24 +1488,18 @@ const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz012
 
 /// Standard Base64 encoding (with `=` padding), matching `java.util.Base64`.
 fn base64_encode(input: &[u8]) -> String {
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let sextet = |n: u32, shift: u32| -> char {
+        B64.get((n >> shift) as usize & 63)
+            .map_or('=', |b| char::from(*b))
+    };
+    let mut out = String::with_capacity(input.len().div_ceil(3).saturating_mul(4));
     for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(B64[(n >> 18) as usize & 63] as char);
-        out.push(B64[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            B64[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            B64[n as usize & 63] as char
-        } else {
-            '='
-        });
+        let byte = |i: usize| u32::from(chunk.get(i).copied().unwrap_or(0));
+        let n = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        out.push(sextet(n, 18));
+        out.push(sextet(n, 12));
+        out.push(if chunk.len() > 1 { sextet(n, 6) } else { '=' });
+        out.push(if chunk.len() > 2 { sextet(n, 0) } else { '=' });
     }
     out
 }
@@ -1417,9 +1508,9 @@ fn base64_encode(input: &[u8]) -> String {
 fn base64_decode(input: &str) -> Option<Vec<u8>> {
     let val = |c: u8| -> Option<u32> {
         match c {
-            b'A'..=b'Z' => Some((c - b'A') as u32),
-            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'A'..=b'Z' => Some(u32::from(c.wrapping_sub(b'A'))),
+            b'a'..=b'z' => Some(u32::from(c.wrapping_sub(b'a')).wrapping_add(26)),
+            b'0'..=b'9' => Some(u32::from(c.wrapping_sub(b'0')).wrapping_add(52)),
             b'+' => Some(62),
             b'/' => Some(63),
             _ => None,
@@ -1430,15 +1521,16 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
         .strip_suffix(b"==")
         .or_else(|| cleaned.strip_suffix(b"="))
         .unwrap_or(&cleaned);
-    let mut out = Vec::with_capacity(stripped.len() / 4 * 3);
+    let mut out = Vec::with_capacity((stripped.len() / 4).saturating_mul(3));
     let mut acc = 0u32;
     let mut bits = 0u32;
     for &c in stripped {
         let v = val(c)?;
-        acc = (acc << 6) | v;
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
+        // Only the low `bits` bits of `acc` are live; older bits shift out.
+        acc = acc.wrapping_shl(6) | v;
+        bits = bits.wrapping_add(6);
+        if let Some(rest) = bits.checked_sub(8) {
+            bits = rest;
             out.push((acc >> bits) as u8);
         }
     }
@@ -1646,6 +1738,89 @@ fn interval_bool(name: &str, a: &FeelVal, b: &FeelVal) -> Option<bool> {
         _ => None,
     }
 }
+
+/// The name for a 1-based ordinal (`weekday`, `month`) from its table, or
+/// `null` when out of range.
+fn name_at(names: &[&str], ordinal: impl TryInto<usize>) -> FeelVal {
+    ordinal
+        .try_into()
+        .ok()
+        .and_then(|o: usize| o.checked_sub(1))
+        .and_then(|i| names.get(i))
+        .map_or(FeelVal::Null, |n| FeelVal::Str((*n).to_string()))
+}
+
+/// Whether `list` holds an item FEEL-equal to `x`, charging every
+/// comparison to the evaluation budget (#2301).
+fn contains_eq(
+    list: &[FeelVal],
+    x: &FeelVal,
+    ctx: &mut super::eval::Ctx,
+) -> Result<bool, FeelError> {
+    for y in list {
+        if super::eval::feel_eq(x, y, &mut ctx.budget)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Runs one regex operation under a step allowance that is the smaller of
+/// the per-call regex budget and what is left of the evaluation's step
+/// budget, then charges the steps it spent to the evaluation (#2301). So
+/// repeated regex calls (one per `for` iteration, say) share one bound
+/// instead of each getting a fresh per-call budget.
+fn regex_run<T>(
+    ctx: &mut super::eval::Ctx,
+    pattern: &str,
+    op: impl FnOnce(&mut u64) -> Result<T, RegexError>,
+) -> Result<T, FeelError> {
+    let allowance = STEP_BUDGET.min(ctx.budget.remaining_steps());
+    let mut steps = allowance;
+    let out = op(&mut steps);
+    let spent = allowance.saturating_sub(steps);
+    // A run that hit the evaluation-limited allowance charges one more step
+    // so the evaluation budget fires (and is marked exhausted) too.
+    let charge = if out.is_err() && steps == 0 {
+        spent.saturating_add(1)
+    } else {
+        spent
+    };
+    ctx.budget
+        .work(usize::try_from(charge).unwrap_or(usize::MAX))?;
+    out.map_err(|e| regex_error(pattern, e))
+}
+
+/// Compiles a FEEL regex, charging its parse (pattern characters) and its
+/// compiled program size to the shared step budget (#2301), so repeated
+/// compilation in a loop cannot run unbudgeted.
+fn compile_regex(
+    ctx: &mut super::eval::Ctx,
+    pattern: &str,
+    flags: &str,
+) -> Result<Regex, FeelError> {
+    ctx.budget.work(pattern.chars().count())?;
+    // A failed compile may have built up to `MAX_PROGRAM` instructions before
+    // rejecting; charge that bound so a failure swallowed by a caller (e.g. an
+    // empty-list filter probe) cannot repeat unbudgeted (#2301 review).
+    let re = match Regex::new(pattern, flags) {
+        Ok(re) => re,
+        Err(e) => {
+            ctx.budget.work(super::regex::MAX_PROGRAM)?;
+            return Err(regex_error(pattern, e));
+        }
+    };
+    ctx.budget.work(re.program_len())?;
+    Ok(re)
+}
+
+/// A regex compile or bounded-match failure as a FEEL error (#2301).
+fn regex_error(pattern: &str, e: RegexError) -> FeelError {
+    FeelError(format!("invalid regex '{pattern}': {}", e.0))
+}
+
+#[cfg(test)]
+mod totality_tests;
 
 #[cfg(test)]
 mod cycle_tests {

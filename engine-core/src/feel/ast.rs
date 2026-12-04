@@ -27,7 +27,7 @@ pub enum Node {
     Between(Box<Node>, Box<Node>, Box<Node>),
     In(Box<Node>, Box<Node>),
     InstanceOf(Box<Node>, String),
-    FuncDef(Vec<String>, Box<Node>),
+    FuncDef(Vec<String>, std::rc::Rc<Node>),
     Call(Box<Node>, CallArgs),
     Range(RangeNode),
 }
