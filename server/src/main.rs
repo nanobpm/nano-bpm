@@ -21585,7 +21585,16 @@ impl ServerImpl {
         // unreadable archive, is a retryable 503 rather than a batch that
         // reports completed while history remains. Each node runs its own
         // projection barrier first.
-        if delete_history && let Err(e) = self.cluster_definition_history_keys(resource_key).await {
+        // Only a process definition has history to delete: `deleteHistory`
+        // is ignored for forms and generic resources (spec/deployments.yaml),
+        // so their deletion must not depend on history listing at all. The
+        // owner re-classifies authoritatively and re-runs this preflight
+        // (`delete_resource_local`), so a lagging gateway that does not know
+        // the definition yet cannot skip it.
+        if delete_history
+            && self.is_process_definition_key(resource_key).await
+            && let Err(e) = self.cluster_definition_history_keys(resource_key).await
+        {
             return Ok(fail(e));
         }
         let kind = match self
@@ -21719,6 +21728,38 @@ impl ServerImpl {
         };
         Ok(Self::deployed_kind_is_drd(&handle, resource_key).await
             || self.store_names_drd(resource_key))
+    }
+
+    /// Whether `resource_key` names a deployed process definition, from
+    /// partition 0's deployed definitions or the read model (#2281). Only a
+    /// process definition has history for `deleteHistory` to enumerate.
+    async fn is_process_definition_key(&self, resource_key: u64) -> bool {
+        let handle = self
+            .engine_handle_for(0)
+            .unwrap_or_else(|| self.engine.all()[0].clone());
+        Self::deployed_kind_is(
+            &handle,
+            resource_key,
+            nanobpmn_engine_core::DeletedResourceKind::Process,
+        )
+        .await
+            || self.store.process_definition_by_key(resource_key).is_some()
+    }
+
+    async fn deployed_kind_is(
+        handle: &DeepthiHandle,
+        resource_key: u64,
+        want: nanobpmn_engine_core::DeletedResourceKind,
+    ) -> bool {
+        let kind = handle
+            .with(move |journal: &mut Journal| {
+                journal
+                    .engine()
+                    .state()
+                    .deployed_resource_kind(resource_key)
+            })
+            .await;
+        kind == Some(want)
     }
 
     async fn deployed_kind_is_drd(handle: &DeepthiHandle, resource_key: u64) -> bool {
@@ -22074,6 +22115,15 @@ impl ServerImpl {
             owner
                 .resource_deletion_cluster_ready(delete_history)
                 .await?;
+            // Re-run on the owner (#2281 review): an older gateway forwards
+            // `DeleteResource` straight here, skipping the gateway's
+            // cluster-wide history preflight and its listing-capability check,
+            // so the owner must not delete a process definition whose history
+            // it cannot then enumerate on every node. Classified after the
+            // authoritative partition-0 barrier above.
+            if delete_history && owner.is_process_definition_key(resource_key).await {
+                owner.cluster_definition_history_keys(resource_key).await?;
+            }
             // Sticky (#1954), latched BEFORE the command is proposed or
             // applied: once committed, `ResourceDeleted` replicates through
             // Raft and the tombstone rides every deployment seed, so no peer
@@ -68038,6 +68088,113 @@ mod subscription_placement_tests {
         serve_cluster_node(n0.clone(), l0);
         serve_cluster_node(n1.clone(), l1);
         (n0, n1)
+    }
+
+    const STRAIGHT_THROUGH_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" id="d" targetNamespace="t">
+  <bpmn:process id="straight-through" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="e" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="dg">
+    <bpmndi:BPMNPlane id="pl" bpmnElement="straight-through">
+      <bpmndi:BPMNShape id="s_di" bpmnElement="s"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="e_di" bpmnElement="e"><dc:Bounds x="200" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f_di" bpmnElement="f"><di:waypoint x="136" y="118" /><di:waypoint x="200" y="118" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#;
+
+    /// #2281: the `deleteHistory` collection is cluster-wide. Ended instances
+    /// are spread over a two-node cluster; collecting through EITHER node
+    /// returns every one of them, including those whose history lives only
+    /// on the peer. The deletion classification only treats a process
+    /// definition as having history.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_history_collection_spans_a_two_node_cluster() {
+        let (n0, n1) = two_node_cluster().await;
+        n0.deploy_centralized(
+            vec![("straight.bpmn".into(), STRAIGHT_THROUGH_BPMN.into())],
+            "<default>".into(),
+        )
+        .await
+        .expect("deploy");
+        let create_body =
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
+                models::ProcessInstanceCreationInstructionById::new("straight-through".to_string()),
+            );
+        let mut def_key = 0u64;
+        let mut instances = std::collections::BTreeSet::new();
+        for _ in 0..8 {
+            let created = match n0.create_process_instance_impl(&create_body).await {
+                Ok(apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(r)) => r,
+                other => panic!("expected 200 create, got {other:?}"),
+            };
+            def_key = created.process_definition_key.0.parse().expect("def key");
+            instances.insert(created.process_instance_key.0.parse::<u64>().expect("key"));
+        }
+        let ended_on = |node: &ServerImpl| -> std::collections::BTreeSet<u64> {
+            node.store
+                .process_instances()
+                .into_iter()
+                .filter(|i| {
+                    i.state == ProcessInstanceState::Completed && instances.contains(&i.key)
+                })
+                .map(|i| i.key)
+                .collect()
+        };
+        let mut settled = false;
+        for _ in 0..1000 {
+            if ended_on(&n0).len() + ended_on(&n1).len() == instances.len() {
+                settled = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(settled, "every instance completes");
+        assert!(
+            !ended_on(&n1).is_empty() && !ended_on(&n0).is_empty(),
+            "precondition: ended history lives on both nodes"
+        );
+        assert!(n0.is_process_definition_key(def_key).await);
+        assert!(
+            !n0.is_process_definition_key(def_key.wrapping_add(1_000_000))
+                .await
+        );
+        for gateway in [&n0, &n1] {
+            let collected = gateway
+                .cluster_definition_history_keys(def_key)
+                .await
+                .expect("cluster-wide collection");
+            assert_eq!(collected, instances, "the peer's history is included");
+        }
+    }
+
+    /// #2281: a peer that cannot answer the history listing fails the
+    /// collection closed (503) instead of returning a partial set.
+    #[tokio::test]
+    async fn delete_history_collection_fails_closed_on_an_unreachable_peer() {
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 2,
+            replication_factor: 1,
+        };
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        let server = build_server_in_memory(journals, topology);
+        let err = server
+            .cluster_definition_history_keys(7)
+            .await
+            .expect_err("an unreachable peer must fail the collection");
+        assert_eq!(err.0, 503, "{err:?}");
     }
 
     /// #2168: `POST /v2/signals/broadcast` reaches EVERY partition of a
