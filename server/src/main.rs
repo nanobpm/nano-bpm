@@ -36498,6 +36498,11 @@ fn gateway_usage() -> String {
 #[tokio::main]
 async fn main() {
     handle_cli_flags();
+    // Post-quantum TLS policy (#2451): an invalid NANOBPMN_TLS_PQ refuses to start.
+    if let Err(e) = nano_tls::init_from_env() {
+        eprintln!("nanobpm: {e}");
+        std::process::exit(2);
+    }
     // Structured logging. Route through a non-blocking (lossy) writer so a burst
     // of log lines can never stall the emitting task on synchronous stdout/journald
     // I/O — critical on the Raft replication hot path, where openraft can emit

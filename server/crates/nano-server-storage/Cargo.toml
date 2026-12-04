@@ -6,6 +6,7 @@ publish = false
 description = "Storage layer of the nanobpm gateway server (ADR 0064 Phase 1): metrics, memory/allocator, SQLite space accounting, variable stores, cold spill, segmented journal log, read-model facade, remote export sink."
 
 [dependencies]
+nano-tls = { path = "../nano-tls", features = ["reqwest"] }
 # `secret_eq`: the single shared-secret comparison (issue #2302), used by the
 # exporter `/ingest` check.
 nano-server-net = { path = "../nano-server-net" }
@@ -33,7 +34,7 @@ sha2 = "0.10"
 # matches the gateway bin's reqwest build (feature unification makes the union
 # in the full workspace build; declared here so this crate is correct when
 # built standalone — `Client::new()` panics with no TLS backend compiled in).
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"] }
 
 # jemalloc as the global allocator (see `memory.rs`): returns freed memory to
 # the OS on a decay schedule and exposes the portable `mallctl` purge knob.

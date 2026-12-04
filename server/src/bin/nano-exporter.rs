@@ -118,6 +118,8 @@ impl Config {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // Post-quantum TLS policy (#2451): an invalid NANOBPMN_TLS_PQ refuses to start.
+    nano_tls::init_from_env()?;
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -261,7 +263,7 @@ impl ElasticsearchTarget {
         Self {
             url: url.trim_end_matches('/').to_string(),
             index,
-            client: reqwest::Client::new(),
+            client: nano_tls::reqwest_client(),
         }
     }
 }

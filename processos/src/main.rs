@@ -340,6 +340,11 @@ fn usage() -> String {
 
 #[tokio::main]
 async fn main() {
+    // Post-quantum TLS policy (#2451): an invalid NANOBPMN_TLS_PQ refuses to start.
+    if let Err(e) = nano_tls::init_from_env() {
+        eprintln!("processos: {e}");
+        std::process::exit(2);
+    }
     // CLI subcommands run a one-shot task and exit before the server boots. This keeps
     // the default (no-args) behaviour — start the optimization-plane server — intact.
     let args: Vec<String> = std::env::args().collect();
@@ -2996,7 +3001,7 @@ async fn sidecar_phase(status: &llama::LlamaStatus) -> (String, Option<String>) 
     }
     if let Some(port) = status.port {
         let url = format!("http://127.0.0.1:{port}/health");
-        if let Ok(client) = reqwest::Client::builder()
+        if let Ok(client) = nano_tls::reqwest_client_builder()
             .timeout(std::time::Duration::from_secs(2))
             .build()
         {
@@ -3030,7 +3035,7 @@ async fn sidecar_phase(status: &llama::LlamaStatus) -> (String, Option<String>) 
 /// one. A short timeout keeps `/api/llama/status` snappy.
 async fn sidecar_context_window(port: u16) -> Option<u64> {
     let url = format!("http://127.0.0.1:{port}/v1/models");
-    let client = reqwest::Client::builder()
+    let client = nano_tls::reqwest_client_builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
         .ok()?;

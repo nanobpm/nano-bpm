@@ -169,7 +169,7 @@ fn assemble(
 /// `<base>/version.json` (`{ "version": "x.y.z", ... }`). Offline-soft.
 async fn resolve_download_latest(base: &str) -> Option<String> {
     let url = format!("{}/version.json", base.trim_end_matches('/'));
-    let client = reqwest::Client::builder()
+    let client = nano_tls::reqwest_client_builder()
         .timeout(DOWNLOAD_PROBE_TIMEOUT)
         .build()
         .ok()?;

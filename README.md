@@ -701,6 +701,30 @@ a transient outage, so no operator action is needed.
 See [`docs/distributed-scaling-design.md`](docs/distributed-scaling-design.md) for
 the full design rationale.
 
+## TLS and post-quantum key exchange
+
+Every TLS connection Nano makes or serves itself — peer TLS on `/cluster`, the
+raft `wss://` uplink, the console's outbound HTTPS, the remote export sink and
+ProcessOS's model clients — uses one rustls provider, `aws-lc-rs`, built in one
+place (`server/crates/nano-tls`). It negotiates the hybrid post-quantum key
+exchange **`X25519MLKEM768`** (X25519 + ML-KEM-768) by default, which protects
+recorded traffic against "harvest now, decrypt later".
+
+| Variable | Description |
+|---|---|
+| `NANOBPMN_TLS_PQ=prefer\|require\|off` | Post-quantum key exchange policy. **Default `prefer`**: the hybrid first, classical groups (X25519, P-256, P-384) as fallback. `require`: the hybrid only, so classical-only peers are refused. `off`: classical groups only. An invalid value refuses to start. Applies to the server, `nano-exporter` and ProcessOS. |
+
+- **Client-facing TLS is the reverse proxy's job.** Nano's public HTTP listener
+  is plaintext; terminate TLS in front of it with a proxy that already does the
+  hybrid: nginx built against OpenSSL 3.5 or later, Caddy, or `tailscale serve`.
+- **Secrets:** generate the API token, cluster secret and exporter secret with at
+  least 256 bits of entropy, e.g. `openssl rand -hex 32`. Symmetric keys of that
+  size and SHA-256 are already post-quantum safe.
+- **Clients:** use Node 24 or later for the c8ctl plugin and JS clients, so their
+  TLS stack offers `X25519MLKEM768` too.
+- Post-quantum signatures and certificates (ML-DSA) are not in use yet: the
+  certificate ecosystem is not ready.
+
 ## Falcon protocol (WebSocket)
 
 Alongside the REST API, the server exposes a single **bidirectional WebSocket**
