@@ -1,14 +1,26 @@
 # Cross-compiles the gateway server for all five targets, uploads them as assets
-# on the rolling `binaries` release of the PUBLIC plugin repo
+# on an immutable, versioned `nanobpmn-<tag>` release of the plugin repo
 # (jwulf/c8ctl-plugin-nano), and then bumps a marker file in the plugin repo so
-# semantic-release cuts a new npm version that ships the fresh binaries.
-# This repo's name never appears in the plugin repo; only the assets do.
+# semantic-release cuts a new npm version that ships the fresh binaries. Every
+# release carries SHA256SUMS, and each binary has a Sigstore build-provenance
+# attestation in THIS repo (`gh attestation verify <file> --repo nanobpm/nano-bpm
+# --source-ref refs/tags/<tag> --signer-workflow
+# nanobpm/nano-bpm/.github/workflows/publish-c8ctl-binaries.yml`),
+# #2288. The plugin release downloads the release named by the marker and
+# verifies both.
 #
 # Prerequisites
 # -------------
-# 1. Secret C8CTL_PLUGIN_REPO_TOKEN: a fine-grained PAT (or GitHub App token)
-#    with "Contents: read & write" AND "Pull requests: read & write" on
-#    jwulf/c8ctl-plugin-nano ONLY. The PR scope is required because the plugin's
+# 1. No personal access token (#2288): a DEDICATED plugin-release GitHub App,
+#    installed ONLY on jwulf/c8ctl-plugin-nano (never the shared
+#    release-automation App the `prune-allowlist` job uses, so a leak of that
+#    key grants no plugin write access). Its client ID is the
+#    `PLUGIN_RELEASE_APP_CLIENT_ID` variable and its key the
+#    `PLUGIN_RELEASE_APP_PRIVATE_KEY` secret of the protected `gateway-release`
+#    environment (restrict its deployment rule to `v*` tags / release
+#    operators). The `publish` job mints a short-lived installation token scoped to that
+#    repo only, with "Contents: write" AND "Pull requests: write". The PR scope
+#    is required because the plugin's
 #    `main` ruleset rejects direct pushes, so the marker bump is landed via a
 #    pull request that the workflow opens and merges (see the `publish` job).
 # 2. Codegen needs Java (JDK 17) + uv (Python); the web console needs Node.
@@ -266,11 +278,14 @@ jobs:
       # Restore generated/, generated-console/, server/src/stub_impls.rs,
       # server/src/response_contract_schema.json and console/dist into the
       # workspace (all git-ignored, so no conflict with the checkout).
+      # v8 fails on an artifact digest mismatch (v7 only warned), so tampered
+      # sources never reach a binary that is later attested (#2288).
       - name: Download prebuilt sources
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: prebuilt-sources
           path: .
+          digest-mismatch: error
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
@@ -515,6 +530,13 @@ jobs:
     if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
+    # The plugin-release App key lives only in this protected environment.
+    environment: gateway-release
+    permissions:
+      contents: read
+      id-token: write      # OIDC: Sigstore signing of the build provenance
+      actions: read        # list this run's build legs (verify-release-artifacts.sh)
+      attestations: write  # store the build-provenance attestation (this repo)
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
@@ -523,27 +545,84 @@ jobs:
         with:
           tag-pattern: '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
+      # v8 fails the download on an artifact digest mismatch (v7 only warned),
+      # so a bytes-changed artifact never reaches the signing step (#2288).
       - name: Download built binaries
-        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           pattern: nanobpm-gateway-rest-server-*
           merge-multiple: true
+          digest-mismatch: error
 
-      - name: Upload assets to the `binaries` release
+      # A pattern download succeeds with whatever artifacts remain; fail unless
+      # every build-matrix leg's binary is present (#2288).
+      - name: Verify every platform was downloaded
         env:
-          GH_TOKEN: ${{ secrets.C8CTL_PLUGIN_REPO_TOKEN }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: scripts/verify-release-artifacts.sh dist
+
+      # SHA256SUMS ships with every release (#2288) so the plugin's release can
+      # detect a replaced binary: `sha256sum --check --strict SHA256SUMS`.
+      - name: Write SHA256SUMS
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS)
+
+      # Sigstore-signed SLSA build provenance for every binary, verifiable with
+      # `gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/<tag>
+      #  --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-c8ctl-binaries.yml`.
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      # Fail closed before anything is published (#2288): the exact set, its
+      # checksums, and a pinned provenance attestation for every binary.
+      - name: Verify checksums + provenance before publishing
+        env:
+          ATTEST_GH_TOKEN: ${{ github.token }}
+        run: scripts/verify-release-dir.sh dist .github/workflows/publish-c8ctl-binaries.yml
+
+      # No personal access token (#2288): a short-lived installation token of
+      # the DEDICATED plugin-release GitHub App (installed only on
+      # jwulf/c8ctl-plugin-nano), scoped to that repo and to the two
+      # permissions the steps below need. Fails closed when unconfigured.
+      - name: Mint the plugin-repo GitHub App token
+        id: plugin-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          client-id: ${{ vars.PLUGIN_RELEASE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.PLUGIN_RELEASE_APP_PRIVATE_KEY }}
+          owner: jwulf
+          repositories: c8ctl-plugin-nano
+          permission-contents: write
+          permission-pull-requests: write
+
+      # Immutable, versioned release (#2288): one `nanobpmn-<tag>` release per
+      # server version, never overwritten (no rolling `binaries` + `--clobber`).
+      # The marker bump below names it, and the plugin's release workflow
+      # downloads exactly that release and verifies it against SHA256SUMS.
+      - name: Upload assets to the versioned `nanobpmn-<tag>` release
+        env:
+          GH_TOKEN: ${{ steps.plugin-token.outputs.token }}
         run: |
           set -euo pipefail
           ls -l dist
-          gh release view binaries --repo "$PLUGIN_REPO" >/dev/null 2>&1 || \
-            gh release create binaries \
-              --repo "$PLUGIN_REPO" \
-              --title "nanobpmn binaries (rolling)" \
-              --notes "Prebuilt gateway binaries consumed by the release workflow. Auto-updated." \
-              --latest=false \
-              --prerelease
-          gh release upload binaries dist/* --repo "$PLUGIN_REPO" --clobber
+          rel="nanobpmn-${GITHUB_REF_NAME}"
+          scripts/publish-release-assets.sh "$PLUGIN_REPO" "$rel" dist \
+            "nanobpmn binaries ${GITHUB_REF_NAME}" \
+            "Prebuilt gateway binaries for nanobpmn ${GITHUB_REF_NAME}, consumed by the release workflow. Immutable. Verify with SHA256SUMS or \`gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/${GITHUB_REF_NAME} --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-c8ctl-binaries.yml\`." \
+            --target main --latest=false --prerelease
+
+      # Verify the release as users download it: published (never a draft),
+      # exact SHA256SUMS set, checksums and pinned provenance (#2288). Nothing
+      # below (pointer / mirror) runs unless this passes.
+      - name: Verify the published release
+        env:
+          RELEASE_GH_TOKEN: ${{ steps.plugin-token.outputs.token }}
+          ATTEST_GH_TOKEN: ${{ github.token }}
+        run: scripts/verify-published-release.sh "$PLUGIN_REPO" "nanobpmn-$GITHUB_REF_NAME" "$RUNNER_TEMP/published" .github/workflows/publish-c8ctl-binaries.yml dist/SHA256SUMS
 
       # Bump the bundled-binary marker in the plugin repo. Because the plugin's
       # npm version is decoupled from the nanobpmn version, landing this commit on
@@ -562,7 +641,7 @@ jobs:
       # so a bigger plugin-own change in the same window wins.
       - name: Bump bundled-binary marker (triggers npm release)
         env:
-          GH_TOKEN: ${{ secrets.C8CTL_PLUGIN_REPO_TOKEN }}
+          GH_TOKEN: ${{ steps.plugin-token.outputs.token }}
         run: |
           set -euo pipefail
           # This job downloads artifacts only (no checkout), so derive the
@@ -614,6 +693,7 @@ jobs:
           {
             "version": "${ver}",
             "commit": "${sha}",
+            "release": "nanobpmn-${GITHUB_REF_NAME}",
             "updated": "${now}"
           }
           JSON
@@ -640,7 +720,7 @@ jobs:
           git add nanobpmn-binary.json
           git commit -m "$msg" -m "$body"
           git push origin "$branch"
-          # gh authenticates via GH_TOKEN (C8CTL_PLUGIN_REPO_TOKEN); needs
+          # gh authenticates via GH_TOKEN (the plugin-repo App token); needs
           # `Pull requests: write` in addition to `Contents: write`.
           pr_url="$(gh pr create --repo "$PLUGIN_REPO" --base main --head "$branch" \
             --title "$msg" --body "$body")"
