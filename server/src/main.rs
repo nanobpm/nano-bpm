@@ -21661,7 +21661,12 @@ impl ServerImpl {
         let handle = self
             .engine_handle_for(0)
             .unwrap_or_else(|| self.engine.all()[0].clone());
-        Self::deployed_kind_is_drd(&handle, resource_key).await
+        Self::deployed_kind_is(
+            &handle,
+            resource_key,
+            nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
+        )
+        .await
             || self.store_names_drd(resource_key)
     }
 
@@ -21726,7 +21731,12 @@ impl ServerImpl {
                     .to_string(),
             ));
         };
-        Ok(Self::deployed_kind_is_drd(&handle, resource_key).await
+        Ok(Self::deployed_kind_is(
+            &handle,
+            resource_key,
+            nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
+        )
+        .await
             || self.store_names_drd(resource_key))
     }
 
@@ -21760,18 +21770,6 @@ impl ServerImpl {
             })
             .await;
         kind == Some(want)
-    }
-
-    async fn deployed_kind_is_drd(handle: &DeepthiHandle, resource_key: u64) -> bool {
-        let kind = handle
-            .with(move |journal: &mut Journal| {
-                journal
-                    .engine()
-                    .state()
-                    .deployed_resource_kind(resource_key)
-            })
-            .await;
-        kind == Some(nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements)
     }
 
     fn store_names_drd(&self, resource_key: u64) -> bool {
