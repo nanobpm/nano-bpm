@@ -837,7 +837,7 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
-        FEATURE_TERMINAL_DEADLINES,
+        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -912,6 +912,12 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                     FEATURE_PROCESS_INSTANCE_HISTORY_DELETION
                 }
                 Command::DeleteResource { .. } => FEATURE_RESOURCE_DELETION,
+                // #2387: a staged install batch (entry version 3) is
+                // published at once by a pre-staging replica, so it never
+                // ships to a peer that does not advertise staging.
+                Command::InstallDeployment { stage, .. } if !stage.is_publish() => {
+                    FEATURE_STAGED_DEPLOYMENT_INSTALL
+                }
                 // The stranded-completion repair (#2087, #2145, #2118) ships
                 // inside the v0.16.0 upgrade boundary (quiesced all-nodes
                 // upgrade): no capability gate, so it requires nothing.
@@ -1197,6 +1203,29 @@ mod codec_tests {
                 distributed: None,
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION]
+        );
+        // #2387: a staged install batch never ships to a peer that cannot
+        // stage it; an unstaged (`Publish`) install requires nothing new.
+        for stage in [
+            nanobpmn_engine_core::InstallStage::Begin { unit: 7 },
+            nanobpmn_engine_core::InstallStage::Continue { unit: 7, seq: 1 },
+            nanobpmn_engine_core::InstallStage::Commit { unit: 7, seq: 2 },
+        ] {
+            assert_eq!(
+                required_features_for(&req(vec![entry(Command::InstallDeployment {
+                    events: Vec::new(),
+                    stage,
+                })])),
+                vec![nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL],
+                "{stage:?}"
+            );
+        }
+        assert!(
+            required_features_for(&req(vec![entry(Command::InstallDeployment {
+                events: Vec::new(),
+                stage: nanobpmn_engine_core::InstallStage::Publish,
+            })]))
+            .is_empty()
         );
         // The stranded-completion repair is an upgrade-boundary change, not a
         // capability-gated one: no shape of it requires a peer feature.

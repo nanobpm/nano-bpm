@@ -26808,9 +26808,18 @@ impl ServerImpl {
         }
         // Ordered batches that each pass Raft admission (#2284): an
         // accumulated reconciliation set can exceed one command's limit.
-        let batches = crate::raft::chunk_install_deployment(
+        // Staging (#2387) only above its upgrade boundary: while any member
+        // does not advertise it, the previous (unstaged) format is proposed.
+        let staging = self
+            .peers
+            .all_peers_support(
+                nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL,
+            )
+            .await;
+        let batches = crate::raft::chunk_install_deployment_for(
             carried,
             crate::raft::replicated_command_limit_bytes(),
+            staging,
         );
         let partition_count = self.engine.partition_count() as u64;
         for p in 1..partition_count {

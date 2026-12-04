@@ -194,6 +194,15 @@ pub const STAGED_INSTALL_RECORD_OVERHEAD_BYTES: u64 = 256;
 /// never persisted or replayed.
 pub const MAX_STAGED_INSTALL_BYTES: u64 = MAX_ATOMIC_FRAME_BYTES - STAGED_INSTALL_HEADROOM_BYTES;
 
+// Staging memory is bounded strictly BELOW one atomic frame (#2387): the
+// buffer a `Commit` re-emits must leave headroom for the entry's own
+// bookkeeping, checked at compile time so the two constants cannot drift.
+const _: () = assert!(
+    STAGED_INSTALL_HEADROOM_BYTES > 0
+        && STAGED_INSTALL_HEADROOM_BYTES < MAX_ATOMIC_FRAME_BYTES
+        && MAX_STAGED_INSTALL_BYTES < MAX_ATOMIC_FRAME_BYTES
+);
+
 /// `true` iff staging (or committing) `carried` more bytes on top of the
 /// `staged` bytes already buffered keeps the unit within
 /// [`MAX_STAGED_INSTALL_BYTES`]. Total: an overflowing sum does not fit.

@@ -3845,6 +3845,36 @@ pub fn chunk_install_deployment(
     events: Vec<nanobpmn_engine_core::Event>,
     limit: u64,
 ) -> Vec<InstallBatch> {
+    chunk_install_deployment_for(events, limit, true)
+}
+
+/// [`chunk_install_deployment`] on either side of the staging upgrade
+/// boundary (#2387). `staging` is `true` only once every cluster member
+/// advertises
+/// [`FEATURE_STAGED_DEPLOYMENT_INSTALL`](nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL);
+/// below it the SAME cut is proposed in the previous format — every batch a
+/// [`Publish`](nanobpmn_engine_core::InstallStage::Publish) one, as a
+/// pre-#2387 replica understands — so a mixed-version cluster never sees a
+/// staged entry. A staged batch's envelope is never smaller than a
+/// `Publish` one's, so the downgraded batches still fit `limit`.
+pub fn chunk_install_deployment_for(
+    events: Vec<nanobpmn_engine_core::Event>,
+    limit: u64,
+    staging: bool,
+) -> Vec<InstallBatch> {
+    let mut batches = chunk_install_deployment_staged(events, limit);
+    if !staging {
+        for batch in &mut batches {
+            batch.stage = nanobpmn_engine_core::InstallStage::Publish;
+        }
+    }
+    batches
+}
+
+fn chunk_install_deployment_staged(
+    events: Vec<nanobpmn_engine_core::Event>,
+    limit: u64,
+) -> Vec<InstallBatch> {
     use nanobpmn_engine_core::InstallStage;
     let (env_exact, env_approx) = install_envelope_bytes(InstallStage::Publish);
     let staged_env = staged_install_envelope_bytes();
@@ -6839,6 +6869,27 @@ mod tests {
             assert!(batch_bytes(batch) <= limit);
         }
         assert_staged_unit_publishes_atomically(&batches, &legacy);
+
+        // #2387 mixed-version: below the staging upgrade boundary (some
+        // member does not advertise `FEATURE_STAGED_DEPLOYMENT_INSTALL`) the
+        // SAME cut is proposed in the previous format — every batch a
+        // `Publish` under the pre-#2387 entry version, none of which a
+        // pre-staging replica would refuse or misread.
+        for input in [seed.clone(), legacy.clone()] {
+            let limit = one(input[..2].to_vec()) + 200;
+            let staged = chunk_install_deployment_for(input.clone(), limit, true);
+            let legacy_fmt = chunk_install_deployment_for(input.clone(), limit, false);
+            assert!(staged.iter().any(|b| b.stage != S::Publish), "staged above");
+            assert_eq!(staged.len(), legacy_fmt.len());
+            for (a, b) in staged.iter().zip(&legacy_fmt) {
+                assert_eq!(a.events, b.events, "the same cut on both sides");
+                assert_eq!(b.stage, S::Publish, "no staged batch below the boundary");
+                assert!(batch_bytes(b) <= limit, "a downgraded batch still fits");
+                let item = ReplicatedCommand::new(b.command(), 1);
+                assert_eq!(item.entry_version, ENTRY_VERSION_DEPLOYMENT_INSTALL);
+            }
+            assert_eq!(flatten_batches(&legacy_fmt), input);
+        }
     }
 
     /// #2284 round 8: deploy admission sizes the WHOLE deployment as one
@@ -14408,5 +14459,388 @@ mod tests {
         for p in parts.iter() {
             p.raft.shutdown().await.ok();
         }
+    }
+
+    // --- #2387: the multi-entry staging protocol across an RF=3 group ---
+    //
+    // Defect class: a staged install unit spans several Raft entries, so the
+    // staging buffer is replicated state that must survive every lifecycle
+    // event of a replica — a leader lost mid-stage, a follower rebuilt from a
+    // snapshot taken mid-stage, a node restarted mid-stage — and end
+    // byte-identical on every replica, the unit published whole or not at
+    // all.
+
+    /// A process-deployment record for the staged-unit tests.
+    fn staged_record(id: &str, key: u64) -> Event {
+        Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version: 1,
+            process: ProcessBuilder::new(id)
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .expect("valid process"),
+        }
+    }
+
+    fn staged_install(id: &str, key: u64, stage: nanobpmn_engine_core::InstallStage) -> Command {
+        Command::InstallDeployment {
+            events: vec![staged_record(id, key)],
+            stage,
+        }
+    }
+
+    /// The replica's whole engine state, serialized: replicas are compared
+    /// byte for byte.
+    async fn state_bytes(engine: &DeepthiHandle) -> Vec<u8> {
+        engine
+            .with(|j| serde_json::to_vec(&j.engine().snapshot().state).expect("state encodes"))
+            .await
+    }
+
+    /// `(staged record count, published?)` per id, read from `engine`.
+    async fn staged_view(engine: &DeepthiHandle, ids: &[&'static str]) -> (usize, Vec<bool>) {
+        let ids = ids.to_vec();
+        engine
+            .with(move |j| {
+                let state = j.engine().state();
+                (
+                    state.staged_deployment_install.len(),
+                    ids.iter()
+                        .map(|id| state.latest_active_process(id).is_some())
+                        .collect(),
+                )
+            })
+            .await
+    }
+
+    /// Waits until `part` has applied at least `index`.
+    async fn applied_at_least(part: &RaftPartition, index: u64) -> bool {
+        wait_until(10_000, || {
+            part.raft
+                .metrics()
+                .borrow()
+                .last_applied
+                .is_some_and(|l| l.index >= index)
+        })
+        .await
+    }
+
+    fn last_log_index(part: &RaftPartition) -> u64 {
+        part.raft.metrics().borrow().last_log_index.unwrap_or(0)
+    }
+
+    /// Boots `voters` in-process members of partition 0 over `cluster`
+    /// (node 0 elected leader); returns the partitions and their engines.
+    async fn boot_staging_group(
+        cluster: &crate::raft_net::LocalCluster,
+        voters: u64,
+    ) -> (Vec<RaftPartition>, Vec<DeepthiHandle>) {
+        let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let (mut parts, mut engines) = (Vec::new(), Vec::new());
+        for id in 0..voters {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            let p = RaftPartition::bootstrap_member(
+                id,
+                0,
+                engine.clone(),
+                transport.clone(),
+                None,
+                false,
+            )
+            .await
+            .expect("boot member");
+            cluster.register(0, id, p.raft.clone());
+            parts.push(p);
+            engines.push(engine);
+        }
+        let mut members = BTreeMap::new();
+        for id in 0..voters {
+            members.insert(id, BasicNode::new(format!("local-{id}")));
+        }
+        parts[0].initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                == Some(0))
+            .await,
+            "node 0 should win the initial election"
+        );
+        (parts, engines)
+    }
+
+    /// Stages `Begin` + `Continue` of unit `unit` (records `a`, `b`) through
+    /// `leader` and waits until every part applied them.
+    async fn stage_two_batches(leader: &RaftPartition, parts: &[&RaftPartition], unit: u64) {
+        use nanobpmn_engine_core::InstallStage as S;
+        leader
+            .propose(staged_install("a", 11, S::Begin { unit }), 1_000)
+            .await
+            .expect("begin");
+        leader
+            .propose(staged_install("b", 12, S::Continue { unit, seq: 1 }), 1_001)
+            .await
+            .expect("continue");
+        let idx = last_log_index(leader);
+        for (n, p) in parts.iter().enumerate() {
+            assert!(applied_at_least(p, idx).await, "part {n} applies the stage");
+        }
+    }
+
+    /// Asserts every engine holds byte-identical state.
+    async fn assert_byte_identical(engines: &[&DeepthiHandle], what: &str) {
+        let reference = state_bytes(engines[0]).await;
+        for (n, e) in engines.iter().enumerate().skip(1) {
+            assert!(
+                state_bytes(e).await == reference,
+                "{what}: replica {n} state differs byte-wise from replica 0"
+            );
+        }
+    }
+
+    /// #2387: the leader dies mid-stage (`Begin`, `Continue` committed, no
+    /// `Commit`). The new leader either COMPLETES the unit (the retried
+    /// `Commit`) or DISCARDS it (a fresh reconcile pass `Begin`s a new unit),
+    /// and both survivors end byte-identical, the unit published whole or
+    /// not at all.
+    async fn leader_killed_mid_stage(complete: bool) {
+        use nanobpmn_engine_core::InstallStage as S;
+        let cluster = crate::raft_net::LocalCluster::default();
+        let (parts, engines) = boot_staging_group(&cluster, 3).await;
+        stage_two_batches(&parts[0], &[&parts[0], &parts[1], &parts[2]], 7).await;
+        for e in &engines {
+            assert_eq!(staged_view(e, &["a", "b"]).await, (2, vec![false, false]));
+        }
+        assert_byte_identical(&[&engines[0], &engines[1], &engines[2]], "mid-stage").await;
+
+        parts[0].raft.shutdown().await.ok();
+        assert!(
+            wait_until(10_000, || matches!(
+                parts[1].raft.metrics().borrow().current_leader,
+                Some(1) | Some(2)
+            ))
+            .await,
+            "the survivors elect a new leader"
+        );
+        let new_leader = parts[1]
+            .raft
+            .metrics()
+            .borrow()
+            .current_leader
+            .and_then(|id| usize::try_from(id).ok())
+            .expect("new leader");
+        let leader = &parts[new_leader];
+        if complete {
+            leader
+                .propose(
+                    staged_install("c", 13, S::Commit { unit: 7, seq: 2 }),
+                    1_002,
+                )
+                .await
+                .expect("commit");
+        } else {
+            leader
+                .propose(staged_install("d", 14, S::Begin { unit: 8 }), 1_002)
+                .await
+                .expect("fresh begin");
+            leader
+                .propose(
+                    staged_install("e", 15, S::Commit { unit: 8, seq: 1 }),
+                    1_003,
+                )
+                .await
+                .expect("fresh commit");
+            // The stale unit's late Commit publishes nothing.
+            leader
+                .propose(
+                    staged_install("c", 13, S::Commit { unit: 7, seq: 2 }),
+                    1_004,
+                )
+                .await
+                .expect("stale commit applies (as a no-op)");
+        }
+        let idx = last_log_index(leader);
+        for p in [&parts[1], &parts[2]] {
+            assert!(
+                applied_at_least(p, idx).await,
+                "survivor applies the outcome"
+            );
+        }
+        let ids = ["a", "b", "c", "d", "e"];
+        let want = if complete {
+            vec![true, true, true, false, false]
+        } else {
+            vec![false, false, false, true, true]
+        };
+        for e in [&engines[1], &engines[2]] {
+            assert_eq!(staged_view(e, &ids).await, (0, want.clone()));
+        }
+        assert_byte_identical(&[&engines[1], &engines[2]], "after failover").await;
+        for p in &parts[1..] {
+            p.raft.shutdown().await.ok();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_new_leader_completes_a_unit_staged_by_a_killed_leader() {
+        leader_killed_mid_stage(true).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_new_leader_discards_a_unit_staged_by_a_killed_leader() {
+        leader_killed_mid_stage(false).await;
+    }
+
+    /// #2387: a replica rebuilt from a snapshot taken MID-STAGE (the log
+    /// purged past the `Begin`) restores the staging buffer, so the unit's
+    /// `Commit` publishes the same whole unit on it as on the replicas that
+    /// applied every staged entry — byte-identical across the RF=3 group.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn rf3_follower_restored_from_a_mid_stage_snapshot_publishes_identically() {
+        use nanobpmn_engine_core::InstallStage as S;
+        let cluster = crate::raft_net::LocalCluster::default();
+        let (mut parts, mut engines) = boot_staging_group(&cluster, 2).await;
+        stage_two_batches(&parts[0], &[&parts[0], &parts[1]], 9).await;
+        let applied = parts[0].compact_to_applied(5_000).await.expect("compact");
+        assert!(
+            parts[0]
+                .raft
+                .metrics()
+                .borrow()
+                .purged
+                .is_some_and(|p| p.index >= applied),
+            "the staged entries are purged: only the snapshot carries them"
+        );
+
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let transport: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let fresh = RaftPartition::bootstrap_member(2, 0, engine.clone(), transport, None, true)
+            .await
+            .expect("boot fresh replica");
+        cluster.register(0, 2, fresh.raft.clone());
+        parts[0]
+            .add_learner(2, BasicNode::new("local-2"))
+            .await
+            .expect("add learner");
+        assert!(
+            wait_until(10_000, || fresh
+                .raft
+                .metrics()
+                .borrow()
+                .snapshot
+                .is_some_and(|s| s.index >= applied))
+            .await,
+            "the fresh replica installs the mid-stage snapshot"
+        );
+        parts.push(fresh);
+        engines.push(engine);
+        assert_eq!(
+            staged_view(&engines[2], &["a", "b"]).await,
+            (2, vec![false, false]),
+            "the snapshot carries the staging buffer, nothing published"
+        );
+        assert_byte_identical(
+            &[&engines[0], &engines[1], &engines[2]],
+            "mid-stage snapshot",
+        )
+        .await;
+
+        parts[0]
+            .propose(
+                staged_install("c", 13, S::Commit { unit: 9, seq: 2 }),
+                1_002,
+            )
+            .await
+            .expect("commit");
+        let idx = last_log_index(&parts[0]);
+        for (n, p) in parts.iter().enumerate() {
+            assert!(
+                applied_at_least(p, idx).await,
+                "part {n} applies the commit"
+            );
+        }
+        for e in &engines {
+            assert_eq!(
+                staged_view(e, &["a", "b", "c"]).await,
+                (0, vec![true, true, true])
+            );
+        }
+        assert_byte_identical(&[&engines[0], &engines[1], &engines[2]], "after commit").await;
+        for p in parts {
+            p.raft.shutdown().await.ok();
+        }
+    }
+
+    /// #2387: a replica that RESTARTS mid-stage (durable journal, staged
+    /// entries applied, no `Commit` yet) recovers the staging buffer from its
+    /// journal, so the `Commit` publishes the whole unit on it exactly as on
+    /// its two peers that never restarted — byte-identical, all three.
+    #[tokio::test]
+    async fn rf3_replica_restarted_mid_stage_publishes_identically() {
+        use nanobpmn_engine_core::InstallStage as S;
+        let dir = unique_log_dir("2387-restart");
+        let snaps = dir.join("snapshots");
+        let new_sm = |engine: &DeepthiHandle, tag: &str| {
+            Arc::new(
+                PartitionStateMachine::new(
+                    engine.clone(),
+                    0,
+                    snaps.join(tag),
+                    None,
+                    0,
+                    false,
+                    Arc::new(AtomicU64::new(u64::MAX)),
+                )
+                .expect("sm"),
+            )
+        };
+        let one = |command: Command, now: u64| vec![ReplicatedCommand::new(command, now)];
+        let begin = staged_install("a", 11, S::Begin { unit: 5 });
+        let cont = staged_install("b", 12, S::Continue { unit: 5, seq: 1 });
+        let commit = staged_install("c", 13, S::Commit { unit: 5, seq: 2 });
+        let mut engines = Vec::new();
+        let mut sms = Vec::new();
+        for n in 0..3 {
+            let engine = durable_engine(&dir.join(format!("node{n}")));
+            let sm = new_sm(&engine, &format!("node{n}"));
+            apply_entry(&sm, 1, one(begin.clone(), 1)).await.expect("1");
+            apply_entry(&sm, 2, one(cont.clone(), 2)).await.expect("2");
+            engines.push(engine);
+            sms.push(sm);
+        }
+        // Node 2 restarts mid-stage.
+        let restarted_sm = sms.pop().expect("node 2");
+        drop(restarted_sm);
+        let restarted = engines.pop().expect("node 2");
+        shutdown_engine(restarted).await;
+        let engine = durable_engine(&dir.join("node2"));
+        let sm = new_sm(&engine, "node2");
+        sm.restore_newest_boot_state().await.expect("boot state");
+        let (applied, _) = sm.clone().applied_state().await.expect("applied");
+        assert_eq!(applied.map(|l| l.index), Some(2), "seeded from the journal");
+        engines.push(engine);
+        sms.push(sm);
+        assert_eq!(
+            staged_view(&engines[2], &["a", "b"]).await,
+            (2, vec![false, false]),
+            "the staging buffer is recovered from the journal"
+        );
+        assert_byte_identical(&[&engines[0], &engines[1], &engines[2]], "after restart").await;
+        for sm in &sms {
+            apply_entry(sm, 3, one(commit.clone(), 3)).await.expect("3");
+        }
+        for e in &engines {
+            assert_eq!(
+                staged_view(e, &["a", "b", "c"]).await,
+                (0, vec![true, true, true])
+            );
+        }
+        assert_byte_identical(&[&engines[0], &engines[1], &engines[2]], "after commit").await;
+        drop(sms);
+        for e in engines {
+            shutdown_engine(e).await;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
