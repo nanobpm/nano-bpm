@@ -84,7 +84,7 @@ impl Bin {
                 std::env::var("NANO_UPGRADE_OLD_BIN")
                     .expect("NANO_UPGRADE_OLD_BIN must name the previous release's server binary"),
             ),
-            Bin::New => PathBuf::from(common::SERVER_BIN),
+            Bin::New => common::server_bin(),
         }
     }
 }
