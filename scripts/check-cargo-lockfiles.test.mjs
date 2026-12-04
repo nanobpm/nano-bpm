@@ -6,8 +6,9 @@ import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 
-const script = new URL("./check-cargo-lockfiles.sh", import.meta.url).pathname;
+const script = fileURLToPath(new URL("./check-cargo-lockfiles.sh", import.meta.url));
 const run = (cwd, cmd, args) => {
   const r = spawnSync(cmd, args, { cwd, encoding: "utf8" });
   return { code: r.status, out: `${r.stdout}${r.stderr}` };
