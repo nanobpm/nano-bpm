@@ -147,19 +147,15 @@ fn undelivered_dispatch_survives_a_sender_restart_and_is_redelivered() {
     replayed.set_num_partitions(2);
     assert_eq!(replayed.pending_start_dispatches(), vec![dispatch.clone()]);
     #[cfg(feature = "serde")]
-    let mut sender = {
+    {
         let restored = Engine::from_snapshot(sender.snapshot());
         assert_eq!(restored.pending_start_dispatches(), vec![dispatch.clone()]);
         let json = serde_json::to_string(&sender.snapshot()).unwrap();
         let decoded = Engine::from_snapshot(serde_json::from_str(&json).unwrap());
         assert_eq!(decoded.pending_start_dispatches(), vec![dispatch.clone()]);
-        decoded
-    };
-    #[cfg(not(feature = "serde"))]
-    let mut sender = {
-        drop(sender);
-        replayed
-    };
+    }
+    drop(sender);
+    let mut sender = replayed;
 
     // Re-drive from the recovered sender's durable state.
     let redriven = sender.pending_start_dispatches();
