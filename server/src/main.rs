@@ -26697,7 +26697,8 @@ impl ServerImpl {
             FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
             FEATURE_RESOURCE_DELETION_FENCE as RDF,
-            FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH, FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI,
+            FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
+            FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
