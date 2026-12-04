@@ -837,7 +837,8 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
-        FEATURE_RESOURCE_DELETION_FENCE, FEATURE_STAGED_DEPLOYMENT_INSTALL,
+        FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+        FEATURE_STAGED_DEPLOYMENT_INSTALL,
         FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
@@ -878,6 +879,18 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                     ..
                 }
             );
+            // #2280: a recorded `deleteHistory` intent would be dropped by a
+            // legacy peer, whose `ResourceDeleted` then diverges the digest.
+            if matches!(
+                item.command,
+                Command::DeleteResource {
+                    delete_history: true,
+                    ..
+                }
+            ) && !required.contains(&FEATURE_RESOURCE_DELETION_HISTORY_INTENT)
+            {
+                required.push(FEATURE_RESOURCE_DELETION_HISTORY_INTENT);
+            }
             if (item.message_correlation_ack_v2 || v2_ack)
                 && !required.contains(&FEATURE_MESSAGE_CORRELATION_ACK_V2)
             {
@@ -1237,6 +1250,19 @@ mod codec_tests {
                 Command::ActivateDeploymentInstallStaging {}
             )])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL]
+        );
+        // #2280: one carrying the `deleteHistory` intent also needs a peer
+        // that records it, or that peer's digest diverges.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::DeleteResource {
+                resource_key: 1,
+                distributed: None,
+                delete_history: true,
+            })])),
+            vec![
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+                nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION,
+            ]
         );
         // #2279: nor does its cross-partition start fence.
         for release in [false, true] {

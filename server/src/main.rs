@@ -21539,7 +21539,7 @@ impl ServerImpl {
         // to every node, so every peer must decode it (and the forward frame),
         // and the cross-partition start fence (#2279) is proposed on every
         // partition, so every peer must decode that too.
-        if let Err(e) = self.resource_deletion_cluster_ready().await {
+        if let Err(e) = self.resource_deletion_cluster_ready(delete_history).await {
             return Ok(fail(e));
         }
         // Fast-path preflight over the read model: a definition with live
@@ -21893,9 +21893,15 @@ impl ServerImpl {
     /// directly, bypassing the preflight), so the owner never latches the
     /// sticky requirements — dropping links to older peers — for a deletion
     /// the cluster cannot carry.
-    async fn resource_deletion_cluster_ready(&self) -> Result<(), (u16, String)> {
+    /// With `delete_history`, every peer must also record the cleanup intent
+    /// (#2280), or a legacy replica's `ResourceDeleted` diverges the digest.
+    async fn resource_deletion_cluster_ready(
+        &self,
+        delete_history: bool,
+    ) -> Result<(), (u16, String)> {
         use nano_falcon_protocol::cluster_join::{
             FEATURE_RESOURCE_DELETION, FEATURE_RESOURCE_DELETION_FENCE,
+            FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         };
         if self
             .peers
@@ -21905,6 +21911,11 @@ impl ServerImpl {
                 .peers
                 .all_peers_support(FEATURE_RESOURCE_DELETION_FENCE)
                 .await
+            && (!delete_history
+                || self
+                    .peers
+                    .all_peers_support(FEATURE_RESOURCE_DELETION_HISTORY_INTENT)
+                    .await)
         {
             return Ok(());
         }
@@ -21964,7 +21975,9 @@ impl ServerImpl {
             }
             // Re-checked on the owner BEFORE latching (#2279 review): an older
             // gateway forwards straight here, skipping the gateway preflight.
-            owner.resource_deletion_cluster_ready().await?;
+            owner
+                .resource_deletion_cluster_ready(delete_history)
+                .await?;
             // Sticky (#1954), latched BEFORE the command is proposed or
             // applied: once committed, `ResourceDeleted` replicates through
             // Raft and the tombstone rides every deployment seed, so no peer
@@ -21982,6 +21995,14 @@ impl ServerImpl {
                     nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
                 )
                 .await;
+            if delete_history {
+                owner
+                    .peers
+                    .require_feature(
+                        nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+                    )
+                    .await;
+            }
             // Tombstone-first (#2279): fence every other partition before the
             // deciding command. Each fence counts that partition's live
             // instances at its own log position and then refuses new ones, so
@@ -26675,7 +26696,8 @@ impl ServerImpl {
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
             FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
-            FEATURE_RESOURCE_DELETION_FENCE as RDF, FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI,
+            FEATURE_RESOURCE_DELETION_FENCE as RDF,
+            FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH, FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
@@ -26684,7 +26706,7 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 9] = [LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI];
+        const FEATURES: [&str; 10] = [LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
@@ -26715,6 +26737,7 @@ impl ServerImpl {
                         engine.resource_deletion_ever_used(),
                         engine.resource_deletion_fence_ever_used(),
                         engine.deployment_install_staging_ever_used(),
+                        engine.resource_deletion_history_intent_ever_used(),
                     ]
                 }),
             )
@@ -41051,6 +41074,51 @@ mod clustered_startup_tests {
         assert!(server.staged_install_enabled().await == Ok(true));
         assert!(server.peers.requires_feature(F));
         assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+    }
+
+    /// #2280 review: in a mixed-version group a legacy replica drops the
+    /// `deleteHistory` intent and its `ResourceDeleted` diverges the replica
+    /// digest, so the owner refuses a `deleteHistory` deletion (503) unless
+    /// every peer records the intent, and never latches that requirement for
+    /// it; a recovered intent re-derives the sticky requirement.
+    #[tokio::test]
+    async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
+        use nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT as H;
+        let topology = || cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+        let err = server
+            .delete_resource_local(7, None, true)
+            .await
+            .expect_err("unsupported cluster must refuse");
+        assert_eq!(err.0, 503, "{err:?}");
+        assert!(!server.peers.requires_feature(H));
+
+        let journal = Journal::in_memory_from_events(
+            0,
+            vec![Event::ResourceDeleted {
+                resource_key: 7,
+                kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+                delete_history: true,
+            }],
+        );
+        assert!(
+            journal
+                .engine()
+                .resource_deletion_history_intent_ever_used(),
+            "precondition"
+        );
+        let server = build_server_in_memory(vec![journal], topology());
+        assert!(!server.peers.requires_feature(H), "precondition");
+        let _transport = server.raft_transport_for_start().await;
+        assert!(server.peers.requires_feature(H));
     }
 
     /// #1954 review: a node recovering persisted resource-deletion tombstones

@@ -172,6 +172,15 @@ pub const FEATURE_STAGED_DEPLOYMENT_INSTALL: &str = "staged-deployment-install-v
 /// ships to a peer that does not.
 pub const FEATURE_RESOURCE_DELETION_FENCE: &str = "resource-deletion-fence-v1";
 
+/// The recorded `deleteHistory` cleanup intent of resource deletion (#2280):
+/// this binary decodes and applies the `delete_history` flag on
+/// `Command::DeleteResource` / `Event::ResourceDeleted`. An older binary
+/// silently drops it and emits the legacy event, so its replica digest would
+/// diverge from an upgraded one. A gateway records the intent only while every
+/// peer advertises this, and an entry carrying it never ships to a peer that
+/// does not.
+pub const FEATURE_RESOURCE_DELETION_HISTORY_INTENT: &str = "resource-deletion-history-intent-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -193,6 +202,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_RESOURCE_DELETION,
     FEATURE_STAGED_DEPLOYMENT_INSTALL,
     FEATURE_RESOURCE_DELETION_FENCE,
+    FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
