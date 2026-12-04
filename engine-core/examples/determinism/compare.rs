@@ -293,6 +293,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("staged_deployment_install_bytes", FieldRule::Exact),
     ("staged_deployment_install_ever_used", FieldRule::Exact),
     ("deleted_resources", FieldRule::EntityMap),
+    ("history_cleanup_intents", FieldRule::KeySet),
     ("deletion_fenced_resources", FieldRule::KeySet),
     ("resource_deletion_fence_used", FieldRule::Exact),
     ("deleted_resource_archive", FieldRule::Exact),

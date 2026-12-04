@@ -21990,9 +21990,13 @@ impl ServerImpl {
             let fenced = owner
                 .fence_resource_deletion(resource_key, operation_reference)
                 .await?;
+            // The `deleteHistory` cleanup intent rides the deciding command
+            // into the `ResourceDeleted` record (#2280), so it is durable from
+            // the moment the deletion is.
             let command = Command::DeleteResource {
                 resource_key,
                 distributed: None,
+                delete_history,
             };
             let events: Vec<Event> = if owner.deploys_through_raft() {
                 let proposed = owner
@@ -22008,7 +22012,9 @@ impl ServerImpl {
                                 operation_reference,
                             )
                             .await;
-                        return Err(e);
+                        return owner
+                            .recover_history_cleanup_retry(resource_key, delete_history, e)
+                            .await;
                     }
                 }
             } else {
@@ -22032,7 +22038,9 @@ impl ServerImpl {
                                 operation_reference,
                             )
                             .await;
-                        return Err(e);
+                        return owner
+                            .recover_history_cleanup_retry(resource_key, delete_history, e)
+                            .await;
                     }
                 };
                 commit.wait().await;
@@ -22112,6 +22120,44 @@ impl ServerImpl {
             self.release_resource_deletion_fence(resource_key, fenced, operation_reference)
                 .await;
         }
+    }
+
+    /// A retried `deleteHistory` deletion (#2280): the deciding command
+    /// rejected `rejection` — a 404 when partition 0 already holds the
+    /// tombstone. When that earlier deletion recorded the durable
+    /// `deleteHistory` cleanup intent, the retry succeeds as a process
+    /// deletion instead, so the caller re-drives the cleanup batch that a
+    /// cancelled handler or a lost forwarded reply never scheduled (the batch
+    /// is idempotent: it re-selects the ENDED instances still present).
+    /// Otherwise the rejection stands.
+    async fn recover_history_cleanup_retry(
+        &self,
+        resource_key: Key,
+        delete_history: bool,
+        rejection: (u16, String),
+    ) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+        let intent = delete_history
+            && rejection.0 == 404
+            && self.history_cleanup_intent_recorded(resource_key).await;
+        history_cleanup_retry_outcome(intent, rejection)
+    }
+
+    /// Whether partition 0 recorded the durable `deleteHistory` cleanup
+    /// intent for `resource_key` (#2280). `false` without a partition-0
+    /// handle (the owner always has one).
+    async fn history_cleanup_intent_recorded(&self, resource_key: Key) -> bool {
+        let Some(handle) = self.engine_handle_for(0) else {
+            return false;
+        };
+        handle
+            .try_with(move |journal| {
+                journal
+                    .engine()
+                    .state()
+                    .has_history_cleanup_intent(resource_key)
+            })
+            .await
+            .unwrap_or(false)
     }
 
     /// Lifts the cross-partition start fence on `partitions` (#2279), with
@@ -22431,9 +22477,12 @@ impl ServerImpl {
         let key = nanobpmn_engine_core::compose_key(p, 0);
         self.apply_partition_command_ref(
             key,
+            // The cleanup intent is read from partition 0 only (#2280), so
+            // the per-partition copies never carry it.
             Command::DeleteResource {
                 resource_key,
                 distributed: Some(kind),
+                delete_history: false,
             },
             operation_reference,
         )
@@ -40263,6 +40312,7 @@ mod clustered_startup_tests {
                     .apply_command(Command::DeleteResource {
                         resource_key: v2_key,
                         distributed: None,
+                        delete_history: false,
                     })
                     .expect("delete v2")
                     .1
@@ -40302,6 +40352,7 @@ mod clustered_startup_tests {
             .apply_command(Command::DeleteResource {
                 resource_key: v2_key,
                 distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+                delete_history: false,
             })
             .expect("deletion copy applies")
             .1
@@ -41014,6 +41065,7 @@ mod clustered_startup_tests {
             vec![Event::ResourceDeleted {
                 resource_key: 7,
                 kind: nanobpmn_engine_core::DeletedResourceKind::Form,
+                delete_history: false,
             }],
         );
         assert!(
@@ -76370,6 +76422,80 @@ mod resource_deletion_tests {
         .await;
     }
 
+    /// #2280 RED/GREEN: a `deleteHistory` deletion whose handler was cancelled
+    /// (or whose forwarded reply was lost) after the deletion committed but
+    /// before it scheduled the cleanup batch must not strand the history: the
+    /// cleanup intent is durable with the deletion, so a retry re-drives the
+    /// batch instead of answering 404. Without the intent (a plain deletion,
+    /// or a retry without `deleteHistory`) the retry stays a 404.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_history_retry_after_a_lost_cleanup_redrives_the_batch() {
+        let server = ServerImpl::default();
+        deploy(&server, model("straight", false, "e")).await;
+        deploy(&server, model("plain", false, "e")).await;
+        let def = definition_key(&server, "straight", 1).await;
+        let plain = definition_key(&server, "plain", 1).await;
+        let a = create(&server, "straight").await;
+        eventually("the instance completes", || {
+            server
+                .store
+                .process_instance(a)
+                .is_some_and(|r| r.state == ProcessInstanceState::Completed)
+        })
+        .await;
+        // The deletion commits, but the handler that would schedule the
+        // cleanup batch is gone (cancelled / lost reply).
+        assert_eq!(
+            server.apply_resource_deletion(def, None, true).await,
+            Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+        );
+        assert!(
+            server.store.process_instance(a).is_some(),
+            "no cleanup was scheduled yet"
+        );
+        // A retry without deleteHistory does not re-drive anything.
+        assert!(matches!(
+            delete(&server, &def.to_string(), false).await,
+            Resp::Status404_TheResourceIsNotFound(_)
+        ));
+        // The deleteHistory retry finds the durable intent.
+        match delete(&server, &def.to_string(), true).await {
+            Resp::Status200_TheResourceIsDeleted(r) => assert!(
+                matches!(r.batch_operation, types::Nullable::Present(_)),
+                "the retry must return the cleanup batch"
+            ),
+            other => panic!("retry must re-drive the cleanup, got {other:?}"),
+        }
+        eventually("history is gone", || {
+            server.store.process_instance(a).is_none()
+        })
+        .await;
+        // A plain deletion records no intent: a deleteHistory retry is 404.
+        assert_eq!(
+            server.apply_resource_deletion(plain, None, false).await,
+            Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+        );
+        assert!(matches!(
+            delete(&server, &plain.to_string(), true).await,
+            Resp::Status404_TheResourceIsNotFound(_)
+        ));
+    }
+
+    /// The pure retry decision (#2280): only a recorded intent turns the
+    /// rejection into a process deletion.
+    #[test]
+    fn history_cleanup_retry_outcome_needs_the_recorded_intent() {
+        let rejection = (404u16, "gone".to_string());
+        assert_eq!(
+            super::history_cleanup_retry_outcome(true, rejection.clone()),
+            Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+        );
+        assert_eq!(
+            super::history_cleanup_retry_outcome(false, rejection.clone()),
+            Err(rejection)
+        );
+    }
+
     /// Holds partition 0's read-model projection back: re-wires its exporter
     /// to a channel the test owns ("paused exporter"). Returns that channel
     /// and the original exporter, for [`resume_exporter`].
@@ -76540,6 +76666,21 @@ mod correlation_attribution_tests {
 /// Bound on the read-model projection barrier a `deleteHistory` resource
 /// deletion waits on before enumerating the history to delete (#2395).
 const DELETE_HISTORY_PROJECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The pure decision of a retried `deleteHistory` deletion (#2280): with a
+/// recorded cleanup intent the retry is a successful process deletion (its
+/// caller re-drives the cleanup batch); otherwise the deciding command's
+/// rejection stands.
+fn history_cleanup_retry_outcome(
+    intent_recorded: bool,
+    rejection: (u16, String),
+) -> Result<nanobpmn_engine_core::DeletedResourceKind, (u16, String)> {
+    if intent_recorded {
+        Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+    } else {
+        Err(rejection)
+    }
+}
 
 /// The 400 for `deleteHistory` on a decision requirements definition (not
 /// supported yet, https://github.com/nanobpm/nano-bpm/issues/2306). One

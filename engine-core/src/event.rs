@@ -470,6 +470,18 @@ pub enum Event {
     ResourceDeleted {
         resource_key: Key,
         kind: crate::engine::resource_deletion::DeletedResourceKind,
+        /// The durable `deleteHistory` cleanup intent (#2280): the deletion was
+        /// requested with `deleteHistory: true`, so the history of the deleted
+        /// process definition's ended instances is owed a cleanup batch. Recorded
+        /// atomically with the deletion, so a cancelled handler or a lost
+        /// forwarded reply never loses it: a retried deletion finds the intent
+        /// and re-drives the cleanup instead of answering 404. Additive: absent
+        /// (and omitted when `false`) in older records.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        delete_history: bool,
     },
 
     /// The cross-partition start fence of a resource deletion (#2279) was
