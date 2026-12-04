@@ -95,12 +95,20 @@ fn violations(manifest: &str) -> Vec<String> {
         Err(e) => return vec![format!("unparseable manifest: {e}")],
     };
     let mut found = Vec::new();
+    // Dependency key (possibly an alias) -> real package name, for resolving
+    // `[features]` forwarding like `default = ["tls?/ring"]`.
+    let mut aliases: Vec<(String, String)> = Vec::new();
     for deps in dependency_tables(&doc) {
         for (key, dep) in deps.iter() {
+            let name = dep
+                .as_table_like()
+                .and_then(|d| d.get("package"))
+                .and_then(|p| p.as_str())
+                .unwrap_or(key);
+            aliases.push((key.to_string(), name.to_string()));
             let Some(dep) = dep.as_table_like() else {
                 continue;
             };
-            let name = dep.get("package").and_then(|p| p.as_str()).unwrap_or(key);
             if !TLS_CRATES.contains(&name) {
                 continue;
             }
@@ -109,6 +117,31 @@ fn violations(manifest: &str) -> Vec<String> {
             };
             for feature in features.iter().filter_map(|f| f.as_str()) {
                 if RING_FEATURES.contains(&feature) {
+                    found.push(format!("{name}: \"{feature}\""));
+                }
+            }
+        }
+    }
+    // Manifest-level feature forwarding: `dep/feature` and weak `dep?/feature`.
+    if let Some(features) = doc
+        .as_table()
+        .get("features")
+        .and_then(|i| i.as_table_like())
+    {
+        for (_, list) in features.iter() {
+            let Some(list) = list.as_array() else {
+                continue;
+            };
+            for value in list.iter().filter_map(|v| v.as_str()) {
+                let Some((dep, feature)) = value.split_once('/') else {
+                    continue;
+                };
+                let dep = dep.strip_suffix('?').unwrap_or(dep);
+                let name = aliases
+                    .iter()
+                    .find(|(k, _)| k == dep)
+                    .map_or(dep, |(_, n)| n.as_str());
+                if TLS_CRATES.contains(&name) && RING_FEATURES.contains(&feature) {
                     found.push(format!("{name}: \"{feature}\""));
                 }
             }
@@ -165,6 +198,18 @@ fn the_guard_detects_multi_line_table_and_renamed_forms() {
     let renamed = "[dependencies]\ntls = { package = \"rustls\", version = \"0.23\", features = [\"ring\"] }\n";
     assert_eq!(violations(renamed), vec!["rustls: \"ring\""]);
     assert_eq!(violations("[dependencies\n").len(), 1);
+}
+
+#[test]
+fn the_guard_detects_manifest_feature_forwarding() {
+    let forward = "[dependencies]\nrustls = { version = \"0.23\", features = [\"aws_lc_rs\"] }\n[features]\ndefault = [\"rustls/ring\"]\n";
+    assert_eq!(violations(forward), vec!["rustls: \"ring\""]);
+    let weak = "[dependencies]\nreqwest = { version = \"0.12\", optional = true }\n[features]\nnet = [\"reqwest?/rustls-tls\"]\n";
+    assert_eq!(violations(weak), vec!["reqwest: \"rustls-tls\""]);
+    let alias = "[dependencies]\ntls = { package = \"rustls\", version = \"0.23\" }\n[features]\nx = [\"tls/ring\"]\n";
+    assert_eq!(violations(alias), vec!["rustls: \"ring\""]);
+    let ok = "[dependencies]\nrustls = \"0.23\"\n[features]\nx = [\"rustls/aws_lc_rs\", \"dep:rustls\"]\n";
+    assert!(violations(ok).is_empty());
 }
 
 #[test]

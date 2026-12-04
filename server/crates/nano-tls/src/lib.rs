@@ -178,19 +178,34 @@ pub fn ensure_installed() {
 /// canonical provider.
 #[cfg(feature = "reqwest")]
 pub fn reqwest_client_builder() -> reqwest::ClientBuilder {
-    let provider = provider();
+    match reqwest_tls_config() {
+        Some(config) => reqwest::Client::builder().use_preconfigured_tls(config),
+        // Unreachable with aws-lc-rs (it supports TLS 1.2 and 1.3); reqwest
+        // then builds its own config from the installed process default.
+        None => reqwest::Client::builder().use_rustls_tls(),
+    }
+}
+
+/// ALPN offered by the canonical reqwest client. reqwest applies a
+/// preconfigured TLS config verbatim (it skips its own ALPN setup), so this
+/// must restate reqwest's default: HTTP/2 first, HTTP/1.1 fallback. Our
+/// reqwest dependency enables `http2`, so an `h2` negotiation is handled.
+#[cfg(feature = "reqwest")]
+const REQWEST_ALPN: [&[u8]; 2] = [b"h2", b"http/1.1"];
+
+/// The rustls config behind [`reqwest_client_builder`].
+#[cfg(feature = "reqwest")]
+fn reqwest_tls_config() -> Option<rustls::ClientConfig> {
     let roots = rustls::RootCertStore {
         roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
     };
-    match rustls::ClientConfig::builder_with_provider(provider)
+    let mut config = rustls::ClientConfig::builder_with_provider(provider())
         .with_safe_default_protocol_versions()
-    {
-        Ok(b) => reqwest::Client::builder()
-            .use_preconfigured_tls(b.with_root_certificates(roots).with_no_client_auth()),
-        // Unreachable with aws-lc-rs (it supports TLS 1.2 and 1.3); reqwest
-        // then builds its own config from the installed process default.
-        Err(_) => reqwest::Client::builder().use_rustls_tls(),
-    }
+        .ok()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = REQWEST_ALPN.iter().map(|p| p.to_vec()).collect();
+    Some(config)
 }
 
 /// A reqwest client with the canonical TLS configuration.
@@ -229,6 +244,16 @@ mod tests {
     #[test]
     fn require_is_hybrid_only() {
         assert_eq!(names(PqMode::Require), vec![HYBRID_GROUP]);
+    }
+
+    #[cfg(feature = "reqwest")]
+    #[test]
+    fn reqwest_config_offers_h2_and_http1_alpn() {
+        let config = reqwest_tls_config().unwrap();
+        assert_eq!(
+            config.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
     }
 
     #[test]
