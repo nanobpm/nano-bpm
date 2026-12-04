@@ -748,6 +748,9 @@ PROCESSOS_SPAWN_NANO=1 cargo run
 | Env | Default | Meaning |
 |-----|---------|---------|
 | `PROCESSOS_PORT` | `8090` | Port ProcessOS listens on |
+| `PROCESSOS_BIND` | `127.0.0.1` | Address to listen on. Local-only by default; set e.g. `0.0.0.0` to opt into all interfaces (requires `PROCESSOS_AUTH_TOKEN`). |
+| `PROCESSOS_AUTH_TOKEN` | _(unset)_ | Shared secret remote (non-loopback) clients must send as `Authorization: Bearer <token>`, `X-ProcessOS-Token`, or a `processos_token` cookie. Mandatory for a non-loopback bind. Custom tool registration and the `pythonBin`/`llamaBin` settings and a profile's `sidecarArgs` stay local-operator-only even with the token. |
+| `PROCESSOS_ALLOWED_HOSTS` | _(unset)_ | Comma-separated extra host names accepted in `Host` (loopback names are always accepted; when set, the list is enforced for remote peers too — only when unset does a token-authenticated remote peer of a non-loopback bind get any `Host`; an `Origin` must exactly match the `Host` authority, so cross-origin requests — including another port — are refused). |
 | `NANO_BASE_URL` | `http://localhost:8080` | Back-compat alias defaulting **both** the target and own URLs |
 | `NANO_TARGET_URL` | _(= `NANO_BASE_URL`)_ | The **read-only production** engine to analyse |
 | `PROCESSOS_NANO_URL` | _(= `NANO_BASE_URL`)_ | The **own** engine the pilot loop runs on |

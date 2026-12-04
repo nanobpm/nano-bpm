@@ -331,6 +331,52 @@ function insideCode(src, at) {
 }
 
 /**
+ * True when `text` (literal-masked Java) contains a FREE reference to the
+ * identifier `name`: an occurrence not preceded by `.` and not bound by an
+ * enclosing lambda parameter of the same name (#2305 review). A lambda's
+ * parameters bind from its parameter list to the end of its body — the first
+ * unmatched closer, or a top-level `,`/`;` of an expression body.
+ */
+export function freeRefs(text, name) {
+  const occ = new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}(?![A-Za-z0-9_$])`, 'g');
+  const bound = [];
+  const arrow = /->/g;
+  let a;
+  while ((a = arrow.exec(text))) {
+    const before = text.slice(0, a.index);
+    let params;
+    let pstart;
+    const single = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(before);
+    const list = /\(([^()]*)\)\s*$/.exec(before);
+    if (list) { params = list[1].split(',').map((p) => p.trim().split(/\s+/).pop()); pstart = list.index; }
+    else if (single) { params = [single[1]]; pstart = single.index; }
+    else continue;
+    if (!params.includes(name)) continue;
+    let depth = 0;
+    let end = text.length;
+    let i = a.index + 2;
+    while (i < text.length && /\s/.test(text[i])) i++;
+    const block = text[i] === '{';
+    for (; i < text.length; i++) {
+      const c = text[i];
+      if (c === '(' || c === '{' || c === '[') depth++;
+      else if (c === ')' || c === '}' || c === ']') {
+        if (depth === 0) { end = i; break; }
+        depth--;
+        if (block && depth === 0) { end = i + 1; break; }
+      } else if (!block && depth === 0 && (c === ',' || c === ';')) { end = i; break; }
+    }
+    bound.push([pstart, end]);
+  }
+  let m;
+  while ((m = occ.exec(text))) {
+    const p = m.index;
+    if (!bound.some(([s0, e]) => p >= s0 && p < e)) return true;
+  }
+  return false;
+}
+
+/**
  * Collect the named `Consumer<…>` fields a test file declares as a single
  * config lambda — the Zeebe MI tests bind the shared multi-instance config to a
  * `private static final Consumer<MultiInstanceLoopCharacteristicsBuilder>
@@ -343,6 +389,18 @@ function insideCode(src, at) {
  */
 export function collectConsumers(src) {
   const consumers = {};
+  for (const d of collectConsumerDecls(src)) consumers[d.name] = d.expr;
+  return consumers;
+}
+
+/**
+ * Every `Consumer<…> NAME = <lambda>;` declaration in `src`, with its offset
+ * (`at`, the start of the match) and the end of its declarator (`end`, just
+ * after `=`) — the single declaration scan behind collectConsumers and the
+ * scope-aware visibleConsumers (#2305).
+ */
+export function collectConsumerDecls(src) {
+  const decls = [];
   // `Consumer<...> NAME = <lambda>;` — the lambda runs to the terminating `;`
   // at depth 0 (the field initializer). Capture the raw lambda expression.
   const re = /\bConsumer\s*<[^>]*>\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*=\s*/g;
@@ -368,9 +426,130 @@ export function collectConsumers(src) {
     const expr = unwrapConsumerExpr(src.slice(start, end), src);
     // Only a bare lambda (contains `->`, no top-level `.andThen` composition).
     if (!expr.includes('->')) continue;
-    consumers[m[1]] = expr;
+    decls.push({ name: m[1], expr, at: m.index, end: start });
   }
-  return consumers;
+  return decls;
+}
+
+/**
+ * The named Consumers visible at offset `at` of `src` (comment-stripped), as
+ * `{ consumers, ambiguous }` (#2305). A Consumer declared as a local only binds
+ * inside its own method, while its block is still open — never file-wide,
+ * where a same-named local of another method would silently replace it. A
+ * class-level Consumer binds unless a parameter or local of the enclosing
+ * method shadows it. When the owner of a name cannot be decided (two
+ * candidate declarations in scope, e.g. same-named fields of two nested
+ * classes), or the lambda indirectly reads a runtime-parameterised Consumer
+ * field (whose value differs per `@Parameters` row), the name is not bound
+ * and `ambiguous[name]` carries the diagnostic instead of guessing.
+ */
+export function visibleConsumers(src, decls, at, paramFields = []) {
+  const code = maskLiterals(src);
+  const byName = new Map();
+  for (const d of decls) {
+    if (!byName.has(d.name)) byName.set(d.name, []);
+    byName.get(d.name).push(d);
+  }
+  // Bind every Consumer name as seen from source position `pos`: a
+  // `Map name -> decl` plus `ambiguous[name]` diagnostics. A position outside
+  // any method (a field initialiser) sees only class-level declarations.
+  const bindAt = (pos) => {
+    const chosen = new Map();
+    const amb = {};
+    const posOwner = enclosingMethod(src, pos);
+    for (const [name, ds] of byName) {
+      const locals = [];
+      const fields = [];
+      for (const d of ds) {
+        // A declaration directly in a class body (including a local or
+        // anonymous class inside a method) is a field, visible regardless of
+        // order; only a method-body declaration is a local (#2305 review).
+        const owner = inClassBody(code, d.at) ? null : enclosingMethod(src, d.at);
+        if (owner === null) fields.push(d);
+        else if (d.at < pos && posOwner !== null && posOwner.outerIndex === owner.outerIndex &&
+          scopeOpen(code, d.end, pos, false) &&
+          // A parameter of a method nested inside the local's scope (an
+          // anonymous/local-class method) shadows the captured local.
+          !enclosingMethods(src, pos).some((m) => m.index > d.at && m.params.includes(name))) locals.push(d);
+      }
+      // A field of a local/anonymous class enclosing `pos` shadows outer
+      // locals and outer fields; only a local declared inside that class
+      // (in one of its methods) still wins (#2305 review).
+      const inner = posOwner === null ? -1 : nestedClassFieldBrace(code, pos, name);
+      if (inner >= 0) {
+        const innerLocals = locals.filter((d) => d.at > inner);
+        if (innerLocals.length === 0) {
+          const own = fields.filter((d) => classBodyBrace(code, d.at) === inner);
+          if (own.length === 1 && resolvesToFieldOf(code, pos, name, inner)) chosen.set(name, own[0]);
+          continue; // shadowed by a non-Consumer inner field, or by an inner parameter/local
+        }
+        locals.length = 0;
+        locals.push(...innerLocals);
+      }
+      // Nested shadowing: a local of an anonymous/local-class method nested in
+      // the outer local's scope is the innermost binding and wins, as in Java.
+      // Only locals of the same innermost method remain candidates; two of
+      // those still in scope cannot be told apart and are diagnosed (#2305).
+      if (locals.length > 1) {
+        const depth = (d) => enclosingMethod(src, d.at).index;
+        const deepest = Math.max(...locals.map(depth));
+        const innermost = locals.filter((d) => depth(d) === deepest);
+        locals.length = 0;
+        locals.push(...innermost);
+      }
+      // A later non-Consumer local or lambda parameter of the same name (e.g.
+      // in an anonymous-class method) shadows the chosen Consumer local.
+      if (locals.length === 1 && shadowedByLocal(code, locals[0].end, pos, name)) continue;
+      if (locals.length === 1) chosen.set(name, locals[0]);
+      else if (locals.length > 1) {
+        amb[name] = `ambiguous-consumer-owner: ${name} (${locals.length} locals in scope)`;
+      } else if (fields.length === 0) continue;
+      else if (posOwner !== null && !resolvesToField(code, pos, name)) continue; // shadowed by a parameter/local
+      else if (fields.length > 1) {
+        amb[name] = `ambiguous-consumer-owner: ${name} (${fields.length} class-level declarations)`;
+      } else chosen.set(name, fields[0]);
+    }
+    return { chosen, amb };
+  };
+  const chain = bindAt(at);
+  const consumers = {};
+  const ambiguous = { ...chain.amb };
+  const chosenDecl = new Map();
+  for (const [name, d] of chain.chosen) {
+    const masked = maskLiterals(d.expr);
+    // A local or parameter visible at the declaration shadows the runtime
+    // field, so only a read that resolves to the field is indirect (#2305 review).
+    const indirect = paramFields.find((f) => freeRefs(masked, f) && resolvesToField(code, d.at, f));
+    if (indirect !== undefined) {
+      ambiguous[name] = `indirect-parameterised-consumer: ${name} reads ${indirect}`;
+      continue;
+    }
+    consumers[name] = d.expr;
+    chosenDecl.set(name, d);
+  }
+  // A Consumer's captured names resolve at its DECLARATION site (Java's
+  // lexical scoping), but the chain substitutes them from the CHAIN site's
+  // bindings. Compare the two for every chosen Consumer, field or local,
+  // and diagnose any difference rather than rebind the capture (#2305
+  // review). A captured name bound to no Consumer at either site (e.g. a
+  // String constant, with a same-named Consumer local only in an unrelated
+  // method) is not a Consumer capture and is left alone.
+  for (const [name, d] of chosenDecl) {
+    const masked = maskLiterals(d.expr);
+    const declSite = bindAt(d.at);
+    for (const other of byName.keys()) {
+      if (other === name || !freeRefs(masked, other)) continue;
+      const atDecl = declSite.chosen.get(other) ?? (other in declSite.amb ? 'ambiguous' : undefined);
+      const atChain = chain.chosen.get(other) ?? (other in chain.amb ? 'ambiguous' : undefined);
+      if (atDecl === undefined && atChain === undefined) continue;
+      if (atDecl !== atChain || atDecl === 'ambiguous') {
+        delete consumers[name];
+        ambiguous[name] = `consumer-capture-mismatch: ${name} captures ${other}`;
+        break;
+      }
+    }
+  }
+  return { consumers, ambiguous };
 }
 
 /**
@@ -412,7 +591,7 @@ export function isIdentityHelper(src, name) {
   while ((m = decl.exec(code))) {
     // Skip call sites: a declaration is preceded by a return type.
     const before = code.slice(0, m.index).trimEnd();
-    if (!/[A-Za-z0-9_$>\]]$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
+    if (!/(?:[A-Za-z0-9_$\]]|(?<!-)>)$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
     const params = m[1].trim();
     const pm = /^(?:final\s+)?[A-Za-z_$][A-Za-z0-9_$.]*\s*(?:<[^()]*>)?\s+([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(params);
     if (!pm) return false;
@@ -427,6 +606,14 @@ export function isIdentityHelper(src, name) {
     const body = code.slice(open + 1, close).trim();
     if (!new RegExp(`^return\\s+${esc(pm[1])}\\s*;$`).test(body)) return false;
     found++;
+  }
+  // A bodyless (abstract/interface) declaration has no visible body, so the
+  // helper is not provably identity (#2305 review).
+  const bodyless = new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}\\s*\\(([^()]*)\\)\\s*(?:throws\\s[^{;]*)?;`, 'g');
+  while ((m = bodyless.exec(code))) {
+    const before = code.slice(0, m.index).trimEnd();
+    if (!/(?:[A-Za-z0-9_$\]]|(?<!-)>)$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
+    if (splitParams(m[1]).every((p) => /(?:[A-Za-z0-9_$\]]|(?<!-)>)\s+[A-Za-z_$][A-Za-z0-9_$]*$/.test(p))) return false;
   }
   return found > 0;
 }
@@ -510,7 +697,7 @@ export function isFieldReassigned(code, name) {
     const before = code.slice(0, m.index).trimEnd();
     if (before.endsWith('.')) continue; // some other object's member
     // A declaration initialiser is preceded by its type (`Consumer<…> x =`, `var x =`).
-    if (/[A-Za-z0-9_$>\]]$/.test(before) && !/(?:^|[^A-Za-z0-9_$])(?:return|else|case)$/.test(before)) continue;
+    if (/(?:[A-Za-z0-9_$\]]|(?<!-)>)$/.test(before) && !/(?:^|[^A-Za-z0-9_$])(?:return|else|case)$/.test(before)) continue;
     return true;
   }
   return false;
@@ -1028,7 +1215,7 @@ function opensNestedScope(m) {
 // depends on a runtime-parameterised Consumer — see expandParameterised).
 export function parseFile(src) {
   const clean = stripComments(src);
-  const consumers = collectConsumers(clean);
+  const consumerDecls = collectConsumerDecls(clean);
   const params = collectParameterisedConsumers(clean);
   const chains = [];
   let idx = 0;
@@ -1041,6 +1228,32 @@ export function parseFile(src) {
     // collect from the OUTERMOST one (#2264 review).
     const constants = collectConstants(clean, { from: method ? method.outerIndex : 0, to: at });
     const bindings = params ? parameterisedBindings(clean, at, params) : null;
+    const { consumers, ambiguous } = visibleConsumers(clean, consumerDecls, at, params ? params.fields : []);
+    // A chain that references a Consumer whose owner could not be decided gets
+    // that diagnostic as its reason, never a guessed model (#2305).
+    const chainText = maskLiterals(chainSource(clean, at));
+    // Follow named Consumers transitively (with a visited set against
+    // cycles): a diagnosed Consumer reached only through another Consumer's
+    // body must still reject the chain (#2305 review).
+    const diagnose = (parsed, bound) => {
+      const texts = [chainText];
+      const seen = new Set();
+      for (let i = 0; i < texts.length; i++) {
+        for (const name of Object.keys(bound)) {
+          if (seen.has(name) || !freeRefs(texts[i], name)) continue;
+          seen.add(name);
+          texts.push(maskLiterals(bound[name]));
+        }
+      }
+      for (const [name, diag] of Object.entries(ambiguous)) {
+        if (Object.hasOwn(bound, name)) continue;
+        if (texts.some((t) => freeRefs(t, name))) {
+          parsed.reason = diag;
+          break;
+        }
+      }
+      return parsed;
+    };
     if (bindings) {
       // Row lambdas are declared at class scope (the provider), so they never
       // see the chain method's `final` locals: a row lambda naming one would be
@@ -1065,7 +1278,7 @@ export function parseFile(src) {
           if (shadow !== undefined) { unbound = `${field} (row lambda names method-local ${shadow})`; continue; }
           bound[name] = expr;
         }
-        const parsed = parseChain(clean, at, constants, bound);
+        const parsed = diagnose(parseChain(clean, at, constants, bound), bound);
         // A field the row could not bind (non-identity helper, reassigned
         // field, non-lambda cell) must not be replayed as an opaque argument:
         // the chain is unresolved for that row (#2264 review).
@@ -1073,12 +1286,45 @@ export function parseFile(src) {
         chains.push({ ...parsed, index, variant: row.label });
       }
     } else {
-      chains.push({ ...parseChain(clean, at, constants, consumers), index, variant: null });
+      chains.push({ ...diagnose(parseChain(clean, at, constants, consumers), consumers), index, variant: null });
     }
     idx = at + 'Bpmn.createExecutableProcess'.length;
     index++;
   }
   return chains;
+}
+
+/**
+ * The source text of the createExecutableProcess chain at `at`: the head call
+ * plus its run of `.name(args)` calls, ending after `.done()` or at the first
+ * token that is not a chained call. Unlike statementText it never extends into
+ * sibling arguments of an enclosing call (`accept(chain, composed)`), so a
+ * Consumer used beside the chain cannot be attributed to it (#2305 review).
+ * Falls back to the whole statement when the chain is unbalanced.
+ */
+function chainSource(src, at) {
+  let i = at + 'Bpmn.createExecutableProcess'.length;
+  for (;;) {
+    while (i < src.length && /\s/.test(src[i])) i++;
+    if (src[i] === '(') {
+      const c = callArgs(src, i);
+      if (!c) return statementText(src, at);
+      i = c.end;
+      continue;
+    }
+    if (src[i] !== '.') return src.slice(at, i);
+    const mstart = i + 1;
+    let j = mstart;
+    while (j < src.length && /[A-Za-z0-9_]/.test(src[j])) j++;
+    if (j === mstart) return src.slice(at, i);
+    const name = src.slice(mstart, j);
+    i = j;
+    if (name === 'done') {
+      while (i < src.length && /\s/.test(src[i])) i++;
+      if (src[i] === '(') { const d = callArgs(src, i); return src.slice(at, d ? d.end : i); }
+      return src.slice(at, i);
+    }
+  }
 }
 
 /**
@@ -1094,7 +1340,7 @@ export function parseFile(src) {
  */
 function parameterisedBindings(src, at, params) {
   // String/char literals are masked so `"miBuilder"` is not a field use (#2264 review).
-  const text = maskLiterals(statementText(src, at));
+  const text = maskLiterals(chainSource(src, at));
   const code = maskLiterals(src);
   const refs = (name) => new RegExp(`(?<![A-Za-z0-9_$.])${name.replace(/\$/g, '\\$')}(?![A-Za-z0-9_$])`).test(text);
   // Each USE of field `f` in the statement is resolved at its own position, so
@@ -1118,8 +1364,17 @@ function parameterisedBindings(src, at, params) {
   // site: an overload of another arity would bind the wrong parameter (#2264
   // review). Arguments are not resolved positionally.
   if (method && method.params.length === 1) {
+    // A bare `name(field)` call site names its helper only by method name: if
+    // the file declares several one-parameter methods of that name (in nested
+    // classes, or overloads by type), which one the call reaches is not
+    // decided here, so every row is left unresolved with a diagnostic (#2305).
+    const owners = oneParamDeclarations(code, method.name);
     for (const p of method.consumerParams) {
       if (!refs(p)) continue;
+      if (owners > 1) {
+        out.push([p, `${p} (ambiguous method owner: ${owners} one-parameter ${method.name}(…) declarations)`]);
+        continue;
+      }
       // A helper parameter written before the chain no longer holds the
       // caller's value: bind it to a non-row key so every row is unresolved.
       if (isFieldReassigned(code.slice(method.index, at), p)) {
@@ -1147,6 +1402,24 @@ function parameterisedBindings(src, at, params) {
   return out.length ? out : null;
 }
 
+/** How many one-parameter method declarations named `name` the literal-masked `code` has. */
+function oneParamDeclarations(code, name) {
+  // Bodyless (abstract/interface) declarations end in `;` and count too; an
+  // invocation statement is excluded by the return-type check below and by
+  // requiring each bodyless parameter to be `Type name` (#2305 review).
+  const decl = new RegExp(`(?<![A-Za-z0-9_$.])${esc(name)}\\s*\\(([^()]*)\\)\\s*(?:throws\\s[^{;]*)?([{;])`, 'g');
+  let n = 0;
+  let m;
+  while ((m = decl.exec(code))) {
+    const before = code.slice(0, m.index).trimEnd();
+    if (!/(?:[A-Za-z0-9_$\]]|(?<!-)>)$/.test(before) || /(?:^|[^A-Za-z0-9_$])(?:return|new|throw)$/.test(before)) continue;
+    const ps = splitParams(m[1]);
+    if (m[2] === ';' && !ps.every((p) => /(?:[A-Za-z0-9_$\]]|(?<!-)>)\s+[A-Za-z_$][A-Za-z0-9_$]*$/.test(p))) continue;
+    if (ps.length === 1) n++;
+  }
+  return n;
+}
+
 function esc(name) {
   return name.replace(/\$/g, '\\$');
 }
@@ -1160,31 +1433,59 @@ function esc(name) {
  */
 function resolvesToField(code, pos, f) {
   const n = esc(f);
+  // A same-named field of an enclosing local/anonymous class is the binding,
+  // never the top-level field (#2305 review).
+  if (nestedClassFieldBrace(code, pos, f) >= 0) return false;
   // Parameters of EVERY method whose body encloses `pos` shadow the field —
   // including an outer method's parameter captured by an anonymous-class
   // method (#2264 review).
   for (const m of enclosingMethods(code, pos)) if (m.params.includes(f)) return false;
   const outer = enclosingMethod(code, pos);
   if (!outer) return true;
-  const scope = code.slice(outer.outerIndex, pos);
-  const local = new RegExp(`(?:\\bvar|(?<!\\b(?:return|throw|else|case|new|yield))[A-Za-z0-9_$>\\]])\\s+${n}\\s*[=;:]`, 'g');
+  return !shadowedByLocal(code, outer.outerIndex, pos, f);
+}
+
+/**
+ * Whether a local (any form) or lambda parameter named `f` declared in
+ * `code[from, pos)` is still in scope at `pos`. Fields of local/anonymous
+ * classes in that range are not locals (#2305 review).
+ */
+function shadowedByLocal(code, from, pos, f) {
+  const n = esc(f);
+  const scope = code.slice(from, pos);
+  const local = new RegExp(`(?:\\bvar|(?<!\\b(?:return|throw|else|case|new|yield))(?:[A-Za-z0-9_$\\]]|(?<!-)>))\\s+${n}\\s*[=;:]`, 'g');
   const lambda = new RegExp(`(?:(?<![A-Za-z0-9_$.])${n}\\s*->|\\([^()]*(?<![A-Za-z0-9_$.])${n}\\s*\\)\\s*->)`, 'g');
   // A binding shadows only while its lexical scope is still open at `pos`:
   // a local's enclosing block, or a lambda's body (#2264 review).
   for (const re of [local, lambda]) {
     let d;
     while ((d = re.exec(scope))) {
-      const start = outer.outerIndex + d.index + d[0].length;
-      if (scopeOpen(code, start, pos, re === lambda)) return false;
+      const start = from + d.index + d[0].length;
+      // A field of a local/anonymous class is not a method local (#2305 review).
+      if (re === local && inClassBody(code, from + d.index)) continue;
+      if (scopeOpen(code, start, pos, re === lambda)) return true;
     }
   }
-  return true;
+  return false;
+}
+
+/**
+ * Whether `f` at `pos` resolves to the field of the nested class whose body
+ * opens at `inner`: no parameter of a method declared inside that class
+ * shadows it (#2305 review).
+ */
+function resolvesToFieldOf(code, pos, f, inner) {
+  if (enclosingMethods(code, pos).some((m) => m.index > inner && m.params.includes(f))) return false;
+  // A local or lambda parameter declared inside that class (in one of its
+  // methods) before `pos` shadows the field too, whatever its initializer.
+  return !shadowedByLocal(code, inner + 1, pos, f);
 }
 
 /**
  * Whether a binding declared just before `from` is still in scope at `pos`:
  * no bracket opened before `from` closes in between. An expression-bodied
- * lambda (`isLambda`, body not a `{` block) also ends at a top-level `,`/`;`.
+ * lambda (`isLambda`, body not a `{` block) also ends at a top-level `,`/`;`;
+ * a block-bodied lambda ends at the `}` closing its body.
  */
 function scopeOpen(code, from, pos, isLambda) {
   let i = from;
@@ -1195,7 +1496,10 @@ function scopeOpen(code, from, pos, isLambda) {
     const c = code[k];
     if (c === '(' || c === '{' || c === '[') depth++;
     else if (c === ')' || c === '}' || c === ']') {
-      if (--depth < 0) {
+      // A block-bodied lambda's parameter goes out of scope at the `}` that
+      // closes its body (#2305 review).
+      if (--depth === 0 && isLambda && !exprLambda && k >= i) return false;
+      if (depth < 0) {
         // A local declared in a `for (...)` / `try (...)` header stays in
         // scope through the statement that header governs (#2264 review).
         if (c !== ')' || isLambda) return false;
@@ -1244,7 +1548,7 @@ function isDeclarationAt(code, pos, f) {
     if (close >= 0 && open >= 0 && !/[()]/.test(code.slice(open + 1, close)) && /^\)\s*->/.test(code.slice(close))) return true;
   }
   const before = code.slice(Math.max(0, pos - 80), pos);
-  if (/^\s*[=;:]/.test(after) && /(?:\bvar|(?<!\b(?:return|throw|else|case|new|yield))[A-Za-z0-9_$>\]])\s+$/.test(before)) return true;
+  if (/^\s*[=;:]/.test(after) && /(?:\bvar|(?<!\b(?:return|throw|else|case|new|yield))(?:[A-Za-z0-9_$\]]|(?<!-)>))\s+$/.test(before)) return true;
   return false;
 }
 
@@ -1283,7 +1587,7 @@ function enclosingMethod(src, at, all = null) {
     const before = src.slice(Math.max(0, m.index - 80), m.index);
     if (/\b(if|for|while|switch|catch|synchronized|new|return)\s*$/.test(before) ||
         ['if', 'for', 'while', 'switch', 'catch', 'synchronized'].includes(m[1])) continue;
-    if (!/[A-Za-z0-9_$>\]]\s+$/.test(before)) continue;
+    if (!/(?:[A-Za-z0-9_$\]]|(?<!-)>)\s+$/.test(before)) continue;
     // Only a method whose brace-matched body CONTAINS `at` encloses it — a
     // local/anonymous-class method that already ended does not (#2264 review).
     const open = m.index + m[0].length - 1;
@@ -1291,12 +1595,12 @@ function enclosingMethod(src, at, all = null) {
     if (body === null || open + 1 + body.length < at) continue;
     if (!first) first = m;
     last = m;
-    if (all) all.push({ params: paramNames(m[2]) });
+    if (all) all.push({ index: m.index, params: paramNames(m[2]) });
   }
   if (!last) return null;
   const consumerParams = [];
   const params = paramNames(last[2]);
-  for (const p of splitArgs(last[2])) {
+  for (const p of splitParams(last[2])) {
     if (!/\bConsumer\s*</.test(p)) continue;
     const name = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
     if (name) consumerParams.push(name[1]);
@@ -1304,9 +1608,109 @@ function enclosingMethod(src, at, all = null) {
   return { name: last[1], index: last.index, outerIndex: first.index, consumerParams, params };
 }
 
+/**
+ * Split a declaration parameter list on top-level commas, treating generic
+ * `<…>` as nesting so `Map<String, String> v` stays one parameter (#2305 review).
+ */
+function splitParams(list) {
+  const out = [];
+  let depth = 0;
+  let cur = '';
+  for (const c of list) {
+    if (c === '<' || c === '(' || c === '[' || c === '{') depth++;
+    else if (c === '>' || c === ')' || c === ']' || c === '}') depth = Math.max(0, depth - 1);
+    if (c === ',' && depth === 0) { out.push(cur.trim()); cur = ''; } else cur += c;
+  }
+  if (cur.trim() !== '') out.push(cur.trim());
+  return out;
+}
+
+/**
+ * Whether offset `at` of literal-masked `code` sits directly in a class body
+ * (named, local, or anonymous `new X(…) {`), not inside a method/block.
+ */
+function inClassBody(code, at) {
+  return classBodyBrace(code, at) >= 0;
+}
+
+/**
+ * The index of the `{` opening the class body (named, local, or anonymous)
+ * that `at` sits directly in, or -1 when `at` is inside a method/block.
+ */
+function classBodyBrace(code, at) {
+  let depth = 0;
+  for (let i = at - 1; i >= 0; i--) {
+    const c = code[i];
+    if (c === '}') depth++;
+    else if (c === '{') {
+      if (depth > 0) { depth--; continue; }
+      return isClassBodyOpen(code, i) ? i : -1;
+    }
+  }
+  return -1;
+}
+
+/** Whether the `{` at `i` of literal-masked `code` opens a class body. */
+function isClassBodyOpen(code, i) {
+  const head = code.slice(Math.max(0, i - 200), i);
+  if (/\b(?:class|interface|enum|record)\s+[A-Za-z_$][^;{}()]*$/.test(head)) return true;
+  // anonymous class: `new Type<…>(…) {` — balance the argument parens back.
+  let j = head.trimEnd().length - 1;
+  if (head[j] !== ')') return false;
+  let pd = 0;
+  for (; j >= 0; j--) {
+    if (head[j] === ')') pd++;
+    else if (head[j] === '(' && --pd === 0) break;
+  }
+  return j > 0 && /\bnew\s+[A-Za-z_$][A-Za-z0-9_$.<>,\s?]*$/.test(head.slice(0, j));
+}
+
+/**
+ * The `{` of the innermost class body nested inside a method (a local or
+ * anonymous class) that encloses `pos` and directly declares a field named
+ * `f`, or -1 (#2305 review). Such a field shadows every outer local,
+ * parameter, and top-level field of that name throughout the class body,
+ * regardless of declaration order.
+ */
+function nestedClassFieldBrace(code, pos, f) {
+  const decl = new RegExp(`(?:[A-Za-z0-9_$\\]]|(?<!-)>)\\s+${esc(f)}\\s*[=;,]`, 'g');
+  let depth = 0;
+  for (let i = pos - 1; i >= 0; i--) {
+    const c = code[i];
+    if (c === '}') depth++;
+    else if (c === '{') {
+      if (depth > 0) { depth--; continue; }
+      if (isClassBodyOpen(code, i) && enclosingMethod(code, i) !== null) {
+        const body = matchBrace(code, i);
+        if (body !== null) {
+          let d;
+          decl.lastIndex = 0;
+          while ((d = decl.exec(body))) {
+            // A method parameter (`void h(String f, int n)`) sits inside
+            // parens; only a paren-depth-0 declaration is a field.
+            if (parenDepth(body, d.index) !== 0) continue;
+            if (classBodyBrace(code, i + 1 + d.index + 1) === i) return i;
+          }
+        }
+      }
+    }
+  }
+  return -1;
+}
+
+/** Unclosed `(` count in `s[0, end)`. */
+function parenDepth(s, end) {
+  let p = 0;
+  for (let k = 0; k < end; k++) {
+    if (s[k] === '(') p++;
+    else if (s[k] === ')' && p > 0) p--;
+  }
+  return p;
+}
+
 function paramNames(list) {
   const out = [];
-  for (const p of splitArgs(list)) {
+  for (const p of splitParams(list)) {
     const pn = /([A-Za-z_$][A-Za-z0-9_$]*)\s*$/.exec(p);
     if (pn) out.push(pn[1]);
   }

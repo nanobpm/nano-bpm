@@ -156,6 +156,8 @@ impl Node {
         let mut cmd = server_command();
         cmd.env("NANOBPMN_DATA_DIR", data_dir)
             .env("NANOBPMN_NODES", nodes)
+            // #2302: a multi-node topology refuses to start without a secret.
+            .env("NANOBPMN_CLUSTER_SECRET", "e2e-cluster-secret")
             .env("NANOBPMN_NODE_ID", node_id.to_string())
             .env("NANOBPMN_PARTITIONS", NUM_PARTITIONS.to_string())
             .env("PORT", port.to_string());
@@ -301,6 +303,25 @@ fn boot_cluster(scratch: &ScratchDir) -> (Node, Node) {
             body_has_demo(&body),
             "demo definition never replicated: {body}"
         );
+    }
+
+    // Peer-link barrier. Node 0 boots first, so its early dials to node 1 fail
+    // and open node 0's per-peer circuit-breaker (500 ms cooldown). The
+    // definition barrier above does not cross the command-forwarding link, so
+    // without this a test's first forwarded command can land inside the
+    // cooldown and get `503 circuit-open`. Cancelling a nonexistent instance on
+    // a partition the OTHER node owns is forwarded over that link and answers
+    // 404 only once the link is up (503 while the breaker is open); it mutates
+    // no state, so tests that count instances or jobs are unaffected.
+    for (node, peer_partition) in [(&node0, 1u64), (&node1, 0u64)] {
+        let missing_key = (peer_partition << 51) | 1;
+        let (status, body) = node.request_until(
+            "POST",
+            &path(&format!("/process-instances/{missing_key}/cancellation")),
+            Some("{}"),
+            |status, _| status == 404,
+        );
+        assert_eq!(status, 404, "peer link never came up: {body}");
     }
     (node0, node1)
 }
