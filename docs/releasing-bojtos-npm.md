@@ -18,8 +18,8 @@ the Rust in-browser engine — to npm.
 - Authentication is **npm OIDC trusted publishing** — there is no `NPM_TOKEN`.
   CI mints a short-lived publish token from GitHub OIDC; the package is bound to
   this repo + workflow on npmjs.com (one-time, below).
-- Provenance is disabled (`NPM_CONFIG_PROVENANCE=false`) — it requires a public
-  source repository, and nano-bpm is private.
+- Provenance is enabled (`NPM_CONFIG_PROVENANCE=true`, #2288): nano-bpm is
+  public, so each publish carries a signed npm provenance attestation.
 
 ## One-time setup
 
