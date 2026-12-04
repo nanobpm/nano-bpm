@@ -31,6 +31,14 @@
 //      (fails on a digest mismatch) and checks a pattern download against the
 //      run's build legs (scripts/verify-release-artifacts.sh) before signing;
 //      only publishing jobs hold `contents: write`.
+//   7. A publishing job runs only when every job it needs SUCCEEDED: no
+//      job-level `continue-on-error:` on it or any job it (transitively) needs,
+//      its `if:` keeps the success() gate, and `needs.<job>.result` is only ever
+//      compared `== 'success'` (#2462).
+//   Every workflow is decoded with a real YAML parser (the pinned `yaml` package,
+//   scripts/package.json) and the gates are judged on decoded values: a workflow
+//   that does not parse, or a publishing job that uses an anchor, alias, merge key,
+//   explicit tag or a key this guard does not know, fails closed (#2462).
 //   Rule 1 is ordered: SHA256SUMS is written, then attested, before the first
 //   publishing step of the job.
 //
@@ -43,14 +51,19 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { isPair, isScalar, parse, parseDocument, stringify, visit } from 'yaml';
+
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 const WORKFLOWS = join(root, '.github', 'workflows');
 
-/** Workflow texts with full-line and trailing comments stripped. */
+/** Workflows: raw text, and the canonical decoded text every rule reads (see parseWorkflow). */
 function workflows() {
   return readdirSync(WORKFLOWS)
     .filter((f) => /\.ya?ml$/.test(f))
-    .map((file) => ({ file, text: stripComments(readFileSync(join(WORKFLOWS, file), 'utf8')) }));
+    .map((file) => {
+      const raw = readFileSync(join(WORKFLOWS, file), 'utf8');
+      return { file, raw, text: parseWorkflow(raw).text };
+    });
 }
 
 export function stripComments(text) {
@@ -97,18 +110,72 @@ export function publishesBinaryAssets(text) {
 }
 
 /**
- * Split a workflow into its top-level preamble and its jobs (2-space keys
- * under `jobs:`), so every rule is checked against the job that publishes,
- * never satisfied by a sibling job.
+ * Parse a workflow with a real YAML parser and re-emit it in one canonical layout (#2462).
+ * Every check below reads DECODED values: quoted or escaped keys, block scalars with blank
+ * lines, flow collections and comments all decode before any rule looks at them, so no
+ * spelling of a key or condition can slip past a text matcher. Returns `doc` (the parsed
+ * object), `text` (canonical: 2-space indent, plain keys, no comments, no line folding),
+ * `errors` (parse errors: fail closed) and `hazards` (anchors, aliases, merge keys and explicit
+ * tags, each with the job it sits in, or null outside `jobs:`). A hazard in a publishing job,
+ * or outside `jobs:` in a workflow that publishes, is a violation: it could hide a gate.
  */
-export function splitJobs(text) {
+export function parseWorkflow(raw) {
+  const d = parseDocument(raw, { merge: false, uniqueKeys: true, prettyErrors: false });
+  const errors = d.errors.map((e) => `does not parse as YAML: ${e.message.split('\n')[0]}`);
+  if (errors.length) return { doc: null, text: '', errors, hazards: [] };
+  // Where each anchor, alias, merge key or tag sits: the job it is under (null: outside `jobs:`).
+  const hazards = [];
+  const where = (path) => {
+    const pairs = path.filter((n) => isPair(n));
+    if (!pairs.length || !isScalar(pairs[0].key) || pairs[0].key.value !== 'jobs') return null;
+    return pairs[1] && isScalar(pairs[1].key) ? String(pairs[1].key.value) : null;
+  };
+  visit(d, {
+    Alias(_, n, path) { hazards.push({ job: where(path), why: `uses a YAML alias (*${n.source}); spell every key and condition out` }); },
+    Node(_, n, path) {
+      if (n.anchor) hazards.push({ job: where(path), why: `uses a YAML anchor (&${n.anchor}); spell every key and condition out` });
+      if (n.tag) hazards.push({ job: where(path), why: `uses an explicit YAML tag (${n.tag})` });
+    },
+    Pair(_, p, path) {
+      if (isScalar(p.key) && p.key.value === '<<') hazards.push({ job: where([...path, p]), why: 'uses a YAML merge key (<<)' });
+    },
+  });
+  const doc = d.toJS({ maxAliasCount: 1000 }) ?? {};
+  // Shell comments never execute and a continuation never crosses a step: strip comments and
+  // join continuations inside each step's decoded `run:` only, so a commented-out safeguard is
+  // not counted and a trailing `\` cannot swallow the next step's line.
+  for (const job of isMap(doc) && isMap(doc.jobs) ? Object.values(doc.jobs) : [])
+    for (const st of isMap(job) && Array.isArray(job.steps) ? job.steps : [])
+      if (isMap(st) && typeof st.run === 'string') st.run = stripComments(st.run);
+  const text = (stringify(doc, { lineWidth: 0, minContentWidth: 0, indent: 2, indentSeq: true }));
+  return { doc: isMap(doc) ? doc : {}, text, errors, hazards };
+}
+
+/** Workflow job keys this guard understands; anything else on a publishing job fails closed. */
+const JOB_KEYS = new Set(['name', 'needs', 'runs-on', 'permissions', 'environment', 'concurrency', 'outputs', 'env',
+  'defaults', 'if', 'steps', 'timeout-minutes', 'strategy', 'container', 'services', 'continue-on-error']);
+/** Step keys this guard understands; anything else on a publishing job's step fails closed. */
+const STEP_KEYS = new Set(['id', 'if', 'name', 'uses', 'run', 'shell', 'with', 'env', 'continue-on-error',
+  'timeout-minutes', 'working-directory']);
+
+const isMap = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
+/** A step that is conditional or tolerates failure (decoded keys). */
+const gatedStep = (o) => isMap(o) && (Object.hasOwn(o, 'if') || Object.hasOwn(o, 'continue-on-error'));
+
+/**
+ * Split a canonical workflow into its top-level preamble and its jobs (2-space keys
+ * under `jobs:`), so every rule is checked against the job that publishes,
+ * never satisfied by a sibling job. Each job carries its decoded object as `obj`.
+ */
+export function splitJobs(text, doc = parse(text) ?? {}) {
   const lines = text.split('\n');
   const at = lines.findIndex((l) => /^jobs:\s*$/.test(l));
   if (at < 0) return { preamble: text, jobs: [] };
   const jobs = [];
   for (const l of lines.slice(at + 1)) {
     const m = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(l);
-    if (m) jobs.push({ name: m[1], text: '' });
+    if (m) jobs.push({ name: m[1], text: '', obj: isMap(doc.jobs) ? doc.jobs[m[1]] : undefined });
+    else if (/^\S/.test(l)) break;
     else if (jobs.length) jobs[jobs.length - 1].text += `${l}\n`;
   }
   return { preamble: lines.slice(0, at).join('\n'), jobs };
@@ -130,23 +197,19 @@ const PUBLISH_STEP = { test: (t) => publishesBinaryAssets(t) };
 /** Steps that point consumers at a release: the plugin marker bump or an S3 mirror. */
 const POINTER = /\baws s3 (?:cp|sync|mv)\b|nanobpmn-binary\.json/;
 
-/** Matches a step-level key, whether it opens the step (`- key:`) or follows it. */
-const STEP_KEY = (key) => new RegExp(`^(?: {6}- | {8})${key.source}:`, 'm');
-/** A step-level key's value ('' when absent), folding block-scalar continuation lines (indent > 8). */
-function stepKeyValue(step, key) {
-  const m = new RegExp(`^(?: {6}- | {8})${key}:([^\\n]*(?:\\n {9,}[^\\n]*)*)`, 'm').exec(step);
-  return m ? m[1].replace(/\s+/g, ' ') : '';
-}
-
 /**
- * Whether a publish `if:` keeps the default success() gate: an allow-list, so the only
+ * Whether a DECODED `if:` value keeps the default success() gate: an allow-list, so the only
  * status function permitted is a plain, un-negated `success()`, and when it is present it
  * must be mandatory: the whole condition is `success()` or `success() && <rest>`, where
  * `<rest>` has no `||` and no further status call (so `success() || x` and
- * `success() == false` cannot reopen publishing after a failed signing step).
+ * `success() == false` cannot reopen publishing after a failed signing step). An absent
+ * condition (undefined) keeps the gate; a non-scalar one fails closed.
  */
 export function keepsSuccessGate(cond) {
-  const expr = cond.replace(/\$\{\{|\}\}/g, ' ').trim().replace(/^[>|][-+]?\s*/, '');
+  if (cond === undefined || cond === null) return true;
+  if (typeof cond === 'boolean' || typeof cond === 'number') return true;
+  if (typeof cond !== 'string') return false;
+  const expr = cond.replace(/\$\{\{|\}\}/g, ' ').trim();
   const calls = [...expr.matchAll(/(!?)\s*\b(success|failure|always|cancelled)\s*\(/gi)];
   if (!calls.every(([, neg, fn]) => fn.toLowerCase() === 'success' && !neg)) return false;
   if (calls.length === 0) return true;
@@ -156,34 +219,38 @@ export function keepsSuccessGate(cond) {
   return !rest.includes('||') && !/\b(success|failure|always|cancelled)\s*\(/i.test(rest);
 }
 
-/** A job's steps in order (texts), split on `      - ` items under `    steps:`. */
+/** A job's steps in order: canonical texts (`text`) paired with decoded objects (`obj`). */
 function jobSteps(job) {
-  const lines = job.split('\n');
+  const lines = job.text.split('\n');
   const at = lines.findIndex((l) => /^ {4}steps:\s*$/.test(l));
   const out = [];
   for (const l of at < 0 ? [] : lines.slice(at + 1)) {
+    if (/^ {4}\S/.test(l)) break;
     if (/^ {6}- /.test(l)) out.push(`${l}\n`);
     else if (out.length) out[out.length - 1] += `${l}\n`;
   }
-  return out;
+  const objs = isMap(job.obj) && Array.isArray(job.obj.steps) ? job.obj.steps : [];
+  return out.map((text, i) => ({ text, obj: objs[i] }));
 }
 
-const DOWNLOAD = /uses:\s*actions\/download-artifact@(\S+)/;
+const DOWNLOAD = /^actions\/download-artifact@(\S+)$/;
 /** download-artifact refs that FAIL on a digest mismatch (v8+; v7 only warns). Pin comments are stripped, so pins are listed by SHA. */
 const DOWNLOAD_FAILS_ON_MISMATCH = /^(?:9000827ccba6bdab643e8b6fd33ac0654aef8333|v(?:[89]|[1-9]\d+)(?:\.\d+)*)$/;
 const VERIFY_SET = /\bscripts\/verify-release-artifacts\.sh\b/;
+/** The download-artifact ref a step uses, or undefined. */
+const downloadRef = (o) => (isMap(o) && typeof o.uses === 'string' ? DOWNLOAD.exec(o.uses.trim())?.[1] : undefined);
 
 /**
  * Why one download-artifact step is unsafe (shared by publishing and build jobs): its ref must
  * fail on a digest mismatch (v8.0.2+), `digest-mismatch` unset or `error`, and the step must
  * neither be conditional nor tolerate failure, or a mismatch no longer stops the job.
  */
-export function downloadStepViolations(t, ref) {
+export function downloadStepViolations(o, ref) {
   const why = [];
   if (!DOWNLOAD_FAILS_ON_MISMATCH.test(ref)) why.push('downloads artifacts with an actions/download-artifact ref that does not fail on a digest mismatch (pin v8.0.2+)');
-  const dm = stepWithValue(t, 'digest-mismatch');
+  const dm = stepWithValue(o, 'digest-mismatch');
   if (dm !== undefined && dm.toLowerCase() !== 'error') why.push('download-artifact must keep `digest-mismatch: error`');
-  if (STEP_KEY(/(?:if|continue-on-error)/).test(t))
+  if (gatedStep(o))
     why.push('the artifact download must not be conditional (`if:`) or tolerate failure (`continue-on-error:`)');
   return why;
 }
@@ -195,32 +262,96 @@ export function downloadStepViolations(t, ref) {
  */
 export function downloadArtifactViolations(steps, sumAt) {
   const why = [];
-  steps.forEach((t, i) => {
-    const m = DOWNLOAD.exec(t);
-    if (!m) return;
-    why.push(...downloadStepViolations(t, m[1]));
-    if (stepWithValue(t, 'pattern') !== undefined) {
-      const v = steps.findIndex((u, j) => j > i && VERIFY_SET.test(u));
+  steps.forEach(({ obj }, i) => {
+    const ref = downloadRef(obj);
+    if (ref === undefined) return;
+    why.push(...downloadStepViolations(obj, ref));
+    if (stepWithValue(obj, 'pattern') !== undefined) {
+      const v = steps.findIndex((u, j) => j > i && VERIFY_SET.test(u.text));
       if (v < 0 || (sumAt >= 0 && v > sumAt))
         why.push('a pattern download must be verified complete (verify-release-artifacts.sh) before SHA256SUMS is written');
-      else if (STEP_KEY(/(?:if|continue-on-error)/).test(steps[v]))
+      else if (gatedStep(steps[v].obj))
         why.push('the artifact-set check must not be conditional (`if:`) or tolerate failure (`continue-on-error:`)');
     }
   });
   return why;
 }
 
-/** A `with:` input's value on a step (quotes stripped), or undefined when unset. */
-function stepWithValue(step, key) {
-  const m = new RegExp(`^ {10}${key}:\\s*([^\\n]*)`, 'm').exec(step);
-  return m ? m[1].trim().replace(/^["']|["']$/g, '') : undefined;
+/** A decoded `with:` input's value on a step (as a string), or undefined when unset. */
+function stepWithValue(o, key) {
+  const w = isMap(o) && isMap(o.with) ? o.with : {};
+  return Object.hasOwn(w, key) ? String(w[key]) : undefined;
+}
+
+/**
+ * The job names in a DECODED `needs:` value (a string or a list of strings). Returns null for
+ * any other shape (an expression, a map, a non-string item), so the caller fails closed
+ * instead of silently skipping a dependency.
+ */
+export function jobNeeds(needs) {
+  if (needs === undefined) return [];
+  const items = typeof needs === 'string' ? [needs] : Array.isArray(needs) ? needs : null;
+  if (!items || !items.every((n) => typeof n === 'string' && /^[\w-]+$/.test(n))) return null;
+  return items;
+}
+
+/**
+ * Why a publishing job's job-level gate lets it run past a failed, skipped or tolerated
+ * dependency (#2462), judged on the decoded jobs map: neither it nor any (transitive) needed
+ * job may set `continue-on-error:`, its keys and its steps' keys must all be known, its `if:`
+ * must keep the implicit success() gate, and any `needs.<job>.result` it reads must be
+ * compared `== 'success'`.
+ */
+export function jobGateViolations(jobsObj, name) {
+  const why = [];
+  const jobs = isMap(jobsObj) ? jobsObj : {};
+  const seen = new Set();
+  const walk = (n) => {
+    if (seen.has(n)) return;
+    seen.add(n);
+    const j = Object.hasOwn(jobs, n) ? jobs[n] : undefined;
+    if (!isMap(j)) { why.push(`needs unknown job ${n}`); return; }
+    if (Object.hasOwn(j, 'continue-on-error'))
+      why.push(n === name ? 'a publishing job must not set `continue-on-error:`'
+        : `needed job ${n} must not set \`continue-on-error:\` (its failure must stop the publish)`);
+    const deps = jobNeeds(j.needs);
+    if (deps === null) { why.push(`job ${n} has a \`needs:\` value this guard cannot parse`); return; }
+    for (const d of deps) walk(d);
+  };
+  walk(name);
+  const job = isMap(jobs[name]) ? jobs[name] : {};
+  for (const k of Object.keys(job)) if (!JOB_KEYS.has(k)) why.push(`a publishing job has a key this guard does not know: ${JSON.stringify(k)}`);
+  if (Object.hasOwn(job, 'steps') && !Array.isArray(job.steps)) why.push('a publishing job\'s `steps:` must be a list');
+  for (const s of Array.isArray(job.steps) ? job.steps : []) {
+    if (!isMap(s)) { why.push('a publishing job has a step that is not a mapping'); continue; }
+    for (const k of Object.keys(s)) if (!STEP_KEYS.has(k)) why.push(`a publishing job has a step key this guard does not know: ${JSON.stringify(k)}`);
+  }
+  const cond = job.if;
+  if (!keepsSuccessGate(cond)) why.push('a publishing job may only use `success()` as its status check');
+  const c = typeof cond === 'string' ? cond : '';
+  for (const m of c.matchAll(/needs\.([\w-]+)\.result\s*(==|!=)\s*'?(\w+)'?/g))
+    if (m[2] !== '==' || m[3] !== 'success') why.push(`requires needs.${m[1]}.result == 'success'`);
+  if (/needs\.[\w-]+\.result/.test(c.replace(/needs\.[\w-]+\.result\s*(?:==|!=)\s*'?\w+'?/g, '')))
+    why.push('compare every needs.<job>.result to \'success\'');
+  return why;
 }
 
 /** Why a workflow breaks rules 1-4 (empty when it is clean). */
-export function binaryViolations(text) {
+export function binaryViolations(raw) {
   const why = [];
-  const { preamble, jobs } = splitJobs(text);
-  for (const { name, text: job } of jobs.length ? jobs : [{ name: '(top level)', text }]) {
+  // Every rule reads the decoded workflow; one that cannot be decoded safely fails closed (#2462).
+  const parsed = parseWorkflow(raw);
+  if (parsed.errors.length) return parsed.errors;
+  const { doc, text } = parsed;
+  const { preamble, jobs } = splitJobs(text, doc);
+  // Every decoded job must be one this guard split out, or a job could escape every rule.
+  for (const k of isMap(doc.jobs) ? Object.keys(doc.jobs) : [])
+    if (!jobs.some((j) => j.name === k)) why.push(`job ${JSON.stringify(k)} has a name this guard cannot check (use [A-Za-z0-9_-])`);
+  const publishing = new Set(jobs.filter((j) => publishesBinaryAssets(j.text)).map((j) => j.name));
+  for (const h of parsed.hazards)
+    if (h.job === null ? publishesBinaryAssets(text) : publishing.has(h.job)) why.push(h.job === null ? h.why : `${h.job}: ${h.why}`);
+  for (const jobRec of jobs.length ? jobs : [{ name: '(top level)', text, obj: doc }]) {
+    const { name, text: job } = jobRec;
     const perms = effectivePermissions(preamble, job);
     if (publishesBinaryAssets(job)) {
       // A writer, not a `sha256sum --check` of an existing manifest.
@@ -231,20 +362,20 @@ export function binaryViolations(text) {
       else if (!/subject-checksums:\s*\S*SHA256SUMS\b/.test(attest[1]))
         why.push(`${name}: attestation does not cover the files listed in SHA256SUMS (subject-checksums)`);
       // Ordered: manifest written, then attested, then the first publish.
-      const steps = jobSteps(job);
-      const first = (re) => steps.findIndex((t) => re.test(t));
+      const steps = jobSteps(jobRec);
+      const first = (re) => steps.findIndex((t) => re.test(t.text));
       const sumAt = first(SUMS_WRITER), attAt = first(/uses:\s*actions\/attest-build-provenance@/), pubAt = first(PUBLISH_STEP);
       if (sumAt >= 0 && attAt >= 0 && pubAt >= 0 && !(sumAt < attAt && attAt < pubAt))
         why.push(`${name}: SHA256SUMS must be written, then attested, before any asset is published`);
       // The manifest writer always runs and its failure stops the job, or a stale manifest could be attested.
-      if (sumAt >= 0 && STEP_KEY(/(?:if|continue-on-error)/).test(steps[sumAt]))
+      if (sumAt >= 0 && gatedStep(steps[sumAt].obj))
         why.push(`${name}: the SHA256SUMS writer must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
       // The signing step always runs and its failure stops the job.
-      if (attAt >= 0 && STEP_KEY(/(?:if|continue-on-error)/).test(steps[attAt]))
+      if (attAt >= 0 && gatedStep(steps[attAt].obj))
         why.push(`${name}: the attestation step must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
       // A publish must not override the default success() gate, or a failed signing step need not stop it.
-      for (const t of steps.filter((s) => PUBLISH_STEP.test(s)))
-        if (!keepsSuccessGate(stepKeyValue(t, 'if')))
+      for (const t of steps.filter((s) => PUBLISH_STEP.test(s.text)))
+        if (!keepsSuccessGate(t.obj?.if))
           why.push(`${name}: a publishing step may only use \`success()\` as its status check`);
       // Downloaded build artifacts: digest-checked (download-artifact v8+, mismatch = error) and,
       // for a pattern download, verified complete against the build matrix before signing.
@@ -254,7 +385,7 @@ export function binaryViolations(text) {
       // draft) is re-verified as downloaded before any pointer (plugin marker, S3 mirror)
       // selects it; the mirror redistributes only that verified copy.
       const GH_WRITE = /\bgh release (?:upload|create|edit)\b|scripts\/publish-release-assets\.sh\b/;
-      const ghPubAt = steps.findLastIndex((t) => GH_WRITE.test(t));
+      const ghPubAt = steps.findLastIndex((t) => GH_WRITE.test(t.text));
       const preAt = first(/\bscripts\/verify-release-dir\.sh\b/);
       const postAt = first(/\bscripts\/verify-published-release\.sh\b/);
       const ptrAt = first(POINTER);
@@ -262,27 +393,31 @@ export function binaryViolations(text) {
         why.push(`${name}: run scripts/verify-release-dir.sh after attestation and before any asset is published`);
       if (ghPubAt >= 0 && ptrAt >= 0 && !(postAt > ghPubAt && postAt < ptrAt))
         why.push(`${name}: run scripts/verify-published-release.sh after the release is published and before any pointer or mirror selects it`);
-      if (postAt >= 0 && !/verify-published-release\.sh\s+(?:\S+\s+){4}\S*\bSHA256SUMS\b/.test(steps[postAt]))
+      if (postAt >= 0 && !/verify-published-release\.sh\s+(?:\S+\s+){4}\S*\bSHA256SUMS\b/.test(steps[postAt].text))
         why.push(`${name}: pass the locally verified SHA256SUMS to scripts/verify-published-release.sh so a valid subset cannot pass`);
       // A pointer (marker bump, S3 mirror) must not run after a failed verification either.
-      for (const t of steps.filter((s) => POINTER.test(s)))
-        if (!keepsSuccessGate(stepKeyValue(t, 'if')))
+      for (const t of steps.filter((s) => POINTER.test(s.text)))
+        if (!keepsSuccessGate(t.obj?.if))
           why.push(`${name}: a pointer step (plugin marker, S3 mirror) may only use \`success()\` as its status check`);
       for (const at of [preAt, postAt])
-        if (at >= 0 && (STEP_KEY(/(?:if|continue-on-error)/).test(steps[at])))
+        if (at >= 0 && gatedStep(steps[at].obj))
           why.push(`${name}: release verification steps must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
-      for (const t of steps.filter((x) => /\baws s3 (?:cp|sync|mv)\b/.test(x)))
-        if (/\bdist\b/.test(t)) why.push(`${name}: mirror only the verified published copy, never the local \`dist\``);
+      for (const t of steps.filter((x) => /\baws s3 (?:cp|sync|mv)\b/.test(x.text)))
+        if (/\bdist\b/.test(t.text)) why.push(`${name}: mirror only the verified published copy, never the local \`dist\``);
       if (!grants(perms, 'id-token') || !grants(perms, 'attestations'))
         why.push(`${name}: attestation needs \`id-token: write\` and \`attestations: write\` on this job`);
     }
+    // Job-level gate (#2462): a publishing job, and every job it needs, may not tolerate
+    // failure, and the publishing job may only run when every needed job SUCCEEDED, so a
+    // failed or skipped build/signing job can never be published around.
+    if (publishesBinaryAssets(job)) for (const d of jobGateViolations(doc.jobs, name)) why.push(`${name}: ${d}`);
     // Jobs that feed a publisher (a build leg downloading sources) must also fail on a digest
     // mismatch, or a tampered input is built into a binary that is then validly attested.
     if (!publishesBinaryAssets(job) && publishesBinaryAssets(text))
-      for (const t of jobSteps(job)) {
-        const m = DOWNLOAD.exec(t);
-        if (!m) continue;
-        for (const d of downloadStepViolations(t, m[1])) why.push(`${name}: ${d}`);
+      for (const { obj } of jobSteps(jobRec)) {
+        const ref = downloadRef(obj);
+        if (ref === undefined) continue;
+        for (const d of downloadStepViolations(obj, ref)) why.push(`${name}: ${d}`);
       }
     // Release write access belongs to the publishing job: a build leg must not hold it,
     // whether inherited from the workflow or granted in its own block.
@@ -404,8 +539,10 @@ export function splitSteps(text) {
 }
 
 /** Why an npm publishing step lacks provenance in its effective env (step, then job, then workflow). */
-export function npmPublishViolations(text) {
+export function npmPublishViolations(raw) {
   const why = [];
+  const { text, errors } = parseWorkflow(raw);
+  if (errors.length) return errors;
   for (const s of splitSteps(text)) {
     if (!NPM_PUBLISH.test(s.text)) continue;
     if (!stepProvenance(s))
@@ -455,7 +592,7 @@ test('binaryViolations: an unverifiable, credentialed publish is flagged', () =>
     'jobs:',
     '  publish:',
     '    steps:',
-    '      - env: { GH_TOKEN: ${{ secrets.C8CTL_PLUGIN_REPO_TOKEN }} }',
+    '      - env: { GH_TOKEN: "${{ secrets.C8CTL_PLUGIN_REPO_TOKEN }}" }',
     '        run: gh release upload binaries dist/* --repo "$PLUGIN_REPO" --clobber',
     '      - run: aws s3 cp dist/x s3://b/x',
   ].join('\n');
@@ -572,10 +709,49 @@ test('binaryViolations: a publish step overriding the success() gate is flagged'
   const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
   for (const cond of ['always()', '${{ failure() }}', '!cancelled()', '${{ !success() }}', '! success()', '>-\n          ${{ always() }}', 'success() || always()', '${{ success() || github.ref == \'refs/heads/main\' }}', 'success() == false', '${{ success() != true }}', 'success() && x || true', 'github.ref == \'x\' || success()', 'Always()', '${{ FAILURE() }}', '!Cancelled()', 'Success() || always()', 'SUCCESS() && ALWAYS()']) {
     for (const bad of [GOOD.replace(pub, `${pub}\n        if: ${cond}`), GOOD.replace(pub, `      - if: ${cond}\n        run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x`)])
-      assert.match(binaryViolations(bad).join('\n'), /may only use `success\(\)`/, cond);
+      // A leading `!` is a YAML tag, rejected before the condition is judged.
+      assert.match(binaryViolations(bad).join('\n'), /may only use `success\(\)`|explicit YAML tag/, cond);
   }
   for (const ok of ['success()', '${{ success() && github.ref == \'refs/heads/main\' }}', '>-\n          success()'])
     assert.deepEqual(binaryViolations(GOOD.replace(pub, `${pub}\n        if: ${ok}`)), [], ok);
+});
+
+test('keepsSuccessGate: judges the decoded condition (#2462)', () => {
+  for (const cond of ['always()', '${{ !success() }}', 'success() || always()', { a: 1 }, ['success()']])
+    assert.equal(keepsSuccessGate(cond), false, JSON.stringify(cond));
+  for (const ok of [undefined, true, 'success()', "${{ success() && !contains(github.ref, 'x') }}", '${{ success() && a != b }}', ''])
+    assert.equal(keepsSuccessGate(ok), true, JSON.stringify(ok));
+});
+
+test('YAML spellings decode before the gate is judged: escapes, quotes, block scalars (#2462)', () => {
+  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  // Escaped keys and escaped condition text decode to `if: always()`.
+  for (const line of ['"\\u0069f": always()', '"\\x69f": "always\\u0028\\u0029"', "'if': \"\\x61lways()\"", 'if: >-\n          github.ref_type == \'tag\'\n\n          || always()'])
+    assert.match(binaryViolations(GOOD.replace(pub, `${pub}\n        ${line}`)).join('\n'), /may only use `success\(\)`/, line);
+  // Unknown once decoded (trailing space): fail closed.
+  assert.match(binaryViolations(GOOD.replace('  publish:\n', '  publish:\n    "continue-on-error\\u0020": true\n')).join('\n'), /key this guard does not know/);
+  assert.match(binaryViolations(GOOD.replace('  publish:\n', '  publish:\n    "\\x6eeeds": true\n')).join('\n'), /`needs:` value this guard cannot parse/);
+  assert.match(binaryViolations(GOOD.replace('  publish:\n', '  publish:\n    "continue-on-\\x65rror": true\n')).join('\n'), /must not set `continue-on-error:`/);
+  assert.match(binaryViolations(GOOD.replace(pub, `${pub}\n        timeout: 5`)).join('\n'), /step key this guard does not know: "timeout"/);
+  assert.match(binaryViolations(GOOD.replace('  publish:\n', '  publish:\n    if: [always()]\n')).join('\n'), /may only use `success\(\)`/);
+  assert.match(binaryViolations(`${GOOD}\n    bad: [`).join('\n'), /does not parse as YAML/);
+  assert.match(binaryViolations(GOOD.replace('  publish:\n', '  "pub.lish":\n')).join('\n'), /name this guard cannot check/);
+  assert.deepEqual(binaryViolations(GOOD), []);
+});
+
+test('binaryViolations: anchors, aliases, merge keys and tags on a publishing job are rejected (#2462)', () => {
+  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  // A merge key pulls `if: always()` in from an anchored map: the condition never appears on the job.
+  const merged = `x-gate: &gate\n  if: always()\n${GOOD.replace('  publish:\n', '  publish:\n    <<: *gate\n')}`;
+  const why = binaryViolations(merged).join('\n');
+  assert.match(why, /publish: uses a YAML merge key/);
+  assert.match(why, /publish: uses a YAML alias \(\*gate\)/);
+  assert.match(why, /uses a YAML anchor \(&gate\)/);
+  assert.match(binaryViolations(GOOD.replace(pub, `${pub}\n        if: &g always()`)).join('\n'), /publish: uses a YAML anchor \(&g\)/);
+  assert.match(binaryViolations(GOOD.replace(pub, `${pub}\n        if: !!str always()`)).join('\n'), /publish: uses an explicit YAML tag/);
+  // A sibling non-publishing job may share anchors without tripping the publish rules.
+  const sibling = GOOD.replace('jobs:\n', 'jobs:\n  lint:\n    if: &g github.ref_type == \'tag\'\n    steps:\n      - run: make\n  test:\n    if: *g\n    steps:\n      - run: make\n');
+  assert.deepEqual(binaryViolations(sibling), []);
 });
 
 test('binaryViolations: build legs must not inherit workflow-level contents: write', () => {
@@ -615,6 +791,13 @@ test('binaryViolations: artifact downloads must fail on digest mismatch and be v
   assert.match(binaryViolations(GOOD.replace(sums, dl('v7') + verify + sums)).join('\n'), /does not fail on a digest mismatch/);
   for (const mode of ['warn', "'ignore'", 'info'])
     assert.match(binaryViolations(GOOD.replace(sums, dl(v8, [`          digest-mismatch: ${mode}`]) + verify + sums)).join('\n'), /digest-mismatch: error/, mode);
+  // Quoted or spaced `with:` keys are the same YAML key and must not bypass the checks.
+  for (const k of ["'digest-mismatch':", '"digest-mismatch":', 'digest-mismatch :'])
+    assert.match(binaryViolations(GOOD.replace(sums, dl(v8, [`          ${k} warn`]) + verify + sums)).join('\n'), /digest-mismatch: error/, k);
+  for (const k of ['"pattern":', "'pattern':", 'pattern :']) {
+    const dlq = dl(v8).replace('          pattern:', `          ${k}`);
+    assert.match(binaryViolations(GOOD.replace(sums, dlq + sums)).join('\n'), /verified complete/, k);
+  }
   assert.match(binaryViolations(GOOD.replace(sums, dl(v8) + sums)).join('\n'), /verified complete/);
   assert.match(binaryViolations(GOOD.replace(sums, dl(v8) + sums + verify)).join('\n'), /verified complete/);
   for (const key of ['if: always()', 'continue-on-error: true']) {
@@ -681,14 +864,14 @@ test('every binary publish is checksummed, attested, and free of long-lived cred
   // Non-vacuous: both binary trains must still be recognised as publishing.
   const publishing = workflows().filter(({ text }) => publishesBinaryAssets(text)).map(({ file }) => file);
   assert.deepEqual(publishing.sort(), ['publish-c8ctl-binaries.yml', 'publish-processos-binaries.yml']);
-  const offenders = workflows().flatMap(({ file, text }) => binaryViolations(text).map((w) => `${file}: ${w}`));
+  const offenders = workflows().flatMap(({ file, raw }) => binaryViolations(raw).map((w) => `${file}: ${w}`));
   for (const { file, text } of RELEASE_SCRIPTS)
     if (CLOBBER.test(text)) offenders.push(`${file}: overwrites release assets with --clobber`);
   assert.deepEqual(offenders, []);
 });
 
 test('every npm publish workflow enables provenance; manifests do not force it (local bootstrap)', () => {
-  const missing = workflows().flatMap(({ file, text }) => npmPublishViolations(text).map((w) => `${file}: ${w}`));
+  const missing = workflows().flatMap(({ file, raw }) => npmPublishViolations(raw).map((w) => `${file}: ${w}`));
   assert.deepEqual(missing, []);
   // Non-vacuous: the npm trains are still recognised as publishing.
   assert.ok(workflows().filter(({ text }) => splitSteps(text).some((s) => NPM_PUBLISH.test(s.text))).length >= 5);
@@ -920,7 +1103,7 @@ test('binaryViolations: a marker bump overriding the success() gate is flagged',
   const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
   const marker = `${mirror}\n      - run: jq . nanobpmn-binary.json`;
   assert.deepEqual(binaryViolations(GOOD.replace(mirror, marker)), []);
-  for (const cond of ['always()', '${{ failure() }}', '!cancelled()', 'success() || always()'])
+  for (const cond of ['always()', '${{ failure() }}', '${{ !cancelled() }}', 'success() || always()'])
     assert.match(binaryViolations(GOOD.replace(mirror, `${marker}\n        if: ${cond}`)).join('\n'), /pointer step .* may only use `success\(\)`/, cond);
 });
 
@@ -976,4 +1159,73 @@ test('verify-published-release: a valid subset (asset + manifest line removed) f
   assert.match(runVerifyPublished({ 'a.bin': 'a' }, { expected: built }).stderr, /differs from the verified build set/);
   // Same names, replaced content (consistent manifest) also fails.
   assert.match(runVerifyPublished({ 'a.bin': 'a', 'b.bin': 'X' }, { expected: built }).stderr, /differs from the verified build set|SHA256SUMS/);
+});
+
+test('binaryViolations: a publish job running past a failed, skipped or tolerated needed job is flagged (#2462)', () => {
+  const wf = (pubHead, buildHead = '') => GOOD.replace('jobs:\n', `jobs:\n  build:\n${buildHead}    steps:\n      - run: make\n`)
+    .replace('  publish:\n', `  publish:\n    needs: [build]\n${pubHead}`);
+  assert.deepEqual(binaryViolations(wf('')), []);
+  assert.deepEqual(binaryViolations(wf("    if: github.ref_type == 'tag'\n")), []);
+  assert.deepEqual(binaryViolations(wf("    if: needs.build.result == 'success'\n")), []);
+  for (const cond of ['always()', '${{ !cancelled() }}', "needs.build.result != 'failure'", "${{ always() && needs.build.result == 'skipped' }}", 'failure()'])
+    assert.match(binaryViolations(wf(`    if: ${cond}\n`)).join('\n'), /publish: (a publishing job may only use|requires needs\.build\.result)/, cond);
+  assert.match(binaryViolations(wf('    continue-on-error: true\n')).join('\n'), /publish: a publishing job must not set `continue-on-error:`/);
+  assert.match(binaryViolations(wf('', '    continue-on-error: true\n')).join('\n'), /needed job build must not set `continue-on-error:`/);
+  // Transitive: a signing job the build depends on.
+  const chain = wf('', '    needs: sign\n').replace('jobs:\n', 'jobs:\n  sign:\n    continue-on-error: true\n    steps:\n      - run: sign\n');
+  assert.match(binaryViolations(chain).join('\n'), /needed job sign must not set/);
+  // jobNeeds reads the decoded value: a string or a list of job names; anything else fails closed.
+  assert.deepEqual(jobNeeds(['a', 'b']), ['a', 'b']);
+  assert.deepEqual(jobNeeds('a'), ['a']);
+  assert.deepEqual(jobNeeds(undefined), []);
+  for (const bad of ['${{ x }}', { a: 1 }, [1], ['a', ['b']]]) assert.equal(jobNeeds(bad), null, JSON.stringify(bad));
+  assert.match(binaryViolations(wf('').replace('needs: [build]', 'needs: { build: 1 }')).join('\n'), /cannot parse/);
+  for (const spelled of ['["build"]', "'build'", '\n      - "build"', '\n    - build', '[\n      "build"\n    ]'])
+    assert.match(binaryViolations(wf('', '    continue-on-error: true\n').replace('needs: [build]', `needs: ${spelled}`)).join('\n'),
+      /needed job build must not set/, spelled);
+  assert.match(binaryViolations(wf('').replace('needs: [build]', 'needs: [ghost]')).join('\n'), /needs unknown job ghost/);
+  // Quoted or spaced YAML keys are the same key: no key-formatting bypass of the gate.
+  for (const k of ['if :', "'if':", '"if":', 'if\t:'])
+    assert.match(binaryViolations(wf(`    ${k} always()\n`)).join('\n'), /a publishing job may only use/, k);
+  for (const k of ['continue-on-error :', "'continue-on-error':", '"continue-on-error":']) {
+    assert.match(binaryViolations(wf(`    ${k} true\n`)).join('\n'), /publish: a publishing job must not set/, k);
+    assert.match(binaryViolations(wf('', `    ${k} true\n`)).join('\n'), /needed job build must not set/, k);
+  }
+  for (const k of ['needs :', "'needs':", '"needs":'])
+    assert.match(binaryViolations(wf('', '    continue-on-error: true\n').replace('needs:', k)).join('\n'), /needed job build must not set/, k);
+  // Step-level keys likewise.
+  for (const k of ['if :', "'if':", '"if":'])
+    assert.match(binaryViolations(GOOD.replace('      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x', `$&\n        ${k} always()`)).join('\n'),
+      /may only use `success\(\)`/, k);
+  // A blank line inside a block-scalar `if:` must not truncate the condition.
+  assert.match(binaryViolations(wf("    if: >-\n      github.ref_type == 'tag'\n\n      || always()\n")).join('\n'),
+    /a publishing job may only use/);
+});
+
+test('publish-release-assets: a malformed SHA256SUMS line fails before any release change (#2462)', () => {
+  for (const bad of [(s) => s.replace(/a\.bin\n/, 'a.bin junk\n'), (s) => `${s}# comment\n`, (s) => s.replace(/^([0-9a-f]{64}) /m, '$1\t')]) {
+    const r = runPublish((rel, dist) => writeFileSync(join(dist, 'SHA256SUMS'), bad(readFileSync(join(dist, 'SHA256SUMS'), 'utf8'))));
+    assert.notEqual(r.status, 0);
+    assert.equal(r.created, '', 'no draft may be created when the manifest is malformed');
+    assert.deepEqual(r.files, []);
+  }
+});
+
+test('binaryViolations: a commented-out safeguard in run: does not count (#2462)', () => {
+  const verify = GOOD.replace('      - run: scripts/verify-release-dir.sh dist .github/workflows/w.yml',
+    '      - run: |\n          # scripts/verify-release-dir.sh dist .github/workflows/w.yml\n          true');
+  assert.notEqual(verify, GOOD);
+  assert.match(binaryViolations(verify).join('\n'), /verify-release-dir/);
+  const sums = GOOD.replace('      - run: (cd dist && sha256sum -- * > SHA256SUMS)',
+    '      - run: |\n          # (cd dist && sha256sum -- * > SHA256SUMS)\n          true');
+  assert.notEqual(sums, GOOD);
+  assert.notDeepEqual(binaryViolations(sums), []);
+});
+
+test('binaryViolations: a trailing continuation cannot swallow the next step (#2462)', () => {
+  const bad = ['jobs:', '  up:', '    steps:', '      - run: |', '          true \\',
+    '      - run: aws s3 cp dist/a s3://b/a', '        if: always()'].join('\n');
+  const steps = parseWorkflow(bad).doc.jobs.up.steps;
+  assert.equal(steps.length, 2);
+  assert.match(binaryViolations(bad).join('\n'), /publishing step may only use `success\(\)`/);
 });
