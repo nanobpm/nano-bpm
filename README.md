@@ -202,6 +202,90 @@ INFO rest: <-- POST /v2/process-instances 200 OK (39.7ms) [180 bytes] {"processI
 The full set of tuning variables (durability, memory, partitions, clustering) is
 documented in the sections below.
 
+### Security defaults
+
+Since v0.16.0 every network-facing default is closed, and each one opens only
+through an explicit setting. Upgrading from v0.15.x? Read
+[`docs/upgrading.md`](docs/upgrading.md) first.
+
+**Gateway listener.** The gateway listens on `127.0.0.1` only. To expose it,
+pass `--listen-all` (all interfaces), `--listen <ip>`, or set
+`NANOBPM_LISTEN=<ip>` (a command-line flag wins over the variable). A
+non-loopback listener also needs `NANOBPM_API_TOKEN`, at least 32 characters:
+without it, or with a shorter one, the gateway refuses to start. Clients that
+are not on loopback then send `Authorization: Bearer <token>`.
+
+```bash
+export NANOBPM_API_TOKEN=$(openssl rand -hex 32)   # shared by the gateway and this shell
+./nanobpm-gateway-rest-server --listen-all &
+curl -H "Authorization: Bearer $NANOBPM_API_TOKEN" http://nano.internal:8080/v2/topology
+```
+
+Two kinds of path need no token: `/health` (liveness probes) and the webhook
+ingresses, which carry their own secret. A loopback request whose `Host`
+header is not a loopback name is treated as remote (DNS-rebinding defence).
+If local clients reach the gateway under another host name, list it in
+`NANOBPM_ALLOWED_HOSTS` (comma-separated, e.g. `nano.internal`).
+Cross-origin browser access stays off unless you set `NANOBPM_CORS_ORIGINS`.
+
+**Console.** The console API (`/console/api/**`) and the app-view proxy
+(`/console/app-view/**`) serve the local operator only; remote callers get
+`403`. `NANOBPM_CONSOLE_REMOTE=on` opens them to remote peers. A same-host
+reverse proxy (`tailscale serve`, nginx) must be listed in
+`NANOBPM_TRUSTED_PROXIES` and must send the bearer token. The full
+reverse-proxy setup is in
+[`docs/getting-started.md`](docs/getting-started.md#2-start-nano).
+
+**Secrets at job activation.** `camunda.secrets.<name>` references are left
+unresolved unless you opt in with `NANOBPMN_SECRET_RESOLUTION_ENABLED=true`.
+Once enabled, secret `<name>` is read from the environment variable
+`NANOBPMN_SECRET_<name>`; `NANOBPMN_SECRET_ENV_PREFIX` changes the prefix (an
+empty prefix is refused).
+
+```bash
+NANOBPMN_SECRET_RESOLUTION_ENABLED=true NANOBPMN_SECRET_SMTP_PASSWORD=… \
+  ./nanobpm-gateway-rest-server
+```
+
+**Read-model exporter.** The `nano-exporter` service listens on
+`127.0.0.1:9700` (`NANO_EXPORTER_BIND` overrides) and refuses to start without
+`NANO_EXPORTER_SECRET`. Nodes that export to it (`NANOBPMN_EXPORTER_ENDPOINT`)
+send the same value in `NANOBPMN_EXPORTER_SECRET`; a missing or wrong secret is
+answered `401`. `NANO_EXPORTER_MAX_CONCURRENCY` (default `64`) caps concurrent
+ingests.
+
+**Cluster.** A multi-node topology needs `NANOBPMN_CLUSTER_SECRET` and, on any
+network that is not private, peer TLS. See
+[Cluster configuration](#cluster-configuration).
+
+**Evaluation limits.** FEEL evaluation and engine commands are bounded, so an
+expression or model cannot exhaust the process. The limits are fixed in the
+engine, not settings, so every replica of a partition applies the same ones:
+
+| Limit | Value | When exceeded |
+| --- | --- | --- |
+| FEEL expression nesting depth | 128 | The deployment is rejected. |
+| FEEL evaluation depth / steps / elements | 160 / 5,000,000 / 10,000,000 | The evaluation fails with an error (an incident on the element). |
+| Regex (`matches`, `replace`, `split`) | linear-time matcher, 20,000,000 steps | The function returns an error. |
+| Multi-instance input collection | 100,000 items | `EXTRACT_VALUE_ERROR` incident on the body. |
+| Element activations per command, shared by a call tree | 1,000,000 | `STEP_BUDGET_EXCEEDED` incident; resolving it continues with a fresh budget. |
+| Call-activity depth | 1000 | Same as Zeebe's default. |
+| Timer cycle with a zero-length period (`R/PT0S`) | refused | Rejected at deploy, or an incident when it comes from a FEEL result. |
+
+**Resource deletion.** `POST /v2/resources/{resourceKey}/deletion` deletes a
+deployed process definition, decision requirements definition, form or
+generic resource. A process definition that still has running instances is
+rejected. With `{"deleteHistory": true}` the response carries a
+`batchOperation` that removes the process definition's ended instances from
+history. `deleteHistory` applies to process definitions only: it is rejected
+with `400` for a decision requirements definition and ignored for forms and
+generic resources.
+
+```bash
+curl -X POST http://127.0.0.1:8080/v2/resources/2251799813685249/deletion \
+  -H 'Content-Type: application/json' -d '{"deleteHistory": true}'
+```
+
 ## REST API
 
 Nano BPM serves the Camunda 8 Orchestration Cluster **v2 REST API**. The whole
@@ -533,9 +617,11 @@ node computes the same ownership map from static config with no coordinator.
 Single-node (the default, `NANOBPMN_NODES` unset) is byte-for-byte the historical
 behaviour.
 
-> The [c8ctl plugin](https://github.com/jwulf/c8ctl-plugin-nano) wires all of the
-> variables below for you — `c8ctl nano start 3 --rf 3` brings up a 3-node,
-> Raft-replicated cluster on localhost with no manual env-var configuration.
+> The [c8ctl plugin](https://github.com/jwulf/c8ctl-plugin-nano) wires the
+> topology variables below for you — `c8ctl nano start 3 --rf 3` brings up a
+> 3-node, Raft-replicated cluster on localhost. It passes your environment
+> through to every node, so export `NANOBPMN_CLUSTER_SECRET` first (see
+> [`docs/upgrading.md`](docs/upgrading.md#c8ctl-plugin-c8-nano-start)).
 
 Two independent axes:
 

@@ -3870,6 +3870,8 @@ pub fn catch_up_shard_legacy(
         let refs: Vec<&Event> = events[pos..].iter().collect();
         shard.export(&refs)?;
     }
+    // #2278: only once the tail `state` reflects has replayed.
+    shard.reconcile_engine_deletions(state)?;
     Ok(backfilled)
 }
 
@@ -3919,6 +3921,12 @@ pub fn catch_up_shard(
             }
             if skip < surviving.len() {
                 shard.export(&surviving[skip..])?;
+            }
+            // #2278: reconcile the engine's deletions only after the tail the
+            // snapshot reflects has replayed (an earlier removal could drop a
+            // row a replayed event still reads, e.g. a migration target).
+            if let Some(state) = reseed_state {
+                shard.reconcile_engine_deletions(state)?;
             }
         }
         CatchUpPlan::RebuildFromSurviving => {

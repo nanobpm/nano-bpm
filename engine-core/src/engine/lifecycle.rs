@@ -160,6 +160,20 @@ impl Engine {
                 .as_ref()
                 .map_or(0, |m| m.process_definition_key),
         );
+        if message_start.is_some() {
+            // Every message-start instance this drain creates shares one
+            // budget (#2391): a chain of deferred starts, each released by the
+            // previous instance ending, cannot run a fresh budget per instance.
+            let (root, shared) = super::step_budget::message_start_root(
+                self.budget_scope,
+                self.message_start_budget_root,
+                instance_key,
+            );
+            self.message_start_budget_root = shared;
+            if root != instance_key {
+                self.budget_roots.insert(instance_key, root);
+            }
+        }
         if let Some(m) = message_start {
             self.emit(
                 log,
