@@ -21539,6 +21539,44 @@ impl ServerImpl {
         &self,
         resource_key: u64,
     ) -> Result<bool, (u16, String)> {
+        let barrier = async {
+            let Some(part) = self.raft.get(0) else {
+                // No Raft group for partition 0 (single-node / static owner):
+                // the local actor applies synchronously, nothing to wait for.
+                return true;
+            };
+            matches!(
+                tokio::time::timeout(
+                    DEPLOYMENT_LOG_BARRIER_TIMEOUT,
+                    part.raft.ensure_linearizable()
+                )
+                .await,
+                Ok(Ok(_))
+            )
+        };
+        self.is_decision_requirements_key_authoritative_with(resource_key, barrier)
+            .await
+    }
+
+    /// [`Self::is_decision_requirements_key_authoritative`] with partition 0's
+    /// read barrier injected. The classification is read only AFTER the barrier
+    /// proves this leader has applied every entry committed before its term —
+    /// a new leader can be elected before applying its predecessor's committed
+    /// DRD deployment, and a read then would miss it. A failed or timed-out
+    /// barrier fails closed with a 503.
+    async fn is_decision_requirements_key_authoritative_with(
+        &self,
+        resource_key: u64,
+        barrier: impl std::future::Future<Output = bool>,
+    ) -> Result<bool, (u16, String)> {
+        if !barrier.await {
+            return Err((
+                503,
+                "resource deletion unavailable: partition 0 could not confirm it has applied \
+                 every committed deployment, so it cannot classify the resource authoritatively"
+                    .to_string(),
+            ));
+        }
         let Some(handle) = self.engine_handle_for(0) else {
             return Err((
                 503,
@@ -75195,6 +75233,23 @@ mod resource_deletion_tests {
                 .is_decision_requirements_key_authoritative(4242)
                 .await,
             Ok(false)
+        );
+        // A partition-0 leader that cannot prove it applied every committed
+        // entry (failed / timed-out `ensure_linearizable`) might still hold an
+        // unapplied DRD deployment: fail closed, never classify from it.
+        let refused = server
+            .is_decision_requirements_key_authoritative_with(drd_key, async { false })
+            .await;
+        assert_eq!(refused.map_err(|(code, _)| code), Err(503));
+        let refused_unknown = server
+            .is_decision_requirements_key_authoritative_with(4242, async { false })
+            .await;
+        assert_eq!(refused_unknown.map_err(|(code, _)| code), Err(503));
+        assert_eq!(
+            server
+                .is_decision_requirements_key_authoritative_with(drd_key, async { true })
+                .await,
+            Ok(true)
         );
     }
 
