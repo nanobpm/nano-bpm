@@ -21693,100 +21693,6 @@ impl ServerImpl {
         ))
     }
 
-    /// Gateway preflight (best-effort): whether `resource_key` names a
-    /// deployed decision requirements definition, by the engine's own
-    /// classifier ([`nanobpmn_engine_core::State::deployed_resource_kind`]) or
-    /// by the read model. Reads partition 0 when this node serves it (owned or
-    /// as a Raft replica), else any local partition (each holds the fanned-out
-    /// deployed definitions) — never `deploy_partition()`, which on a gateway
-    /// without partition 0 hits the router's remote-partition `debug_assert!`.
-    /// A lagging gateway may miss a fresh DRD here; the deploy-partition owner
-    /// re-checks authoritatively
-    /// ([`Self::is_decision_requirements_key_authoritative`],
-    /// https://github.com/nanobpm/nano-bpm/issues/2367).
-    async fn is_decision_requirements_key(&self, resource_key: u64) -> bool {
-        let handle = self
-            .engine_handle_for(0)
-            .unwrap_or_else(|| self.engine.all()[0].clone());
-        Self::deployed_kind_is(
-            &handle,
-            resource_key,
-            nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
-        )
-        .await
-            || self.store_names_drd(resource_key)
-    }
-
-    /// The deploy-partition owner's authoritative DRD classification
-    /// (https://github.com/nanobpm/nano-bpm/issues/2367): reads partition 0
-    /// itself — the partition every deployment commits on first — through
-    /// [`Self::engine_handle_for`], so an owner that leads partition 0 as a
-    /// Raft replica (not a static owner) still reads it, never a fanned-out
-    /// copy on another partition that may lag. Without a partition-0 handle it
-    /// fails closed with a 503 instead of guessing. The read model can only add
-    /// a rejection, never remove one.
-    async fn is_decision_requirements_key_authoritative(
-        &self,
-        resource_key: u64,
-    ) -> Result<bool, (u16, String)> {
-        let barrier = async {
-            let Some(part) = self.raft.get(0) else {
-                // No Raft group for partition 0. Only a genuinely non-Raft
-                // deployment (single-node / static owner, whose local actor
-                // applies synchronously) may skip the barrier; in the Raft boot
-                // window (replicated, group not yet registered) the actor may
-                // not have applied committed deployments yet — fail closed.
-                return p0_unregistered_barrier_passes(self.deploys_through_raft());
-            };
-            matches!(
-                tokio::time::timeout(
-                    DEPLOYMENT_LOG_BARRIER_TIMEOUT,
-                    part.raft.ensure_linearizable()
-                )
-                .await,
-                Ok(Ok(_))
-            )
-        };
-        self.is_decision_requirements_key_authoritative_with(resource_key, barrier)
-            .await
-    }
-
-    /// [`Self::is_decision_requirements_key_authoritative`] with partition 0's
-    /// read barrier injected. The classification is read only AFTER the barrier
-    /// proves this leader has applied every entry committed before its term —
-    /// a new leader can be elected before applying its predecessor's committed
-    /// DRD deployment, and a read then would miss it. A failed or timed-out
-    /// barrier fails closed with a 503.
-    async fn is_decision_requirements_key_authoritative_with(
-        &self,
-        resource_key: u64,
-        barrier: impl std::future::Future<Output = bool>,
-    ) -> Result<bool, (u16, String)> {
-        if !barrier.await {
-            return Err((
-                503,
-                "resource deletion unavailable: partition 0 could not confirm it has applied \
-                 every committed deployment, so it cannot classify the resource authoritatively"
-                    .to_string(),
-            ));
-        }
-        let Some(handle) = self.engine_handle_for(0) else {
-            return Err((
-                503,
-                "resource deletion unavailable: this node does not serve partition 0, \
-                 so it cannot classify the resource authoritatively"
-                    .to_string(),
-            ));
-        };
-        Ok(Self::deployed_kind_is(
-            &handle,
-            resource_key,
-            nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
-        )
-        .await
-            || self.store_names_drd(resource_key))
-    }
-
     /// Whether `resource_key` names a deployed process definition, from
     /// partition 0's deployed definitions or the read model (#2281). Only a
     /// process definition has history for `deleteHistory` to enumerate.
@@ -21817,12 +21723,6 @@ impl ServerImpl {
             })
             .await;
         kind == Some(want)
-    }
-
-    fn store_names_drd(&self, resource_key: u64) -> bool {
-        self.store
-            .decision_requirements_by_key(resource_key)
-            .is_some()
     }
 
     /// Read-model barrier (#2395): resolves once every partition hosted on
