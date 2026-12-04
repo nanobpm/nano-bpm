@@ -1,0 +1,114 @@
+# Dependabot auto-queue (#2483).
+#
+# Replaces the Mergify `pull_request_rules` auto-queue rule added by #2457. That
+# rule never fired: Mergify Workflow Automation (`pull_request_rules`) is
+# sunset (https://docs.mergify.com/workflow/), so green Dependabot PRs sat
+# unqueued. Following https://docs.mergify.com/workflow/move-to-github-actions
+# the automation now lives here, in two jobs:
+#
+# 1. `queue` (on CI completion): queues a Dependabot PR by posting
+#    `@mergifyio queue` once it is green. The decision is
+#    scripts/dependabot-auto-queue.mjs: author dependabot[bot], base main, not
+#    draft, mergeable, no failing or pending check, and every required check
+#    from the AGENTS.md merge-protocol in an accepted conclusion. A hidden
+#    per-head-SHA marker in the comment prevents double-queueing. The queue
+#    still rebases the PR on `main` and the `merge_protections` gate applies.
+#
+# 2. `rerun-ci` (on a Dependabot push): CI runs on pull_request only for
+#    opened/reopened/ready_for_review (see ci.yml), so a Dependabot rebase or
+#    recreate (`synchronize`) left the PR without checks. This job closes and
+#    reopens the PR, which fires a `reopened` CI run on the new head. Why not
+#    add `synchronize` to ci.yml instead: a workflow trigger cannot filter by
+#    author, so every review push on every PR would start a CI run, and gating
+#    the jobs off for non-Dependabot authors would report the required checks
+#    as `skipped`, which the merge gate accepts. That either costs the CI
+#    minutes ci.yml avoids or opens a bypass. Reopening costs nothing for other
+#    authors. The App token is required: events caused by GITHUB_TOKEN do not
+#    trigger workflows, so a GITHUB_TOKEN reopen would not start CI.
+#
+# Both jobs run in the base-branch context (workflow_run / pull_request_target)
+# and never check out or execute PR code. Guarded by
+# console/scripts/merge-gates.test.mjs and scripts/dependabot-auto-queue.test.mjs.
+
+name: Dependabot auto-queue
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+  pull_request_target:
+    types: [synchronize]
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  queue:
+    name: queue green Dependabot PR
+    if: >-
+      github.event_name == 'workflow_run' &&
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.head_branch != '' &&
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: dependabot-auto-queue-${{ github.event.workflow_run.head_sha }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: main
+          sparse-checkout: |
+            scripts
+            AGENTS.md
+          sparse-checkout-cone-mode: false
+      - name: Mint App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - name: Queue the PR when green
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          prs=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" --jq '.[] | select(.state == "open") | .number')
+          for pr in $prs; do
+            gh pr view "$pr" -R "$REPO" \
+              --json author,baseRefName,isDraft,mergeable,headRefOid,statusCheckRollup,comments > pr.json
+            decision=$(node scripts/dependabot-auto-queue.mjs pr.json)
+            echo "PR #$pr: $decision"
+            if [ "$decision" = "queue" ]; then
+              node -e 'import("./scripts/dependabot-auto-queue.mjs").then(m => process.stdout.write(m.queueComment(process.argv[1])))' \
+                "$(jq -r .headRefOid pr.json)" > body.md
+              gh pr comment "$pr" -R "$REPO" --body-file body.md
+            fi
+          done
+
+  rerun-ci:
+    name: rerun CI after Dependabot push
+    if: >-
+      github.event_name == 'pull_request_target' &&
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Mint App token
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        with:
+          app-id: ${{ vars.RELEASE_APP_ID }}
+          private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+      - name: Close and reopen to fire a `reopened` CI run
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          gh pr close "$PR" -R "$REPO"
+          gh pr reopen "$PR" -R "$REPO"
