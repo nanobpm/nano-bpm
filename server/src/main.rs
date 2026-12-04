@@ -41093,13 +41093,41 @@ mod clustered_startup_tests {
             num_partitions: 1,
             replication_factor: 2,
         };
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_FENCE as FF,
+        };
+        // Peers on the #2279 binary: they decode `ResourceDeleted` and the
+        // fence, but drop the `deleteHistory` intent. Only the new gate can
+        // refuse here — the pre-existing deletion/fence check passes.
         let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+        for node in [1, 2] {
+            server.peers.seed_link_with_features(node, &[F, FF]).await;
+        }
+        assert!(
+            server.resource_deletion_cluster_ready(false).await.is_ok(),
+            "a plain deletion must not be refused by the history-intent gate"
+        );
+        let err = server
+            .resource_deletion_cluster_ready(true)
+            .await
+            .expect_err("deleteHistory against legacy peers must be refused");
+        assert_eq!(err.0, 503, "{err:?}");
         let err = server
             .delete_resource_local(7, None, true)
             .await
             .expect_err("unsupported cluster must refuse");
         assert_eq!(err.0, 503, "{err:?}");
         assert!(!server.peers.requires_feature(H));
+        assert!(!server.peers.requires_feature(F));
+        assert!(!server.peers.requires_feature(FF));
+        // Once every peer records the intent, the gate admits it.
+        for node in [1, 2] {
+            server
+                .peers
+                .seed_link_with_features(node, &[F, FF, H])
+                .await;
+        }
+        assert!(server.resource_deletion_cluster_ready(true).await.is_ok());
 
         let journal = Journal::in_memory_from_events(
             0,
