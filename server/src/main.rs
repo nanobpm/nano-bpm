@@ -21508,19 +21508,51 @@ impl ServerImpl {
         ))
     }
 
-    /// Whether `resource_key` names a deployed decision requirements
-    /// definition, by the engine's own classifier
-    /// ([`nanobpmn_engine_core::State::deployed_resource_kind`]) on the local
-    /// deploy partition, or by the read model.
+    /// Gateway preflight (best-effort): whether `resource_key` names a
+    /// deployed decision requirements definition, by the engine's own
+    /// classifier ([`nanobpmn_engine_core::State::deployed_resource_kind`]) or
+    /// by the read model. Reads partition 0 when this node serves it (owned or
+    /// as a Raft replica), else any local partition (each holds the fanned-out
+    /// deployed definitions) — never `deploy_partition()`, which on a gateway
+    /// without partition 0 hits the router's remote-partition `debug_assert!`.
+    /// A lagging gateway may miss a fresh DRD here; the deploy-partition owner
+    /// re-checks authoritatively
+    /// ([`Self::is_decision_requirements_key_authoritative`],
+    /// https://github.com/nanobpm/nano-bpm/issues/2367).
     async fn is_decision_requirements_key(&self, resource_key: u64) -> bool {
-        // Partition 0 when hosted here, else any local partition (each holds
-        // the fanned-out deployed definitions). Never `deploy_partition()`:
-        // on a gateway that does not host partition 0 it hits the router's
-        // remote-partition `debug_assert!` before the deletion is forwarded.
-        let engine_kind = self
-            .engine
-            .local_for_partition(0)
-            .unwrap_or_else(|| &self.engine.all()[0])
+        let handle = self
+            .engine_handle_for(0)
+            .unwrap_or_else(|| self.engine.all()[0].clone());
+        Self::deployed_kind_is_drd(&handle, resource_key).await
+            || self.store_names_drd(resource_key)
+    }
+
+    /// The deploy-partition owner's authoritative DRD classification
+    /// (https://github.com/nanobpm/nano-bpm/issues/2367): reads partition 0
+    /// itself — the partition every deployment commits on first — through
+    /// [`Self::engine_handle_for`], so an owner that leads partition 0 as a
+    /// Raft replica (not a static owner) still reads it, never a fanned-out
+    /// copy on another partition that may lag. Without a partition-0 handle it
+    /// fails closed with a 503 instead of guessing. The read model can only add
+    /// a rejection, never remove one.
+    async fn is_decision_requirements_key_authoritative(
+        &self,
+        resource_key: u64,
+    ) -> Result<bool, (u16, String)> {
+        let Some(handle) = self.engine_handle_for(0) else {
+            return Err((
+                503,
+                "resource deletion unavailable: this node does not serve partition 0, \
+                 so it cannot classify the resource authoritatively"
+                    .to_string(),
+            ));
+        };
+        Ok(Self::deployed_kind_is_drd(&handle, resource_key).await
+            || self.store_names_drd(resource_key))
+    }
+
+    async fn deployed_kind_is_drd(handle: &DeepthiHandle, resource_key: u64) -> bool {
+        let kind = handle
             .with(move |journal: &mut Journal| {
                 journal
                     .engine()
@@ -21528,11 +21560,13 @@ impl ServerImpl {
                     .deployed_resource_kind(resource_key)
             })
             .await;
-        engine_kind == Some(nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements)
-            || self
-                .store
-                .decision_requirements_by_key(resource_key)
-                .is_some()
+        kind == Some(nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements)
+    }
+
+    fn store_names_drd(&self, resource_key: u64) -> bool {
+        self.store
+            .decision_requirements_by_key(resource_key)
+            .is_some()
     }
 
     /// The items of the `DELETE_PROCESS_INSTANCE` batch of a `deleteHistory`
@@ -21688,7 +21722,13 @@ impl ServerImpl {
             // gateway's preflight may run on a node that has not received the
             // DRG deployment yet, so the owner is the authoritative guard that
             // `deleteHistory` never deletes a DRD it cannot clean up.
-            if delete_history && owner.is_decision_requirements_key(resource_key).await {
+            // Authoritative on partition 0 (#2367): a lagging gateway's
+            // preflight cannot be trusted, and neither can a fanned-out copy.
+            if delete_history
+                && owner
+                    .is_decision_requirements_key_authoritative(resource_key)
+                    .await?
+            {
                 return Err(drd_delete_history_rejection(resource_key));
             }
             // Sticky (#1954), latched BEFORE the command is proposed or
@@ -75077,6 +75117,85 @@ mod resource_deletion_tests {
             .collect();
         let server = build_server_in_memory(journals, topology);
         assert!(!server.is_decision_requirements_key(4242).await);
+    }
+
+    /// https://github.com/nanobpm/nano-bpm/issues/2367: the deploy-partition
+    /// owner's DRD classification is authoritative on partition 0. An owner
+    /// that serves partition 0 only as a Raft replica (after a failover) must
+    /// read that replica, not a fanned-out copy on another local partition
+    /// that has not received the DRD yet — else a `deleteHistory` deletion
+    /// forwarded by a lagging gateway is answered 200 instead of 400. Without
+    /// any partition-0 handle the owner fails closed (503), never guesses.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn owner_drd_classification_reads_partition_0_authoritatively() {
+        let dmn_xml = r##"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="lag-drg" name="Lag DRG">
+          <decision id="lag" name="Lag">
+            <decisionTable hitPolicy="UNIQUE">
+              <input id="i1"><inputExpression id="e1" typeRef="string"><text>x</text></inputExpression></input>
+              <output id="o1" name="result" typeRef="string" />
+              <rule id="r1"><inputEntry id="ie1"><text>"a"</text></inputEntry>
+                <outputEntry id="oe1"><text>"b"</text></outputEntry></rule>
+            </decisionTable>
+          </decision>
+        </definitions>"##;
+        let drg = nanobpmn_engine_core::dmn::parse_dmn(dmn_xml).expect("valid DMN");
+        let mut p0 = Journal::in_memory_partition(0);
+        let (events, commit) = p0
+            .apply_command_at(Command::DeployDecisionRequirements(vec![drg]), 0)
+            .expect("deploy the DRD on partition 0");
+        commit.blocking_wait();
+        let drd_key = events
+            .iter()
+            .find_map(|e| match e {
+                Event::DecisionRequirementsDeployed {
+                    decision_requirements_key,
+                    ..
+                } => Some(*decision_requirements_key),
+                _ => None,
+            })
+            .expect("DRD deployed");
+        let topology = cluster::Topology {
+            node_id: 1,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 2,
+            replication_factor: 2,
+        };
+        // Partition 1 is local but has not received the fanned-out DRD.
+        let server = build_server_in_memory(vec![Journal::in_memory_partition(1)], topology);
+        assert_eq!(
+            server
+                .is_decision_requirements_key_authoritative(drd_key)
+                .await,
+            Err((
+                503,
+                "resource deletion unavailable: this node does not serve partition 0, \
+                 so it cannot classify the resource authoritatively"
+                    .to_string()
+            )),
+            "no partition-0 handle: fail closed"
+        );
+        server
+            .raft_replicas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(0, DeepthiHandle::spawn(p0, 0, None));
+        assert_eq!(
+            server
+                .is_decision_requirements_key_authoritative(drd_key)
+                .await,
+            Ok(true),
+            "the owner reads partition 0's replica, not the lagging partition 1"
+        );
+        assert!(server.is_decision_requirements_key(drd_key).await);
+        assert_eq!(
+            server
+                .is_decision_requirements_key_authoritative(4242)
+                .await,
+            Ok(false)
+        );
     }
 
     /// https://github.com/nanobpm/nano-bpm/issues/2381: the whole
