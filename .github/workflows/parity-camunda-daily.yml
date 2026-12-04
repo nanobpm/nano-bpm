@@ -5,7 +5,7 @@
 # same scenario driver against nano and Camunda, failing on any difference in
 # the fields both expose. The container is per-job, so runs cannot interfere.
 #
-# Not a PR gate: a scheduled run reports on main's current state; a red run is
+# Not a PR gate: a scheduled run (and every main push touching its inputs) reports on main's current state; a red run is
 # a parity defect (or a runner defect) to root-cause. No retries.
 
 name: Parity (live Camunda 8, daily)
@@ -17,7 +17,7 @@ on:
   # Validate changes to this harness before they reach the nightly run.
   # Non-required (not in branch protection / .mergify.yml).
   pull_request:
-    paths:
+    paths: &differential-paths
       - '.github/workflows/parity-camunda-daily.yml'
       # Everything the differential consumes: the runner, driver, backends and
       # corpus, the sources the nano read-model wasm is built from (#668: the
@@ -38,6 +38,11 @@ on:
       - 'formal/parity/coverage.json'
       # The exhaustive corpus generator + bounds the Zeebe measurement replays.
       - 'formal/corpus/**'
+  # Also on main (#2446): main otherwise only runs the two-backend job, so a
+  # regression here could land unseen and surface on unrelated PRs.
+  push:
+    branches: [main]
+    paths: *differential-paths
 
 permissions:
   contents: read
