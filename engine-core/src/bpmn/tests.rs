@@ -7567,3 +7567,41 @@ fn over_deep_unreferenced_message_and_signal_still_deploy() {
     assert_ne!(xml, ORDER_BPMN);
     assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
 }
+
+/// #2377: the depth check and the walker cannot disagree about what is
+/// captured, because the check reads the walker's model. A task definition
+/// the walker captures without an `extensionElements` wrapper is judged; one
+/// it ignores at process level is not.
+#[test]
+fn depth_check_follows_walker_capture_not_xml_shape() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let unwrapped = ORDER_BPMN.replace(
+        r#"<bpmn:extensionElements>
+        <zeebe:taskDefinition type="payment" />
+      </bpmn:extensionElements>"#,
+        &format!(r#"<zeebe:taskDefinition type="{deep}" />"#),
+    );
+    assert_ne!(unwrapped, ORDER_BPMN);
+    match parse_bpmn(&unwrapped) {
+        Err(ParseError::InvalidProcess { reason, .. }) => {
+            assert!(reason.contains("'charge'"), "{reason}")
+        }
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+    let process_level = ORDER_BPMN.replace(
+        r#"<bpmn:startEvent id="start" />"#,
+        &format!(
+            r#"<bpmn:extensionElements><zeebe:taskDefinition type="{deep}" /></bpmn:extensionElements><bpmn:startEvent id="start" />"#
+        ),
+    );
+    assert_ne!(process_level, ORDER_BPMN);
+    assert!(
+        parse_bpmn(&process_level).is_ok(),
+        "{:?}",
+        parse_bpmn(&process_level)
+    );
+}
