@@ -5274,6 +5274,17 @@ impl Engine {
                     self.emit(&mut log, Event::LenientCompletionSet { lenient });
                 }
             }
+            Command::ActivateDeploymentInstallStaging {} => {
+                // One-way (#2387): the latch is recorded once; a repeat is a
+                // no-op, so a re-proposal after a lost ack is harmless.
+                if !self.state.staged_deployment_install_ever_used {
+                    let partition = self.partition_id;
+                    self.emit(
+                        &mut log,
+                        Event::DeploymentInstallStagingActivated { partition },
+                    );
+                }
+            }
         }
 
         Ok((log, queue))

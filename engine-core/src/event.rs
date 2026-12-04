@@ -1409,6 +1409,14 @@ pub enum Event {
     /// variant.
     DeploymentInstallStagingCleared {},
 
+    /// The deployment partition recorded that this cluster crossed the
+    /// staged-deployment-install upgrade boundary (#2387, proposed by
+    /// [`crate::Command::ActivateDeploymentInstallStaging`]). One-way latch,
+    /// journaled so replay and snapshots restore it on every replica: from
+    /// here on the retained log depends on `staged-deployment-install-v1`.
+    /// Partition-level; names no instance. Additive, replay-safe new variant.
+    DeploymentInstallStagingActivated { partition: u64 },
+
     /// A business id was assigned to a root process instance as part of a job
     /// completion (Camunda 8.10 `JobCompletionRequest.businessId`). Emitted at
     /// most once per instance, immediately before the completing
@@ -2917,6 +2925,7 @@ impl Event {
             | Event::ProcessDefinitionSuspensionChanged { .. }
             | Event::DeploymentInstallStaged { .. }
             | Event::DeploymentInstallStagingCleared {}
+            | Event::DeploymentInstallStagingActivated { .. }
             | Event::ResourceDeleted { .. }
             | Event::ResourceDeletionFenceChanged { .. }
             | Event::MessageStartLockAcquired { .. }
@@ -3131,6 +3140,7 @@ impl Event {
             | Event::RemoteBufferedDeliveryActivated { partition }
             | Event::EventGatewayRuntimeActivated { partition }
             | Event::MessageCorrelationAckV2Activated { partition }
+            | Event::DeploymentInstallStagingActivated { partition }
             // #2279: names a FOREIGN (deployment-partition) resource key.
             | Event::ResourceDeletionFenceChanged { partition, .. } => *partition,
             // A message key is a PUBLICATION identity shared by every partition

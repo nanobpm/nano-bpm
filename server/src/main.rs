@@ -26616,8 +26616,7 @@ impl ServerImpl {
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
             FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
-            FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI,
-            FEATURE_RESOURCE_DELETION_FENCE as RDF,
+            FEATURE_RESOURCE_DELETION_FENCE as RDF, FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
@@ -26655,8 +26654,8 @@ impl ServerImpl {
                         engine.event_gateway_runtime_latched(),
                         engine.message_correlation_ack_v2_required(),
                         engine.resource_deletion_ever_used(),
-                        engine.deployment_install_staging_ever_used(),
                         engine.resource_deletion_fence_ever_used(),
+                        engine.deployment_install_staging_ever_used(),
                     ]
                 }),
             )
@@ -27328,14 +27327,24 @@ impl ServerImpl {
     /// cluster to independent `Publish` batches and expose a caller before
     /// its callee.
     async fn staged_install_enabled(&self) -> bool {
+        let enabled = self.staged_install_latched().await;
+        if enabled {
+            self.record_staged_install_latch_on_deployment_partition()
+                .await;
+        }
+        enabled
+    }
+
+    /// The in-memory half of [`Self::staged_install_enabled`]: the peer
+    /// requirement, re-seeded after a restart from the sticky engine fact
+    /// (`deployment_install_staging_ever_used`, carried by the replicated
+    /// partition-0 latch record and by every staged target partition), else
+    /// established the first time every member advertises staging.
+    async fn staged_install_latched(&self) -> bool {
         use nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL as F;
         if self.peers.requires_feature(F) {
             return true;
         }
-        // The in-memory latch is lost on restart: re-seed it from the sticky,
-        // snapshot-persisted engine fact (`deployment_install_staging_ever_used`)
-        // so a recovered leader of an upgraded cluster keeps staging while a
-        // peer is down.
         let _ = self.required_cluster_features().await;
         if self.peers.requires_feature(F) {
             return true;
@@ -27345,6 +27354,47 @@ impl ServerImpl {
             return true;
         }
         false
+    }
+
+    /// Raft-commits the staged-install latch on the DEPLOYMENT partition (0)
+    /// through [`Command::ActivateDeploymentInstallStaging`] (#2387), so every
+    /// replica of partition 0 — including a leader that hosts no target
+    /// partition and so never applies `DeploymentInstallStaged` — recovers
+    /// the `staged-deployment-install-v1` requirement identically after a
+    /// restart. A no-op once the local partition-0 engine carries the latch,
+    /// or when this node does not host partition 0. A failed proposal is
+    /// retried on the next staged install (the command is idempotent).
+    async fn record_staged_install_latch_on_deployment_partition(&self) {
+        if self.raft.get(0).is_none() {
+            return;
+        }
+        let Some(handle) = self.engine_handle_for(0) else {
+            return;
+        };
+        let latched = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(|journal| journal.engine().deployment_install_staging_ever_used()),
+        )
+        .await;
+        if matches!(latched, Ok(Some(true))) {
+            return;
+        }
+        let key = nanobpmn_engine_core::compose_key(0, 0);
+        let outcome = bounded_install(DEPLOYMENT_INSTALL_TIMEOUT, 0, async {
+            let (_, commit) = self
+                .propose_partition_command(key, Command::ActivateDeploymentInstallStaging {}, false)
+                .await?;
+            commit.wait().await;
+            Ok(())
+        })
+        .await;
+        if let Err((status, detail)) = outcome {
+            tracing::warn!(
+                status,
+                "raft: recording the staged-install latch on partition 0 failed: {detail}; \
+                 retrying on the next staged install"
+            );
+        }
     }
 
     /// Delivers deployment records committed on partition 0 to every other
@@ -40880,6 +40930,36 @@ mod clustered_startup_tests {
         assert_eq!(err.0, 503, "{err:?}");
         assert!(!server.peers.requires_feature(F));
         assert!(!server.peers.requires_feature(FF));
+    }
+
+    /// #2387 human decision: the staged-install latch is a replicated
+    /// partition-0 record, so a node that hosts ONLY the deployment partition
+    /// (no target partition, hence no `DeploymentInstallStaged` history)
+    /// recovers it after a restart and keeps staging while a peer is down.
+    #[tokio::test]
+    async fn staged_install_stays_enabled_after_restart_from_partition_zero_latch() {
+        use nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL as F;
+        let journal = Journal::in_memory_from_events(
+            0,
+            vec![Event::DeploymentInstallStagingActivated { partition: 0 }],
+        );
+        assert!(journal.engine().deployment_install_staging_ever_used());
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![journal], topology);
+        server.peers.fail_node(1).await;
+        assert!(!server.peers.requires_feature(F), "precondition");
+        assert!(!server.peers.all_peers_support(F).await, "precondition");
+        assert!(server.staged_install_enabled().await);
+        assert!(server.peers.requires_feature(F));
+        assert_eq!(server.required_cluster_features().await, Some(vec![F]));
     }
 
     /// #1954 review: a node recovering persisted resource-deletion tombstones

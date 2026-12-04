@@ -919,6 +919,7 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                 Command::InstallDeployment { stage, .. } if !stage.is_publish() => {
                     FEATURE_STAGED_DEPLOYMENT_INSTALL
                 }
+                Command::ActivateDeploymentInstallStaging {} => FEATURE_STAGED_DEPLOYMENT_INSTALL,
                 Command::FenceResourceDeletion { .. } => FEATURE_RESOURCE_DELETION_FENCE,
                 // The stranded-completion repair (#2087, #2145, #2118) ships
                 // inside the v0.16.0 upgrade boundary (quiesced all-nodes
@@ -1228,6 +1229,13 @@ mod codec_tests {
                 stage: nanobpmn_engine_core::InstallStage::Publish,
             })]))
             .is_empty()
+        );
+        // The partition-0 staging latch never ships to a pre-staging peer.
+        assert_eq!(
+            required_features_for(&req(vec![entry(
+                Command::ActivateDeploymentInstallStaging {}
+            )])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL]
         );
         // #2279: nor does its cross-partition start fence.
         for release in [false, true] {

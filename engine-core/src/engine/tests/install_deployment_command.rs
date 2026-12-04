@@ -571,3 +571,27 @@ fn staged_install_ever_used_survives_drain_and_snapshot() {
     let recovered = Engine::from_snapshot(serde_json::from_str(&json).expect("deserialize"));
     assert!(recovered.deployment_install_staging_ever_used());
 }
+
+/// #2387 human decision: the deployment partition latches staging through a
+/// replicated, one-way `DeploymentInstallStagingActivated` record, so a
+/// partition-0 replica that hosts no target partition (and so never applies
+/// `DeploymentInstallStaged`) still recovers the requirement by replay.
+#[test]
+fn activate_deployment_install_staging_latches_once_and_replays() {
+    let mut engine = Engine::new();
+    assert!(!engine.deployment_install_staging_ever_used());
+    let first = engine
+        .apply_command(Command::ActivateDeploymentInstallStaging {})
+        .expect("activate");
+    assert_eq!(
+        first,
+        vec![Event::DeploymentInstallStagingActivated { partition: 0 }]
+    );
+    assert!(engine.deployment_install_staging_ever_used());
+    let again = engine
+        .apply_command(Command::ActivateDeploymentInstallStaging {})
+        .expect("idempotent");
+    assert!(again.is_empty(), "one-way latch: {again:?}");
+    let replayed = Engine::replay_partition(0, first);
+    assert!(replayed.deployment_install_staging_ever_used());
+}

@@ -1134,6 +1134,15 @@ pub enum Command {
     /// a no-op — lenience can never be cleared, so no replica can strand a
     /// leader-local activation its peers never saw.
     SetLenientCompletion { lenient: bool },
+    /// Record on the DEPLOYMENT partition (0) that this cluster has crossed
+    /// the staged-deployment-install upgrade boundary (#2387). Proposed by
+    /// partition 0's leader the first time it stages an install unit, so the
+    /// sticky `staged-deployment-install-v1` requirement is Raft-committed and
+    /// every replica of partition 0 (including a leader that hosts no target
+    /// partition) recovers it identically after a restart. ONE-WAY and
+    /// idempotent: emits [`crate::Event::DeploymentInstallStagingActivated`]
+    /// only while the latch is unset. Additive brand-new variant.
+    ActivateDeploymentInstallStaging {},
     /// Replay lost completion steps (#2087): the stranded-completion safety
     /// net. The partition leader builds it with
     /// [`crate::Engine::stranded_completion_command`] at startup and
@@ -1696,6 +1705,7 @@ impl Command {
             | Command::QuarantineOffheapOrphan { instance_key, .. }
             | Command::QuarantineColdOrphan { instance_key } => h.key(*instance_key),
             Command::SetLenientCompletion { lenient } => h.str(if *lenient { "1" } else { "0" }),
+            Command::ActivateDeploymentInstallStaging {} => {}
             Command::RecoverStrandedCompletions {
                 instance_keys,
                 call_releases,
@@ -1832,6 +1842,7 @@ impl Command {
             Command::QuarantineOffheapOrphan { .. } => "quarantine_offheap_orphan",
             Command::QuarantineColdOrphan { .. } => "quarantine_cold_orphan",
             Command::SetLenientCompletion { .. } => "set_lenient_completion",
+            Command::ActivateDeploymentInstallStaging {} => "activate_deployment_install_staging",
             Command::RecoverStrandedCompletions { .. } => "recover_stranded_completions",
         }
     }

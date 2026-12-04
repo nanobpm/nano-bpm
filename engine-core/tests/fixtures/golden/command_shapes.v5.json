@@ -12,6 +12,7 @@
   "ActivateAdHocActivities.cancel_remaining",
   "ActivateAdHocActivities.element_id",
   "ActivateAdHocActivities.variables",
+  "ActivateDeploymentInstallStaging",
   "ActivateJobs",
   "ActivateJobs.job_type",
   "ActivateJobs.max_jobs",

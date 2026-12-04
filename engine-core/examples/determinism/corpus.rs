@@ -1289,6 +1289,9 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "tenant_id": null, "name": "region", "distributed": false
     }}));
     g.push(Command::SetLenientCompletion { lenient: true });
+    // #2387: the staged-install upgrade latch (one-way, idempotent).
+    g.push(Command::ActivateDeploymentInstallStaging {});
+    g.push(Command::ActivateDeploymentInstallStaging {});
     g.push(create("order", vars(&[("amount", Value::Int(42))])));
     // #1954: deploy a throwaway generic resource and delete it (the
     // live-instance rejection is covered by the engine unit tests).

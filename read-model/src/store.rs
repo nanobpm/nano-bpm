@@ -9694,6 +9694,7 @@ fn project_event(
         // project then.
         | Event::DeploymentInstallStaged { .. }
         | Event::DeploymentInstallStagingCleared {}
+        | Event::DeploymentInstallStagingActivated { .. }
         // Engine-internal routed-delivery dedup / close-tombstone ledger
         // (#1497): no read-model projection.
         | Event::RoutedDeliveryRecorded { .. }

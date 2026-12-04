@@ -67,6 +67,9 @@ pub fn apply(state: &mut State, event: &Event) {
                 .staged_deployment_install
                 .extend(records.iter().cloned());
         }
+        Event::DeploymentInstallStagingActivated { .. } => {
+            state.staged_deployment_install_ever_used = true;
+        }
         Event::DeploymentInstallStagingCleared {} => {
             state.staged_deployment_install.clear();
             state.staged_deployment_install_unit = 0;
