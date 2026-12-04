@@ -22472,9 +22472,18 @@ impl ServerImpl {
             if !remote_release_sweep_due(*swept, term) {
                 return 0;
             }
+            // No partition-0 engine yet: leave the term unswept so the next
+            // tick retries, like the unreadable path below.
+            if self.engine_handle_for(0).is_none() {
+                return 0;
+            }
             *swept = Some(term);
         }
         let Some(handle) = self.engine_handle_for(0) else {
+            *self
+                .remote_release_sweep_term
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
             return 0;
         };
         let released: Vec<(Key, u64)> = tokio::time::timeout(
@@ -22499,7 +22508,10 @@ impl ServerImpl {
                 .unwrap_or_else(|e| e.into_inner()) = None;
             Vec::new()
         });
-        let mut sent = 0;
+        // One single-attempt pass, no inline backoff: an unreachable partition
+        // must not stall the recovery tick for N keys x the inline budget.
+        let mut unreached: Vec<(Key, u64, Vec<u64>)> = Vec::new();
+        let sent = released.len();
         for (resource_key, attempt) in released {
             tracing::info!(
                 resource_key,
@@ -22507,14 +22519,52 @@ impl ServerImpl {
                 ?unhosted,
                 "re-sending a resource deletion release to partitions hosted elsewhere"
             );
-            self.distribute_resource_deletion_copy(
-                unhosted.to_vec(),
-                resource_key,
-                ResourceDeletionCopy::ReleaseFence(attempt),
-                None,
-            )
-            .await;
-            sent += 1;
+            let left = self
+                .distribute_resource_deletion_round(
+                    unhosted.to_vec(),
+                    resource_key,
+                    ResourceDeletionCopy::ReleaseFence(attempt),
+                    None,
+                    1,
+                )
+                .await;
+            if !left.is_empty() {
+                unreached.push((resource_key, attempt, left));
+            }
+        }
+        if !unreached.is_empty() {
+            // One retry loop per sweep (not per key), bound to this term: it
+            // stops as soon as this node loses partition-0 leadership or the
+            // term moves on, where the next term's sweep takes over.
+            let server = self.clone();
+            tokio::spawn(async move {
+                while !unreached.is_empty() {
+                    tokio::time::sleep(RESOURCE_DELETION_BACKGROUND_RETRY).await;
+                    if !release_retry_still_owned(
+                        server.leads_deployment_partition(),
+                        server.deployment_partition_term(),
+                        term,
+                    ) {
+                        return;
+                    }
+                    let mut next = Vec::new();
+                    for (resource_key, attempt, pending) in unreached {
+                        let left = server
+                            .distribute_resource_deletion_round(
+                                pending,
+                                resource_key,
+                                ResourceDeletionCopy::ReleaseFence(attempt),
+                                None,
+                                1,
+                            )
+                            .await;
+                        if !left.is_empty() {
+                            next.push((resource_key, attempt, left));
+                        }
+                    }
+                    unreached = next;
+                }
+            });
         }
         sent
     }
@@ -41291,6 +41341,9 @@ mod clustered_startup_tests {
         assert!(!remote_release_sweep_due(Some(5), 5));
         assert!(remote_release_sweep_due(Some(5), 6));
         assert!(remote_release_sweep_due(Some(6), 5));
+        assert!(release_retry_still_owned(true, 5, 5));
+        assert!(!release_retry_still_owned(false, 5, 5));
+        assert!(!release_retry_still_owned(true, 6, 5));
     }
 
     /// #2447 review: a deployment leader that does not host a fenced
@@ -41342,6 +41395,15 @@ mod clustered_startup_tests {
         let server = build_server_in_memory(vec![Journal::in_memory_partition(1)], topology);
         assert!(!server.leads_deployment_partition());
         assert_eq!(server.reconcile_resource_deletion_attempts().await, 0);
+        // Without a partition-0 engine the sweep must not mark the term swept.
+        assert_eq!(server.sweep_unhosted_release_watermarks(&[1]).await, 0);
+        assert_eq!(
+            *server
+                .remote_release_sweep_term
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            None
+        );
     }
 
     /// #1954 review: a node recovering persisted resource-deletion tombstones
@@ -76815,4 +76877,11 @@ mod read_exporter_cfg_log_tests {
 /// cluster.
 fn remote_release_sweep_due(last_swept: Option<u64>, term: u64) -> bool {
     last_swept != Some(term)
+}
+
+/// Whether a background release retry started in `started_term` should keep
+/// running: only while this node still leads partition 0 in that same term
+/// (#2447 review), so loops never outlive or duplicate across terms.
+fn release_retry_still_owned(leads: bool, current_term: u64, started_term: u64) -> bool {
+    leads && current_term == started_term
 }
