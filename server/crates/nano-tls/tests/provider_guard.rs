@@ -57,27 +57,60 @@ fn manifests(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The ring-enabling features on one manifest's TLS dependency lines.
+/// Dependency tables of one manifest: `[dependencies]`, `[dev-dependencies]`,
+/// `[build-dependencies]`, `[workspace.dependencies]` and every
+/// `[target.<cfg>.*dependencies]`.
+fn dependency_tables(doc: &toml_edit::DocumentMut) -> Vec<&dyn toml_edit::TableLike> {
+    const KINDS: &[&str] = &["dependencies", "dev-dependencies", "build-dependencies"];
+    fn push<'a>(t: &'a dyn toml_edit::TableLike, tables: &mut Vec<&'a dyn toml_edit::TableLike>) {
+        for kind in KINDS {
+            if let Some(deps) = t.get(kind).and_then(|i| i.as_table_like()) {
+                tables.push(deps);
+            }
+        }
+    }
+    let root = doc.as_table();
+    let mut tables = Vec::new();
+    push(root, &mut tables);
+    if let Some(ws) = root.get("workspace").and_then(|i| i.as_table_like()) {
+        push(ws, &mut tables);
+    }
+    if let Some(targets) = root.get("target").and_then(|i| i.as_table_like()) {
+        for (_, target) in targets.iter() {
+            if let Some(t) = target.as_table_like() {
+                push(t, &mut tables);
+            }
+        }
+    }
+    tables
+}
+
+/// The ring-enabling features on one manifest's TLS dependencies. The
+/// manifest is parsed as TOML, so inline, multi-line and `[dependencies.x]`
+/// table forms (and `package = "..."` renames) are all covered. An
+/// unparseable manifest is itself a violation (fail closed).
 fn violations(manifest: &str) -> Vec<String> {
+    let doc = match manifest.parse::<toml_edit::DocumentMut>() {
+        Ok(doc) => doc,
+        Err(e) => return vec![format!("unparseable manifest: {e}")],
+    };
     let mut found = Vec::new();
-    for line in manifest.lines() {
-        let line = line.trim();
-        if line.starts_with('#') {
-            continue;
-        }
-        let Some((name, rest)) = line.split_once('=') else {
-            continue;
-        };
-        let name = name.trim().trim_matches('"');
-        if !TLS_CRATES.contains(&name) {
-            continue;
-        }
-        let Some((_, features)) = rest.split_once("features") else {
-            continue;
-        };
-        for feature in RING_FEATURES {
-            if features.contains(&format!("\"{feature}\"")) {
-                found.push(format!("{name}: \"{feature}\""));
+    for deps in dependency_tables(&doc) {
+        for (key, dep) in deps.iter() {
+            let Some(dep) = dep.as_table_like() else {
+                continue;
+            };
+            let name = dep.get("package").and_then(|p| p.as_str()).unwrap_or(key);
+            if !TLS_CRATES.contains(&name) {
+                continue;
+            }
+            let Some(features) = dep.get("features").and_then(|f| f.as_array()) else {
+                continue;
+            };
+            for feature in features.iter().filter_map(|f| f.as_str()) {
+                if RING_FEATURES.contains(&feature) {
+                    found.push(format!("{name}: \"{feature}\""));
+                }
             }
         }
     }
@@ -87,18 +120,51 @@ fn violations(manifest: &str) -> Vec<String> {
 #[test]
 fn the_guard_detects_ring_features() {
     assert_eq!(
-        violations(r#"rustls = { version = "0.23", features = ["ring", "std"] }"#),
+        violations(
+            r#"[dependencies]
+rustls = { version = "0.23", features = ["ring", "std"] }"#
+        ),
         vec!["rustls: \"ring\""]
     );
     assert_eq!(
-        violations(r#"reqwest = { version = "0.12", features = ["json", "rustls-tls"] }"#),
+        violations(
+            r#"[dependencies]
+reqwest = { version = "0.12", features = ["json", "rustls-tls"] }"#
+        ),
         vec!["reqwest: \"rustls-tls\""]
     );
-    assert!(violations(r#"rustls = { version = "0.23", features = ["aws_lc_rs"] }"#).is_empty());
     assert!(
-        violations(r#"reqwest = { features = ["rustls-tls-webpki-roots-no-provider"] }"#)
-            .is_empty()
+        violations(
+            r#"[dependencies]
+rustls = { version = "0.23", features = ["aws_lc_rs"] }"#
+        )
+        .is_empty()
     );
+    assert!(
+        violations(
+            r#"[dependencies]
+reqwest = { features = ["rustls-tls-webpki-roots-no-provider"] }"#
+        )
+        .is_empty()
+    );
+}
+
+#[test]
+fn the_guard_detects_multi_line_table_and_renamed_forms() {
+    let multi_line = "[dependencies]\nrustls = { version = \"0.23\", features = [\n  \"std\",\n  \"ring\",\n] }\n";
+    assert_eq!(violations(multi_line), vec!["rustls: \"ring\""]);
+    let table = "[dependencies.rustls]\nversion = \"0.23\"\nfeatures = [\"ring\"]\n";
+    assert_eq!(violations(table), vec!["rustls: \"ring\""]);
+    let dev = "[dev-dependencies]\nreqwest = { version = \"0.12\", features = [\"rustls-tls\"] }\n";
+    assert_eq!(violations(dev), vec!["reqwest: \"rustls-tls\""]);
+    let target = "[target.'cfg(unix)'.dependencies]\ntokio-rustls = { version = \"0.26\", features = [\"ring\"] }\n";
+    assert_eq!(violations(target), vec!["tokio-rustls: \"ring\""]);
+    let workspace =
+        "[workspace.dependencies]\nhyper-rustls = { version = \"0.27\", features = [\"ring\"] }\n";
+    assert_eq!(violations(workspace), vec!["hyper-rustls: \"ring\""]);
+    let renamed = "[dependencies]\ntls = { package = \"rustls\", version = \"0.23\", features = [\"ring\"] }\n";
+    assert_eq!(violations(renamed), vec!["rustls: \"ring\""]);
+    assert_eq!(violations("[dependencies\n").len(), 1);
 }
 
 #[test]

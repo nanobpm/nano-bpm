@@ -6,13 +6,17 @@ publish = false
 description = "The single canonical rustls crypto provider for every Nano TLS connection (issue #2451): aws-lc-rs with hybrid post-quantum key exchange (X25519MLKEM768), governed by NANOBPMN_TLS_PQ=prefer|require|off. Shared by the gateway crates and ProcessOS so the provider cannot drift between call sites."
 
 [dependencies]
-# aws-lc-rs is the only rustls provider with ML-KEM. `ring` is banned
-# repo-wide (deny.toml) so providers cannot drift back.
+# aws-lc-rs is the only rustls provider with ML-KEM. No first-party crate may
+# enable the `ring` provider (tests/provider_guard.rs) so providers cannot
+# drift back.
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 webpki-roots = "1"
 # Optional: the canonical reqwest client builder (installs this provider as
 # the process default before reqwest reads it).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots-no-provider"], optional = true }
+
+[dev-dependencies]
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [features]
 reqwest = ["dep:reqwest"]
