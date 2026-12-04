@@ -570,6 +570,14 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
         if wire.cluster_version > SUPPORTED_CLUSTER_VERSION {
             return Err(cluster_version_error(wire.cluster_version));
         }
+        let expected_cluster_version = cluster_version_for(wire.start_dispatch_ack);
+        if wire.cluster_version != expected_cluster_version {
+            return Err(format!(
+                "replicated entry cluster version {} does not match its latch flags \
+                 (expected {expected_cluster_version})",
+                wire.cluster_version
+            ));
+        }
         let nested_reference = legacy_command.nested_reference;
         let command = legacy_command.command;
         let expected = entry_version_for(&command);
@@ -7268,6 +7276,17 @@ mod tests {
                 && err.contains("downgrading is not supported"),
             "{err}"
         );
+
+        for inconsistent in [
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"start_dispatch_ack":true}"#,
+            r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"cluster_version":1}"#,
+        ] {
+            let err = serde_json::from_str::<ReplicatedCommand>(inconsistent)
+                .err()
+                .map(|e| e.to_string())
+                .unwrap_or_default();
+            assert!(err.contains("does not match its latch flags"), "{err}");
+        }
     }
 
     /// #2370: every entry this build proposes carries its command under the
