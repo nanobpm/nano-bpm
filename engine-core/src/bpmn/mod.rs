@@ -432,22 +432,29 @@ fn attr_field_rule(local: &str, attr: &str, in_extension: bool) -> FeelField {
 /// never evaluated and so never rejected.
 fn over_deep_expression(xml: &str) -> Option<String> {
     let tokens = crate::xml::tokenize(xml).ok()?;
-    // (element id, local name, accumulated text) of every open element. Text
-    // is accumulated across comment / CDATA splits and checked once at the
-    // element's end, exactly as the walker concatenates it (#2377).
-    let mut open: Vec<(Option<String>, String, String)> = Vec::new();
+    // (element id, local name, text rule, accumulated text) of every open
+    // element. Text is accumulated across comment / CDATA splits and nested
+    // descendants and checked once at the element's end, exactly as the
+    // walker appends every text token to each active expression buffer
+    // (#2377).
+    let mut open: Vec<(Option<String>, String, FeelField, String)> = Vec::new();
     let mut extension_depth: usize = 0;
+    // `tokenize` already decodes entities in attribute values and ordinary
+    // text, and keeps CDATA verbatim, so the value is judged as-is: decoding
+    // again would inspect a different expression than the runtime (#2377).
     let is_over_deep = |v: &str, rule: FeelField| {
-        let v = crate::xml::unescape(v);
         let feel = match rule {
             FeelField::Literal => false,
             FeelField::Marked => v.trim_start().starts_with('='),
             FeelField::Always => !v.trim().is_empty(),
         };
-        feel && crate::feel::exceeds_max_nesting_depth(&v)
+        feel && crate::feel::exceeds_max_nesting_depth(v)
     };
-    let owner = |open: &[(Option<String>, String, String)]| {
+    let owner = |open: &[(Option<String>, String, FeelField, String)]| {
         open.iter().rev().find_map(|(id, ..)| id.clone())
+    };
+    let inside = |open: &[(Option<String>, String, FeelField, String)], container: &str| {
+        open.iter().any(|(_, local, ..)| local == container)
     };
     for token in tokens {
         match token {
@@ -459,25 +466,38 @@ fn over_deep_expression(xml: &str) -> Option<String> {
                 let local = crate::xml::local_name(&name).to_string();
                 let id = crate::xml::attr(&attrs, "id").map(str::to_string);
                 let in_extension = extension_depth > 0;
-                if attrs.iter().any(|(k, v)| {
-                    is_over_deep(
-                        v,
-                        attr_field_rule(&local, crate::xml::local_name(k), in_extension),
-                    )
-                }) {
+                // The walker only captures these extension children inside
+                // their container; a stray lookalike is ignored metadata, so
+                // its attributes are literal (#2377).
+                let required_container = match local.as_str() {
+                    "input" | "output" => Some("ioMapping"),
+                    "executionListener" => Some("executionListeners"),
+                    "taskListener" => Some("taskListeners"),
+                    "subscription" => Some("message"),
+                    _ => None,
+                };
+                let captured = required_container.is_none_or(|c| inside(&open, c));
+                if captured
+                    && attrs.iter().any(|(k, v)| {
+                        is_over_deep(
+                            v,
+                            attr_field_rule(&local, crate::xml::local_name(k), in_extension),
+                        )
+                    })
+                {
                     return Some(id.or_else(|| owner(&open)).unwrap_or_default());
                 }
                 if !self_closing {
                     if local == "extensionElements" || extension_depth > 0 {
                         extension_depth += 1;
                     }
-                    open.push((id, local, String::new()));
+                    let rule = text_field_rule(&local, in_extension);
+                    open.push((id, local, rule, String::new()));
                 }
             }
             crate::xml::Token::End { .. } => {
-                let in_extension = extension_depth > 0;
-                if let Some((_, local, text)) = open.last() {
-                    if is_over_deep(text, text_field_rule(local, in_extension)) {
+                if let Some((_, _, rule, text)) = open.last() {
+                    if is_over_deep(text, *rule) {
                         return Some(owner(&open).unwrap_or_default());
                     }
                 }
@@ -485,8 +505,10 @@ fn over_deep_expression(xml: &str) -> Option<String> {
                 open.pop();
             }
             crate::xml::Token::Text(text) => {
-                if let Some((_, _, buf)) = open.last_mut() {
-                    buf.push_str(&text);
+                for (_, _, rule, buf) in open.iter_mut() {
+                    if *rule != FeelField::Literal {
+                        buf.push_str(&text);
+                    }
                 }
             }
         }

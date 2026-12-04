@@ -7179,7 +7179,6 @@ fn rejects_markerless_over_deep_collection_attributes_at_deploy() {
         format!(r#"<zeebe:adHoc activeElementsCollection="{deep}" />"#),
         format!(r#"<zeebe:adHoc outputElement="{deep}" />"#),
         format!(r#"<zeebe:script expression="{deep}" resultVariable="r" />"#),
-        format!(r#"<zeebe:subscription correlationKey="{deep}" />"#),
     ];
     for ext in cases {
         let xml = ORDER_BPMN.replace(
@@ -7226,5 +7225,105 @@ fn rejects_over_deep_condition_split_by_comment_or_cdata() {
             }
             other => panic!("expected InvalidProcess for {body:?}, got {other:?}"),
         }
+    }
+}
+
+/// #2377: a message's `zeebe:subscription correlationKey` is FEEL without a
+/// marker, so an over-deep one is rejected, naming the message.
+#[test]
+fn rejects_markerless_over_deep_correlation_key_at_deploy() {
+    let deep = format!(
+        "{}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let xml = ORDER_BPMN.replace(
+        "</bpmn:process>",
+        &format!(
+            r#"</bpmn:process><bpmn:message id="msg" name="m"><bpmn:extensionElements><zeebe:subscription correlationKey="{deep}" /></bpmn:extensionElements></bpmn:message>"#
+        ),
+    );
+    assert_ne!(xml, ORDER_BPMN);
+    match parse_bpmn(&xml) {
+        Err(ParseError::InvalidProcess { reason, .. }) => {
+            assert!(
+                reason.contains("'msg'") && reason.contains("depth"),
+                "{reason}"
+            )
+        }
+        other => panic!("expected InvalidProcess, got {other:?}"),
+    }
+}
+
+/// #2377: extension children the walker only captures inside their container
+/// (mappings in `ioMapping`, listeners in their list, subscriptions in a
+/// message) are ignored metadata when stray, so over-deep values deploy.
+#[test]
+fn over_deep_stray_container_children_still_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let cases = [
+        format!(r#"<zeebe:input source="{deep}" target="x" />"#),
+        format!(r#"<zeebe:output source="{deep}" target="x" />"#),
+        format!(r#"<zeebe:executionListener type="{deep}" retries="{deep}" />"#),
+        format!(r#"<zeebe:taskListener type="{deep}" retries="{deep}" />"#),
+        format!(r#"<zeebe:subscription correlationKey="{}" />"#, &deep[1..]),
+    ];
+    for ext in cases {
+        let xml = ORDER_BPMN.replace(
+            r#"<zeebe:taskDefinition type="payment" />"#,
+            &format!(r#"<zeebe:taskDefinition type="payment" />{ext}"#),
+        );
+        assert_ne!(xml, ORDER_BPMN);
+        assert!(parse_bpmn(&xml).is_ok(), "{ext}: {:?}", parse_bpmn(&xml));
+    }
+}
+
+/// #2377: the tokenizer already decodes entities and keeps CDATA verbatim, so
+/// entity-looking text inside a CDATA FEEL string is not decoded again into
+/// nesting: the shallow string comparison deploys.
+#[test]
+fn entity_text_in_cdata_condition_is_not_re_decoded() {
+    let inner = format!(
+        "&quot; + {}1{} + &quot;",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let body = format!(r#"<![CDATA["{inner}" = "x"]]>"#);
+    let xml = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done"><bpmn:conditionExpression>{body}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+        ),
+    );
+    assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
+}
+
+/// #2377: the walker appends descendant text to an open condition's buffer,
+/// so nesting split between a condition's own text and a nested child is
+/// judged on the concatenation.
+#[test]
+fn rejects_over_deep_condition_split_by_nested_element() {
+    let half = crate::feel::MAX_NESTING_DEPTH / 2 + 1;
+    let open = "(".repeat(half);
+    let close = ")".repeat(half);
+    let body = format!("{open}<bpmn:documentation>{open}1{close}</bpmn:documentation>{close}");
+    let xml = ORDER_BPMN.replace(
+        r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done" />"#,
+        &format!(
+            r#"<bpmn:sequenceFlow id="f2" sourceRef="charge" targetRef="done"><bpmn:conditionExpression>{body}</bpmn:conditionExpression></bpmn:sequenceFlow>"#
+        ),
+    );
+    match parse_bpmn(&xml) {
+        Err(ParseError::InvalidProcess { reason, .. }) => {
+            assert!(
+                reason.contains("'f2'") && reason.contains("depth"),
+                "{reason}"
+            )
+        }
+        other => panic!("expected InvalidProcess, got {other:?}"),
     }
 }
