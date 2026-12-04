@@ -220,7 +220,7 @@ export function downloadArtifactViolations(steps, sumAt) {
 
 /** A `with:` input's value on a step (quotes stripped), or undefined when unset. */
 function stepWithValue(step, key) {
-  const m = new RegExp(`^ {10}${key}:\\s*([^\\n]*)`, 'm').exec(step);
+  const m = new RegExp(`^ {10}${YAML_KEY(key)}[ \\t]*([^\\n]*)`, 'm').exec(step);
   return m ? m[1].trim().replace(/^["']|["']$/g, '') : undefined;
 }
 
@@ -687,6 +687,13 @@ test('binaryViolations: artifact downloads must fail on digest mismatch and be v
   assert.match(binaryViolations(GOOD.replace(sums, dl('v7') + verify + sums)).join('\n'), /does not fail on a digest mismatch/);
   for (const mode of ['warn', "'ignore'", 'info'])
     assert.match(binaryViolations(GOOD.replace(sums, dl(v8, [`          digest-mismatch: ${mode}`]) + verify + sums)).join('\n'), /digest-mismatch: error/, mode);
+  // Quoted or spaced `with:` keys are the same YAML key and must not bypass the checks.
+  for (const k of ["'digest-mismatch':", '"digest-mismatch":', 'digest-mismatch :'])
+    assert.match(binaryViolations(GOOD.replace(sums, dl(v8, [`          ${k} warn`]) + verify + sums)).join('\n'), /digest-mismatch: error/, k);
+  for (const k of ['"pattern":', "'pattern':", 'pattern :']) {
+    const dlq = dl(v8).replace('          pattern:', `          ${k}`);
+    assert.match(binaryViolations(GOOD.replace(sums, dlq + sums)).join('\n'), /verified complete/, k);
+  }
   assert.match(binaryViolations(GOOD.replace(sums, dl(v8) + sums)).join('\n'), /verified complete/);
   assert.match(binaryViolations(GOOD.replace(sums, dl(v8) + sums + verify)).join('\n'), /verified complete/);
   for (const key of ['if: always()', 'continue-on-error: true']) {
