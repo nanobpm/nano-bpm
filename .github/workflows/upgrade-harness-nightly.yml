@@ -45,8 +45,20 @@ concurrency:
 
 jobs:
   upgrade:
-    name: upgrade-harness (previous release <-> HEAD, 3-node raft)
+    name: upgrade-harness (previous release <-> HEAD, 3-node raft, ${{ matrix.feature }})
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # One entry per capability latch under test. `allow-unreleased`: when
+        # no release lacking the latch can roll onto HEAD (it landed in the
+        # same cycle as an upgrade boundary), use the newest main commit
+        # before it as the previous build (#2404), instead of skipping.
+        include:
+          - feature: message-correlation-ack-v1
+            allow-unreleased: ''
+          - feature: start-dispatch-ack-v1
+            allow-unreleased: '1'
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -65,6 +77,8 @@ jobs:
         id: old
         env:
           INPUT_TAG: ${{ github.event.inputs.tag }}
+          NANO_UPGRADE_FEATURE: ${{ matrix.feature }}
+          NANO_UPGRADE_ALLOW_UNRELEASED: ${{ matrix.allow-unreleased }}
         run: |
           tag="$INPUT_TAG"
           [ -n "$tag" ] || tag=$(scripts/upgrade-harness.sh old-ref)
@@ -87,12 +101,13 @@ jobs:
       - name: Run the upgrade scenarios
         env:
           NANO_UPGRADE_SCRATCH: ${{ runner.temp }}/upgrade/runs
+          NANO_UPGRADE_FEATURE: ${{ matrix.feature }}
           OLD_TAG: ${{ steps.old.outputs.tag }}
         run: scripts/upgrade-harness.sh run "$RUNNER_TEMP/upgrade" "$OLD_TAG"
       - name: Upload node logs on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: upgrade-harness-logs
+          name: upgrade-harness-logs-${{ matrix.feature }}
           path: ${{ runner.temp }}/upgrade/runs/**/*.log
           if-no-files-found: ignore

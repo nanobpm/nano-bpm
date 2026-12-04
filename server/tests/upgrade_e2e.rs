@@ -1552,3 +1552,353 @@ fn partition_log_deployments_survive_a_real_quiesced_upgrade() {
         c.assert_no_divergence(&format!("after restarting node {id} on HEAD"));
     }
 }
+
+// ---------------------------------------------------------------------------
+// #2404: the `start-dispatch-ack-v1` latch across a REAL rolling upgrade.
+// ---------------------------------------------------------------------------
+
+/// The message whose start event dispatches a keyed cross-partition start.
+const PROBE_MSG: &str = "start-dispatch-probe";
+const PROBE_PROCESS: &str = "start_dispatch_probe";
+/// Engine events only the acknowledgement protocol journals: none may appear
+/// on any member before the latch commits (an old member cannot replay them).
+const ACK_EVENTS: [&str; 3] = [
+    "StartDispatchAckActivated",
+    "StartInstanceDispatchDelivered",
+    "StartInstanceDispatchAcknowledged",
+];
+
+/// `message start (PROBE_MSG) -> service task -> end`, with DI. Each start
+/// parks at its job, so every started instance stays countable.
+fn message_start_bpmn() -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-probe" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:message id="probe_msg" name="{PROBE_MSG}" />
+  <bpmn:process id="{PROBE_PROCESS}" isExecutable="true">
+    <bpmn:startEvent id="ms"><bpmn:outgoing>f1</bpmn:outgoing><bpmn:messageEventDefinition id="ms_def" messageRef="probe_msg" /></bpmn:startEvent>
+    <bpmn:serviceTask id="work"><bpmn:extensionElements><zeebe:taskDefinition type="start-dispatch-work" /></bpmn:extensionElements><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:serviceTask>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="ms" targetRef="work" />
+    <bpmn:sequenceFlow id="f2" sourceRef="work" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-probe">
+    <bpmndi:BPMNPlane id="pl-probe" bpmnElement="{PROBE_PROCESS}">
+      <bpmndi:BPMNShape id="ms_di" bpmnElement="ms"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="work_di" bpmnElement="work"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="340" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="290" y="118" /><di:waypoint x="340" y="118" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
+/// Publishes `n` start messages, each with a unique correlation key and
+/// message id, through `via` (or, while `via` is down, the next running
+/// member). A retry after an ambiguous outcome reuses the SAME message id, so
+/// the engine's message-id dedup answers "already published" instead of
+/// starting a second instance: every counted publication starts exactly one
+/// instance, and a duplicate in the final count is a product defect.
+fn publish_starts(c: &mut Cluster, via: usize, published: &mut usize, n: usize) {
+    for _ in 0..n {
+        let seq = *published;
+        let body = format!(
+            r#"{{"name":"{PROBE_MSG}","correlationKey":"ck-{seq}","messageId":"probe-{seq}","timeToLive":3600000}}"#
+        );
+        let deadline = Instant::now() + Duration::from_secs(90);
+        let mut target = via;
+        let mut last = None;
+        loop {
+            assert!(
+                Instant::now() < deadline,
+                "publication {seq} was never accepted (last {last:?})\n{}",
+                tail(&c.all_logs())
+            );
+            if !c.running(target) {
+                target = (target + 1) % NODES;
+                continue;
+            }
+            last = request(
+                c.port(target),
+                "POST",
+                "/v2/messages/publication",
+                Some(&body),
+            );
+            match &last {
+                Some((200, _)) => break,
+                Some((409, b)) if b.contains("already published") => break,
+                _ => std::thread::sleep(Duration::from_millis(250)),
+            }
+        }
+        *published += 1;
+    }
+}
+
+/// Whether any file under the member's data dir, outside its Raft log, names
+/// `needle` — i.e. the engine journaled (or snapshotted) it. The journal is
+/// plaintext unless `NANOBPMN_JOURNAL_COMPRESS` is set, which the harness never
+/// does; the post-latch positive control keeps this check from passing
+/// vacuously if that ever changes.
+fn journal_mentions(data: &Path, needle: &str) -> bool {
+    let mut stack = vec![data.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if path.file_name().and_then(|n| n.to_str()) != Some("raft") {
+                    stack.push(path);
+                }
+            } else if std::fs::read(&path)
+                .is_ok_and(|b| String::from_utf8_lossy(&b).contains(needle))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Before the transition commits: no member journals an acknowledgement-
+/// protocol event and no member's Raft log carries a `start_dispatch_ack`
+/// stamped entry, so an old member (present, or rolled back to) can apply
+/// and replay everything.
+fn assert_start_dispatch_pre_latch(c: &Cluster, phase: &str) {
+    for m in &c.members {
+        for event in ACK_EVENTS {
+            assert!(
+                !journal_mentions(&m.data, event),
+                "{phase}: node {} journaled {event} before the latch committed\n{}",
+                m.id,
+                tail(&c.all_logs())
+            );
+        }
+        for p in 0..PARTITIONS {
+            if let Some(bad) = raft_items(&m.data, p).iter().find(|i| i.stamped) {
+                panic!(
+                    "{phase}: node {}: partition {p} carries a start_dispatch_ack entry \
+                     before every member advertises the feature: {bad:?}",
+                    m.id
+                );
+            }
+        }
+    }
+}
+
+/// The started probe instances as one member's search answers them.
+fn probe_instances(c: &Cluster, id: usize) -> Option<Vec<String>> {
+    let body = format!(
+        r#"{{"filter":{{"processDefinitionId":"{PROBE_PROCESS}"}},"page":{{"limit":10000}}}}"#
+    );
+    let (status, resp) = request(
+        c.port(id),
+        "POST",
+        "/v2/process-instances/search",
+        Some(&body),
+    )?;
+    if status != 200 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_str(&resp).ok()?;
+    let items = v["items"].as_array()?;
+    if v["page"]["totalItems"].as_u64() != Some(items.len() as u64) {
+        return None; // a truncated page would hide duplicates
+    }
+    items
+        .iter()
+        .map(|i| i["processInstanceKey"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// No start lost, none duplicated: every member answers exactly one distinct
+/// instance per accepted publication, and keeps answering that after a grace
+/// period (a late re-delivery minting a duplicate would show up). The starts
+/// must also have landed on more than one partition (cross-partition
+/// dispatch actually exercised).
+fn assert_starts_exactly_once(c: &Cluster, published: usize) {
+    let mut last = Vec::new();
+    for round in 0..2 {
+        if round == 1 {
+            std::thread::sleep(Duration::from_secs(10));
+        }
+        for id in 0..NODES {
+            let mut seen = None;
+            wait_for(
+                &format!("{published} probe instances on node {id}"),
+                Duration::from_secs(120),
+                || {
+                    seen = probe_instances(c, id);
+                    seen.as_ref().is_some_and(|k| k.len() == published)
+                },
+                c,
+            );
+            let keys = seen.unwrap();
+            let distinct: std::collections::BTreeSet<&String> = keys.iter().collect();
+            assert_eq!(
+                distinct.len(),
+                published,
+                "node {id}: duplicate probe instance keys"
+            );
+            last = keys;
+        }
+    }
+    let partitions: std::collections::BTreeSet<u64> = last
+        .iter()
+        .map(|k| nanobpmn_engine_core::partition_of(k.parse::<u64>().unwrap()))
+        .collect();
+    assert!(
+        partitions.len() > 1,
+        "every start landed on one partition ({partitions:?}): no cross-partition dispatch"
+    );
+}
+
+/// #2404: the replicated `start-dispatch-ack-v1` latch over a REAL rolling
+/// upgrade (previous build <-> HEAD, 3-node Raft), with cross-partition
+/// message starts dispatched throughout:
+///
+/// 1. all members on the previous build;
+/// 2. members rolled to HEAD one at a time, starts dispatched before, during
+///    (member down) and after each swap. While any member does not advertise
+///    the feature, nothing of the ack protocol is journaled and no Raft entry
+///    is stamped;
+/// 3. **rollback before commit**: a HEAD member restarted on the previous
+///    build before the transition commits rejoins and keeps serving starts;
+/// 4. once every member advertises the feature, the latch commits (every
+///    member journals `StartDispatchAckActivated`, stamped entries only past
+///    the barrier) and the ack protocol runs (receipts and acks journaled);
+/// 5. throughout, every publication started exactly one instance.
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn start_dispatch_latch_survives_a_real_rolling_upgrade() {
+    if feature() != "start-dispatch-ack-v1" {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs an old build \
+             lacking start-dispatch-ack-v1)",
+            feature()
+        );
+        return;
+    }
+    let mut c = Cluster::new("start-dispatch");
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    deploy_resource(&c, 0, "start-dispatch-probe.bpmn", &message_start_bpmn());
+    let mut published = 0;
+    publish_starts(&mut c, 0, &mut published, 6);
+    let mut keys = create_instances(&c, 0, 3);
+    assert_visible_everywhere(&mut c, &keys);
+
+    let mut barrier = vec![0u64; PARTITIONS as usize];
+    for id in 0..NODES {
+        let other = (id + 1) % NODES;
+        publish_starts(&mut c, other, &mut published, 3);
+        if id + 1 == NODES {
+            drive_until_covered(
+                &mut c,
+                &mut keys,
+                "the pre-latch workload",
+                |d, p, applied| raft_items(d, p).iter().any(|i| i.index <= applied),
+            );
+        }
+        kill_and_await_reelection(&mut c, id);
+        if id + 1 == NODES {
+            for (p, b) in barrier.iter_mut().enumerate() {
+                *b = c
+                    .members
+                    .iter()
+                    .flat_map(|m| raft_items(&m.data, p as u64))
+                    .map(|i| i.index)
+                    .max()
+                    .unwrap_or_default();
+            }
+        }
+        // Starts dispatched while the member is down, mid-swap: the down
+        // member last advertised the previous build, so nothing may latch.
+        publish_starts(&mut c, other, &mut published, 3);
+        assert_start_dispatch_pre_latch(&c, &format!("node {id} down for its upgrade"));
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        publish_starts(&mut c, id, &mut published, 3);
+        let old_left =
+            (0..NODES).any(|j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old));
+        if old_left {
+            assert_eq!(
+                c.latch_refusals(),
+                0,
+                "latch recorded while an old member is present\n{}",
+                tail(&c.all_logs())
+            );
+            assert_start_dispatch_pre_latch(&c, &format!("after upgrading node {id}"));
+            if id == 1 {
+                // Rollback before commit: HEAD node 1 goes back to the
+                // previous build on its own data and keeps working.
+                kill_and_await_reelection(&mut c, 1);
+                c.start(1, Bin::Old);
+                wait_ready(&c, 1);
+                wait_all_partitions_led(&c);
+                publish_starts(&mut c, 1, &mut published, 3);
+                publish_starts(&mut c, 0, &mut published, 3);
+                keys.extend(create_instances(&c, 1, 2));
+                assert_visible_everywhere(&mut c, &keys);
+                assert!(
+                    c.running(1),
+                    "the previous build refused node 1's pre-latch HEAD data\n{}",
+                    tail(&c.log_of_boot(1, c.last_boot(1)))
+                );
+                assert_start_dispatch_pre_latch(&c, "after rolling node 1 back");
+                c.assert_no_divergence("after rolling node 1 back before the latch");
+                // ... and rolls forward again.
+                kill_and_await_reelection(&mut c, 1);
+                c.start(1, Bin::New);
+                wait_ready(&c, 1);
+                publish_starts(&mut c, 1, &mut published, 3);
+                assert_start_dispatch_pre_latch(&c, "after rolling node 1 forward again");
+            }
+        }
+        c.assert_no_divergence(&format!("after upgrading node {id}"));
+    }
+    // Pre-latch traffic really dispatched starts (non-vacuous).
+    assert!(
+        c.members
+            .iter()
+            .any(|m| journal_mentions(&m.data, "StartInstanceDispatched")),
+        "no cross-partition start was dispatched before the latch\n{}",
+        tail(&c.all_logs())
+    );
+
+    // Every member advertises the feature now: the transition commits.
+    let deadline = Instant::now() + Duration::from_secs(180);
+    let mut via = 0;
+    while !c
+        .members
+        .iter()
+        .all(|m| ACK_EVENTS.iter().all(|e| journal_mentions(&m.data, e)))
+    {
+        assert!(
+            Instant::now() < deadline,
+            "the start-dispatch-ack latch never committed on every member\n{}",
+            tail(&c.all_logs())
+        );
+        publish_starts(&mut c, via, &mut published, 2);
+        via = (via + 1) % NODES;
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    drive_until_covered(
+        &mut c,
+        &mut keys,
+        "the post-latch workload",
+        |d, p, applied| {
+            raft_items(d, p)
+                .iter()
+                .any(|i| i.stamped && i.index <= applied)
+        },
+    );
+    c.assert_no_divergence("after the latch");
+    assert_latch_ordering(&c, &barrier);
+    assert_starts_exactly_once(&c, published);
+}
