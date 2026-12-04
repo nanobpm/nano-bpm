@@ -239,6 +239,11 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
             reason: "resource deletion is a server/REST seam (POST /resources/{resourceKey}/deletion, #1954); \
                  the in-browser test engine exposes no resource deletion driver",
         },
+        Command::BeginResourceDeletion { .. } => Surface::NotSurfaced {
+            reason: "opening a resource-deletion attempt is an internal step of the server's resource deletion \
+                 (#2447), proposed on the deployment partition's Raft log; the in-browser test engine has no \
+                 resource deletion driver",
+        },
         Command::FenceResourceDeletion { .. } => Surface::NotSurfaced {
             reason: "the cross-partition deletion fence is an internal step of the server's resource deletion \
                  (#2279), proposed on each partition's Raft log; the in-browser test engine has one partition \

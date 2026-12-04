@@ -52,34 +52,6 @@ pub fn distributed_step(tombstoned: bool) -> DeletionStep {
     }
 }
 
-/// How long a cross-partition deletion fence holds before it lapses on its
-/// own (#2447), in engine milliseconds. A fence is installed at the fencing
-/// command's log time `now` (replicated in the log entry, so every replica
-/// computes the same deadline) and stops refusing creations at
-/// `now + RESOURCE_DELETION_FENCE_TTL_MS`. It bounds the damage of an owner
-/// that crashed or lost quorum between fencing and deciding/releasing: the
-/// partition self-heals deterministically instead of refusing new instances
-/// forever. The owner decides the deletion only while its fences are well
-/// inside this window (see `server`'s `RESOURCE_DELETION_DECIDE_BUDGET`).
-pub const RESOURCE_DELETION_FENCE_TTL_MS: u64 = 300_000;
-
-/// The deadline of a fence installed (or refreshed) at log time `now`.
-/// Saturating, so the kernel is total.
-pub fn fence_deadline(now: u64) -> u64 {
-    now.saturating_add(RESOURCE_DELETION_FENCE_TTL_MS)
-}
-
-/// Whether a held fence is still in force at log time `now` (#2447). A fence
-/// recorded without a deadline (installed before #2447) never lapses on its
-/// own, exactly as before.
-pub fn fence_active(held: bool, expires_at: Option<u64>, now: u64) -> bool {
-    match expires_at {
-        _ if !held => false,
-        None => true,
-        Some(deadline) => now < deadline,
-    }
-}
-
 /// What a `FenceResourceDeletion` command does on one partition (#2279).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FenceStep {
@@ -88,10 +60,14 @@ pub enum FenceStep {
     /// Instances of the definition are still live on this partition: the
     /// deletion is rejected, and nothing is fenced.
     RejectLiveInstances,
-    /// The fence is already in force: re-emit it with a fresh deadline
-    /// (#2447), so a retried deletion's fence never lapses mid-decision.
-    Refresh,
-    /// Install the fence: emit `ResourceDeletionFenced`.
+    /// The fence is already held for this attempt: emit nothing (idempotent
+    /// retry).
+    AlreadyFenced,
+    /// A delayed copy of an attempt that was already released, or that a
+    /// newer attempt superseded (#2447): emit nothing, so it can never
+    /// re-install a fence nobody will lift.
+    Stale,
+    /// Install the fence: emit `ResourceDeletionFenceChanged` `fenced: true`.
     Fence,
 }
 
@@ -99,25 +75,83 @@ pub enum FenceStep {
 /// (#2279). The fence is checked at the partition's own log position, so a
 /// `CreateInstance` ordered before it is counted as live here, and one ordered
 /// after it is rejected by [`creation_fenced`]. There is no window between
-/// the live check and the fence. `fenced` is whether the fence is in force
-/// ([`fence_active`]): a lapsed fence is re-installed only after the live
-/// instances created since it lapsed are counted again.
-pub fn fence_step(tombstoned: bool, fenced: bool, live_instances: usize) -> FenceStep {
+/// the live check and the fence.
+///
+/// `held` is the attempt of the fence held on this partition (`None` when no
+/// fence is held, `Some(0)` for a fence installed before attempts existed),
+/// `released` the highest attempt released here, and `attempt` the attempt
+/// this command fences for (#2447; `0` is the legacy, attempt-less form). A
+/// fence never lapses on its own: only a release of its own attempt, or the
+/// tombstone, lifts it. A copy of an attempt at or below `released`, or
+/// below the held one, is stale and changes nothing.
+pub fn fence_step(
+    tombstoned: bool,
+    held: Option<u64>,
+    released: u64,
+    attempt: u64,
+    live_instances: usize,
+) -> FenceStep {
+    let superseded = match held {
+        Some(h) => attempt < h,
+        None => false,
+    };
     if tombstoned {
         FenceStep::AlreadyDeleted
+    } else if attempt != 0 && (attempt <= released || superseded) {
+        FenceStep::Stale
     } else if live_instances > 0 {
         FenceStep::RejectLiveInstances
-    } else if fenced {
-        FenceStep::Refresh
+    } else if held == Some(attempt) || (attempt == 0 && held.is_some()) {
+        FenceStep::AlreadyFenced
     } else {
         FenceStep::Fence
     }
 }
 
-/// Whether releasing the fence emits `ResourceDeletionFenceReleased`: only
-/// when the fence is held, so a repeated release is a no-op.
-pub fn release_emits(fenced: bool) -> bool {
-    fenced
+/// Whether a release of `attempt` emits `ResourceDeletionFenceChanged`
+/// `fenced: false` (#2279, #2447). A legacy release (`attempt == 0`) emits
+/// only while a fence is held. An attempt-scoped release emits whenever it
+/// is newer than every release recorded here, even with no fence held: the
+/// record raises the released high-water mark, so a fence copy of that
+/// attempt delayed past its release stays [`FenceStep::Stale`]. A repeated
+/// release is a no-op.
+pub fn release_emits(held: Option<u64>, released: u64, attempt: u64) -> bool {
+    if attempt == 0 {
+        held.is_some()
+    } else {
+        attempt > released
+    }
+}
+
+/// Whether an applied release of `attempt` lifts the held fence (#2447): a
+/// legacy release lifts any fence, an attempt-scoped one only its own
+/// attempt's (or a legacy fence), never a newer attempt's.
+pub fn release_lifts(held: Option<u64>, attempt: u64) -> bool {
+    match held {
+        None => false,
+        Some(h) => attempt == 0 || h == 0 || h == attempt,
+    }
+}
+
+/// The attempt a `BeginResourceDeletion` opens on the deployment partition
+/// (#2447): one above every attempt it has fenced or released, so attempts
+/// are unique and increasing per resource. Saturating, so the kernel is total.
+pub fn next_attempt(held: Option<u64>, released: u64) -> u64 {
+    let top = match held {
+        Some(h) if h > released => h,
+        _ => released,
+    };
+    top.saturating_add(1)
+}
+
+/// Whether the deciding `DeleteResource` is admitted on the deployment
+/// partition (#2447). A deletion whose attempt was aborted there (its fence
+/// released, none held) is refused, so a deciding entry that commits after
+/// the abort never deletes the resource while the other partitions' fences
+/// are being released. With no attempt ever recorded (`released == 0`, a
+/// legacy or attempt-less caller) it is admitted as before.
+pub fn decide_admitted(held: bool, released: u64) -> bool {
+    held || released == 0
 }
 
 /// Whether a new instance of a definition is refused because a deletion fence

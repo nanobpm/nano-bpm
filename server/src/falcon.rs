@@ -2303,12 +2303,14 @@ async fn handle_client_frame(
             resource_key,
             release,
             operation_reference,
+            attempt,
         } => {
             let reply = match server
                 .apply_resource_deletion_fence_local(
                     partition,
                     resource_key,
                     release,
+                    attempt,
                     operation_reference,
                 )
                 .await

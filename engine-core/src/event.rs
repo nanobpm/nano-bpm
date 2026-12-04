@@ -484,17 +484,16 @@ pub enum Event {
         partition: u64,
         resource_key: Key,
         fenced: bool,
-        /// #2447: the engine-time deadline at which an installed fence lapses
-        /// on its own (`fence_deadline` of the fencing command's log time).
-        /// `None` on a release, and on records written before #2447 (a fence
-        /// that never lapses). Additive, `serde(default)`, and omitted when
-        /// `None` so a pre-#2447 record reserializes to its original bytes
-        /// (the journal-chain digest folds the serialized form).
-        #[cfg_attr(
-            feature = "serde",
-            serde(default, skip_serializing_if = "Option::is_none")
-        )]
-        expires_at: Option<u64>,
+        /// #2447: the deletion attempt this fence (or release) belongs to,
+        /// minted on the deployment partition by `BeginResourceDeletion`. A
+        /// release lifts only its own attempt's fence and raises the
+        /// partition's released high-water mark, so a delayed fence copy of a
+        /// released attempt never re-installs it. `0` is the legacy,
+        /// attempt-less record: additive, `serde(default)`, and omitted when
+        /// zero so a pre-#2447 record reserializes to its original bytes (the
+        /// journal-chain digest folds the serialized form).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        attempt: u64,
     },
 
     /// A cluster variable was created (#1657; Zeebe `ClusterVariableIntent.CREATED`)
@@ -4039,25 +4038,6 @@ mod terminal_worker_serde_compat_tests {
     /// `worker` key; without the `serde(default)` it would fail to deserialize
     /// and prevent the server from booting on replay. Guard the defect class:
     /// the legacy shape must still deserialize, defaulting `worker` to `None`.
-    /// #2447: a pre-#2447 `ResourceDeletionFenceChanged` record has no
-    /// `expires_at`. The journal-chain digest folds the serialized bytes, so
-    /// a decode -> re-encode round trip must reproduce the legacy bytes
-    /// exactly, not add `"expires_at":null` (which breaks chain verification).
-    #[test]
-    fn legacy_fence_record_reserializes_byte_identically() {
-        let line = r#"{"ResourceDeletionFenceChanged":{"partition":1,"resource_key":42,"fenced":true}}"#;
-        let event: Event = serde_json::from_str(line).expect("legacy event deserializes");
-        assert_eq!(serde_json::to_string(&event).expect("serializes"), line);
-        let with = Event::ResourceDeletionFenceChanged {
-            partition: 1,
-            resource_key: 42,
-            fenced: true,
-            expires_at: Some(9),
-        };
-        let json = serde_json::to_string(&with).expect("serializes");
-        assert!(json.contains(r#""expires_at":9"#), "{json}");
-    }
-
     #[test]
     fn legacy_job_failed_without_worker_defaults_to_none() {
         let line = r#"{"JobFailed":{"job_key":7,"instance_key":1,"retries":0}}"#;

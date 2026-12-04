@@ -552,7 +552,7 @@
   "ResourceDeleted.kind",
   "ResourceDeleted.resource_key",
   "ResourceDeletionFenceChanged",
-  "ResourceDeletionFenceChanged.expires_at",
+  "ResourceDeletionFenceChanged.attempt",
   "ResourceDeletionFenceChanged.fenced",
   "ResourceDeletionFenceChanged.partition",
   "ResourceDeletionFenceChanged.resource_key",

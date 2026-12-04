@@ -37,9 +37,9 @@ pub fn apply(state: &mut State, event: &Event) {
         Event::ResourceDeletionFenceChanged {
             resource_key,
             fenced,
-            expires_at,
+            attempt,
             ..
-        } => resource::apply_resource_deletion_fence(state, *resource_key, *fenced, *expires_at),
+        } => resource::apply_resource_deletion_fence(state, *resource_key, *fenced, *attempt),
         Event::DecisionRequirementsDeployed { .. }
         | Event::DecisionDeployed { .. }
         | Event::FormDeployed { .. }

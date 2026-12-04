@@ -588,7 +588,8 @@ impl Engine {
         // callee is gone and the re-drive reports it as unknown.
         if super::resource_deletion::creation_fenced(
             self.state
-                .deletion_fence_active(process_definition_key, self.now),
+                .deletion_fenced_resources
+                .contains(&process_definition_key),
         ) {
             let incident_key = self.mint_key();
             return (

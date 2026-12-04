@@ -935,10 +935,126 @@ fn pinned_message_start_resolves_legacy_snapshot_definition() {
 }
 
 fn fence(engine: &mut Engine, key: Key, release: bool) -> Result<Vec<Event>, EngineError> {
+    fence_attempt(engine, key, release, 0)
+}
+
+fn fence_attempt(
+    engine: &mut Engine,
+    key: Key,
+    release: bool,
+    attempt: u64,
+) -> Result<Vec<Event>, EngineError> {
     engine.apply_command(Command::FenceResourceDeletion {
         resource_key: key,
         release,
+        attempt,
     })
+}
+
+fn fenced_attempt(events: &[Event]) -> Option<u64> {
+    events.iter().find_map(|e| match e {
+        Event::ResourceDeletionFenceChanged {
+            fenced: true,
+            attempt,
+            ..
+        } => Some(*attempt),
+        _ => None,
+    })
+}
+
+/// #2447: on the deployment partition a deletion runs as an attempt. Begin
+/// mints it and fences the partition; its logged abort (an attempt-scoped
+/// release) lifts the fence AND refuses the attempt's deciding entry, even
+/// if that entry commits after the abort, so a deletion never completes
+/// while the other partitions' fences are being released. A new attempt
+/// gets a higher number and may then decide.
+#[test]
+fn aborted_attempt_refuses_its_deciding_entry_and_a_new_attempt_proceeds() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let first = fenced_attempt(&engine.apply_command(begin.clone()).unwrap()).unwrap();
+    assert_eq!(first, 1);
+    assert_eq!(
+        create(&mut engine, Some(v1)).unwrap_err(),
+        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+    );
+
+    // The logged abort lifts the fence on this partition ...
+    let events = fence_attempt(&mut engine, v1, true, first).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::ResourceDeletionFenceChanged { fenced: false, attempt, .. } if *attempt == first)));
+    assert!(engine.state().deletion_fenced_resources.is_empty());
+    // ... and the deciding entry ordered after it never deletes.
+    assert_eq!(
+        delete(&mut engine, v1).unwrap_err(),
+        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+    );
+    assert!(!engine.state().deleted_resources.contains_key(&v1));
+    let pi = instance_key(&create(&mut engine, Some(v1)).unwrap());
+
+    // A new attempt is rejected while an instance is live, then proceeds.
+    assert!(matches!(
+        engine.apply_command(begin.clone()).unwrap_err(),
+        EngineError::ResourceHasLiveInstances { .. }
+    ));
+    engine
+        .apply_command(Command::CancelInstance {
+            instance_key: pi,
+            terminate_suspended: false,
+        })
+        .unwrap();
+    let second = fenced_attempt(&engine.apply_command(begin.clone()).unwrap()).unwrap();
+    assert!(second > first);
+    delete(&mut engine, v1).unwrap();
+    assert!(engine.state().deleted_resources.contains_key(&v1));
+    // Once deleted, a late begin is a no-op.
+    assert!(engine.apply_command(begin).unwrap().is_empty());
+}
+
+/// #2447: on every other partition a fence never lapses and is lifted only by
+/// the release of its own attempt. A fan-out copy of an attempt delayed past
+/// its release (in either order) installs nothing, a stale release never
+/// lifts a newer attempt's fence, and no amount of log progress lifts it.
+#[test]
+fn fence_is_lifted_only_by_its_own_release_and_delayed_copies_are_stale() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+
+    // Held across unrelated log progress: there is no local lapse.
+    fence_attempt(&mut engine, v1, false, 1).unwrap();
+    let other = deploy(&mut engine, orders("b"));
+    for _ in 0..3 {
+        create(&mut engine, Some(other)).unwrap();
+    }
+    assert_eq!(
+        create(&mut engine, Some(v1)).unwrap_err(),
+        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+    );
+
+    // A newer attempt supersedes; the older attempt's release cannot lift it.
+    fence_attempt(&mut engine, v1, false, 2).unwrap();
+    fence_attempt(&mut engine, v1, true, 1).unwrap();
+    assert_eq!(engine.state().deletion_fence_held_attempt(v1), Some(2));
+    // A delayed copy of the superseded attempt changes nothing.
+    assert!(fence_attempt(&mut engine, v1, false, 1).unwrap().is_empty());
+    assert_eq!(engine.state().deletion_fence_held_attempt(v1), Some(2));
+
+    // Its own release lifts it; a re-delivered release is a no-op.
+    assert!(!fence_attempt(&mut engine, v1, true, 2).unwrap().is_empty());
+    assert_eq!(engine.state().deletion_fence_held_attempt(v1), None);
+    assert!(fence_attempt(&mut engine, v1, true, 2).unwrap().is_empty());
+    // The fence copy delayed past the release installs nothing.
+    assert!(fence_attempt(&mut engine, v1, false, 2).unwrap().is_empty());
+    create(&mut engine, Some(v1)).unwrap();
+
+    // A release that overtakes its fence copy still records the attempt, so
+    // the copy arriving afterwards is stale.
+    let v2 = deploy(&mut engine, orders("c"));
+    assert!(!fence_attempt(&mut engine, v2, true, 7).unwrap().is_empty());
+    assert!(fence_attempt(&mut engine, v2, false, 7).unwrap().is_empty());
+    assert!(engine.state().deletion_fenced_resources.is_empty());
 }
 
 /// #2279: the cross-partition start fence is decided at the partition's own
@@ -973,18 +1089,8 @@ fn fence_rejects_live_instances_and_refuses_creation_until_released() {
         e,
         Event::ResourceDeletionFenceChanged { resource_key, fenced: true, .. } if *resource_key == v1
     )));
-    // A retried fence only refreshes its deadline (#2447): still fenced.
-    assert!(fence(&mut engine, v1, false)
-        .unwrap()
-        .iter()
-        .all(|e| matches!(
-            e,
-            Event::ResourceDeletionFenceChanged {
-                fenced: true,
-                expires_at: Some(_),
-                ..
-            }
-        )));
+    // Idempotent: a retried fence emits nothing.
+    assert!(fence(&mut engine, v1, false).unwrap().is_empty());
 
     for key in [Some(v1), None] {
         let err = create(&mut engine, key).unwrap_err();
@@ -1067,7 +1173,7 @@ fn fence_record_routes_by_its_partition_and_mints_nothing() {
         partition: 3,
         resource_key: crate::state::compose_key(0, 7),
         fenced: true,
-        expires_at: Some(1),
+        attempt: 1,
     };
     assert_eq!(event.owning_partition(), 3);
     assert!(!event.is_deployment());
@@ -1233,122 +1339,5 @@ fn unscoped_evaluation_never_starts_a_fenced_definition_on_reevaluation() {
     assert!(
         refused > 0 && refused < 64,
         "condition must vary: {refused}"
-    );
-}
-
-fn create_at(engine: &mut Engine, key: Key, now: u64) -> Result<Vec<Event>, EngineError> {
-    engine.apply_command_at(
-        Command::CreateInstance {
-            process_id: String::new(),
-            variables: Default::default(),
-            tags: Vec::new(),
-            business_id: None,
-            process_definition_key: Some(key),
-            version: None,
-        },
-        now,
-    )
-}
-
-fn fence_at(
-    engine: &mut Engine,
-    key: Key,
-    release: bool,
-    now: u64,
-) -> Result<Vec<Event>, EngineError> {
-    engine.apply_command_at(
-        Command::FenceResourceDeletion {
-            resource_key: key,
-            release,
-        },
-        now,
-    )
-}
-
-/// #2447: a fence left pending by an owner that lost quorum (or crashed)
-/// between fencing and deciding/releasing lapses on its own at the deadline
-/// carried in its record, so the partition resumes creating instances. The
-/// deadline is the fencing command's LOG time plus the TTL, so the decision is
-/// a function of the log alone: identical on every replica.
-#[test]
-fn an_orphaned_fence_lapses_at_its_logged_deadline() {
-    use crate::engine::resource_deletion::RESOURCE_DELETION_FENCE_TTL_MS as TTL;
-    let t0 = 1_000_000;
-    let mut engine = Engine::new();
-    let v1 = deploy(&mut engine, orders("a"));
-    let events = fence_at(&mut engine, v1, false, t0).unwrap();
-    assert!(events.iter().any(|e| matches!(
-        e,
-        Event::ResourceDeletionFenceChanged { fenced: true, expires_at: Some(d), .. } if *d == t0 + TTL
-    )));
-    assert_eq!(
-        create_at(&mut engine, v1, t0 + TTL - 1).unwrap_err(),
-        EngineError::ResourceDeletionInProgress { resource_key: v1 }
-    );
-    let pi = instance_key(&create_at(&mut engine, v1, t0 + TTL).unwrap());
-    // A re-fence after the lapse counts the instance created since: the
-    // deletion is rejected rather than fencing over a live instance.
-    assert_eq!(
-        fence_at(&mut engine, v1, false, t0 + TTL + 1).unwrap_err(),
-        EngineError::ResourceHasLiveInstances {
-            resource_key: v1,
-            live_instances: 1
-        }
-    );
-    engine
-        .apply_command_at(
-            Command::CancelInstance {
-                instance_key: pi,
-                terminate_suspended: false,
-            },
-            t0 + TTL + 2,
-        )
-        .unwrap();
-    // A lapsed fence is still lifted by a late release, clearing its record.
-    assert!(!fence_at(&mut engine, v1, true, t0 + TTL + 3)
-        .unwrap()
-        .is_empty());
-    assert!(engine.state().deletion_fenced_resources.is_empty());
-    assert!(engine.state().deletion_fence_expiry.is_empty());
-}
-
-/// #2447: a retried fence refreshes the deadline from its own log time, so a
-/// deletion retried just before the old deadline is not left unfenced.
-#[test]
-fn a_retried_fence_refreshes_its_deadline() {
-    use crate::engine::resource_deletion::RESOURCE_DELETION_FENCE_TTL_MS as TTL;
-    let t0 = 1_000_000;
-    let mut engine = Engine::new();
-    let v1 = deploy(&mut engine, orders("a"));
-    fence_at(&mut engine, v1, false, t0).unwrap();
-    fence_at(&mut engine, v1, false, t0 + TTL - 1).unwrap();
-    assert_eq!(
-        create_at(&mut engine, v1, t0 + TTL + 5).unwrap_err(),
-        EngineError::ResourceDeletionInProgress { resource_key: v1 }
-    );
-    assert_eq!(
-        engine.state().deletion_fence_expiry.get(&v1),
-        Some(&(t0 + 2 * TTL - 1))
-    );
-}
-
-/// #2447: a fence recorded before deadlines existed (`expires_at: None`, a
-/// pre-#2447 journal) keeps its old meaning on replay: it never lapses.
-#[test]
-fn a_legacy_fence_without_a_deadline_never_lapses() {
-    let mut engine = Engine::new();
-    let v1 = deploy(&mut engine, orders("a"));
-    crate::state::apply(
-        &mut engine.state,
-        &Event::ResourceDeletionFenceChanged {
-            partition: 0,
-            resource_key: v1,
-            fenced: true,
-            expires_at: None,
-        },
-    );
-    assert_eq!(
-        create_at(&mut engine, v1, u64::MAX).unwrap_err(),
-        EngineError::ResourceDeletionInProgress { resource_key: v1 }
     );
 }

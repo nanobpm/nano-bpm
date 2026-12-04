@@ -5858,13 +5858,13 @@ const RESOURCE_DELETION_INLINE_ATTEMPTS: u32 = 5;
 /// Bounds one local resource-deletion copy proposal (#2279 review): an
 /// attempt that does not settle within `limit` (e.g. a leader that lost
 /// quorum) is a retryable 503 with an unknown outcome, never an unbounded wait.
-async fn bounded_deletion_copy<F>(
+async fn bounded_deletion_copy<F, T>(
     p: u64,
     limit: std::time::Duration,
     attempt: F,
-) -> Result<(), (u16, String)>
+) -> Result<T, (u16, String)>
 where
-    F: std::future::Future<Output = Result<(), (u16, String)>>,
+    F: std::future::Future<Output = Result<T, (u16, String)>>,
 {
     match tokio::time::timeout(limit, attempt).await {
         Ok(outcome) => outcome,
@@ -5880,18 +5880,25 @@ where
 /// (#1954, #2279).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ResourceDeletionCopy {
-    /// Install the cross-partition start fence (before deciding).
-    Fence,
-    /// Lift the fence (the deletion was rejected).
-    ReleaseFence,
+    /// Install the cross-partition start fence of a deletion attempt (before
+    /// deciding).
+    Fence(u64),
+    /// Lift the fence of a deletion attempt, after the attempt's abort is
+    /// logged on the deployment partition (#2447).
+    ReleaseFence(u64),
     /// Apply the committed deletion (which also completes the fence).
     Delete(nanobpmn_engine_core::DeletedResourceKind),
 }
 
 impl ResourceDeletionCopy {
-    /// The `release` flag of `Command::FenceResourceDeletion`.
-    fn releases_fence(self) -> bool {
-        self == ResourceDeletionCopy::ReleaseFence
+    /// The `release` flag and attempt of `Command::FenceResourceDeletion`, or
+    /// `None` for a deletion copy.
+    fn fence_args(self) -> Option<(bool, u64)> {
+        match self {
+            ResourceDeletionCopy::Fence(attempt) => Some((false, attempt)),
+            ResourceDeletionCopy::ReleaseFence(attempt) => Some((true, attempt)),
+            ResourceDeletionCopy::Delete(_) => None,
+        }
     }
 }
 
@@ -21972,78 +21979,62 @@ impl ServerImpl {
                     nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_FENCE,
                 )
                 .await;
+            // Open the attempt on the deployment partition first (#2447): it
+            // mints the attempt number every fence carries and fences
+            // partition 0 itself. Every way out of the attempt from here on is
+            // logged on partition 0 (the deciding `DeleteResource` or the
+            // attempt's abort) before any other partition's fence is lifted,
+            // so no fence ever lapses on a local timer.
+            let begun = owner
+                .apply_on_deploy_partition(
+                    Command::BeginResourceDeletion { resource_key },
+                    operation_reference,
+                )
+                .await?;
+            let attempt = begun.iter().find_map(|e| match e {
+                Event::ResourceDeletionFenceChanged {
+                    fenced: true,
+                    attempt,
+                    ..
+                } => Some(*attempt),
+                _ => None,
+            });
             // Tombstone-first (#2279): fence every other partition before the
             // deciding command. Each fence counts that partition's live
             // instances at its own log position and then refuses new ones, so
             // no instance can be created between the check and the deletion.
-            // A live instance anywhere rejects (409) with every fence lifted.
-            let fencing_started = std::time::Instant::now();
-            let fenced = owner
-                .fence_resource_deletion(resource_key, operation_reference)
-                .await?;
-            // The fences lapse on their own at a logged deadline (#2447), so
-            // that a quorum loss or a crash here can never leave a partition
-            // refusing new instances forever. Decide only while every fence is
-            // well inside that window; a fencing phase that dragged on (a
-            // partition that just recovered quorum) releases and retries.
-            if !resource_deletion_decide_in_budget(fencing_started.elapsed()) {
-                owner
-                    .release_resource_deletion_fence(resource_key, fenced, operation_reference)
-                    .await;
-                return Err((
-                    503,
-                    "resource deletion fencing took too long; the fences were released, retry \
-                     the deletion"
-                        .to_string(),
-                ));
-            }
+            // A live instance anywhere rejects (409) with the attempt aborted
+            // and every fence lifted. No attempt opened means partition 0
+            // already holds the tombstone: the deciding command then 404s and
+            // re-drives the copies.
+            let fenced = match attempt {
+                Some(attempt) => {
+                    owner
+                        .fence_resource_deletion(resource_key, attempt, operation_reference)
+                        .await?
+                }
+                None => Vec::new(),
+            };
             let command = Command::DeleteResource {
                 resource_key,
                 distributed: None,
             };
-            let events: Vec<Event> = if owner.deploys_through_raft() {
-                let proposed = owner
-                    .propose_partition_command_ref(0, command, false, operation_reference)
-                    .await;
-                match proposed {
-                    Ok((evs, _commit)) => evs.iter().cloned().collect(),
-                    Err(e) => {
-                        owner
-                            .settle_rejected_resource_deletion(
-                                resource_key,
-                                fenced,
-                                operation_reference,
-                            )
-                            .await;
-                        return Err(e);
-                    }
+            let events = match owner
+                .apply_on_deploy_partition(command, operation_reference)
+                .await
+            {
+                Ok(events) => events,
+                Err(e) => {
+                    owner
+                        .settle_rejected_resource_deletion(
+                            resource_key,
+                            attempt.unwrap_or(0),
+                            fenced,
+                            operation_reference,
+                        )
+                        .await;
+                    return Err(e);
                 }
-            } else {
-                let applied = owner
-                    .engine
-                    .deploy_partition()
-                    .with(move |journal: &mut Journal| {
-                        journal
-                            .apply_command_ref_at(command, now_millis(), operation_reference)
-                            .map(|(evs, commit)| (evs.iter().cloned().collect::<Vec<_>>(), commit))
-                            .map_err(|e| (e.problem_kind().status(), e.to_string()))
-                    })
-                    .await;
-                let (evs, commit) = match applied {
-                    Ok(applied) => applied,
-                    Err(e) => {
-                        owner
-                            .settle_rejected_resource_deletion(
-                                resource_key,
-                                fenced,
-                                operation_reference,
-                            )
-                            .await;
-                        return Err(e);
-                    }
-                };
-                commit.wait().await;
-                evs
             };
             let kind = events.iter().find_map(|e| match e {
                 Event::ResourceDeleted { kind, .. } => Some(*kind),
@@ -22067,17 +22058,55 @@ impl ServerImpl {
         }
     }
 
-    /// Installs the cross-partition start fence of a resource deletion
-    /// (#2279) on every partition other than the deployment partition,
-    /// through each partition's own replicated funnel, and returns the
-    /// partitions it fenced. Fail-fast: the first partition that rejects
-    /// (409 while instances of the definition are live there) or cannot be
-    /// reached aborts the deletion, and every fence already installed is
-    /// lifted again before the error is returned. Fences are idempotent, so
-    /// a retried deletion simply re-fences.
+    /// Commits `command` on the deployment partition (#2447): through
+    /// partition 0's Raft log, or its journal without Raft. Returns the
+    /// committed events. Bounded like every deletion copy: a partition 0
+    /// that lost quorum yields a retryable 503 with an unknown outcome,
+    /// never an unbounded wait. Every step proposed here is safe to have
+    /// committed after the timeout: a late `BeginResourceDeletion` leaves an
+    /// attempt [`Self::reconcile_resource_deletion_attempts`] aborts, a late
+    /// deciding `DeleteResource` is found by the abort's tombstone check, and
+    /// a late abort is idempotent.
+    async fn apply_on_deploy_partition(
+        &self,
+        command: Command,
+        operation_reference: Option<i64>,
+    ) -> Result<Vec<Event>, (u16, String)> {
+        let apply = async move {
+            if self.deploys_through_raft() {
+                return self
+                    .propose_partition_command_ref(0, command, false, operation_reference)
+                    .await
+                    .map(|(evs, _commit)| evs.iter().cloned().collect());
+            }
+            let (evs, commit) = self
+                .engine
+                .deploy_partition()
+                .with(move |journal: &mut Journal| {
+                    journal
+                        .apply_command_ref_at(command, now_millis(), operation_reference)
+                        .map(|(evs, commit)| (evs.iter().cloned().collect::<Vec<_>>(), commit))
+                        .map_err(|e| (e.problem_kind().status(), e.to_string()))
+                })
+                .await?;
+            commit.wait().await;
+            Ok(evs)
+        };
+        bounded_deletion_copy(0, write_forward_timeout(), apply).await
+    }
+
+    /// Installs the cross-partition start fence of deletion `attempt`
+    /// (#2279, #2447) on every partition other than the deployment
+    /// partition, through each partition's own replicated funnel, and
+    /// returns the partitions it fenced. Fail-fast: the first partition that
+    /// rejects (409 while instances of the definition are live there) or
+    /// cannot be reached aborts the attempt, and every fence already
+    /// installed is lifted once the abort is logged. Fences are idempotent
+    /// per attempt, so a retried deletion simply re-fences under a new one.
     async fn fence_resource_deletion(
         &self,
         resource_key: Key,
+        attempt: u64,
         operation_reference: Option<i64>,
     ) -> Result<Vec<u64>, (u16, String)> {
         let mut fenced: Vec<u64> = Vec::new();
@@ -22089,12 +22118,12 @@ impl ServerImpl {
                 .apply_resource_deletion_copy_on(
                     p,
                     resource_key,
-                    ResourceDeletionCopy::Fence,
+                    ResourceDeletionCopy::Fence(attempt),
                     operation_reference,
                 )
                 .await
             {
-                self.release_resource_deletion_fence(resource_key, fenced, operation_reference)
+                self.abort_resource_deletion(resource_key, attempt, fenced, operation_reference)
                     .await;
                 return Err(e);
             }
@@ -22104,40 +22133,198 @@ impl ServerImpl {
 
     /// Settles the fences of a deletion whose deciding command failed
     /// (#2279): when partition 0 already holds the tombstone (a retried
-    /// deletion), its re-driven copies complete the fences; otherwise the
-    /// deletion did not happen and every fence is lifted.
+    /// deletion, or a decide whose outcome was lost), its re-driven copies
+    /// complete the fences; otherwise the attempt is aborted.
     async fn settle_rejected_resource_deletion(
         &self,
         resource_key: Key,
+        attempt: u64,
         fenced: Vec<u64>,
         operation_reference: Option<i64>,
     ) {
+        if attempt == 0 {
+            // No attempt was opened (partition 0 was already tombstoned):
+            // nothing was fenced, only re-drive the copies.
+            self.redrive_resource_deletion(resource_key, operation_reference)
+                .await;
+            return;
+        }
+        self.abort_resource_deletion(resource_key, attempt, fenced, operation_reference)
+            .await;
+    }
+
+    /// Ends deletion `attempt` without deleting (#2447). The abort is logged
+    /// on the deployment partition FIRST: after it commits, partition 0
+    /// refuses the attempt's deciding entry, so lifting the other partitions'
+    /// fences can never race a deletion. Only then are the fences on
+    /// `partitions` released (attempt-scoped, so a later attempt's fences are
+    /// untouched). If partition 0 already holds the tombstone the deletion
+    /// won the race, and its copies are re-driven instead.
+    ///
+    /// Safety over liveness: while partition 0 cannot commit the abort (it
+    /// lost quorum), every fence stays held, so creations of the definition
+    /// wait instead of a partition diverging. The abort is retried inline,
+    /// then by a detached loop until it commits, and the periodic
+    /// [`Self::reconcile_resource_deletion_attempts`] pass re-drives it after
+    /// a leader change.
+    async fn abort_resource_deletion(
+        &self,
+        resource_key: Key,
+        attempt: u64,
+        partitions: Vec<u64>,
+        operation_reference: Option<i64>,
+    ) {
+        let mut delay = std::time::Duration::from_millis(50);
+        for round in 0..RESOURCE_DELETION_INLINE_ATTEMPTS {
+            if round > 0 {
+                tokio::time::sleep(delay).await;
+                delay = delay.saturating_mul(2);
+            }
+            if self
+                .try_abort_resource_deletion(
+                    resource_key,
+                    attempt,
+                    &partitions,
+                    operation_reference,
+                )
+                .await
+            {
+                return;
+            }
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(RESOURCE_DELETION_BACKGROUND_RETRY).await;
+                if server
+                    .try_abort_resource_deletion(
+                        resource_key,
+                        attempt,
+                        &partitions,
+                        operation_reference,
+                    )
+                    .await
+                {
+                    return;
+                }
+            }
+        });
+    }
+
+    /// One pass of [`Self::abort_resource_deletion`]: logs the abort on
+    /// partition 0 and, once it is committed, settles the other partitions.
+    /// Returns `false` while partition 0 cannot commit it (retry later).
+    async fn try_abort_resource_deletion(
+        &self,
+        resource_key: Key,
+        attempt: u64,
+        partitions: &[u64],
+        operation_reference: Option<i64>,
+    ) -> bool {
+        let abort = Command::FenceResourceDeletion {
+            resource_key,
+            release: true,
+            attempt,
+        };
+        if let Err((status, detail)) = self
+            .apply_on_deploy_partition(abort, operation_reference)
+            .await
+        {
+            tracing::warn!(
+                resource_key,
+                attempt,
+                status,
+                "resource deletion abort not yet logged on the deployment partition; \
+                 fences stay held: {detail}"
+            );
+            return false;
+        }
+        // The abort is committed on partition 0, so every partition-0 entry
+        // ordered before it is applied here: the tombstone, if present, is
+        // final, and otherwise no deciding entry of this attempt can follow.
         if !self
             .redrive_resource_deletion(resource_key, operation_reference)
             .await
         {
-            self.release_resource_deletion_fence(resource_key, fenced, operation_reference)
-                .await;
+            self.distribute_resource_deletion_copy(
+                partitions.to_vec(),
+                resource_key,
+                ResourceDeletionCopy::ReleaseFence(attempt),
+                operation_reference,
+            )
+            .await;
         }
+        true
     }
 
-    /// Lifts the cross-partition start fence on `partitions` (#2279), with
-    /// the same inline-then-detached retry as the deletion copies, so a
-    /// rejected deletion never leaves a definition unstartable on a
-    /// partition that was briefly unreachable.
-    async fn release_resource_deletion_fence(
-        &self,
-        resource_key: Key,
-        partitions: Vec<u64>,
-        operation_reference: Option<i64>,
-    ) {
-        self.distribute_resource_deletion_copy(
-            partitions,
-            resource_key,
-            ResourceDeletionCopy::ReleaseFence,
-            operation_reference,
+    /// Recovery for deletion attempts left open on the deployment partition
+    /// (#2447): an owner that crashed (or lost partition 0's leadership)
+    /// between opening an attempt and deciding or aborting it leaves the
+    /// attempt's fences held. On partition 0's leader, with no deletion in
+    /// flight (the deploy pipeline is free), every attempt still open there
+    /// is aborted, which re-drives its deletion copies instead when the
+    /// tombstone is present, and then releases the attempt's fences on every
+    /// other partition. Bounded by partition 0's commit: it proceeds exactly
+    /// when quorum is back, and every replica applies the same logged abort.
+    async fn reconcile_resource_deletion_attempts(&self) -> usize {
+        if self.engine.partition_count() < 2 {
+            return 0;
+        }
+        if self.deploys_through_raft() {
+            let me = self.engine.topology().node_id as u64;
+            let leads = self
+                .raft
+                .get(0)
+                .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(me));
+            if !leads {
+                return 0;
+            }
+        } else if self.deploy_target_node() != self.engine.topology().node_id {
+            return 0;
+        }
+        let Ok(_serial) = self.deploy_pipeline.clone().try_lock_owned() else {
+            // A deletion (or deployment) is in flight: it settles its own
+            // attempt; the next tick re-checks.
+            return 0;
+        };
+        let Some(handle) = self.engine_handle_for(0) else {
+            return 0;
+        };
+        if !handle.is_alive() {
+            return 0;
+        }
+        let open: Vec<(Key, u64)> = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(|journal| {
+                let state = journal.engine().state();
+                state
+                    .deletion_fence_attempt
+                    .iter()
+                    .filter(|(k, _)| state.deletion_fenced_resources.contains(k))
+                    .map(|(k, a)| (*k, *a))
+                    .collect::<Vec<_>>()
+            }),
         )
-        .await;
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+        let partitions: Vec<u64> = (1..self.engine.partition_count() as u64).collect();
+        let mut aborted = 0;
+        for (resource_key, attempt) in open {
+            tracing::info!(
+                resource_key,
+                attempt,
+                "aborting an orphaned resource deletion attempt on the deployment partition"
+            );
+            if self
+                .try_abort_resource_deletion(resource_key, attempt, &partitions, None)
+                .await
+            {
+                aborted += 1;
+            }
+        }
+        aborted
     }
 
     /// Re-drives the per-partition copies of a deletion partition 0 has
@@ -22376,11 +22563,13 @@ impl ServerImpl {
                     self.apply_resource_deletion_local(p, resource_key, kind, operation_reference)
                         .await
                 }
-                ResourceDeletionCopy::Fence | ResourceDeletionCopy::ReleaseFence => {
+                ResourceDeletionCopy::Fence(attempt)
+                | ResourceDeletionCopy::ReleaseFence(attempt) => {
                     self.apply_resource_deletion_fence_local(
                         p,
                         resource_key,
-                        copy.releases_fence(),
+                        copy.fence_args().is_some_and(|(release, _)| release),
+                        attempt,
                         operation_reference,
                     )
                     .await
@@ -22408,11 +22597,12 @@ impl ServerImpl {
                 link.apply_resource_deletion(p, resource_key, kind, operation_reference)
                     .await
             }
-            ResourceDeletionCopy::Fence | ResourceDeletionCopy::ReleaseFence => {
+            ResourceDeletionCopy::Fence(attempt) | ResourceDeletionCopy::ReleaseFence(attempt) => {
                 link.apply_resource_deletion_fence(
                     p,
                     resource_key,
-                    copy.releases_fence(),
+                    copy.fence_args().is_some_and(|(release, _)| release),
+                    attempt,
                     operation_reference,
                 )
                 .await
@@ -22458,6 +22648,7 @@ impl ServerImpl {
         p: u64,
         resource_key: Key,
         release: bool,
+        attempt: u64,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
         let key = nanobpmn_engine_core::compose_key(p, 0);
@@ -22466,6 +22657,7 @@ impl ServerImpl {
             Command::FenceResourceDeletion {
                 resource_key,
                 release,
+                attempt,
             },
             operation_reference,
         )
@@ -27555,6 +27747,8 @@ impl ServerImpl {
             loop {
                 tokio::time::sleep(DEPLOYMENT_LOG_RECONCILE_INTERVAL).await;
                 server.reconcile_deployment_logs().await;
+                // #2447: abort deletion attempts an owner left open.
+                server.reconcile_resource_deletion_attempts().await;
             }
         });
     }
@@ -35112,22 +35306,6 @@ fn raft_enabled() -> bool {
             )
         })
         .unwrap_or(false)
-}
-
-/// How long the owner may spend fencing before it must stop and release
-/// rather than decide a resource deletion (#2447): a quarter of the engine's
-/// fence lapse window ([`nanobpmn_engine_core::RESOURCE_DELETION_FENCE_TTL_MS`],
-/// the single source of truth), so the deciding command and its per-partition
-/// copies run with the fences still in force on every partition, with ample
-/// headroom for clock skew between the owner and the partition leaders that
-/// stamped the fences' log times.
-const RESOURCE_DELETION_DECIDE_BUDGET: std::time::Duration =
-    std::time::Duration::from_millis(nanobpmn_engine_core::RESOURCE_DELETION_FENCE_TTL_MS / 4);
-
-/// Whether a resource deletion whose fencing phase took `elapsed` may still
-/// be decided (#2447). See [`RESOURCE_DELETION_DECIDE_BUDGET`].
-fn resource_deletion_decide_in_budget(elapsed: std::time::Duration) -> bool {
-    elapsed <= RESOURCE_DELETION_DECIDE_BUDGET
 }
 
 /// Per-attempt deadline for forwarding a (non-`await_completion`) create to a
@@ -74094,8 +74272,10 @@ mod no_direct_engine_apply_guard {
         // Resource deletion (#1954): the same deployment-class partition-0
         // owner path as a definition suspension — owner-guarded, serialized
         // through `deploy_pipeline`, proposed through Raft when deploys go
-        // through Raft, and fanned out like a deployment.
-        "ServerImpl::delete_resource_local",
+        // through Raft, and fanned out like a deployment. Its partition-0
+        // steps (#2447: opening the attempt, deciding, aborting) commit
+        // through this one helper.
+        "ServerImpl::apply_on_deploy_partition",
         // The partition-indexed Raft-aware funnel the cross-partition routing
         // pump (`correlate_message_everywhere`, `drive_subscription_routing`)
         // applies through: proposes via the target's Raft leader, applies
@@ -75462,25 +75642,6 @@ mod resource_deletion_tests {
             .expect("handler returns a response")
     }
 
-    /// #2447: the owner decides a deletion only while its fences are well
-    /// inside the engine's lapse window, derived from the engine constant.
-    #[test]
-    fn resource_deletion_decide_budget_stays_inside_the_fence_lapse_window() {
-        let ttl =
-            std::time::Duration::from_millis(nanobpmn_engine_core::RESOURCE_DELETION_FENCE_TTL_MS);
-        assert!(RESOURCE_DELETION_DECIDE_BUDGET * 2 <= ttl);
-        assert!(RESOURCE_DELETION_DECIDE_BUDGET > write_forward_timeout() * 3);
-        assert!(resource_deletion_decide_in_budget(
-            std::time::Duration::ZERO
-        ));
-        assert!(resource_deletion_decide_in_budget(
-            RESOURCE_DELETION_DECIDE_BUDGET
-        ));
-        assert!(!resource_deletion_decide_in_budget(
-            RESOURCE_DELETION_DECIDE_BUDGET + std::time::Duration::from_millis(1)
-        ));
-    }
-
     #[tokio::test]
     async fn bounded_deletion_copy_times_out_a_stalled_local_proposal() {
         let stalled = std::future::pending::<Result<(), (u16, String)>>();
@@ -75490,7 +75651,7 @@ mod resource_deletion_tests {
         assert_eq!(err.0, 503);
         assert!(deletion_copy_tries_next_candidate(err.0));
         assert_eq!(
-            bounded_deletion_copy(3, std::time::Duration::from_secs(5), async {
+            bounded_deletion_copy::<_, ()>(3, std::time::Duration::from_secs(5), async {
                 Err((409, "live".to_string()))
             })
             .await,

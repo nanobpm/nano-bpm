@@ -162,11 +162,36 @@ pub enum Command {
     /// the deletion's copy tombstones it or the fence is released. With
     /// `release: true` (the deletion was rejected) it lifts the fence. Both
     /// directions are idempotent, and a tombstoned partition emits nothing.
+    ///
+    /// A fence never lapses on its own (#2447): it is lifted only by a
+    /// release of its `attempt`, which the owner proposes only after the
+    /// attempt's abort is logged on the deployment partition, or by the
+    /// tombstone. `attempt` is the deletion attempt the deployment partition
+    /// opened ([`Command::BeginResourceDeletion`]); a fence copy of an attempt
+    /// already released here, or superseded by a newer one, changes nothing,
+    /// and a release never lifts another attempt's fence. On the deployment
+    /// partition itself, `release: true` is the attempt's logged ABORT: the
+    /// deciding `DeleteResource` is refused after it. `0` (absent on the
+    /// wire) is the legacy, attempt-less form.
     FenceResourceDeletion {
         resource_key: Key,
         #[cfg_attr(feature = "serde", serde(default))]
         release: bool,
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        attempt: u64,
     },
+    /// Opens a new resource-deletion attempt on the deployment partition
+    /// (#2447), before any other partition is fenced. Mints the attempt (one
+    /// above every attempt fenced or released for the resource here) and
+    /// fences the resource on the deployment partition under it, emitting
+    /// [`Event::ResourceDeletionFenceChanged`] with that `attempt`, which the
+    /// owner then fences every other partition with. Rejected with
+    /// [`crate::EngineError::ResourceHasLiveInstances`] while instances of the
+    /// definition are live on this partition; emits nothing once the
+    /// partition holds the tombstone. The attempt ends with the deciding
+    /// `DeleteResource` or with its logged abort (`FenceResourceDeletion`
+    /// `release: true` with the attempt, on this partition).
+    BeginResourceDeletion { resource_key: Key },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
     /// [`crate::EngineError::ClusterVariableAlreadyExists`] when one already
@@ -1405,6 +1430,7 @@ impl Command {
                     ..
                 }
                 | Command::FenceResourceDeletion { .. }
+                | Command::BeginResourceDeletion { .. }
         ) || self.routed_delivery_key().is_some()
     }
 
@@ -1483,9 +1509,17 @@ impl Command {
             Command::FenceResourceDeletion {
                 resource_key,
                 release,
+                attempt,
             } => {
                 h.key(*resource_key);
                 h.str(if *release { "release" } else { "fence" });
+                // Legacy (attempt 0) commands keep their pre-#2447 identity.
+                if *attempt != 0 {
+                    h.key(*attempt);
+                }
+            }
+            Command::BeginResourceDeletion { resource_key } => {
+                h.key(*resource_key);
             }
             Command::CreateClusterVariable {
                 tenant_id, name, ..
@@ -1749,6 +1783,7 @@ impl Command {
             Command::DeleteProcessInstanceHistory { .. } => "delete_process_instance_history",
             Command::DeleteResource { .. } => "delete_resource",
             Command::FenceResourceDeletion { .. } => "fence_resource_deletion",
+            Command::BeginResourceDeletion { .. } => "begin_resource_deletion",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",

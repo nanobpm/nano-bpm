@@ -124,51 +124,94 @@ fn dispatched_start_step_matches_legacy_over_all_inputs() {
     }
 }
 
-/// #2279: the fence decision over every input up to a small live count. A
-/// tombstone wins, live instances reject, a held fence is idempotent, and
-/// otherwise the fence is installed.
+/// #2279, #2447: the fence decision over every input up to a small bound. A
+/// tombstone wins; a copy of a released or superseded attempt is stale; live
+/// instances reject; a fence held for the same attempt is idempotent; and
+/// otherwise the fence is installed. A fence never lapses: no input lifts it.
 #[test]
 fn fence_step_is_exact_over_every_input() {
+    let helds = [None, Some(0u64), Some(1), Some(2), Some(3)];
     for tombstoned in [false, true] {
-        for fenced in [false, true] {
-            for live in 0usize..4 {
-                let step = fence_step(tombstoned, fenced, live);
-                let expected = if tombstoned {
-                    FenceStep::AlreadyDeleted
-                } else if live > 0 {
-                    FenceStep::RejectLiveInstances
-                } else if fenced {
-                    FenceStep::Refresh
-                } else {
-                    FenceStep::Fence
-                };
-                assert_eq!(step, expected, "{tombstoned} {fenced} {live}");
+        for held in helds {
+            for released in 0u64..4 {
+                for attempt in 0u64..4 {
+                    for live in 0usize..3 {
+                        let step = fence_step(tombstoned, held, released, attempt, live);
+                        let superseded = held.is_some_and(|h| attempt < h);
+                        let expected = if tombstoned {
+                            FenceStep::AlreadyDeleted
+                        } else if attempt != 0 && (attempt <= released || superseded) {
+                            FenceStep::Stale
+                        } else if live > 0 {
+                            FenceStep::RejectLiveInstances
+                        } else if held == Some(attempt) || (attempt == 0 && held.is_some()) {
+                            FenceStep::AlreadyFenced
+                        } else {
+                            FenceStep::Fence
+                        };
+                        assert_eq!(
+                            step, expected,
+                            "{tombstoned} {held:?} {released} {attempt} {live}"
+                        );
+                        // Never installs over a live instance or a newer
+                        // attempt, and never re-installs a released one.
+                        if step == FenceStep::Fence {
+                            assert_eq!(live, 0);
+                            assert!(attempt == 0 || attempt > released);
+                            assert!(held.is_none_or(|h| attempt >= h));
+                        }
+                    }
+                }
             }
         }
     }
-    assert!(release_emits(true));
-    assert!(!release_emits(false));
     assert!(creation_fenced(true));
     assert!(!creation_fenced(false));
 }
 
-/// #2447: the fence lapse decision over every input around the deadline. An
-/// unheld fence is never active, a deadline-less (pre-#2447) fence always is,
-/// and a deadline holds strictly before it.
+/// #2447: releases are attempt-scoped. A legacy release lifts any held fence;
+/// an attempt release emits once per new attempt (raising the high-water mark
+/// even with no fence held) and lifts only its own attempt's fence.
 #[test]
-fn fence_active_is_exact_around_the_deadline() {
-    for held in [false, true] {
-        for deadline in [None, Some(0u64), Some(10), Some(u64::MAX)] {
-            for now in [0u64, 9, 10, 11, u64::MAX] {
-                let expected = held && deadline.is_none_or(|d| now < d);
-                assert_eq!(
-                    fence_active(held, deadline, now),
-                    expected,
-                    "{held} {deadline:?} {now}"
-                );
+fn release_is_attempt_scoped_over_every_input() {
+    let helds = [None, Some(0u64), Some(1), Some(2), Some(3)];
+    for held in helds {
+        for released in 0u64..4 {
+            for attempt in 0u64..4 {
+                let emits = release_emits(held, released, attempt);
+                let expected = if attempt == 0 {
+                    held.is_some()
+                } else {
+                    attempt > released
+                };
+                assert_eq!(emits, expected, "{held:?} {released} {attempt}");
+                let lifts = release_lifts(held, attempt);
+                let expected = held.is_some_and(|h| attempt == 0 || h == 0 || h == attempt);
+                assert_eq!(lifts, expected, "{held:?} {attempt}");
             }
         }
     }
-    assert_eq!(fence_deadline(5), 5 + RESOURCE_DELETION_FENCE_TTL_MS);
-    assert_eq!(fence_deadline(u64::MAX), u64::MAX);
+}
+
+/// #2447: a new attempt is above every attempt fenced or released, and the
+/// deciding command is refused only after an abort (released, none held).
+#[test]
+fn attempts_increase_and_an_aborted_attempt_refuses_the_decision() {
+    for held in [None, Some(0u64), Some(1), Some(5)] {
+        for released in [0u64, 1, 4, 7] {
+            let next = next_attempt(held, released);
+            assert!(next > released, "{held:?} {released}");
+            assert!(held.is_none_or(|h| next > h), "{held:?} {released}");
+            assert_eq!(
+                fence_step(false, held, released, next, 0),
+                FenceStep::Fence,
+                "a fresh attempt is never stale"
+            );
+        }
+    }
+    assert_eq!(next_attempt(Some(u64::MAX), 0), u64::MAX);
+    assert!(decide_admitted(true, 0));
+    assert!(decide_admitted(true, 3));
+    assert!(decide_admitted(false, 0));
+    assert!(!decide_admitted(false, 3));
 }

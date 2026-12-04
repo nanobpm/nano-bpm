@@ -105,46 +105,61 @@ fn resource_deletion_dispatched_start_exact() {
     kani::cover!(step == DispatchedStartStep::DeletionInProgress);
 }
 
-/// The cross-partition start fence (#2279): a tombstoned partition is never
-/// fenced, live instances always reject (the fence is never installed over a
-/// live instance), and a held fence is idempotent.
+/// The cross-partition start fence (#2279, #2447): a tombstoned partition is
+/// never fenced, live instances always reject (the fence is never installed
+/// over a live instance), a held fence of the same attempt is idempotent, and
+/// a copy of a released or superseded attempt never (re-)installs a fence.
 #[kani::proof]
 fn resource_deletion_fence_step_exact() {
     let tombstoned: bool = kani::any();
-    let fenced: bool = kani::any();
+    let has_held: bool = kani::any();
+    let held_attempt: u64 = kani::any();
+    let held = if has_held { Some(held_attempt) } else { None };
+    let released: u64 = kani::any();
+    let attempt: u64 = kani::any();
     let live: usize = kani::any();
-    let step = fence_step(tombstoned, fenced, live);
+    let step = fence_step(tombstoned, held, released, attempt, live);
+    let stale = attempt != 0 && (attempt <= released || (has_held && attempt < held_attempt));
     assert!((step == FenceStep::AlreadyDeleted) == tombstoned);
-    assert!((step == FenceStep::RejectLiveInstances) == (!tombstoned && live > 0));
-    assert!((step == FenceStep::Fence) == (!tombstoned && live == 0 && !fenced));
-    assert!((step == FenceStep::Refresh) == (!tombstoned && live == 0 && fenced));
+    assert!((step == FenceStep::Stale) == (!tombstoned && stale));
+    assert!((step == FenceStep::RejectLiveInstances) == (!tombstoned && !stale && live > 0));
+    let same = has_held && (held_attempt == attempt || attempt == 0);
+    assert!((step == FenceStep::AlreadyFenced) == (!tombstoned && !stale && live == 0 && same));
+    assert!((step == FenceStep::Fence) == (!tombstoned && !stale && live == 0 && !same));
     kani::cover!(step == FenceStep::AlreadyDeleted);
+    kani::cover!(step == FenceStep::Stale);
     kani::cover!(step == FenceStep::RejectLiveInstances);
-    kani::cover!(step == FenceStep::Refresh);
+    kani::cover!(step == FenceStep::AlreadyFenced);
     kani::cover!(step == FenceStep::Fence);
 }
 
-/// #2447: a fence lapses exactly at its deadline, a deadline-less (legacy)
-/// fence never lapses, an unheld fence is never in force, and a fence
-/// installed at `now` is in force at `now` (the TTL is positive) without
-/// overflowing.
+/// #2447: an attempt-scoped release never lifts another attempt's fence, a
+/// newer release always records itself (so a delayed fence copy of it is
+/// stale), a fresh attempt is above everything fenced or released (so it is
+/// never stale), and an aborted attempt refuses the deciding command.
 #[kani::proof]
-fn resource_deletion_fence_lapse_exact() {
-    let held: bool = kani::any();
-    let has_deadline: bool = kani::any();
-    let deadline: u64 = kani::any();
-    let now: u64 = kani::any();
-    let expires_at = if has_deadline { Some(deadline) } else { None };
-    let active = fence_active(held, expires_at, now);
-    assert!(active == (held && (!has_deadline || now < deadline)));
-    let installed: u64 = kani::any();
-    kani::assume(installed < u64::MAX - RESOURCE_DELETION_FENCE_TTL_MS);
-    assert!(fence_active(
-        true,
-        Some(fence_deadline(installed)),
-        installed
-    ));
-    kani::cover!(held && has_deadline && !active);
-    kani::cover!(held && has_deadline && active);
-    kani::cover!(held && !has_deadline);
+fn resource_deletion_fence_attempts_exact() {
+    let has_held: bool = kani::any();
+    let held_attempt: u64 = kani::any();
+    let held = if has_held { Some(held_attempt) } else { None };
+    let released: u64 = kani::any();
+    let attempt: u64 = kani::any();
+    let lifts = release_lifts(held, attempt);
+    assert!(lifts == (has_held && (attempt == 0 || held_attempt == 0 || held_attempt == attempt)));
+    if attempt != 0 && attempt > released {
+        assert!(release_emits(held, released, attempt));
+    }
+    if attempt != 0 && attempt <= released {
+        assert!(!release_emits(held, released, attempt));
+        assert!(fence_step(false, held, released, attempt, 0) == FenceStep::Stale);
+    }
+    kani::assume(released < u64::MAX && held_attempt < u64::MAX);
+    let next = next_attempt(held, released);
+    assert!(next > released);
+    assert!(!has_held || next > held_attempt);
+    assert!(fence_step(false, held, released, next, 0) == FenceStep::Fence);
+    let held_now: bool = kani::any();
+    assert!(decide_admitted(held_now, released) == (held_now || released == 0));
+    kani::cover!(has_held && attempt != 0 && !lifts);
+    kani::cover!(has_held && lifts);
 }

@@ -1550,6 +1550,7 @@ impl PeerLink {
         partition: u64,
         resource_key: u64,
         release: bool,
+        attempt: u64,
         operation_reference: Option<i64>,
     ) -> Result<PeerResult, PeerError> {
         self.request_within(fast_forward_timeout(), |corr| {
@@ -1559,6 +1560,7 @@ impl PeerLink {
                 resource_key,
                 release,
                 operation_reference,
+                attempt,
             }
         })
         .await

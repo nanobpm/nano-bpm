@@ -3016,14 +3016,20 @@ pub struct State {
     /// older snapshots deserialize with none fenced.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deletion_fenced_resources: BTreeSet<Key>,
-    /// #2447: the engine-time deadline of each held fence in
-    /// `deletion_fenced_resources` that carries one. A key without an entry
-    /// holds a pre-#2447 fence that never lapses. Maintained together with
-    /// `deletion_fenced_resources` by the same appliers. Read it only through
-    /// [`State::deletion_fence_active`]. `serde(default)` so older snapshots
-    /// deserialize with no deadlines.
+    /// #2447: the deletion attempt of each held fence in
+    /// `deletion_fenced_resources` that carries one (a key without an entry
+    /// holds a legacy, attempt-less fence). Read through
+    /// [`State::deletion_fence_held_attempt`]. `serde(default)` so older
+    /// snapshots deserialize with none.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub deletion_fence_expiry: BTreeMap<Key, u64>,
+    pub deletion_fence_attempt: BTreeMap<Key, u64>,
+    /// #2447: the highest deletion attempt released on this partition, per
+    /// resource. A fence copy of an attempt at or below it is stale and never
+    /// re-installs the fence; on the deployment partition a released (aborted)
+    /// attempt refuses the deciding `DeleteResource`. Cleared by the
+    /// tombstone. `serde(default)` so older snapshots deserialize with none.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deletion_fence_released: BTreeMap<Key, u64>,
     /// One-way latch (#2279): this partition has applied a
     /// `ResourceDeletionFenceChanged` record. See
     /// `Engine::resource_deletion_fence_ever_used`. `serde(default)` so older
@@ -4853,16 +4859,20 @@ impl State {
         }
     }
 
-    /// Whether a cross-partition deletion fence (#2279) on `key` is in force
-    /// at engine log time `now`: held and not lapsed (#2447). The single read
-    /// path every creation site (create, dispatched start, conditional start,
-    /// call-activity spawn, migration) and the fence decision use.
-    pub fn deletion_fence_active(&self, key: Key, now: u64) -> bool {
-        crate::engine::resource_deletion::fence_active(
-            self.deletion_fenced_resources.contains(&key),
-            self.deletion_fence_expiry.get(&key).copied(),
-            now,
-        )
+    /// The attempt of the deletion fence held on `key` (#2447): `None` when
+    /// no fence is held, `Some(0)` for a legacy, attempt-less fence.
+    pub fn deletion_fence_held_attempt(&self, key: Key) -> Option<u64> {
+        if self.deletion_fenced_resources.contains(&key) {
+            Some(self.deletion_fence_attempt.get(&key).copied().unwrap_or(0))
+        } else {
+            None
+        }
+    }
+
+    /// The highest deletion attempt released on `key` here (#2447), `0` when
+    /// none was.
+    pub fn deletion_fence_released_attempt(&self, key: Key) -> u64 {
+        self.deletion_fence_released.get(&key).copied().unwrap_or(0)
     }
 
     /// The number of resident live (active, suspended or terminating)

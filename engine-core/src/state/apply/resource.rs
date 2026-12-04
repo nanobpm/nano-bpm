@@ -258,26 +258,40 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
 
 /// Applies [`Event::ResourceDeletionFenceChanged`] (#2279): installs or lifts
 /// the cross-partition start fence of a resource deletion. Idempotent.
+///
+/// #2447: a fence carries its deletion attempt. A release lifts the held fence
+/// only when it is the same attempt (or either side is legacy, attempt `0`),
+/// and raises the released high-water mark, so a delayed fence copy of a
+/// released attempt stays stale.
 pub(super) fn apply_resource_deletion_fence(
     state: &mut State,
     resource_key: Key,
     fenced: bool,
-    expires_at: Option<u64>,
+    attempt: u64,
 ) {
     state.resource_deletion_fence_used = true;
     if fenced {
         state.deletion_fenced_resources.insert(resource_key);
-        match expires_at {
-            Some(deadline) => {
-                state.deletion_fence_expiry.insert(resource_key, deadline);
-            }
-            None => {
-                state.deletion_fence_expiry.remove(&resource_key);
-            }
+        if attempt == 0 {
+            state.deletion_fence_attempt.remove(&resource_key);
+        } else {
+            state.deletion_fence_attempt.insert(resource_key, attempt);
         }
     } else {
-        state.deletion_fenced_resources.remove(&resource_key);
-        state.deletion_fence_expiry.remove(&resource_key);
+        let held = state.deletion_fence_held_attempt(resource_key);
+        if crate::engine::resource_deletion::release_lifts(held, attempt) {
+            state.deletion_fenced_resources.remove(&resource_key);
+            state.deletion_fence_attempt.remove(&resource_key);
+        }
+        if attempt != 0 {
+            let released = state
+                .deletion_fence_released
+                .entry(resource_key)
+                .or_insert(0);
+            if attempt > *released {
+                *released = attempt;
+            }
+        }
     }
 }
 
@@ -295,7 +309,8 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
     // The deletion completes the fence (#2279): the tombstone now refuses
     // new instances on its own.
     state.deletion_fenced_resources.remove(&key);
-    state.deletion_fence_expiry.remove(&key);
+    state.deletion_fence_attempt.remove(&key);
+    state.deletion_fence_released.remove(&key);
     match kind {
         crate::engine::resource_deletion::DeletedResourceKind::Process => {
             let removed = remove_version(

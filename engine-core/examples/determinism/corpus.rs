@@ -1298,10 +1298,27 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push(Command::FenceResourceDeletion {
         resource_key: fenced_key,
         release: false,
+        attempt: 0,
     });
     g.push(Command::FenceResourceDeletion {
         resource_key: fenced_key,
         release: true,
+        attempt: 0,
+    });
+    // #2447: an attempt opened on the deployment partition, aborted, then a
+    // delayed fence copy of the aborted attempt (stale: installs nothing).
+    g.push(Command::BeginResourceDeletion {
+        resource_key: fenced_key,
+    });
+    g.push(Command::FenceResourceDeletion {
+        resource_key: fenced_key,
+        release: true,
+        attempt: 1,
+    });
+    g.push(Command::FenceResourceDeletion {
+        resource_key: fenced_key,
+        release: false,
+        attempt: 1,
     });
 
     // ---- Suspend then cancel (#1863) ---------------------------------------
