@@ -4230,6 +4230,9 @@ pub struct ServerImpl {
     /// an identical retry (which emits no events) cannot return success while a
     /// cancelled predecessor's fan-out of the same definition is still running.
     deploy_pipeline: Arc<tokio::sync::Mutex<()>>,
+    /// The partition-0 leader term whose release watermarks were last swept
+    /// to partitions this node does not host (#2447 review).
+    remote_release_sweep_term: Arc<std::sync::Mutex<Option<u64>>>,
     /// The deployment-log reconciler's state (#2284).
     deployment_log_reconcile: Arc<DeploymentLogReconcile>,
     /// Bounds the number of queued + running deploy owners (#1932). A permit is
@@ -5281,6 +5284,7 @@ impl ServerImpl {
             jobs_available: Arc::new(tokio::sync::Notify::new()),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
             deploy_pipeline: Arc::new(tokio::sync::Mutex::new(())),
+            remote_release_sweep_term: Arc::new(std::sync::Mutex::new(None)),
             deployment_log_reconcile: Arc::new(DeploymentLogReconcile::default()),
             deploy_owners: Arc::new(tokio::sync::Semaphore::new(deploy_owner_cap_from_env())),
             instances_changed: Arc::new(tokio::sync::Notify::new()),
@@ -22366,8 +22370,10 @@ impl ServerImpl {
     async fn repair_remote_resource_deletion_fences(&self) -> usize {
         use nanobpmn_engine_core::{RemoteFenceRepair, remote_fence_repair};
         let mut held: Vec<(u64, Key, u64)> = Vec::new();
+        let mut unhosted: Vec<u64> = Vec::new();
         for p in 1..self.engine.partition_count() as u64 {
             let Some(handle) = self.engine_handle_for(p) else {
+                unhosted.push(p);
                 continue;
             };
             let fences: Vec<(Key, u64)> = tokio::time::timeout(
@@ -22387,8 +22393,9 @@ impl ServerImpl {
             .unwrap_or_default();
             held.extend(fences.into_iter().map(|(k, a)| (p, k, a)));
         }
+        let swept_remote = self.sweep_unhosted_release_watermarks(&unhosted).await;
         if held.is_empty() {
-            return 0;
+            return swept_remote;
         }
         let Some(handle) = self.engine_handle_for(0) else {
             return 0;
@@ -22441,6 +22448,82 @@ impl ServerImpl {
             }
         }
         repaired
+    }
+
+    /// Releases, on partitions this node does not host, every fence partition
+    /// 0's durable release watermarks say has ended (#2447 review). Their
+    /// fences cannot be read from here, so an owner that crashed between
+    /// committing an abort and its release fan-out would leave a remote fence
+    /// no scan discovers. A release is idempotent and attempt-scoped
+    /// (`release_lifts`), so re-sending each watermark is safe; it runs once
+    /// per partition-0 leadership term ([`remote_release_sweep_due`]), which
+    /// covers every takeover after a crash, and the fan-out retries until each
+    /// partition is reached.
+    async fn sweep_unhosted_release_watermarks(&self, unhosted: &[u64]) -> usize {
+        if unhosted.is_empty() {
+            return 0;
+        }
+        let term = self.deployment_partition_term();
+        {
+            let mut swept = self
+                .remote_release_sweep_term
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if !remote_release_sweep_due(*swept, term) {
+                return 0;
+            }
+            *swept = Some(term);
+        }
+        let Some(handle) = self.engine_handle_for(0) else {
+            return 0;
+        };
+        let released: Vec<(Key, u64)> = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(|journal| {
+                let state = journal.engine().state();
+                state
+                    .deletion_fence_released
+                    .iter()
+                    .map(|(k, a)| (*k, *a))
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            // Unreadable: retry the sweep on the next tick.
+            *self
+                .remote_release_sweep_term
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = None;
+            Vec::new()
+        });
+        let mut sent = 0;
+        for (resource_key, attempt) in released {
+            tracing::info!(
+                resource_key,
+                attempt,
+                ?unhosted,
+                "re-sending a resource deletion release to partitions hosted elsewhere"
+            );
+            self.distribute_resource_deletion_copy(
+                unhosted.to_vec(),
+                resource_key,
+                ResourceDeletionCopy::ReleaseFence(attempt),
+                None,
+            )
+            .await;
+            sent += 1;
+        }
+        sent
+    }
+
+    /// Partition 0's current Raft term on this node (0 without Raft).
+    fn deployment_partition_term(&self) -> u64 {
+        self.raft
+            .get(0)
+            .map_or(0, |part| part.raft.metrics().borrow().current_term)
     }
 
     /// Re-drives the per-partition copies of a deletion partition 0 has
@@ -41196,6 +41279,51 @@ mod clustered_startup_tests {
         assert_eq!(server.repair_remote_resource_deletion_fences().await, 1);
         assert_eq!(fenced_on(&server, 1, k77).await, None);
         assert_eq!(fenced_on(&server, 1, k88).await, Some(1), "in flight: kept");
+    }
+
+    /// #2447 review: the remote release sweep runs once per partition-0
+    /// leadership term, so every takeover re-sends the watermarks to
+    /// partitions the leader cannot read, without resending on each tick.
+    #[test]
+    fn remote_release_sweep_runs_once_per_leadership_term() {
+        assert!(remote_release_sweep_due(None, 0));
+        assert!(remote_release_sweep_due(None, 5));
+        assert!(!remote_release_sweep_due(Some(5), 5));
+        assert!(remote_release_sweep_due(Some(5), 6));
+        assert!(remote_release_sweep_due(Some(6), 5));
+    }
+
+    /// #2447 review: a deployment leader that does not host a fenced
+    /// partition still releases the fence an aborted attempt left there,
+    /// from partition 0's release watermark.
+    #[tokio::test]
+    async fn recovery_sends_release_watermarks_to_unhosted_partitions() {
+        let server = build_server_in_memory(
+            vec![
+                Journal::in_memory_partition(0),
+                Journal::in_memory_partition(1),
+            ],
+            single_node(2),
+        );
+        let k77 = deploy_on_zero(&server, "aborted").await;
+        apply_on_partition(
+            &server,
+            0,
+            Command::BeginResourceDeletion { resource_key: k77 },
+        )
+        .await;
+        let fence = |release, attempt| Command::FenceResourceDeletion {
+            resource_key: k77,
+            release,
+            attempt,
+        };
+        apply_on_partition(&server, 1, fence(false, 1)).await;
+        apply_on_partition(&server, 0, fence(true, 1)).await;
+        // Treat partition 1 as hosted elsewhere: the sweep must still send
+        // it the release, and only once per term.
+        assert_eq!(server.sweep_unhosted_release_watermarks(&[1]).await, 1);
+        assert_eq!(fenced_on(&server, 1, k77).await, None);
+        assert_eq!(server.sweep_unhosted_release_watermarks(&[1]).await, 0);
     }
 
     /// #2447 review: a node that does not own the deployment partition never
@@ -76679,4 +76807,12 @@ mod read_exporter_cfg_log_tests {
         assert!(!shown.contains("pw") && !shown.contains("abc") && !shown.contains("user"));
         assert_eq!(ReadExporterCfg::endpoint_for_log(None), "<unset>");
     }
+}
+
+/// Whether the deployment leader should re-send partition 0's release
+/// watermarks to partitions it does not host (#2447 review): once per
+/// partition-0 leadership term. Pure, so the gate is testable without a
+/// cluster.
+fn remote_release_sweep_due(last_swept: Option<u64>, term: u64) -> bool {
+    last_swept != Some(term)
 }
