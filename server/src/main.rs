@@ -21847,6 +21847,78 @@ impl ServerImpl {
         &self,
         process_definition_keys: &[u64],
     ) -> Result<Vec<u64>, (u16, String)> {
+        self.local_definition_history_keys_with(
+            process_definition_keys,
+            self.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT),
+        )
+        .await
+    }
+
+    /// Every partition this node OWNS (router-local) is applied through a
+    /// leader-confirmed Raft position (#2472): `ensure_linearizable` proves
+    /// this member leads the group and has applied every entry committed
+    /// before the read. A lagging owner (a follower still routed as owner, a
+    /// new leader not yet caught up, a timed-out read index) fails 503 rather
+    /// than enumerate history that misses committed instance ends. A
+    /// genuinely non-Raft deployment applies synchronously and passes; the
+    /// Raft boot window (replicated, group not yet registered) fails closed.
+    async fn owned_partitions_raft_fence(
+        &self,
+        timeout: std::time::Duration,
+    ) -> Result<(), (u16, String)> {
+        let replicated = self.raft_replicated();
+        for p in 0..self.engine.partition_count() as u64 {
+            if self.engine.owner_of(p).is_some() {
+                continue;
+            }
+            let Some(part) = self.raft.get(p) else {
+                if replicated {
+                    return Err((
+                        503,
+                        format!(
+                            "partition {p}'s Raft group is not registered yet; \
+                             nothing was deleted, retry later"
+                        ),
+                    ));
+                }
+                continue;
+            };
+            match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => {
+                    return Err((
+                        503,
+                        format!(
+                            "partition {p} cannot confirm a leader-applied position ({e}); \
+                             nothing was deleted, retry later"
+                        ),
+                    ));
+                }
+                Err(_) => {
+                    return Err((
+                        503,
+                        format!(
+                            "partition {p} did not apply through a leader-confirmed position \
+                             within {} ms; nothing was deleted, retry later",
+                            timeout.as_millis()
+                        ),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::local_definition_history_keys`] with the owned-partition Raft
+    /// fence injected (#2472). The fence runs BEFORE the projection barrier
+    /// and the read, so the projected history includes every committed
+    /// instance end; a failed fence fails the listing without reading.
+    async fn local_definition_history_keys_with(
+        &self,
+        process_definition_keys: &[u64],
+        raft_fence: impl std::future::Future<Output = Result<(), (u16, String)>>,
+    ) -> Result<Vec<u64>, (u16, String)> {
+        raft_fence.await?;
         self.await_read_model_projection(DELETE_HISTORY_PROJECTION_TIMEOUT)
             .await?;
         ended_definition_instance_keys(
@@ -68216,6 +68288,37 @@ mod subscription_placement_tests {
                 .expect("cluster-wide collection");
             assert_eq!(collected, instances, "the peer's history is included");
         }
+    }
+
+    /// #2472: an owning shard that cannot apply through a leader-confirmed
+    /// Raft position (a lagging owner) fails the history listing 503 — even
+    /// though its read model would answer — and the read model is never
+    /// consulted before the fence passes.
+    #[tokio::test]
+    async fn delete_history_listing_fails_closed_on_a_lagging_owner() {
+        let mut server =
+            build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+        // The injected fence models an owner that lags its leader.
+        let err = server
+            .local_definition_history_keys_with(&[7], async {
+                Err((503, "partition 0 lags its leader".to_string()))
+            })
+            .await
+            .expect_err("a lagging owner must fail the listing");
+        assert_eq!(err.0, 503, "{err:?}");
+        // A non-Raft owner applies synchronously: the real fence passes.
+        server
+            .local_definition_history_keys(&[7])
+            .await
+            .expect("non-Raft owner lists");
+        // A Raft-replicated owner whose group cannot confirm a leader-applied
+        // position (here: not registered yet) fails the real listing closed.
+        server.raft_configured = true;
+        let err = server
+            .local_definition_history_keys(&[7])
+            .await
+            .expect_err("an unconfirmed Raft owner must fail the listing");
+        assert_eq!(err.0, 503, "{err:?}");
     }
 
     /// #2281: a peer that cannot answer the history listing fails the
