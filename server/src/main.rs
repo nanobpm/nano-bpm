@@ -27376,11 +27376,29 @@ impl ServerImpl {
         if self.peers.requires_feature(F) {
             return true;
         }
-        if self.peers.all_peers_support(F).await {
+        // The local member counts too (#2471): a node modelling a release
+        // that predates staging must never establish the transition itself,
+        // even while it leads partition 0 and every peer supports it.
+        if self.peers.all_peers_support(F).await && self.locally_supports_cluster_feature(F) {
             self.peers.require_feature(F).await;
             return true;
         }
         false
+    }
+
+    /// Whether this node's own binary supports cluster `feature`: false when
+    /// it models a featureless pre-#1661 member or withholds `feature`
+    /// (#2471). Always true in production. The same source of truth as the
+    /// `/cluster` handshake response, so local decisions and advertisement
+    /// cannot drift.
+    fn locally_supports_cluster_feature(&self, feature: &str) -> bool {
+        self.advertise_cluster_features
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !self
+                .withheld_cluster_features
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&feature)
     }
 
     /// Raft-commits the staged-install latch on the DEPLOYMENT partition (0)

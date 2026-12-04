@@ -663,8 +663,14 @@ async fn rf3_staging_waits_for_the_cluster_version_transition() {
         })
         .await;
 
-    // Mixed era: no member stages, through the PRODUCTION install path.
-    for n in [&n0, &n1] {
+    // Mixed era: no member stages, through the PRODUCTION install path —
+    // including the simulated-old node 2 itself, whose peers both support
+    // staging (it must not establish the transition from its own view).
+    assert!(
+        n2.peers.all_peers_support(F).await,
+        "node 2's peers both advertise staging"
+    );
+    for n in [&n0, &n1, &n2] {
         assert_eq!(
             n.staged_install_enabled().await,
             Ok(false),
