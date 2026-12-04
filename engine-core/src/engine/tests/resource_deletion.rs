@@ -1140,3 +1140,39 @@ fn migration_into_a_fenced_definition_is_refused() {
     fence(&mut engine, v2, true).unwrap();
     engine.apply_command(migrate).unwrap();
 }
+
+/// #2279: an unscoped conditional evaluation whose condition holds for a
+/// fenced definition is refused retryably rather than silently skipping it,
+/// so the start is not lost when the deletion is rejected and the fence
+/// released. A fenced definition whose condition does not hold does not
+/// block the evaluation.
+#[test]
+fn unscoped_conditional_evaluation_on_a_fenced_definition_is_retryable_not_lost() {
+    let mut engine = Engine::new();
+    let def = ProcessBuilder::new("big-order")
+        .conditional_start_event("cs", "=amount > 100")
+        .end_event("end")
+        .connect("cs", "end")
+        .build()
+        .unwrap();
+    let v1 = deploy(&mut engine, def);
+    fence(&mut engine, v1, false).unwrap();
+    let evaluate = |engine: &mut Engine, amount: i64| {
+        engine.apply_command(Command::EvaluateConditionalStartEvents {
+            variables: vars(&[("amount", Value::Int(amount))]),
+            process_definition_key: None,
+        })
+    };
+    assert!(evaluate(&mut engine, 1).unwrap().is_empty());
+    let err = evaluate(&mut engine, 500).unwrap_err();
+    assert_eq!(
+        err,
+        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+    );
+    assert!(err.problem().retryable);
+    fence(&mut engine, v1, true).unwrap();
+    let events = evaluate(&mut engine, 500).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceCreated { .. })));
+}

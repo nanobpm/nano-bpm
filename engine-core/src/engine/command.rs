@@ -3007,18 +3007,35 @@ impl Engine {
                         .processes
                         .values()
                         .filter(|p| has_conditional_start(&p.definition))
-                        // A suspended definition starts no instance (#2177),
-                        // nor does one fenced by an in-flight deletion (#2279).
+                        // A suspended definition starts no instance (#2177).
                         .filter(|p| {
                             definition_suspension::creation_allowed(
                                 self.state.suspended_process_definitions.contains(&p.key),
-                            ) && !resource_deletion::creation_fenced(
-                                self.state.deletion_fenced_resources.contains(&p.key),
                             )
                         })
                         .map(|p| (p.key, p.definition.clone()))
                         .collect(),
                 };
+                // A definition fenced by an in-flight deletion (#2279) whose
+                // condition holds must not be silently skipped: if the
+                // deletion is later rejected and the fence released, that
+                // start would be lost. Refuse the whole evaluation retryably,
+                // before minting anything, exactly as the scoped form does.
+                for (definition_key, definition) in &candidates {
+                    if resource_deletion::creation_fenced(
+                        self.state
+                            .deletion_fenced_resources
+                            .contains(definition_key),
+                    ) && definition.elements.values().any(|e| {
+                        e.parent.is_none()
+                            && matches!(&e.kind, ElementKind::ConditionalStartEvent { condition }
+                                if conditional_start_holds(condition, &variables))
+                    }) {
+                        return Err(EngineError::ResourceDeletionInProgress {
+                            resource_key: *definition_key,
+                        });
+                    }
+                }
                 candidates.sort_by(|a, b| a.1.id.cmp(&b.1.id));
                 for (definition_key, definition) in candidates {
                     let mut starts: Vec<(&ElementId, &String)> = definition
@@ -3037,7 +3054,7 @@ impl Engine {
                         // A condition that errors or is non-boolean is simply
                         // not satisfied — the same wait-until reading the
                         // conditional catch event applies.
-                        if !matches!(crate::feel::eval_bool(condition, &variables), Ok(true)) {
+                        if !conditional_start_holds(condition, &variables) {
                             continue;
                         }
                         self.start_instance(
@@ -7055,4 +7072,12 @@ pub(super) fn unsupported_migration_reason(
 /// true when no backoff is pending or its instant has been reached.
 pub(super) fn job_backoff_elapsed(job: &state::Job, now: u64) -> bool {
     job.retry_backoff_until.is_none_or(|until| until <= now)
+}
+
+/// Whether a root-level conditional start condition holds (#932). A condition
+/// that errors or is non-boolean is simply not satisfied — the same
+/// wait-until reading the conditional catch event applies. The single
+/// evaluation site for both the fence pre-check (#2279) and the start loop.
+fn conditional_start_holds(condition: &str, variables: &BTreeMap<String, Value>) -> bool {
+    matches!(crate::feel::eval_bool(condition, variables), Ok(true))
 }
