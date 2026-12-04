@@ -475,6 +475,83 @@ async fn rf3_mid_stage_snapshot_restores_and_replays_byte_identically() {
     }
 }
 
+/// A restart taken WHILE the unit is still in flight (no `Commit` yet, so no
+/// journal tail can re-supply the staged records) recovers the staging
+/// buffer, unit id, seq and byte count from the mid-stage snapshot alone —
+/// byte-identical to the live replica — and the recovered engine can then
+/// finish the unit, publishing both definitions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_mid_stage_restart_recovers_staging_and_finishes_the_unit() {
+    let (root, _guard) = scratch("inflight");
+    let (n0, n1, n2, handles) = boot(Some(root.clone())).await;
+    let nodes = [&n0, &n1, &n2];
+    let (batch1, batch2) = unit_batches(&n0).await;
+
+    install(&n0, &batch1, InstallStage::Begin { unit: UNIT })
+        .await
+        .expect("Begin commits");
+    applied_barrier(&nodes).await;
+
+    let target = nodes
+        .into_iter()
+        .find(|n| u64::from(node_id(n)) == TARGET)
+        .expect("a node journals the target partition");
+    let (snap, covered) = target
+        .engine_handle_for(TARGET)
+        .expect("owned partition")
+        .with(|j| j.snapshot_and_rotate())
+        .await
+        .expect("checkpoint captured");
+    assert!(
+        !snap.state.staged_deployment_install.is_empty()
+            && snap.state.staged_deployment_install_unit == UNIT
+            && snap.state.staged_deployment_install_bytes > 0,
+        "the checkpoint is taken mid-stage"
+    );
+    seglog::write_multi_snapshot(
+        &root.join(format!("node{}", node_id(target))),
+        vec![(TARGET, covered, snap)],
+    )
+    .expect("write the combined snapshot");
+    let live = snapshot_bytes(target).await[TARGET as usize].clone();
+    let target_node = node_id(target);
+    shutdown(nodes, handles).await;
+    drop((n0, n1, n2));
+
+    let mut engine = recover(&root, target_node, &[TARGET])
+        .remove(&TARGET)
+        .expect("the target partition recovers");
+    let mut recovered = engine.snapshot();
+    let live_now = serde_json::from_str::<nanobpmn_engine_core::EngineSnapshot>(&live)
+        .expect("live snapshot")
+        .now;
+    assert!(
+        recovered.now <= live_now,
+        "replay never runs the clock ahead"
+    );
+    recovered.now = live_now;
+    let recovered_json = serde_json::to_string(&recovered).expect("serializes");
+    assert!(
+        recovered_json == live,
+        "the in-flight staging state is not recovered byte-identically: {}",
+        json_diff(&recovered_json, &live)
+    );
+
+    engine
+        .apply_command(nanobpmn_engine_core::Command::InstallDeployment {
+            events: batch2,
+            stage: InstallStage::Commit { unit: UNIT, seq: 1 },
+        })
+        .expect("the recovered engine finishes the unit");
+    let s = engine.snapshot().state;
+    let has = |id: &str| s.process_versions.values().any(|d| d.definition.id == id);
+    assert!(s.staged_deployment_install.is_empty() && s.staged_deployment_install_unit == 0);
+    assert!(
+        has(CALLER) && has(CALLEE),
+        "the Commit publishes the whole unit"
+    );
+}
+
 /// The staged-install latch is a replicated partition-0 record: once the
 /// cluster has latched staging, a node restarted with ONLY partition 0 (no
 /// target partition, so no `DeploymentInstallStaged` history) recovers the
