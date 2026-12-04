@@ -23,9 +23,14 @@ EXP_MODE="${4:-}"
 EXP_ENDPOINT="${5:-}"
 # Falcon cluster-channel secret (ADR 0039). Peers dial /cluster; when this is set the
 # handshake requires x-nano-cluster-secret. Forwarded by deploy.sh as $6 from
-# NANO_CLUSTER_SECRET. Omitted (default) => /cluster is open (single-VPC load test;
-# a multi-node deployment then logs a startup warning). All nodes must share the value.
+# NANO_CLUSTER_SECRET. Required: a multi-node gateway refuses to start without it
+# (#2302). All nodes must share the value.
 CLUSTER_SECRET="${6:-}"
+[ -n "$CLUSTER_SECRET" ] || { echo "node-launch-verify: cluster secret (\$6) is required (#2302)" >&2; exit 2; }
+# Shared nano-exporter secret (#2302 item 5), forwarded by deploy.sh as $7 from
+# NANO_EXPORTER_SECRET. Required for remote/tee export: the exporter answers 401
+# to batches without it, and the node retries them forever.
+EXPORTER_SECRET="${7:-}"
 NID="${HOSTNAME##*-}"
 NODES="http://10.128.0.19:8080,http://10.128.0.20:8080,http://10.128.0.18:8080"
 cp -f "$HOME/nano-gw-new" "$HOME/nano-gw"
@@ -39,14 +44,15 @@ EXP_ARG=()
 if [ -n "$EXP_MODE" ] && [ "$EXP_MODE" != "sqlite" ]; then
   EXP_ARG+=(--setenv=NANOBPMN_READ_EXPORTER="$EXP_MODE")
   [ -n "$EXP_ENDPOINT" ] && EXP_ARG+=(--setenv=NANOBPMN_EXPORTER_ENDPOINT="$EXP_ENDPOINT")
+  [ -n "$EXPORTER_SECRET" ] || { echo "node-launch-verify: exporter secret (\$7) is required for exporter mode $EXP_MODE (#2302)" >&2; exit 2; }
+  EXP_ARG+=(--setenv=NANOBPMN_EXPORTER_SECRET="$EXPORTER_SECRET")
 fi
-# Falcon cluster-channel secret (ADR 0039). Omitted => launcher does not set the env
-# (byte-identical to the pre-0039 launcher: /cluster stays open on the load-test VPC).
-SEC_ARG=()
-[ -n "$CLUSTER_SECRET" ] && SEC_ARG+=(--setenv=NANOBPMN_CLUSTER_SECRET="$CLUSTER_SECRET")
+# Falcon cluster-channel secret (ADR 0039). Always set: the guard above exits 2
+# when $6 is empty, so every node gets the shared secret (#2302).
+SEC_ARG=(--setenv=NANOBPMN_CLUSTER_SECRET="$CLUSTER_SECRET")
 sudo systemd-run --unit=nano --collect \
   --uid=$(id -u) --gid=$(id -g) \
-  --setenv=HOME=$HOME --setenv=PORT=8080 \
+  --setenv=HOME=$HOME --setenv=PORT=8080 --setenv=NANOBPM_LISTEN=0.0.0.0 --setenv=NANOBPM_API_TOKEN="${NANO_API_TOKEN:?set NANO_API_TOKEN (>= 32 chars): a non-loopback listen requires NANOBPM_API_TOKEN}" \
   --setenv=NANOBPMN_NODES="$NODES" --setenv=NANOBPMN_NODE_ID="$NID" \
   --setenv=NANOBPMN_RF=3 --setenv=NANOBPMN_PARTITIONS=12 \
   --setenv=NANOBPMN_JOURNAL=segmented --setenv=NANOBPMN_LEAN_SNAPSHOT=1 \
@@ -65,4 +71,4 @@ sudo systemd-run --unit=nano --collect \
   --setenv=NANOBPMN_STREAM_LIVENESS_MS="$LIVENESS" \
   $HOME/nano-gw
 sleep 3
-systemctl is-active nano.service && echo "LAUNCHED-VERIFY node-$NID replicate_activation=DEFAULT maxBacklog=$MAXBKLOG liveness=$LIVENESS exporter=${EXP_MODE:-sqlite} cluster_secret=$([ -n "$CLUSTER_SECRET" ] && echo set || echo unset) sha $(sha256sum ~/nano-gw|cut -c1-16)"
+systemctl is-active nano.service && echo "LAUNCHED-VERIFY node-$NID replicate_activation=DEFAULT maxBacklog=$MAXBKLOG liveness=$LIVENESS exporter=${EXP_MODE:-sqlite} cluster_secret=set sha $(sha256sum ~/nano-gw|cut -c1-16)"

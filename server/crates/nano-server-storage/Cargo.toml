@@ -6,12 +6,15 @@ publish = false
 description = "Storage layer of the nanobpm gateway server (ADR 0064 Phase 1): metrics, memory/allocator, SQLite space accounting, variable stores, cold spill, segmented journal log, read-model facade, remote export sink."
 
 [dependencies]
+# `secret_eq`: the single shared-secret comparison (issue #2302), used by the
+# exporter `/ingest` check.
+nano-server-net = { path = "../nano-server-net" }
 nanobpmn-engine-core = { path = "../../../engine-core", features = ["serde"] }
 # The shared SQLite read model (CQRS query side); this crate's `readstore`
 # module is the server-side facade over it and consumes the `native` backend.
 nanobpmn-read-model = { path = "../../../read-model", features = ["native"] }
 prometheus = { version = "0.13", default-features = false }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["sync", "rt", "time"] }
@@ -60,7 +63,7 @@ heapprof = ["tikv-jemallocator/profiling", "tikv-jemalloc-sys/profiling"]
 # gateway bin's dev-dependencies so its inline tests — which link this crate
 # as a non-test library — keep the access they had when everything was one
 # crate. Production builds never enable it.
-test-hooks = []
+test-hooks = ["nanobpmn-engine-core/test-hooks"]
 
 [lints.rust]
 # Project policy: warnings are banned. `cargo build`/`check` fail on any rustc

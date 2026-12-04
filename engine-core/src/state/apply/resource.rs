@@ -1,5 +1,7 @@
 //! Resource-family appliers: decision/form/generic-resource deploys and decision evaluation.
 
+use std::collections::BTreeMap;
+
 use crate::event::Event;
 use crate::state::types::*;
 
@@ -16,6 +18,18 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
                 version: *version,
                 drg: drg.clone(),
             };
+            // Tombstoned (#1954): archive, never resolve (order-independent).
+            if state
+                .deleted_resources
+                .contains_key(decision_requirements_key)
+            {
+                state
+                    .deleted_resource_archive
+                    .drgs
+                    .entry(*decision_requirements_key)
+                    .or_insert(deployed);
+                return;
+            }
             // Retain every version by its unique key so a decision that
             // references an older DRG (see the DecisionDeployed arm) resolves.
             state
@@ -41,6 +55,33 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             version,
             ..
         } => {
+            if state
+                .deleted_resources
+                .contains_key(decision_requirements_key)
+            {
+                // Tombstoned DRG (#1954): archive the decision against the
+                // archived graph, so the archive is delivery-order independent.
+                if let Some(drg) = state
+                    .deleted_resource_archive
+                    .drgs
+                    .get(decision_requirements_key)
+                    .map(|d| d.drg.clone())
+                {
+                    state
+                        .deleted_resource_archive
+                        .decisions
+                        .entry(*decision_key)
+                        .or_insert(DeployedDecision {
+                            key: *decision_key,
+                            version: *version,
+                            decision_requirements_key: *decision_requirements_key,
+                            decision_id: decision_id.clone(),
+                            decision_name: decision_name.clone(),
+                            drg,
+                        });
+                }
+                return;
+            }
             // The DRG carrying this decision was applied by the preceding
             // DecisionRequirementsDeployed event; look it up by its exact key in
             // the version-retention map (the latest-by-id index may already point
@@ -92,6 +133,15 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
                 deployment_key: *deployment_key,
                 version_tag: version_tag.clone(),
             };
+            // Tombstoned (#1954): archive, never resolve (order-independent).
+            if state.deleted_resources.contains_key(form_key) {
+                state
+                    .deleted_resource_archive
+                    .forms
+                    .entry(*form_key)
+                    .or_insert(deployed);
+                return;
+            }
             // Retain every version by its unique key so a form binding pinned to
             // a specific version resolves.
             state.form_versions.insert(*form_key, deployed.clone());
@@ -123,6 +173,15 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
                 deployment_key: *deployment_key,
                 version_tag: version_tag.clone(),
             };
+            // Tombstoned (#1954): archive, never resolve (order-independent).
+            if state.deleted_resources.contains_key(resource_key) {
+                state
+                    .deleted_resource_archive
+                    .resources
+                    .entry(*resource_key)
+                    .or_insert(deployed);
+                return;
+            }
             // Retain every version by its unique key so a linked-resource binding
             // pinned to a specific version (or an older key) resolves.
             state
@@ -195,4 +254,151 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
         }
         _ => unreachable!(),
     }
+}
+
+/// Applies [`Event::ResourceDeleted`] (#1954): removes the deleted version,
+/// re-points the latest-by-id index at the highest remaining version, retracts
+/// a process version's start subscriptions and timers, and records the
+/// tombstone that keeps an out-of-order deploy copy from resurrecting it.
+/// Idempotent: re-applying (replay, re-seed) finds nothing left to remove.
+pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
+    let Event::ResourceDeleted { resource_key, kind } = event else {
+        return;
+    };
+    let key = *resource_key;
+    state.deleted_resources.insert(key, *kind);
+    match kind {
+        crate::engine::resource_deletion::DeletedResourceKind::Process => {
+            let removed = remove_version(
+                &mut state.process_versions,
+                &mut state.processes,
+                key,
+                |d| d.key,
+                |d| d.version,
+                |d| d.definition.id.clone(),
+            );
+            if let Some(d) = removed {
+                state.deleted_resource_archive.processes.insert(key, d);
+            }
+            state.suspended_process_definitions.remove(&key);
+            state.process_definition_suspension_revisions.remove(&key);
+            state
+                .start_timers
+                .retain(|_, t| t.process_definition_key != key);
+            state
+                .message_start_subscriptions
+                .retain(|_, s| s.process_definition_key != key);
+        }
+        crate::engine::resource_deletion::DeletedResourceKind::DecisionRequirements => {
+            let removed = remove_version(
+                &mut state.decision_requirements_versions,
+                &mut state.decision_requirements,
+                key,
+                |d| d.key,
+                |d| d.version,
+                |d| d.drg.id.clone(),
+            );
+            if let Some(d) = removed {
+                state.deleted_resource_archive.drgs.insert(key, d);
+            }
+            let decision_keys: Vec<Key> = state
+                .decision_versions
+                .values()
+                .filter(|d| d.decision_requirements_key == key)
+                .map(|d| d.key)
+                .chain(
+                    state
+                        .decisions
+                        .values()
+                        .filter(|d| d.decision_requirements_key == key)
+                        .map(|d| d.key),
+                )
+                .collect();
+            for decision_key in decision_keys {
+                let removed = remove_version(
+                    &mut state.decision_versions,
+                    &mut state.decisions,
+                    decision_key,
+                    |d| d.key,
+                    |d| d.version,
+                    |d| d.decision_id.clone(),
+                );
+                if let Some(d) = removed {
+                    state
+                        .deleted_resource_archive
+                        .decisions
+                        .insert(decision_key, d);
+                }
+            }
+        }
+        crate::engine::resource_deletion::DeletedResourceKind::Form => {
+            let removed = remove_version(
+                &mut state.form_versions,
+                &mut state.forms,
+                key,
+                |f| f.key,
+                |f| f.version,
+                |f| f.form_id.clone(),
+            );
+            if let Some(f) = removed {
+                state.deleted_resource_archive.forms.insert(key, f);
+            }
+        }
+        crate::engine::resource_deletion::DeletedResourceKind::Resource => {
+            let removed = remove_version(
+                &mut state.resource_versions,
+                &mut state.resources,
+                key,
+                |r| r.key,
+                |r| r.version,
+                |r| r.resource_id.clone(),
+            );
+            if let Some(r) = removed {
+                state.deleted_resource_archive.resources.insert(key, r);
+            }
+        }
+    }
+}
+
+/// Removes version `key` from a `(versions-by-key, latest-by-id)` index pair
+/// and, when it was the latest of its id, re-points the latest entry at the
+/// highest remaining version (the pure [`crate::engine::resource_deletion::successor_latest`] kernel) or drops
+/// it when none remains.
+///
+/// Returns the removed version (from `versions`, or from the latest index for
+/// a pre-retention snapshot), for the deletion archive.
+fn remove_version<T: Clone>(
+    versions: &mut BTreeMap<Key, T>,
+    latest: &mut BTreeMap<String, T>,
+    key: Key,
+    key_of: impl Fn(&T) -> Key,
+    version_of: impl Fn(&T) -> i32,
+    id_of: impl Fn(&T) -> String,
+) -> Option<T> {
+    let mut removed = versions.remove(&key);
+    if removed.is_none() {
+        removed = latest.values().find(|v| key_of(v) == key).cloned();
+    }
+    // The id: from the removed version, or (pre-retention snapshots, whose
+    // `*_versions` is empty) from the latest entry carrying the key.
+    let id = id_of(removed.as_ref()?);
+    if latest.get(&id).map(&key_of) != Some(key) {
+        return removed;
+    }
+    // Gather the remaining versions of the id (the deleted one is already
+    // gone from `versions`, so no index is excluded) and let the kernel pick.
+    let candidates: Vec<&T> = versions.values().filter(|v| id_of(v) == id).collect();
+    let numbers: Vec<i32> = candidates.iter().map(|v| version_of(v)).collect();
+    match crate::engine::resource_deletion::successor_latest(&numbers, usize::MAX)
+        .and_then(|i| candidates.get(i))
+    {
+        Some(next) => {
+            let next = (*next).clone();
+            latest.insert(id, next);
+        }
+        None => {
+            latest.remove(&id);
+        }
+    }
+    removed
 }

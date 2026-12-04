@@ -600,6 +600,8 @@ a transient outage, so no operator action is needed.
 | --- | --- |
 | `NANOBPMN_NODES=<url,url,…>` | Comma-separated node base URLs, **index = node id** (e.g. `http://10.0.0.1:8080,http://10.0.0.2:8080`). Unset (or one entry) ⇒ single node. |
 | `NANOBPMN_NODE_ID=<i>` | This node's id (index into `NANOBPMN_NODES`). Default `0`. |
+| `NANOBPMN_CLUSTER_SECRET=<secret>` | Shared secret peers present on the intra-cluster `/cluster` channel. **Required** for a multi-node topology: the node refuses to start without it. |
+| `NANOBPMN_CLUSTER_TLS_CERT` / `NANOBPMN_CLUSTER_TLS_KEY` / `NANOBPMN_CLUSTER_TLS_CA` | PEM files for peer TLS on `/cluster` (#2302). Cert + key: the internal listener (`NANOBPMN_INTERNAL_ADDR`, required) serves TLS and peers dial `wss://` (give `https://` URLs in `NANOBPMN_NODES`). Adding the CA turns on **mutual TLS**: peers must present a certificate signed by it, and the uplink trusts only it. With TLS configured, a plaintext `http://` peer URL is refused. An incomplete configuration refuses to start. **The shared secret alone is not enough on an untrusted network**: on plain `ws://` it travels in the clear and can be replayed, so use (mutual) TLS anywhere the peer network is not private. |
 | `NANOBPMN_RAFT=on` | Enable per-partition Raft replication. Off ⇒ the single-homed, byte-identical path. |
 | `NANOBPMN_RF=<k>` | Replication factor: nodes per partition. Default `1`. Clamped to `[1, num_nodes]`. Use an odd node count with `RF=num_nodes` for fault tolerance. |
 | `NANOBPMN_REPLICATE_ACTIVATION=<mode>` | How the job-activation lock is handled under Raft (RF>1). Default under `quorum` ⇒ **`auto`**: a zero-config alias for **leader-local + soft digest** (identical to `digest`) — validated healthy across the whole payload/throughput range (2,400/s @ 50 KB, ~36k/s @ negligible payload; see PERFORMANCE.md). `1`/`quorum` ⇒ always **replicated** (strict lease; a per-activation quorum commit that collapses throughput at scale — unsafe at any non-trivial load, kept only for parity/testing). `0`/`off` ⇒ **leader-local** (lease in the leader's RAM only; immediate redelivery on failover). `digest` ⇒ leader-local **plus** a best-effort lease broadcast that narrows the failover redelivery window. All modes are at-least-once. See [`docs/adr/0002-leader-local-activation-and-lease-digest.md`](docs/adr/0002-leader-local-activation-and-lease-digest.md). |
@@ -677,7 +679,10 @@ scales with concurrent sockets:
 
 | Variable | Effect |
 | --- | --- |
-| `NANOBPMN_STREAM_SUBMISSION_WINDOW=<n>` | Per-connection create-submission window (default `256`). |
+| `NANOBPMN_STREAM_SUBMISSION_WINDOW=<n>` | Per-connection create-submission window (default `256`). Enforced on `/falcon`: a `createInstance` sent without a held credit is refused with `429`. The initial grant is carried by `welcome.submissionCredits` alone (no separate `submissionCredits` frame follows the handshake); later `submissionCredits` frames top it up. |
+| `NANOBPMN_FALCON_MAX_CONNECTIONS=<n>` | Global cap on open `/falcon` connections (default `4096`); further upgrades get `503`. |
+| `NANOBPMN_FALCON_MAX_SUBSCRIPTIONS=<n>` | Per-connection cap on distinct job-type subscriptions (default `256`); a further `subscribe` gets `429`. |
+| `NANOBPMN_FALCON_MAX_AWAITS=<n>` | Per-connection cap on in-flight `awaitInstance` / `awaitCompletion` waits (default `1024`); a further wait gets `429`. |
 
 **Stream durability: ack-before-fsync pipelining.** To maximize throughput, job
 lifecycle commands (`completeJob` / `failJob` / `throwError`) use **pipelined

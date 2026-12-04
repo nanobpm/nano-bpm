@@ -47,6 +47,7 @@ pub mod config;
 pub mod connectors;
 use nano_data_envelope as envelope_scan;
 pub mod extensions;
+pub mod local_operator;
 pub mod projects;
 pub mod pty;
 pub mod server_update;
@@ -1023,41 +1024,17 @@ pub async fn cluster_health(server: &dyn ConsoleServer) -> ClusterHealthDto {
 }
 
 /// Probes one peer's `GET {base_url}/v2/topology`, returning its reported
-/// `gatewayVersion` and the round-trip latency. Plain HTTP/1.1 (peers are
-/// TLS-less, like the falcon uplink). Any transport error, non-2xx
+/// `gatewayVersion` and the round-trip latency. HTTP/1.1, over TLS for
+/// `https://` peers (cluster TLS, #2302). Any transport error, non-2xx
 /// status, or timeout is mapped to a short human-readable string.
 async fn probe_peer(base_url: &str) -> Result<(Option<String>, Duration), String> {
-    use http_body_util::BodyExt;
-    use hyper_util::client::legacy::Client;
-    use hyper_util::rt::TokioExecutor;
-
     if base_url.is_empty() {
         return Err("no address configured".to_string());
     }
 
-    let uri: hyper::Uri = format!("{}/v2/topology", base_url.trim_end_matches('/'))
-        .parse()
-        .map_err(|e| format!("bad peer url: {e}"))?;
-
-    let client: Client<_, http_body_util::Empty<hyper::body::Bytes>> =
-        Client::builder(TokioExecutor::new()).build_http();
-
+    // One peer GET path (with the shared bearer, issue #2299) for every probe.
     let started = std::time::Instant::now();
-    let fut = async {
-        let resp = client.get(uri).await.map_err(|e| format!("connect: {e}"))?;
-        let status = resp.status();
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| format!("read: {e}"))?
-            .to_bytes();
-        Ok::<_, String>((status, body))
-    };
-
-    let (status, body) = tokio::time::timeout(HEALTH_PROBE_TIMEOUT, fut)
-        .await
-        .map_err(|_| "timeout".to_string())??;
+    let (status, body) = peer_http_get(base_url, "/v2/topology").await?;
 
     if !status.is_success() {
         return Err(format!("HTTP {}", status.as_u16()));
@@ -1128,8 +1105,57 @@ async fn gateway_proxy(
             .into_response();
     }
 
+    // Issue #2299: only allowlisted targets, never this server itself.
+    let parsed = match reqwest::Url::parse(&target) {
+        Ok(u) => u,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("bad X-Gateway-Target: {e}"),
+            )
+                .into_response();
+        }
+    };
+    let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default()) else {
+        return (StatusCode::BAD_REQUEST, "X-Gateway-Target needs a host").into_response();
+    };
+    let allowlist = std::env::var(GATEWAY_PROXY_TARGETS_ENV).unwrap_or_default();
+    if !gateway_proxy_target_allowed(&parsed, &allowlist) {
+        return (
+            StatusCode::FORBIDDEN,
+            format!(
+                "gateway proxy target {target} is not allowed: only loopback gateways or \
+                 origins listed in {GATEWAY_PROXY_TARGETS_ENV} may be proxied"
+            ),
+        )
+            .into_response();
+    }
+    // Resolve ONCE, validate those addresses, and pin them into the client
+    // (issue #2299): a separate resolution by reqwest could be rebound to a
+    // local address after the self-target check passed.
+    let Some(resolved) = local_operator::resolve_host(host, port).await else {
+        return (
+            StatusCode::BAD_GATEWAY,
+            format!("gateway proxy target host {host} does not resolve"),
+        )
+            .into_response();
+    };
+    if local_operator::targets_self(&resolved, port, &local_operator::registered_self_ports()) {
+        return (
+            StatusCode::FORBIDDEN,
+            "the gateway proxy cannot target this server itself",
+        )
+            .into_response();
+    }
+    let pinned: Vec<std::net::SocketAddr> = resolved
+        .iter()
+        .map(|ip| std::net::SocketAddr::new(*ip, port))
+        .collect();
+
     let url = format!("{target}/{rest}");
     let client = match reqwest::Client::builder()
+        .resolve_to_addrs(host, &pinned)
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(30))
         .build()
     {
@@ -1159,6 +1185,7 @@ async fn gateway_proxy(
             req = req.header(name, v);
         }
     }
+    req = req.header(local_operator::PROXIED_HEADER, "1");
     if !body.is_empty() {
         req = req.body(body.to_vec());
     }
@@ -1174,11 +1201,17 @@ async fn gateway_proxy(
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let ct = upstream.headers().get(header::CONTENT_TYPE).cloned();
     let cd = upstream.headers().get(header::CONTENT_DISPOSITION).cloned();
-    let bytes = match upstream.bytes().await {
+    // Redirects are not followed (issue #2299), so the client must get the
+    // destination: same-target locations are mapped back through the proxy.
+    let location = upstream
+        .headers()
+        .get(header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| gateway_proxy_rewrite_location(v, upstream.url(), &parsed))
+        .and_then(|v| axum::http::HeaderValue::from_str(&v).ok());
+    let bytes = match read_capped(upstream, GATEWAY_PROXY_MAX_RESPONSE_BYTES).await {
         Ok(b) => b,
-        Err(e) => {
-            return (StatusCode::BAD_GATEWAY, format!("upstream read: {e}")).into_response();
-        }
+        Err(e) => return (StatusCode::BAD_GATEWAY, e).into_response(),
     };
 
     let mut out = Response::new(axum::body::Body::from(bytes));
@@ -1189,7 +1222,91 @@ async fn gateway_proxy(
     if let Some(v) = cd {
         out.headers_mut().insert(header::CONTENT_DISPOSITION, v);
     }
+    if let Some(v) = location {
+        out.headers_mut().insert(header::LOCATION, v);
+    }
     out
+}
+
+/// Map an upstream redirect `location` (resolved against the request `url`)
+/// for the gateway-proxy client: a destination on the proxied `target`
+/// (same origin, under its base path) becomes the matching
+/// `/console/api/gateway-proxy/...` path; any other destination is returned
+/// absolute. `None` only when the location cannot be parsed.
+fn gateway_proxy_rewrite_location(
+    location: &str,
+    url: &reqwest::Url,
+    target: &reqwest::Url,
+) -> Option<String> {
+    let dest = url.join(location).ok()?;
+    let base = target.path().trim_end_matches('/');
+    if dest.origin() == target.origin() {
+        let path = dest.path();
+        let rest = if base.is_empty() {
+            Some(path)
+        } else {
+            path.strip_prefix(base)
+                .filter(|r| r.is_empty() || r.starts_with('/'))
+        };
+        if let Some(rest) = rest {
+            let mut out = format!(
+                "/console/api/gateway-proxy/{}",
+                rest.trim_start_matches('/')
+            );
+            if let Some(q) = dest.query() {
+                out.push('?');
+                out.push_str(q);
+            }
+            return Some(out);
+        }
+    }
+    Some(dest.to_string())
+}
+
+/// Env var: comma-separated origins (`https://host:port`) the gateway proxy may
+/// target besides loopback gateways (issue #2299).
+pub const GATEWAY_PROXY_TARGETS_ENV: &str = "NANOBPM_GATEWAY_PROXY_TARGETS";
+
+/// Largest upstream response the gateway proxy buffers (issue #2299).
+const GATEWAY_PROXY_MAX_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Whether the gateway proxy may target `url`: a loopback host (a local
+/// `c8run`, the documented use) or an origin in the comma-separated
+/// `allowlist`. The self-target refusal is applied separately.
+fn gateway_proxy_target_allowed(url: &reqwest::Url, allowlist: &str) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let loopback = bare.eq_ignore_ascii_case("localhost")
+        || bare
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback());
+    if loopback {
+        return true;
+    }
+    let origin = url.origin().ascii_serialization();
+    allowlist
+        .split(',')
+        .map(|o| o.trim().trim_end_matches('/'))
+        .any(|o| !o.is_empty() && o.eq_ignore_ascii_case(&origin))
+}
+
+/// Reads an upstream body, failing once it exceeds `cap` bytes.
+async fn read_capped(upstream: reqwest::Response, cap: usize) -> Result<Vec<u8>, String> {
+    if upstream.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(format!("upstream response exceeds {cap} bytes"));
+    }
+    let mut out = Vec::new();
+    let mut stream = upstream.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| format!("upstream read: {e}"))?;
+        if out.len().saturating_add(chunk.len()) > cap {
+            return Err(format!("upstream response exceeds {cap} bytes"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1211,6 +1328,8 @@ async fn gateway_proxy(
 /// app can compress — reqwest is built without any decode feature, so it hands
 /// back the coded bytes untouched and we relay `content-encoding` verbatim (see
 /// [`app_view_strip_response_header`]), keeping metadata and body coherent.
+/// Client-supplied [`FORWARDING_HEADERS`] are dropped too (issue #2299
+/// review): the app must never see a caller-spoofed address.
 fn app_view_strip_request_header(name: &str) -> bool {
     matches!(
         name,
@@ -1223,7 +1342,7 @@ fn app_view_strip_request_header(name: &str) -> bool {
             | "trailer"
             | "upgrade"
             | "content-length"
-    )
+    ) || FORWARDING_HEADERS.contains(&name)
 }
 
 /// Response headers we must not copy back: hop-by-hop, length/transfer framing
@@ -1422,6 +1541,7 @@ async fn app_view_proxy_inner(
         }
         req = req.header(k, v);
     }
+    req = req.header(local_operator::PROXIED_HEADER, "1");
     if !body.is_empty() {
         req = req.body(body.to_vec());
     }
@@ -1479,6 +1599,16 @@ async fn app_view_resolve_port(name: &str) -> Result<u16, Box<Response>> {
     }
     let ui = sup.app_ui(name).await;
     match ui.port {
+        // Issue #2299: an app may not point its UI port at this server.
+        Some(p) if ui.enabled && local_operator::host_port_is_self("127.0.0.1", p).await => {
+            Err(Box::new(
+                (
+                    StatusCode::FORBIDDEN,
+                    "the app view cannot proxy to this server itself",
+                )
+                    .into_response(),
+            ))
+        }
         Some(p) if ui.enabled => Ok(p),
         _ => Err(Box::new(
             (
@@ -1552,6 +1682,10 @@ async fn app_view_ws_tunnel(
             request.headers_mut().insert(name, v);
         }
     }
+    request.headers_mut().insert(
+        local_operator::PROXIED_HEADER,
+        axum::http::HeaderValue::from_static("1"),
+    );
 
     let (upstream, response) = match tokio_tungstenite::connect_async(request).await {
         Ok(pair) => pair,
@@ -2190,6 +2324,21 @@ async fn probe_peer_metrics(base_url: &str) -> Result<MetricsDto, String> {
     }
 }
 
+/// The TLS client configuration for peer probes: the cluster TLS client config
+/// (configured CA + node identity) when `NANOBPMN_CLUSTER_TLS_*` is set, else
+/// the public WebPKI roots. Built once; a broken TLS configuration is reported
+/// on every probe instead of silently falling back to plaintext.
+fn peer_probe_tls() -> Result<std::sync::Arc<rustls::ClientConfig>, String> {
+    static CFG: std::sync::OnceLock<Result<std::sync::Arc<rustls::ClientConfig>, String>> =
+        std::sync::OnceLock::new();
+    CFG.get_or_init(|| {
+        let paths = nano_server_net::cluster_tls::ClusterTlsPaths::from_env();
+        nano_server_net::cluster_tls::client_config(&paths)
+            .map_err(|e| format!("cluster TLS config: {e}"))
+    })
+    .clone()
+}
+
 /// Issues a `GET {base_url}{path}` and returns `(status, body)`, sharing one
 /// plain-HTTP client + the health-probe timeout for both metrics probes.
 async fn peer_http_get(
@@ -2204,11 +2353,34 @@ async fn peer_http_get(
         .parse()
         .map_err(|e| format!("bad peer url: {e}"))?;
 
+    // `https://` peers (cluster TLS, #2302) are probed with the same trust and
+    // client identity as the `/cluster` uplink; `http://` stays plain only when
+    // cluster TLS is not configured, so the API bearer never leaves in the clear.
+    nano_server_net::cluster_tls::refuse_plaintext_peer(
+        uri.scheme() == Some(&hyper::http::uri::Scheme::HTTPS),
+        nano_server_net::cluster_tls::ClusterTlsPaths::from_env().is_configured(),
+    )?;
+    let connector = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config((*peer_probe_tls()?).clone())
+        .https_or_http()
+        .enable_http1()
+        .build();
     let client: Client<_, http_body_util::Empty<hyper::body::Bytes>> =
-        Client::builder(TokioExecutor::new()).build_http();
+        Client::builder(TokioExecutor::new()).build(connector);
 
     let fut = async {
-        let resp = client.get(uri).await.map_err(|e| format!("connect: {e}"))?;
+        let mut req = hyper::Request::get(uri);
+        // Peers exposed beyond loopback require the shared bearer (issue #2299).
+        if let Some(authz) = nano_server_net::remote_auth::outbound_authorization() {
+            req = req.header(hyper::header::AUTHORIZATION, authz);
+        }
+        let req = req
+            .body(http_body_util::Empty::new())
+            .map_err(|e| format!("bad peer request: {e}"))?;
+        let resp = client
+            .request(req)
+            .await
+            .map_err(|e| format!("connect: {e}"))?;
         let status = resp.status();
         let body = resp
             .into_body()
@@ -2225,11 +2397,12 @@ async fn peer_http_get(
 }
 
 /// Probes `GET {base_url}/console/api/metrics`. `Ok(Some(_))` on success,
-/// `Ok(None)` when the peer has no console (404 — caller falls back to
-/// Prometheus), `Err` on any transport/parse failure.
+/// `Ok(None)` when the peer's console API is unavailable to us (see
+/// [`console_metrics_unavailable`] — caller falls back to Prometheus), `Err`
+/// on any transport/parse failure.
 async fn probe_peer_console_metrics(base_url: &str) -> Result<Option<MetricsDto>, String> {
     let (status, body) = peer_http_get(base_url, "/console/api/metrics").await?;
-    if status.as_u16() == 404 {
+    if console_metrics_unavailable(status.as_u16()) {
         return Ok(None);
     }
     if !status.is_success() {
@@ -2238,6 +2411,14 @@ async fn probe_peer_console_metrics(base_url: &str) -> Result<Option<MetricsDto>
     serde_json::from_slice::<MetricsDto>(&body)
         .map(Some)
         .map_err(|e| format!("parse: {e}"))
+}
+
+/// Whether a peer's `/console/api/metrics` status means "no console API for
+/// this caller" rather than a failure: 404 (console feature off) or 403 (the
+/// local-operator boundary, #2299, refuses non-loopback callers). Both fall
+/// back to the always-on Prometheus `/metrics` scrape.
+fn console_metrics_unavailable(status: u16) -> bool {
+    matches!(status, 403 | 404)
 }
 
 /// Scrapes a console-less peer's always-on `GET {base_url}/metrics` Prometheus
@@ -4704,19 +4885,9 @@ async fn config_terminal_set(
     }
 }
 
-/// True when a raw authority (`host`, `host:port`, `[v6]`, or `[v6]:port`)
-/// names a loopback host. Shared by the `Host` and `Origin` checks so their
-/// parsing can never drift.
-fn authority_is_loopback(authority: &str) -> bool {
-    let host_name = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else if authority.matches(':').count() > 1 {
-        authority
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    matches!(host_name, "localhost" | "127.0.0.1" | "::1")
-}
+// `authority_is_loopback` is shared with the gateway's remote-auth layer so
+// the `Host`/`Origin` parsing can never drift.
+use nano_server_net::remote_auth::{authority_is_loopback, ip_is_loopback};
 
 /// Single source of truth for the console's "local machine only" gate. All of:
 ///   1. the request arrives from a loopback peer (the socket is local),
@@ -4732,7 +4903,89 @@ fn authority_is_loopback(authority: &str) -> bool {
 /// every endpoint that touches the operator's machine directly (filesystem
 /// browsing, the integrated terminal) so the policy can never drift.
 pub fn request_is_loopback(peer: &nano_server_net::PeerAddr, headers: &HeaderMap) -> bool {
-    if !peer.0.ip().is_loopback() {
+    request_is_loopback_with(peer, headers, trusted_proxies())
+}
+
+/// Env var: comma-separated IP addresses of reverse proxies whose forwarding
+/// headers the console trusts (issue #2299 review). Unset (the default) means
+/// **no** proxy is trusted, so a request carrying any forwarding header is
+/// never local. Unparseable entries are ignored (they trust nothing).
+pub const TRUSTED_PROXIES_ENV: &str = "NANOBPM_TRUSTED_PROXIES";
+
+/// Headers a reverse proxy uses to speak for the original client (the one
+/// shared definition, issue #2299).
+pub use nano_server_net::remote_auth::FORWARDING_HEADERS;
+
+/// Parses [`TRUSTED_PROXIES_ENV`] (canonicalized, so an IPv4-mapped entry
+/// matches the IPv4 peer).
+pub fn parse_trusted_proxies(raw: &str) -> Vec<std::net::IpAddr> {
+    raw.split(',')
+        .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
+        .map(|ip| ip.to_canonical())
+        .collect()
+}
+
+fn trusted_proxies() -> &'static [std::net::IpAddr] {
+    static TRUSTED: std::sync::OnceLock<Vec<std::net::IpAddr>> = std::sync::OnceLock::new();
+    TRUSTED.get_or_init(|| {
+        parse_trusted_proxies(&std::env::var(TRUSTED_PROXIES_ENV).unwrap_or_default())
+    })
+}
+
+/// The client a trusted proxy reports: the right-most `X-Forwarded-For` hop
+/// (the one the trusted proxy itself appended; anything left of it is
+/// client-supplied). `None` when absent or unparseable.
+fn forwarded_client(headers: &HeaderMap) -> Option<std::net::IpAddr> {
+    let last = headers.get_all("x-forwarded-for").iter().next_back()?;
+    let hop = last.to_str().ok()?.rsplit(',').next()?.trim();
+    hop.parse::<std::net::IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical())
+}
+
+/// [`request_is_loopback`] with the trusted-proxy list passed explicitly (the
+/// testable core). Forwarding headers are judged only when the socket peer is
+/// a trusted proxy; from any other peer they mark the request as proxied, so
+/// spoofing them can only ever make a request *less* privileged.
+pub fn request_is_loopback_with(
+    peer: &nano_server_net::PeerAddr,
+    headers: &HeaderMap,
+    trusted: &[std::net::IpAddr],
+) -> bool {
+    // `to_canonical` folds IPv4-mapped peers (`::ffff:127.0.0.1`, as seen on a
+    // dual-stack `::` listener) to IPv4 so they are judged like `127.0.0.1`.
+    let peer_ip = peer.0.ip().to_canonical();
+    if FORWARDING_HEADERS.iter().any(|h| headers.contains_key(*h)) {
+        if !trusted.contains(&peer_ip) {
+            return false;
+        }
+        // RFC 7239 `Forwarded` is not parsed: fail closed rather than guess.
+        if headers.contains_key("forwarded") {
+            return false;
+        }
+        if !forwarded_client(headers).is_some_and(ip_is_loopback) {
+            return false;
+        }
+        if let Some(real) = headers.get("x-real-ip")
+            && !real
+                .to_str()
+                .ok()
+                .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
+                .is_some_and(ip_is_loopback)
+        {
+            return false;
+        }
+        if let Some(fh) = headers.get("x-forwarded-host")
+            && !fh.to_str().is_ok_and(authority_is_loopback)
+        {
+            return false;
+        }
+    } else if !ip_is_loopback(peer_ip) {
+        return false;
+    }
+    // A request one of our own proxies forwarded (issue #2299) arrives from a
+    // loopback socket but speaks for a remote caller: never local.
+    if headers.contains_key(local_operator::PROXIED_HEADER) {
         return false;
     }
     let host = headers
@@ -4792,6 +5045,111 @@ mod loopback_gate_tests {
     }
 
     #[test]
+    fn ipv4_mapped_peers_are_judged_as_ipv4() {
+        // Dual-stack `::` listener: IPv4 localhost arrives IPv4-mapped.
+        assert!(req("::ffff:127.0.0.1", "127.0.0.1:8080", None));
+        assert!(!req("::ffff:203.0.113.7", "127.0.0.1:8080", None));
+    }
+
+    fn req_fwd(peer_ip: &str, fwd: &[(&'static str, &str)], trusted: &[&str]) -> bool {
+        let peer = nano_server_net::PeerAddr(SocketAddr::new(peer_ip.parse().unwrap(), 12345));
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "localhost:8080".parse().unwrap());
+        for (k, v) in fwd {
+            headers.append(axum::http::HeaderName::from_static(k), v.parse().unwrap());
+        }
+        let trusted = parse_trusted_proxies(&trusted.join(","));
+        request_is_loopback_with(&peer, &headers, &trusted)
+    }
+
+    /// Issue #2299 review: forwarding headers are never trusted by default.
+    /// Every forwarding header, even one claiming a loopback client, makes a
+    /// loopback-socket request non-local (a local reverse proxy fronting
+    /// remote traffic), and spoofing one from a remote peer never helps.
+    #[test]
+    fn spoofed_forwarding_headers_are_never_trusted_by_default() {
+        for h in FORWARDING_HEADERS {
+            let v = if h == "forwarded" {
+                "for=127.0.0.1"
+            } else {
+                "127.0.0.1"
+            };
+            assert!(
+                !req_fwd("127.0.0.1", &[(h, v)], &[]),
+                "{h} from loopback, untrusted"
+            );
+            assert!(
+                !req_fwd("203.0.113.7", &[(h, v)], &[]),
+                "{h} spoofed by remote peer"
+            );
+            // Listing a different proxy doesn't trust this peer.
+            assert!(
+                !req_fwd("127.0.0.1", &[(h, v)], &["10.0.0.9"]),
+                "{h} wrong proxy"
+            );
+        }
+    }
+
+    /// Only a configured trusted proxy's forwarding headers are read, and then
+    /// the right-most `X-Forwarded-For` hop (the one that proxy appended)
+    /// decides — a client-supplied loopback entry to its left cannot.
+    #[test]
+    fn trusted_proxy_forwarding_headers_judge_the_real_client() {
+        let t = &["10.0.0.9"];
+        assert!(req_fwd("10.0.0.9", &[("x-forwarded-for", "127.0.0.1")], t));
+        assert!(req_fwd("::ffff:10.0.0.9", &[("x-forwarded-for", "::1")], t));
+        assert!(!req_fwd(
+            "10.0.0.9",
+            &[("x-forwarded-for", "127.0.0.1, 203.0.113.7")],
+            t
+        ));
+        assert!(!req_fwd(
+            "10.0.0.9",
+            &[
+                ("x-forwarded-for", "127.0.0.1"),
+                ("x-forwarded-for", "203.0.113.7")
+            ],
+            t
+        ));
+        assert!(
+            !req_fwd("10.0.0.9", &[("x-forwarded-proto", "https")], t),
+            "no client"
+        );
+        assert!(!req_fwd("10.0.0.9", &[("x-forwarded-for", "garbage")], t));
+        assert!(!req_fwd(
+            "10.0.0.9",
+            &[
+                ("x-forwarded-for", "127.0.0.1"),
+                ("forwarded", "for=127.0.0.1")
+            ],
+            t
+        ));
+        assert!(!req_fwd(
+            "10.0.0.9",
+            &[
+                ("x-forwarded-for", "127.0.0.1"),
+                ("x-real-ip", "203.0.113.7")
+            ],
+            t
+        ));
+        assert!(!req_fwd(
+            "10.0.0.9",
+            &[
+                ("x-forwarded-for", "127.0.0.1"),
+                ("x-forwarded-host", "evil.example")
+            ],
+            t
+        ));
+        assert_eq!(
+            parse_trusted_proxies(" 10.0.0.9 ,nope,::ffff:10.0.0.8"),
+            vec![
+                "10.0.0.9".parse::<std::net::IpAddr>().unwrap(),
+                "10.0.0.8".parse().unwrap()
+            ]
+        );
+    }
+
+    #[test]
     fn rejects_non_loopback_peer() {
         assert!(!req("203.0.113.7", "localhost:8080", None));
     }
@@ -4836,6 +5194,11 @@ mod app_view_proxy_tests {
             "upgrade",
             "transfer-encoding",
         ] {
+            assert!(app_view_strip_request_header(h), "should strip {h}");
+        }
+        // Issue #2299 review: client-supplied forwarding headers never reach
+        // the app, so a caller cannot spoof its address to the upstream.
+        for h in super::FORWARDING_HEADERS {
             assert!(app_view_strip_request_header(h), "should strip {h}");
         }
         // accept-encoding is forwarded (relayed content-encoding stays coherent).
@@ -5357,6 +5720,184 @@ mod app_view_ws_tests {
         );
 
         super::projects::supervisor().test_force_stopped(name).await;
+    }
+
+    // ---- Issue #2299: the proxies must never reach this server itself ----
+
+    #[tokio::test]
+    async fn app_view_http_refuses_self_target() {
+        let _g = glock();
+        let name = "self_http";
+        let console = start_console().await;
+        super::local_operator::register_self_port(console);
+        super::projects::supervisor()
+            .test_force_running(name, console)
+            .await;
+        let resp = reqwest::get(format!(
+            "http://127.0.0.1:{console}/console/app-view/{name}/"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn app_view_ws_refuses_self_target() {
+        let _g = glock();
+        let name = "self_ws";
+        let console = start_console().await;
+        super::local_operator::register_self_port(console);
+        super::projects::supervisor()
+            .test_force_running(name, console)
+            .await;
+        match connect(console, name, "agentic", &[]).await {
+            Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                assert_eq!(resp.status(), 403);
+            }
+            other => panic!("expected a 403 handshake refusal, got {:?}", other.is_ok()),
+        }
+    }
+
+    #[tokio::test]
+    async fn gateway_proxy_refuses_self_target_and_marks_requests() {
+        let app = Router::new().route(
+            "/console/api/gateway-proxy/{*path}",
+            any(super::gateway_proxy),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        super::local_operator::register_self_port(port);
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        for target in [
+            format!("http://127.0.0.1:{port}"),
+            format!("http://localhost:{port}"),
+            format!("http://[::1]:{port}"),
+            format!("http://0.0.0.0:{port}"),
+        ] {
+            let resp = client
+                .get(format!(
+                    "http://127.0.0.1:{port}/console/api/gateway-proxy/v2/topology"
+                ))
+                .header("x-gateway-target", &target)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN, "{target}");
+        }
+
+        // A non-loopback, non-allowlisted target is refused.
+        let resp = client
+            .get(format!(
+                "http://127.0.0.1:{port}/console/api/gateway-proxy/v2/topology"
+            ))
+            .header("x-gateway-target", "http://203.0.113.9:8080")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FORBIDDEN);
+
+        // A loopback upstream receives the proxied marker, and redirects are
+        // returned rather than followed.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let upstream = Router::new().route(
+            "/{*p}",
+            any(move |headers: axum::http::HeaderMap| {
+                let tx = tx.clone();
+                async move {
+                    let _ = tx.send(headers.contains_key(super::local_operator::PROXIED_HEADER));
+                    (
+                        axum::http::StatusCode::FOUND,
+                        [(axum::http::header::LOCATION, "/elsewhere")],
+                    )
+                }
+            }),
+        );
+        let ul = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uport = ul.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(ul, upstream).await.unwrap();
+        });
+        let resp = client
+            .get(format!(
+                "http://127.0.0.1:{port}/console/api/gateway-proxy/v2/topology"
+            ))
+            .header("x-gateway-target", format!("http://127.0.0.1:{uport}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::FOUND);
+        assert_eq!(
+            resp.headers().get(reqwest::header::LOCATION).unwrap(),
+            "/console/api/gateway-proxy/elsewhere"
+        );
+        assert_eq!(rx.recv().await, Some(true));
+    }
+
+    #[test]
+    fn gateway_proxy_location_rewrite() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        let rw = |loc: &str, target: &str| {
+            let t = u(target);
+            let req = t
+                .join(&format!("{}/v2/topology", t.path().trim_end_matches('/')))
+                .unwrap();
+            super::gateway_proxy_rewrite_location(loc, &req, &t)
+        };
+        let t = "http://127.0.0.1:8080";
+        assert_eq!(
+            rw("/v2/x?a=1", t).unwrap(),
+            "/console/api/gateway-proxy/v2/x?a=1"
+        );
+        assert_eq!(
+            rw("other", t).unwrap(),
+            "/console/api/gateway-proxy/v2/other"
+        );
+        assert_eq!(
+            rw("http://127.0.0.1:8080/v2/y", t).unwrap(),
+            "/console/api/gateway-proxy/v2/y"
+        );
+        assert_eq!(
+            rw("https://idp.example/login", t).unwrap(),
+            "https://idp.example/login"
+        );
+        // A base-path target: in-base maps through, outside stays absolute.
+        let t = "http://127.0.0.1:8080/api";
+        assert_eq!(
+            rw("/api/v2/z", t).unwrap(),
+            "/console/api/gateway-proxy/v2/z"
+        );
+        assert_eq!(rw("/apix", t).unwrap(), "http://127.0.0.1:8080/apix");
+    }
+
+    #[test]
+    fn gateway_proxy_allowlist() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        assert!(super::gateway_proxy_target_allowed(
+            &u("http://localhost:8088"),
+            ""
+        ));
+        assert!(super::gateway_proxy_target_allowed(
+            &u("http://127.0.0.1:26500"),
+            ""
+        ));
+        assert!(!super::gateway_proxy_target_allowed(
+            &u("http://10.0.0.5:8080"),
+            ""
+        ));
+        assert!(!super::gateway_proxy_target_allowed(
+            &u("http://169.254.169.254"),
+            ""
+        ));
+        assert!(super::gateway_proxy_target_allowed(
+            &u("https://c8.example:443"),
+            "http://other, https://c8.example"
+        ));
     }
 }
 
@@ -6049,6 +6590,7 @@ pub async fn project_trigger_enqueue(
     idempotency_key: Option<String>,
     body: serde_json::Value,
 ) -> ApiResult {
+    triggers::check_enqueue_target(name, trigger_id).map_err(trigger_error)?;
     triggers::enqueue(name, trigger_id, idempotency_key.as_deref(), &body)
         .await
         .map(|o| serde_json::to_value(o).unwrap_or_default())
@@ -6225,6 +6767,9 @@ pub fn project_compile(name: &str, targets: Vec<String>) -> ApiResult {
 struct ExportQuery {
     #[serde(default)]
     dist: bool,
+    /// Include dotfiles (issue #2299: excluded by default).
+    #[serde(default)]
+    dotfiles: bool,
 }
 
 /// `GET /console/api/projects/{name}/derived-models` — derive the executable
@@ -6249,7 +6794,13 @@ async fn project_export(Path(name): Path<String>, Query(q): Query<ExportQuery>) 
     // ships source that types against the current schema + manifest `types`
     // registry (ADR 0029 §6). Best-effort — a failure never blocks the export.
     regenerate_domain_types(&name).await;
-    match projects::export_zip(&name, q.dist) {
+    match projects::export_zip(
+        &name,
+        projects::ExportOptions {
+            include_dist: q.dist,
+            include_dotfiles: q.dotfiles,
+        },
+    ) {
         Ok(zip) => (
             StatusCode::OK,
             [
@@ -6698,5 +7249,19 @@ mod standalone_worker_scaffold_tests {
             ts.contains(r#"from "@nanobpm/worker""#),
             "the scaffold must import the bare specifier the import map defines"
         );
+    }
+}
+
+#[cfg(test)]
+mod console_metrics_fallback_tests {
+    use super::console_metrics_unavailable;
+
+    #[test]
+    fn guarded_and_console_less_peers_fall_back_to_prometheus() {
+        assert!(console_metrics_unavailable(403));
+        assert!(console_metrics_unavailable(404));
+        for s in [200u16, 401, 500, 502, 503] {
+            assert!(!console_metrics_unavailable(s), "{s}");
+        }
     }
 }

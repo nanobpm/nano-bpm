@@ -2114,6 +2114,8 @@ fn incident_kind_tag(kind: &IncidentKind) -> &'static str {
         // An off-heap orphan's spilled variables were definitively lost (#1384) —
         // a storage-layer durability incident, not a BPMN element failure.
         IncidentKind::VariablesLost => "variablesLost",
+        // A wait-free cycle hit the per-command activation budget (#2301).
+        IncidentKind::StepBudgetExceeded => "stepBudgetExceeded",
     }
 }
 
