@@ -222,17 +222,31 @@ function stepWithValue(step, key) {
 
 /** A job-level key's value ('' when absent), folding block-scalar continuation lines. */
 function jobKeyValue(job, key) {
-  const m = new RegExp(`^ {4}${key}:([^\\n]*(?:\\n {5,}[^\\n]*)*)`, 'm').exec(job);
+  // Blank lines inside a block scalar are part of it, so they must not end the value.
+  const m = new RegExp(`^ {4}${key}:([^\\n]*(?:\\n(?:[ \\t]*(?=\\n|$)| {5,}[^\\n]*))*)`, 'm').exec(job);
   return m ? m[1].replace(/\s+/g, ' ').trim() : '';
 }
 
-/** The job names listed in a job's `needs:` (inline scalar, flow list or block list). */
+/**
+ * The job names listed in a job's `needs:` (inline scalar, flow list, possibly multiline,
+ * or block list; quoted or indentless). Returns null when the value cannot be parsed, so
+ * the caller fails closed instead of silently skipping a dependency.
+ */
 export function jobNeeds(job) {
-  const m = /^ {4}needs:[ \t]*([^\n]*)\n((?: {6,}- [^\n]*\n?)*)/m.exec(job);
+  const m = /^ {4}needs:([^\n]*(?:\n(?:[ \t]*(?=\n|$)| {5,}[^\n]*| {4}- [^\n]*| {4}\][^\n]*))*)/m.exec(job);
   if (!m) return [];
-  const inline = m[1].replace(/[[\]]/g, '').split(',').map((x) => x.trim()).filter(Boolean);
-  const block = [...m[2].matchAll(/- ([\w-]+)/g)].map((x) => x[1]);
-  return [...inline, ...block];
+  const raw = m[1].replace(/\s+/g, ' ').trim();
+  const flow = /^\[(.*)\]$/.exec(raw);
+  const items = flow ? flow[1].split(',') : raw.startsWith('-') ? raw.slice(1).split(/ - /) : [raw];
+  const names = [];
+  for (const it of items) {
+    const t = it.trim().replace(/^-\s*/, '');
+    if (!t && flow) continue;
+    const q = /^(?:"([\w-]+)"|'([\w-]+)'|([\w-]+))$/.exec(t);
+    if (!q) return null;
+    names.push(q[1] ?? q[2] ?? q[3]);
+  }
+  return names;
 }
 
 /**
@@ -246,12 +260,15 @@ export function jobGateViolations(jobs, name) {
   const byName = new Map(jobs.map((j) => [j.name, j.text]));
   const seen = new Set();
   const walk = (n) => {
-    if (seen.has(n) || !byName.has(n)) return;
+    if (seen.has(n)) return;
     seen.add(n);
+    if (!byName.has(n)) { why.push(`needs unknown job ${n}`); return; }
     if (/^ {4}continue-on-error:/m.test(byName.get(n)))
       why.push(n === name ? 'a publishing job must not set `continue-on-error:`'
         : `needed job ${n} must not set \`continue-on-error:\` (its failure must stop the publish)`);
-    for (const d of jobNeeds(byName.get(n))) walk(d);
+    const deps = jobNeeds(byName.get(n));
+    if (deps === null) { why.push(`job ${n} has a \`needs:\` value this guard cannot parse`); return; }
+    for (const d of deps) walk(d);
   };
   walk(name);
   const cond = jobKeyValue(byName.get(name) ?? '', 'if');
@@ -1043,6 +1060,18 @@ test('binaryViolations: a publish job running past a failed, skipped or tolerate
   const chain = wf('', '    needs: sign\n').replace('jobs:\n', 'jobs:\n  sign:\n    continue-on-error: true\n    steps:\n      - run: sign\n');
   assert.match(binaryViolations(chain).join('\n'), /needed job sign must not set/);
   assert.deepEqual(jobNeeds('    needs:\n      - a\n      - b\n'), ['a', 'b']);
+  // Every YAML spelling of the dependency list is followed (no formatting bypass).
+  for (const [needs, want] of [['    needs: ["a"]\n', ['a']], ["    needs: 'a'\n", ['a']], ['    needs:\n      - "a"\n', ['a']],
+    ['    needs: [\n      a,\n      "b"\n    ]\n', ['a', 'b']], ['    needs:\n    - a\n    - b\n', ['a', 'b']], ['    needs: [a, b,]\n', ['a', 'b']]])
+    assert.deepEqual(jobNeeds(needs), want, needs);
+  assert.equal(jobNeeds('    needs: ${{ x }}\n'), null);
+  for (const spelled of ['["build"]', "'build'", '\n      - "build"', '\n    - build', '[\n      "build"\n    ]'])
+    assert.match(binaryViolations(wf('', '    continue-on-error: true\n').replace('needs: [build]', `needs: ${spelled}`)).join('\n'),
+      /needed job build must not set/, spelled);
+  assert.match(binaryViolations(wf('').replace('needs: [build]', 'needs: [ghost]')).join('\n'), /needs unknown job ghost/);
+  // A blank line inside a block-scalar `if:` must not truncate the condition.
+  assert.match(binaryViolations(wf("    if: >-\n      github.ref_type == 'tag'\n\n      || always()\n")).join('\n'),
+    /a publishing job may only use/);
 });
 
 test('publish-release-assets: a malformed SHA256SUMS line fails before any release change (#2462)', () => {
