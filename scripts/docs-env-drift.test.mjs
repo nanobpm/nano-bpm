@@ -63,11 +63,17 @@ function walk(dir, out) {
  * name must end at an identifier boundary, so a truncated doc name
  * (`NANOBPM_API_TOKE`) does not match the literal `"NANOBPM_API_TOKEN"`; a
  * prefix (ending in `_`) may be followed by more characters. */
+/** Drop whole-line comments (`//`, `//!`, `///`, `#`, block-comment `*`
+ * lines) so a backticked doc-comment mention does not count as a read. */
+export function stripComments(src) {
+  return src.replace(/^\s*(?:\/\/|#(?!!)|\/?\*).*$/gm, '');
+}
+
 export function isReferenced(name, sources) {
   const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const end = name.endsWith('_') ? '' : '(?![A-Za-z0-9_])';
   const re = new RegExp(`["'\`]${esc}${end}|\\$\\{?${esc}${end}|^\\s*(export\\s+)?${esc}=`, 'm');
-  return sources.some((s) => re.test(s));
+  return sources.some((s) => re.test(stripComments(s)));
 }
 
 test('envNames extracts names and prefixes', () => {
@@ -84,6 +90,10 @@ test('isReferenced needs a real use, not a comment mention', () => {
   assert.ok(isReferenced('NANOBPM_LISTEN', ['export NANOBPM_LISTEN=0.0.0.0']));
   assert.ok(!isReferenced('NANOBPM_LISTEN', ['// see NANOBPM_LISTEN']));
   assert.ok(!isReferenced('NANOBPM_LISTEN', ['"NANOBPM_LISTEX"']));
+  assert.ok(!isReferenced('NANOBPM_LISTEN', ['//! `NANOBPM_LISTEN`']));
+  assert.ok(!isReferenced('NANOBPM_LISTEN', ['/// "NANOBPM_LISTEN" binds']));
+  assert.ok(!isReferenced('NANOBPM_LISTEN', ['# export NANOBPM_LISTEN=x']));
+  assert.ok(!isReferenced('NANOBPM_LISTEN', [' * `NANOBPM_LISTEN`']));
 });
 
 test('isReferenced rejects truncated names but accepts explicit prefixes', () => {

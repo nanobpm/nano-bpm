@@ -136,7 +136,9 @@ loopback. For `tailscale serve`, nginx or a similar same-host proxy:
 3. Set `NANOBPM_CONSOLE_REMOTE=on` if users reach the console through the
    proxy from other machines.
 4. If clients use a host name that is not a loopback name, list it in
-   `NANOBPM_ALLOWED_HOSTS`.
+   `NANOBPM_ALLOWED_HOSTS`. The console checks `Host`, `X-Forwarded-Host`
+   and `Origin` on its own, so such a host name also needs
+   `NANOBPM_CONSOLE_REMOTE=on`, even for a browser on the same machine.
 
 The complete walk-through is in
 [`docs/getting-started.md`](getting-started.md#2-start-nano).

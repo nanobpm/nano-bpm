@@ -276,7 +276,10 @@ engine, not settings, so every replica of a partition applies the same ones:
 deployed process definition, decision requirements definition, form or
 generic resource. A process definition that still has running instances is
 rejected. With `{"deleteHistory": true}` the response carries a
-`batchOperation` that removes the resource's ended instances from history.
+`batchOperation` that removes the process definition's ended instances from
+history. `deleteHistory` applies to process definitions only: it is rejected
+with `400` for a decision requirements definition and ignored for forms and
+generic resources.
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v2/resources/2251799813685249/deletion \
