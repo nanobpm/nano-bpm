@@ -1190,6 +1190,21 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
     Ok(())
 }
 
+/// What [`rebuild_schema_preserving_retractions`] carries across the rebuild
+/// besides the archive-retraction outbox (always kept).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RebuildKeep {
+    /// Replay-from-journal `reset`: the journal re-derives everything.
+    RetractionsOnly,
+    /// Incompatible-schema fallback: keeps the immutable correlation
+    /// definition snapshots (#2045) but NOT final-state deletion tombstones,
+    /// because catch-up replays the journal from cursor 0 (#2278 review).
+    CorrelationSnapshots,
+    /// Below-floor reseed from an engine snapshot (#732): keeps snapshots and
+    /// deletion tombstones, since no journal replay re-derives them.
+    ReseedState,
+}
+
 /// Destructively rebuilds the schema on `conn` while carrying the
 /// archive-retraction outbox across the rebuild, so a queued retraction is
 /// never lost to a reset or an incompatible-schema rebuild (#1948).
@@ -1200,7 +1215,7 @@ fn drain_archive_retractions(conn: &Connection, archive: Option<&Path>) -> rusql
 /// deletion record and let archive replay restore deleted history.
 fn rebuild_schema_preserving_retractions(
     conn: &Connection,
-    keep_correlation_snapshots: bool,
+    keep: RebuildKeep,
 ) -> rusqlite::Result<()> {
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let body = (|| -> rusqlite::Result<()> {
@@ -1217,7 +1232,7 @@ fn rebuild_schema_preserving_retractions(
         // them: when the journal is replayed (store ahead of a truncated log),
         // the replay is the source of truth and may reissue the same keys for a
         // different consumption, which a stale first-write-wins row would shadow.
-        let snapshots = if keep_correlation_snapshots {
+        let snapshots = if keep != RebuildKeep::RetractionsOnly {
             correlation_definition_snapshots(conn).unwrap_or_default()
         } else {
             Vec::new()
@@ -1229,8 +1244,10 @@ fn rebuild_schema_preserving_retractions(
         // journal order, so carrying the final-state set across it would hide
         // deployments that preceded their deletion (needed by the replayed
         // history) and, for a truncated journal whose deletion did not
-        // survive, a definition the rebuilt engine still considers live.
-        let tombstones = if keep_correlation_snapshots {
+        // survive, a definition the rebuilt engine still considers live. The
+        // incompatible-schema fallback is such a replay (catch-up restarts
+        // from cursor 0), so only the reseed keeps them.
+        let tombstones = if keep == RebuildKeep::ReseedState {
             deletion_tombstones(conn).unwrap_or_default()
         } else {
             Vec::new()
@@ -3066,7 +3083,7 @@ impl ReadStore {
                  version; rebuilding from scratch (live instances are recovered by the \
                  engine-snapshot reprojection, issue #732/#831)"
             );
-            rebuild_schema_preserving_retractions(conn, true)?;
+            rebuild_schema_preserving_retractions(conn, RebuildKeep::CorrelationSnapshots)?;
             return Ok(());
         }
         // Stamp version monotonically (never downgrade a database written by a
@@ -3271,7 +3288,7 @@ impl ReadStore {
         // replay that typically follows still honours the deletion.
         // #2045: a replay-from-journal rebuild re-derives every correlation
         // snapshot, so stale ones must not survive to shadow the replayed rows.
-        rebuild_schema_preserving_retractions(&conn, false)
+        rebuild_schema_preserving_retractions(&conn, RebuildKeep::RetractionsOnly)
     }
 
     /// Like [`ReadStore::reset`], but keeps the consumption-time correlation
@@ -3289,7 +3306,7 @@ impl ReadStore {
         if let Some(archive) = &self.archive_path {
             copy_correlations_to_archive(&conn, archive, false)?;
         }
-        rebuild_schema_preserving_retractions(&conn, true)
+        rebuild_schema_preserving_retractions(&conn, RebuildKeep::ReseedState)
     }
 
     /// Projects a batch of consecutive journal `events` into the store in one
@@ -10247,7 +10264,7 @@ mod writability_tests {
 
     static COUNTER: AtomicU32 = AtomicU32::new(0);
 
-    fn scratch_db() -> std::path::PathBuf {
+    pub(super) fn scratch_db() -> std::path::PathBuf {
         let n = COUNTER.fetch_add(1, Ordering::Relaxed);
         std::env::temp_dir().join(format!(
             "nanobpm-readstore-{}-{}.sqlite",
@@ -11160,6 +11177,43 @@ mod definition_xml_tests {
         assert!(store.process_definition_by_key(42).is_some());
         // Full lifecycle replay: deploy projects, the deletion removes it.
         store.reset().unwrap();
+        store.export(&[&process]).unwrap();
+        assert!(store.process_definition_by_key(42).is_some());
+        store.export(&[&deletion]).unwrap();
+        assert!(store.process_definition_by_key(42).is_none());
+    }
+
+    /// #2278 review: the incompatible-schema fallback is followed by a full
+    /// journal replay from cursor 0, so it must not carry final-state
+    /// tombstones: the replayed deploy projects (a migration target can be
+    /// resolved) and the replayed deletion then removes it.
+    #[test]
+    fn incompatible_schema_fallback_does_not_carry_tombstones() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let path = super::writability_tests::scratch_db();
+        let process = deployed_event(42, "<x/>");
+        let deletion = Event::ResourceDeleted {
+            resource_key: 42,
+            kind: K::Process,
+        };
+        {
+            // A legacy store that already projected deploy -> deletion: its
+            // tombstone is present, and its `jobs` table cannot be migrated
+            // additively (the incompatible-schema fallback fires).
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
+                 INSERT INTO meta (k, v) VALUES ('schema_fingerprint', 1);
+                 INSERT INTO meta (k, v) VALUES ('exported_position', 2);
+                 CREATE TABLE jobs (key INTEGER PRIMARY KEY, job_type TEXT NOT NULL);
+                 INSERT INTO jobs (key, job_type) VALUES (1, 'stale');
+                 CREATE TABLE deleted_resources (resource_key INTEGER PRIMARY KEY);
+                 INSERT INTO deleted_resources (resource_key) VALUES (42);",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        assert_eq!(store.exported_position(), 0, "fallback rebuilt the store");
         store.export(&[&process]).unwrap();
         assert!(store.process_definition_by_key(42).is_some());
         store.export(&[&deletion]).unwrap();
