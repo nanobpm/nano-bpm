@@ -6980,6 +6980,7 @@ mod tests {
             .apply_synced(Command::DeleteResource {
                 resource_key: v2,
                 distributed: None,
+                attempt: 0,
             })
             .unwrap();
         let refs: Vec<&Event> = deleted.iter().collect();

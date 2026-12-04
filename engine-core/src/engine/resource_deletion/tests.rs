@@ -210,8 +210,21 @@ fn attempts_increase_and_an_aborted_attempt_refuses_the_decision() {
         }
     }
     assert_eq!(next_attempt(Some(u64::MAX), 0), u64::MAX);
-    assert!(decide_admitted(true, 0));
-    assert!(decide_admitted(true, 3));
-    assert!(decide_admitted(false, 0));
-    assert!(!decide_admitted(false, 3));
+    // Legacy, attempt-less deciding entries.
+    assert!(decide_admitted(Some(0), 0, 0));
+    assert!(decide_admitted(Some(4), 3, 0));
+    assert!(decide_admitted(None, 0, 0));
+    assert!(!decide_admitted(None, 3, 0));
+    // Attempt-bound: only while its own attempt's fence is held.
+    assert!(decide_admitted(Some(2), 1, 2));
+    assert!(
+        !decide_admitted(Some(2), 1, 1),
+        "aborted attempt under a newer one"
+    );
+    assert!(!decide_admitted(None, 1, 1), "aborted attempt");
+    assert!(
+        !decide_admitted(Some(0), 0, 1),
+        "legacy fence is not this attempt's"
+    );
+    assert!(!decide_admitted(None, 0, 1));
 }

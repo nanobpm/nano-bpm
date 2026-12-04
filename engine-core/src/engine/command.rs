@@ -3806,6 +3806,7 @@ impl Engine {
             Command::DeleteResource {
                 resource_key,
                 distributed: Some(kind),
+                ..
             } => {
                 // A per-partition copy (#1954): the deletion was decided on the
                 // deployment partition; apply it here at this log position
@@ -3905,13 +3906,15 @@ impl Engine {
             Command::DeleteResource {
                 resource_key,
                 distributed: None,
+                attempt,
             } => {
                 // An attempt aborted on this (the deployment) partition
                 // refuses its deciding entry (#2447): the other partitions'
                 // fences are being released, so it must never delete.
                 if !resource_deletion::decide_admitted(
-                    self.state.deletion_fenced_resources.contains(&resource_key),
+                    self.state.deletion_fence_held_attempt(resource_key),
                     self.state.deletion_fence_released_attempt(resource_key),
+                    attempt,
                 ) && !self.state.deleted_resources.contains_key(&resource_key)
                 {
                     return Err(EngineError::ResourceDeletionInProgress { resource_key });

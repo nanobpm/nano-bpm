@@ -1201,6 +1201,7 @@ mod codec_tests {
             required_features_for(&req(vec![entry(Command::DeleteResource {
                 resource_key: 1,
                 distributed: None,
+                attempt: 0,
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION]
         );

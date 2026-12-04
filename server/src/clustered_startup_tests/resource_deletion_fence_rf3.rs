@@ -105,6 +105,7 @@ fn decide(definition: Key) -> Command {
     Command::DeleteResource {
         resource_key: definition,
         distributed: None,
+        attempt: 0,
     }
 }
 

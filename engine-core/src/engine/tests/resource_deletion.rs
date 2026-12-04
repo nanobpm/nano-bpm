@@ -29,9 +29,14 @@ fn deploy(engine: &mut Engine, def: ProcessDefinition) -> Key {
 }
 
 fn delete(engine: &mut Engine, key: Key) -> Result<Vec<Event>, EngineError> {
+    delete_attempt(engine, key, 0)
+}
+
+fn delete_attempt(engine: &mut Engine, key: Key, attempt: u64) -> Result<Vec<Event>, EngineError> {
     engine.apply_command(Command::DeleteResource {
         resource_key: key,
         distributed: None,
+        attempt,
     })
 }
 
@@ -289,6 +294,7 @@ fn distributed_copy_applies_in_log_order_and_is_idempotent() {
     let copy = || Command::DeleteResource {
         resource_key: v1,
         distributed: Some(DeletedResourceKind::Process),
+        attempt: 0,
     };
     assert_eq!(
         engine.apply_command(copy()).unwrap(),
@@ -307,6 +313,7 @@ fn distributed_copy_applies_in_log_order_and_is_idempotent() {
     let copy_form = Command::DeleteResource {
         resource_key: 777,
         distributed: Some(DeletedResourceKind::Form),
+        attempt: 0,
     };
     assert_eq!(engine.apply_command(copy_form).unwrap().len(), 1);
     assert!(engine.state().deleted_resources.contains_key(&777));
@@ -988,7 +995,7 @@ fn aborted_attempt_refuses_its_deciding_entry_and_a_new_attempt_proceeds() {
     assert!(engine.state().deletion_fenced_resources.is_empty());
     // ... and the deciding entry ordered after it never deletes.
     assert_eq!(
-        delete(&mut engine, v1).unwrap_err(),
+        delete_attempt(&mut engine, v1, first).unwrap_err(),
         EngineError::ResourceDeletionInProgress { resource_key: v1 }
     );
     assert!(!engine.state().deleted_resources.contains_key(&v1));
@@ -1007,7 +1014,7 @@ fn aborted_attempt_refuses_its_deciding_entry_and_a_new_attempt_proceeds() {
         .unwrap();
     let second = fenced_attempt(&engine.apply_command(begin.clone()).unwrap()).unwrap();
     assert!(second > first);
-    delete(&mut engine, v1).unwrap();
+    delete_attempt(&mut engine, v1, second).unwrap();
     assert!(engine.state().deleted_resources.contains_key(&v1));
     // Once deleted, a late begin is a no-op.
     assert!(engine.apply_command(begin).unwrap().is_empty());
@@ -1125,6 +1132,7 @@ fn deletion_copy_clears_the_fence_and_a_late_fence_is_a_no_op() {
         .apply_command(Command::DeleteResource {
             resource_key: v1,
             distributed: Some(DeletedResourceKind::Process),
+            attempt: 0,
         })
         .unwrap();
     assert!(engine.state().deletion_fenced_resources.is_empty());
@@ -1340,4 +1348,29 @@ fn unscoped_evaluation_never_starts_a_fenced_definition_on_reevaluation() {
         refused > 0 && refused < 64,
         "condition must vary: {refused}"
     );
+}
+
+/// #2447: the deciding `DeleteResource` is bound to its attempt. After
+/// attempt 1 is aborted and attempt 2 begins (fencing only partition 0 so
+/// far), a delayed deciding entry of attempt 1 must not delete: attempt 2
+/// has not yet fenced the other partitions, so instances may still be
+/// created there. Attempt 2's own deciding entry then deletes.
+#[test]
+fn delayed_deciding_entry_of_an_aborted_attempt_is_refused_under_a_newer_attempt() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let begin = Command::BeginResourceDeletion { resource_key: v1 };
+    let first = fenced_attempt(&engine.apply_command(begin.clone()).unwrap()).unwrap();
+    fence_attempt(&mut engine, v1, true, first).unwrap();
+    let second = fenced_attempt(&engine.apply_command(begin).unwrap()).unwrap();
+    assert!(second > first);
+
+    assert_eq!(
+        delete_attempt(&mut engine, v1, first).unwrap_err(),
+        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+    );
+    assert!(!engine.state().deleted_resources.contains_key(&v1));
+
+    delete_attempt(&mut engine, v1, second).unwrap();
+    assert!(engine.state().deleted_resources.contains_key(&v1));
 }

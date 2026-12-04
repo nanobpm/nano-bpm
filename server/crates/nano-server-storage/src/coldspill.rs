@@ -438,6 +438,7 @@ impl ColdIndex {
             Command::DeleteResource {
                 resource_key,
                 distributed: None,
+                ..
             } => {
                 targets.extend(
                     self.by_definition
@@ -1191,6 +1192,7 @@ mod tests {
         let delete = |resource_key| Command::DeleteResource {
             resource_key,
             distributed: None,
+            attempt: 0,
         };
         // One witness suffices to reject: never page the whole set in.
         assert_eq!(idx.command_targets(&delete(50)), vec![800]);

@@ -158,8 +158,15 @@ fn resource_deletion_fence_attempts_exact() {
     assert!(next > released);
     assert!(!has_held || next > held_attempt);
     assert!(fence_step(false, held, released, next, 0) == FenceStep::Fence);
-    let held_now: bool = kani::any();
-    assert!(decide_admitted(held_now, released) == (held_now || released == 0));
+    let decide_attempt: u64 = kani::any();
+    let admitted = decide_admitted(held, released, decide_attempt);
+    if decide_attempt != 0 {
+        // An attempt-bound deciding entry needs its own fence held.
+        assert!(admitted == (held == Some(decide_attempt)));
+    } else {
+        assert!(admitted == (held.is_some() || released == 0));
+    }
+    kani::cover!(decide_attempt != 0 && !admitted && held.is_some());
     kani::cover!(has_held && attempt != 0 && !lifts);
     kani::cover!(has_held && lifts);
 }

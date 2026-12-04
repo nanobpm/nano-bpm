@@ -11701,6 +11701,7 @@ mod definition_xml_tests {
             .apply_command(Command::DeleteResource {
                 resource_key: def_key,
                 distributed: None,
+                attempt: 0,
             })
             .unwrap();
         assert!(engine.state().processes.is_empty());
@@ -11755,6 +11756,7 @@ mod definition_xml_tests {
                 .apply_command(Command::DeleteResource {
                     resource_key: k,
                     distributed: None,
+                    attempt: 0,
                 })
                 .unwrap();
             store.export(&evs.iter().collect::<Vec<_>>()).unwrap();

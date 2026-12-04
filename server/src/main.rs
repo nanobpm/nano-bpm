@@ -22015,9 +22015,14 @@ impl ServerImpl {
                 }
                 None => Vec::new(),
             };
+            // Bound to its attempt (#2447): admitted only while this
+            // attempt's own fence is held on partition 0, so a delayed
+            // deciding entry of an aborted attempt never deletes under a
+            // newer attempt that has not yet fenced the other partitions.
             let command = Command::DeleteResource {
                 resource_key,
                 distributed: None,
+                attempt: attempt.unwrap_or(0),
             };
             let events = match owner
                 .apply_on_deploy_partition(command, operation_reference)
@@ -22631,6 +22636,7 @@ impl ServerImpl {
             Command::DeleteResource {
                 resource_key,
                 distributed: Some(kind),
+                attempt: 0,
             },
             operation_reference,
         )
@@ -40358,6 +40364,7 @@ mod clustered_startup_tests {
                     .apply_command(Command::DeleteResource {
                         resource_key: v2_key,
                         distributed: None,
+                        attempt: 0,
                     })
                     .expect("delete v2")
                     .1
@@ -40397,6 +40404,7 @@ mod clustered_startup_tests {
             .apply_command(Command::DeleteResource {
                 resource_key: v2_key,
                 distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+                attempt: 0,
             })
             .expect("deletion copy applies")
             .1

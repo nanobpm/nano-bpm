@@ -144,14 +144,20 @@ pub fn next_attempt(held: Option<u64>, released: u64) -> u64 {
     top.saturating_add(1)
 }
 
-/// Whether the deciding `DeleteResource` is admitted on the deployment
-/// partition (#2447). A deletion whose attempt was aborted there (its fence
-/// released, none held) is refused, so a deciding entry that commits after
-/// the abort never deletes the resource while the other partitions' fences
-/// are being released. With no attempt ever recorded (`released == 0`, a
-/// legacy or attempt-less caller) it is admitted as before.
-pub fn decide_admitted(held: bool, released: u64) -> bool {
-    held || released == 0
+/// Whether the deciding `DeleteResource` of `attempt` is admitted on the
+/// deployment partition (#2447). An attempt-bound deciding entry is admitted
+/// only while its OWN attempt's fence is held there: one whose attempt was
+/// aborted is refused even after a newer attempt has begun (that attempt has
+/// not necessarily fenced the other partitions yet), so a delayed deciding
+/// entry never deletes the resource while instances may still be created
+/// elsewhere. A legacy, attempt-less entry (`attempt == 0`) is admitted
+/// while any fence is held, or when no attempt was ever released here.
+pub fn decide_admitted(held: Option<u64>, released: u64, attempt: u64) -> bool {
+    if attempt == 0 {
+        held.is_some() || released == 0
+    } else {
+        held == Some(attempt)
+    }
 }
 
 /// Whether a new instance of a definition is refused because a deletion fence

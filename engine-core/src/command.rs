@@ -149,6 +149,15 @@ pub enum Command {
         resource_key: Key,
         #[cfg_attr(feature = "serde", serde(default))]
         distributed: Option<crate::engine::resource_deletion::DeletedResourceKind>,
+        /// The deletion attempt this deciding command belongs to (#2447), as
+        /// opened by [`Command::BeginResourceDeletion`]. The deciding command
+        /// is admitted only while that attempt's own fence is held on the
+        /// deployment partition, so a delayed deciding entry of an aborted
+        /// attempt is refused even after a newer attempt has begun. `0`
+        /// (absent on the wire) is the legacy, attempt-less form; copies
+        /// (`distributed: Some(_)`) carry `0`.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        attempt: u64,
     },
     /// The cross-partition start fence of a resource deletion (#2279),
     /// proposed through the own Raft log of every partition other than the
@@ -1495,6 +1504,7 @@ impl Command {
             Command::DeleteResource {
                 resource_key,
                 distributed,
+                attempt,
             } => {
                 h.key(*resource_key);
                 if let Some(kind) = distributed {
@@ -1504,6 +1514,10 @@ impl Command {
                         crate::engine::resource_deletion::DeletedResourceKind::Form => "form",
                         crate::engine::resource_deletion::DeletedResourceKind::Resource => "resource",
                     });
+                }
+                // Legacy (attempt 0) commands keep their pre-#2447 identity.
+                if *attempt != 0 {
+                    h.key(*attempt);
                 }
             }
             Command::FenceResourceDeletion {

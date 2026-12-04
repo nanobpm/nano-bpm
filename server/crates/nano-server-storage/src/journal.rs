@@ -3271,6 +3271,7 @@ impl Journal {
         if let Command::DeleteResource {
             resource_key,
             distributed: None,
+            ..
         } = command
             && targets.is_empty()
             && let Some(process) = self.engine.state().process_by_key(*resource_key)
@@ -3349,6 +3350,7 @@ impl Journal {
         if let Command::DeleteResource {
             resource_key,
             distributed: None,
+            ..
         } = command
         {
             let process_id = self
@@ -7120,6 +7122,7 @@ mod tests {
         let copy = Command::DeleteResource {
             resource_key,
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+            attempt: 0,
         };
         let (events, original) = journal.apply_command_at(copy.clone(), 1).unwrap();
         assert!(!events.is_empty(), "the first copy really deletes");
@@ -8828,6 +8831,7 @@ mod tests {
         let delete = || Command::DeleteResource {
             resource_key: definition,
             distributed: None,
+            attempt: 0,
         };
         let hot_err = hot.apply_synced(delete()).unwrap_err();
         let cold_err = cold.apply_synced(delete()).unwrap_err();
@@ -8853,6 +8857,7 @@ mod tests {
             &Command::DeleteResource {
                 resource_key: definition,
                 distributed: None,
+                attempt: 0,
             },
             &snapshot
         ));
@@ -8881,6 +8886,7 @@ mod tests {
             .apply_synced(Command::DeleteResource {
                 resource_key: definition,
                 distributed: None,
+                attempt: 0,
             })
             .unwrap_err();
         assert!(
@@ -8918,6 +8924,7 @@ mod tests {
         let delete = || Command::DeleteResource {
             resource_key: definition,
             distributed: None,
+            attempt: 0,
         };
         let err = journal.apply_synced(delete()).unwrap_err();
         assert!(
@@ -8959,6 +8966,7 @@ mod tests {
         let result = journal.apply_synced(Command::DeleteResource {
             resource_key: definition,
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+            attempt: 0,
         });
         assert!(
             !matches!(result, Err(EngineError::InstanceUnavailable { .. })),
