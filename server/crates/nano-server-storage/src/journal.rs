@@ -817,32 +817,6 @@ pub const STRANDED_COLD_PAGE_BUDGET: usize = 64;
 
 const SPILL_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
 
-/// The background journal writer: blocks for the next request, drains every
-/// other request already queued, then **group-commits** the whole batch in a
-/// single `write` + `fsync` before signalling each command's commit. Batching
-/// amortizes one fsync across all concurrently in-flight writes.
-///
-/// `linger` is an optional group-commit delay (à la Postgres `commit_delay` /
-/// MySQL binlog group commit). When non-zero, after draining the instantly
-/// available writes the writer waits up to `linger` for *more* writes to arrive
-/// before committing. This breaks the closed-loop pathology where each client
-/// blocks on its own `fsync` ack, so only one write is ever queued at a time and
-/// the batch never grows past 1 — leaving throughput pinned at one commit per
-/// fsync latency. A small linger lets many in-flight clients coalesce into one
-/// fsync, trading a bounded latency increase for a large throughput gain on
-/// fsync-latency-bound workloads. Zero (the default) preserves the original
-/// drain-only behaviour exactly.
-///
-/// A write or fsync failure is unrecoverable — the in-memory engine has already
-/// advanced past the durable log — so the process is aborted rather than risk
-/// acknowledging or serving non-durable state (mirrors the previous
-/// panic-on-I/O-error contract).
-/// Forwards a shared-writer-backed command's events to the read-model exporter
-/// (if wired) in fsync/log order. A no-op when `events_arc` is `None` (the
-/// non-shared paths forward from `persist()` instead). An `events_arc` present
-/// with no wired exporter cell is an ordering bug: the exporter must be wired
-/// before any shared write is served; we debug-assert and skip (boot catch-up
-/// covers everything written before the wire, so this can only be a real bug).
 /// Forwards a shared-writer-backed command's events to the read-model exporter
 /// shard for `partition` (if wired) in fsync/log order. A no-op when `events_arc`
 /// is `None` (the non-shared paths forward from `persist()` instead). An
@@ -850,27 +824,6 @@ const SPILL_TICK_BUDGET: std::time::Duration = std::time::Duration::from_millis(
 /// ordering bug: every owned partition's exporter must be wired before any shared
 /// write is served; we debug-assert and skip (boot catch-up covers everything
 /// written before the wire, so this can only be a real bug).
-/// Forwards a projection fence (#2395) to `partition`'s exporter, behind every
-/// event batch the writer already forwarded for it. With no exporter wired for
-/// the partition the fence is dropped, which the waiter observes as a closed
-/// channel (fail closed, never a false "projected").
-fn forward_shared_fence(
-    exporter: &Option<ExporterCell>,
-    partition: u64,
-    fence: Option<oneshot::Sender<()>>,
-) {
-    let (Some(fence), Some(cell)) = (fence, exporter) else {
-        return;
-    };
-    if let Some((tx, _)) = cell
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get(&partition)
-    {
-        let _ = tx.send(ExportBatch::fence(fence));
-    }
-}
-
 fn forward_shared_export(
     exporter: &Option<ExporterCell>,
     partition: u64,
@@ -900,6 +853,47 @@ fn forward_shared_export(
     }
 }
 
+/// Forwards a projection fence (#2395) to `partition`'s exporter, behind every
+/// event batch the writer already forwarded for it. With no exporter wired for
+/// the partition the fence is dropped, which the waiter observes as a closed
+/// channel (fail closed, never a false "projected").
+fn forward_shared_fence(
+    exporter: &Option<ExporterCell>,
+    partition: u64,
+    fence: Option<oneshot::Sender<()>>,
+) {
+    let (Some(fence), Some(cell)) = (fence, exporter) else {
+        return;
+    };
+    if let Some((tx, _)) = cell
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&partition)
+    {
+        let _ = tx.send(ExportBatch::fence(fence));
+    }
+}
+
+/// The background journal writer: blocks for the next request, drains every
+/// other request already queued, then **group-commits** the whole batch in a
+/// single `write` + `fsync` before signalling each command's commit. Batching
+/// amortizes one fsync across all concurrently in-flight writes.
+///
+/// `linger` is an optional group-commit delay (à la Postgres `commit_delay` /
+/// MySQL binlog group commit). When non-zero, after draining the instantly
+/// available writes the writer waits up to `linger` for *more* writes to arrive
+/// before committing. This breaks the closed-loop pathology where each client
+/// blocks on its own `fsync` ack, so only one write is ever queued at a time and
+/// the batch never grows past 1 — leaving throughput pinned at one commit per
+/// fsync latency. A small linger lets many in-flight clients coalesce into one
+/// fsync, trading a bounded latency increase for a large throughput gain on
+/// fsync-latency-bound workloads. Zero (the default) preserves the original
+/// drain-only behaviour exactly.
+///
+/// A write or fsync failure is unrecoverable — the in-memory engine has already
+/// advanced past the durable log — so the process is aborted rather than risk
+/// acknowledging or serving non-durable state (mirrors the previous
+/// panic-on-I/O-error contract).
 fn writer_loop(
     mut seg: ActiveSegment,
     rx: Receiver<WriterMsg>,
