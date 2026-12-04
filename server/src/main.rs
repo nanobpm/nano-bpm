@@ -21607,6 +21607,30 @@ impl ServerImpl {
             Ok(kind) => kind,
             Err(e) => return Ok(fail(e)),
         };
+        // #2306 review: `EvaluateDecision` is not fenced by the resource
+        // deletion, so an evaluation can commit between the barrier above and
+        // the deletion. Once the deletion has committed no further evaluation
+        // of the DRD resolves, so a second barrier here is the exact cutoff.
+        // A timeout is retry-safe: the durable cleanup intent makes a retried
+        // `DELETE` re-drive the batch (`recover_history_cleanup_retry`).
+        if delete_history
+            && matches!(
+                kind,
+                nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements
+            )
+            && self
+                .await_read_model_projection(DELETE_HISTORY_PROJECTION_TIMEOUT)
+                .await
+                .is_err()
+        {
+            return Ok(fail((
+                503,
+                "the resource is deleted and its history cleanup intent recorded, but the \
+                 read model has not projected every decision evaluation yet; retry the \
+                 deletion to schedule the history batch"
+                    .to_string(),
+            )));
+        }
         // The kind comes from the deciding command on partition 0, so the
         // history batch is chosen by the authoritative classification, never
         // by a (possibly lagging) gateway view.
