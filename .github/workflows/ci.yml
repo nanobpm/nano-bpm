@@ -580,7 +580,10 @@ jobs:
         # Binary releases carry SHA256SUMS + build-provenance attestations, are
         # never overwritten (--clobber), use OIDC for S3 and a GitHub App token
         # (not a PAT) for the plugin repo; npm provenance is never disabled.
-        run: node --test scripts/release-supply-chain.test.mjs
+        # Workflows are decoded with the pinned `yaml` parser (scripts/package.json, #2462).
+        run: |
+          npm ci --prefix scripts --no-audit --no-fund
+          node --test scripts/release-supply-chain.test.mjs
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
           toolchain: 1.99.0

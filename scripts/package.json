@@ -1,0 +1,9 @@
+{
+  "name": "nanobpmn-scripts",
+  "private": true,
+  "description": "Dev dependencies of the repo guard scripts (scripts/*.test.mjs).",
+  "type": "module",
+  "dependencies": {
+    "yaml": "2.9.1"
+  }
+}
