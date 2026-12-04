@@ -108,6 +108,20 @@ pub fn fence_step(
     }
 }
 
+/// Whether a `FenceResourceDeletion` of `attempt` (or a fresh begin) would
+/// consult the live-instance count at all (#2447 review): only when
+/// [`fence_step`] could select [`FenceStep::RejectLiveInstances`]. A
+/// tombstoned or stale attempt is a no-op whatever is live, so a storage
+/// layer must not page in (and fail closed on) a cold witness for it.
+pub fn fence_consults_live(
+    tombstoned: bool,
+    held: Option<u64>,
+    released: u64,
+    attempt: u64,
+) -> bool {
+    fence_step(tombstoned, held, released, attempt, 1) == FenceStep::RejectLiveInstances
+}
+
 /// Whether a release of `attempt` emits `ResourceDeletionFenceChanged`
 /// `fenced: false` (#2279, #2447). A legacy release (`attempt == 0`) emits
 /// only while a fence is held. An attempt-scoped release emits whenever it

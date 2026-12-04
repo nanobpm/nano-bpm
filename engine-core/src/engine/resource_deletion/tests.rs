@@ -295,3 +295,27 @@ fn release_outbox_kernels_over_every_input() {
         "only the deployment partition queues"
     );
 }
+
+/// #2447 review: the live-count consult predicate agrees with the kernel —
+/// it is true exactly when some live count can make `fence_step` reject.
+#[test]
+fn fence_consults_live_matches_fence_step_exhaustively() {
+    for tombstoned in [false, true] {
+        for held in [None, Some(0), Some(1), Some(2), Some(3)] {
+            for released in 0..4u64 {
+                for attempt in 0..4u64 {
+                    let rejects = fence_step(tombstoned, held, released, attempt, 1)
+                        == FenceStep::RejectLiveInstances;
+                    let idle = fence_step(tombstoned, held, released, attempt, 0);
+                    assert_eq!(
+                        fence_consults_live(tombstoned, held, released, attempt),
+                        rejects
+                    );
+                    if !rejects {
+                        assert_eq!(fence_step(tombstoned, held, released, attempt, 7), idle);
+                    }
+                }
+            }
+        }
+    }
+}

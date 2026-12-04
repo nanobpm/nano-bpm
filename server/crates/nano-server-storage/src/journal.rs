@@ -3272,11 +3272,20 @@ impl Journal {
         // deadline stamping, #1856 review); the batch commands below page in
         // on their own terms.
         let mut targets = cold.index.command_targets(command);
+        // #2447 review: the index routes every gated command to a witness,
+        // but only the engine knows whether the decision will read the live
+        // count at all. A stale or tombstoned fence (or begin) reads none and
+        // has no other target, so it must page nothing in: an unreadable
+        // witness would otherwise reject a committed no-op and halt a replica.
+        let gate = self.engine.consulted_live_instance_gate(command);
+        if gate.is_none() && command.live_instance_gate().is_some() {
+            targets.clear();
+        }
         // #1954 review: with no pinned cold witness, a legacy (unpinned) cold
         // instance of the definition's PROCESS ID still blocks the deletion
         // (the resident gate counts it fail-closed); resolve the process id
         // here, where the deployed definitions are known.
-        if let Some(resource_key) = command.live_instance_gate()
+        if let Some(resource_key) = gate
             && targets.is_empty()
             && let Some(process) = self.engine.state().process_by_key(resource_key)
         {
@@ -3343,7 +3352,7 @@ impl Journal {
         // this definition". A cold row found MISSING is a live instance whose
         // loss is not yet replicated, not proof of absence — a replica holding
         // it resident rejects the deletion, so this one must fail closed too.
-        let absent_blocks = command.live_instance_gate().is_some();
+        let absent_blocks = gate.is_some();
         // #2380: a cold row found missing EARLIER (e.g. by a job-selection
         // poll) has already lost its routing entry, so `targets` cannot name
         // it; its pending loss is tracked separately and blocks the deletion
@@ -3351,7 +3360,7 @@ impl Journal {
         // A distributed copy (`distributed: Some(_)`) applies an
         // already-decided deletion and bypasses live-instance validation, so
         // it must never be gated here (matches `ColdIndex::command_targets`).
-        if let Some(resource_key) = command.live_instance_gate() {
+        if let Some(resource_key) = gate {
             let process_id = self
                 .engine
                 .state()
@@ -8904,6 +8913,38 @@ mod tests {
                 "{command:?}: {lost_err:?}"
             );
         }
+    }
+
+    /// #2447 review: a delayed fence copy of an attempt already released is
+    /// a no-op whatever is live, so it must not page in a cold witness: an
+    /// unreadable witness row would reject the committed no-op (and halt a
+    /// replica under Raft apply). It applies cleanly with no events.
+    #[test]
+    fn stale_fence_never_reads_an_unreadable_cold_witness() {
+        let mut lost = cold_journal();
+        let key = deploy_and_create(&mut lost);
+        let definition = lost.instance(key).unwrap().process_definition_key;
+        lost.apply_synced(Command::FenceResourceDeletion {
+            resource_key: definition,
+            release: true,
+            attempt: 1,
+        })
+        .unwrap();
+        assert_eq!(lost.force_cold_spill_all(), 1);
+        lost.cold
+            .as_ref()
+            .expect("cold spill configured")
+            .store
+            .forget(&[key])
+            .unwrap();
+        let events = lost
+            .apply_synced(Command::FenceResourceDeletion {
+                resource_key: definition,
+                release: false,
+                attempt: 1,
+            })
+            .unwrap();
+        assert!(events.is_empty(), "{events:?}");
     }
 
     /// #1954 review: a `DeleteResource` witnessed by a live (cold) child must
