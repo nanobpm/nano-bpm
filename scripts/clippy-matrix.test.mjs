@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   ROOT,
@@ -24,6 +25,8 @@ import {
   loadMatrix,
   reachable,
   requiredCheckNames,
+  isRequiredJob,
+  parseJobs,
 } from './clippy-matrix.mjs';
 
 const LIVE = loadMatrix();
@@ -340,52 +343,46 @@ test('RED: ci.yml drift — raw cargo clippy, unrequired job, job not invoking i
   assert.equal(run(wf('      - run: node scripts/clippy-matrix.mjs run --job j\n')), '');
 });
 
-test('RED→GREEN: a clippy job counts as required through a required aggregator that checks its result (#2422)', () => {
+test('RED→GREEN: a clippy job counts as required through a required aggregator that runs the fail-closed gate (#2422)', () => {
   const root = fixture({ cargo: '', lib: '', entries: [{}] });
   const clippy = '  j:\n    name: J clippy\n    steps:\n      - run: node scripts/clippy-matrix.mjs run --job j\n';
+  const gate = (jobs, env = 'NEEDS: ${{ toJSON(needs) }}') =>
+    `- name: gate\n        env:\n          ${env}\n        run: node scripts/ci-needs-gate.mjs ${jobs}`;
   const agg = (needs, step, cond = '${{ always() }}') =>
-    `  gate:\n    name: Gate\n    needs: ${needs}\n${cond ? `    if: ${cond}\n` : ''}    steps:\n      - run: ${step}\n`;
+    `  gate:\n    name: Gate\n    needs: ${needs}\n${cond ? `    if: ${cond}\n` : ''}    steps:\n      ${step}\n`;
   const run = (w) => coverageGaps({ root, workflow: `jobs:\n${w}`, requiredJobNames: new Set(['Gate']) }).join('\n');
-  assert.match(run(clippy), /not a required check/);
-  assert.match(run(clippy + agg('[changes, j]', 'echo ok')), /not a required check/);
-  assert.match(run(clippy + agg('[changes, k]', 'echo ${{ needs.j.result }}')), /not a required check/);
-  // Echoing the result does not enforce it: the gate succeeds after clippy fails.
-  assert.match(run(clippy + agg('[changes, j]', 'echo ${{ needs.j.result }}')), /not a required check/);
+  const ok = (w) => assert.equal(run(w), '');
+  const bad = (w) => assert.match(run(w), /not a required check/);
+  bad(clippy);
+  ok(clippy + agg('[changes, j]', gate('changes j')));
+  ok(agg('j', gate('j')) + clippy);
+  ok(clippy + agg('[changes, j, k]', gate('k j')));
   // Without always() the gate is skipped when clippy fails, and skipped counts as satisfied.
-  assert.match(run(clippy + agg('[changes, j]', '[ "${{ needs.j.result }}" = success ]', '')), /not a required check/);
-  assert.match(
-    run(clippy + agg('[changes, j]', '[ "${{ needs.j.result }}" = success ]', "github.ref == 'x'")),
-    /not a required check/,
-  );
-  assert.equal(run(clippy + agg('[changes, j]', '[ "${{ needs.j.result }}" = success ]')), '');
-  assert.equal(run(agg('j', '[ "${{ needs.j.result }}" = success ]') + clippy), '');
-  // A success check bound to ANOTHER job's result does not enforce j's.
-  const twoSteps = 'echo ${{ needs.j.result }}\n      - run: [ "${{ needs.k.result }}" = success ]';
-  assert.match(run(clippy + agg('[changes, j, k]', twoSteps)), /not a required check/);
-  // Env-var form (the real `server` gate): bound when the var holding j's result is compared.
-  const envStep = (v) =>
-    `echo hi\n      - env:\n          R: \${{ needs.j.result }}\n          O: \${{ needs.k.result }}\n        run: [ "$${v}" = success ]`;
-  assert.equal(run(clippy + agg('[changes, j, k]', envStep('R'))), '');
-  assert.match(run(clippy + agg('[changes, j, k]', envStep('O'))), /not a required check/);
-  // Multi-result env var: must be compared to exactly one `success` per ref.
-  const multi = (cmp) =>
-    `echo hi\n      - env:\n          R: \${{ needs.k.result }} \${{ needs.j.result }}\n        run: ${cmp}`;
-  assert.equal(run(clippy + agg('[changes, j, k]', multi('[ "$R" = "success success" ]'))), '');
-  assert.match(run(clippy + agg('[changes, j, k]', multi('[ "$R" = "success" ]'))), /not a required check/);
-  assert.match(run(clippy + agg('[changes, j, k]', multi('[ "$R" = "success success" -o 1 = 1 ]'))), /not a required check/);
-  // Inverted / conditional comparisons pass when j FAILS: not enforcing (fail closed).
-  for (const inv of [
-    '[ "${{ needs.j.result }}" != success ]',
-    '! [ "${{ needs.j.result }}" = success ]',
-    '[ "${{ needs.j.result }}" = success ] || true',
-    'if [ "${{ needs.j.result }}" = success ]; then echo ok; fi',
-    // Compound / unbound operands: always true, or another job's result.
-    '[ "${{ needs.j.result }}" = success -o 1 = 1 ]',
-    '[ "${{ needs.k.result }}" = success -a "${{ needs.j.result }}" = x ]',
-    '[ "${{ needs.k.result }}" = success ] # needs.j.result',
-    '[ x = success ] # ${{ needs.j.result }}',
+  bad(clippy + agg('[changes, j]', gate('j'), ''));
+  bad(clippy + agg('[changes, j]', gate('j'), "github.ref == 'x'"));
+  // Not in needs, or the gate does not name j.
+  bad(clippy + agg('[changes, k]', gate('j')));
+  bad(clippy + agg('[changes, j, k]', gate('k')));
+  // Without the toJSON(needs) env, the gate sees nothing (and fails) — but the guard must not count it.
+  bad(clippy + agg('[changes, j]', gate('j', 'NEEDS: "{}"')));
+  bad(clippy + agg('[changes, j]', `- env:\n          NEEDS: \${{ toJSON(needs) }}\n        run: echo\n      - run: node scripts/ci-needs-gate.mjs j`));
+  // Hand-written shell comparisons and wrapped gate calls are never recognised (fail closed).
+  for (const step of [
+    '- run: echo ${{ needs.j.result }}',
+    '- run: [ "${{ needs.j.result }}" = success ]',
+    `- env:\n          NEEDS: \${{ toJSON(needs) }}\n        run: node scripts/ci-needs-gate.mjs j || true`,
+    `- env:\n          NEEDS: \${{ toJSON(needs) }}\n        run: node scripts/ci-needs-gate.mjs j; true`,
+    `- env:\n          NEEDS: \${{ toJSON(needs) }}\n        run: '! node scripts/ci-needs-gate.mjs j'`,
+    `- env:\n          NEEDS: \${{ toJSON(needs) }}\n        run: node scripts/ci-needs-gate.mjs j # x`,
   ]) {
-    assert.match(run(clippy + agg('[changes, j]', inv)), /not a required check/, inv);
+    bad(clippy + agg('[changes, j]', step));
+  }
+});
+
+test('the real ci.yml server aggregator gates every split server job (#2422)', () => {
+  const jobs = parseJobs(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '.github', 'workflows', 'ci.yml'), 'utf8'));
+  for (const k of ['server-clippy', 'server-build', 'server-test']) {
+    assert.ok(isRequiredJob(jobs, k, new Set(['server (clippy + test)'])), k);
   }
 });
 

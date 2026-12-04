@@ -866,9 +866,12 @@ export function coverageGaps({ root = ROOT, matrix = loadMatrix(root), crates, w
  * required aggregator job lists it in `needs:` and fails unless it succeeded
  * (the split `server` gate, #2422). The aggregator must (a) run even after the
  * job fails — a job-level `if:` containing `always()`, since a skipped required
- * check counts as satisfied — and (b) compare `needs.<job>.result` against
- * `success`. A mere ordering dependency, or a step that only echoes the
- * result, does not count.
+ * check counts as satisfied — and (b) enforce success through the one
+ * fail-closed gate, `scripts/ci-needs-gate.mjs` (self-tested in
+ * ci-needs-gate.test.mjs): a step `run: node scripts/ci-needs-gate.mjs <jobs>`
+ * naming this job, fed `NEEDS: ${{ toJSON(needs) }}`. Hand-written shell
+ * comparisons are not recognised (fail closed): their semantics cannot be
+ * proven by a pattern match.
  */
 export function isRequiredJob(jobs, key, requiredJobNames) {
   const j = jobs.get(key);
@@ -877,53 +880,24 @@ export function isRequiredJob(jobs, key, requiredJobNames) {
     if (other === key || !requiredJobNames.has(a.name)) continue;
     const needs = a.body.match(/^ {4}needs:\s*(.*)$/m);
     const list = needs ? needs[1].replace(/[[\]]/g, '').split(',').map((s) => s.trim()) : [];
-    if (!list.includes(key) || !a.body.includes(`needs.${key}.result`)) continue;
+    if (!list.includes(key)) continue;
     const runsAfterFailure = /^ {4}if:.*\balways\(\)/m.test(a.body);
-    const enforcesSuccess = comparesResultToSuccess(a.body, key);
-    if (runsAfterFailure && enforcesSuccess) return true;
+    if (runsAfterFailure && gatesOn(a.body, key)) return true;
   }
   return false;
 }
 
-const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-/**
- * Fail closed: only a bare, positive `[ OPERAND = success ]` /
- * `test OPERAND = success` step — exactly one comparison, whose operand is
- * exactly `operand` (the job's result ref or its env var) — counts. Anything
- * else (inverted `!=`/`!`, conditional `if`/`&&`/`||`, compound `-o`/`-a`,
- * trailing commands or comments, another job's result) is not enforcing.
- */
-function assertsSuccess(line, operand, n = 1) {
-  const cmd = line.replace(/^\s*(?:-\s*)?(?:run:\s*)?/, '').trim();
-  const want = Array(n).fill('success').join(' ');
-  const lit = n === 1 ? `(["']?)${want}\\2` : `(["'])${want}\\2`;
-  const cmp = `(["']?)${operand}\\1\\s+==?\\s+${lit}`;
-  return new RegExp(`^(?:\\[\\s+${cmp}\\s+\\]|test\\s+${cmp})$`).test(cmd);
-}
-
-/**
- * True when `needs.<key>.result` itself is compared against `success`: on the
- * same line, or through an env var whose value is nothing but `needs.*.result`
- * refs (one of them this job's) and whose `$V` is compared on another line to
- * exactly that many `success` words (the real `server` gate). A success check
- * on some other job's result does not count — it is bound to this job only.
- */
-export function comparesResultToSuccess(body, key) {
-  const ref = `needs.${key}.result`;
-  const refExpr = `\\$\\{\\{\\s*${esc(ref)}\\s*\\}\\}`;
-  const anyRef = /^\$\{\{\s*needs\.[A-Za-z0-9_-]+\.result\s*\}\}$/;
+/** True when a step of `body` runs the fail-closed needs gate over `key`. */
+export function gatesOn(body, key) {
   const lines = body.split('\n');
-  for (const line of lines) {
-    if (!line.includes(ref)) continue;
-    if (assertsSuccess(line, refExpr)) return true;
-    const env = line.match(/^\s*([A-Za-z_][A-Za-z0-9_]*):\s*(.+?)\s*$/);
-    if (!env) continue;
-    const items = env[2].split(/\s+(?=\$\{\{)/);
-    if (!items.every((i) => anyRef.test(i))) continue;
-    if (!items.some((i) => new RegExp(`^${refExpr}$`).test(i))) continue;
-    const v = `\\$(?:${env[1]}|\\{${env[1]}\\})`;
-    if (lines.some((l) => assertsSuccess(l, v, items.length))) return true;
+  for (let i = 0; i < lines.length; i++) {
+    const m = lines[i].match(/^\s*(?:-\s+)?run:\s+node scripts\/ci-needs-gate\.mjs((?:\s+[A-Za-z0-9_-]+)+)\s*$/);
+    if (!m || !m[1].trim().split(/\s+/).includes(key)) continue;
+    // The NEEDS env must belong to the same step: scan back to the step's `- `.
+    for (let k = i; k >= 0; k--) {
+      if (/^\s*NEEDS:\s*\$\{\{\s*toJSON\(needs\)\s*\}\}\s*$/.test(lines[k])) return true;
+      if (/^\s*-\s/.test(lines[k])) break;
+    }
   }
   return false;
 }

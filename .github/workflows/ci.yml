@@ -107,6 +107,8 @@ jobs:
               # The clippy matrix this job runs its Clippy step from (#1368).
               - 'scripts/clippy-matrix.json'
               - 'scripts/clippy-matrix.mjs'
+              # The fail-closed aggregate gate of `server (clippy + test)` (#2422).
+              - 'scripts/ci-needs-gate.mjs'
               - '.github/workflows/ci.yml'
             console:
               - 'console/**'
@@ -508,6 +510,9 @@ jobs:
         run: node --test scripts/rust-linker-provisioned.test.mjs
       - name: Server Test step runs under the host-resource watchdog (#2425)
         run: node --test scripts/ci-resource-watchdog.test.mjs
+      - name: Aggregate server gate fails closed (#2422)
+        # failure, cancelled and skipped members all fail `server (clippy + test)`.
+        run: node --test scripts/ci-needs-gate.test.mjs
       - name: No uncached GitHub Releases downloads in gates (#1461)
         # binaryen/wasm-bindgen (wasm-pack) and libduckdb must come through the
         # cached composites (.github/actions/wasm-pack-cache, libduckdb), so a
@@ -1675,17 +1680,22 @@ jobs:
     name: server (clippy + test)
     runs-on: ubuntu-24.04
     needs: [changes, server-clippy, server-build, server-test]
-    # always(): a failed/cancelled member must FAIL this required check, not
-    # skip it (a skipped required check counts as satisfied). Still skipped
-    # when the code gate is off, exactly like its members.
-    if: ${{ always() && (github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true') }}
+    # always(): a failed/cancelled/skipped member must FAIL this required check,
+    # not skip it (a skipped required check counts as satisfied). The gate is
+    # skipped only when `changes` SUCCEEDED and said no code changed — a failed
+    # or cancelled `changes` still runs it (and it fails, members skipped).
+    if: ${{ always() && (needs.changes.result != 'success' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true') }}
     steps:
-      - name: All server jobs succeeded
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          sparse-checkout: scripts
+      - name: All server jobs succeeded (fail closed, scripts/ci-needs-gate.mjs)
+        # Exits 1 unless EVERY listed job's result is exactly `success`:
+        # failure, cancelled and skipped (a lost runner) all fail the gate.
+        # Self-tested by scripts/ci-needs-gate.test.mjs.
         env:
-          RESULTS: ${{ needs.server-clippy.result }} ${{ needs.server-build.result }} ${{ needs.server-test.result }}
-        run: |
-          echo "clippy / build / test: $RESULTS"
-          [ "$RESULTS" = "success success success" ]
+          NEEDS: ${{ toJSON(needs) }}
+        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test
 
   console:
     name: console (typecheck + test)
