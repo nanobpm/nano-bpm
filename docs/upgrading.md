@@ -1,0 +1,159 @@
+# Upgrading Nano BPM
+
+## v0.15.x → v0.16.0
+
+v0.16.0 changes several defaults so that a node is closed to the network
+unless you open it. A deployment that relied on the old open defaults stops
+working, or refuses to start, until you set the options below. v0.16.0 is also
+an upgrade boundary: stop every node and upgrade them all together.
+
+### Before you start
+
+1. **Back up the data directory** (`NANOBPMN_DATA_DIR`) of every node while it
+   is stopped. The first start of v0.16.0 may rewrite the snapshot (see
+   [Snapshot format v5](#snapshot-format-v5)). A backup is the only way back to
+   v0.15.x.
+2. **No rolling upgrade.** Raft members re-execute committed commands, so a
+   cluster must not mix v0.15.x and v0.16.0 members. Stop all nodes, upgrade
+   all of them, then start them. A member whose version straddles the boundary
+   is refused when it joins the cluster.
+3. Decide, per deployment shape below, which settings you need, and set them
+   before the first start.
+
+### Breaking defaults
+
+| Area | v0.15.x | v0.16.0 | What to configure |
+| --- | --- | --- | --- |
+| Gateway listen address | All interfaces | `127.0.0.1` only | `--listen-all`, `--listen <ip>` or `NANOBPM_LISTEN=<ip>` to expose it. |
+| Gateway API token | None; the API was open | A non-loopback listener requires `NANOBPM_API_TOKEN` (at least 32 characters), or the gateway refuses to start. Remote clients send `Authorization: Bearer <token>`. `/health` and webhook ingresses are exempt. | Set `NANOBPM_API_TOKEN`, give it to every client and to every cluster member. Add extra host names in `NANOBPM_ALLOWED_HOSTS`. |
+| Console API and app-view proxy | Reachable from any peer | Local operator only; remote peers get `403` | `NANOBPM_CONSOLE_REMOTE=on` for remote users; `NANOBPM_TRUSTED_PROXIES` for a same-host reverse proxy. |
+| Cluster secret (multi-node) | Optional | `NANOBPMN_CLUSTER_SECRET` is required when `NANOBPMN_NODES` lists more than one node; without it the node exits at startup. A single node no longer serves `/cluster`. | The same secret on every node. Add peer TLS (`NANOBPMN_CLUSTER_TLS_*`) on a network that is not private. |
+| Read-model exporter (`nano-exporter`) | Listened on all interfaces, no authentication | Listens on `127.0.0.1:9700` and requires `NANO_EXPORTER_SECRET` | `NANO_EXPORTER_BIND` to listen elsewhere; the same value in `NANO_EXPORTER_SECRET` (exporter) and `NANOBPMN_EXPORTER_SECRET` (nodes). |
+| Secret resolution at job activation | `camunda.secrets.<name>` resolved from `NANOBPMN_SECRET_<name>` | Off; references stay unresolved in the activated job | `NANOBPMN_SECRET_RESOLUTION_ENABLED=true`. `NANOBPMN_SECRET_ENV_PREFIX` still sets the prefix. |
+| ProcessOS | Listened on all interfaces | Listens on loopback. A non-loopback `PROCESSOS_BIND` requires `PROCESSOS_AUTH_TOKEN`, or ProcessOS refuses to start. Tool changes and binary settings stay local-operator only. | `PROCESSOS_BIND`, `PROCESSOS_AUTH_TOKEN`, and `PROCESSOS_ALLOWED_HOSTS` for extra host names. |
+
+Generate tokens and secrets with a random source, for example
+`openssl rand -hex 32`.
+
+### Snapshot format v5
+
+The snapshot format is now version 5. It records evidence that the engine
+uses to repair a call-activity child whose completion did not reach its
+parent.
+
+On the first start of v0.16.0:
+
+- A v4 snapshot with no affected instance loads unchanged. Nothing else
+  happens.
+- A v4 snapshot that does hold such an instance is refused, and the node
+  rebuilds its state by replaying the journal (the cold archive plus the hot
+  log), then writes a fresh v5 snapshot. The node logs a `WARN` line:
+  `snapshot unreadable (…); migrated by replaying the journal (cold archive +
+  surviving tail) and rewriting a fresh v5 snapshot`.
+- If the retained journal cannot rebuild the whole history (part of the cold
+  archive was pruned), the node refuses to start rather than start with lost
+  state. Restore the backup and contact the maintainers.
+
+The replay takes about as long as replaying the retained journal at startup:
+seconds for a small journal, longer for a large one. The node does not serve
+requests until the replay finishes. Raise the start timeouts of your process
+supervisor or orchestrator for the first start. Later starts load the new
+snapshot as usual.
+
+The read model also migrates to schema 29 on first start, with a one-time
+backfill of retained decision versions (logged once). Every other projection
+is kept.
+
+### Steps by deployment shape
+
+#### Single node
+
+Nothing to do if clients run on the same host: the gateway listens on
+`127.0.0.1` and loopback needs no token.
+
+If clients run on other hosts:
+
+```bash
+export NANOBPM_API_TOKEN=$(openssl rand -hex 32)
+./nanobpm-gateway-rest-server --listen-all
+```
+
+Give the token to every client (`Authorization: Bearer <token>`). If you use
+`camunda.secrets.<name>` references, add
+`NANOBPMN_SECRET_RESOLUTION_ENABLED=true`.
+
+#### Multi-node cluster
+
+On every node:
+
+1. Set the same `NANOBPMN_CLUSTER_SECRET`.
+2. If the nodes talk over a network that is not private, configure peer TLS:
+   `NANOBPMN_CLUSTER_TLS_CERT` and `NANOBPMN_CLUSTER_TLS_KEY` (TLS, with
+   `https://` URLs in `NANOBPMN_NODES` and `NANOBPMN_INTERNAL_ADDR` set), plus
+   `NANOBPMN_CLUSTER_TLS_CA` for mutual TLS. The secret alone is sent in the
+   clear on plain `ws://`.
+3. Nodes on separate hosts listen on a non-loopback address, so they also need
+   `--listen <ip>` (or `NANOBPM_LISTEN`) and the same `NANOBPM_API_TOKEN` on
+   every node: members send it on their calls to each other.
+4. Stop all nodes, upgrade all of them, start them.
+
+See [Cluster configuration](../README.md#cluster-configuration) for every
+variable.
+
+#### Docker and other containers
+
+Inside a container, `127.0.0.1` is the container's own loopback, so a
+published port reaches nothing until the gateway listens on all interfaces.
+Pass `--listen-all` (or `NANOBPM_LISTEN=0.0.0.0`) and a token:
+
+```bash
+docker run -p 8080:8080 \
+  -e NANOBPM_API_TOKEN="$NANOBPM_API_TOKEN" \
+  -e NANOBPMN_DATA_DIR=/data -v nano-data:/data \
+  <image> nanobpm-gateway-rest-server --listen-all
+```
+
+Container health checks can keep using `/health` without a token. The console
+is then remote for every browser, so set `NANOBPM_CONSOLE_REMOTE=on` if users
+open it through the published port.
+
+#### Behind a reverse proxy
+
+A request that carries a forwarding header (`X-Forwarded-*`, `Forwarded`,
+`X-Real-IP`) is always treated as remote, even when the proxy connects from
+loopback. For `tailscale serve`, nginx or a similar same-host proxy:
+
+1. Set `NANOBPM_API_TOKEN` and have the proxy add
+   `Authorization: Bearer <token>` to forwarded requests.
+2. List the proxy's address in `NANOBPM_TRUSTED_PROXIES` (for example
+   `127.0.0.1,::1`).
+3. Set `NANOBPM_CONSOLE_REMOTE=on` if users reach the console through the
+   proxy from other machines.
+4. If clients use a host name that is not a loopback name, list it in
+   `NANOBPM_ALLOWED_HOSTS`.
+
+The complete walk-through is in
+[`docs/getting-started.md`](getting-started.md#2-start-nano).
+
+#### c8ctl plugin (`c8 nano start`)
+
+`c8 nano start` runs the nodes on localhost, so the loopback default needs no
+change for a single node. The plugin passes your environment through to every
+node, so for a multi-node cluster export the cluster secret first:
+
+```bash
+export NANOBPMN_CLUSTER_SECRET=$(openssl rand -hex 32)
+c8 nano start 3 --rf 3
+```
+
+Keep the same value for later starts and restarts of that cluster. (Tracked:
+https://github.com/nanobpm/nano-bpm/issues/2439, for the plugin to generate it
+itself.) Export `NANOBPM_API_TOKEN` and `NANOBPM_LISTEN` the same way if the
+nodes must be reachable from other hosts.
+
+### After the upgrade
+
+- Check each node's startup log for refusals (missing token, missing cluster
+  secret, missing exporter secret) and for the snapshot migration line.
+- `GET /v2/topology` with the token from a remote client confirms that the
+  gateway is reachable and every member is up.

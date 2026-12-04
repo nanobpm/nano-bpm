@@ -160,6 +160,9 @@ jobs:
             docs:
               - 'docs/**/*.md'
               - 'USERGUIDE.md'
+              # Not built into the console docs, but checked by the env-var
+              # drift guard (scripts/docs-env-drift.test.mjs, #2438).
+              - 'README.md'
               - '.github/workflows/ci.yml'
             dapadapter:
               - 'dap-adapter/**'
@@ -496,6 +499,11 @@ jobs:
         # A missing/short API token or missing cluster secret must exit before
         # any ssh stop+wipe, never after every node's journal is gone.
         run: node --test scripts/deploy-guards.test.mjs
+      - name: Operator docs name only env vars the code reads (#2438)
+        # README.md, docs/upgrading.md and docs/releases/*.md document
+        # settings; a renamed or misspelled variable there is silently ignored
+        # by a deployment that follows the docs.
+        run: node --test scripts/docs-env-drift.test.mjs
       - name: make fmt works in a fresh clone and leaves the tree clean (#2222)
         # with-fmt-stubs.sh must provide the codegen stubs, remove only the ones
         # it created (even on failure), and defer to an outer owner.
