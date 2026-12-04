@@ -4466,6 +4466,11 @@ pub struct ServerImpl {
     /// (`reconcile_lenient_completion_via_raft` honours it as the leader's own
     /// feature support).
     advertise_cluster_features: Arc<std::sync::atomic::AtomicBool>,
+    /// Features this node's `/cluster` handshake leaves out while it still
+    /// advertises the rest (#2471). Always empty in production; a
+    /// mixed-version test sets it to model the previous release, which has
+    /// every older capability but not the ones named here.
+    withheld_cluster_features: Arc<std::sync::RwLock<Vec<&'static str>>>,
     /// Whether this node's `/cluster` handshake response advertises its
     /// release version (#1702). Always `true` in production; a test clears it
     /// to model a pre-#1702 binary. Separate from
@@ -5312,6 +5317,7 @@ impl ServerImpl {
             pipeline_bytes: Arc::new(AtomicU64::new(0)),
             pipeline_bytes_watermark,
             advertise_cluster_features: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            withheld_cluster_features: Arc::new(std::sync::RwLock::new(Vec::new())),
             advertise_cluster_version: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             drain_guard: Arc::new(crate::drain_guard::DrainGuard::new(
                 crate::drain_guard::DrainGuardCfg::from_env(),
@@ -55102,17 +55108,29 @@ mod clustered_startup_tests {
             spill,
             extra,
             None,
-            false,
+            Node2Binary::Current,
         )
         .await
+    }
+
+    /// Which binary node 2 models in [`boot_rf3_intake_cluster_inner`].
+    #[derive(Clone, Copy)]
+    pub(super) enum Node2Binary {
+        /// The current build: advertises every feature.
+        Current,
+        /// A pre-#1661 binary: sends no feature header at all.
+        Featureless,
+        /// A previous release lacking exactly these features (#2471).
+        Withholding(&'static [&'static str]),
     }
 
     /// Backing helper for every RF=3 cluster boot. `journal_root`, when set,
     /// backs each node's partitions with a disk-segmented shared writer under
     /// `<journal_root>/node<i>` (instead of in-memory journals), so a test can
     /// read the persisted record envelopes each replica journaled.
-    /// `legacy_node2` makes node 2 withhold its cluster features from boot, so
-    /// every cluster-wide capability gate stays closed through bootstrap.
+    /// `node2` picks the binary node 2 models from boot: a featureless
+    /// pre-#1661 member keeps every cluster-wide capability gate closed
+    /// through bootstrap; a withholding one keeps only the named gates closed.
     async fn boot_rf3_intake_cluster_inner(
         digest: bool,
         leader_durable: bool,
@@ -55120,7 +55138,7 @@ mod clustered_startup_tests {
         spill: Option<fn() -> SpillConfig>,
         extra: Vec<ProcessDefinition>,
         journal_root: Option<std::path::PathBuf>,
-        legacy_node2: bool,
+        node2_binary: Node2Binary,
     ) -> (
         ServerImpl,
         ServerImpl,
@@ -55178,10 +55196,17 @@ mod clustered_startup_tests {
         let mut node0 = build_node(0);
         let mut node1 = build_node(1);
         let mut node2 = build_node(2);
-        if legacy_node2 {
-            node2
+        match node2_binary {
+            Node2Binary::Current => {}
+            Node2Binary::Featureless => node2
                 .advertise_cluster_features
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+                .store(false, std::sync::atomic::Ordering::Relaxed),
+            Node2Binary::Withholding(features) => {
+                *node2
+                    .withheld_cluster_features
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = features.to_vec();
+            }
         }
 
         // Digest mode = leader-local activation PLUS the soft lease broadcast.
@@ -55699,7 +55724,7 @@ mod clustered_startup_tests {
             None,
             Vec::new(),
             None,
-            true,
+            Node2Binary::Featureless,
         )
         .await;
         async fn redial(nodes: [&ServerImpl; 3]) {
@@ -57987,7 +58012,7 @@ mod clustered_startup_tests {
             None,
             Vec::new(),
             Some(root.clone()),
-            false,
+            Node2Binary::Current,
         )
         .await;
 

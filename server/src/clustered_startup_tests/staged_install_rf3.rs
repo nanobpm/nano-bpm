@@ -19,7 +19,12 @@
 //!    (the replicated partition-0 `DeploymentInstallStagingActivated` record);
 //! 4. staging memory is bounded: a batch that would grow the unit past
 //!    `MAX_STAGED_INSTALL_BYTES` is refused through the cluster's install path
-//!    and leaves every replica's staged prefix untouched.
+//!    and leaves every replica's staged prefix untouched;
+//! 5. mixed versions: while a member does not advertise
+//!    `staged-deployment-install-v1` (a previous-release binary) installs use
+//!    the unstaged format and that member never sees a staged record; staging
+//!    starts only once the cluster-version transition (the partition-0 latch)
+//!    has committed on every replica.
 
 use nanobpmn_engine_core::{InstallStage, MAX_STAGED_INSTALL_BYTES};
 
@@ -90,8 +95,21 @@ async fn boot(
     ServerImpl,
     Vec<tokio::task::JoinHandle<()>>,
 ) {
+    boot_with(journal_root, Node2Binary::Current).await
+}
+
+/// [`boot`], with node 2 modelling `node2` (e.g. the previous release).
+async fn boot_with(
+    journal_root: Option<std::path::PathBuf>,
+    node2: Node2Binary,
+) -> (
+    ServerImpl,
+    ServerImpl,
+    ServerImpl,
+    Vec<tokio::task::JoinHandle<()>>,
+) {
     let (n0, n1, n2, handles) =
-        boot_rf3_intake_cluster_inner(false, false, None, None, Vec::new(), journal_root, false)
+        boot_rf3_intake_cluster_inner(false, false, None, None, Vec::new(), journal_root, node2)
             .await;
     await_agreed_leaders(&[&n0, &n1, &n2]).await;
     applied_barrier(&[&n0, &n1, &n2]).await;
@@ -599,5 +617,148 @@ async fn rf3_a_batch_past_the_staging_byte_cap_is_refused_everywhere() {
         assert_eq!(unit_view(n).await, (Vec::new(), 0, true, true));
     }
 
+    shutdown(nodes, handles).await;
+}
+
+/// A previous-release member (node 2 advertises every capability but
+/// `staged-deployment-install-v1`, from boot)
+/// keeps the cluster on the unstaged install format: the production install
+/// path publishes unstaged, nothing staged or latched reaches any replica, so
+/// the old member never sees an event it cannot apply. Once node 2 upgrades,
+/// the cluster-version transition (the partition-0
+/// `DeploymentInstallStagingActivated` latch) commits on every replica BEFORE
+/// the first staged batch, and the staged unit then lands byte-identically.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_staging_waits_for_the_cluster_version_transition() {
+    use nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL as F;
+    let (n0, n1, n2, handles) = boot_with(None, Node2Binary::Withholding(&[F])).await;
+    let nodes = [&n0, &n1, &n2];
+
+    // All three deployments minted in ONE scratch engine so their keys are
+    // distinct: an unstaged one for the mixed era, then the staged unit.
+    let (mixed, batch1, batch2) = n0
+        .engine_handle_for(0)
+        .expect("node 0 hosts partition 0")
+        .with(|j| {
+            let mut scratch = nanobpmn_engine_core::Engine::from_snapshot(j.engine().snapshot());
+            let mut deploy = |def: ProcessDefinition| -> Vec<Event> {
+                scratch
+                    .apply_command(Command::DeployProcess(def))
+                    .expect("deploy on the scratch engine")
+                    .into_iter()
+                    .filter(Event::is_deployment)
+                    .collect()
+            };
+            let mixed = deploy(
+                ProcessBuilder::new("mixed-era")
+                    .start_event("s")
+                    .service_task("work", "staged-work")
+                    .end_event("e")
+                    .connect("s", "work")
+                    .connect("work", "e")
+                    .build()
+                    .expect("valid process"),
+            );
+            (mixed, deploy(caller()), deploy(callee()))
+        })
+        .await;
+
+    // Mixed era: no member stages, through the PRODUCTION install path.
+    for n in [&n0, &n1] {
+        assert_eq!(
+            n.staged_install_enabled().await,
+            Ok(false),
+            "node {}: staging stays off while a member predates it",
+            node_id(n)
+        );
+        assert!(!n.peers.requires_feature(F), "no latch is recorded");
+    }
+    n0.install_through_partition_logs(&Arc::new(mixed)).await;
+    assert!(
+        !n0.deployment_log_reconcile
+            .pending
+            .load(std::sync::atomic::Ordering::SeqCst),
+        "the unstaged install landed on every partition"
+    );
+    applied_barrier(&nodes).await;
+    for n in nodes {
+        for p in 0..3u64 {
+            let (used, staged, published) = n
+                .engine_handle_for(p)
+                .expect("replica engine exists")
+                .with(|j| {
+                    let s = j.state();
+                    (
+                        j.engine().deployment_install_staging_ever_used(),
+                        s.staged_deployment_install.len(),
+                        s.process_versions
+                            .values()
+                            .any(|d| d.definition.id == "mixed-era"),
+                    )
+                })
+                .await;
+            assert!(
+                !used && staged == 0,
+                "node {} p{p}: no staged or latch record before the transition",
+                node_id(n)
+            );
+            assert!(
+                p == 0 || published,
+                "node {} p{p}: the unstaged install is published",
+                node_id(n)
+            );
+        }
+    }
+    assert_byte_identical(nodes).await;
+
+    // Node 2 upgrades: the transition commits before anything is staged.
+    n2.withheld_cluster_features
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
+    for (i, node) in nodes.iter().enumerate() {
+        for peer in 0..3u32 {
+            if peer as usize != i {
+                node.peers.fail_node(peer).await;
+                node.peers.heal_node(peer).await;
+            }
+        }
+    }
+    assert_eq!(
+        n0.staged_install_enabled().await,
+        Ok(true),
+        "every member advertises staging: the transition is recorded"
+    );
+    applied_barrier(&nodes).await;
+    for n in nodes {
+        let latched = n
+            .engine_handle_for(0)
+            .expect("replica of partition 0")
+            .with(|j| j.engine().deployment_install_staging_ever_used())
+            .await;
+        assert!(latched, "node {}: the transition committed", node_id(n));
+        let (staged, ..) = unit_view(n).await;
+        assert!(
+            staged.is_empty(),
+            "nothing is staged before the first batch"
+        );
+    }
+
+    install(&n0, &batch1, InstallStage::Begin { unit: UNIT })
+        .await
+        .expect("Begin stages after the transition");
+    install(&n0, &batch2, InstallStage::Commit { unit: UNIT, seq: 1 })
+        .await
+        .expect("Commit publishes the unit");
+    applied_barrier(&nodes).await;
+    for n in nodes {
+        let (staged, _, caller_published, callee_published) = unit_view(n).await;
+        assert!(
+            staged.is_empty() && caller_published && callee_published,
+            "node {}: the staged unit is published, nothing left staged",
+            node_id(n)
+        );
+    }
+    assert_byte_identical(nodes).await;
     shutdown(nodes, handles).await;
 }

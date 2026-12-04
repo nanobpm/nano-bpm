@@ -197,7 +197,20 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
 pub fn local_features_header() -> String {
-    LOCAL_CLUSTER_FEATURES.join(",")
+    features_header_without(&[])
+}
+
+/// [`local_features_header`] minus `withheld`: how a previous release that
+/// lacks exactly those capabilities (but has every older one) answers the
+/// handshake. Mixed-version tests use it to model a realistic old member
+/// rather than a featureless pre-#1661 binary.
+pub fn features_header_without(withheld: &[&str]) -> String {
+    LOCAL_CLUSTER_FEATURES
+        .iter()
+        .filter(|f| !withheld.contains(f))
+        .copied()
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 /// The [`CLUSTER_VERSION_HEADER`] value this binary advertises: the release
@@ -432,6 +445,25 @@ pub fn check_join(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #2471: a withholding header is the local one minus exactly the named
+    /// features, so a modelled previous release keeps every older capability.
+    #[test]
+    fn features_header_without_drops_only_the_withheld_features() {
+        assert_eq!(features_header_without(&[]), local_features_header());
+        let header = features_header_without(&[FEATURE_STAGED_DEPLOYMENT_INSTALL]);
+        let advertised = parse_features(Some(&header));
+        assert!(
+            !advertised
+                .iter()
+                .any(|a| a == FEATURE_STAGED_DEPLOYMENT_INSTALL)
+        );
+        for f in LOCAL_CLUSTER_FEATURES {
+            if *f != FEATURE_STAGED_DEPLOYMENT_INSTALL {
+                assert!(advertised.iter().any(|a| a == f), "{f} is still advertised");
+            }
+        }
+    }
 
     #[test]
     fn matching_partitions_and_features_join() {

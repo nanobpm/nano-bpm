@@ -267,7 +267,7 @@ async fn boot(
         None,
         vec![starter_process()],
         journal_root,
-        false,
+        Node2Binary::Current,
     )
     .await;
     let key = correlation_key();
