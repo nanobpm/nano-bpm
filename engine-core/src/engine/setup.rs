@@ -325,6 +325,17 @@ impl Engine {
         !self.state.cluster_variables.is_unused()
     }
 
+    /// Whether this partition holds a staged, not-yet-committed deployment
+    /// install unit (#2387). Its snapshot then carries the staging buffer,
+    /// which a pre-staging binary would silently drop (and so could never
+    /// apply the pending `Commit` identically), so the retained state depends
+    /// on `staged-deployment-install-v1`. The peer-side requirement this
+    /// feeds is sticky once recorded.
+    pub fn deployment_install_staging_pending(&self) -> bool {
+        !self.state.staged_deployment_install.is_empty()
+            || self.state.staged_deployment_install_unit != 0
+    }
+
     /// Whether this partition has EVER applied a resource deletion (#1954).
     /// One-way: tombstones are never dropped and survive snapshot recovery,
     /// and a deployment seed then carries `ResourceDeleted` records, so the
