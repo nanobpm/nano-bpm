@@ -1054,6 +1054,7 @@ fn dispatched_start_on_a_fenced_partition_is_retryable_not_lost() {
         message_start: None,
         delivery_key: 83,
         source_definition_key: v1,
+        ack_protocol: false,
     };
     let err = engine.apply_command(dispatch.clone()).unwrap_err();
     assert_eq!(
