@@ -128,4 +128,13 @@ fn ci_workflow_server_gate_is_split_and_aggregated() {
     assert!(agg.contains("needs: [changes, server-clippy, server-build, server-test]"));
     assert!(agg.contains("if: ${{ always() && "));
     assert!(agg.contains("\"success success success\""));
+    // The archived tests read the gitignored build/spec/ tree at runtime, so
+    // server-build must ship it and server-test must restore it (#2422).
+    let test_job = text
+        .split("\n  server-test:\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n\n  ").next())
+        .expect("server-test job present");
+    assert!(text.contains("name: server-tests-build-spec\n          path: build/spec\n          if-no-files-found: error"));
+    assert!(test_job.contains("name: server-tests-build-spec\n          path: build/spec\n"));
 }
