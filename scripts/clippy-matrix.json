@@ -136,7 +136,7 @@
     },
     {
       "id": "server-all-features",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server",
       "workspace": true,
       "target": "host",
@@ -151,7 +151,7 @@
     },
     {
       "id": "server-default",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server",
       "workspace": true,
       "target": "host",
@@ -161,7 +161,7 @@
     },
     {
       "id": "server-windows-all-features",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server",
       "workspace": true,
       "target": "x86_64-pc-windows-msvc",
@@ -177,7 +177,7 @@
     },
     {
       "id": "server-windows-default",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server",
       "workspace": true,
       "target": "x86_64-pc-windows-msvc",
@@ -188,7 +188,7 @@
     },
     {
       "id": "server-runtime-isolated",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server/crates/nano-server-runtime",
       "target": "host",
       "scope": "all-targets",
@@ -197,7 +197,7 @@
     },
     {
       "id": "server-storage-isolated",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server/crates/nano-server-storage",
       "target": "host",
       "scope": "all-targets",
@@ -206,7 +206,7 @@
     },
     {
       "id": "server-falcon-protocol-isolated",
-      "job": "server",
+      "job": "server-clippy",
       "dir": "server/crates/nano-falcon-protocol",
       "target": "host",
       "scope": "all-targets",
