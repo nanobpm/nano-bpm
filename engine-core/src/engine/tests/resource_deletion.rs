@@ -1773,3 +1773,26 @@ fn release_outbox_replays_byte_identically() {
         .deletion_release_owed(v1, 2)
         .is_some_and(|e| e.tombstone && e.through == a2));
 }
+
+/// #2447 review: the command an `ApplyResourceDeletionFence` frame commits
+/// lifts a legacy (attempt-less) fence on a legacy release, and an
+/// attempt-bound fence on its attempt's release.
+#[test]
+fn fence_frame_release_lifts_legacy_and_attempt_fences() {
+    for attempt in [0u64, 3] {
+        let mut target = Engine::with_partition(1);
+        target.set_num_partitions(2);
+        let key = 78;
+        target
+            .apply_command(crate::fence_frame_command(key, false, attempt))
+            .unwrap();
+        assert!(target.state().deletion_fence_held_attempt(key).is_some());
+        target
+            .apply_command(crate::fence_frame_command(key, true, attempt))
+            .unwrap();
+        assert!(
+            target.state().deletion_fence_held_attempt(key).is_none(),
+            "attempt {attempt} release must lift the fence"
+        );
+    }
+}

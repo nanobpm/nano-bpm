@@ -349,3 +349,27 @@ mod tests;
 
 #[cfg(kani)]
 mod kani_proofs;
+
+/// The partition command a received `ApplyResourceDeletionFence` frame
+/// commits (#2447 review): a fence is committed as-is; an attempt-bound
+/// release becomes the monotone release through that attempt; a legacy,
+/// attempt-less release (attempt `0`) stays the legacy release, because a
+/// watermark of `0` names no attempt and would lift nothing.
+pub fn fence_frame_command(
+    resource_key: crate::Key,
+    release: bool,
+    attempt: u64,
+) -> crate::command::Command {
+    if release && attempt != 0 {
+        crate::command::Command::ReleaseResourceDeletionFenceThrough {
+            resource_key,
+            through: attempt,
+        }
+    } else {
+        crate::command::Command::FenceResourceDeletion {
+            resource_key,
+            release,
+            attempt,
+        }
+    }
+}

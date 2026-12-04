@@ -22840,23 +22840,11 @@ impl ServerImpl {
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
         let key = nanobpmn_engine_core::compose_key(p, 0);
-        // A release is always delivered as the monotone release through the
-        // attempt (#2447 review): partition 0 logged the abort first, so every
-        // attempt at or below it has ended, and lifting all of them recovers
-        // a fence whose own release was lost. Idempotent; never lifts a newer
-        // attempt's fence.
-        let command = if release {
-            Command::ReleaseResourceDeletionFenceThrough {
-                resource_key,
-                through: attempt,
-            }
-        } else {
-            Command::FenceResourceDeletion {
-                resource_key,
-                release,
-                attempt,
-            }
-        };
+        // An attempt-bound release is the monotone release through the
+        // attempt (#2447 review), which recovers a fence whose own release
+        // was lost; a legacy attempt-less release stays the legacy release.
+        let command =
+            nanobpmn_engine_core::fence_frame_command(resource_key, release, attempt);
         self.apply_partition_command_ref(key, command, operation_reference)
             .await
             .map(|_| ())
