@@ -129,7 +129,8 @@ is then remote for every browser. `NANOBPM_CONSOLE_REMOTE=on` alone is not
 enough for browser access: the bearer token also guards `/console` and its
 assets, and a browser navigation sends no `Authorization` header, so it gets
 HTTP 401. To open the console through the published port, put a
-token-injecting reverse proxy in front of the container as described in
+token-injecting reverse proxy that authenticates its users in front of the
+container as described in
 [Behind a reverse proxy](#behind-a-reverse-proxy), and set
 `NANOBPM_CONSOLE_REMOTE=on`.
 
@@ -149,6 +150,14 @@ loopback. For `tailscale serve`, nginx or a similar same-host proxy:
    `NANOBPM_ALLOWED_HOSTS`. The console checks `Host`, `X-Forwarded-Host`
    and `Origin` on its own, so such a host name also needs
    `NANOBPM_CONSOLE_REMOTE=on`, even for a browser on the same machine.
+
+**Security warning.** A proxy that injects the token gives every client that
+can reach the proxy full, authenticated API and console access: the gateway
+can no longer tell users apart. The proxy must therefore authenticate users
+itself (for example SSO, basic auth or client certificates), or be reachable
+only by trusted users (for example `tailscale serve` on a private tailnet,
+never `tailscale funnel` or a public listener). Never expose a
+token-injecting proxy to the internet without its own authentication.
 
 The complete walk-through is in
 [`docs/getting-started.md`](getting-started.md#2-start-nano).
