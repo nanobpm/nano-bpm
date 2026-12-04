@@ -545,7 +545,7 @@ impl Engine {
                 // A definition fenced by an in-flight deletion admits no new
                 // instance on this partition (#2279): retryable.
                 if resource_deletion::creation_fenced(
-                    self.state.deletion_fenced_resources.contains(&resolved_key),
+                    self.state.deletion_fence_active(resolved_key, self.now),
                 ) {
                     return Err(EngineError::ResourceDeletionInProgress {
                         resource_key: resolved_key,
@@ -2994,7 +2994,7 @@ impl Engine {
                             });
                         }
                         if resource_deletion::creation_fenced(
-                            self.state.deletion_fenced_resources.contains(&p.key),
+                            self.state.deletion_fence_active(p.key, self.now),
                         ) {
                             return Err(EngineError::ResourceDeletionInProgress {
                                 resource_key: p.key,
@@ -3023,9 +3023,7 @@ impl Engine {
                 // before minting anything, exactly as the scoped form does.
                 for (definition_key, definition) in &candidates {
                     if resource_deletion::creation_fenced(
-                        self.state
-                            .deletion_fenced_resources
-                            .contains(definition_key),
+                        self.state.deletion_fence_active(*definition_key, self.now),
                     ) && definition.elements.values().any(|e| {
                         e.parent.is_none()
                             && matches!(&e.kind, ElementKind::ConditionalStartEvent { condition }
@@ -3042,9 +3040,7 @@ impl Engine {
                 // definition whatever the condition reads (#2279 review).
                 candidates.retain(|(definition_key, _)| {
                     !resource_deletion::creation_fenced(
-                        self.state
-                            .deletion_fenced_resources
-                            .contains(definition_key),
+                        self.state.deletion_fence_active(*definition_key, self.now),
                     )
                 });
                 candidates.sort_by(|a, b| a.1.id.cmp(&b.1.id));
@@ -3826,20 +3822,23 @@ impl Engine {
                 // instances of the definition resident on this partition at
                 // this log position.
                 let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
-                let fenced = self.state.deletion_fenced_resources.contains(&resource_key);
+                let held = self.state.deletion_fenced_resources.contains(&resource_key);
                 if release {
-                    if resource_deletion::release_emits(fenced) {
+                    // A lapsed fence (#2447) is still lifted, so its record clears.
+                    if resource_deletion::release_emits(held) {
                         self.emit(
                             &mut log,
                             Event::ResourceDeletionFenceChanged {
                                 partition: self.partition_id,
                                 resource_key,
                                 fenced: false,
+                                expires_at: None,
                             },
                         );
                     }
                 } else {
                     let live = self.state.live_instances_of_definition(resource_key);
+                    let fenced = self.state.deletion_fence_active(resource_key, self.now);
                     // Decide: the pure kernel.
                     match resource_deletion::fence_step(tombstoned, fenced, live) {
                         resource_deletion::FenceStep::RejectLiveInstances => {
@@ -3848,18 +3847,22 @@ impl Engine {
                                 live_instances: live,
                             });
                         }
-                        resource_deletion::FenceStep::Fence => {
+                        // Install, or refresh the deadline of a fence already
+                        // in force (#2447): both re-arm it from this command's
+                        // log time, identically on every replica.
+                        resource_deletion::FenceStep::Fence
+                        | resource_deletion::FenceStep::Refresh => {
                             self.emit(
                                 &mut log,
                                 Event::ResourceDeletionFenceChanged {
                                     partition: self.partition_id,
                                     resource_key,
                                     fenced: true,
+                                    expires_at: Some(resource_deletion::fence_deadline(self.now)),
                                 },
                             );
                         }
-                        resource_deletion::FenceStep::AlreadyFenced
-                        | resource_deletion::FenceStep::AlreadyDeleted => {}
+                        resource_deletion::FenceStep::AlreadyDeleted => {}
                     }
                 }
             }
@@ -4022,9 +4025,7 @@ impl Engine {
                 // create does, so a target fenced by an in-flight deletion
                 // refuses it retryably (#2279).
                 if resource_deletion::creation_fenced(
-                    self.state
-                        .deletion_fenced_resources
-                        .contains(&target_process_definition_key),
+                    self.state.deletion_fence_active(target_process_definition_key, self.now),
                 ) {
                     return Err(EngineError::ResourceDeletionInProgress {
                         resource_key: target_process_definition_key,
@@ -4815,7 +4816,7 @@ impl Engine {
                             .state
                             .suspended_process_definitions
                             .contains(&target_key),
-                        target_fenced: self.state.deletion_fenced_resources.contains(&target_key),
+                        target_fenced: self.state.deletion_fence_active(target_key, self.now),
                     },
                 );
                 // A start held back by an in-flight deletion (#2279): reject

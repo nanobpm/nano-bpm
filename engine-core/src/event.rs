@@ -484,6 +484,12 @@ pub enum Event {
         partition: u64,
         resource_key: Key,
         fenced: bool,
+        /// #2447: the engine-time deadline at which an installed fence lapses
+        /// on its own (`fence_deadline` of the fencing command's log time).
+        /// `None` on a release, and on records written before #2447 (a fence
+        /// that never lapses). Additive, `serde(default)`.
+        #[cfg_attr(feature = "serde", serde(default))]
+        expires_at: Option<u64>,
     },
 
     /// A cluster variable was created (#1657; Zeebe `ClusterVariableIntent.CREATED`)

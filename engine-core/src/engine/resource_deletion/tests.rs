@@ -138,7 +138,7 @@ fn fence_step_is_exact_over_every_input() {
                 } else if live > 0 {
                     FenceStep::RejectLiveInstances
                 } else if fenced {
-                    FenceStep::AlreadyFenced
+                    FenceStep::Refresh
                 } else {
                     FenceStep::Fence
                 };
@@ -150,4 +150,25 @@ fn fence_step_is_exact_over_every_input() {
     assert!(!release_emits(false));
     assert!(creation_fenced(true));
     assert!(!creation_fenced(false));
+}
+
+/// #2447: the fence lapse decision over every input around the deadline. An
+/// unheld fence is never active, a deadline-less (pre-#2447) fence always is,
+/// and a deadline holds strictly before it.
+#[test]
+fn fence_active_is_exact_around_the_deadline() {
+    for held in [false, true] {
+        for deadline in [None, Some(0u64), Some(10), Some(u64::MAX)] {
+            for now in [0u64, 9, 10, 11, u64::MAX] {
+                let expected = held && deadline.is_none_or(|d| now < d);
+                assert_eq!(
+                    fence_active(held, deadline, now),
+                    expected,
+                    "{held} {deadline:?} {now}"
+                );
+            }
+        }
+    }
+    assert_eq!(fence_deadline(5), 5 + RESOURCE_DELETION_FENCE_TTL_MS);
+    assert_eq!(fence_deadline(u64::MAX), u64::MAX);
 }

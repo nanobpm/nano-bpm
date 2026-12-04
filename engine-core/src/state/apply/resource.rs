@@ -258,12 +258,26 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
 
 /// Applies [`Event::ResourceDeletionFenceChanged`] (#2279): installs or lifts
 /// the cross-partition start fence of a resource deletion. Idempotent.
-pub(super) fn apply_resource_deletion_fence(state: &mut State, resource_key: Key, fenced: bool) {
+pub(super) fn apply_resource_deletion_fence(
+    state: &mut State,
+    resource_key: Key,
+    fenced: bool,
+    expires_at: Option<u64>,
+) {
     state.resource_deletion_fence_used = true;
     if fenced {
         state.deletion_fenced_resources.insert(resource_key);
+        match expires_at {
+            Some(deadline) => {
+                state.deletion_fence_expiry.insert(resource_key, deadline);
+            }
+            None => {
+                state.deletion_fence_expiry.remove(&resource_key);
+            }
+        }
     } else {
         state.deletion_fenced_resources.remove(&resource_key);
+        state.deletion_fence_expiry.remove(&resource_key);
     }
 }
 
@@ -281,6 +295,7 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
     // The deletion completes the fence (#2279): the tombstone now refuses
     // new instances on its own.
     state.deletion_fenced_resources.remove(&key);
+    state.deletion_fence_expiry.remove(&key);
     match kind {
         crate::engine::resource_deletion::DeletedResourceKind::Process => {
             let removed = remove_version(

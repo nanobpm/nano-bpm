@@ -117,9 +117,30 @@ fn resource_deletion_fence_step_exact() {
     assert!((step == FenceStep::AlreadyDeleted) == tombstoned);
     assert!((step == FenceStep::RejectLiveInstances) == (!tombstoned && live > 0));
     assert!((step == FenceStep::Fence) == (!tombstoned && live == 0 && !fenced));
-    assert!((step == FenceStep::AlreadyFenced) == (!tombstoned && live == 0 && fenced));
+    assert!((step == FenceStep::Refresh) == (!tombstoned && live == 0 && fenced));
     kani::cover!(step == FenceStep::AlreadyDeleted);
     kani::cover!(step == FenceStep::RejectLiveInstances);
-    kani::cover!(step == FenceStep::AlreadyFenced);
+    kani::cover!(step == FenceStep::Refresh);
     kani::cover!(step == FenceStep::Fence);
+}
+
+/// #2447: a fence lapses exactly at its deadline, a deadline-less (legacy)
+/// fence never lapses, an unheld fence is never in force, and a fence
+/// installed at `now` is in force at `now` (the TTL is positive) without
+/// overflowing.
+#[kani::proof]
+fn resource_deletion_fence_lapse_exact() {
+    let held: bool = kani::any();
+    let has_deadline: bool = kani::any();
+    let deadline: u64 = kani::any();
+    let now: u64 = kani::any();
+    let expires_at = if has_deadline { Some(deadline) } else { None };
+    let active = fence_active(held, expires_at, now);
+    assert!(active == (held && (!has_deadline || now < deadline)));
+    let installed: u64 = kani::any();
+    kani::assume(installed < u64::MAX - RESOURCE_DELETION_FENCE_TTL_MS);
+    assert!(fence_active(true, Some(fence_deadline(installed)), installed));
+    kani::cover!(held && has_deadline && !active);
+    kani::cover!(held && has_deadline && active);
+    kani::cover!(held && !has_deadline);
 }

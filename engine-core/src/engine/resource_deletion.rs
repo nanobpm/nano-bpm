@@ -52,6 +52,34 @@ pub fn distributed_step(tombstoned: bool) -> DeletionStep {
     }
 }
 
+/// How long a cross-partition deletion fence holds before it lapses on its
+/// own (#2447), in engine milliseconds. A fence is installed at the fencing
+/// command's log time `now` (replicated in the log entry, so every replica
+/// computes the same deadline) and stops refusing creations at
+/// `now + RESOURCE_DELETION_FENCE_TTL_MS`. It bounds the damage of an owner
+/// that crashed or lost quorum between fencing and deciding/releasing: the
+/// partition self-heals deterministically instead of refusing new instances
+/// forever. The owner decides the deletion only while its fences are well
+/// inside this window (see `server`'s `RESOURCE_DELETION_DECIDE_BUDGET`).
+pub const RESOURCE_DELETION_FENCE_TTL_MS: u64 = 300_000;
+
+/// The deadline of a fence installed (or refreshed) at log time `now`.
+/// Saturating, so the kernel is total.
+pub fn fence_deadline(now: u64) -> u64 {
+    now.saturating_add(RESOURCE_DELETION_FENCE_TTL_MS)
+}
+
+/// Whether a held fence is still in force at log time `now` (#2447). A fence
+/// recorded without a deadline (installed before #2447) never lapses on its
+/// own, exactly as before.
+pub fn fence_active(held: bool, expires_at: Option<u64>, now: u64) -> bool {
+    match expires_at {
+        _ if !held => false,
+        None => true,
+        Some(deadline) => now < deadline,
+    }
+}
+
 /// What a `FenceResourceDeletion` command does on one partition (#2279).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FenceStep {
@@ -60,8 +88,9 @@ pub enum FenceStep {
     /// Instances of the definition are still live on this partition: the
     /// deletion is rejected, and nothing is fenced.
     RejectLiveInstances,
-    /// The fence is already held: emit nothing (idempotent retry).
-    AlreadyFenced,
+    /// The fence is already in force: re-emit it with a fresh deadline
+    /// (#2447), so a retried deletion's fence never lapses mid-decision.
+    Refresh,
     /// Install the fence: emit `ResourceDeletionFenced`.
     Fence,
 }
@@ -70,14 +99,16 @@ pub enum FenceStep {
 /// (#2279). The fence is checked at the partition's own log position, so a
 /// `CreateInstance` ordered before it is counted as live here, and one ordered
 /// after it is rejected by [`creation_fenced`]. There is no window between
-/// the live check and the fence.
+/// the live check and the fence. `fenced` is whether the fence is in force
+/// ([`fence_active`]): a lapsed fence is re-installed only after the live
+/// instances created since it lapsed are counted again.
 pub fn fence_step(tombstoned: bool, fenced: bool, live_instances: usize) -> FenceStep {
     if tombstoned {
         FenceStep::AlreadyDeleted
     } else if live_instances > 0 {
         FenceStep::RejectLiveInstances
     } else if fenced {
-        FenceStep::AlreadyFenced
+        FenceStep::Refresh
     } else {
         FenceStep::Fence
     }

@@ -3016,6 +3016,14 @@ pub struct State {
     /// older snapshots deserialize with none fenced.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deletion_fenced_resources: BTreeSet<Key>,
+    /// #2447: the engine-time deadline of each held fence in
+    /// `deletion_fenced_resources` that carries one. A key without an entry
+    /// holds a pre-#2447 fence that never lapses. Maintained together with
+    /// `deletion_fenced_resources` by the same appliers. Read it only through
+    /// [`State::deletion_fence_active`]. `serde(default)` so older snapshots
+    /// deserialize with no deadlines.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deletion_fence_expiry: BTreeMap<Key, u64>,
     /// One-way latch (#2279): this partition has applied a
     /// `ResourceDeletionFenceChanged` record. See
     /// `Engine::resource_deletion_fence_ever_used`. `serde(default)` so older
@@ -4843,6 +4851,18 @@ impl State {
         } else {
             None
         }
+    }
+
+    /// Whether a cross-partition deletion fence (#2279) on `key` is in force
+    /// at engine log time `now`: held and not lapsed (#2447). The single read
+    /// path every creation site (create, dispatched start, conditional start,
+    /// call-activity spawn, migration) and the fence decision use.
+    pub fn deletion_fence_active(&self, key: Key, now: u64) -> bool {
+        crate::engine::resource_deletion::fence_active(
+            self.deletion_fenced_resources.contains(&key),
+            self.deletion_fence_expiry.get(&key).copied(),
+            now,
+        )
     }
 
     /// The number of resident live (active, suspended or terminating)
