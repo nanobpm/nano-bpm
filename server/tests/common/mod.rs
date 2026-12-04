@@ -45,6 +45,33 @@ pub fn server_command() -> Command {
         use std::os::unix::process::CommandExt;
         command.process_group(0);
     }
+    // The server lives in its own process group, so nextest's timeout kill of
+    // the test process does not reach it and `Drop` never runs: the server
+    // would outlive the test and pile up on the runner (#2422). Ask the kernel
+    // to SIGKILL it when the spawning thread dies.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::process::CommandExt;
+        // Captured before the fork: if the parent dies between fork and
+        // `prctl`, the child is already reparented and the death signal never
+        // fires, so re-check `getppid()` after arming it and refuse to exec.
+        // SAFETY: `getpid` cannot fail and touches no shared state.
+        let parent = unsafe { libc::getpid() };
+        // SAFETY: `prctl` and `getppid` are async-signal-safe and touch no
+        // shared state.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent {
+                    // No allocation after fork: use a raw errno.
+                    return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                }
+                Ok(())
+            });
+        }
+    }
     command
 }
 
