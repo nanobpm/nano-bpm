@@ -3020,6 +3020,17 @@ pub struct State {
         serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
     )]
     pub staged_deployment_install_unit: u64,
+    /// Whether this partition has EVER staged a deployment install unit
+    /// (#2387). One-way and snapshot-persisted, so the
+    /// `staged-deployment-install-v1` peer requirement (and the leader's
+    /// staged-install latch) survives a process restart after the buffer has
+    /// drained. Omitted when `false` so an unused partition keeps its
+    /// pre-#2387 snapshot encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub staged_deployment_install_ever_used: bool,
     /// The last batch position staged into the buffer (#2387; `0` after a
     /// `Begin` or when empty): only position `seq + 1` of the staged unit is
     /// accepted next. Omitted when `0`.

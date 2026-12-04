@@ -26124,7 +26124,7 @@ impl ServerImpl {
                         engine.event_gateway_runtime_latched(),
                         engine.message_correlation_ack_v2_required(),
                         engine.resource_deletion_ever_used(),
-                        engine.deployment_install_staging_pending(),
+                        engine.deployment_install_staging_ever_used(),
                     ]
                 }),
             )
@@ -26797,6 +26797,14 @@ impl ServerImpl {
     /// its callee.
     async fn staged_install_enabled(&self) -> bool {
         use nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL as F;
+        if self.peers.requires_feature(F) {
+            return true;
+        }
+        // The in-memory latch is lost on restart: re-seed it from the sticky,
+        // snapshot-persisted engine fact (`deployment_install_staging_ever_used`)
+        // so a recovered leader of an upgraded cluster keeps staging while a
+        // peer is down.
+        let _ = self.required_cluster_features().await;
         if self.peers.requires_feature(F) {
             return true;
         }
@@ -40272,12 +40280,55 @@ mod clustered_startup_tests {
             num_partitions: 1,
             replication_factor: 2,
         };
-        let server = build_server_in_memory(vec![Journal::in_memory_from_events(0, Vec::new())], topology);
+        let server = build_server_in_memory(
+            vec![Journal::in_memory_from_events(0, Vec::new())],
+            topology,
+        );
         server.peers.fail_node(1).await;
         assert!(!server.peers.all_peers_support(F).await, "precondition");
         assert!(!server.staged_install_enabled().await);
         server.peers.require_feature(F).await;
         assert!(server.staged_install_enabled().await);
+    }
+
+    /// #2387 adversarial review: the staged-install latch survives a restart.
+    /// A recovered journal whose staged unit already committed (buffer empty)
+    /// still requires staging, so a leader restarted while a peer is down
+    /// keeps staging oversized installs instead of downgrading to `Publish`.
+    #[tokio::test]
+    async fn staged_install_stays_enabled_after_restart_with_drained_buffer() {
+        use nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL as F;
+        let journal = Journal::in_memory_from_events(
+            0,
+            vec![
+                Event::DeploymentInstallStaged {
+                    records: Vec::new(),
+                    unit: 7,
+                    seq: 0,
+                },
+                Event::DeploymentInstallStagingCleared {},
+            ],
+        );
+        assert!(
+            !journal.engine().deployment_install_staging_pending(),
+            "precondition: buffer drained"
+        );
+        assert!(journal.engine().deployment_install_staging_ever_used());
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![journal], topology);
+        server.peers.fail_node(1).await;
+        assert!(!server.peers.requires_feature(F), "precondition");
+        assert!(!server.peers.all_peers_support(F).await, "precondition");
+        assert!(server.staged_install_enabled().await);
+        assert!(server.peers.requires_feature(F));
     }
 
     /// #1954 review: a node recovering persisted resource-deletion tombstones

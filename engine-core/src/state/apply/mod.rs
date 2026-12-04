@@ -51,6 +51,7 @@ pub fn apply(state: &mut State, event: &Event) {
         // unit's commit batch publishes them as ordinary deployment events.
         Event::DeploymentInstallStaged { records, unit, seq } => {
             state.staged_deployment_install_unit = *unit;
+            state.staged_deployment_install_ever_used = true;
             state.staged_deployment_install_seq = *seq;
             for record in records {
                 state.staged_deployment_install_bytes = state

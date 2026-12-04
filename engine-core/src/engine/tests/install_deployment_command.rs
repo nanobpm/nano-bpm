@@ -548,3 +548,26 @@ fn the_staged_byte_total_is_rebuilt_by_replay_and_reset_by_commit() {
     let replayed = Engine::replay_partition(1, journal);
     assert_eq!(replayed.state().staged_deployment_install_bytes, 0);
 }
+
+/// #2387 adversarial review: "ever staged" is sticky and snapshot-persisted,
+/// so the `staged-deployment-install-v1` requirement survives a drained buffer
+/// and a restart (snapshot -> serde round trip -> recovery).
+#[cfg(feature = "serde")]
+#[test]
+fn staged_install_ever_used_survives_drain_and_snapshot() {
+    let mut engine = Engine::new();
+    assert!(!engine.deployment_install_staging_ever_used());
+    engine.apply_replayed_events([
+        Event::DeploymentInstallStaged {
+            records: Vec::new(),
+            unit: 7,
+            seq: 0,
+        },
+        Event::DeploymentInstallStagingCleared {},
+    ]);
+    assert!(!engine.deployment_install_staging_pending());
+    assert!(engine.deployment_install_staging_ever_used());
+    let json = serde_json::to_string(&engine.snapshot()).expect("serialize");
+    let recovered = Engine::from_snapshot(serde_json::from_str(&json).expect("deserialize"));
+    assert!(recovered.deployment_install_staging_ever_used());
+}
