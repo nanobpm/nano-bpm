@@ -40,10 +40,23 @@ on:
   push:
     tags: ['v*']          # cut binaries on each tagged nanobpmn release
   workflow_dispatch:
+  # No-publish dry run (#2451): a PR that changes the gateway's dependency graph
+  # (e.g. the C-backed aws-lc-sys TLS provider) cross-builds EVERY release target
+  # with this exact recipe, so a target that cannot build fails on the PR instead
+  # of at the next tag. Nothing is published: `publish` and `prune-allowlist`
+  # are tag-only (`github.ref_type == 'tag'`), and a pull_request run has no
+  # access to the release environment's secrets.
+  pull_request:
+    paths:
+      - server/Cargo.lock
+      - server/crates/nano-tls/**
+      - .github/workflows/publish-c8ctl-binaries.yml
 
 concurrency:
-  group: publish-c8ctl-binaries
-  cancel-in-progress: false
+  # Releases serialize on one group; PR dry runs get a per-PR group that a newer
+  # push cancels, so they never queue behind (or block) a release.
+  group: ${{ github.event_name == 'pull_request' && format('publish-c8ctl-binaries-pr-{0}', github.event.pull_request.number) || 'publish-c8ctl-binaries' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
