@@ -1289,7 +1289,11 @@ fn delete_history_intent_is_history_kinds_only_and_sticky() {
     // Explicit expectations (not derived from `has_deletable_history`), so a
     // predicate regression that admits a form or generic resource fails here.
     for (key, kind, expected) in [
-        (20, DeletedResourceKind::Process, Some(DeletedResourceKind::Process)),
+        (
+            20,
+            DeletedResourceKind::Process,
+            Some(DeletedResourceKind::Process),
+        ),
         (
             21,
             DeletedResourceKind::DecisionRequirements,
