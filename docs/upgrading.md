@@ -94,10 +94,15 @@ On every node:
    clear on plain `ws://`. With `NANOBPMN_INTERNAL_ADDR` set, `/cluster` is
    served only by that separate TLS listener, while peers still dial the
    advertised `NANOBPMN_NODES` URL plus `/cluster`. So each node's advertised
-   `https://` URL must reach its internal listener: advertise the
-   `NANOBPMN_INTERNAL_ADDR` host:port itself, or route `<url>/cluster` to it
-   through your load balancer or proxy. Pointing the URL at the public gateway
-   port does not work (that port speaks plain HTTP).
+   `https://` URL must route `<url>/cluster` to its internal listener. The
+   console's health and metrics probes use the same advertised URL for
+   `/v2/topology` and `/metrics`, which the internal listener does not serve.
+   So put an HTTPS proxy or load balancer in front of each node that routes
+   `/cluster` to the `NANOBPMN_INTERNAL_ADDR` listener and every other path to
+   the public gateway. Advertising the internal listener directly connects
+   peers, but the console then reports healthy peers as unreachable; pointing
+   the URL at the public gateway port alone does not work either (that port
+   speaks plain HTTP and does not serve `/cluster`).
 3. Nodes on separate hosts listen on a non-loopback address, so they also need
    `--listen <ip>` (or `NANOBPM_LISTEN`) and the same `NANOBPM_API_TOKEN` on
    every node: members send it on their calls to each other.
@@ -120,8 +125,13 @@ docker run -p 8080:8080 \
 ```
 
 Container health checks can keep using `/health` without a token. The console
-is then remote for every browser, so set `NANOBPM_CONSOLE_REMOTE=on` if users
-open it through the published port.
+is then remote for every browser. `NANOBPM_CONSOLE_REMOTE=on` alone is not
+enough for browser access: the bearer token also guards `/console` and its
+assets, and a browser navigation sends no `Authorization` header, so it gets
+HTTP 401. To open the console through the published port, put a
+token-injecting reverse proxy in front of the container as described in
+[Behind a reverse proxy](#behind-a-reverse-proxy), and set
+`NANOBPM_CONSOLE_REMOTE=on`.
 
 #### Behind a reverse proxy
 
