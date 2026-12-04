@@ -8,9 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
     adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, gate_activated,
-    limit_error_message, message_start_lock, migration, opens_start_chain, publication_decision,
-    resource_deletion, start_message_guard, step_guard, Drive, Engine, EngineError, Paused,
-    RunToCompletion, Step, StepDriver,
+    install_stage, limit_error_message, message_start_lock, migration, opens_start_chain,
+    publication_decision, resource_deletion, start_message_guard, step_guard, Drive, Engine,
+    EngineError, Paused, RunToCompletion, Step, StepDriver,
 };
 use crate::command::Command;
 use crate::event::{Event, MessageStartCorrelation};
@@ -122,7 +122,12 @@ impl Engine {
         // command applied under a v2 envelope already answers in v2.
         self.emit_message_correlation_ack_v2_activation(log);
         self.emit_pending_correlation_ack(log);
-        self.emit_remote_buffered_delivery_activation(log);
+        // An install command's frame carries its records alone (#2387): the
+        // latch is left for the next command, whose envelope then re-arms
+        // the backlog scan the latch would otherwise end.
+        if !self.defer_gate_follow_ons {
+            self.emit_remote_buffered_delivery_activation(log);
+        }
         self.remote_backlog_scan_pending = false;
         // Every engine test exercises the parent -> children index the
         // cascade reads (#1827): a write path that bypassed it fails here.
@@ -138,6 +143,7 @@ impl Engine {
     pub(super) fn clear_command_scratch(&mut self) {
         self.operation_reference = None;
         self.terminal_deadline_stamps.clear();
+        self.defer_gate_follow_ons = false;
         self.buffer_candidates.clear();
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
@@ -214,10 +220,18 @@ impl Engine {
         self.pending_correlation_ack = None;
         self.buffer_candidates.clear();
         self.sweep_from = 0;
+        // A staged install `Commit` re-emits its whole unit into ONE atomic
+        // journal frame sized against `MAX_STAGED_INSTALL_BYTES` (#2387), so
+        // no install command may append unbudgeted follow-on events: the
+        // gate-opening backlog deliveries go to the next command instead.
+        self.defer_gate_follow_ons = matches!(
+            command,
+            Command::InstallDeployment { stage, .. } if !stage.is_publish()
+        );
         // The gate just opened (#1949): offer every open REMOTE subscription
         // that opened while it was closed its backlog on this command's
         // quiescent pass (the flag is cleared once the command applies).
-        if self.remote_backlog_scan_pending {
+        if self.remote_backlog_scan_pending && !self.defer_gate_follow_ons {
             let partition_id = self.partition_id;
             let remote_open: Vec<Key> = self
                 .state
@@ -3926,12 +3940,70 @@ impl Engine {
                 }
             }
 
-            Command::InstallDeployment { events } => {
+            Command::InstallDeployment { events, stage } => {
                 // Every carried deployment record, unconditionally (#2284): the
-                // emitted events depend on the command alone, so every replica
-                // journals the same records whatever it already holds.
-                for event in events {
-                    if event.is_deployment() {
+                // emitted events depend on the command and the log-derived
+                // staging buffer alone, so every replica journals the same
+                // records whatever definitions it already holds.
+                let carried: Vec<Event> = events.into_iter().filter(Event::is_deployment).collect();
+                // Gather (the staging buffer and its unit), then decide: the
+                // pure kernel. A batch of a unit other than the staged one
+                // stages and publishes nothing (#2387).
+                let step = install_stage::install_step(
+                    stage,
+                    !self.state.staged_deployment_install.is_empty()
+                        || self.state.staged_deployment_install_unit != 0,
+                    self.state.staged_deployment_install_unit,
+                    self.state.staged_deployment_install_seq,
+                );
+                // The unit's `Commit` re-emits every staged record into ONE
+                // atomic journal frame, so refuse a staged batch that would
+                // grow the unit past what that frame can carry (#2387).
+                if step.stage_carried || step.publish_staged {
+                    let staged_bytes = if step.publish_staged
+                        || matches!(stage, install_stage::InstallStage::Continue { .. })
+                    {
+                        self.state.staged_deployment_install_bytes
+                    } else {
+                        0
+                    };
+                    let carried_bytes = carried
+                        .iter()
+                        .map(Event::install_record_frame_bytes)
+                        .fold(0u64, u64::saturating_add);
+                    if !install_stage::staged_total_fits(staged_bytes, carried_bytes) {
+                        return Err(EngineError::StagedInstallTooLarge {
+                            staged_bytes,
+                            carried_bytes,
+                            limit: install_stage::MAX_STAGED_INSTALL_BYTES,
+                        });
+                    }
+                }
+                if step.discard_staged {
+                    self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
+                }
+                if step.stage_carried {
+                    // A staged unit publishes only on its commit batch (#2387),
+                    // so a create between batches never sees part of it. Every
+                    // accepted staged batch emits (even empty) so the buffer
+                    // takes its unit id and advances its position.
+                    self.emit(
+                        &mut log,
+                        Event::DeploymentInstallStaged {
+                            records: carried,
+                            unit: stage.unit(),
+                            seq: stage.seq(),
+                        },
+                    );
+                } else if step.publish_carried {
+                    if step.publish_staged {
+                        let staged = self.state.staged_deployment_install.clone();
+                        self.emit(&mut log, Event::DeploymentInstallStagingCleared {});
+                        for event in staged {
+                            self.emit(&mut log, event);
+                        }
+                    }
+                    for event in carried {
                         self.emit(&mut log, event);
                     }
                 }
@@ -5200,6 +5272,17 @@ impl Engine {
                 // strand a leader-local activation it never saw.
                 if lenient {
                     self.emit(&mut log, Event::LenientCompletionSet { lenient });
+                }
+            }
+            Command::ActivateDeploymentInstallStaging {} => {
+                // One-way (#2387): the latch is recorded once; a repeat is a
+                // no-op, so a re-proposal after a lost ack is harmless.
+                if !self.state.staged_deployment_install_ever_used {
+                    let partition = self.partition_id;
+                    self.emit(
+                        &mut log,
+                        Event::DeploymentInstallStagingActivated { partition },
+                    );
                 }
             }
         }

@@ -172,8 +172,10 @@ fn frame_compress(buf: &[u8], events: u64) -> Option<Vec<u8>> {
 }
 
 /// The largest payload one atomic frame can carry: the frame header stores the
-/// payload lengths as `u32`.
-pub(crate) const MAX_ATOMIC_FRAME_BYTES: usize = u32::MAX as usize;
+/// payload lengths as `u32`. Derived from engine-core's single source of truth,
+/// which also bounds a staged install unit's `Commit` frame (#2387).
+pub(crate) const MAX_ATOMIC_FRAME_BYTES: usize =
+    nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES as usize;
 
 /// Frames `buf` (newline-terminated records) as ONE all-or-nothing journal
 /// record (#1405): the reader ([`decode_segment_bytes`]) drops a torn frame

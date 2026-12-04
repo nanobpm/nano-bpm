@@ -190,7 +190,8 @@ impl Engine {
             | Command::CompleteAgentInstance { .. }
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
-            | Command::SetLenientCompletion { .. } => false,
+            | Command::SetLenientCompletion { .. }
+            | Command::ActivateDeploymentInstallStaging {} => false,
         }
     }
 

@@ -19,7 +19,7 @@
 mod boundary_ledger;
 pub mod cluster_join;
 
-use nanobpmn_engine_core::Event;
+use nanobpmn_engine_core::{Event, InstallStage};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -522,6 +522,7 @@ mod lease_contract_tests {
             version: INSTALL_INTO_PARTITION_VERSION,
             partition: 2,
             events: Vec::new(),
+            stage: InstallStage::Publish,
         };
         let wire = serde_json::to_value(&frame).unwrap();
         assert_eq!(wire["type"], "installDeploymentIntoPartition");
@@ -652,9 +653,26 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// The [`ClientFrame::InstallDeploymentIntoPartition`] format this build
-/// speaks (#2284). A receiver refuses every other version.
+/// The [`ClientFrame::InstallDeploymentIntoPartition`] format of an
+/// unstaged (single-batch) install (#2284).
 pub const INSTALL_INTO_PARTITION_VERSION: u32 = 1;
+/// The [`ClientFrame::InstallDeploymentIntoPartition`] format of a STAGED
+/// install batch (#2387): a peer predating staged publication refuses it
+/// (unknown version) instead of ignoring the stage and publishing the batch
+/// at once.
+pub const INSTALL_INTO_PARTITION_VERSION_STAGED: u32 = 2;
+
+/// The frame version an install batch at `stage` is sent under (#2387): the
+/// single derivation used both by the sender and by the receiver's check,
+/// so the two cannot drift. A receiver refuses a frame whose version
+/// disagrees with its stage.
+pub fn install_into_partition_version_for(stage: nanobpmn_engine_core::InstallStage) -> u32 {
+    if stage.is_publish() {
+        INSTALL_INTO_PARTITION_VERSION
+    } else {
+        INSTALL_INTO_PARTITION_VERSION_STAGED
+    }
+}
 
 /// Client → server frames.
 ///
@@ -847,6 +865,12 @@ pub enum ClientFrame {
         version: u32,
         partition: u64,
         events: Vec<Event>,
+        /// Where this batch sits in a staged install unit (#2387). Additive:
+        /// absent decodes as `Publish` and is omitted when `Publish`; a
+        /// staged batch is sent under
+        /// [`INSTALL_INTO_PARTITION_VERSION_STAGED`].
+        #[serde(default, skip_serializing_if = "InstallStage::is_publish")]
+        stage: InstallStage,
     },
     /// **Intra-cluster only.** A gateway fans a published message out to this peer
     /// so it correlates the message against the subscriptions on *its* owned

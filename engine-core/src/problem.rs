@@ -164,6 +164,7 @@ impl EngineError {
             | E::InvalidProcessModel { .. }
             | E::JobUpdateInvalid { .. }
             | E::AgentHistoryInvalid { .. }
+            | E::StagedInstallTooLarge { .. }
             | E::AgentInstanceElementNotEligible { .. }
             | E::AgentInstanceMissingAgentDefinition { .. }
             | E::AgentInstanceJobRequiredForHistory { .. }

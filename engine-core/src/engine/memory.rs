@@ -146,6 +146,7 @@ impl Engine {
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
             remote_backlog_scan_pending: false,
+            defer_gate_follow_ons: false,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),

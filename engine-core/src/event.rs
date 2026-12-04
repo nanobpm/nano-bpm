@@ -1384,6 +1384,39 @@ pub enum Event {
         revision: u64,
     },
 
+    /// Deployment records of an install unit too large for one replicated
+    /// command, STAGED on this partition (#2387,
+    /// [`crate::Command::InstallDeployment`] with a `Begin`/`Continue`
+    /// stage): appended to the staging buffer, invisible to definition
+    /// resolution until the unit's `Commit` batch publishes them, so a
+    /// create landing between two batches never sees a partial unit.
+    /// `unit` is the staged unit's id (the buffer adopts it), so a later
+    /// batch of a different, interleaved unit is refused. Additive,
+    /// replay-safe new variant.
+    DeploymentInstallStaged {
+        records: Vec<Event>,
+        #[cfg_attr(feature = "serde", serde(default))]
+        unit: u64,
+        /// The batch's position in its unit (`0` for `Begin`): the buffer
+        /// adopts it, so only the unit's next batch is accepted.
+        #[cfg_attr(feature = "serde", serde(default))]
+        seq: u64,
+    },
+
+    /// The install staging buffer was emptied (#2387): by a `Begin` batch
+    /// discarding a stale partial unit, or by a `Commit` batch immediately
+    /// before it publishes the staged records. Additive, replay-safe new
+    /// variant.
+    DeploymentInstallStagingCleared {},
+
+    /// The deployment partition recorded that this cluster crossed the
+    /// staged-deployment-install upgrade boundary (#2387, proposed by
+    /// [`crate::Command::ActivateDeploymentInstallStaging`]). One-way latch,
+    /// journaled so replay and snapshots restore it on every replica: from
+    /// here on the retained log depends on `staged-deployment-install-v1`.
+    /// Partition-level; names no instance. Additive, replay-safe new variant.
+    DeploymentInstallStagingActivated { partition: u64 },
+
     /// A business id was assigned to a root process instance as part of a job
     /// completion (Camunda 8.10 `JobCompletionRequest.businessId`). Emitted at
     /// most once per instance, immediately before the completing
@@ -2691,6 +2724,33 @@ pub enum Event {
 }
 
 impl Event {
+    /// A cheap estimate of this record's payload inside an install command:
+    /// the verbatim source a deployment record carries, else a small
+    /// constant. The single estimate behind
+    /// [`crate::Command::approx_bytes`] for `InstallDeployment` and
+    /// [`Event::install_record_frame_bytes`].
+    pub fn install_record_approx_bytes(&self) -> u64 {
+        match self {
+            Event::ProcessDeployed { process, .. } => process.xml.len() as u64,
+            Event::FormDeployed { schema, .. } => schema.len() as u64,
+            Event::GenericResourceDeployed { content, .. } => content.len() as u64,
+            _ => 64,
+        }
+    }
+
+    /// This record's footprint in the atomic journal frame a staged
+    /// install unit's `Commit` re-emits it into (#2387): the larger of its
+    /// serialized length (under `serde`) and
+    /// [`Event::install_record_approx_bytes`], plus the per-record journal
+    /// framing. Deterministic, so every replica tracks the same staged
+    /// total.
+    pub fn install_record_frame_bytes(&self) -> u64 {
+        let bytes = self.install_record_approx_bytes();
+        #[cfg(feature = "serde")]
+        let bytes = bytes.max(serde_json::to_vec(self).map_or(u64::MAX, |v| v.len() as u64));
+        bytes.saturating_add(crate::engine::install_stage::STAGED_INSTALL_RECORD_OVERHEAD_BYTES)
+    }
+
     /// Whether this event is one of the loss-lifecycle variants the #1608
     /// settlement backfill folds (`OrphanStampSuperseded`,
     /// `VariablesLostQuarantined`, `ProcessInstanceCompleted`,
@@ -2863,6 +2923,9 @@ impl Event {
             | Event::ClusterVariableDeleted { .. }
             | Event::StartInstanceDispatched { .. }
             | Event::ProcessDefinitionSuspensionChanged { .. }
+            | Event::DeploymentInstallStaged { .. }
+            | Event::DeploymentInstallStagingCleared {}
+            | Event::DeploymentInstallStagingActivated { .. }
             | Event::ResourceDeleted { .. }
             | Event::ResourceDeletionFenceChanged { .. }
             | Event::MessageStartLockAcquired { .. }
@@ -3077,6 +3140,7 @@ impl Event {
             | Event::RemoteBufferedDeliveryActivated { partition }
             | Event::EventGatewayRuntimeActivated { partition }
             | Event::MessageCorrelationAckV2Activated { partition }
+            | Event::DeploymentInstallStagingActivated { partition }
             // #2279: names a FOREIGN (deployment-partition) resource key.
             | Event::ResourceDeletionFenceChanged { partition, .. } => *partition,
             // A message key is a PUBLICATION identity shared by every partition
@@ -3178,6 +3242,13 @@ impl Event {
                 process_definition_key,
                 ..
             } => m = m.max(*process_definition_key),
+            // Staged install records (#2387) carry the keys of the records
+            // they stage, exactly as the published records will.
+            Event::DeploymentInstallStaged { records, .. } => {
+                for record in records {
+                    m = m.max(record.max_key());
+                }
+            }
             // Routes with the deploy it undoes (the deployment partition); a
             // non-minting record, so it never advances the allocator.
             Event::ResourceDeleted { resource_key, .. } => m = m.max(*resource_key),

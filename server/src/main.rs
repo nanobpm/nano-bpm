@@ -8261,6 +8261,16 @@ const DEPLOYMENT_INSTALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// (#2284); the worst-case shapes already carry maximal keys/versions.
 const INSTALL_RECORD_HEADROOM_BYTES: u64 = 256;
 
+/// The staged-install decision (#2387): staging requires a DURABLE
+/// partition-0 latch. A failed latch proposal fails the decision (the caller
+/// defers the install) instead of staging without a recoverable latch.
+fn staged_install_decision(
+    latched: bool,
+    latch_outcome: Result<(), (u16, String)>,
+) -> Result<bool, (u16, String)> {
+    latch_outcome.map(|()| latched)
+}
+
 /// Runs one install attempt under `limit`, mapping a timeout to a retryable
 /// 503 so the caller defers to the reconciler instead of blocking (#2284).
 async fn bounded_install(
@@ -26616,7 +26626,7 @@ impl ServerImpl {
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
             FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
-            FEATURE_RESOURCE_DELETION_FENCE as RDF,
+            FEATURE_RESOURCE_DELETION_FENCE as RDF, FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
@@ -26625,7 +26635,7 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 8] = [LC, CV, MB, MCA, EGR, MCA2, RD, RDF];
+        const FEATURES: [&str; 9] = [LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
@@ -26655,6 +26665,7 @@ impl ServerImpl {
                         engine.message_correlation_ack_v2_required(),
                         engine.resource_deletion_ever_used(),
                         engine.resource_deletion_fence_ever_used(),
+                        engine.deployment_install_staging_ever_used(),
                     ]
                 }),
             )
@@ -27316,6 +27327,89 @@ impl ServerImpl {
         }
     }
 
+    /// Whether oversized deployment-install units are staged (#2387) rather
+    /// than published piecemeal. ONE-WAY: the first time every member
+    /// advertises `staged-deployment-install-v1`, the feature is recorded as
+    /// required (refusing any later pre-staging peer), and from then on
+    /// staging stays on even while a member is unreachable —
+    /// `all_peers_support` counts an unreachable peer as unsupported, so
+    /// without the latch a one-node outage would downgrade an upgraded
+    /// cluster to independent `Publish` batches and expose a caller before
+    /// its callee.
+    ///
+    /// Staging is only reported once the partition-0 latch record is
+    /// durable: a failed latch proposal is an `Err` (the caller defers the
+    /// install to the reconciler), never "stage without a latch", which a
+    /// restarted partition-0-only leader could not recover.
+    async fn staged_install_enabled(&self) -> Result<bool, (u16, String)> {
+        let latched = self.staged_install_latched().await;
+        let outcome = if latched {
+            self.record_staged_install_latch_on_deployment_partition()
+                .await
+        } else {
+            Ok(())
+        };
+        staged_install_decision(latched, outcome)
+    }
+
+    /// The in-memory half of [`Self::staged_install_enabled`]: the peer
+    /// requirement, re-seeded after a restart from the sticky engine fact
+    /// (`deployment_install_staging_ever_used`, carried by the replicated
+    /// partition-0 latch record and by every staged target partition), else
+    /// established the first time every member advertises staging.
+    async fn staged_install_latched(&self) -> bool {
+        use nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL as F;
+        if self.peers.requires_feature(F) {
+            return true;
+        }
+        let _ = self.required_cluster_features().await;
+        if self.peers.requires_feature(F) {
+            return true;
+        }
+        if self.peers.all_peers_support(F).await {
+            self.peers.require_feature(F).await;
+            return true;
+        }
+        false
+    }
+
+    /// Raft-commits the staged-install latch on the DEPLOYMENT partition (0)
+    /// through [`Command::ActivateDeploymentInstallStaging`] (#2387), so every
+    /// replica of partition 0 — including a leader that hosts no target
+    /// partition and so never applies `DeploymentInstallStaged` — recovers
+    /// the `staged-deployment-install-v1` requirement identically after a
+    /// restart. A no-op once the local partition-0 engine carries the latch,
+    /// or when this node does not host partition 0. A failed proposal is
+    /// returned so the caller defers the install; the reconciler retries it
+    /// (the command is idempotent).
+    async fn record_staged_install_latch_on_deployment_partition(
+        &self,
+    ) -> Result<(), (u16, String)> {
+        if self.raft.get(0).is_none() {
+            return Ok(());
+        }
+        let Some(handle) = self.engine_handle_for(0) else {
+            return Ok(());
+        };
+        let latched = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(|journal| journal.engine().deployment_install_staging_ever_used()),
+        )
+        .await;
+        if matches!(latched, Ok(Some(true))) {
+            return Ok(());
+        }
+        let key = nanobpmn_engine_core::compose_key(0, 0);
+        bounded_install(DEPLOYMENT_INSTALL_TIMEOUT, 0, async {
+            let (_, commit) = self
+                .propose_partition_command(key, Command::ActivateDeploymentInstallStaging {}, false)
+                .await?;
+            commit.wait().await;
+            Ok(())
+        })
+        .await
+    }
+
     /// Delivers deployment records committed on partition 0 to every other
     /// partition THROUGH THAT PARTITION'S OWN RAFT LOG (#2284), as a
     /// [`Command::InstallDeployment`]: each replica of the partition installs
@@ -27340,17 +27434,38 @@ impl ServerImpl {
         }
         // Ordered batches that each pass Raft admission (#2284): an
         // accumulated reconciliation set can exceed one command's limit.
-        let batches = crate::raft::chunk_install_deployment(
+        // Staging (#2387) only above its upgrade boundary: while any member
+        // does not advertise it, the previous (unstaged) format is proposed.
+        let staging = match self.staged_install_enabled().await {
+            Ok(staging) => staging,
+            Err((status, detail)) => {
+                tracing::warn!(
+                    status,
+                    "raft: recording the staged-install latch on partition 0 failed: {detail}; \
+                     deployment install deferred to the reconciler"
+                );
+                self.deployment_log_reconcile
+                    .pending
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+        };
+        let batches = crate::raft::chunk_install_deployment_for(
             carried,
             crate::raft::replicated_command_limit_bytes(),
+            staging,
         );
         let partition_count = self.engine.partition_count() as u64;
         for p in 1..partition_count {
             // Batches go in order; a later batch may depend on an earlier one
             // (a DRG before its decisions), so a failure stops this partition.
+            // A staged unit (#2387) publishes only on its commit batch, so a
+            // failure mid-unit leaves nothing published; the reconciler's
+            // next pass begins the unit afresh (discarding the stale stage).
             for batch in &batches {
-                if let Err((status, detail)) =
-                    self.install_through_partition_log(p, batch.clone()).await
+                if let Err((status, detail)) = self
+                    .install_through_partition_log(p, batch.events.clone(), batch.stage)
+                    .await
                 {
                     tracing::warn!(
                         partition = p,
@@ -27378,13 +27493,14 @@ impl ServerImpl {
         &self,
         p: u64,
         events: Vec<Event>,
+        stage: nanobpmn_engine_core::InstallStage,
     ) -> Result<(), (u16, String)> {
         let candidates = self.partition_route_candidates(p);
         let mut last = (503, format!("no replica of partition {p} to install into"));
         for target in candidates {
             let outcome = match target {
                 InstallRoute::Local => {
-                    self.propose_deployment_install_local(p, events.clone())
+                    self.propose_deployment_install_local(p, events.clone(), stage)
                         .await
                 }
                 // The peer bounds its own proposal; this outer bound also
@@ -27393,7 +27509,7 @@ impl ServerImpl {
                     bounded_install(DEPLOYMENT_INSTALL_TIMEOUT * 2, p, async {
                         match self.peer_link(node).await {
                             Ok(link) => match link
-                                .install_deployment_into_partition(events.clone(), p)
+                                .install_deployment_into_partition(events.clone(), stage, p)
                                 .await
                             {
                                 Ok(r) if r.status == 200 => Ok(()),
@@ -27421,17 +27537,18 @@ impl ServerImpl {
         &self,
         p: u64,
         events: Vec<Event>,
+        stage: nanobpmn_engine_core::InstallStage,
     ) -> Result<(), (u16, String)> {
         if self.raft.get(p).is_none() {
             return Err((503, format!("this node hosts no member of partition {p}")));
         }
         let key = nanobpmn_engine_core::compose_key(p, 0);
         bounded_install(DEPLOYMENT_INSTALL_TIMEOUT, p, async {
-            let (_events, commit) = self
-                .propose_partition_command(key, Command::InstallDeployment { events }, false)
+            let (emitted, commit) = self
+                .propose_partition_command(key, Command::InstallDeployment { events, stage }, false)
                 .await?;
             commit.wait().await;
-            Ok(())
+            install_commit_outcome(stage, &emitted)
         })
         .await
     }
@@ -40254,7 +40371,7 @@ mod clustered_startup_tests {
         let batch_of = |f: &dyn Fn(&Event) -> bool| {
             batches
                 .iter()
-                .position(|b| b.iter().any(f))
+                .position(|b| b.events.iter().any(f))
                 .expect("present")
         };
         let s = batch_of(&|e| matches!(e, Event::ProcessDefinitionSuspensionChanged { .. }));
@@ -40708,6 +40825,111 @@ mod clustered_startup_tests {
         assert_eq!(server.required_cluster_features().await, Some(vec![F]));
     }
 
+    /// #2387 review: a node recovering a mid-stage deployment install unit
+    /// (the staging buffer is only in its snapshot/state, not in any entry
+    /// AppendEntries will re-ship) re-establishes the sticky
+    /// `staged-deployment-install-v1` requirement before Raft start / peer
+    /// admission, so a pre-staging peer is never handed a snapshot whose
+    /// staging buffer it would silently drop.
+    #[tokio::test]
+    async fn raft_start_requires_staged_install_from_recovered_staging_buffer() {
+        use nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL as F;
+        let journal = Journal::in_memory_from_events(
+            0,
+            vec![Event::DeploymentInstallStaged {
+                records: Vec::new(),
+                unit: 7,
+                seq: 0,
+            }],
+        );
+        assert!(
+            journal.engine().deployment_install_staging_pending(),
+            "precondition"
+        );
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![journal], topology);
+        assert!(!server.peers.requires_feature(F), "precondition");
+        let _transport = server.raft_transport_for_start().await;
+        assert!(server.peers.requires_feature(F));
+        assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+    }
+
+    /// #2387 review: staging is one-way. An unreachable member makes
+    /// `all_peers_support` false, which must NOT downgrade an upgraded
+    /// cluster (staging already required) to piecemeal `Publish` batches;
+    /// without the requirement (never upgraded) an unknown peer still yields
+    /// the unstaged format.
+    #[tokio::test]
+    async fn staged_install_stays_enabled_while_a_peer_is_unreachable() {
+        use nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL as F;
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(
+            vec![Journal::in_memory_from_events(0, Vec::new())],
+            topology,
+        );
+        server.peers.fail_node(1).await;
+        assert!(!server.peers.all_peers_support(F).await, "precondition");
+        assert_eq!(server.staged_install_enabled().await, Ok(false));
+        server.peers.require_feature(F).await;
+        assert!(server.staged_install_enabled().await == Ok(true));
+    }
+
+    /// #2387 adversarial review: the staged-install latch survives a restart.
+    /// A recovered journal whose staged unit already committed (buffer empty)
+    /// still requires staging, so a leader restarted while a peer is down
+    /// keeps staging oversized installs instead of downgrading to `Publish`.
+    #[tokio::test]
+    async fn staged_install_stays_enabled_after_restart_with_drained_buffer() {
+        use nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL as F;
+        let journal = Journal::in_memory_from_events(
+            0,
+            vec![
+                Event::DeploymentInstallStaged {
+                    records: Vec::new(),
+                    unit: 7,
+                    seq: 0,
+                },
+                Event::DeploymentInstallStagingCleared {},
+            ],
+        );
+        assert!(
+            !journal.engine().deployment_install_staging_pending(),
+            "precondition: buffer drained"
+        );
+        assert!(journal.engine().deployment_install_staging_ever_used());
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![journal], topology);
+        server.peers.fail_node(1).await;
+        assert!(!server.peers.requires_feature(F), "precondition");
+        assert!(!server.peers.all_peers_support(F).await, "precondition");
+        assert!(server.staged_install_enabled().await == Ok(true));
+        assert!(server.peers.requires_feature(F));
+    }
+
     /// #2279 review: the owner re-checks peer support before latching the
     /// sticky resource-deletion requirements, so a deletion forwarded by an
     /// older gateway (bypassing the gateway preflight) is refused 503 and
@@ -40734,6 +40956,50 @@ mod clustered_startup_tests {
         assert_eq!(err.0, 503, "{err:?}");
         assert!(!server.peers.requires_feature(F));
         assert!(!server.peers.requires_feature(FF));
+    }
+
+    /// #2387 review: a failed partition-0 latch proposal must NOT yield
+    /// "stage" (staging without a durable latch is unrecoverable after a
+    /// partition-0-only leader restarts); it fails so the install defers.
+    #[test]
+    fn staged_install_decision_fails_closed_on_latch_failure() {
+        let err = (503, "no leader".to_string());
+        assert_eq!(
+            super::staged_install_decision(true, Err(err.clone())),
+            Err(err)
+        );
+        assert_eq!(super::staged_install_decision(true, Ok(())), Ok(true));
+        assert_eq!(super::staged_install_decision(false, Ok(())), Ok(false));
+    }
+
+    /// #2387 human decision: the staged-install latch is a replicated
+    /// partition-0 record, so a node that hosts ONLY the deployment partition
+    /// (no target partition, hence no `DeploymentInstallStaged` history)
+    /// recovers it after a restart and keeps staging while a peer is down.
+    #[tokio::test]
+    async fn staged_install_stays_enabled_after_restart_from_partition_zero_latch() {
+        use nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL as F;
+        let journal = Journal::in_memory_from_events(
+            0,
+            vec![Event::DeploymentInstallStagingActivated { partition: 0 }],
+        );
+        assert!(journal.engine().deployment_install_staging_ever_used());
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+        };
+        let server = build_server_in_memory(vec![journal], topology);
+        server.peers.fail_node(1).await;
+        assert!(!server.peers.requires_feature(F), "precondition");
+        assert!(!server.peers.all_peers_support(F).await, "precondition");
+        assert!(server.staged_install_enabled().await == Ok(true));
+        assert!(server.peers.requires_feature(F));
+        assert_eq!(server.required_cluster_features().await, Some(vec![F]));
     }
 
     /// #1954 review: a node recovering persisted resource-deletion tombstones
@@ -55273,8 +55539,8 @@ mod clustered_startup_tests {
         // upgrade also opened the cluster-wide #1949 gate, so the entries
         // committed since carry ack-paced remote delivery and require that
         // capability too (one-way, like lenience) — and likewise latched the
-        // #2037 v2 ack output and the #2004 event-gateway runtime, so both
-        // are required as well.
+        // #2037 v2 ack output, the #2004 event-gateway runtime and the #2387
+        // staged deployment install, so those are required as well.
         assert_eq!(
             n0.required_cluster_features().await,
             Some(vec![
@@ -55282,6 +55548,7 @@ mod clustered_startup_tests {
                 nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK,
                 nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME,
                 nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK_V2,
+                nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL,
             ])
         );
         assert!(
@@ -56062,12 +56329,12 @@ mod clustered_startup_tests {
             .expect("RF3 has a follower");
         assert!(
             follower
-                .propose_deployment_install_local(1, carried.clone())
+                .propose_deployment_install_local(1, carried.clone(), Default::default())
                 .await
                 .is_err()
         );
         follower
-            .install_through_partition_log(1, carried)
+            .install_through_partition_log(1, carried, Default::default())
             .await
             .expect("the install reaches partition 1's leader");
         assert_deployment_parity(nodes).await;
@@ -56097,7 +56364,11 @@ mod clustered_startup_tests {
         // Late, older: re-deliver v1's records into partitions 1 and 2 AFTER v2.
         for p in [1u64, 2] {
             nodes[p as usize]
-                .propose_deployment_install_local(p, v1.iter().cloned().collect())
+                .propose_deployment_install_local(
+                    p,
+                    v1.iter().cloned().collect(),
+                    Default::default(),
+                )
                 .await
                 .unwrap_or_else(|e| panic!("late install on partition {p}: {e:?}"));
         }
@@ -76297,5 +76568,58 @@ mod read_exporter_cfg_log_tests {
             ReadExporterCfg::endpoint_for_log(Some("https://user:pw@exp.example/ingest?token=abc"));
         assert!(!shown.contains("pw") && !shown.contains("abc") && !shown.contains("user"));
         assert_eq!(ReadExporterCfg::endpoint_for_log(None), "<unset>");
+    }
+}
+
+/// The outcome of a committed install batch (#2387). A `Commit` that emitted
+/// that did not emit `DeploymentInstallStagingCleared` was refused by the
+/// partition: its unit was not the one staged (another, interleaved staged
+/// run replaced it) or it was not the unit's next batch, so nothing of the unit was published. A refused Commit
+/// may still emit unrelated events (e.g. activation markers from draining),
+/// so "emitted something" is not proof of publication; the clear marker,
+/// which every accepted Commit emits, is. That is an error (409), so the caller marks the deployment log
+/// reconciler pending instead of treating the unit as installed.
+fn install_commit_outcome(
+    stage: nanobpmn_engine_core::InstallStage,
+    emitted: &[Event],
+) -> Result<(), (u16, String)> {
+    if matches!(stage, nanobpmn_engine_core::InstallStage::Commit { .. })
+        && !emitted
+            .iter()
+            .any(|e| matches!(e, Event::DeploymentInstallStagingCleared {}))
+    {
+        return Err((
+            409,
+            format!(
+                "staged install unit {} was superseded or out of order on the partition; nothing was published",
+                stage.unit()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod install_commit_outcome_tests {
+    use nanobpmn_engine_core::InstallStage;
+
+    use super::install_commit_outcome;
+
+    #[test]
+    fn a_commit_that_published_nothing_is_a_superseded_unit() {
+        let unit = InstallStage::Commit { unit: 5, seq: 1 };
+        assert_eq!(install_commit_outcome(unit, &[]).map_err(|e| e.0), Err(409));
+        let cleared = [nanobpmn_engine_core::Event::DeploymentInstallStagingCleared {}];
+        assert!(install_commit_outcome(unit, &cleared).is_ok());
+        // A refused Commit that still drained an unrelated event (any event
+        // other than the clear marker) is NOT a published unit.
+        let unrelated =
+            [nanobpmn_engine_core::Event::EventGatewayRuntimeActivated { partition: 1 }];
+        assert_eq!(
+            install_commit_outcome(unit, &unrelated).map_err(|e| e.0),
+            Err(409)
+        );
+        assert!(install_commit_outcome(InstallStage::Publish, &[]).is_ok());
+        assert!(install_commit_outcome(InstallStage::Continue { unit: 5, seq: 1 }, &[]).is_ok());
     }
 }

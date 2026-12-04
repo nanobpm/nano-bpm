@@ -156,6 +156,14 @@ pub const FEATURE_DEFINITION_INSTANCE_LISTING: &str = "definition-instance-listi
 /// command never ships to a peer that does not.
 pub const FEATURE_RESOURCE_DELETION: &str = "resource-deletion-v1";
 
+/// Staged deployment install units (#2387): this binary decodes and applies
+/// an `InstallDeployment` batch whose `stage` is not `Publish` (entry version
+/// 3, partition-install frame version 2). An older binary would publish such
+/// a batch at once, so the reconciler stages an over-limit unit only while
+/// every cluster member advertises this; below that upgrade boundary it
+/// keeps the previous (unstaged, `Publish`-only) format, and an entry
+/// carrying a staged batch never ships to a peer that does not advertise it.
+pub const FEATURE_STAGED_DEPLOYMENT_INSTALL: &str = "staged-deployment-install-v1";
 /// The cross-partition start fence of resource deletion (#2279): this binary
 /// decodes and applies `Command::FenceResourceDeletion` /
 /// `Event::ResourceDeletionFenceChanged` and answers the intra-cluster
@@ -183,6 +191,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
     FEATURE_DEFINITION_INSTANCE_LISTING,
     FEATURE_RESOURCE_DELETION,
+    FEATURE_STAGED_DEPLOYMENT_INSTALL,
     FEATURE_RESOURCE_DELETION_FENCE,
 ];
 
