@@ -189,9 +189,9 @@ pub(crate) fn parse_with_captures(
     let mut extension_depth: u32 = 0;
 
     // Depth of an ignored, non-executable subtree (documentation, diagram
-    // interchange). Nothing inside it is captured, so the walker and the deploy
-    // depth validator (`mod.rs`) agree on what is executable (#2377). As there,
-    // documentation nested in an open expression stays part of its text.
+    // interchange). Nothing inside it is captured, so the deploy depth check
+    // (`expr_depth.rs`, which reads the built model) never judges it (#2377).
+    // Documentation nested in an open expression stays part of its text.
     let mut ignored_depth: usize = 0;
 
     for token in &tokens {

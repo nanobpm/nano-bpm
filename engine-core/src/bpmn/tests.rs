@@ -6990,7 +6990,7 @@ fn rejects_over_deep_feel_expression_at_deploy() {
     );
     match parse_bpmn(&in_text) {
         Err(ParseError::InvalidProcess { reason, .. }) => {
-            assert!(reason.contains("'f2'"), "{reason}")
+            assert!(reason.contains("'charge' -> 'done'"), "{reason}")
         }
         other => panic!("expected InvalidProcess, got {other:?}"),
     }
@@ -7037,7 +7037,7 @@ fn rejects_markerless_over_deep_flow_condition_at_deploy() {
     match parse_bpmn(&xml) {
         Err(ParseError::InvalidProcess { reason, .. }) => {
             assert!(
-                reason.contains("'f2'") && reason.contains("depth"),
+                reason.contains("'charge' -> 'done'") && reason.contains("depth"),
                 "{reason}"
             )
         }
@@ -7086,16 +7086,20 @@ fn rejects_over_deep_called_element_and_event_names_at_deploy() {
         (
             ORDER_BPMN.replace(
                 "</bpmn:process>",
-                &format!(r#"</bpmn:process><bpmn:message id="msg" name="{deep}" />"#),
+                &format!(
+                    r#"<bpmn:intermediateCatchEvent id="wait"><bpmn:messageEventDefinition messageRef="msg" /></bpmn:intermediateCatchEvent></bpmn:process><bpmn:message id="msg" name="{deep}"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>"#
+                ),
             ),
-            "'msg'",
+            "'wait'",
         ),
         (
             ORDER_BPMN.replace(
                 "</bpmn:process>",
-                &format!(r#"</bpmn:process><bpmn:signal id="sig" name="{deep}" />"#),
+                &format!(
+                    r#"<bpmn:intermediateCatchEvent id="sigwait"><bpmn:signalEventDefinition signalRef="sig" /></bpmn:intermediateCatchEvent></bpmn:process><bpmn:signal id="sig" name="{deep}" />"#
+                ),
             ),
-            "'sig'",
+            "'sigwait'",
         ),
     ];
     for (xml, owner) in cases {
@@ -7313,7 +7317,7 @@ fn rejects_over_deep_condition_split_by_comment_or_cdata() {
         match parse_bpmn(&xml) {
             Err(ParseError::InvalidProcess { reason, .. }) => {
                 assert!(
-                    reason.contains("'f2'") && reason.contains("depth"),
+                    reason.contains("'charge' -> 'done'") && reason.contains("depth"),
                     "{reason}"
                 );
             }
@@ -7323,7 +7327,7 @@ fn rejects_over_deep_condition_split_by_comment_or_cdata() {
 }
 
 /// #2377: a message's `zeebe:subscription correlationKey` is FEEL without a
-/// marker, so an over-deep one is rejected, naming the message.
+/// marker, so an over-deep one is rejected, naming the catch event that uses it.
 #[test]
 fn rejects_markerless_over_deep_correlation_key_at_deploy() {
     let deep = format!(
@@ -7334,14 +7338,14 @@ fn rejects_markerless_over_deep_correlation_key_at_deploy() {
     let xml = ORDER_BPMN.replace(
         "</bpmn:process>",
         &format!(
-            r#"</bpmn:process><bpmn:message id="msg" name="m"><bpmn:extensionElements><zeebe:subscription correlationKey="{deep}" /></bpmn:extensionElements></bpmn:message>"#
+            r#"<bpmn:intermediateCatchEvent id="wait"><bpmn:messageEventDefinition messageRef="msg" /></bpmn:intermediateCatchEvent></bpmn:process><bpmn:message id="msg" name="m"><bpmn:extensionElements><zeebe:subscription correlationKey="{deep}" /></bpmn:extensionElements></bpmn:message>"#
         ),
     );
     assert_ne!(xml, ORDER_BPMN);
     match parse_bpmn(&xml) {
         Err(ParseError::InvalidProcess { reason, .. }) => {
             assert!(
-                reason.contains("'msg'") && reason.contains("depth"),
+                reason.contains("'wait'") && reason.contains("depth"),
                 "{reason}"
             )
         }
@@ -7414,7 +7418,7 @@ fn rejects_over_deep_condition_split_by_nested_element() {
     match parse_bpmn(&xml) {
         Err(ParseError::InvalidProcess { reason, .. }) => {
             assert!(
-                reason.contains("'f2'") && reason.contains("depth"),
+                reason.contains("'charge' -> 'done'") && reason.contains("depth"),
                 "{reason}"
             )
         }
@@ -7542,4 +7546,24 @@ fn documentation_inside_service_task_is_not_captured_by_the_walker() {
             other => panic!("unexpected kind {other:?}"),
         }
     }
+}
+
+/// #2377: the depth check reads the built model, so a message or signal that
+/// no element references is never evaluated and deploys even when its name or
+/// correlation key nests past the FEEL depth limit.
+#[test]
+fn over_deep_unreferenced_message_and_signal_still_deploy() {
+    let deep = format!(
+        "={}1{}",
+        "(".repeat(crate::feel::MAX_NESTING_DEPTH + 1),
+        ")".repeat(crate::feel::MAX_NESTING_DEPTH + 1)
+    );
+    let xml = ORDER_BPMN.replace(
+        "</bpmn:process>",
+        &format!(
+            r#"</bpmn:process><bpmn:message id="msg" name="{deep}"><bpmn:extensionElements><zeebe:subscription correlationKey="{deep}" /></bpmn:extensionElements></bpmn:message><bpmn:signal id="sig" name="{deep}" />"#
+        ),
+    );
+    assert_ne!(xml, ORDER_BPMN);
+    assert!(parse_bpmn(&xml).is_ok(), "{:?}", parse_bpmn(&xml));
 }

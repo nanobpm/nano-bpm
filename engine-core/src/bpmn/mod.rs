@@ -160,6 +160,7 @@ pub use crate::validate::error::ParseError;
 use crate::xml::{attr, local_name, tokenize, Token};
 
 mod build;
+mod expr_depth;
 mod walk;
 /// Re-exported from [`walk`] so [`parse_bpmn`] and the parser tests keep
 /// calling the streaming parse entry unqualified after the split (#1207).
@@ -288,15 +289,19 @@ fn is_ignorable_tag(tag: &str) -> bool {
 /// ```
 pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
     let parsed = parse_with_captures(xml)?;
-    if let (Some((_, def)), Some(element_id)) = (parsed.first(), over_deep_expression(xml)) {
-        return Err(ParseError::InvalidProcess {
-            process_id: def.id.clone(),
-            reason: format!(
-                "element '{element_id}' has a FEEL expression nested deeper than the \
-                 maximum depth of {}",
-                crate::feel::MAX_NESTING_DEPTH
-            ),
-        });
+    // Judge only what the walker captured into the model: a field it ignores
+    // is never evaluated, so it is never rejected (#2377).
+    for (_, def) in &parsed {
+        if let Some(owner) = expr_depth::over_deep_expression(def) {
+            return Err(ParseError::InvalidProcess {
+                process_id: def.id.clone(),
+                reason: format!(
+                    "{owner} has a FEEL expression nested deeper than the \
+                     maximum depth of {}",
+                    crate::feel::MAX_NESTING_DEPTH
+                ),
+            });
+        }
     }
     // A literal repeating zero-period `timeCycle` would re-fire in a tight
     // loop (#2301): refuse it at deploy, naming the element.
@@ -347,250 +352,6 @@ pub fn parse_bpmn(xml: &str) -> Result<Vec<ProcessDefinition>, ParseError> {
 /// The deepest element nesting a BPMN document may have (#2377). Deeper
 /// documents are rejected as malformed before any other scan.
 pub(crate) const MAX_ELEMENT_DEPTH: usize = 512;
-
-/// How a field's value is read at runtime, for the deploy-time depth check.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FeelField {
-    /// Never evaluated as FEEL (names, ids, documentation, unknown text).
-    Literal,
-    /// FEEL only when it carries a leading `=` (extension-element
-    /// allowlisted attributes, timer definitions).
-    Marked,
-    /// Always FEEL, the `=` marker optional (flow conditions, conditional
-    /// event conditions, multi-instance completion conditions).
-    Always,
-}
-
-/// The [`FeelField`] rule for the text body of an element with local name
-/// `local`, given whether it sits inside `<extensionElements>`.
-fn text_field_rule(local: &str, in_extension: bool) -> FeelField {
-    match local {
-        // BPMN condition elements; a vendor extension child that merely shares
-        // the local name is not a read extension, so it falls to `Literal`.
-        "conditionExpression" | "condition" | "completionCondition" if !in_extension => {
-            FeelField::Always
-        }
-        // Timer definitions likewise: only the BPMN elements are timers.
-        "timeDuration" | "timeDate" | "timeCycle" if !in_extension => FeelField::Marked,
-        _ => FeelField::Literal,
-    }
-}
-
-/// The [`FeelField`] rule for attribute `attr` of an element with local name
-/// `local`, given whether it sits inside `<extensionElements>` (#2377).
-fn attr_field_rule(local: &str, attr: &str, in_extension: bool) -> FeelField {
-    match (local, attr) {
-        // Static metadata copied verbatim: custom headers and properties.
-        ("header" | "property", _) if in_extension => FeelField::Literal,
-        // Mapping targets are literal variable paths (`resolve.rs`).
-        ("input" | "output", "target") if in_extension => FeelField::Literal,
-        // Result / element variable names are literal paths.
-        (_, "resultVariable")
-        | ("loopCharacteristics", "inputElement" | "outputCollection")
-        | ("adHoc", "outputCollection")
-            if in_extension =>
-        {
-            FeelField::Literal
-        }
-        // Always FEEL, `=` optional (`expression::evaluate_feel`).
-        ("loopCharacteristics", "inputCollection" | "outputElement")
-        | ("adHoc", "activeElementsCollection" | "outputElement")
-        | ("script", "expression")
-        | ("subscription", "correlationKey")
-            if in_extension =>
-        {
-            FeelField::Always
-        }
-        // Evaluated when `=`-marked: the explicit allowlist of extension
-        // attributes the walker hands to the expression evaluator. Every
-        // other extension attribute (ids, form references, link names,
-        // unknown vendor attributes) is literal or ignored (#2377).
-        ("calledDecision", "decisionId")
-        | ("calledElement", "processId")
-        | ("taskDefinition", "type" | "retries")
-        | ("assignmentDefinition", "assignee" | "candidateGroups" | "candidateUsers")
-        | ("taskSchedule", "dueDate" | "followUpDate")
-        | ("priorityDefinition", "priority")
-        | ("input" | "output", "source")
-        | ("executionListener" | "taskListener", "type" | "retries")
-            if in_extension =>
-        {
-            FeelField::Marked
-        }
-        _ if in_extension => FeelField::Literal,
-        // Evaluated when `=`-marked: call targets and message/signal names.
-        ("callActivity", "calledElement") | ("message" | "signal", "name") => FeelField::Marked,
-        _ => FeelField::Literal,
-    }
-}
-
-/// The id of the innermost element carrying an expression-bearing field that
-/// nests deeper than the FEEL parser's maximum depth, if any (#2301). Such an
-/// expression could never evaluate, so deploy rejects it instead of parking
-/// every instance on an incident.
-///
-/// Only fields the runtime evaluates are checked, each under its own marker
-/// rule (#2377): allowlisted extension attributes and timer definitions when
-/// `=`-marked, and flow / conditional / completion conditions always (they
-/// are FEEL without a marker). Literal values — names, documentation — are
-/// never evaluated and so never rejected.
-fn over_deep_expression(xml: &str) -> Option<String> {
-    let tokens = crate::xml::tokenize(xml).ok()?;
-    // (element id, local name, text rule) of every open element. Each step is
-    // O(1) amortised, so the scan is linear in the document even when it nests
-    // deeply (#2377): container membership is a per-name open count, not a
-    // walk up the stack, and text accumulates into ONE buffer.
-    let mut open: Vec<(Option<String>, String, FeelField)> = Vec::new();
-    let mut open_counts: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
-    let mut extension_depth: usize = 0;
-    // Depth of an ignored, non-executable subtree (documentation, diagram
-    // interchange): nothing inside it is evaluated, so nothing is checked.
-    let mut ignored_depth: usize = 0;
-    // The outermost open expression-bearing element (its index in `open`) and
-    // its accumulated text. The walker appends every descendant text token to
-    // the open expression, so the outermost buffer holds the concatenation of
-    // the expression and everything nested in it (comment / CDATA splits and
-    // nested children); nested expression elements are part of that text.
-    let mut active: Option<(usize, String)> = None;
-    // `tokenize` already decodes entities in attribute values and ordinary
-    // text, and keeps CDATA verbatim, so the value is judged as-is: decoding
-    // again would inspect a different expression than the runtime (#2377).
-    let is_over_deep = |v: &str, rule: FeelField| {
-        let feel = match rule {
-            FeelField::Literal => false,
-            FeelField::Marked => v.trim_start().starts_with('='),
-            FeelField::Always => !v.trim().is_empty(),
-        };
-        feel && crate::feel::exceeds_max_nesting_depth(v)
-    };
-    let owner = |open: &[(Option<String>, String, FeelField)]| {
-        open.iter().rev().find_map(|(id, ..)| id.clone())
-    };
-    let inside = |counts: &std::collections::BTreeMap<String, usize>, container: &str| {
-        counts.get(container).is_some_and(|n| *n > 0)
-    };
-    for token in tokens {
-        match token {
-            crate::xml::Token::Start {
-                name,
-                attrs,
-                self_closing,
-            } => {
-                let local = crate::xml::local_name(&name).to_string();
-                let id = crate::xml::attr(&attrs, "id").map(str::to_string);
-                let in_extension = extension_depth > 0;
-                // Documentation and diagram interchange are never executed;
-                // their subtree is skipped (#2377). Documentation nested in an
-                // open expression is still part of that expression's text.
-                let ignored = ignored_depth > 0
-                    || (active.is_none()
-                        && matches!(local.as_str(), "documentation" | "BPMNDiagram"));
-                // The walker only captures these extension children inside
-                // their container; a stray lookalike is ignored metadata, so
-                // its attributes are literal (#2377).
-                let required_containers: &[&str] = match local.as_str() {
-                    "input" | "output" => &["ioMapping"],
-                    "executionListener" => &["executionListeners"],
-                    "taskListener" => &["taskListeners"],
-                    "subscription" => &["message"],
-                    // `zeebe:loopCharacteristics` is read only inside an
-                    // activity's `multiInstanceLoopCharacteristics`.
-                    "loopCharacteristics" => &["multiInstanceLoopCharacteristics"],
-                    // `zeebe:adHoc` is retained only on an ad-hoc subprocess.
-                    "adHoc" if in_extension => &["adHocSubProcess"],
-                    // User-task scheduling and assignment are read only on a
-                    // user task (`cur_user_task` in `walk.rs`).
-                    "assignmentDefinition" | "taskSchedule" if in_extension => &["userTask"],
-                    _ => &[],
-                };
-                let captured = !ignored
-                    && (required_containers.is_empty()
-                        || required_containers.iter().any(|c| inside(&open_counts, c)));
-                // A `zeebe:script` is kept only when it carries BOTH
-                // `expression` and `resultVariable` (`walk.rs`); otherwise the
-                // task stays job-based and never evaluates the expression.
-                let captured = captured
-                    && !(local == "script"
-                        && in_extension
-                        && crate::xml::attr(&attrs, "resultVariable").is_none());
-                if captured
-                    && attrs.iter().any(|(k, v)| {
-                        is_over_deep(
-                            v,
-                            attr_field_rule(&local, crate::xml::local_name(k), in_extension),
-                        )
-                    })
-                {
-                    return Some(id.or_else(|| owner(&open)).unwrap_or_default());
-                }
-                if !self_closing {
-                    if local == "extensionElements" || extension_depth > 0 {
-                        extension_depth += 1;
-                    }
-                    if ignored {
-                        ignored_depth += 1;
-                    }
-                    // The walker captures these BPMN text fields only while
-                    // their owning element is open (`walk.rs`); a lookalike
-                    // elsewhere is ignored (#2377).
-                    let text_containers: &[&str] = match local.as_str() {
-                        "conditionExpression" => &["sequenceFlow"],
-                        "condition" | "timeDuration" | "timeDate" => {
-                            &["intermediateCatchEvent", "boundaryEvent", "startEvent"]
-                        }
-                        "timeCycle" => &["boundaryEvent", "startEvent"],
-                        // Kept only on a multi-instance loop or an ad-hoc
-                        // container (`walk.rs`); elsewhere it is ignored.
-                        "completionCondition" => {
-                            &["multiInstanceLoopCharacteristics", "adHocSubProcess"]
-                        }
-                        _ => &[],
-                    };
-                    let rule = if !ignored
-                        && (text_containers.is_empty()
-                            || text_containers.iter().any(|c| inside(&open_counts, c)))
-                    {
-                        text_field_rule(&local, in_extension)
-                    } else {
-                        FeelField::Literal
-                    };
-                    if rule != FeelField::Literal && active.is_none() {
-                        active = Some((open.len(), String::new()));
-                    }
-                    *open_counts.entry(local.clone()).or_insert(0) += 1;
-                    open.push((id, local, rule));
-                }
-            }
-            crate::xml::Token::End { .. } => {
-                let depth = open.len().saturating_sub(1);
-                if let Some((at, text)) = &active {
-                    if *at == depth {
-                        if let Some((_, _, rule)) = open.last() {
-                            if is_over_deep(text, *rule) {
-                                return Some(owner(&open).unwrap_or_default());
-                            }
-                        }
-                        active = None;
-                    }
-                }
-                extension_depth = extension_depth.saturating_sub(1);
-                ignored_depth = ignored_depth.saturating_sub(1);
-                if let Some((_, local, _)) = open.pop() {
-                    if let Some(n) = open_counts.get_mut(&local) {
-                        *n = n.saturating_sub(1);
-                    }
-                }
-            }
-            crate::xml::Token::Text(text) => {
-                if let Some((_, buf)) = active.as_mut() {
-                    buf.push_str(&text);
-                }
-            }
-        }
-    }
-    None
-}
 
 /// Returns a FEEL [`crate::model::TimerDef`] of `kind` when `trimmed` is a FEEL
 /// expression (a leading `=`), otherwise `None` (the caller treats it as a
