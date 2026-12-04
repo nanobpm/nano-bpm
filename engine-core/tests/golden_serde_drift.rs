@@ -1633,6 +1633,25 @@ fn build_event_witnesses() -> Vec<Event> {
             tenant_id: Some("t1".to_string()),
             name: "region".to_string(),
         },
+        // #2447 resource-deletion release outbox (additive variants, no
+        // version bump): only a multi-partition engine emits them, so the
+        // single-partition executed corpus never does. Pinned here with
+        // every field non-default (`tombstone: true`) so a rename fails the
+        // drift guard instead of breaking replay of old journals.
+        Event::ResourceDeletionReleaseQueued {
+            partition: 1,
+            resource_key: 28,
+            target: 2,
+            through: 29,
+            tombstone: true,
+        },
+        Event::ResourceDeletionReleaseAcked {
+            partition: 1,
+            resource_key: 28,
+            target: 2,
+            through: 29,
+            tombstone: true,
+        },
     ]
 }
 
