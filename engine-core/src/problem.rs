@@ -99,9 +99,12 @@ impl EngineError {
         use ProblemKind as K;
         match self {
             // Off-heap state transiently unreadable (#1388): retryable, never 404.
-            E::InstanceUnavailable { .. } => K::Unavailable,
+            // A routed start whose definition has not reached this partition
+            // yet (#1954): retryable, but deterministic (not environmental).
+            E::InstanceUnavailable { .. } | E::DefinitionNotYetInstalled { .. } => K::Unavailable,
 
             E::DecisionNotFound { .. }
+            | E::ResourceNotFound { .. }
             | E::JobNotFound { .. }
             | E::ClusterVariableNotFound { .. }
             | E::InstanceNotFound { .. }
@@ -129,6 +132,7 @@ impl EngineError {
             | E::BusinessIdAlreadyAssigned { .. }
             | E::InstanceTransitionInvalid { .. }
             | E::ProcessDefinitionSuspended { .. }
+            | E::ResourceHasLiveInstances { .. }
             | E::IncidentNotResolvable { .. }
             | E::UserTaskNotActive { .. }
             | E::UserTaskAlreadyAssigned { .. }
@@ -334,9 +338,9 @@ mod tests {
             assert_eq!(p.title, title, "{err:?}");
             assert_eq!(p.retryable, retryable, "{err:?}");
             assert_eq!(p.status, p.kind.status());
-            // Retryability is the server's environmental classification:
-            // the two cannot drift (#1931).
-            assert_eq!(p.retryable, err.is_environmental(), "{err:?}");
+            // Retryability is pinned to the explicit retryable set; the
+            // environmental set is pinned separately (#1931, #1954).
+            assert_eq!(p.retryable, p.kind == ProblemKind::Unavailable, "{err:?}");
             assert!(!p.detail.is_empty());
         }
     }
@@ -387,14 +391,26 @@ mod tests {
         let mut out = Vec::new();
         let mut cur: Vec<&str> = Vec::new();
         for line in body.lines() {
-            let t = line.trim().trim_start_matches("| ");
-            if let Some(rest) = t.strip_prefix(prefix) {
-                let name = rest
-                    .split(|c: char| !c.is_alphanumeric() && c != '_')
-                    .next()
-                    .unwrap_or_default();
-                cur.push(name);
-                if let Some((_, rhs)) = rest.split_once("=>") {
+            let t = line.trim();
+            if t.starts_with("//") {
+                continue;
+            }
+            // An arm may list several variants on one line (`A | B => RHS`).
+            let (lhs, rhs) = match t.split_once("=>") {
+                Some((l, r)) => (l, Some(r)),
+                None => (t, None),
+            };
+            for part in lhs.split('|') {
+                if let Some(rest) = part.trim().strip_prefix(prefix) {
+                    let name = rest
+                        .split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .next()
+                        .unwrap_or_default();
+                    cur.push(name);
+                }
+            }
+            if let Some(rhs) = rhs {
+                if !cur.is_empty() {
                     out.push((
                         rhs.trim().trim_end_matches(',').to_string(),
                         std::mem::take(&mut cur),
@@ -405,13 +421,15 @@ mod tests {
         out
     }
 
-    /// Behavioural guard on the retryable class: the `Unavailable` arm is
-    /// exactly the set `is_environmental()` reports `true` for, and is pinned
-    /// to the one known transient variant. Moving any other variant into
-    /// `Unavailable` (making it retryable) — or making it environmental
-    /// without classifying it `Unavailable` — fails here (#1931 class).
+    /// Behavioural guard on the retryable and environmental classes, each
+    /// pinned explicitly (#1931, #1954). Retryable (`Unavailable`) = the
+    /// transient set a client may retry; environmental (halts the replica) =
+    /// the replica-local subset. Every environmental error must be retryable;
+    /// a retryable error is not necessarily environmental
+    /// (`DefinitionNotYetInstalled` is deterministic across replicas). Moving
+    /// any variant into either set fails here until the pin is updated.
     #[test]
-    fn unavailable_class_is_exactly_the_environmental_set() {
+    fn retryable_and_environmental_sets_are_pinned() {
         let src = include_str!("problem.rs");
         let f = &src[src.find("fn problem_kind").expect("fn")..];
         let f = &f[..f.find("\n    }\n").expect("fn end")];
@@ -432,7 +450,11 @@ mod tests {
             .collect();
         environmental.sort_unstable();
 
-        assert_eq!(unavailable, environmental);
-        assert_eq!(unavailable, ["InstanceUnavailable"]);
+        assert_eq!(
+            unavailable,
+            ["DefinitionNotYetInstalled", "InstanceUnavailable"]
+        );
+        assert_eq!(environmental, ["InstanceUnavailable"]);
+        assert!(environmental.iter().all(|e| unavailable.contains(e)));
     }
 }

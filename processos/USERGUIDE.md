@@ -53,6 +53,9 @@ ProcessOS reads a couple of environment variables when it starts:
 | Setting | Default | What it does |
 |---|---|---|
 | `PROCESSOS_PORT` | `8090` | The port the console is served on. |
+| `PROCESSOS_BIND` | `127.0.0.1` | Address to listen on. Local-only by default; set e.g. `0.0.0.0` to opt into all interfaces (requires `PROCESSOS_AUTH_TOKEN`). |
+| `PROCESSOS_AUTH_TOKEN` | _(unset)_ | Shared secret remote (non-loopback) clients must send as `Authorization: Bearer <token>`, `X-ProcessOS-Token`, or a `processos_token` cookie. Mandatory for a non-loopback bind. Custom tool registration and the `pythonBin`/`llamaBin` settings and a profile's `sidecarArgs` stay local-operator-only even with the token. |
+| `PROCESSOS_ALLOWED_HOSTS` | _(unset)_ | Comma-separated extra host names accepted in `Host` (loopback names are always accepted; when set, the list is enforced for remote peers too — only when unset does a token-authenticated remote peer of a non-loopback bind get any `Host`; an `Origin` must exactly match the `Host` authority, so cross-origin requests — including another port — are refused). |
 | `PROCESSOS_DATA_DIR` | `./.processos-data` | Where your workspaces, datasets, and saved investigations are stored. Point this at a stable folder so your work persists between runs. |
 
 Set them before launching, for example `PROCESSOS_PORT=9000 ./processos`.

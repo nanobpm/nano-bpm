@@ -1263,6 +1263,7 @@ fn build_event_witnesses() -> Vec<Event> {
                 lock_partition: None,
             }),
             delivery_key: 25,
+            source_definition_key: 21,
         },
         // The #2137 message-start lock frames (additive variants and an
         // additive `lock_partition` field, no version bump).

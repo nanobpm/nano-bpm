@@ -1042,7 +1042,33 @@ pub fn safe_project_path(name: &str, rel: &str) -> Option<PathBuf> {
         }
         out.push(seg);
     }
+    // Containment (issue #2299): the lexical checks above stop `..`, but a
+    // symlink inside the project can still point outside it. Resolve the
+    // deepest existing ancestor and require it to stay under the project root.
+    if !path_stays_within(&base, &out) {
+        return None;
+    }
     Some(out)
+}
+
+/// True when `path` — after resolving symlinks in its deepest existing
+/// ancestor — is inside `base` (also resolved). A path whose ancestors cannot
+/// be resolved at all is refused.
+pub(crate) fn path_stays_within(base: &Path, path: &Path) -> bool {
+    let Ok(base) = base.canonicalize() else {
+        // The project root does not exist yet: nothing under it can be a
+        // symlink, so the lexical checks are sufficient.
+        return true;
+    };
+    let mut probe = path.to_path_buf();
+    loop {
+        if std::fs::symlink_metadata(&probe).is_ok() {
+            return probe.canonicalize().is_ok_and(|c| c.starts_with(&base));
+        }
+        if !probe.pop() {
+            return false;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1303,6 +1329,16 @@ pub fn read_config(name: &str) -> Option<ProjectConfig> {
         name: name.to_string(),
         ..raw
     };
+    // Same entrypoint rule as the manifest (issue #2299): a `main` that is
+    // absolute or `..`-traversing is never handed to the runtime.
+    if !cfg.main.trim().is_empty() && safe_entrypoint(&cfg.main).is_none() {
+        tracing::warn!(
+            project = name,
+            main = %cfg.main,
+            "ignoring unsafe project-config main (absolute or `..` path); using main.ts"
+        );
+        cfg.main = "main.ts".to_string();
+    }
     autoheal_toolchain(&mut cfg);
     Some(cfg)
 }
@@ -1375,25 +1411,80 @@ pub fn write_config(name: &str, cfg: &ProjectConfig) -> std::io::Result<()> {
 fn manifest_entrypoint(dir: &Path) -> Option<String> {
     let text = std::fs::read_to_string(dir.join("nano.app.json")).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    let ep = v.get("entrypoint")?.as_str()?.trim();
+    safe_entrypoint(v.get("entrypoint")?.as_str()?).map(str::to_string)
+}
+
+/// The one rule for an entrypoint taken from project data (the manifest's
+/// `entrypoint` and the project config's `main`, issue #2299): non-empty after
+/// trimming, relative, and free of `..`. The value is resolved against the
+/// app root and handed straight to the runtime; an absolute path or a `..`
+/// traversal would escape the project root (and `Path::join` silently
+/// *ignores* the base for an absolute path), so such a value is rejected and
+/// the caller falls back to the default.
+pub(crate) fn safe_entrypoint(raw: &str) -> Option<&str> {
+    let ep = raw.trim();
     if ep.is_empty() {
         return None;
     }
-    // The manifest is app-owned, portable data whose entrypoint is resolved
-    // against the app root and handed straight to Node. An
-    // absolute path or a `..` traversal would escape the project root (and
-    // `Path::join` silently *ignores* `dir` for an absolute path), so reject
-    // any non-relative/traversing value and fall back to the default rather
-    // than trust the manifest.
     let path = Path::new(ep);
-    if path.is_absolute()
-        || path
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
+    // An option-shaped value (`--require=/tmp/x.cjs`, `-e ...`) is handed to the
+    // runtime as an argv element and would be parsed as a flag, not a file.
+    if ep.starts_with('-')
+        || path.is_absolute()
+        || ep.starts_with('/')
+        || ep.starts_with('\\')
+        || path.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::Prefix(_)
+            )
+        })
     {
         return None;
     }
-    Some(ep.to_string())
+    Some(ep)
+}
+
+/// Environment variables a project config may not set (issue #2299): ones that
+/// make a runtime, the dynamic loader or a shell load code the project did not
+/// name (`NODE_OPTIONS=--require …`, `LD_PRELOAD`, …), or that redirect which
+/// binaries run (`PATH`).
+pub(crate) fn project_env_name_allowed(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    const DENY: &[&str] = &[
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "NODE_EXTRA_CA_CERTS",
+        "NODE_REPL_EXTERNAL_MODULE",
+        "PATH",
+        "BASH_ENV",
+        "ENV",
+        "SHELLOPTS",
+        "PS4",
+        "IFS",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "PERL5OPT",
+        "PERL5LIB",
+        "RUBYOPT",
+        "RUBYLIB",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "MAVEN_OPTS",
+        "GRADLE_OPTS",
+        "RUSTC_WRAPPER",
+        "RUSTFLAGS",
+        "CARGO_BUILD_RUSTC_WRAPPER",
+        "GIT_SSH_COMMAND",
+        "HOME",
+    ];
+    const DENY_PREFIX: &[&str] = &["LD_", "DYLD_", "NPM_CONFIG_", "BUN_", "DENO_"];
+    !name.is_empty()
+        && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !DENY.contains(&upper.as_str())
+        && !DENY_PREFIX.iter().any(|p| upper.starts_with(p))
 }
 
 /// Whether `nanobpm.project.json` *explicitly* declares `main`. Serde defaults
@@ -1430,10 +1521,14 @@ fn config_declares_main(dir: &Path) -> bool {
 /// The returned path is project-relative (resolved against the app root by the
 /// caller), exactly like `cfg.main` was before.
 pub(crate) fn resolve_entrypoint(dir: &Path, cfg: &ProjectConfig) -> String {
-    if config_declares_main(dir) {
-        return cfg.main.clone();
+    if config_declares_main(dir)
+        && let Some(main) = safe_entrypoint(&cfg.main)
+    {
+        return main.to_string();
     }
-    manifest_entrypoint(dir).unwrap_or_else(|| cfg.main.clone())
+    manifest_entrypoint(dir)
+        .or_else(|| safe_entrypoint(&cfg.main).map(str::to_string))
+        .unwrap_or_else(|| "main.ts".to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -6390,7 +6485,7 @@ pub fn file_tree(name: &str) -> Option<Vec<FileNode>> {
 
 /// Walks the project collecting `(zip-relative-path, bytes)` for every file,
 /// skipping caches and the compiled `dist/` output unless asked.
-fn collect_files(dir: &Path, prefix: &str, include_dist: bool, out: &mut Vec<(String, Vec<u8>)>) {
+fn collect_files(dir: &Path, prefix: &str, opts: ExportOptions, out: &mut Vec<(String, Vec<u8>)>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -6399,22 +6494,48 @@ fn collect_files(dir: &Path, prefix: &str, include_dist: bool, out: &mut Vec<(St
         if name == "node_modules" {
             continue;
         }
+        // Issue #2299: never follow a symlink out of the project, never ship
+        // VCS metadata, and leave dotfiles (`.env`, `.npmrc`, …) out unless
+        // the caller asks for them.
+        if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+            continue;
+        }
+        if EXPORT_VCS_DIRS.contains(&name.as_str()) {
+            continue;
+        }
+        if name.starts_with('.') && !opts.include_dotfiles {
+            continue;
+        }
+        let include_dist = opts.include_dist;
         if name == "dist" && !include_dist {
             continue;
         }
         let path = entry.path();
         let zip_path = format!("{prefix}/{name}");
         if path.is_dir() {
-            collect_files(&path, &zip_path, include_dist, out);
+            collect_files(&path, &zip_path, opts, out);
         } else if let Ok(bytes) = std::fs::read(&path) {
             out.push((zip_path, bytes));
         }
     }
 }
 
+/// Version-control directories never exported (issue #2299).
+const EXPORT_VCS_DIRS: &[&str] = &[".git", ".hg", ".svn", ".bzr", "CVS", "_darcs", ".jj"];
+
+/// What [`export_zip`] includes beyond the project sources.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExportOptions {
+    /// Compiled binaries under `dist/`.
+    pub include_dist: bool,
+    /// Dotfiles (`.env`, `.npmrc`, …). VCS directories are never included.
+    pub include_dotfiles: bool,
+}
+
 /// Zips an entire project into a downloadable, runnable archive (nested under
-/// `<name>/`). Compiled binaries under `dist/` are included when `include_dist`.
-pub fn export_zip(name: &str, include_dist: bool) -> Result<Vec<u8>, String> {
+/// `<name>/`). Symlinks and VCS directories are skipped; compiled binaries and
+/// dotfiles are included only on request ([`ExportOptions`]).
+pub fn export_zip(name: &str, opts: ExportOptions) -> Result<Vec<u8>, String> {
     let dir = project_dir(name).ok_or("invalid project name")?;
     if !dir.is_dir() {
         return Err("no such project".into());
@@ -6422,7 +6543,7 @@ pub fn export_zip(name: &str, include_dist: bool) -> Result<Vec<u8>, String> {
     // Refresh the SDK so the exported app imports the current version.
     let _ = ensure_project_sdk(name);
     let mut entries = Vec::new();
-    collect_files(&dir, name, include_dist, &mut entries);
+    collect_files(&dir, name, opts, &mut entries);
     if entries.is_empty() {
         return Err("project is empty".into());
     }
@@ -7572,6 +7693,14 @@ fn resolve_run_env(cfg: &ProjectConfig) -> std::collections::BTreeMap<String, St
             out.insert(k.clone(), v.clone());
         }
     }
+    // Issue #2299: project data may not set loader/runtime-injection vars.
+    out.retain(|k, _| {
+        let ok = project_env_name_allowed(k);
+        if !ok {
+            tracing::warn!(name = %k, "ignoring project env var that is not allowed");
+        }
+        ok
+    });
     out
 }
 
@@ -10479,6 +10608,67 @@ mod tests {
     }
 
     #[test]
+    fn resolve_entrypoint_rejects_unsafe_project_main() {
+        // Issue #2299: cfg.main gets the same rule as the manifest entrypoint.
+        for bad in ["/etc/passwd", "../../secrets.ts", "src/../../x.ts"] {
+            let dir = scratch_dir("entry-unsafe-main");
+            std::fs::write(
+                dir.join(CONFIG_FILE),
+                format!(r#"{{"name":"p","main":"{bad}"}}"#),
+            )
+            .unwrap();
+            let mut cfg = ProjectConfig::new("p", "");
+            cfg.main = bad.to_string();
+            assert_eq!(resolve_entrypoint(&dir, &cfg), "main.ts", "{bad}");
+        }
+    }
+
+    #[test]
+    fn safe_entrypoint_rule() {
+        assert_eq!(safe_entrypoint(" src/main.ts "), Some("src/main.ts"));
+        assert_eq!(safe_entrypoint(""), None);
+        assert_eq!(safe_entrypoint("/abs.ts"), None);
+        assert_eq!(safe_entrypoint("a/../../b.ts"), None);
+        for opt in [
+            "--require=/tmp/payload.cjs",
+            "-r/tmp/payload.cjs",
+            "--import=data:text/javascript,1",
+            " -e",
+            "-",
+        ] {
+            assert_eq!(safe_entrypoint(opt), None, "{opt}");
+        }
+        assert_eq!(safe_entrypoint("src/-dash.ts"), Some("src/-dash.ts"));
+    }
+
+    #[test]
+    fn project_env_rejects_loader_injection_names() {
+        for bad in [
+            "NODE_OPTIONS",
+            "node_options",
+            "LD_PRELOAD",
+            "DYLD_INSERT_LIBRARIES",
+            "PATH",
+            "JAVA_TOOL_OPTIONS",
+            "NPM_CONFIG_SCRIPT_SHELL",
+            "A=B",
+            "",
+        ] {
+            assert!(!project_env_name_allowed(bad), "{bad}");
+        }
+        for ok in ["PROFILE", "DATABASE_URL", "PORT", "APP_PORT"] {
+            assert!(project_env_name_allowed(ok), "{ok}");
+        }
+        let mut cfg = ProjectConfig::new("p", "");
+        cfg.env
+            .insert("NODE_OPTIONS".into(), "--require /tmp/x.js".into());
+        cfg.env.insert("PROFILE".into(), "dev".into());
+        let env = resolve_run_env(&cfg);
+        assert!(!env.contains_key("NODE_OPTIONS"));
+        assert_eq!(env.get("PROFILE").map(String::as_str), Some("dev"));
+    }
+
+    #[test]
     fn resolve_entrypoint_manifest_wins_when_project_config_lacks_main_key() {
         // A nanobpm.project.json that omits `main` (serde defaults it) does NOT
         // count as an explicit pin — the manifest entrypoint still travels.
@@ -11330,7 +11520,7 @@ mod tests {
         let _g = lock();
         let _root = temp_root();
         create_project("ziptest", "", "starter").unwrap();
-        let zip = export_zip("ziptest", false).expect("zip");
+        let zip = export_zip("ziptest", ExportOptions::default()).expect("zip");
         // Local file header signature.
         assert_eq!(&zip[0..4], &[0x50, 0x4b, 0x03, 0x04]);
         // Nested under the project name.
@@ -11370,11 +11560,75 @@ mod tests {
             .await
             .expect("domaintypes");
 
-        let zip = export_zip(name, false).expect("zip");
+        let zip = export_zip(name, ExportOptions::default()).expect("zip");
         let blob = String::from_utf8_lossy(&zip);
         // The regenerated file is bundled (STORED, so its text is verbatim).
         assert!(blob.contains("dtexport/nano-generated/domain-rows.d.ts"));
         assert!(blob.contains("export interface DomainTables {"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn export_skips_symlinks_vcs_and_dotfiles() {
+        let _g = lock();
+        let root = temp_root();
+        create_project("zipsec", "", "starter").unwrap();
+        let dir = root.join("zipsec");
+        let outside = root.join("outside-secret.txt");
+        std::fs::write(&outside, "TOPSECRET-OUTSIDE").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("leak.txt")).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        std::fs::write(dir.join(".git/config"), "VCS-CONFIG").unwrap();
+        std::fs::write(dir.join(".env"), "DOTENV-SECRET").unwrap();
+        let blob =
+            String::from_utf8_lossy(&export_zip("zipsec", ExportOptions::default()).unwrap())
+                .to_string();
+        assert!(blob.contains("zipsec/main.ts"));
+        assert!(!blob.contains("TOPSECRET-OUTSIDE"));
+        assert!(!blob.contains("VCS-CONFIG"));
+        assert!(!blob.contains("DOTENV-SECRET"));
+        let with_dot = String::from_utf8_lossy(
+            &export_zip(
+                "zipsec",
+                ExportOptions {
+                    include_dotfiles: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .to_string();
+        assert!(with_dot.contains("DOTENV-SECRET"));
+        assert!(!with_dot.contains("VCS-CONFIG"));
+    }
+
+    /// Guard for the containment defect class (issue #2299): a symlink inside
+    /// the project must not let the project path helper reach outside it.
+    #[cfg(unix)]
+    #[test]
+    fn safe_project_path_refuses_symlink_escape() {
+        let _g = lock();
+        let root = temp_root();
+        create_project("linkesc", "", "starter").unwrap();
+        let dir = root.join("linkesc");
+        let outside = root.join("outside-dir");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.txt"), "x").unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("escape")).unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), dir.join("file-link")).unwrap();
+        assert!(safe_project_path("linkesc", "escape/secret.txt").is_none());
+        assert!(safe_project_path("linkesc", "escape/new.txt").is_none());
+        assert!(safe_project_path("linkesc", "escape").is_none());
+        assert!(safe_project_path("linkesc", "file-link").is_none());
+        // The webhook secret store resolves through the same helper: a `.nano`
+        // dir symlinked out of the project is refused (triggers.rs).
+        std::fs::write(outside.join("webhook-secrets.json"), r#"{"t":"leaked"}"#).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join(".nano")).unwrap();
+        assert!(safe_project_path("linkesc", ".nano/webhook-secrets.json").is_none());
+        assert!(crate::triggers::local_webhook_secret("linkesc", "t").is_none());
+        // Ordinary in-project paths (existing or not) still resolve.
+        assert!(safe_project_path("linkesc", "main.ts").is_some());
+        assert!(safe_project_path("linkesc", "src/new.ts").is_some());
     }
 
     #[test]

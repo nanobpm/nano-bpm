@@ -260,7 +260,7 @@ A few operations are backed by the embedded `engine-core` engine:
 
 ```console
 $ PORT=18080 make run
-... listening on http://0.0.0.0:18080/v2
+... listening on http://127.0.0.1:18080/v2
 
 # Engine-backed: deploy a BPMN file -> process is parsed and versioned
 $ curl -s -X POST localhost:18080/v2/deployments \
