@@ -61,6 +61,7 @@ ALL_HARNESSES=(
   token_flow_complete_task_preserves_invariants
   step_guard_total_and_exact
   step_budget_bounds_activations
+  message_start_instances_share_one_root
   event_gateway_trigger_first_wins
   mi_start_total_and_sound
   stranded_completion_total_and_sound

@@ -188,6 +188,7 @@ impl Engine {
         // Each drain starts a fresh activation budget (#2301).
         self.activations_this_run.clear();
         self.budget_roots.clear();
+        self.message_start_budget_root = None;
         let result = crate::feel::with_env(&mut env, || self.plan_command_inner(command));
         self.feel_env = env;
         result
