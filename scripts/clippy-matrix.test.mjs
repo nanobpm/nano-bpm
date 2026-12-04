@@ -12,6 +12,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   ROOT,
@@ -24,6 +25,8 @@ import {
   loadMatrix,
   reachable,
   requiredCheckNames,
+  isRequiredJob,
+  parseJobs,
 } from './clippy-matrix.mjs';
 
 const LIVE = loadMatrix();
@@ -338,6 +341,58 @@ test('RED: ci.yml drift — raw cargo clippy, unrequired job, job not invoking i
   );
   assert.match(run(wf('      - run: node scripts/clippy-matrix.mjs run --job j\n'), new Set()), /not a required check/);
   assert.equal(run(wf('      - run: node scripts/clippy-matrix.mjs run --job j\n')), '');
+});
+
+test('RED→GREEN: a clippy job counts as required through a required aggregator that runs the fail-closed gate (#2422)', () => {
+  const root = fixture({ cargo: '', lib: '', entries: [{}] });
+  const clippy = '  j:\n    name: J clippy\n    steps:\n      - run: node scripts/clippy-matrix.mjs run --job j\n';
+  const gate = (jobs, env = 'NEEDS: ${{ toJSON(needs) }}') =>
+    `- name: gate\n        env:\n          ${env}\n        run: node scripts/ci-needs-gate.mjs ${jobs}`;
+  const agg = (needs, step, cond = '${{ always() }}') =>
+    `  gate:\n    name: Gate\n    needs: ${needs}\n${cond ? `    if: ${cond}\n` : ''}    steps:\n      ${step}\n`;
+  const run = (w) => coverageGaps({ root, workflow: `jobs:\n${w}`, requiredJobNames: new Set(['Gate']) }).join('\n');
+  const ok = (w) => assert.equal(run(w), '');
+  const bad = (w) => assert.match(run(w), /not a required check/);
+  bad(clippy);
+  ok(clippy + agg('[changes, j]', gate('changes j')));
+  ok(agg('j', gate('j')) + clippy);
+  ok(clippy + agg('[changes, j, k]', gate('k j')));
+  // Without always() the gate is skipped when clippy fails, and skipped counts as satisfied.
+  bad(clippy + agg('[changes, j]', gate('j'), ''));
+  bad(clippy + agg('[changes, j]', gate('j'), "github.ref == 'x'"));
+  // Not in needs, or the gate does not name j.
+  bad(clippy + agg('[changes, k]', gate('j')));
+  bad(clippy + agg('[changes, j, k]', gate('k')));
+  // Without the toJSON(needs) env, the gate sees nothing (and fails) — but the guard must not count it.
+  bad(clippy + agg('[changes, j]', gate('j', 'NEEDS: "{}"')));
+  bad(clippy + agg('[changes, j]', `- env:\n          NEEDS: \${{ toJSON(needs) }}\n        run: echo\n      - run: node scripts/ci-needs-gate.mjs j`));
+  // Step- or job-level execution modifiers neutralise the gate (fail closed).
+  const env = 'NEEDS: ${{ toJSON(needs) }}';
+  for (const mod of ['continue-on-error: true', 'if: false', 'if: success()', "if: ${{ github.ref == 'x' }}"]) {
+    bad(clippy + agg('[changes, j]', `- name: gate\n        ${mod}\n        env:\n          ${env}\n        run: node scripts/ci-needs-gate.mjs j`));
+    bad(clippy + agg('[changes, j]', `- name: gate\n        env:\n          ${env}\n        run: node scripts/ci-needs-gate.mjs j\n        ${mod}`));
+  }
+  bad(clippy + agg('[changes, j]', gate('j')).replace('    steps:', '    continue-on-error: true\n    steps:'));
+  // A modifier on a different step does not count against the gate step.
+  ok(clippy + agg('[changes, j]', `- run: echo hi\n        if: false\n      ${gate('j')}`));
+  // Hand-written shell comparisons and wrapped gate calls are never recognised (fail closed).
+  for (const step of [
+    '- run: echo ${{ needs.j.result }}',
+    '- run: [ "${{ needs.j.result }}" = success ]',
+    `- env:\n          NEEDS: \${{ toJSON(needs) }}\n        run: node scripts/ci-needs-gate.mjs j || true`,
+    `- env:\n          NEEDS: \${{ toJSON(needs) }}\n        run: node scripts/ci-needs-gate.mjs j; true`,
+    `- env:\n          NEEDS: \${{ toJSON(needs) }}\n        run: '! node scripts/ci-needs-gate.mjs j'`,
+    `- env:\n          NEEDS: \${{ toJSON(needs) }}\n        run: node scripts/ci-needs-gate.mjs j # x`,
+  ]) {
+    bad(clippy + agg('[changes, j]', step));
+  }
+});
+
+test('the real ci.yml server aggregator gates every split server job (#2422)', () => {
+  const jobs = parseJobs(readFileSync(join(dirname(fileURLToPath(import.meta.url)), '..', '.github', 'workflows', 'ci.yml'), 'utf8'));
+  for (const k of ['server-clippy', 'server-build', 'server-test']) {
+    assert.ok(isRequiredJob(jobs, k, new Set(['server (clippy + test)'])), k);
+  }
 });
 
 test('cfg predicate extraction + reachability', () => {
