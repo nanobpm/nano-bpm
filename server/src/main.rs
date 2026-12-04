@@ -2891,10 +2891,10 @@ mod cluster_variable_tests {
         let candidates = super::install_route_candidates(0, None, &[1, 2, 3]);
         assert_eq!(candidates.first(), Some(&Peer(1)));
         assert!(candidates.contains(&Peer(2)));
-        assert!(super::deletion_copy_tries_next_candidate(503));
-        assert!(super::deletion_copy_tries_next_candidate(500));
-        assert!(!super::deletion_copy_tries_next_candidate(409));
-        assert!(!super::deletion_copy_tries_next_candidate(404));
+        assert!(super::route_tries_next_candidate(503));
+        assert!(super::route_tries_next_candidate(500));
+        assert!(!super::route_tries_next_candidate(409));
+        assert!(!super::route_tries_next_candidate(404));
     }
 
     /// #2241 legacy-state regression: a pre-#2229 partition-0 replica
@@ -4466,6 +4466,11 @@ pub struct ServerImpl {
     /// (`reconcile_lenient_completion_via_raft` honours it as the leader's own
     /// feature support).
     advertise_cluster_features: Arc<std::sync::atomic::AtomicBool>,
+    /// Features this node's `/cluster` handshake leaves out while it still
+    /// advertises the rest (#2471). Always empty in production; a
+    /// mixed-version test sets it to model the previous release, which has
+    /// every older capability but not the ones named here.
+    withheld_cluster_features: Arc<std::sync::RwLock<Vec<&'static str>>>,
     /// Whether this node's `/cluster` handshake response advertises its
     /// release version (#1702). Always `true` in production; a test clears it
     /// to model a pre-#1702 binary. Separate from
@@ -5312,6 +5317,7 @@ impl ServerImpl {
             pipeline_bytes: Arc::new(AtomicU64::new(0)),
             pipeline_bytes_watermark,
             advertise_cluster_features: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            withheld_cluster_features: Arc::new(std::sync::RwLock::new(Vec::new())),
             advertise_cluster_version: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             drain_guard: Arc::new(crate::drain_guard::DrainGuard::new(
                 crate::drain_guard::DrainGuardCfg::from_env(),
@@ -8310,12 +8316,16 @@ enum InstallRoute {
     Peer(u32),
 }
 
-/// Whether a per-partition resource-deletion copy that failed with `status`
-/// on one replica candidate should be retried on the next (#2279 review): a
-/// non-leader (503) or any server-side failure moves on, but a definitive
-/// client rejection (e.g. the 409 fence on live instances) is the leader's
-/// answer and must not be masked by a later candidate's 503.
-fn deletion_copy_tries_next_candidate(status: u16) -> bool {
+/// Whether a write routed over [`InstallRoute`] candidates that failed with
+/// `status` on one candidate should be retried on the next: a non-leader
+/// (503) or any server-side failure moves on, but a definitive client
+/// rejection is the leader's answer and must not be masked by a later
+/// candidate's 503. Shared by every candidate loop — the per-partition
+/// resource-deletion copy (#2279 review: the 409 fence on live instances)
+/// and the deployment install (#2471: a staged unit over the byte cap is a
+/// 400, a superseded `Commit` a 409; masked as a 503, the reconciler retried
+/// the refused batch forever).
+fn route_tries_next_candidate(status: u16) -> bool {
     !(400..500).contains(&status)
 }
 
@@ -22402,7 +22412,7 @@ impl ServerImpl {
                 Ok(()) => return Ok(()),
                 // A definitive rejection (e.g. a 409 fence on live instances)
                 // came from the leader; do not mask it with a later 503.
-                Err(e) if !deletion_copy_tries_next_candidate(e.0) => return Err(e),
+                Err(e) if !route_tries_next_candidate(e.0) => return Err(e),
                 Err(e) => last = e,
             }
         }
@@ -26784,9 +26794,9 @@ impl ServerImpl {
     ) {
         if replicated_lenient
             || !self.activation_policy.may_be_leader_local()
-            || !self
-                .advertise_cluster_features
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || !self.locally_supports_cluster_feature(
+                nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION,
+            )
             || !self
                 .peers
                 .all_peers_support(
@@ -27439,11 +27449,29 @@ impl ServerImpl {
         if self.peers.requires_feature(F) {
             return true;
         }
-        if self.peers.all_peers_support(F).await {
+        // The local member counts too (#2471): a node modelling a release
+        // that predates staging must never establish the transition itself,
+        // even while it leads partition 0 and every peer supports it.
+        if self.peers.all_peers_support(F).await && self.locally_supports_cluster_feature(F) {
             self.peers.require_feature(F).await;
             return true;
         }
         false
+    }
+
+    /// Whether this node's own binary supports cluster `feature`: false when
+    /// it models a featureless pre-#1661 member or withholds `feature`
+    /// (#2471). Always true in production. The same source of truth as the
+    /// `/cluster` handshake response, so local decisions and advertisement
+    /// cannot drift.
+    fn locally_supports_cluster_feature(&self, feature: &str) -> bool {
+        self.advertise_cluster_features
+            .load(std::sync::atomic::Ordering::Relaxed)
+            && !self
+                .withheld_cluster_features
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&feature)
     }
 
     /// Raft-commits the staged-install latch on the DEPLOYMENT partition (0)
@@ -27597,6 +27625,7 @@ impl ServerImpl {
             };
             match outcome {
                 Ok(()) => return Ok(()),
+                Err(e) if !route_tries_next_candidate(e.0) => return Err(e),
                 Err(e) => last = e,
             }
         }
@@ -39668,6 +39697,7 @@ mod clustered_startup_tests {
     mod message_delivery_rf3;
     mod rf3_harness;
     mod signal_broadcast_rf3;
+    mod staged_install_rf3;
 
     // Generous poll budget for cluster-test *preconditions* that gate on
     // background raft replication shipping a leader-durable create to a
@@ -55245,17 +55275,29 @@ mod clustered_startup_tests {
             spill,
             extra,
             None,
-            false,
+            Node2Binary::Current,
         )
         .await
+    }
+
+    /// Which binary node 2 models in [`boot_rf3_intake_cluster_inner`].
+    #[derive(Clone, Copy)]
+    pub(super) enum Node2Binary {
+        /// The current build: advertises every feature.
+        Current,
+        /// A pre-#1661 binary: sends no feature header at all.
+        Featureless,
+        /// A previous release lacking exactly these features (#2471).
+        Withholding(&'static [&'static str]),
     }
 
     /// Backing helper for every RF=3 cluster boot. `journal_root`, when set,
     /// backs each node's partitions with a disk-segmented shared writer under
     /// `<journal_root>/node<i>` (instead of in-memory journals), so a test can
     /// read the persisted record envelopes each replica journaled.
-    /// `legacy_node2` makes node 2 withhold its cluster features from boot, so
-    /// every cluster-wide capability gate stays closed through bootstrap.
+    /// `node2` picks the binary node 2 models from boot: a featureless
+    /// pre-#1661 member keeps every cluster-wide capability gate closed
+    /// through bootstrap; a withholding one keeps only the named gates closed.
     async fn boot_rf3_intake_cluster_inner(
         digest: bool,
         leader_durable: bool,
@@ -55263,7 +55305,7 @@ mod clustered_startup_tests {
         spill: Option<fn() -> SpillConfig>,
         extra: Vec<ProcessDefinition>,
         journal_root: Option<std::path::PathBuf>,
-        legacy_node2: bool,
+        node2_binary: Node2Binary,
     ) -> (
         ServerImpl,
         ServerImpl,
@@ -55321,10 +55363,17 @@ mod clustered_startup_tests {
         let mut node0 = build_node(0);
         let mut node1 = build_node(1);
         let mut node2 = build_node(2);
-        if legacy_node2 {
-            node2
+        match node2_binary {
+            Node2Binary::Current => {}
+            Node2Binary::Featureless => node2
                 .advertise_cluster_features
-                .store(false, std::sync::atomic::Ordering::Relaxed);
+                .store(false, std::sync::atomic::Ordering::Relaxed),
+            Node2Binary::Withholding(features) => {
+                *node2
+                    .withheld_cluster_features
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = features.to_vec();
+            }
         }
 
         // Digest mode = leader-local activation PLUS the soft lease broadcast.
@@ -55842,7 +55891,7 @@ mod clustered_startup_tests {
             None,
             Vec::new(),
             None,
-            true,
+            Node2Binary::Featureless,
         )
         .await;
         async fn redial(nodes: [&ServerImpl; 3]) {
@@ -58130,7 +58179,7 @@ mod clustered_startup_tests {
             None,
             Vec::new(),
             Some(root.clone()),
-            false,
+            Node2Binary::Current,
         )
         .await;
 
@@ -75956,7 +76005,7 @@ mod resource_deletion_tests {
             .await
             .expect_err("a stalled proposal must not wait forever");
         assert_eq!(err.0, 503);
-        assert!(deletion_copy_tries_next_candidate(err.0));
+        assert!(route_tries_next_candidate(err.0));
         assert_eq!(
             bounded_deletion_copy(3, std::time::Duration::from_secs(5), async {
                 Err((409, "live".to_string()))
