@@ -392,6 +392,13 @@ struct OrphanReporting {
     in_flight: BTreeSet<Key>,
     /// Off-`&mut` discoveries awaiting absorption into `backlog`.
     inbox: OrphanInbox,
+    /// Definition facets (pinned definition key, legacy process id) of every
+    /// COLD orphan whose routing entry was dropped while its replicated
+    /// quarantine is still pending (#2380). The instance is still live on a
+    /// replica holding it resident, so `DeleteResource` of its definition must
+    /// fail closed until the report settles. Cleared in lockstep with
+    /// `backlog`.
+    cold_losses: BTreeMap<Key, (Key, Option<String>)>,
 }
 
 /// Blocking-key tracking for the snapshot fold (#1385). A fail-closed fold
@@ -2138,6 +2145,7 @@ impl Journal {
             self.orphans.backlog.remove(&key);
             self.orphans.in_flight.remove(&key);
         }
+        self.retain_pending_cold_losses();
         if !self.orphans.leader {
             return 0;
         }
@@ -2175,6 +2183,34 @@ impl Journal {
     pub fn orphan_proposal_settled(&mut self, key: Key) {
         self.orphans.in_flight.remove(&key);
         self.orphans.backlog.remove(&key);
+        self.orphans.cold_losses.remove(&key);
+    }
+
+    /// Drops tracked cold losses (#2380) whose report has left the backlog,
+    /// keeping `cold_losses` a subset of the pending reports.
+    fn retain_pending_cold_losses(&mut self) {
+        let backlog = &self.orphans.backlog;
+        self.orphans
+            .cold_losses
+            .retain(|key, _| backlog.contains_key(key));
+    }
+
+    /// The first cold instance of definition `resource_key` (or, when it is
+    /// a legacy instance, of `process_id`) whose loss is pending replicated
+    /// resolution (#2380): a live witness that blocks its deletion.
+    fn pending_cold_loss_witness(
+        &self,
+        resource_key: Key,
+        process_id: Option<&str>,
+    ) -> Option<Key> {
+        self.orphans
+            .cold_losses
+            .iter()
+            .find(|(_, (definition, legacy))| {
+                *definition == resource_key
+                    || (*definition == 0 && legacy.is_some() && legacy.as_deref() == process_id)
+            })
+            .map(|(key, _)| *key)
     }
 
     /// A stamped quarantine for `key` applied SUPERSEDED (#1587 review): its
@@ -2212,6 +2248,7 @@ impl Journal {
     fn discard_orphan_reports(&mut self) {
         self.orphans.backlog.clear();
         self.orphans.in_flight.clear();
+        self.orphans.cold_losses.clear();
         let _ = self.orphans.inbox.take();
     }
 
@@ -2378,6 +2415,7 @@ impl Journal {
     /// apply-time repair is the #1447 follow-up.
     fn settle_orphan_report(&mut self, key: Key) {
         self.orphans.backlog.remove(&key);
+        self.orphans.cold_losses.remove(&key);
         self.orphans.in_flight.remove(&key);
         self.orphans.inbox.forget(key);
     }
@@ -2987,7 +3025,18 @@ impl Journal {
                 // on every poll. A failed enqueue keeps the key in the orphan
                 // backlog, so the next drain retries the report.
                 if self.strict_cold_reads() {
+                    // #2380: keep the lost instance visible to the deletion
+                    // gate until its replicated resolution applies — the
+                    // routing entry dropped below was its only witness.
+                    if let Some(facets) = self
+                        .cold
+                        .as_ref()
+                        .and_then(|cold| cold.index.deletion_facets(key))
+                    {
+                        self.orphans.cold_losses.insert(key, facets);
+                    }
                     self.report_orphan_for_replication(key, OrphanKind::Cold, "cold rehydration");
+                    self.retain_pending_cold_losses();
                     if let Some(cold) = self.cold.as_mut() {
                         cold.index.remove(key);
                     }
@@ -3243,6 +3292,28 @@ impl Journal {
         // loss is not yet replicated, not proof of absence — a replica holding
         // it resident rejects the deletion, so this one must fail closed too.
         let absent_blocks = matches!(command, Command::DeleteResource { .. });
+        // #2380: a cold row found missing EARLIER (e.g. by a job-selection
+        // poll) has already lost its routing entry, so `targets` cannot name
+        // it; its pending loss is tracked separately and blocks the deletion
+        // until the replicated resolution applies.
+        // A distributed copy (`distributed: Some(_)`) applies an
+        // already-decided deletion and bypasses live-instance validation, so
+        // it must never be gated here (matches `ColdIndex::command_targets`).
+        if let Command::DeleteResource {
+            resource_key,
+            distributed: None,
+        } = command
+        {
+            let process_id = self
+                .engine
+                .state()
+                .process_by_key(*resource_key)
+                .map(|process| process.definition.id.clone());
+            if let Some(key) = self.pending_cold_loss_witness(*resource_key, process_id.as_deref())
+            {
+                unavailable.get_or_insert(key);
+            }
+        }
         for &key in &targets {
             match self.rehydrate_cold_for(key, command) {
                 ColdRehydration::Unreadable => {
@@ -8706,6 +8777,83 @@ mod tests {
         assert!(
             matches!(err, EngineError::InstanceUnavailable { instance_key } if instance_key == key),
             "{err:?}"
+        );
+    }
+
+    /// #2380: under replicated apply a job-selection poll that discovers a
+    /// MISSING cold row drops its routing entry while the loss is only parked
+    /// for a leader-proposed quarantine. Until that replicated resolution
+    /// applies, the instance is still live on a replica holding it resident,
+    /// so a deletion of its definition must keep failing closed here rather
+    /// than find no witness and succeed.
+    #[test]
+    fn resource_deletion_fails_closed_while_a_polled_cold_loss_awaits_replication() {
+        let mut journal = cold_journal();
+        journal.set_replicated_apply(true);
+        let key = deploy_and_create(&mut journal);
+        let definition = journal.instance(key).unwrap().process_definition_key;
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        journal
+            .cold
+            .as_ref()
+            .expect("cold spill configured")
+            .store
+            .forget(&[key])
+            .unwrap();
+
+        // Job selection discovers the missing row first.
+        let _ = journal.activate_jobs("demo-work", "w", 1, 1_000, 0);
+        assert_eq!(journal.orphan_backlog(), vec![key], "quarantine pending");
+        assert_eq!(journal.cold_count(), 0, "routing entry dropped");
+
+        let delete = || Command::DeleteResource {
+            resource_key: definition,
+            distributed: None,
+        };
+        let err = journal.apply_synced(delete()).unwrap_err();
+        assert!(
+            matches!(err, EngineError::InstanceUnavailable { instance_key } if instance_key == key),
+            "{err:?}"
+        );
+
+        // Once the replicated resolution settles the report, the gate lifts.
+        journal.orphan_proposal_settled(key);
+        assert!(
+            !matches!(
+                journal.apply_synced(delete()),
+                Err(EngineError::InstanceUnavailable { .. })
+            ),
+            "a settled loss no longer blocks the deletion"
+        );
+    }
+
+    /// #2380 (review) — a DISTRIBUTED deletion copy applies an already-decided
+    /// deletion, so a pending cold loss must not make this replica reject it
+    /// while a resident replica applies it (divergence).
+    #[test]
+    fn distributed_resource_deletion_is_not_gated_by_a_pending_cold_loss() {
+        let mut journal = cold_journal();
+        journal.set_replicated_apply(true);
+        let key = deploy_and_create(&mut journal);
+        let definition = journal.instance(key).unwrap().process_definition_key;
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        journal
+            .cold
+            .as_ref()
+            .expect("cold spill configured")
+            .store
+            .forget(&[key])
+            .unwrap();
+        let _ = journal.activate_jobs("demo-work", "w", 1, 1_000, 0);
+        assert_eq!(journal.orphan_backlog(), vec![key], "quarantine pending");
+
+        let result = journal.apply_synced(Command::DeleteResource {
+            resource_key: definition,
+            distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+        });
+        assert!(
+            !matches!(result, Err(EngineError::InstanceUnavailable { .. })),
+            "{result:?}"
         );
     }
 
