@@ -127,7 +127,12 @@ fn ci_workflow_server_gate_is_split_and_aggregated() {
         .expect("aggregate server job present");
     assert!(agg.contains("needs: [changes, server-clippy, server-build, server-test]"));
     assert!(agg.contains("if: ${{ always() && "));
-    assert!(agg.contains("\"success success success\""));
+    // The fail-closed check lives in scripts/ci-needs-gate.mjs: it must see
+    // every member's result (the whole `needs` context) and name each member.
+    assert!(agg.contains("NEEDS: ${{ toJSON(needs) }}"));
+    assert!(agg.contains(
+        "run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test"
+    ));
     // The archived tests read the gitignored build/spec/ tree at runtime, so
     // server-build must ship it and server-test must restore it (#2422).
     let test_job = text
