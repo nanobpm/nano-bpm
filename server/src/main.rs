@@ -8261,6 +8261,16 @@ const DEPLOYMENT_INSTALL_TIMEOUT: Duration = Duration::from_secs(10);
 /// (#2284); the worst-case shapes already carry maximal keys/versions.
 const INSTALL_RECORD_HEADROOM_BYTES: u64 = 256;
 
+/// The staged-install decision (#2387): staging requires a DURABLE
+/// partition-0 latch. A failed latch proposal fails the decision (the caller
+/// defers the install) instead of staging without a recoverable latch.
+fn staged_install_decision(
+    latched: bool,
+    latch_outcome: Result<(), (u16, String)>,
+) -> Result<bool, (u16, String)> {
+    latch_outcome.map(|()| latched)
+}
+
 /// Runs one install attempt under `limit`, mapping a timeout to a retryable
 /// 503 so the caller defers to the reconciler instead of blocking (#2284).
 async fn bounded_install(
@@ -27326,13 +27336,20 @@ impl ServerImpl {
     /// without the latch a one-node outage would downgrade an upgraded
     /// cluster to independent `Publish` batches and expose a caller before
     /// its callee.
-    async fn staged_install_enabled(&self) -> bool {
-        let enabled = self.staged_install_latched().await;
-        if enabled {
+    ///
+    /// Staging is only reported once the partition-0 latch record is
+    /// durable: a failed latch proposal is an `Err` (the caller defers the
+    /// install to the reconciler), never "stage without a latch", which a
+    /// restarted partition-0-only leader could not recover.
+    async fn staged_install_enabled(&self) -> Result<bool, (u16, String)> {
+        let latched = self.staged_install_latched().await;
+        let outcome = if latched {
             self.record_staged_install_latch_on_deployment_partition()
-                .await;
-        }
-        enabled
+                .await
+        } else {
+            Ok(())
+        };
+        staged_install_decision(latched, outcome)
     }
 
     /// The in-memory half of [`Self::staged_install_enabled`]: the peer
@@ -27363,13 +27380,16 @@ impl ServerImpl {
     /// the `staged-deployment-install-v1` requirement identically after a
     /// restart. A no-op once the local partition-0 engine carries the latch,
     /// or when this node does not host partition 0. A failed proposal is
-    /// retried on the next staged install (the command is idempotent).
-    async fn record_staged_install_latch_on_deployment_partition(&self) {
+    /// returned so the caller defers the install; the reconciler retries it
+    /// (the command is idempotent).
+    async fn record_staged_install_latch_on_deployment_partition(
+        &self,
+    ) -> Result<(), (u16, String)> {
         if self.raft.get(0).is_none() {
-            return;
+            return Ok(());
         }
         let Some(handle) = self.engine_handle_for(0) else {
-            return;
+            return Ok(());
         };
         let latched = tokio::time::timeout(
             ENGINE_HEALTH_PROBE_BOUND,
@@ -27377,24 +27397,17 @@ impl ServerImpl {
         )
         .await;
         if matches!(latched, Ok(Some(true))) {
-            return;
+            return Ok(());
         }
         let key = nanobpmn_engine_core::compose_key(0, 0);
-        let outcome = bounded_install(DEPLOYMENT_INSTALL_TIMEOUT, 0, async {
+        bounded_install(DEPLOYMENT_INSTALL_TIMEOUT, 0, async {
             let (_, commit) = self
                 .propose_partition_command(key, Command::ActivateDeploymentInstallStaging {}, false)
                 .await?;
             commit.wait().await;
             Ok(())
         })
-        .await;
-        if let Err((status, detail)) = outcome {
-            tracing::warn!(
-                status,
-                "raft: recording the staged-install latch on partition 0 failed: {detail}; \
-                 retrying on the next staged install"
-            );
-        }
+        .await
     }
 
     /// Delivers deployment records committed on partition 0 to every other
@@ -27423,7 +27436,20 @@ impl ServerImpl {
         // accumulated reconciliation set can exceed one command's limit.
         // Staging (#2387) only above its upgrade boundary: while any member
         // does not advertise it, the previous (unstaged) format is proposed.
-        let staging = self.staged_install_enabled().await;
+        let staging = match self.staged_install_enabled().await {
+            Ok(staging) => staging,
+            Err((status, detail)) => {
+                tracing::warn!(
+                    status,
+                    "raft: recording the staged-install latch on partition 0 failed: {detail}; \
+                     deployment install deferred to the reconciler"
+                );
+                self.deployment_log_reconcile
+                    .pending
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                return;
+            }
+        };
         let batches = crate::raft::chunk_install_deployment_for(
             carried,
             crate::raft::replicated_command_limit_bytes(),
@@ -40859,9 +40885,9 @@ mod clustered_startup_tests {
         );
         server.peers.fail_node(1).await;
         assert!(!server.peers.all_peers_support(F).await, "precondition");
-        assert!(!server.staged_install_enabled().await);
+        assert_eq!(server.staged_install_enabled().await, Ok(false));
         server.peers.require_feature(F).await;
-        assert!(server.staged_install_enabled().await);
+        assert!(server.staged_install_enabled().await == Ok(true));
     }
 
     /// #2387 adversarial review: the staged-install latch survives a restart.
@@ -40900,7 +40926,7 @@ mod clustered_startup_tests {
         server.peers.fail_node(1).await;
         assert!(!server.peers.requires_feature(F), "precondition");
         assert!(!server.peers.all_peers_support(F).await, "precondition");
-        assert!(server.staged_install_enabled().await);
+        assert!(server.staged_install_enabled().await == Ok(true));
         assert!(server.peers.requires_feature(F));
     }
 
@@ -40932,6 +40958,20 @@ mod clustered_startup_tests {
         assert!(!server.peers.requires_feature(FF));
     }
 
+    /// #2387 review: a failed partition-0 latch proposal must NOT yield
+    /// "stage" (staging without a durable latch is unrecoverable after a
+    /// partition-0-only leader restarts); it fails so the install defers.
+    #[test]
+    fn staged_install_decision_fails_closed_on_latch_failure() {
+        let err = (503, "no leader".to_string());
+        assert_eq!(
+            super::staged_install_decision(true, Err(err.clone())),
+            Err(err)
+        );
+        assert_eq!(super::staged_install_decision(true, Ok(())), Ok(true));
+        assert_eq!(super::staged_install_decision(false, Ok(())), Ok(false));
+    }
+
     /// #2387 human decision: the staged-install latch is a replicated
     /// partition-0 record, so a node that hosts ONLY the deployment partition
     /// (no target partition, hence no `DeploymentInstallStaged` history)
@@ -40957,7 +40997,7 @@ mod clustered_startup_tests {
         server.peers.fail_node(1).await;
         assert!(!server.peers.requires_feature(F), "precondition");
         assert!(!server.peers.all_peers_support(F).await, "precondition");
-        assert!(server.staged_install_enabled().await);
+        assert!(server.staged_install_enabled().await == Ok(true));
         assert!(server.peers.requires_feature(F));
         assert_eq!(server.required_cluster_features().await, Some(vec![F]));
     }
