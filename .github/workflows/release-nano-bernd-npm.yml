@@ -16,6 +16,9 @@ on:
       - 'nano-bernd-npm-v*'
   workflow_dispatch: {}
 
+permissions:
+  contents: read
+
 jobs:
   publish:
     if: startsWith(github.ref, 'refs/tags/nano-bernd-npm-v')
@@ -29,14 +32,14 @@ jobs:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       # Only a main-reachable release tag may publish (#1830).
       - uses: ./.github/actions/assert-release-ref
         with:
           tag-pattern: '^nano-bernd-npm-v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
-      - uses: actions/setup-node@v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
           registry-url: 'https://registry.npmjs.org'
@@ -46,13 +49,15 @@ jobs:
       - name: Upgrade npm (OIDC-capable)
         run: npm install -g npm@11.5.1
 
-      - uses: dtolnay/rust-toolchain@1.99.0
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
         with:
+          toolchain: 1.99.0
           targets: wasm32-unknown-unknown
 
       - name: Install binaryen (wasm-opt)
         uses: ./.github/actions/build-tools
         with:
+          cache-scope: release
           binaryen: 'true'
 
       # Build the wasm from source in the release job so the published tarball

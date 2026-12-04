@@ -107,10 +107,15 @@ pub trait ProjectionSink: Send + Sync {
 
     /// Caps retained terminal instances at `max_keep`, deleting up to
     /// `max_delete` of the oldest beyond the cap (0 = unbounded). Returns the
-    /// number evicted. A no-op for append-only sinks that don't retain state.
-    fn prune_terminal(&self, max_keep: usize, max_delete: usize) -> anyhow::Result<usize> {
+    /// evicted batch's summary (count, key range, start-time span — #1781). A
+    /// no-op for append-only sinks that don't retain state.
+    fn prune_terminal(
+        &self,
+        max_keep: usize,
+        max_delete: usize,
+    ) -> anyhow::Result<nanobpmn_read_model::EvictionSummary> {
         let _ = (max_keep, max_delete);
-        Ok(0)
+        Ok(nanobpmn_read_model::EvictionSummary::default())
     }
 }
 
@@ -119,7 +124,11 @@ impl ProjectionSink for ReadStore {
         Ok(ReadStore::export(self, events)?)
     }
 
-    fn prune_terminal(&self, max_keep: usize, max_delete: usize) -> anyhow::Result<usize> {
+    fn prune_terminal(
+        &self,
+        max_keep: usize,
+        max_delete: usize,
+    ) -> anyhow::Result<nanobpmn_read_model::EvictionSummary> {
         Ok(ReadStore::prune_terminal_instances(
             self, max_keep, max_delete,
         )?)
@@ -309,17 +318,18 @@ impl ReadModel {
     }
 
     // --- definitions: replicated to every owned partition under the same key ---
+    //
+    // Every partition's log delivers every deployment (#2284), so each owned
+    // shard projects the same definition rows under the same key. A listing
+    // is the key-deduplicated UNION across shards: concatenating repeats each
+    // row once per owned partition (inflated totals), and reading only the
+    // first non-empty shard misses a definition a lagging shard has not
+    // applied yet.
 
     pub fn process_definitions(&self) -> Vec<ProcessDefinitionRow> {
-        // Every shard holds every definition (replicated on deploy); read from
-        // the first shard, falling back if it has none yet (mid-catch-up).
-        for s in &self.shards {
-            let defs = s.process_definitions();
-            if !defs.is_empty() {
-                return defs;
-            }
-        }
-        Vec::new()
+        let mut rows = union_by_key(&self.shards, |s| s.process_definitions(), |r| r.key);
+        recompute_process_latest(&mut rows);
+        rows
     }
 
     /// Fetches a single process definition by key across shards (every shard
@@ -352,13 +362,12 @@ impl ReadModel {
     }
 
     pub fn decision_requirements(&self) -> Vec<DecisionRequirementsRow> {
-        for s in &self.shards {
-            let defs = s.decision_requirements();
-            if !defs.is_empty() {
-                return defs;
-            }
-        }
-        Vec::new()
+        latest_per_id(
+            &self.shards,
+            |s| s.decision_requirements(),
+            |r| r.drg_id.clone(),
+            |r| r.version,
+        )
     }
 
     pub fn decision_requirements_by_key(&self, key: Key) -> Option<DecisionRequirementsRow> {
@@ -380,13 +389,12 @@ impl ReadModel {
     }
 
     pub fn decision_definitions(&self) -> Vec<DecisionDefinitionRow> {
-        for s in &self.shards {
-            let defs = s.decision_definitions();
-            if !defs.is_empty() {
-                return defs;
-            }
-        }
-        Vec::new()
+        latest_per_id(
+            &self.shards,
+            |s| s.decision_definitions(),
+            |r| r.decision_id.clone(),
+            |r| r.version,
+        )
     }
 
     pub fn decision_definition_by_key(&self, key: Key) -> Option<DecisionDefinitionRow> {
@@ -444,10 +452,7 @@ impl ReadModel {
     }
 
     pub fn resources_meta(&self) -> Vec<ResourceMetaRow> {
-        self.shards
-            .iter()
-            .flat_map(|s| s.resources_meta())
-            .collect()
+        union_by_key(&self.shards, |s| s.resources_meta(), |r| r.resource_key)
     }
 
     pub fn process_instances(&self) -> Vec<ProcessInstanceRow> {
@@ -778,6 +783,75 @@ impl ReadModel {
     }
 }
 
+/// The rows `rows` yields from each shard, deduplicated by `key` and kept in
+/// first-seen order (#2284): the single merge every replicated-definition
+/// listing takes, so no listing can repeat a row per owned shard.
+fn union_by_key<S, T, K: Ord>(
+    shards: &[S],
+    rows: impl Fn(&S) -> Vec<T>,
+    key: impl Fn(&T) -> K,
+) -> Vec<T> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for shard in shards {
+        for row in rows(shard) {
+            if seen.insert(key(&row)) {
+                out.push(row);
+            }
+        }
+    }
+    out
+}
+
+/// Re-derives each row's `is_latest` over the MERGED set. Every shard computes
+/// `is_latest` against only its own rows, so a lagging shard (v1 only) marks a
+/// superseded version latest; the cross-shard answer is the per-`process_id`
+/// maximum of the union (#2284).
+fn recompute_process_latest(rows: &mut [ProcessDefinitionRow]) {
+    let mut max: std::collections::BTreeMap<String, i32> = std::collections::BTreeMap::new();
+    for r in rows.iter() {
+        let e = max.entry(r.process_id.clone()).or_insert(r.version);
+        if r.version > *e {
+            *e = r.version;
+        }
+    }
+    for r in rows.iter_mut() {
+        r.is_latest = max.get(&r.process_id) == Some(&r.version);
+    }
+}
+
+/// Merges latest-only-per-id listings (decision definitions, DRGs). Each shard
+/// returns one row per id, but a lagging shard may still hold an OLDER version,
+/// so a key-union would return both. Merge on the id and keep the highest
+/// version, preserving first-seen order (#2284).
+fn latest_per_id<S, T>(
+    shards: &[S],
+    rows: impl Fn(&S) -> Vec<T>,
+    id: impl Fn(&T) -> String,
+    version: impl Fn(&T) -> i32,
+) -> Vec<T> {
+    let mut slot: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut out: Vec<T> = Vec::new();
+    for shard in shards {
+        for row in rows(shard) {
+            match slot.get(&id(&row)) {
+                Some(&i) => {
+                    if let Some(existing) = out.get_mut(i)
+                        && version(&row) > version(existing)
+                    {
+                        *existing = row;
+                    }
+                }
+                None => {
+                    slot.insert(id(&row), out.len());
+                    out.push(row);
+                }
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -859,6 +933,53 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// #2284: every partition's log delivers every deployment, so each owned
+    /// shard projects the same resource / definition rows. A multi-partition
+    /// listing must return each once (no inflated totals), and must still
+    /// surface a row only a lagging shard's sibling has applied.
+    #[test]
+    fn replicated_definition_listings_dedupe_across_owned_shards() {
+        let resource = |key: Key, id: &str| Event::GenericResourceDeployed {
+            deployment_key: 10,
+            resource_key: key,
+            version: 1,
+            resource_id: id.to_string(),
+            resource_name: id.to_string(),
+            content: String::new(),
+            version_tag: None,
+        };
+        let process = |key: Key, id: &str| Event::ProcessDeployed {
+            deployment_key: 10,
+            process_definition_key: key,
+            version: 1,
+            process: nanobpmn_engine_core::ProcessBuilder::new(id)
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap(),
+        };
+        let (s0, s1, s2) = (shard(), shard(), shard());
+        for s in [&s0, &s1, &s2] {
+            s.export(&[&resource(11, "a.txt"), &process(21, "p")])
+                .unwrap();
+        }
+        // Only partition 2 has applied the newest deployment so far.
+        s2.export(&[&resource(12, "b.txt"), &process(22, "q")])
+            .unwrap();
+        let model = ReadModel::from_shards(vec![(0, s0), (1, s1), (2, s2)]);
+        let mut resources: Vec<Key> = model
+            .resources_meta()
+            .iter()
+            .map(|r| r.resource_key)
+            .collect();
+        resources.sort_unstable();
+        assert_eq!(resources, vec![11, 12]);
+        let mut defs: Vec<Key> = model.process_definitions().iter().map(|r| r.key).collect();
+        defs.sort_unstable();
+        assert_eq!(defs, vec![21, 22]);
+    }
+
     #[test]
     #[should_panic(expected = "duplicate partition id")]
     fn from_shards_rejects_duplicate_partition_ids() {
@@ -906,6 +1027,81 @@ mod tests {
             parent_process_instance_key: Some(parent_pi),
             parent_element_instance_key: Some(parent_ei),
         }
+    }
+
+    /// #2284 shard lag: one shard holds p v1, another p v1+v2 (and likewise a
+    /// DMN v1 vs v2). The merged listings must mark exactly one process version
+    /// latest and return only the newest decision/DRG per id.
+    #[test]
+    fn definition_listings_resolve_latest_across_lagging_shards() {
+        use nanobpmn_engine_core::{ProcessBuilder, dmn::DecisionRequirementsGraph};
+        let proc = || {
+            ProcessBuilder::new("p")
+                .start_event("s")
+                .end_event("e")
+                .connect("s", "e")
+                .build()
+                .unwrap()
+        };
+        let pd = |key: u64, version: i32| Event::ProcessDeployed {
+            deployment_key: key,
+            process_definition_key: key,
+            version,
+            process: proc(),
+        };
+        let dmn = |key: u64, version: i32| {
+            vec![
+                Event::DecisionRequirementsDeployed {
+                    deployment_key: key,
+                    decision_requirements_key: key,
+                    version,
+                    drg: DecisionRequirementsGraph {
+                        id: "drg".to_string(),
+                        name: "drg".to_string(),
+                        namespace: String::new(),
+                        decisions: Vec::new(),
+                        xml: String::new(),
+                    },
+                },
+                Event::DecisionDeployed {
+                    deployment_key: key,
+                    decision_requirements_key: key,
+                    decision_key: key + 1,
+                    decision_id: "d".to_string(),
+                    decision_name: "d".to_string(),
+                    version,
+                },
+            ]
+        };
+        let lagging = shard();
+        let current = shard();
+        lagging.export(&[&pd(10, 1)]).unwrap();
+        lagging
+            .export(&dmn(30, 1).iter().collect::<Vec<_>>())
+            .unwrap();
+        current.export(&[&pd(10, 1), &pd(20, 2)]).unwrap();
+        current
+            .export(&dmn(30, 1).iter().collect::<Vec<_>>())
+            .unwrap();
+        current
+            .export(&dmn(40, 2).iter().collect::<Vec<_>>())
+            .unwrap();
+        let model = ReadModel::from_shards(vec![(0, lagging), (1, current)]);
+
+        let mut procs: Vec<(i32, bool)> = model
+            .process_definitions()
+            .iter()
+            .map(|r| (r.version, r.is_latest))
+            .collect();
+        procs.sort();
+        assert_eq!(procs, vec![(1, false), (2, true)]);
+
+        let decs = model.decision_definitions();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].version, 2);
+        let drgs = model.decision_requirements();
+        assert_eq!(drgs.len(), 1);
+        assert_eq!(drgs[0].version, 2);
     }
 
     /// The bounded newest-first page merges shards exactly like a full

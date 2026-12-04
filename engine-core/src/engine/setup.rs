@@ -67,6 +67,10 @@ impl Engine {
             remote_backlog_scan_pending: false,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
+            activations_this_run: BTreeMap::new(),
+            budget_roots: BTreeMap::new(),
+            budget_scope: super::step_budget::BudgetScope::CallTree,
+            activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
@@ -154,6 +158,29 @@ impl Engine {
             let partition = self.partition_id;
             self.emit(log, Event::RemoteBufferedDeliveryActivated { partition });
         }
+    }
+
+    /// Lowers the per-instance activation budget (#2301) so tests can drive a
+    /// wait-free cycle into it quickly. Test-only (also exposed to downstream
+    /// tests by the `test-hooks` feature, #2370): production always uses
+    /// [`super::step_budget::MAX_ACTIVATIONS_PER_COMMAND`].
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_activation_budget_for_test(&mut self, budget: u32) {
+        self.activation_budget = budget;
+    }
+
+    /// Sets the activation-budget semantics the NEXT commands are applied
+    /// under (#2370; see [`super::BudgetScope`]). The Raft apply loop sets it
+    /// from each replicated entry's stamp before applying it, so an entry a
+    /// pre-#2370 leader wrote replays with per-instance budgets everywhere.
+    pub fn set_budget_scope(&mut self, scope: super::BudgetScope) {
+        self.budget_scope = scope;
+    }
+
+    /// The activation-budget semantics commands are currently applied under.
+    pub fn budget_scope(&self) -> super::BudgetScope {
+        self.budget_scope
     }
 
     /// Sets the replicated envelope's `event-gateway-runtime-v1` bit (#2004).
@@ -296,6 +323,14 @@ impl Engine {
         !self.state.cluster_variables.is_unused()
     }
 
+    /// Whether this partition has EVER applied a resource deletion (#1954).
+    /// One-way: tombstones are never dropped and survive snapshot recovery,
+    /// and a deployment seed then carries `ResourceDeleted` records, so the
+    /// retained state still depends on `resource-deletion-v1`.
+    pub fn resource_deletion_ever_used(&self) -> bool {
+        !self.state.deleted_resources.is_empty()
+    }
+
     /// Whether this partition has EVER buffered a message (#1874). One-way:
     /// the buffer sequence cursor is never reset (an expired message leaves
     /// its slot behind) and survives snapshot recovery, so the retained
@@ -407,6 +442,10 @@ impl Engine {
             remote_backlog_scan_pending: false,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
+            activations_this_run: BTreeMap::new(),
+            budget_roots: BTreeMap::new(),
+            budget_scope: super::step_budget::BudgetScope::CallTree,
+            activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,

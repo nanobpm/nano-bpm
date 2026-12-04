@@ -1,0 +1,6 @@
+# Pin for the https://nanobpm.io/install.sh mirror (#2289).
+# The deploy fetches install.sh from nanobpm/nano-workforce at exactly this
+# commit and refuses to publish unless its sha256 matches. Bump BOTH lines by PR
+# (scripts: website/mirror-install-sh.sh --bump <commit>).
+commit=a4d29808cfe675b1f90094519691007c9c833585
+sha256=2b06b327228897c1d25eb9a73cf33d8aec260277f84860ca28405cdcae144465

@@ -38,7 +38,7 @@ use crate::backend;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 27;
+const SCHEMA_VERSION: i64 = 29;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -85,6 +85,23 @@ const MESSAGE_START_POSITION_SCHEMA_VERSION: i64 = 16;
 /// database migrated across it receives `0`; every existing row already
 /// reflects every event below the warm cursor, so the migration stamps it.
 const MESSAGE_SUBSCRIPTION_POSITION_SCHEMA_VERSION: i64 = 21;
+/// The schema version that added the per-key `decision_requirements_versions`
+/// / `decision_definition_versions` tables (#1954). Older stores are
+/// backfilled from their latest-by-id rows, and flagged for an additive
+/// backfill of every retained version from the engine snapshot
+/// ([`DEFINITION_VERSIONS_BACKFILL_KEY`]): the latest-by-id rows are the only
+/// versions an older store kept, but the engine retains every version, so only
+/// the engine can restore an older retained DRG/decision version. The backfill
+/// touches nothing but the two version tables, so no projected history
+/// (evaluations, completed elements, terminal instances) is reset.
+const DECISION_VERSIONS_SCHEMA_VERSION: i64 = 29;
+/// `meta` key flagging that this store's DRG/decision version tables await an
+/// additive backfill from the boot engine snapshot before it resumes
+/// projecting (an upgrade boundary, #1954: see
+/// [`DECISION_VERSIONS_SCHEMA_VERSION`] and
+/// [`ReadStore::backfill_retained_definition_versions`]). The backfill clears
+/// it; so does a reset's schema rebuild (a reseed projects every version).
+const DEFINITION_VERSIONS_BACKFILL_KEY: &str = "definition_versions_backfill_pending";
 /// `meta` key flagging that `message_start_subscriptions` awaits an
 /// engine-state backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
@@ -98,7 +115,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 7527967617966208583;
+const SCHEMA_FINGERPRINT: i64 = 6757879666355103266;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -355,6 +372,24 @@ CREATE TABLE decision_definitions (
     decision_requirements_id      TEXT NOT NULL,
     decision_requirements_name    TEXT NOT NULL DEFAULT '',
     decision_requirements_version INTEGER NOT NULL DEFAULT 0
+);
+-- Every deployed DRG / decision version, keyed by its unique key (#1954):
+-- the latest-by-id tables above hold one row per id, so deleting the latest
+-- version restores the highest remaining one from here.
+CREATE TABLE decision_requirements_versions (
+    drg_key       INTEGER PRIMARY KEY,
+    drg_id        TEXT NOT NULL,
+    name          TEXT NOT NULL,
+    version       INTEGER NOT NULL,
+    resource_name TEXT NOT NULL DEFAULT '',
+    xml           TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE decision_definition_versions (
+    decision_key              INTEGER PRIMARY KEY,
+    decision_id               TEXT NOT NULL,
+    name                      TEXT NOT NULL,
+    version                   INTEGER NOT NULL,
+    decision_requirements_key INTEGER NOT NULL
 );
 CREATE TABLE decision_instances (
     business_id            TEXT,
@@ -858,19 +893,6 @@ const TERMINAL_ARCHIVE_DEP_TABLES: [&str; 5] = [
     "correlated_message_subscriptions",
 ];
 
-/// Columns of the instance-scoped tables retention pruning evicts with their
-/// terminal instance (shared by both pruning modes, so they cannot drift).
-#[cfg(feature = "native")]
-const PRUNED_INSTANCE_TABLES: [&str; 7] = [
-    "variables",
-    "jobs",
-    "incidents",
-    "user_tasks",
-    "element_instances",
-    "message_correlation_definitions",
-    "correlated_message_subscriptions",
-];
-
 /// Creates (idempotently) the connection-local TEMP table that records the
 /// keys of every correlation history row projected in the current export
 /// batch, for [`archive_pending_correlations`] (#2147). Being TEMP, its
@@ -975,7 +997,7 @@ fn attach_archive(conn: &Connection, archive: &Path) -> rusqlite::Result<()> {
     // become terminal), so the per-commit fsync is off the read model's hot path.
     // See `archive_sync_pragma`.
     conn.pragma_update(
-        Some(rusqlite::DatabaseName::Attached("terminal_archive")),
+        Some("terminal_archive"),
         "synchronous",
         archive_sync_pragma(),
     )?;
@@ -1653,6 +1675,8 @@ fn incident_kind_code(k: IncidentKind) -> i64 {
         // An off-heap orphan's spilled variables were definitively lost
         // (#1384) — raised by the storage layer, not a BPMN element.
         IncidentKind::VariablesLost => 9,
+        // A wait-free cycle hit the per-command activation budget (#2301).
+        IncidentKind::StepBudgetExceeded => 10,
     }
 }
 fn incident_kind_from(code: i64) -> IncidentKind {
@@ -1667,6 +1691,7 @@ fn incident_kind_from(code: i64) -> IncidentKind {
         6 | 7 => IncidentKind::IoMapping,
         8 => IncidentKind::ExtractValueError,
         9 => IncidentKind::VariablesLost,
+        10 => IncidentKind::StepBudgetExceeded,
         _ => IncidentKind::JobNoRetries,
     }
 }
@@ -2334,8 +2359,355 @@ pub fn page_stats(conn: &Connection) -> (u64, u64) {
     (file, live)
 }
 
+/// Result of one retention eviction batch (#1781): how many terminal instances
+/// were evicted, their key range and their start-time span. Every batch is
+/// summarised so history loss is never silent — the caller logs it and counts
+/// it in a metric. `Default` is the empty batch (`count == 0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EvictionSummary {
+    /// Terminal instances evicted.
+    pub count: usize,
+    /// Smallest evicted process-instance key (`0` when `count == 0`).
+    pub min_key: u64,
+    /// Largest evicted process-instance key (`0` when `count == 0`).
+    pub max_key: u64,
+    /// Earliest `start_date_ms` among the evicted instances.
+    pub min_start_ms: Option<u64>,
+    /// Latest `start_date_ms` among the evicted instances.
+    pub max_start_ms: Option<u64>,
+}
+
+impl EvictionSummary {
+    /// Folds `other` into `self` (sum of counts, union of ranges).
+    pub fn merge(&mut self, other: EvictionSummary) {
+        if other.count == 0 {
+            return;
+        }
+        if self.count == 0 {
+            *self = other;
+            return;
+        }
+        self.count += other.count;
+        self.min_key = self.min_key.min(other.min_key);
+        self.max_key = self.max_key.max(other.max_key);
+        self.min_start_ms = opt_fold(self.min_start_ms, other.min_start_ms, u64::min);
+        self.max_start_ms = opt_fold(self.max_start_ms, other.max_start_ms, u64::max);
+    }
+}
+
+fn opt_fold(a: Option<u64>, b: Option<u64>, f: fn(u64, u64) -> u64) -> Option<u64> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(f(x, y)),
+        (x, None) => x,
+        (None, y) => y,
+    }
+}
+
+/// The archive acknowledgement hook for archive-then-prune retention (#1781).
+/// Called one or more times per eviction batch (sub-batches of at most
+/// [`ARCHIVE_HOOK_MAX_BYTES`]) before any row is deleted, with one NDJSON line
+/// per evicted instance (its full record: every row of every
+/// [`PROCESS_INSTANCE_HISTORY_TABLES`] table). It runs outside the write lock
+/// the projection uses, so slow archive I/O backpressures only the pruner. It
+/// must return `Ok` only once the lines are durably stored; an `Err` abandons
+/// the batch, so nothing is deleted that was not archived.
+pub type ArchiveHook<'a, 'h> = &'a mut (dyn FnMut(&[String]) -> std::io::Result<()> + 'h);
+
+/// Version of the archived-instance record shape written through
+/// [`ArchiveHook`]. Bump on a breaking change to the record layout.
+pub const ARCHIVE_RECORD_FORMAT: u32 = 1;
+
+/// Why a retention eviction failed.
+#[derive(Debug)]
+pub enum PruneError {
+    /// The SQLite eviction itself failed.
+    Sql(rusqlite::Error),
+    /// The archive did not acknowledge the batch; nothing was deleted.
+    Archive(std::io::Error),
+}
+
+impl std::fmt::Display for PruneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PruneError::Sql(e) => write!(f, "read-model eviction failed: {e}"),
+            PruneError::Archive(e) => {
+                write!(
+                    f,
+                    "history archive did not acknowledge the batch (nothing deleted): {e}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PruneError {}
+
+/// A retention pass that failed part-way: `committed` is what earlier chunks
+/// of the same pass already evicted (and, in archive mode, archived) before
+/// `error` stopped it. Those chunks are committed, so the caller must still
+/// record them; only the failing chunk was rolled back.
+#[derive(Debug)]
+pub struct PrunePassError {
+    /// Evictions committed by this pass before the failure.
+    pub committed: EvictionSummary,
+    /// Why the pass stopped.
+    pub error: PruneError,
+}
+
+impl std::fmt::Display for PrunePassError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} (after {} committed evictions)",
+            self.error, self.committed.count
+        )
+    }
+}
+
+impl std::error::Error for PrunePassError {}
+
+impl From<rusqlite::Error> for PruneError {
+    fn from(e: rusqlite::Error) -> Self {
+        PruneError::Sql(e)
+    }
+}
+
+/// Converts one SQLite cell into JSON for an archived record: integers and
+/// reals as numbers, text as a string, a blob as a lowercase hex string.
+#[cfg(feature = "native")]
+fn sql_cell_json(v: rusqlite::types::ValueRef<'_>) -> serde_json::Value {
+    use rusqlite::types::ValueRef;
+    match v {
+        ValueRef::Null => serde_json::Value::Null,
+        ValueRef::Integer(i) => serde_json::Value::from(i),
+        ValueRef::Real(r) => serde_json::Value::from(r),
+        ValueRef::Text(t) => serde_json::Value::from(String::from_utf8_lossy(t).into_owned()),
+        ValueRef::Blob(b) => {
+            let mut hex = String::with_capacity(b.len() * 2);
+            for byte in b {
+                hex.push_str(&format!("{byte:02x}"));
+            }
+            serde_json::Value::from(hex)
+        }
+    }
+}
+
+/// Upper bound on the NDJSON bytes handed to the [`ArchiveHook`] in one call
+/// (#1781): eviction streams records into sub-batches of at most this size, so
+/// a batch of very large instances never materialises in memory at once. A
+/// single record larger than the cap is delivered alone.
+pub const ARCHIVE_HOOK_MAX_BYTES: usize = 4 * 1024 * 1024;
+
+/// Renders one instance's full record as an NDJSON line:
+/// `{"format":1,"instanceKey":k,"tables":{table:[row,…]}}`, with every column
+/// of every [`PROCESS_INSTANCE_HISTORY_TABLES`] row keyed by its column name.
+/// Schema-agnostic, so a new column is archived without a code change, and the
+/// table list is the same one eviction deletes from. Read back with
+/// [`decode_archive_record`].
+#[cfg(feature = "native")]
+fn archive_line_for_instance(conn: &Connection, key: i64) -> rusqlite::Result<String> {
+    let mut tables = serde_json::Map::new();
+    for (table, column) in PROCESS_INSTANCE_HISTORY_TABLES {
+        let mut stmt =
+            conn.prepare_cached(&format!("SELECT * FROM {table} WHERE {column} = ?1"))?;
+        let names: Vec<String> = stmt.column_names().map(|c| c.to_string()).collect();
+        let mut rows = stmt.query(params![key])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let mut obj = serde_json::Map::with_capacity(names.len());
+            for (i, name) in names.iter().enumerate() {
+                obj.insert(name.clone(), sql_cell_json(row.get_ref(i)?));
+            }
+            out.push(serde_json::Value::Object(obj));
+        }
+        if !out.is_empty() {
+            tables.insert((*table).to_string(), serde_json::Value::Array(out));
+        }
+    }
+    Ok(serde_json::json!({
+        "format": ARCHIVE_RECORD_FORMAT,
+        // SQLite stores keys as i64; a high-partition key (bit 63 set) reads
+        // back negative. Restore the public u64 identity.
+        "instanceKey": key as Key,
+        "tables": tables,
+    })
+    .to_string())
+}
+
+/// Streams the full records of `keys` to `hook` in sub-batches of at most
+/// `max_bytes` NDJSON bytes (a single oversized record goes alone), so memory
+/// is bounded by the cap rather than by the batch size.
+///
+/// Each sub-batch is captured in its own short read transaction that is
+/// **closed before** `hook` runs (#1781): archive I/O (gzip + fsync on a
+/// possibly slow or stalled mount) must never hold a read snapshot open, or it
+/// would pin the WAL and stop checkpoints reclaiming frames while projection
+/// keeps writing. Records in different sub-batches may come from different
+/// snapshots; phase 2's per-record digest check is what guarantees deletes
+/// match what was archived.
+#[cfg(feature = "native")]
+fn stream_archive_records(
+    conn: &mut Connection,
+    keys: &[i64],
+    max_bytes: usize,
+    hook: ArchiveHook<'_, '_>,
+) -> Result<Vec<u64>, PruneError> {
+    let mut digests = Vec::with_capacity(keys.len());
+    let mut next = 0usize;
+    while next < keys.len() {
+        let mut buf: Vec<String> = Vec::new();
+        let mut buf_bytes = 0usize;
+        {
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Deferred)?;
+            while let Some(&key) = keys.get(next) {
+                let line = archive_line_for_instance(&tx, key)?;
+                let len = line.len().saturating_add(1);
+                if !buf.is_empty() && buf_bytes.saturating_add(len) > max_bytes {
+                    // Not consumed: re-read at the start of the next capture.
+                    break;
+                }
+                digests.push(archive_line_digest(&line));
+                buf_bytes = buf_bytes.saturating_add(len);
+                buf.push(line);
+                next += 1;
+            }
+            tx.commit()?;
+        }
+        // The capture transaction is closed here: no snapshot spans the hook.
+        hook(&buf).map_err(PruneError::Archive)?;
+    }
+    Ok(digests)
+}
+
+/// Content digest of an archived record line, used by phase 2 of
+/// [`prune_oldest_terminal`] to prove the rows it deletes are exactly the rows
+/// phase 1 archived. `DefaultHasher::new()` is fixed-keyed, so the digest is
+/// stable within the process (it is never persisted).
+#[cfg(feature = "native")]
+fn archive_line_digest(line: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    line.hash(&mut h);
+    h.finish()
+}
+
+/// A decoded archived-instance record (#1781), whatever format wrote it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ArchivedInstance {
+    /// The record format the line was written in.
+    pub format: u32,
+    /// The evicted process-instance key.
+    pub instance_key: Key,
+    /// Rows per instance-scoped table, each a JSON object keyed by column.
+    pub tables: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Why an archived line could not be decoded. Readers report and skip it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveDecodeError {
+    /// Not a JSON object.
+    Malformed(String),
+    /// A `format` this build has no reader for (written by a newer build).
+    UnknownFormat(u64),
+    /// A required field is missing or has the wrong type.
+    Invalid(&'static str),
+}
+
+impl std::fmt::Display for ArchiveDecodeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed(e) => write!(f, "malformed archive record: {e}"),
+            Self::UnknownFormat(v) => write!(f, "unknown archive record format {v}"),
+            Self::Invalid(field) => write!(f, "archive record field `{field}` missing or invalid"),
+        }
+    }
+}
+
+impl std::error::Error for ArchiveDecodeError {}
+
+/// Decodes one archived NDJSON line, dispatching on its `format`. Every format
+/// ever written keeps a reader here (append an arm when bumping
+/// [`ARCHIVE_RECORD_FORMAT`]; never remove one), so an archive written by an
+/// older build stays readable.
+pub fn decode_archive_record(line: &str) -> Result<ArchivedInstance, ArchiveDecodeError> {
+    let v: serde_json::Value =
+        serde_json::from_str(line).map_err(|e| ArchiveDecodeError::Malformed(e.to_string()))?;
+    let serde_json::Value::Object(mut obj) = v else {
+        return Err(ArchiveDecodeError::Malformed("not a JSON object".into()));
+    };
+    let format = obj
+        .get("format")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(ArchiveDecodeError::Invalid("format"))?;
+    match format {
+        1 => decode_archive_record_v1(&mut obj),
+        other => Err(ArchiveDecodeError::UnknownFormat(other)),
+    }
+}
+
+fn decode_archive_record_v1(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<ArchivedInstance, ArchiveDecodeError> {
+    let instance_key = obj
+        .get("instanceKey")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or(ArchiveDecodeError::Invalid("instanceKey"))?;
+    let tables = match obj.remove("tables") {
+        Some(serde_json::Value::Object(t)) => t,
+        _ => return Err(ArchiveDecodeError::Invalid("tables")),
+    };
+    if !tables.values().all(serde_json::Value::is_array) {
+        return Err(ArchiveDecodeError::Invalid("tables"));
+    }
+    Ok(ArchivedInstance {
+        format: 1,
+        instance_key,
+        tables,
+    })
+}
+
+/// Evicts every instance listed in the TEMP `_evict` table from every
+/// instance-scoped table ([`PROCESS_INSTANCE_HISTORY_TABLES`] — the single
+/// canonical list, shared with history deletion so retention can never leave a
+/// table's rows behind). Does not commit; the caller owns the transaction.
+#[cfg(feature = "native")]
+fn evict_marked_instances(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<EvictionSummary> {
+    let (count, min_key, max_key, min_start, max_start): (
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+        Option<i64>,
+    ) = tx.query_row(
+        "SELECT COUNT(*), MIN(e.key), MAX(e.key), MIN(p.start_date_ms), MAX(p.start_date_ms) \
+         FROM _evict e LEFT JOIN process_instances p ON p.key = e.key",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+    )?;
+    if count == 0 {
+        return Ok(EvictionSummary::default());
+    }
+    for (table, column) in PROCESS_INSTANCE_HISTORY_TABLES {
+        tx.execute(
+            &format!("DELETE FROM {table} WHERE {column} IN (SELECT key FROM _evict)"),
+            [],
+        )?;
+    }
+    // Timestamps clamp at zero; keys are a bit-pattern round trip (a
+    // high-partition key is stored as a negative i64) and must not be clamped.
+    let clamp_ms = |v: Option<i64>| v.map(|x| x.max(0) as u64);
+    let key_of = |v: Option<i64>| v.map(|x| x as Key).unwrap_or(0);
+    Ok(EvictionSummary {
+        count: count.max(0) as usize,
+        min_key: key_of(min_key),
+        max_key: key_of(max_key),
+        min_start_ms: clamp_ms(min_start),
+        max_start_ms: clamp_ms(max_start),
+    })
+}
+
 /// Evicts up to `batch` of the **oldest** terminal instances (and their child
-/// rows) in a single small transaction, returning how many were deleted.
+/// rows) in a single small transaction, returning a summary of what was evicted.
 ///
 /// Unlike [`ReadStore::prune_terminal_instances`] this takes no keep-count and
 /// does **no `OFFSET` scan**: `ORDER BY key ASC LIMIT batch` walks the primary
@@ -2346,42 +2718,78 @@ pub fn page_stats(conn: &Connection) -> (u64, u64) {
 /// while the exporter saturates the writer. Operates on a caller-owned
 /// connection (the pruner's second connection to the shard) so it never blocks
 /// the exporter's mutex; the two serialize only at SQLite's write lock, briefly,
-/// per small batch.
+/// per small batch. With `archive`, the batch is archived before it is deleted
+/// and an archive failure rolls the whole batch back (#1781).
 #[cfg(feature = "native")]
-fn prune_oldest_terminal(conn: &mut Connection, batch: usize) -> rusqlite::Result<usize> {
+fn prune_oldest_terminal(
+    conn: &mut Connection,
+    batch: usize,
+    archive: Option<ArchiveHook<'_, '_>>,
+    write_lock: &Mutex<()>,
+    archive_max_bytes: usize,
+) -> Result<EvictionSummary, PruneError> {
     if batch == 0 {
-        return Ok(0);
+        return Ok(EvictionSummary::default());
     }
+    let select = format!(
+        "SELECT key FROM process_instances WHERE {} ORDER BY key ASC LIMIT ?1",
+        terminal_state_predicate("state")
+    );
+    let Some(hook) = archive else {
+        let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
+             DELETE FROM _evict;",
+        )?;
+        tx.execute(
+            &format!("INSERT INTO _evict(key) {select}"),
+            params![batch as i64],
+        )?;
+        let summary = evict_marked_instances(&tx)?;
+        tx.commit()?;
+        return Ok(summary);
+    };
+    // Phase 1 — archive, WITHOUT the write lock (#1781): the archive's gzip +
+    // fsync I/O must never stall the projection, and each capture's read
+    // transaction closes before archive I/O so it never pins the WAL. Terminal instances are NOT immutable
+    // (e.g. `SetVariables` still projects onto them), so phase 1 also records a
+    // digest of each archived record for phase 2 to revalidate.
+    let keys: Vec<i64> = {
+        let mut stmt = conn.prepare(&select)?;
+        let rows = stmt.query_map(params![batch as i64], |r| r.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    if keys.is_empty() {
+        return Ok(EvictionSummary::default());
+    }
+    let digests = stream_archive_records(conn, &keys, archive_max_bytes, hook)?;
+    // Phase 2 — delete under the write lock, only keys still present, terminal
+    // AND whose current record is byte-identical to what phase 1 archived. A key
+    // evicted meanwhile is skipped (the archive may then hold a duplicate, which
+    // consumers dedupe); a key updated during archive I/O is kept for the next
+    // sweep, which archives its new state — never a delete of unarchived data.
+    let _write = write_lock.lock().unwrap_or_else(|e| e.into_inner());
     let tx = conn.transaction()?;
     tx.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS _evict(key INTEGER PRIMARY KEY);
          DELETE FROM _evict;",
     )?;
-    let evicted = tx.execute(
-        &format!(
-            "INSERT INTO _evict(key) \
-             SELECT key FROM process_instances WHERE {} \
-             ORDER BY key ASC LIMIT ?1",
+    {
+        let mut ins = tx.prepare(&format!(
+            "INSERT INTO _evict(key) SELECT key FROM process_instances \
+             WHERE key = ?1 AND {}",
             terminal_state_predicate("state")
-        ),
-        params![batch as i64],
-    )?;
-    if evicted == 0 {
-        tx.commit()?;
-        return Ok(0);
+        ))?;
+        for (k, digest) in keys.iter().zip(&digests) {
+            if archive_line_digest(&archive_line_for_instance(&tx, *k)?) == *digest {
+                ins.execute(params![k])?;
+            }
+        }
     }
-    for table in PRUNED_INSTANCE_TABLES {
-        tx.execute(
-            &format!("DELETE FROM {table} WHERE instance_key IN (SELECT key FROM _evict)"),
-            [],
-        )?;
-    }
-    tx.execute(
-        "DELETE FROM process_instances WHERE key IN (SELECT key FROM _evict)",
-        [],
-    )?;
+    let summary = evict_marked_instances(&tx)?;
     tx.commit()?;
-    Ok(evicted)
+    Ok(summary)
 }
 
 /// The read model. Wraps a single SQLite connection behind a mutex: SQLite
@@ -2674,6 +3082,16 @@ impl ReadStore {
         }
         if stored_version.is_none_or(|v| v < VARIABLE_KEY_SCHEMA_VERSION) {
             rekey_variables(conn)?;
+        }
+        if stored_version.is_none_or(|v| v < DECISION_VERSIONS_SCHEMA_VERSION) {
+            backfill_decision_versions(conn)?;
+            // The backfill restores only the latest version of each id; every
+            // older version the engine still retains is added from the engine
+            // snapshot at boot (#1954), without resetting any other table.
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+                params![DEFINITION_VERSIONS_BACKFILL_KEY],
+            )?;
         }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
@@ -3063,6 +3481,93 @@ impl ReadStore {
         restored
     }
 
+    /// Whether this store was migrated across the #1954 upgrade boundary
+    /// ([`DECISION_VERSIONS_SCHEMA_VERSION`]) and still awaits
+    /// [`Self::backfill_retained_definition_versions`].
+    pub fn definition_versions_backfill_pending(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![DEFINITION_VERSIONS_BACKFILL_KEY],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Adds every DRG/decision version the engine `state` retains to the
+    /// per-key version tables of a store migrated across the #1954 upgrade
+    /// boundary, then clears the pending flag. Strictly additive (`INSERT OR
+    /// IGNORE` into the two version tables only): every other projection —
+    /// decision evaluations, completed-element rows, terminal history — and
+    /// the export cursor are left untouched, so the caller resumes the normal
+    /// journal replay afterwards. Call it BEFORE replaying the tail the
+    /// `state` already reflects (a replayed deploy is an idempotent upsert and
+    /// a replayed deletion removes the row). No-op returning `false` when no
+    /// backfill is pending.
+    pub fn backfill_retained_definition_versions(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<bool> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let pending = tx
+            .query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![DEFINITION_VERSIONS_BACKFILL_KEY],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some();
+        if !pending {
+            return Ok(false);
+        }
+        for dep in state
+            .decision_requirements_versions
+            .values()
+            .chain(state.decision_requirements.values())
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO decision_requirements_versions \
+                 (drg_key, drg_id, name, version, resource_name, xml) \
+                 VALUES (?1, ?2, ?3, ?4, '', ?5)",
+                params![
+                    dep.key as i64,
+                    dep.drg.id,
+                    dep.drg.name,
+                    dep.version,
+                    dep.drg.xml
+                ],
+            )?;
+        }
+        for dep in state
+            .decision_versions
+            .values()
+            .chain(state.decisions.values())
+        {
+            tx.execute(
+                "INSERT OR IGNORE INTO decision_definition_versions \
+                 (decision_key, decision_id, name, version, decision_requirements_key) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    dep.key as i64,
+                    dep.decision_id,
+                    dep.decision_name,
+                    dep.version,
+                    dep.decision_requirements_key as i64
+                ],
+            )?;
+        }
+        tx.execute(
+            "DELETE FROM meta WHERE k = ?1",
+            params![DEFINITION_VERSIONS_BACKFILL_KEY],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
     /// Backfills `event_waits` (and, independently, `message_start_subscriptions`)
     /// from the boot engine `state` if this store was migrated from a schema
     /// predating it (see [`Self::ensure_schema_on`]), then clears the pending
@@ -3182,9 +3687,9 @@ impl ReadStore {
         &self,
         max_keep: usize,
         max_delete: usize,
-    ) -> rusqlite::Result<usize> {
+    ) -> rusqlite::Result<EvictionSummary> {
         if max_keep == 0 {
-            return Ok(0);
+            return Ok(EvictionSummary::default());
         }
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
@@ -3201,7 +3706,7 @@ impl ReadStore {
         } else {
             max_delete as i64
         };
-        let evicted = tx.execute(
+        tx.execute(
             &format!(
                 "INSERT INTO _evict(key) \
                  SELECT key FROM ( \
@@ -3212,20 +3717,11 @@ impl ReadStore {
             ),
             params![max_keep as i64, del_limit],
         )?;
-        if evicted == 0 {
+        let summary = evict_marked_instances(&tx)?;
+        if summary.count == 0 {
             tx.commit()?;
-            return Ok(0);
+            return Ok(summary);
         }
-        for table in PRUNED_INSTANCE_TABLES {
-            tx.execute(
-                &format!("DELETE FROM {table} WHERE instance_key IN (SELECT key FROM _evict)"),
-                [],
-            )?;
-        }
-        tx.execute(
-            "DELETE FROM process_instances WHERE key IN (SELECT key FROM _evict)",
-            [],
-        )?;
         tx.commit()?;
         // Return the WAL's freed pages to a bounded size — but only once it has
         // grown meaningfully. TRUNCATE-ing after every sweep copies the whole WAL
@@ -3237,7 +3733,7 @@ impl ReadStore {
         if self.wal_len_bytes() >= read_wal_truncate_bytes() {
             let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         }
-        Ok(evicted)
+        Ok(summary)
     }
 
     // --- queries used by the search/get handlers ---
@@ -3282,8 +3778,12 @@ impl ReadStore {
     /// chunks until `live_bytes` falls to `low_bytes` (hysteresis prevents
     /// per-insert thrashing), or `max_deletes` rows have been evicted this wake
     /// (bounds how long the write lock is held away from the exporter), or no
-    /// terminal instances remain. Returns the number evicted; checkpoint-truncates
-    /// the WAL if it deleted anything so freed pages do not accumulate there.
+    /// terminal instances remain. Returns a summary of the evicted batch (count,
+    /// key range, completion-time span) so the caller can record the loss. With
+    /// `archive` (archive-then-prune, #1781), each chunk is handed to the hook
+    /// before it is deleted; a hook error rolls that chunk back and is returned,
+    /// so nothing unarchived is ever deleted. The error carries the chunks this
+    /// pass already committed ([`PrunePassError::committed`]).
     #[cfg(feature = "native")]
     pub fn adaptive_prune_once(
         &self,
@@ -3292,39 +3792,53 @@ impl ReadStore {
         low_bytes: u64,
         batch: usize,
         max_deletes: usize,
-    ) -> rusqlite::Result<usize> {
+        mut archive: Option<ArchiveHook<'_, '_>>,
+    ) -> Result<EvictionSummary, PrunePassError> {
+        let mut total = EvictionSummary::default();
         let (_, live) = page_stats(conn);
         if live < high_bytes {
-            return Ok(0);
+            return Ok(total);
         }
-        let mut total = 0usize;
-        while total < max_deletes {
+        while total.count < max_deletes {
             let (_, live) = page_stats(conn);
             if live <= low_bytes {
                 break;
             }
-            let want = batch.min(max_deletes - total);
+            let want = batch.min(max_deletes - total.count);
             // Gate each delete chunk on the shared in-process write lock so the
             // pruner's connection never writes to the WAL while the exporter's
             // does (no `database is locked`); the lock is released between chunks
             // so the exporter interleaves and is never starved for a whole wake.
+            // The write lock is taken inside, for the delete only: archive I/O
+            // runs outside it so it never blocks the exporter (#1781).
             let evicted = {
-                let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-                prune_oldest_terminal(conn, want)?
+                match prune_oldest_terminal(
+                    conn,
+                    want,
+                    archive.as_deref_mut(),
+                    &self.write_lock,
+                    ARCHIVE_HOOK_MAX_BYTES,
+                ) {
+                    Ok(evicted) => evicted,
+                    // Earlier chunks of this pass are committed: report them
+                    // with the error so the caller still records them.
+                    Err(error) => {
+                        return Err(PrunePassError {
+                            committed: total,
+                            error,
+                        });
+                    }
+                }
             };
-            if evicted == 0 {
+            if evicted.count == 0 {
                 break;
             }
-            total += evicted;
+            total.merge(evicted);
         }
-        if total > 0 {
-            // Checkpointing is deferred to the size-gated `maybe_checkpoint_wal`
-            // (called every pruner wake): TRUNCATE-ing the whole WAL back into the
-            // random-access main DB after *every* delete sweep (~5/s under
-            // sustained pressure) was a dominant source of read-model write
-            // amplification. The deletes' freed pages sit in the WAL until the
-            // next size-gated checkpoint, bounded by the raised autocheckpoint.
-        }
+        // Checkpointing is deferred to the size-gated `maybe_checkpoint_wal`
+        // (called every pruner wake): TRUNCATE-ing the whole WAL back into the
+        // random-access main DB after *every* delete sweep was a dominant source
+        // of read-model write amplification.
         Ok(total)
     }
 
@@ -5363,55 +5877,44 @@ fn project_engine_state(
 
     // 2) Decision requirements graphs (before decisions: the decision row's
     //    denormalized DRG identity is resolved from this table).
-    for dep in state.decision_requirements.values() {
-        tx.cexecute(
-            "INSERT INTO decision_requirements (drg_id, drg_key, name, version, resource_name, xml) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-             ON CONFLICT(drg_id) DO UPDATE SET drg_key = excluded.drg_key, \
-             name = excluded.name, version = excluded.version, \
-             resource_name = excluded.resource_name, xml = excluded.xml",
-            // `resource_name` is not retained in engine state; default to '' as
-            // the column does (it only backs a display field).
-            params![dep.drg.id, dep.key as i64, dep.drg.name, dep.version, "", dep.drg.xml],
+    // Every retained version plus the latest-by-id entries (pre-retention
+    // snapshots carry those without a `*_versions` copy); the upsert keeps the
+    // highest version per id as the latest row.
+    for dep in state
+        .decision_requirements_versions
+        .values()
+        .chain(state.decision_requirements.values())
+    {
+        // `resource_name` is not retained in engine state; default to '' as
+        // the column does (it only backs a display field).
+        upsert_decision_requirements(
+            tx,
+            dep.key,
+            &dep.drg.id,
+            &dep.drg.name,
+            dep.version,
+            "",
+            &dep.drg.xml,
         )?;
     }
-
     // 3) Decision definitions.
-    for dep in state.decisions.values() {
-        let (drg_id, drg_name, drg_version): (String, String, i32) = tx
-            .cquery_row(
-                "SELECT drg_id, name, version FROM decision_requirements WHERE drg_key = ?1",
-                params![dep.decision_requirements_key as i64],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?
-            .unwrap_or_default();
-        tx.cexecute(
-            "INSERT INTO decision_definitions \
-             (decision_id, decision_key, name, version, decision_requirements_key, \
-              decision_requirements_id, decision_requirements_name, decision_requirements_version) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-             ON CONFLICT(decision_id) DO UPDATE SET decision_key = excluded.decision_key, \
-             name = excluded.name, version = excluded.version, \
-             decision_requirements_key = excluded.decision_requirements_key, \
-             decision_requirements_id = excluded.decision_requirements_id, \
-             decision_requirements_name = excluded.decision_requirements_name, \
-             decision_requirements_version = excluded.decision_requirements_version",
-            params![
-                dep.decision_id,
-                dep.key as i64,
-                dep.decision_name,
-                dep.version,
-                dep.decision_requirements_key as i64,
-                drg_id,
-                drg_name,
-                drg_version,
-            ],
+    for dep in state
+        .decision_versions
+        .values()
+        .chain(state.decisions.values())
+    {
+        upsert_decision_definition(
+            tx,
+            dep.key,
+            &dep.decision_id,
+            &dep.decision_name,
+            dep.version,
+            dep.decision_requirements_key,
         )?;
     }
-
-    // 4) Forms.
-    for dep in state.forms.values() {
+    // 4) Forms: every retained version (#1954), plus the latest-by-id map as
+    //    the fallback for legacy snapshots that predate `form_versions`.
+    for dep in state.form_versions.values().chain(state.forms.values()) {
         tx.cexecute(
             "INSERT INTO forms (form_key, form_id, version, schema, resource_name, tenant_id) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
@@ -5430,8 +5933,13 @@ fn project_engine_state(
         )?;
     }
 
-    // 4b) Generic resources.
-    for res in state.resources.values() {
+    // 4b) Generic resources: every retained version (#1954), plus the
+    //     latest-by-id fallback for legacy snapshots.
+    for res in state
+        .resource_versions
+        .values()
+        .chain(state.resources.values())
+    {
         tx.cexecute(
             "INSERT INTO resources (resource_key, resource_id, resource_name, version, \
              version_tag, content, tenant_id, deployment_key) \
@@ -5457,10 +5965,28 @@ fn project_engine_state(
     }
 
     // 5) Process instances (+ their variables). Resolve the deployed identity the
-    //    same way the create projection does (latest version on record).
+    //    same way the create projection does: the version the instance is
+    //    PINNED to — live, or deleted with `deleteHistory: false` (#1954), in
+    //    which case it survives only in the deletion archive and must not
+    //    degrade to `-1`/`0` — falling back to the latest version on record
+    //    only for a legacy instance pinned to none.
     for inst in state.instances.values() {
-        let (def_key, version): (String, i32) = tx
-            .cquery_row(
+        let pinned = (inst.process_definition_key != 0)
+            .then(|| {
+                state
+                    .process_by_key(inst.process_definition_key)
+                    .or_else(|| {
+                        state
+                            .deleted_resource_archive
+                            .processes
+                            .get(&inst.process_definition_key)
+                    })
+            })
+            .flatten();
+        let (def_key, version): (String, i32) = if let Some(deployed) = pinned {
+            (deployed.key.to_string(), deployed.version)
+        } else {
+            tx.cquery_row(
                 "SELECT key, version FROM process_definitions WHERE process_id = ?1 \
                  ORDER BY version DESC LIMIT 1",
                 params![inst.process_id],
@@ -5468,7 +5994,8 @@ fn project_engine_state(
             )
             .optional()?
             .map(|(k, v)| (k.to_string(), v))
-            .unwrap_or_else(|| ("-1".to_string(), 0));
+            .unwrap_or_else(|| ("-1".to_string(), 0))
+        };
         tx.cexecute(
             "INSERT INTO process_instances (key, process_id, process_definition_id, \
              process_definition_key, version, state, start_date_ms, has_incident, tags, business_id, \
@@ -6344,6 +6871,276 @@ fn project_message_correlation(
     Ok(())
 }
 
+/// Projects [`Event::ResourceDeleted`] (#1954): removes the deleted
+/// resource's definition rows. A process version takes its element metadata
+/// any parked suspension and its message start subscriptions with it (search derives `is_latest` from the
+/// remaining rows, so the previous version becomes the latest); a DRG takes
+/// every decision definition it contains. Idempotent: a replay, or a shard
+/// that never held the resource, deletes nothing.
+fn project_resource_deleted(
+    tx: &rusqlite::Transaction<'_>,
+    resource_key: Key,
+    kind: nanobpmn_engine_core::DeletedResourceKind,
+) -> rusqlite::Result<()> {
+    use nanobpmn_engine_core::DeletedResourceKind as K;
+    let key = resource_key as i64;
+    match kind {
+        K::Process => {
+            tx.cexecute(
+                "DELETE FROM process_definitions WHERE key = ?1",
+                params![key],
+            )?;
+            tx.cexecute(
+                "DELETE FROM definition_elements WHERE process_definition_key = ?1",
+                params![key],
+            )?;
+            tx.cexecute(
+                "DELETE FROM pending_definition_suspensions WHERE key = ?1",
+                params![key],
+            )?;
+            // Mirrors the engine, which drops the version's start
+            // subscriptions: no orphaned START_EVENT row survives it.
+            tx.cexecute(
+                "DELETE FROM message_start_subscriptions WHERE process_definition_key = ?1",
+                params![key],
+            )?;
+        }
+        K::DecisionRequirements => delete_decision_requirements(tx, key)?,
+        K::Form => {
+            tx.cexecute("DELETE FROM forms WHERE form_key = ?1", params![key])?;
+        }
+        K::Resource => {
+            tx.cexecute(
+                "DELETE FROM resources WHERE resource_key = ?1",
+                params![key],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Seeds the per-key DRG/decision version tables from the latest-by-id rows
+/// of a pre-[`DECISION_VERSIONS_SCHEMA_VERSION`] store (#1954), so deleting
+/// such a latest version finds it in the version tables. Idempotent.
+fn backfill_decision_versions(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO decision_requirements_versions \
+         (drg_key, drg_id, name, version, resource_name, xml) \
+         SELECT drg_key, drg_id, name, version, resource_name, xml FROM decision_requirements",
+        [],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO decision_definition_versions \
+         (decision_key, decision_id, name, version, decision_requirements_key) \
+         SELECT decision_key, decision_id, name, version, decision_requirements_key \
+         FROM decision_definitions",
+        [],
+    )?;
+    Ok(())
+}
+
+/// Upserts one deployed DRG version (#1954): always into the per-key
+/// `decision_requirements_versions`, and into the latest-by-id
+/// `decision_requirements` only when it is not older than the row there, so
+/// the latest table mirrors the engine's `state.decision_requirements`
+/// regardless of projection order. The single writer of both tables.
+fn upsert_decision_requirements(
+    tx: &rusqlite::Transaction<'_>,
+    drg_key: Key,
+    drg_id: &str,
+    name: &str,
+    version: i32,
+    resource_name: &str,
+    xml: &str,
+) -> rusqlite::Result<()> {
+    let key = drg_key as i64;
+    tx.cexecute(
+        "INSERT INTO decision_requirements_versions (drg_key, drg_id, name, version, resource_name, xml) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(drg_key) DO UPDATE SET drg_id = excluded.drg_id, name = excluded.name, \
+         version = excluded.version, resource_name = excluded.resource_name, xml = excluded.xml",
+        params![key, drg_id, name, version, resource_name, xml],
+    )?;
+    tx.cexecute(
+        "INSERT INTO decision_requirements (drg_id, drg_key, name, version, resource_name, xml) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
+         ON CONFLICT(drg_id) DO UPDATE SET drg_key = excluded.drg_key, \
+         name = excluded.name, version = excluded.version, \
+         resource_name = excluded.resource_name, xml = excluded.xml \
+         WHERE excluded.version >= decision_requirements.version",
+        params![drg_id, key, name, version, resource_name, xml],
+    )?;
+    Ok(())
+}
+
+/// Upserts one deployed decision version (#1954), the decision counterpart of
+/// [`upsert_decision_requirements`]: per key into
+/// `decision_definition_versions`, and into the latest-by-id
+/// `decision_definitions` unless an equal-or-newer version is already there.
+/// The denormalized DRG identity is resolved from the exact DRG version the
+/// decision belongs to (projected first, in emission order).
+fn upsert_decision_definition(
+    tx: &rusqlite::Transaction<'_>,
+    decision_key: Key,
+    decision_id: &str,
+    name: &str,
+    version: i32,
+    drg_key: Key,
+) -> rusqlite::Result<()> {
+    tx.cexecute(
+        "INSERT INTO decision_definition_versions \
+         (decision_key, decision_id, name, version, decision_requirements_key) \
+         VALUES (?1, ?2, ?3, ?4, ?5) \
+         ON CONFLICT(decision_key) DO UPDATE SET decision_id = excluded.decision_id, \
+         name = excluded.name, version = excluded.version, \
+         decision_requirements_key = excluded.decision_requirements_key",
+        params![
+            decision_key as i64,
+            decision_id,
+            name,
+            version,
+            drg_key as i64
+        ],
+    )?;
+    // A miss (`None`) happens when a reconciled OLDER DRG version is
+    // re-installed after a newer one replaced the latest-only DRG row
+    // (#2284): the decision's existing DRG metadata for this same DRG key is
+    // then preserved rather than blanked.
+    let owner = drg_owner(tx, drg_key)?;
+    let found = owner.is_some();
+    let (drg_id, drg_name, drg_version) = owner.unwrap_or_default();
+    tx.cexecute(
+        "INSERT INTO decision_definitions \
+         (decision_id, decision_key, name, version, decision_requirements_key, \
+          decision_requirements_id, decision_requirements_name, decision_requirements_version) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
+         ON CONFLICT(decision_id) DO UPDATE SET decision_key = excluded.decision_key, \
+         name = excluded.name, version = excluded.version, \
+         decision_requirements_id = CASE WHEN ?9 OR decision_definitions.decision_requirements_key \
+           != excluded.decision_requirements_key THEN excluded.decision_requirements_id \
+           ELSE decision_definitions.decision_requirements_id END, \
+         decision_requirements_name = CASE WHEN ?9 OR decision_definitions.decision_requirements_key \
+           != excluded.decision_requirements_key THEN excluded.decision_requirements_name \
+           ELSE decision_definitions.decision_requirements_name END, \
+         decision_requirements_version = CASE WHEN ?9 OR decision_definitions.decision_requirements_key \
+           != excluded.decision_requirements_key THEN excluded.decision_requirements_version \
+           ELSE decision_definitions.decision_requirements_version END, \
+         decision_requirements_key = excluded.decision_requirements_key \
+         WHERE excluded.version >= decision_definitions.version",
+        params![
+            decision_id,
+            decision_key as i64,
+            name,
+            version,
+            drg_key as i64,
+            drg_id,
+            drg_name,
+            drg_version,
+            found,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Projects the deletion of DRG version `drg_key` (#1954), mirroring the
+/// engine's `apply_resource_deleted`: drops the version and every decision
+/// version it contains, and wherever it was the latest of its id re-points the
+/// latest-by-id row at the highest remaining version (or drops it when none
+/// remains).
+fn delete_decision_requirements(
+    tx: &rusqlite::Transaction<'_>,
+    drg_key: i64,
+) -> rusqlite::Result<()> {
+    let decision_ids: Vec<String> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT decision_id FROM decision_definition_versions WHERE decision_requirements_key = ?1 \
+             UNION SELECT decision_id FROM decision_definitions WHERE decision_requirements_key = ?1",
+        )?;
+        let rows = stmt.query_map(params![drg_key], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    let drg_ids: Vec<String> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT drg_id FROM decision_requirements_versions WHERE drg_key = ?1 \
+             UNION SELECT drg_id FROM decision_requirements WHERE drg_key = ?1",
+        )?;
+        let rows = stmt.query_map(params![drg_key], |r| r.get(0))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    tx.cexecute(
+        "DELETE FROM decision_definition_versions WHERE decision_requirements_key = ?1",
+        params![drg_key],
+    )?;
+    tx.cexecute(
+        "DELETE FROM decision_requirements_versions WHERE drg_key = ?1",
+        params![drg_key],
+    )?;
+    tx.cexecute(
+        "DELETE FROM decision_definitions WHERE decision_requirements_key = ?1",
+        params![drg_key],
+    )?;
+    tx.cexecute(
+        "DELETE FROM decision_requirements WHERE drg_key = ?1",
+        params![drg_key],
+    )?;
+    // Restore DRGs first: a restored decision resolves its DRG identity from
+    // the versions table, which is already final.
+    for drg_id in drg_ids {
+        let survivor: Option<(i64, String, i32, String, String)> = tx
+            .cquery_row(
+                "SELECT drg_key, name, version, resource_name, xml FROM decision_requirements_versions \
+                 WHERE drg_id = ?1 ORDER BY version DESC, drg_key DESC LIMIT 1",
+                params![drg_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        if let Some((key, name, version, resource_name, xml)) = survivor
+            && tx
+                .cquery_row(
+                    "SELECT 1 FROM decision_requirements WHERE drg_id = ?1",
+                    params![drg_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_none()
+        {
+            upsert_decision_requirements(
+                tx,
+                key as Key,
+                &drg_id,
+                &name,
+                version,
+                &resource_name,
+                &xml,
+            )?;
+        }
+    }
+    for decision_id in decision_ids {
+        let survivor: Option<(i64, String, i32, i64)> = tx
+            .cquery_row(
+                "SELECT decision_key, name, version, decision_requirements_key \
+                 FROM decision_definition_versions WHERE decision_id = ?1 \
+                 ORDER BY version DESC, decision_key DESC LIMIT 1",
+                params![decision_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((key, name, version, drg)) = survivor
+            && tx
+                .cquery_row(
+                    "SELECT 1 FROM decision_definitions WHERE decision_id = ?1",
+                    params![decision_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_none()
+        {
+            upsert_decision_definition(tx, key as Key, &decision_id, &name, version, drg as Key)?;
+        }
+    }
+    Ok(())
+}
+
 /// The single guarded projection of a definition-suspension transition: a
 /// revisioned transition applies iff strictly newer than the recorded
 /// revision; a pre-revision one (revision 0) iff no revisioned transition is
@@ -6426,6 +7223,29 @@ fn pending_definition_suspension(
         )?;
     }
     Ok(pending)
+}
+
+/// The owning DRG's `(id, name, version)` for a decision's DRG key (#2284
+/// round 8): from the per-version `decision_requirements_versions` (#1954),
+/// the single per-key DRG version store, falling back to the
+/// latest-only row (a store migrated mid-flight). `None` only when neither
+/// knows the key.
+fn drg_owner(
+    tx: &rusqlite::Transaction,
+    drg_key: u64,
+) -> rusqlite::Result<Option<(String, String, i32)>> {
+    let row = |sql: &str| {
+        tx.cquery_row(sql, params![drg_key as i64], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .optional()
+    };
+    match row(
+        "SELECT drg_id, name, version FROM decision_requirements_versions WHERE drg_key = ?1",
+    )? {
+        Some(owner) => Ok(Some(owner)),
+        None => row("SELECT drg_id, name, version FROM decision_requirements WHERE drg_key = ?1"),
+    }
 }
 
 fn project_event(
@@ -8073,25 +8893,21 @@ fn project_event(
             drg,
             ..
         } => {
-            // Latest version per DRG id (a redeploy replaces), mirroring the
+            // Latest version per DRG id (a redeploy replaces; a LATE older
+            // version — a partition-log install landing after a newer one,
+            // #2284 — never regresses the row), mirroring the
             // engine's `state.decision_requirements`. The resource name is not
             // retained by the engine, so it is synthesized from the DRG id (as the
             // process read model does for BPMN); the raw XML is carried on the DRG.
             let resource_name = format!("{}.dmn", drg.id);
-            tx.cexecute(
-                "INSERT INTO decision_requirements (drg_id, drg_key, name, version, resource_name, xml) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6) \
-                 ON CONFLICT(drg_id) DO UPDATE SET drg_key = excluded.drg_key, \
-                 name = excluded.name, version = excluded.version, \
-                 resource_name = excluded.resource_name, xml = excluded.xml",
-                params![
-                    drg.id,
-                    *decision_requirements_key as i64,
-                    drg.name,
-                    version,
-                    resource_name,
-                    drg.xml,
-                ],
+            upsert_decision_requirements(
+                tx,
+                *decision_requirements_key,
+                &drg.id,
+                &drg.name,
+                *version,
+                &resource_name,
+                &drg.xml,
             )?;
         }
 
@@ -8103,39 +8919,13 @@ fn project_event(
             version,
             ..
         } => {
-            // Resolve the owning DRG's id/name/version (its
-            // DecisionRequirementsDeployed was projected first, in emission order).
-            let (drg_id, drg_name, drg_version): (String, String, i32) = tx
-                .cquery_row(
-                    "SELECT drg_id, name, version FROM decision_requirements WHERE drg_key = ?1",
-                    params![*decision_requirements_key as i64],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()
-                .ok()
-                .flatten()
-                .unwrap_or_default();
-            tx.cexecute(
-                "INSERT INTO decision_definitions \
-                 (decision_id, decision_key, name, version, decision_requirements_key, \
-                  decision_requirements_id, decision_requirements_name, decision_requirements_version) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) \
-                 ON CONFLICT(decision_id) DO UPDATE SET decision_key = excluded.decision_key, \
-                 name = excluded.name, version = excluded.version, \
-                 decision_requirements_key = excluded.decision_requirements_key, \
-                 decision_requirements_id = excluded.decision_requirements_id, \
-                 decision_requirements_name = excluded.decision_requirements_name, \
-                 decision_requirements_version = excluded.decision_requirements_version",
-                params![
-                    decision_id,
-                    *decision_key as i64,
-                    decision_name,
-                    version,
-                    *decision_requirements_key as i64,
-                    drg_id,
-                    drg_name,
-                    drg_version,
-                ],
+            upsert_decision_definition(
+                tx,
+                *decision_key,
+                decision_id,
+                decision_name,
+                *version,
+                *decision_requirements_key,
             )?;
         }
 
@@ -8370,6 +9160,10 @@ fn project_event(
                  AND (decision_evaluation_key = ?1 OR root_decision_key = ?1)",
                 params![*decision_evaluation_key as i64, *instance_key as i64],
             )?;
+        }
+
+        Event::ResourceDeleted { resource_key, kind } => {
+            project_resource_deleted(tx, *resource_key, *kind)?;
         }
 
         Event::ProcessInstanceHistoryDeleted { instance_key } => {
@@ -10033,6 +10827,207 @@ mod definition_xml_tests {
     }
 
     #[test]
+    fn projects_resource_deletion_of_every_kind() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&deployed_event(42, "")]).unwrap();
+        store
+            .export(&[
+                &Event::FormDeployed {
+                    deployment_key: 1,
+                    form_key: 50,
+                    version: 1,
+                    form_id: "f".into(),
+                    resource_name: "f.form".into(),
+                    schema: "{}".into(),
+                    version_tag: None,
+                },
+                &Event::GenericResourceDeployed {
+                    deployment_key: 1,
+                    resource_key: 60,
+                    version: 1,
+                    resource_id: "r.md".into(),
+                    resource_name: "r.md".into(),
+                    content: "#".into(),
+                    version_tag: None,
+                },
+            ])
+            .unwrap();
+        assert!(store.process_definition_by_key(42).is_some());
+        assert!(store.form_by_key(50).is_some());
+        assert!(store.resource_by_key(60).is_some());
+        let deleted = |resource_key, kind| Event::ResourceDeleted { resource_key, kind };
+        store
+            .export(&[
+                &deleted(42, K::Process),
+                &deleted(50, K::Form),
+                &deleted(60, K::Resource),
+            ])
+            .unwrap();
+        assert!(store.process_definition_by_key(42).is_none());
+        assert!(store.process_definitions().is_empty());
+        assert!(store.form_by_key(50).is_none());
+        assert!(store.resource_by_key(60).is_none());
+        // Idempotent: re-delivery (and an unknown key) deletes nothing more.
+        store
+            .export(&[
+                &deleted(42, K::Process),
+                &deleted(7, K::DecisionRequirements),
+            ])
+            .unwrap();
+    }
+
+    /// #1954 review: deleting the latest DRG version restores the previous
+    /// one (and its decisions) as the latest rows, exactly as the engine's
+    /// `apply_resource_deleted` does; deleting the last version leaves none.
+    #[test]
+    fn deleting_the_latest_drg_restores_the_previous_version() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let store = ReadStore::open(None).unwrap();
+        let drg = |key, version| Event::DecisionRequirementsDeployed {
+            deployment_key: 1,
+            decision_requirements_key: key,
+            version,
+            drg: nanobpmn_engine_core::dmn::DecisionRequirementsGraph {
+                id: "drg".into(),
+                name: format!("DRG v{version}"),
+                namespace: String::new(),
+                decisions: Vec::new(),
+                xml: format!("<v{version}/>"),
+            },
+        };
+        let decision = |drg_key, key, version| Event::DecisionDeployed {
+            deployment_key: 1,
+            decision_requirements_key: drg_key,
+            decision_key: key,
+            decision_id: "d".into(),
+            decision_name: format!("D v{version}"),
+            version,
+        };
+        store
+            .export(&[
+                &drg(10, 1),
+                &decision(10, 11, 1),
+                &drg(20, 2),
+                &decision(20, 21, 2),
+            ])
+            .unwrap();
+        assert_eq!(store.decision_requirements()[0].drg_key, 20);
+        assert_eq!(store.decision_definitions()[0].decision_key, 21);
+
+        let deleted = |key| Event::ResourceDeleted {
+            resource_key: key,
+            kind: K::DecisionRequirements,
+        };
+        store.export(&[&deleted(20)]).unwrap();
+        let drgs = store.decision_requirements();
+        assert_eq!(drgs.len(), 1);
+        assert_eq!((drgs[0].drg_key, drgs[0].version), (10, 1));
+        assert_eq!(drgs[0].xml, "<v1/>");
+        let decisions = store.decision_definitions();
+        assert_eq!(decisions.len(), 1);
+        assert_eq!((decisions[0].decision_key, decisions[0].version), (11, 1));
+        assert_eq!(decisions[0].decision_requirements_key, 10);
+        assert_eq!(decisions[0].decision_requirements_version, 1);
+        assert!(store.decision_requirements_by_key(20).is_none());
+        assert!(store.decision_definition_by_key(21).is_none());
+
+        // Deleting a non-latest version never disturbs the latest row.
+        store
+            .export(&[&drg(30, 3), &decision(30, 31, 3), &deleted(10)])
+            .unwrap();
+        assert_eq!(store.decision_requirements()[0].drg_key, 30);
+        assert_eq!(store.decision_definitions()[0].decision_key, 31);
+
+        store.export(&[&deleted(30)]).unwrap();
+        assert!(store.decision_requirements().is_empty());
+        assert!(store.decision_definitions().is_empty());
+    }
+
+    /// A pre-v29 store held only latest-by-id DRG rows; the migration backfills
+    /// them into the version tables, so a v2 deployed after the upgrade and
+    /// then deleted restores that legacy v1 rather than leaving no DRG.
+    #[test]
+    fn backfilled_legacy_drg_is_restored_after_deleting_its_successor() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let store = ReadStore::open(None).unwrap();
+        let drg = |key, version| Event::DecisionRequirementsDeployed {
+            deployment_key: 1,
+            decision_requirements_key: key,
+            version,
+            drg: nanobpmn_engine_core::dmn::DecisionRequirementsGraph {
+                id: "drg".into(),
+                name: "DRG".into(),
+                namespace: String::new(),
+                decisions: Vec::new(),
+                xml: String::new(),
+            },
+        };
+        store.export(&[&drg(10, 1)]).unwrap();
+        {
+            // Simulate the legacy store: no version rows yet.
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM decision_requirements_versions", [])
+                .unwrap();
+            super::backfill_decision_versions(&conn).unwrap();
+            super::backfill_decision_versions(&conn).unwrap();
+        }
+        store
+            .export(&[
+                &drg(20, 2),
+                &Event::ResourceDeleted {
+                    resource_key: 20,
+                    kind: K::DecisionRequirements,
+                },
+            ])
+            .unwrap();
+        let drgs = store.decision_requirements();
+        assert_eq!(drgs.len(), 1);
+        assert_eq!(drgs[0].drg_key, 10);
+    }
+
+    /// #1954 upgrade boundary: migrating a pre-v29 store flags an additive
+    /// version backfill from the engine snapshot (the only source of an older
+    /// retained DRG version); the backfill clears the flag, and so does a
+    /// reseed's schema rebuild.
+    #[test]
+    fn migrating_across_decision_versions_flags_a_version_backfill() {
+        let store = ReadStore::open(None).unwrap();
+        assert!(!store.definition_versions_backfill_pending().unwrap());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::DECISION_VERSIONS_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        assert!(store.definition_versions_backfill_pending().unwrap());
+        let state = nanobpmn_engine_core::State::default();
+        assert!(store.backfill_retained_definition_versions(&state).unwrap());
+        assert!(!store.definition_versions_backfill_pending().unwrap());
+        assert!(!store.backfill_retained_definition_versions(&state).unwrap());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::DECISION_VERSIONS_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        store.reset_for_reseed().unwrap();
+        assert!(!store.definition_versions_backfill_pending().unwrap());
+        // A store already at the current version is never flagged.
+        {
+            let conn = store.conn.lock().unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        assert!(!store.definition_versions_backfill_pending().unwrap());
+    }
+
+    #[test]
     fn projects_definition_suspension_and_resumption() {
         let store = ReadStore::open(None).unwrap();
         store.export(&[&deployed_event(42, "")]).unwrap();
@@ -10263,6 +11258,97 @@ mod definition_xml_tests {
             store.process_definition_by_key(6).map(|d| d.version),
             Some(1)
         );
+    }
+
+    /// #1954 review: deleting the only definition with `deleteHistory: false`
+    /// keeps its ended instances' history. A below-compaction-floor reseed
+    /// from engine state must project their pinned definition identity (from
+    /// the deletion archive), never degrade it to key `-1` / version `0`.
+    #[test]
+    fn seed_from_engine_state_keeps_definition_identity_of_deleted_definitions() {
+        use nanobpmn_engine_core::{Command, Engine};
+
+        let mut engine = Engine::new();
+        let def: ProcessDefinition = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let def_key = engine.state().processes["p"].key;
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let instance_key = created.iter().find_map(|e| e.instance_key()).unwrap();
+        engine
+            .apply_command(Command::DeleteResource {
+                resource_key: def_key,
+                distributed: None,
+            })
+            .unwrap();
+        assert!(engine.state().processes.is_empty());
+        assert!(
+            engine.state().instances.contains_key(&instance_key),
+            "the ended instance's history is retained"
+        );
+
+        let store = ReadStore::open(None).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        let row = store.process_instance(instance_key).expect("retained row");
+        assert_eq!(row.process_definition_key, def_key.to_string());
+        assert_eq!(row.version, 1);
+    }
+
+    /// #1954 review: a snapshot reseed must project every retained form and
+    /// generic-resource version, not just the latest, so deleting v2 after a
+    /// reseed leaves the surviving v1 resolvable (both kinds).
+    #[test]
+    fn reseed_then_delete_latest_keeps_older_form_and_resource_versions() {
+        use nanobpmn_engine_core::{Command, Engine, FormResource, GenericResource};
+
+        let form = |v: &str| FormResource {
+            id: "f".to_string(),
+            resource_name: "f.form".to_string(),
+            schema: format!(r#"{{"id":"f","v":"{v}"}}"#),
+            version_tag: None,
+        };
+        let res = |v: &str| GenericResource {
+            resource_id: "r.txt".to_string(),
+            resource_name: "r.txt".to_string(),
+            content: v.to_string(),
+            version_tag: None,
+        };
+        let mut engine = Engine::new();
+        for v in ["1", "2"] {
+            engine
+                .apply_command(Command::DeployForms(vec![form(v)]))
+                .unwrap();
+            engine
+                .apply_command(Command::DeployGenericResources(vec![res(v)]))
+                .unwrap();
+        }
+        let (f2, r2) = (
+            engine.state().forms["f"].key,
+            engine.state().resources["r.txt"].key,
+        );
+        let store = ReadStore::open(None).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        for k in [f2, r2] {
+            let evs = engine
+                .apply_command(Command::DeleteResource {
+                    resource_key: k,
+                    distributed: None,
+                })
+                .unwrap();
+            store.export(&evs.iter().collect::<Vec<_>>()).unwrap();
+        }
+        let f = store.form_by_id("f").expect("form v1 survives");
+        assert_eq!(f.version, 1);
+        let r = store
+            .resources_meta()
+            .into_iter()
+            .find(|r| r.resource_id == "r.txt")
+            .expect("resource v1 survives");
+        assert_eq!(r.version, 1);
     }
 
     #[test]
@@ -11707,6 +12793,36 @@ mod definition_xml_tests {
         assert_eq!(row(&store), (30, Some("newer".into()), 7_000));
     }
 
+    /// Regression (#1954 review): deleting a process version drops its
+    /// message start subscriptions in the engine, so the read model must drop
+    /// the projected rows too (no orphaned START_EVENT subscription), while a
+    /// subscription owned by another definition survives.
+    #[test]
+    fn deleting_a_process_drops_its_message_start_subscriptions() {
+        let store = ReadStore::open(None).unwrap();
+        replay_at(&store, &start_created(20, "t"), 1, 1_000);
+        let mut other = start_created(30, "u");
+        if let Event::MessageStartSubscriptionCreated { message_name, .. } = &mut other {
+            *message_name = "other".into();
+        }
+        replay_at(&store, &other, 2, 1_000);
+        replay_at(
+            &store,
+            &Event::ResourceDeleted {
+                resource_key: 20,
+                kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+            },
+            3,
+            2_000,
+        );
+        let keys: Vec<_> = store
+            .message_start_subscriptions()
+            .into_iter()
+            .map(|r| r.process_definition_key)
+            .collect();
+        assert_eq!(keys, vec![30]);
+    }
+
     /// Regression (#1586 review): an older journal can hold two starts in ONE
     /// definition resolving to the same message name; the engine keeps the
     /// later creation, so cold replay must expose the second element — without
@@ -12342,14 +13458,14 @@ mod definition_xml_tests {
         }
 
         // max_keep == 0 disables pruning.
-        assert_eq!(store.prune_terminal_instances(0, 0).unwrap(), 0);
+        assert_eq!(store.prune_terminal_instances(0, 0).unwrap().count, 0);
         assert!(store.process_instance(1).is_some());
         // COUNT(*) over all instances: 5 terminal + 2 active = 7.
         assert_eq!(store.instance_count(), 7);
 
         // Batched: with a delete cap of 1, only the oldest terminal beyond the
         // cap (key 1) is evicted this sweep; keys 2,3 remain until later sweeps.
-        assert_eq!(store.prune_terminal_instances(2, 1).unwrap(), 1);
+        assert_eq!(store.prune_terminal_instances(2, 1).unwrap().count, 1);
         assert!(store.process_instance(1).is_none());
         assert!(store.process_instance(2).is_some());
         assert!(store.process_instance(3).is_some());
@@ -12358,7 +13474,7 @@ mod definition_xml_tests {
         // Unbounded (max_delete == 0): evict the remaining overflow (keys 2, 3),
         // keeping the 2 newest terminal instances (keys 4, 5).
         let evicted = store.prune_terminal_instances(2, 0).unwrap();
-        assert_eq!(evicted, 2);
+        assert_eq!(evicted.count, 2);
         assert!(store.process_instance(2).is_none());
         assert!(store.process_instance(3).is_none());
         assert!(store.process_instance(4).is_some());
@@ -12371,7 +13487,518 @@ mod definition_xml_tests {
         assert_eq!(store.instance_count(), 4);
 
         // Re-pruning at the same cap is a no-op (nothing beyond the cap).
-        assert_eq!(store.prune_terminal_instances(2, 0).unwrap(), 0);
+        assert_eq!(store.prune_terminal_instances(2, 0).unwrap().count, 0);
+    }
+
+    /// A terminal instance with a variable and a raw element-instance row, so
+    /// both an event-projected child table and a table the old hand-written
+    /// eviction lists skipped are populated.
+    fn seed_terminal_with_children(store: &ReadStore, key: super::Key) {
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert(
+            "orderId".to_string(),
+            nanobpmn_engine_core::Value::Str(format!("o-{key}")),
+        );
+        let created = match created_event(key) {
+            Event::ProcessInstanceCreated {
+                instance_key,
+                process_id,
+                created_at,
+                tags,
+                business_id,
+                process_definition_key,
+                version,
+                parent_process_instance_key,
+                parent_element_instance_key,
+                ..
+            } => Event::ProcessInstanceCreated {
+                instance_key,
+                process_id,
+                variables: vars,
+                created_at,
+                tags,
+                business_id,
+                process_definition_key,
+                version,
+                parent_process_instance_key,
+                parent_element_instance_key,
+            },
+            other => other,
+        };
+        let done = Event::ProcessInstanceCompleted { instance_key: key };
+        store.export(&[&created, &done]).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "INSERT INTO element_instances(element_instance_key, instance_key, \
+                 process_definition_id, process_definition_key, element_id, element_type, \
+                 state, start_date_ms) VALUES (?1, ?2, 'p', '0', 'start', 'START_EVENT', 1, 0)",
+                rusqlite::params![key.wrapping_mul(1000) as i64, key as i64],
+            )
+            .unwrap();
+    }
+
+    fn rows_left_for(store: &ReadStore, key: super::Key) -> Vec<&'static str> {
+        let conn = store.conn.lock().unwrap();
+        let mut left = Vec::new();
+        for (table, column) in super::PROCESS_INSTANCE_HISTORY_TABLES {
+            let n: i64 = conn
+                .query_row(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE {column} = ?1"),
+                    rusqlite::params![key as i64],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if n > 0 {
+                left.push(*table);
+            }
+        }
+        left
+    }
+
+    #[test]
+    fn retention_eviction_clears_every_instance_scoped_table() {
+        // #1781 defect class: the retention paths deleted from hand-written
+        // table lists that had drifted from the canonical instance-scoped list
+        // (the adaptive pruner left `element_instances` behind, both left
+        // decision/agent/subscription rows). Both paths must now leave no row
+        // of an evicted instance in ANY instance-scoped table.
+        let store = ReadStore::open(None).unwrap();
+        seed_terminal_with_children(&store, 1);
+        seed_terminal_with_children(&store, 2);
+        store.export(&[&created_event(100)]).unwrap();
+
+        // Adaptive path (oldest-first batch).
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let s = super::prune_oldest_terminal(
+                &mut conn,
+                1,
+                None,
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+            assert_eq!(s.count, 1);
+            assert_eq!((s.min_key, s.max_key), (1, 1));
+        }
+        assert_eq!(rows_left_for(&store, 1), Vec::<&str>::new());
+        // Fixed path (keep-count).
+        let s = store.prune_terminal_instances(1, 0).unwrap();
+        assert_eq!(s.count, 0, "one terminal left, cap is one");
+        seed_terminal_with_children(&store, 3);
+        let s = store.prune_terminal_instances(1, 0).unwrap();
+        assert_eq!((s.count, s.min_key, s.max_key), (1, 2, 2));
+        assert_eq!(rows_left_for(&store, 2), Vec::<&str>::new());
+        // The active instance is never touched.
+        assert!(store.process_instance(100).is_some());
+    }
+
+    #[test]
+    fn archive_hook_receives_full_records_before_eviction() {
+        let store = ReadStore::open(None).unwrap();
+        seed_terminal_with_children(&store, 7);
+        seed_terminal_with_children(&store, 8);
+        let mut archived: Vec<String> = Vec::new();
+        let summary = {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap()
+        };
+        assert_eq!(summary.count, 2);
+        assert_eq!((summary.min_key, summary.max_key), (7, 8));
+        assert_eq!(archived.len(), 2);
+        let rec: serde_json::Value = serde_json::from_str(&archived[0]).unwrap();
+        assert_eq!(rec["format"], super::ARCHIVE_RECORD_FORMAT);
+        assert_eq!(rec["instanceKey"], 7);
+        let tables = &rec["tables"];
+        assert_eq!(tables["process_instances"][0]["key"], 7);
+        assert_eq!(tables["variables"][0]["name"], "orderId");
+        assert_eq!(tables["element_instances"][0]["element_id"], "start");
+        assert!(store.process_instance(7).is_none());
+        assert!(store.process_instance(8).is_none());
+    }
+
+    #[test]
+    fn high_partition_keys_keep_their_identity_in_archive_and_summary() {
+        // Keys from partitions 4096-8191 have bit 63 set and are stored as
+        // negative i64s. Neither the archive record nor the eviction audit
+        // range may clamp or sign-flip them.
+        let key: super::Key = (1u64 << 63) | 42;
+        let store = ReadStore::open(None).unwrap();
+        seed_terminal_with_children(&store, key);
+        let mut archived: Vec<String> = Vec::new();
+        let summary = {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap()
+        };
+        assert_eq!(summary.count, 1);
+        assert_eq!((summary.min_key, summary.max_key), (key, key));
+        let rec: serde_json::Value = serde_json::from_str(&archived[0]).unwrap();
+        assert_eq!(rec["instanceKey"].as_u64(), Some(key));
+    }
+
+    #[test]
+    fn archive_failure_rolls_back_and_deletes_nothing() {
+        let store = ReadStore::open(None).unwrap();
+        seed_terminal_with_children(&store, 5);
+        let mut hook = |_: &[String]| -> std::io::Result<()> {
+            Err(std::io::Error::other("archive unreachable"))
+        };
+        let err = {
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap_err()
+        };
+        assert!(matches!(err, super::PruneError::Archive(_)), "{err}");
+        assert!(store.process_instance(5).is_some());
+        assert!(rows_left_for(&store, 5).contains(&"variables"));
+        assert!(rows_left_for(&store, 5).contains(&"element_instances"));
+    }
+
+    #[test]
+    fn adaptive_prune_failure_reports_already_committed_chunks() {
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-pruner-partial-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = ReadStore::open(Some(&path)).unwrap();
+        for k in 1..=4u64 {
+            let created = created_event(k);
+            let done = Event::ProcessInstanceCompleted { instance_key: k };
+            store.export(&[&created, &done]).unwrap();
+        }
+        let mut conn = store.prune_connection().unwrap().expect("file-backed");
+        // First chunk (2 instances) is acknowledged, the second fails.
+        let mut calls = 0;
+        let mut hook = |_: &[String]| -> std::io::Result<()> {
+            calls += 1;
+            if calls == 1 {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("archive unreachable"))
+            }
+        };
+        let err = store
+            .adaptive_prune_once(&mut conn, 1, 1, 2, 4096, Some(&mut hook))
+            .unwrap_err();
+        assert!(matches!(err.error, super::PruneError::Archive(_)), "{err}");
+        assert_eq!(err.committed.count, 2);
+        assert_eq!((err.committed.min_key, err.committed.max_key), (1, 2));
+        assert!(store.process_instance(1).is_none());
+        assert!(store.process_instance(3).is_some());
+        drop(conn);
+        drop(store);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn archive_records_stream_in_byte_capped_sub_batches() {
+        // #1781: an eviction batch must not materialise all its records at
+        // once. With a cap smaller than two records, every hook call carries
+        // one record; with a roomy cap, one call carries all.
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=5u64 {
+            seed_terminal_with_children(&store, k);
+        }
+        let mut calls: Vec<(usize, usize)> = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                calls.push((lines.len(), lines.iter().map(|l| l.len() + 1).sum()));
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            let s =
+                super::prune_oldest_terminal(&mut conn, 3, Some(&mut hook), &store.write_lock, 1)
+                    .unwrap();
+            assert_eq!(s.count, 3);
+        }
+        assert_eq!(calls.len(), 3, "a record larger than the cap goes alone");
+        assert!(calls.iter().all(|(n, _)| *n == 1));
+        let one = calls[0].1;
+        calls.clear();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                calls.push((lines.len(), lines.iter().map(|l| l.len() + 1).sum()));
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            // Room for exactly one record per call plus slack, never two.
+            let cap = one + one / 2;
+            super::prune_oldest_terminal(&mut conn, 2, Some(&mut hook), &store.write_lock, cap)
+                .unwrap();
+            assert!(calls.iter().all(|(_, b)| *b <= cap), "{calls:?}");
+        }
+        assert_eq!(calls.len(), 2);
+    }
+
+    #[test]
+    fn archive_io_runs_without_the_projection_write_lock() {
+        // #1781: archive I/O (gzip + fsync) must never hold the write lock the
+        // exporter needs, or a slow archive stalls projection.
+        let store = ReadStore::open(None).unwrap();
+        seed_terminal_with_children(&store, 1);
+        let mut lock_free_during_hook = None;
+        {
+            let lock = &store.write_lock;
+            let mut hook = |_: &[String]| -> std::io::Result<()> {
+                lock_free_during_hook = Some(lock.try_lock().is_ok());
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            let s = super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+            assert_eq!(s.count, 1);
+        }
+        assert_eq!(lock_free_during_hook, Some(true));
+        assert!(store.process_instance(1).is_none());
+    }
+
+    #[test]
+    fn archive_io_holds_no_read_snapshot_so_checkpoints_reclaim_the_wal() {
+        // #1781: a slow/stalled archive hook must not pin the WAL. While every
+        // hook call runs, a concurrent writer projects and a TRUNCATE
+        // checkpoint must complete (busy = 0), which is impossible while the
+        // pruner holds a read transaction open.
+        let path = std::env::temp_dir().join(format!(
+            "rm-1781-walpin-{}-{:?}.sqlite",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = ReadStore::open(Some(&path)).unwrap();
+        for k in 1..=3u64 {
+            seed_terminal_with_children(&store, k);
+        }
+        let mut busy: Vec<i64> = Vec::new();
+        {
+            let writer = rusqlite::Connection::open(&path).unwrap();
+            let mut hook = |_: &[String]| -> std::io::Result<()> {
+                writer
+                    .execute(
+                        "UPDATE variables SET value = value WHERE instance_key = 99",
+                        [],
+                    )
+                    .unwrap();
+                let b: i64 = writer
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))
+                    .unwrap();
+                busy.push(b);
+                Ok(())
+            };
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            // Cap 1 forces one hook call per record: every call is checked.
+            let s =
+                super::prune_oldest_terminal(&mut conn, 10, Some(&mut hook), &store.write_lock, 1)
+                    .unwrap();
+            assert_eq!(s.count, 3);
+        }
+        assert_eq!(busy, vec![0, 0, 0], "a read snapshot spanned archive I/O");
+        drop(store);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn an_update_projected_during_archive_io_is_not_deleted_unarchived() {
+        // #1781: terminal instances still accept `SetVariables`; an update that
+        // lands between phase 1 (archive) and phase 2 (delete) must not be
+        // deleted, since the archive holds only the earlier snapshot.
+        let path = std::env::temp_dir().join(format!(
+            "rm-1781-race-{}-{:?}.sqlite",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let store = ReadStore::open(Some(&path)).unwrap();
+        seed_terminal_with_children(&store, 1);
+        let mut archived = Vec::new();
+        {
+            let writer = rusqlite::Connection::open(&path).unwrap();
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                writer
+                    .execute(
+                        "UPDATE variables SET value = '\"o-updated\"' WHERE instance_key = 1",
+                        [],
+                    )
+                    .unwrap();
+                Ok(())
+            };
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            let s = super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+            assert_eq!(s.count, 0, "changed record must not be deleted");
+        }
+        assert!(store.process_instance(1).is_some());
+        assert!(!archived[0].contains("o-updated"));
+        // The next sweep archives the new state, then deletes it.
+        let mut second = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                second.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.prune_connection().unwrap().unwrap();
+            let s = super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+            assert_eq!(s.count, 1);
+        }
+        assert!(second[0].contains("o-updated"));
+        assert!(store.process_instance(1).is_none());
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    /// A format-1 record exactly as the first archive-writing build emitted it.
+    /// Frozen: never edit it. When the format is bumped, this must still decode.
+    const FROZEN_FORMAT_1_RECORD: &str = r#"{"format":1,"instanceKey":9223372036854775850,"tables":{"process_instances":[{"key":-9223372036854775766,"state":2,"process_definition_id":"p"}],"variables":[{"instance_key":-9223372036854775766,"name":"orderId","value":"\"o-1\""}]}}"#;
+
+    #[test]
+    fn a_frozen_format_1_record_stays_readable() {
+        let rec = super::decode_archive_record(FROZEN_FORMAT_1_RECORD).unwrap();
+        assert_eq!(rec.format, 1);
+        assert_eq!(rec.instance_key, (1u64 << 63) | 42);
+        assert_eq!(rec.tables["variables"][0]["name"], "orderId");
+    }
+
+    #[test]
+    fn records_written_now_decode_with_the_current_reader() {
+        let store = ReadStore::open(None).unwrap();
+        seed_terminal_with_children(&store, 3);
+        let mut archived = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+        }
+        let rec = super::decode_archive_record(&archived[0]).unwrap();
+        assert_eq!(rec.format, super::ARCHIVE_RECORD_FORMAT);
+        assert_eq!(rec.instance_key, 3);
+        assert_eq!(rec.tables["process_instances"][0]["key"], 3);
+    }
+
+    #[test]
+    fn corrupt_or_unknown_records_are_typed_errors_not_panics() {
+        use super::{ArchiveDecodeError as E, decode_archive_record as d};
+        assert!(matches!(d("{not json"), Err(E::Malformed(_))));
+        assert!(matches!(d("[1]"), Err(E::Malformed(_))));
+        assert_eq!(
+            d(r#"{"instanceKey":1,"tables":{}}"#),
+            Err(E::Invalid("format"))
+        );
+        assert_eq!(
+            d(r#"{"format":99,"instanceKey":1,"tables":{}}"#),
+            Err(E::UnknownFormat(99))
+        );
+        assert_eq!(
+            d(r#"{"format":1,"tables":{}}"#),
+            Err(E::Invalid("instanceKey"))
+        );
+        assert_eq!(
+            d(r#"{"format":1,"instanceKey":1,"tables":[]}"#),
+            Err(E::Invalid("tables"))
+        );
+        assert_eq!(
+            d(r#"{"format":1,"instanceKey":1,"tables":{"t":1}}"#),
+            Err(E::Invalid("tables"))
+        );
+    }
+
+    #[test]
+    fn eviction_summary_merge_unions_ranges() {
+        let mut a = super::EvictionSummary::default();
+        a.merge(super::EvictionSummary {
+            count: 2,
+            min_key: 10,
+            max_key: 20,
+            min_start_ms: Some(5),
+            max_start_ms: None,
+        });
+        a.merge(super::EvictionSummary::default());
+        a.merge(super::EvictionSummary {
+            count: 1,
+            min_key: 3,
+            max_key: 4,
+            min_start_ms: Some(9),
+            max_start_ms: Some(11),
+        });
+        assert_eq!(
+            a,
+            super::EvictionSummary {
+                count: 3,
+                min_key: 3,
+                max_key: 20,
+                min_start_ms: Some(5),
+                max_start_ms: Some(11),
+            }
+        );
     }
 
     #[test]
@@ -12400,8 +14027,9 @@ mod definition_xml_tests {
         // Under budget (huge high-water): a cheap no-op, evicts nothing.
         assert_eq!(
             store
-                .adaptive_prune_once(&mut conn, u64::MAX, u64::MAX, 4096, 4096)
-                .unwrap(),
+                .adaptive_prune_once(&mut conn, u64::MAX, u64::MAX, 4096, 4096, None)
+                .unwrap()
+                .count,
             0
         );
         assert_eq!(store.instance_count(), 7);
@@ -12409,7 +14037,10 @@ mod definition_xml_tests {
         // Over budget (high=low=1 forces eviction), capped at 2 deletes this wake:
         // the OLDEST two terminal (keys 1, 2) go first.
         assert_eq!(
-            store.adaptive_prune_once(&mut conn, 1, 1, 4096, 2).unwrap(),
+            store
+                .adaptive_prune_once(&mut conn, 1, 1, 4096, 2, None)
+                .unwrap()
+                .count,
             2
         );
         assert!(store.process_instance(1).is_none());
@@ -12420,8 +14051,9 @@ mod definition_xml_tests {
         // Next wake with a generous cap drains the remaining terminal (3,4,5)…
         assert_eq!(
             store
-                .adaptive_prune_once(&mut conn, 1, 1, 4096, 4096)
-                .unwrap(),
+                .adaptive_prune_once(&mut conn, 1, 1, 4096, 4096, None)
+                .unwrap()
+                .count,
             3
         );
         // …but never the active instances.
@@ -12433,8 +14065,9 @@ mod definition_xml_tests {
         // Nothing terminal left: a no-op even while "over budget".
         assert_eq!(
             store
-                .adaptive_prune_once(&mut conn, 1, 1, 4096, 4096)
-                .unwrap(),
+                .adaptive_prune_once(&mut conn, 1, 1, 4096, 4096, None)
+                .unwrap()
+                .count,
             0
         );
 
@@ -14814,7 +16447,7 @@ mod element_instance_tests {
             instance_key: INST + 1_000,
         };
         shard_a.export(&[&newer, &done]).unwrap();
-        assert!(shard_a.prune_terminal_instances(1, 0).unwrap() >= 1);
+        assert!(shard_a.prune_terminal_instances(1, 0).unwrap().count >= 1);
         assert!(shard_a.process_instance(INST).is_none());
         assert!(shard_a.message_correlation_definitions().is_empty());
 
@@ -15127,7 +16760,15 @@ mod element_instance_tests {
             assert_eq!(store.correlated_message_subscriptions().len(), 1);
             let evicted = if adaptive {
                 let mut conn = store.conn.lock().unwrap();
-                super::prune_oldest_terminal(&mut conn, 10).unwrap()
+                super::prune_oldest_terminal(
+                    &mut conn,
+                    10,
+                    None,
+                    &store.write_lock,
+                    super::ARCHIVE_HOOK_MAX_BYTES,
+                )
+                .unwrap()
+                .count
             } else {
                 let newer = Event::ProcessInstanceCreated {
                     instance_key: INST + 1_000,
@@ -15145,7 +16786,7 @@ mod element_instance_tests {
                     instance_key: INST + 1_000,
                 };
                 store.export(&[&newer, &done]).unwrap();
-                store.prune_terminal_instances(1, 0).unwrap()
+                store.prune_terminal_instances(1, 0).unwrap().count
             };
             assert!(evicted >= 1);
             assert!(store.process_instance(INST).is_none());
@@ -15173,7 +16814,15 @@ mod element_instance_tests {
             assert_eq!(store.message_correlation_definitions().len(), 1);
             let evicted = if adaptive {
                 let mut conn = store.conn.lock().unwrap();
-                super::prune_oldest_terminal(&mut conn, 10).unwrap()
+                super::prune_oldest_terminal(
+                    &mut conn,
+                    10,
+                    None,
+                    &store.write_lock,
+                    super::ARCHIVE_HOOK_MAX_BYTES,
+                )
+                .unwrap()
+                .count
             } else {
                 // keep 1 newest terminal: add a newer completed instance.
                 let newer = match created() {
@@ -15195,7 +16844,7 @@ mod element_instance_tests {
                     instance_key: INST + 1_000,
                 };
                 store.export(&[&newer, &done]).unwrap();
-                store.prune_terminal_instances(1, 0).unwrap()
+                store.prune_terminal_instances(1, 0).unwrap().count
             };
             assert!(evicted >= 1);
             assert!(store.process_instance(INST).is_none());
@@ -15264,7 +16913,18 @@ mod element_instance_tests {
         assert_eq!(expected.len(), 1);
         {
             let mut conn = store.conn.lock().unwrap();
-            assert!(super::prune_oldest_terminal(&mut conn, 10).unwrap() >= 1);
+            assert!(
+                super::prune_oldest_terminal(
+                    &mut conn,
+                    10,
+                    None,
+                    &store.write_lock,
+                    super::ARCHIVE_HOOK_MAX_BYTES
+                )
+                .unwrap()
+                .count
+                    >= 1
+            );
         }
         assert!(store.message_correlation_definitions().is_empty());
         store.reset().unwrap();
@@ -20749,5 +22409,164 @@ mod no_duplicate_filter_layer {
                 );
             }
         }
+    }
+
+    /// #2284: a partition-log install can journal an OLDER DMN version after a
+    /// newer one. The latest-by-id DRG and decision rows must not regress.
+    #[test]
+    fn late_older_dmn_install_never_regresses_latest_rows() {
+        use nanobpmn_engine_core::Event as E;
+        use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+
+        use crate::ReadStore;
+        let store = ReadStore::open(None).unwrap();
+        let drg = |name: &str| DecisionRequirementsGraph {
+            id: "drg".to_string(),
+            name: name.to_string(),
+            namespace: String::new(),
+            decisions: Vec::new(),
+            xml: String::new(),
+        };
+        let deploy = |drg_key: u64, dec_key: u64, version: i32, name: &str| {
+            vec![
+                E::DecisionRequirementsDeployed {
+                    deployment_key: drg_key,
+                    decision_requirements_key: drg_key,
+                    version,
+                    drg: drg(name),
+                },
+                E::DecisionDeployed {
+                    deployment_key: drg_key,
+                    decision_requirements_key: drg_key,
+                    decision_key: dec_key,
+                    decision_id: "d".to_string(),
+                    decision_name: name.to_string(),
+                    version,
+                },
+            ]
+        };
+        let v2 = deploy(20, 21, 2, "v2");
+        let v1 = deploy(10, 11, 1, "v1");
+        store.export(&v2.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&v1.iter().collect::<Vec<_>>()).unwrap();
+        let drgs = store.decision_requirements();
+        assert_eq!(drgs.len(), 1);
+        assert_eq!(drgs[0].version, 2);
+        let decs = store.decision_definitions();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].version, 2);
+        assert_eq!(decs[0].decision_key, 21);
+        assert_eq!(decs[0].decision_requirements_version, 2);
+        // A same-version re-install (idempotent) still lands.
+        store.export(&v2.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(store.decision_definitions()[0].version, 2);
+    }
+
+    /// #2284 round 8: a decision whose owning DRG version arrives AFTER a newer
+    /// version replaced the latest-only DRG row still resolves its owner —
+    /// both on its first arrival and when reconciliation moves an existing
+    /// decision to a previously missed intermediate DRG key.
+    #[test]
+    fn late_drg_versions_keep_decision_owner_metadata() {
+        use nanobpmn_engine_core::Event as E;
+        use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+
+        use crate::ReadStore;
+        let drg_v = |key: u64, version: i32, name: &str| E::DecisionRequirementsDeployed {
+            deployment_key: key,
+            decision_requirements_key: key,
+            version,
+            drg: DecisionRequirementsGraph {
+                id: "drg".to_string(),
+                name: name.to_string(),
+                namespace: String::new(),
+                decisions: Vec::new(),
+                xml: String::new(),
+            },
+        };
+        let dec = |id: &str, drg_key: u64, key: u64, version: i32| E::DecisionDeployed {
+            deployment_key: drg_key,
+            decision_requirements_key: drg_key,
+            decision_key: key,
+            decision_id: id.to_string(),
+            decision_name: id.to_string(),
+            version,
+        };
+
+        // First arrival: v2 (without A) lands before v1 (with A).
+        let store = ReadStore::open(None).unwrap();
+        let v2 = [drg_v(20, 2, "v2")];
+        let v1 = [drg_v(10, 1, "v1"), dec("a", 10, 11, 1)];
+        store.export(&v2.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&v1.iter().collect::<Vec<_>>()).unwrap();
+        let decs = store.decision_definitions();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].decision_requirements_key, 10);
+        assert_eq!(decs[0].decision_requirements_id, "drg");
+        assert_eq!(decs[0].decision_requirements_name, "v1");
+        assert_eq!(decs[0].decision_requirements_version, 1);
+        // The latest DRG row is still v2.
+        assert_eq!(store.decision_requirements()[0].version, 2);
+
+        // Missed intermediate: B v1 (DRG v1) and DRG v3 (without B) are
+        // known; reconciliation then delivers DRG v2 holding B v2.
+        let store = ReadStore::open(None).unwrap();
+        let first = [drg_v(10, 1, "v1"), dec("b", 10, 11, 1)];
+        let latest = [drg_v(30, 3, "v3")];
+        let missed = [drg_v(20, 2, "v2"), dec("b", 20, 21, 2)];
+        store.export(&first.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&latest.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&missed.iter().collect::<Vec<_>>()).unwrap();
+        let decs = store.decision_definitions();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].version, 2);
+        assert_eq!(decs[0].decision_requirements_key, 20);
+        assert_eq!(decs[0].decision_requirements_id, "drg");
+        assert_eq!(decs[0].decision_requirements_name, "v2");
+        assert_eq!(decs[0].decision_requirements_version, 2);
+    }
+
+    /// #2284: re-installing (reconciling) an older DRG version that holds a
+    /// decision the newer DRG removed must keep that decision's DRG metadata,
+    /// not blank it because the latest-only DRG row no longer has that key.
+    #[test]
+    fn reconciled_removed_decision_keeps_its_drg_metadata() {
+        use nanobpmn_engine_core::Event as E;
+        use nanobpmn_engine_core::dmn::DecisionRequirementsGraph;
+
+        use crate::ReadStore;
+        let store = ReadStore::open(None).unwrap();
+        let drg_v = |key: u64, version: i32, name: &str| E::DecisionRequirementsDeployed {
+            deployment_key: key,
+            decision_requirements_key: key,
+            version,
+            drg: DecisionRequirementsGraph {
+                id: "drg".to_string(),
+                name: name.to_string(),
+                namespace: String::new(),
+                decisions: Vec::new(),
+                xml: String::new(),
+            },
+        };
+        let dec_a = E::DecisionDeployed {
+            deployment_key: 10,
+            decision_requirements_key: 10,
+            decision_key: 11,
+            decision_id: "a".to_string(),
+            decision_name: "A".to_string(),
+            version: 1,
+        };
+        let v1 = [drg_v(10, 1, "v1"), dec_a];
+        let v2 = [drg_v(20, 2, "v2")];
+        store.export(&v1.iter().collect::<Vec<_>>()).unwrap();
+        store.export(&v2.iter().collect::<Vec<_>>()).unwrap();
+        // Reconciliation re-installs v1 after v2.
+        store.export(&v1.iter().collect::<Vec<_>>()).unwrap();
+        let decs = store.decision_definitions();
+        assert_eq!(decs.len(), 1);
+        assert_eq!(decs[0].decision_requirements_key, 10);
+        assert_eq!(decs[0].decision_requirements_id, "drg");
+        assert_eq!(decs[0].decision_requirements_name, "v1");
+        assert_eq!(decs[0].decision_requirements_version, 1);
     }
 }
