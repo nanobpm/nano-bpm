@@ -26721,9 +26721,9 @@ impl ServerImpl {
     ) {
         if replicated_lenient
             || !self.activation_policy.may_be_leader_local()
-            || !self
-                .advertise_cluster_features
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || !self.locally_supports_cluster_feature(
+                nano_falcon_protocol::cluster_join::FEATURE_REPLICATED_LENIENT_COMPLETION,
+            )
             || !self
                 .peers
                 .all_peers_support(
