@@ -1595,6 +1595,31 @@ fn message_start_bpmn() -> String {
     )
 }
 
+/// `none start -> service task -> end`, with DI: its instances stay ACTIVE.
+fn parked_bpmn(id: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs-{id}" targetNamespace="http://bpmn.io/schema/bpmn">
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:serviceTask id="work"><bpmn:extensionElements><zeebe:taskDefinition type="{id}-work" /></bpmn:extensionElements><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:serviceTask>
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="work" />
+    <bpmn:sequenceFlow id="f2" sourceRef="work" targetRef="end" />
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d-{id}">
+    <bpmndi:BPMNPlane id="pl-{id}" bpmnElement="{id}">
+      <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="work_di" bpmnElement="work"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="340" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+      <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+      <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="290" y="118" /><di:waypoint x="340" y="118" /></bpmndi:BPMNEdge>
+    </bpmndi:BPMNPlane>
+  </bpmndi:BPMNDiagram>
+</bpmn:definitions>"#
+    )
+}
+
 /// Publishes `n` start messages, each with a unique correlation key and
 /// message id, through `via` (or, while `via` is down, the next running
 /// member). A retry after an ambiguous outcome reuses the SAME message id, so
@@ -1686,66 +1711,81 @@ fn assert_start_dispatch_pre_latch(c: &Cluster, phase: &str) {
     }
 }
 
-/// The started probe instances as one member's search answers them.
-fn probe_instances(c: &Cluster, id: usize) -> Option<Vec<String>> {
-    let body = format!(
-        r#"{{"filter":{{"processDefinitionId":"{PROBE_PROCESS}"}},"page":{{"limit":10000}}}}"#
-    );
-    let (status, resp) = request(
-        c.port(id),
-        "POST",
-        "/v2/process-instances/search",
-        Some(&body),
-    )?;
-    if status != 200 {
-        return None;
+/// Correlation key -> distinct instance keys started for it, from every
+/// member's journal (`MessageStartEventCorrelated` is journaled by the
+/// partition that minted the instance; a partition journaled by several
+/// members contributes the same key again, which the set absorbs).
+fn journaled_probe_starts(
+    c: &Cluster,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> {
+    const TAG: &str = "{\"MessageStartEventCorrelated\":";
+    let mut starts: std::collections::BTreeMap<String, std::collections::BTreeSet<u64>> =
+        std::collections::BTreeMap::new();
+    for m in &c.members {
+        let Ok(bytes) = std::fs::read(m.data.join("journal.jsonl")) else {
+            continue;
+        };
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            let Some(at) = line.find(TAG) else { continue };
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(&line[at..]) else {
+                continue;
+            };
+            let e = &v["MessageStartEventCorrelated"];
+            if e["process_id"] != PROBE_PROCESS {
+                continue;
+            }
+            if let (Some(ck), Some(key)) =
+                (e["correlation_key"].as_str(), e["instance_key"].as_u64())
+            {
+                starts.entry(ck.to_string()).or_default().insert(key);
+            }
+        }
     }
-    let v: serde_json::Value = serde_json::from_str(&resp).ok()?;
-    let items = v["items"].as_array()?;
-    if v["page"]["totalItems"].as_u64() != Some(items.len() as u64) {
-        return None; // a truncated page would hide duplicates
-    }
-    items
-        .iter()
-        .map(|i| i["processInstanceKey"].as_str().map(str::to_string))
-        .collect()
+    starts
 }
 
-/// No start lost, none duplicated: every member answers exactly one distinct
-/// instance per accepted publication, and keeps answering that after a grace
-/// period (a late re-delivery minting a duplicate would show up). The starts
-/// must also have landed on more than one partition (cross-partition
+/// No start lost, none duplicated: every accepted publication `ck-0..n`
+/// started exactly one instance (journal ground truth, so a duplicate mint
+/// under another key cannot hide), still so after a grace period (a late
+/// re-delivery would show up), and every instance answers by key through
+/// the API. The starts must also span more than one partition (cross-partition
 /// dispatch actually exercised).
-fn assert_starts_exactly_once(c: &Cluster, published: usize) {
-    let mut last = Vec::new();
+fn assert_starts_exactly_once(c: &mut Cluster, published: usize) {
+    let expected: std::collections::BTreeSet<String> =
+        (0..published).map(|s| format!("ck-{s}")).collect();
+    let mut starts = std::collections::BTreeMap::new();
     for round in 0..2 {
         if round == 1 {
             std::thread::sleep(Duration::from_secs(10));
         }
-        for id in 0..NODES {
-            let mut seen = None;
-            wait_for(
-                &format!("{published} probe instances on node {id}"),
-                Duration::from_secs(120),
-                || {
-                    seen = probe_instances(c, id);
-                    seen.as_ref().is_some_and(|k| k.len() == published)
-                },
-                c,
-            );
-            let keys = seen.unwrap();
-            let distinct: std::collections::BTreeSet<&String> = keys.iter().collect();
+        wait_for(
+            &format!("{published} journaled probe starts"),
+            Duration::from_secs(120),
+            || {
+                starts = journaled_probe_starts(&*c);
+                starts
+                    .keys()
+                    .cloned()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    == expected
+            },
+            c,
+        );
+        for (ck, keys) in &starts {
             assert_eq!(
-                distinct.len(),
-                published,
-                "node {id}: duplicate probe instance keys"
+                keys.len(),
+                1,
+                "{ck} started {} instances: {keys:?}",
+                keys.len()
             );
-            last = keys;
         }
     }
-    let partitions: std::collections::BTreeSet<u64> = last
+    let keys: Vec<u64> = starts.values().flatten().copied().collect();
+    let key_strings: Vec<String> = keys.iter().map(u64::to_string).collect();
+    assert_visible_everywhere(c, &key_strings);
+    let partitions: std::collections::BTreeSet<u64> = keys
         .iter()
-        .map(|k| nanobpmn_engine_core::partition_of(k.parse::<u64>().unwrap()))
+        .map(|k| nanobpmn_engine_core::partition_of(*k))
         .collect();
     assert!(
         partitions.len() > 1,
@@ -1788,6 +1828,10 @@ fn start_dispatch_latch_survives_a_real_rolling_upgrade() {
     }
     wait_all_partitions_led(&c);
     deploy_resource(&c, 0, "start-dispatch-probe.bpmn", &message_start_bpmn());
+    // A user deployment replaces the built-in `demo` definition the shared
+    // workload helpers create (and expect to stay ACTIVE), so deploy an
+    // equivalent parked process explicitly.
+    deploy_resource(&c, 0, "demo.bpmn", &parked_bpmn("demo"));
     let mut published = 0;
     publish_starts(&mut c, 0, &mut published, 6);
     let mut keys = create_instances(&c, 0, 3);
@@ -1874,11 +1918,19 @@ fn start_dispatch_latch_survives_a_real_rolling_upgrade() {
     // Every member advertises the feature now: the transition commits.
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut via = 0;
-    while !c
-        .members
-        .iter()
-        .all(|m| ACK_EVENTS.iter().all(|e| journal_mentions(&m.data, e)))
-    {
+    // Every member journals the latch; the receipts and acks land in the
+    // journals of the members that write the target and sender partitions
+    // (a member journals only the partitions it writes), so those are
+    // checked cluster-wide.
+    let committed = |c: &Cluster| {
+        c.members
+            .iter()
+            .all(|m| journal_mentions(&m.data, ACK_EVENTS[0]))
+            && ACK_EVENTS[1..]
+                .iter()
+                .all(|e| c.members.iter().any(|m| journal_mentions(&m.data, e)))
+    };
+    while !committed(&c) {
         assert!(
             Instant::now() < deadline,
             "the start-dispatch-ack latch never committed on every member\n{}",
@@ -1900,5 +1952,5 @@ fn start_dispatch_latch_survives_a_real_rolling_upgrade() {
     );
     c.assert_no_divergence("after the latch");
     assert_latch_ordering(&c, &barrier);
-    assert_starts_exactly_once(&c, published);
+    assert_starts_exactly_once(&mut c, published);
 }

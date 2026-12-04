@@ -961,8 +961,14 @@ pub enum Command {
         /// receipt, so the target must pin its dedup entry. A target whose own
         /// `start-dispatch-ack-v1` latch is not active rejects it retryably
         /// ([`crate::EngineError::StartDispatchAckPending`]) instead of recording
-        /// an unpinned (evictable) entry. `false` for legacy records.
-        #[cfg_attr(feature = "serde", serde(default))]
+        /// an unpinned (evictable) entry. `false` for legacy records, and
+        /// omitted on the wire when `false`, so a pre-latch entry a HEAD
+        /// leader replicates is byte-identical to the previous release's
+        /// (mixed-binary Raft logs agree entry for entry).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_false")
+        )]
         ack_protocol: bool,
     },
     /// Release the message-start lock `(process_id, correlation_key)` held by
@@ -2748,5 +2754,45 @@ mod kind_tests {
             update >= 100_000,
             "update tools+history payload must dominate: update={update}"
         );
+    }
+}
+
+/// #2404: before the `start-dispatch-ack-v1` latch commits, a HEAD leader
+/// replicates `DispatchStartInstance` with `ack_protocol: false` to replicas
+/// that may run the previous release. The entry must serialize byte-for-byte
+/// as the previous release wrote it, or the replicas' on-disk Raft logs differ
+/// (found by the mixed-binary upgrade harness, `server/tests/upgrade_e2e.rs`).
+#[cfg(all(test, feature = "serde"))]
+mod dispatch_start_wire_tests {
+    use super::*;
+
+    fn dispatch(ack_protocol: bool) -> Command {
+        Command::DispatchStartInstance {
+            process_id: "p".into(),
+            start_element_id: "s".into(),
+            variables: BTreeMap::new(),
+            tags: Vec::new(),
+            business_id: None,
+            message_start: None,
+            delivery_key: 7,
+            source_definition_key: 3,
+            ack_protocol,
+        }
+    }
+
+    #[test]
+    fn legacy_dispatch_omits_the_ack_protocol_marker() {
+        let json = serde_json::to_string(&dispatch(false)).unwrap();
+        assert!(!json.contains("ack_protocol"), "{json}");
+        let back: Command = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, dispatch(false));
+    }
+
+    #[test]
+    fn acked_dispatch_carries_the_marker() {
+        let json = serde_json::to_string(&dispatch(true)).unwrap();
+        assert!(json.contains("\"ack_protocol\":true"), "{json}");
+        let back: Command = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, dispatch(true));
     }
 }

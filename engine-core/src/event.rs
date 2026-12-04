@@ -26,7 +26,7 @@ fn is_zero_key(k: &Key) -> bool {
     clippy::trivially_copy_pass_by_ref,
     reason = "serde skip_serializing_if signature"
 )]
-fn is_false(b: &bool) -> bool {
+pub(crate) fn is_false(b: &bool) -> bool {
     !*b
 }
 
