@@ -870,6 +870,12 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         process_definition_key: messaging_key,
         suspended: false,
     });
+    // #2284: a partition log re-delivers the deployment set (here the
+    // definition suspension records) as an idempotent, never-rejected install.
+    let late_install = g.engine.state().definition_suspension_seed();
+    g.push(Command::InstallDeployment {
+        events: late_install,
+    });
     let to_cancel = g.push(create(
         "messaging",
         vars(&[("orderId", Value::Str("o-2".into()))]),
@@ -1274,6 +1280,15 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     }}));
     g.push(Command::SetLenientCompletion { lenient: true });
     g.push(create("order", vars(&[("amount", Value::Int(42))])));
+    // #1954: deploy a throwaway generic resource and delete it (the
+    // live-instance rejection is covered by the engine unit tests).
+    let doomed = g.push_json(json!({"DeployGenericResources": [{
+        "resource_id": "det-doomed", "resource_name": "det-doomed.md", "content": "# doomed"
+    }]}));
+    g.push(Command::DeleteResource {
+        resource_key: find(&doomed, "GenericResourceDeployed", "resource_key").unwrap_or(0),
+        distributed: None,
+    });
 
     // ---- Suspend then cancel (#1863) ---------------------------------------
     // A SUSPENDED root: the legacy cancel (the gate-closed, mixed-version

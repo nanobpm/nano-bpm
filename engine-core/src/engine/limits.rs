@@ -18,6 +18,16 @@ pub const MAX_ERROR_MESSAGE_LEN: usize = 10_000;
 /// source of truth — [`super::expression`] re-uses it.
 pub const MAX_JOB_TYPE_LENGTH: usize = 32 * 1024;
 
+/// Largest multi-instance input collection the engine expands (#2301). Zeebe
+/// has no named cardinality setting: its bound is the record batch size
+/// (`maxMessageSize`, 4 MB by default), which a body activation carrying a
+/// larger collection exceeds, failing the activation. A fixed element count is
+/// our deterministic equivalent — a per-host setting could differ across
+/// replicas of one partition — and, like an unreadable collection, an
+/// over-large one raises an `EXTRACT_VALUE_ERROR` incident on the body instead
+/// of spawning an unbounded number of children.
+pub const MAX_MULTI_INSTANCE_CARDINALITY: usize = 100_000;
+
 /// Limits a worker-reported job error message like Zeebe's
 /// `StringUtil.limitString(msg, DEFAULT_MAX_ERROR_MESSAGE_SIZE)`: a message
 /// longer than [`MAX_ERROR_MESSAGE_LEN`] **UTF-16 code units** (Java

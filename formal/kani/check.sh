@@ -46,6 +46,10 @@ ALL_HARNESSES=(
   definition_suspension_step_total_and_exact
   definition_suspension_revision_monotonic
   definition_suspension_seed_never_drops_state
+  resource_deletion_step_total_and_exact
+  resource_deletion_distributed_step_is_idempotent
+  resource_deletion_successor_latest_is_max_of_rest
+  resource_deletion_dispatched_start_exact
   inclusive_join_ready_iff_no_active_path
   gateway_route_exclusive_total_and_sound
   gateway_route_inclusive_total_and_sound
@@ -55,6 +59,7 @@ ALL_HARNESSES=(
   token_flow_drain_preserves_invariants
   token_flow_complete_task_preserves_invariants
   step_guard_total_and_exact
+  step_budget_bounds_activations
   event_gateway_trigger_first_wins
   mi_start_total_and_sound
   stranded_completion_total_and_sound

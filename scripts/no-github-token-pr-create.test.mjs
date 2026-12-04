@@ -136,9 +136,11 @@ test('every create-github-app-token use is a Node 24 major (>= v3)', () => {
   const stale = walk(join(root, '.github'))
     .filter((p) => /\.ya?ml$/.test(p))
     .flatMap((p) =>
-      [...readFileSync(p, 'utf8').matchAll(/actions\/create-github-app-token@(\S+)/g)]
-        .filter((m) => !(/^v(\d+)/.test(m[1]) && Number(m[1].match(/^v(\d+)/)[1]) >= 3))
-        .map((m) => `${relative(root, p)} @${m[1]}`),
+      [...readFileSync(p, 'utf8').matchAll(/actions\/create-github-app-token@(\S+)(?:[ \t]*#[ \t]*(\S+))?/g)]
+        // A SHA pin (#2286) names its version in the trailing `# vN` comment.
+        .map((m) => (/^[0-9a-f]{40}$/.test(m[1]) && m[2] ? m[2] : m[1]))
+        .filter((ref) => !(/^v(\d+)/.test(ref) && Number(ref.match(/^v(\d+)/)[1]) >= 3))
+        .map((ref) => `${relative(root, p)} @${ref}`),
     );
   assert.deepEqual(stale, []);
 });

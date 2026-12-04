@@ -148,6 +148,14 @@ pub const FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD: &str =
 /// peer does not advertise this, rather than silently skipping its instances.
 pub const FEATURE_DEFINITION_INSTANCE_LISTING: &str = "definition-instance-listing-v1";
 
+/// Resource deletion (#1954): this binary decodes and applies
+/// `Command::DeleteResource` / `Event::ResourceDeleted` and answers the
+/// intra-cluster `DeleteResource` forward frame. An older binary can decode
+/// none of them, so a gateway deletes a resource only while every peer
+/// advertises this (ADR 0066 rolling-upgrade gate), and an entry carrying the
+/// command never ships to a peer that does not.
+pub const FEATURE_RESOURCE_DELETION: &str = "resource-deletion-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -166,6 +174,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_EVENT_GATEWAY_RUNTIME,
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
     FEATURE_DEFINITION_INSTANCE_LISTING,
+    FEATURE_RESOURCE_DELETION,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

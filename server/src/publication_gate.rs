@@ -329,8 +329,24 @@ fn routed_subscription(event: &Event) -> Option<(u64, bool)> {
             delivery_key,
             ..
         } if *delivery_key != 0 => Some((*subscription_key, true)),
+        // A keyed cross-partition start (#1954): the target may reject it
+        // retryably (`DefinitionNotYetInstalled`) for longer than the inline
+        // re-drive budget, so it is re-driven in the background like an open
+        // until delivered. Keyed by its engine-minted delivery key (never a
+        // subscription key); a start is never superseded by a close.
+        Event::StartInstanceDispatched { delivery_key, .. } if *delivery_key != 0 => {
+            Some((*delivery_key, false))
+        }
         _ => None,
     }
+}
+
+/// Whether a routed follow-up is retained for the unbounded background
+/// re-drive when its inline delivery is exhausted: the single predicate the
+/// routing pump's ownership and [`FailedOpens::record`] share, so the two
+/// cannot drift.
+pub(crate) fn is_background_redriven(event: &Event) -> bool {
+    routed_subscription(event).is_some()
 }
 
 #[derive(Default)]
@@ -1009,6 +1025,33 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].1, Some(7));
         assert_eq!(q.len(), 0, "a taken entry leaves the queue");
+    }
+
+    /// #1954: a keyed cross-partition start whose inline delivery exhausted
+    /// (e.g. the target has not installed the definition yet) is retained for
+    /// the background re-drive instead of being discarded; an unkeyed one is
+    /// not (the recipient cannot deduplicate it).
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_keyed_start_dispatch_is_retained_for_redrive() {
+        let start = |delivery_key| Event::StartInstanceDispatched {
+            process_id: "orders".into(),
+            start_element_id: "start".into(),
+            variables: Default::default(),
+            tags: Vec::new(),
+            business_id: None,
+            target_partition: 1,
+            message_start: None,
+            delivery_key,
+            source_definition_key: 0,
+        };
+        assert!(is_background_redriven(&start(9)));
+        assert!(!is_background_redriven(&start(0)));
+        let q = FailedOpens::default();
+        assert_eq!(q.record(&[start(9), start(0)], None), 1);
+        tokio::time::advance(FAILED_OPEN_REDRIVE_AGE).await;
+        let due = q.take_due();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].0, start(9));
     }
 
     #[tokio::test]

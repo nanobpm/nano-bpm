@@ -25,10 +25,10 @@ on:
       - '.github/workflows/pages.yml'
   workflow_dispatch:
   # The blessed one-liner (https://nanobpm.io/install.sh) is mirrored from the
-  # sibling nano-workforce repo's install.sh on every deploy (see the "Mirror the
-  # blessed install script" step). That source lives in ANOTHER repo, so a change
-  # to it never matches the push `paths` above — nano-workforce CI fires this
-  # event on merge-to-main touching install.sh so the mirror refreshes promptly.
+  # sibling nano-workforce repo's install.sh at the commit pinned in
+  # website/install-sh.pin (see the "Mirror the blessed install script" step).
+  # `install-sh-updated` (fired by nano-workforce CI) only redeploys the SAME
+  # pinned bytes; picking up a new install.sh requires a pin-bump PR here.
   #
   # `nano-coder-released`: nano-coder's release workflow fires it so
   # /nano-coder/docs/ (rendered from its latest release's docs/) refreshes on
@@ -55,8 +55,8 @@ jobs:
     name: build _site
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           # build.mjs imports the .ts moddle descriptor directly, so it needs a
           # Node with TypeScript type-stripping on by default (>= 23.6). Matches
@@ -103,25 +103,17 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: node website/build.mjs
-      - name: Mirror the blessed install script (nano-workforce/install.sh)
+      - name: Mirror the blessed install script (nano-workforce/install.sh, pinned)
         # Serve https://nanobpm.io/install.sh as the ACTUAL script bytes: GitHub
-        # Pages can't 301-redirect a `curl … | sh` URL (a meta-refresh/JS redirect
-        # would pipe HTML into sh). Fetch the source of truth — nano-workforce's
-        # install.sh on main — on every deploy and write it into the artifact, so
-        # the served file is DERIVED from source, never a vendored/drifting copy
-        # (matches build.mjs's "generated from source on every deploy" contract).
-        # Kept OUT of build.mjs so that stays network-free for the offline `schemas`
-        # CI drift check. Fail the deploy rather than publish a broken/empty script.
-        run: |
-          set -euo pipefail
-          src="https://raw.githubusercontent.com/nanobpm/nano-workforce/main/install.sh"
-          out="website/_site/install.sh"
-          curl -fsSL --retry 3 --retry-all-errors --retry-delay 2 -o "$out" "$src"
-          head -n1 "$out" | grep -q '^#!/bin/sh' || { echo "::error::mirrored install.sh has no #!/bin/sh shebang"; exit 1; }
-          bytes=$(wc -c < "$out")
-          [ "$bytes" -ge 2000 ] || { echo "::error::mirrored install.sh implausibly small (${bytes} bytes)"; exit 1; }
-          echo "mirrored install.sh (${bytes} bytes) from ${src}"
-      - uses: actions/upload-pages-artifact@v3
+        # Pages can't 301-redirect a `curl … | sh` URL. The source lives in
+        # nano-workforce, but it is fetched at the commit pinned in
+        # website/install-sh.pin and published only if its sha256 matches the
+        # checksum recorded there (#2289) — so a push to another repo's main can
+        # never change what `curl | sh` users run without a reviewed PR here.
+        # install.sh.sha256 is published alongside so users can verify.
+        # Bump with: website/mirror-install-sh.sh --bump <commit>
+        run: website/mirror-install-sh.sh website/_site
+      - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4.0.0
         with:
           path: website/_site
 
@@ -134,4 +126,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@d6db90164ac5ed86f2b6aed7e0febac5b3c0c03e # v4

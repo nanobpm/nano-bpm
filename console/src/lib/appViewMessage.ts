@@ -100,3 +100,19 @@ export function decideAppViewMessage(
 
   return null;
 }
+
+/**
+ * Whether the browser is *currently* on `name`'s app route (`…/apps/<name>`).
+ *
+ * The navigate bridge checks this at message time, from `window.location`, in
+ * addition to the render-time `active` prop: a route change updates the URL
+ * immediately, but React may not have re-rendered the keep-alive host yet (a
+ * lazy route suspends inside a transition), so a just-hidden app could otherwise
+ * still pass a stale `active=true` and yank the console off the route the user
+ * just chose.
+ */
+export function isOnAppRoute(pathname: string, name: string): boolean {
+  const suffix = `/apps/${encodeURIComponent(name)}`;
+  const path = pathname.endsWith("/") ? pathname.slice(0, -1) : pathname;
+  return path.endsWith(suffix);
+}

@@ -476,14 +476,16 @@ async fn run_pack_driver(
         .unwrap_or_else(|| json!({}))
         .to_string();
     let connection_json = connection.to_string();
-    // `auth` names an env var (optionally `env:VAR`) holding the shared secret
-    // the ingress expects; forward its value so the driver can present it.
-    let token = trigger
-        .get("auth")
-        .and_then(Json::as_str)
-        .filter(|s| !s.is_empty())
-        .map(|a| a.strip_prefix("env:").unwrap_or(a))
-        .and_then(|v| std::env::var(v).ok());
+    // The secret the ingress expects, resolved exactly as the ingress does
+    // (issue #2299). Passed to the driver via env only — never argv or logs.
+    // No secret → no launch: the ingress would refuse every event anyway.
+    let token = match super::triggers::pack_driver_token(&project, &id, &trigger) {
+        Ok(t) => Some(t),
+        Err(e) => {
+            tracing::warn!(project, trigger = id, error = %e, "pack driver not launched: no ingress secret");
+            return;
+        }
+    };
 
     let mut backoff = DRIVER_BACKOFF_MIN;
     while handle.is_running() {

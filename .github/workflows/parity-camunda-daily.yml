@@ -52,8 +52,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
       - name: Build engine-wasm/pkg (the nano backend's read-model wasm)
@@ -93,11 +93,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-node@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: '24'
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: '21'
@@ -115,7 +115,7 @@ jobs:
       # cache every PR run can restore. SHA-256-verified on every use (#1770).
       - name: Restore JaCoCo jars
         id: jacoco-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/nanobpm-jacoco
           key: jacoco-${{ steps.jacoco.outputs.version }}
@@ -123,7 +123,7 @@ jobs:
         run: JACOCO_FETCH_ONLY=1 formal/parity/coverage/zeebe-coverage.sh
       - name: Save JaCoCo jars
         if: steps.jacoco-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.cache/nanobpm-jacoco
           key: jacoco-${{ steps.jacoco.outputs.version }}
@@ -138,7 +138,7 @@ jobs:
         run: node formal/parity/coverage/report.mjs --zeebe "$RUNNER_TEMP/zeebe-jacoco.xml" --out "$RUNNER_TEMP/zeebe-coverage-report.json" --self-test 3 --check
       - name: Upload the tagged uncovered-branch report
         if: always()
-        uses: actions/upload-artifact@v6
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: parity-coverage-zeebe
           path: |

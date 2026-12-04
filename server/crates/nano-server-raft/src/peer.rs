@@ -450,6 +450,16 @@ impl PeerLink {
                 value,
             );
         }
+        // A peer exposed beyond loopback admits only the shared bearer token
+        // or the cluster secret (issue #2299); present the token when set.
+        if let Some(authz) = nano_server_net::remote_auth::outbound_authorization() {
+            let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&authz)
+                .map_err(|_| PeerError::Connect("invalid NANOBPM_API_TOKEN value".to_string()))?;
+            request.headers_mut().insert(
+                tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
+                value,
+            );
+        }
         // Join handshake (#1661): advertise our replicated-command features,
         // our release version (#1702), and (when known) our partition count,
         // so the peer can refuse a mismatch.
@@ -477,15 +487,7 @@ impl PeerLink {
         }
         let (ws, resp) = match tokio::time::timeout(
             connect_timeout(),
-            tokio_tungstenite::connect_async_with_config(
-                request,
-                Some(
-                    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
-                        .max_message_size(Some(crate::raft_net::max_cluster_ws_message_bytes()))
-                        .max_frame_size(Some(crate::raft_net::max_cluster_ws_message_bytes())),
-                ),
-                false,
-            ),
+            connect_cluster_ws(request, cluster_tls_connector(ws_url)?),
         )
         .await
         {
@@ -1082,6 +1084,25 @@ impl PeerLink {
         .await
     }
 
+    /// Forwards a resource deletion (#1954) to this peer (the deploy-partition
+    /// owner), which applies it like a deployment and fans it out. A 200 reply
+    /// carries the deleted resource's kind. `operation_reference` is stamped
+    /// on every record the deletion produces.
+    pub async fn delete_resource(
+        &self,
+        resource_key: u64,
+        operation_reference: Option<i64>,
+        delete_history: bool,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::DeleteResource {
+            corr,
+            resource_key,
+            operation_reference,
+            delete_history,
+        })
+        .await
+    }
+
     /// Asks this peer for the keys of the instances of `process_definition_keys`
     /// its read model projects in the state a definition suspend
     /// (`suspended = false`: ACTIVE) or resume (`suspended = true`: SUSPENDED)
@@ -1090,11 +1111,13 @@ impl PeerLink {
         &self,
         process_definition_keys: Vec<u64>,
         suspended: bool,
+        terminating: bool,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::ListDefinitionInstances {
             corr,
             process_definition_keys,
             suspended,
+            terminating,
         })
         .await
     }
@@ -1112,6 +1135,26 @@ impl PeerLink {
             corr,
             events,
             operation_reference,
+        })
+        .await
+    }
+
+    /// Asks this peer, the leader of `partition`, to propose `events` into
+    /// that partition's OWN Raft log as a `Command::InstallDeployment`
+    /// (#2284). Answers 200 once the install is committed and applied there.
+    /// Sent as the distinct, versioned `InstallDeploymentIntoPartition` frame,
+    /// which a peer predating #2284 rejects rather than acknowledging as a
+    /// legacy broadcast.
+    pub async fn install_deployment_into_partition(
+        &self,
+        events: Vec<nanobpmn_engine_core::Event>,
+        partition: u64,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::InstallDeploymentIntoPartition {
+            corr,
+            version: nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION,
+            partition,
+            events,
         })
         .await
     }
@@ -1472,6 +1515,28 @@ impl PeerLink {
                 corr,
                 partition,
                 command,
+            }
+        })
+        .await
+    }
+
+    /// Applies the per-partition copy of a committed resource deletion
+    /// (#1954) on global `partition`, which the peer leads, through that
+    /// partition's Raft log. Idempotent on the receiver.
+    pub async fn apply_resource_deletion(
+        &self,
+        partition: u64,
+        resource_key: u64,
+        kind: nanobpmn_engine_core::DeletedResourceKind,
+        operation_reference: Option<i64>,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(fast_forward_timeout(), |corr| {
+            ClientFrame::ApplyResourceDeletion {
+                corr,
+                partition,
+                resource_key,
+                kind,
+                operation_reference,
             }
         })
         .await
@@ -2001,6 +2066,88 @@ impl PeerSet {
     }
 }
 
+/// The uplink's TLS client configuration, loaded once from the
+/// `NANOBPMN_CLUSTER_TLS_*` environment (issue #2302). `Ok(None)` when no
+/// cluster TLS variable is set.
+fn cluster_tls_client()
+-> Result<Option<Arc<nano_server_net::cluster_tls::rustls::ClientConfig>>, String> {
+    static CONFIG: std::sync::OnceLock<
+        Result<Option<Arc<nano_server_net::cluster_tls::rustls::ClientConfig>>, String>,
+    > = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let paths = nano_server_net::cluster_tls::ClusterTlsPaths::from_env();
+            if !paths.is_configured() {
+                return Ok(None);
+            }
+            nano_server_net::cluster_tls::client_config(&paths)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+}
+
+/// Chooses the connector for one peer URL (issue #2302): `wss://` dials TLS
+/// with the cluster TLS client configuration; `ws://` is refused when cluster
+/// TLS is configured, so a misconfigured `http://` peer URL can never send the
+/// cluster secret in the clear.
+fn cluster_tls_connector(ws_url: &str) -> Result<tokio_tungstenite::Connector, PeerError> {
+    let tls = cluster_tls_client().map_err(PeerError::Connect)?;
+    select_connector(ws_url, tls)
+}
+
+/// Pure connector choice behind [`cluster_tls_connector`].
+fn select_connector(
+    ws_url: &str,
+    tls: Option<Arc<nano_server_net::cluster_tls::rustls::ClientConfig>>,
+) -> Result<tokio_tungstenite::Connector, PeerError> {
+    let secure = ws_url.starts_with("wss://");
+    match (secure, tls) {
+        (true, Some(config)) => Ok(tokio_tungstenite::Connector::Rustls(config)),
+        (true, None) => {
+            let paths = nano_server_net::cluster_tls::ClusterTlsPaths::default();
+            nano_server_net::cluster_tls::client_config(&paths)
+                .map(tokio_tungstenite::Connector::Rustls)
+                .map_err(|e| PeerError::Connect(e.to_string()))
+        }
+        (false, Some(_)) => Err(PeerError::Connect(
+            nano_server_net::cluster_tls::refuse_plaintext_peer(false, true)
+                .err()
+                .unwrap_or_default(),
+        )),
+        (false, None) => Ok(tokio_tungstenite::Connector::Plain),
+    }
+}
+
+/// Opens one `/cluster` WebSocket with the bounded frame sizes (issue #2302)
+/// over `connector`.
+pub async fn connect_cluster_ws(
+    request: tokio_tungstenite::tungstenite::handshake::client::Request,
+    connector: tokio_tungstenite::Connector,
+) -> Result<
+    (
+        tokio_tungstenite::WebSocketStream<
+            tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+        >,
+        tokio_tungstenite::tungstenite::handshake::client::Response,
+    ),
+    tokio_tungstenite::tungstenite::Error,
+> {
+    tokio_tungstenite::connect_async_tls_with_config(
+        request,
+        Some(
+            tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+                .max_message_size(Some(crate::raft_net::max_cluster_ws_message_bytes()))
+                .max_frame_size(Some(crate::raft_net::max_cluster_ws_message_bytes())),
+        ),
+        // TCP_NODELAY before the (TLS) handshake: the post-dial set_nodelay
+        // only reaches `MaybeTlsStream::Plain`, so WSS lanes need it here.
+        true,
+        Some(connector),
+    )
+    .await
+}
+
 /// Maps a peer's HTTP base URL to its intra-cluster falcon WebSocket URL.
 /// `http://h:p` → `ws://h:p/cluster`, `https://…` → `wss://…`.
 ///
@@ -2345,6 +2492,134 @@ mod tests {
             "admission + response must share ONE deadline, took {elapsed:?}"
         );
         drain.abort();
+    }
+
+    fn cluster_tls_fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../nano-server-net/tests/fixtures/cluster-tls")
+            .join(name)
+    }
+
+    fn cluster_tls_paths(who: &str) -> nano_server_net::cluster_tls::ClusterTlsPaths {
+        nano_server_net::cluster_tls::ClusterTlsPaths {
+            cert: Some(cluster_tls_fixture(&format!("{who}.pem"))),
+            key: Some(cluster_tls_fixture(&format!("{who}.key"))),
+            ca: Some(cluster_tls_fixture("ca.pem")),
+        }
+    }
+
+    #[test]
+    fn select_connector_refuses_plaintext_when_cluster_tls_is_configured() {
+        let tls =
+            nano_server_net::cluster_tls::client_config(&cluster_tls_paths("client")).unwrap();
+        assert!(matches!(
+            select_connector("ws://10.0.0.2:8080/cluster", Some(tls.clone())),
+            Err(PeerError::Connect(_))
+        ));
+        // The refusal never echoes the URL, which may carry credentials.
+        match select_connector(
+            "ws://user:pw@10.0.0.2:8080/cluster?token=s3cret",
+            Some(tls.clone()),
+        ) {
+            Err(PeerError::Connect(msg)) => {
+                assert!(
+                    !msg.contains("pw") && !msg.contains("s3cret") && !msg.contains("10.0.0.2"),
+                    "{msg}"
+                );
+            }
+            _ => panic!("expected refusal"),
+        }
+        assert!(matches!(
+            select_connector("wss://node:443/cluster", Some(tls)),
+            Ok(tokio_tungstenite::Connector::Rustls(_))
+        ));
+        assert!(matches!(
+            select_connector("ws://10.0.0.2:8080/cluster", None),
+            Ok(tokio_tungstenite::Connector::Plain)
+        ));
+        assert!(matches!(
+            select_connector("wss://node:443/cluster", None),
+            Ok(tokio_tungstenite::Connector::Rustls(_))
+        ));
+    }
+
+    /// A `wss://` peer link over mutual TLS carries frames end to end, and a
+    /// peer whose certificate is not from the cluster CA never gets a socket
+    /// (issue #2302).
+    #[tokio::test]
+    async fn cluster_ws_dials_over_mutual_tls() {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+        let server = nano_server_net::cluster_tls::server_config(&cluster_tls_paths("node"))
+            .unwrap()
+            .unwrap();
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let acceptor = tokio_rustls::TlsAcceptor::from(server);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = tcp.accept().await {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_async(tls).await else {
+                        return;
+                    };
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if msg.is_text() && ws.send(msg).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let url = format!("wss://localhost:{port}/cluster");
+        let good =
+            nano_server_net::cluster_tls::client_config(&cluster_tls_paths("client")).unwrap();
+        // Every wait is bounded (issue #2422): a handshake or echo that never
+        // completes fails this test instead of hanging the suite.
+        let bound = std::time::Duration::from_secs(10);
+        let (mut ws, _) = tokio::time::timeout(
+            bound,
+            connect_cluster_ws(
+                url.as_str().into_client_request().unwrap(),
+                select_connector(&url, Some(good)).unwrap(),
+            ),
+        )
+        .await
+        .expect("mutual-TLS dial within bound")
+        .unwrap();
+        tokio::time::timeout(bound, ws.send(Message::Text("ping".into())))
+            .await
+            .expect("send within bound")
+            .unwrap();
+        let echoed = tokio::time::timeout(bound, ws.next())
+            .await
+            .expect("echo within bound")
+            .unwrap()
+            .unwrap();
+        assert_eq!(echoed.into_text().unwrap().as_str(), "ping");
+
+        let rogue = nano_server_net::cluster_tls::client_config(
+            &nano_server_net::cluster_tls::ClusterTlsPaths {
+                ca: Some(cluster_tls_fixture("ca.pem")),
+                ..cluster_tls_paths("rogue")
+            },
+        )
+        .unwrap();
+        let refused = tokio::time::timeout(
+            bound,
+            connect_cluster_ws(
+                url.as_str().into_client_request().unwrap(),
+                select_connector(&url, Some(rogue)).unwrap(),
+            ),
+        )
+        .await
+        .expect("rogue dial resolves within bound");
+        assert!(
+            refused.is_err(),
+            "a rogue client certificate must not open a peer link"
+        );
     }
 
     #[test]

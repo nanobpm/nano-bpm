@@ -836,7 +836,8 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
         FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
-        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
+        FEATURE_TERMINAL_DEADLINES,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -910,6 +911,7 @@ pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
                 Command::DeleteProcessInstanceHistory { .. } => {
                     FEATURE_PROCESS_INSTANCE_HISTORY_DELETION
                 }
+                Command::DeleteResource { .. } => FEATURE_RESOURCE_DELETION,
                 // The stranded-completion repair (#2087, #2145, #2118) ships
                 // inside the v0.16.0 upgrade boundary (quiesced all-nodes
                 // upgrade): no capability gate, so it requires nothing.
@@ -1006,6 +1008,8 @@ mod codec_tests {
                     remote_buffered_delivery: false,
                     event_gateway_runtime: false,
                     message_correlation_ack_v2: false,
+                    budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
+                    entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
             ])),
         };
@@ -1185,6 +1189,14 @@ mod codec_tests {
                 instance_key: 1
             })])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_PROCESS_INSTANCE_HISTORY_DELETION]
+        );
+        // #1954: a resource deletion never ships to a peer that cannot decode it.
+        assert_eq!(
+            required_features_for(&req(vec![entry(Command::DeleteResource {
+                resource_key: 1,
+                distributed: None,
+            })])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION]
         );
         // The stranded-completion repair is an upgrade-boundary change, not a
         // capability-gated one: no shape of it requires a peer feature.
@@ -1399,6 +1411,8 @@ mod codec_tests {
                         remote_buffered_delivery: false,
                         event_gateway_runtime: false,
                         message_correlation_ack_v2: false,
+                        budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
+                        entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },
                 ])),
             })

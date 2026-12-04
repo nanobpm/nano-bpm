@@ -4,16 +4,111 @@ use super::ast::{BinOp, CallArgs, Node, Quantifier, RangeNode};
 use super::error::FeelError;
 use super::lexer::Tok;
 
+/// Deepest expression nesting the parser accepts (#2301). Every nested AST
+/// node is produced either by a recursive `parse_bp` or by one iteration of an
+/// operator / postfix chain loop; both count, so the resulting tree — and every
+/// recursive walk over it (evaluation, free-variable collection, drop) — is at
+/// most this deep. Exceeding it is a typed [`FeelError`], never a stack
+/// overflow.
+pub const MAX_NESTING_DEPTH: usize = 128;
+
+/// Whether parsing `tokens` fails on the [`MAX_NESTING_DEPTH`] limit (as
+/// opposed to succeeding or failing on a syntax error). Used to reject an
+/// over-deep expression at deploy time.
+pub fn exceeds_max_depth(tokens: Vec<Tok>) -> bool {
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        peak: 0,
+        depth_exceeded: false,
+    };
+    match parser.parse_bp(0) {
+        Ok(node) => parser.depth_exceeded || height_exceeds(&node, MAX_NESTING_DEPTH),
+        Err(_) => parser.depth_exceeded,
+    }
+}
+
+/// Whether `node`'s tree is taller than `limit` (#2301). The parser's
+/// incremental depth tracking bounds its own recursion; this iterative walk
+/// is the authoritative check on the *built* tree, so no combination of
+/// operator chains, postfix chains and deep operands can hand a taller tree
+/// to the recursive evaluator / free-variable walks.
+pub fn height_exceeds(node: &Node, limit: usize) -> bool {
+    let mut stack: Vec<(&Node, usize)> = vec![(node, 1)];
+    while let Some((cur, h)) = stack.pop() {
+        if h > limit {
+            return true;
+        }
+        let below = h.saturating_add(1);
+        match cur {
+            Node::Null
+            | Node::BoolLit(_)
+            | Node::NumLit(..)
+            | Node::StrLit(_)
+            | Node::AtLit(_)
+            | Node::Var(_) => {}
+            Node::Member(a, _) | Node::Neg(a) | Node::Not(a) | Node::InstanceOf(a, _) => {
+                stack.push((a, below))
+            }
+            Node::FuncDef(_, a) => stack.push((a, below)),
+            Node::Index(a, b) | Node::Bin(_, a, b) | Node::In(a, b) => {
+                stack.push((a, below));
+                stack.push((b, below));
+            }
+            Node::If(a, b, c) | Node::Between(a, b, c) => {
+                stack.push((a, below));
+                stack.push((b, below));
+                stack.push((c, below));
+            }
+            Node::List(items) => stack.extend(items.iter().map(|n| (n, below))),
+            Node::Context(entries) => stack.extend(entries.iter().map(|(_, n)| (n, below))),
+            Node::For(clauses, body) | Node::Quant(_, clauses, body) => {
+                stack.extend(clauses.iter().map(|(_, n)| (n, below)));
+                stack.push((body, below));
+            }
+            Node::Call(callee, args) => {
+                stack.push((callee, below));
+                match args {
+                    CallArgs::Positional(items) => stack.extend(items.iter().map(|n| (n, below))),
+                    CallArgs::Named(items) => stack.extend(items.iter().map(|(_, n)| (n, below))),
+                }
+            }
+            Node::Range(r) => {
+                stack.extend(r.start.iter().chain(r.end.iter()).map(|n| (&**n, below)))
+            }
+        }
+    }
+    false
+}
+
 pub fn parse(tokens: Vec<Tok>) -> Result<Node, FeelError> {
-    let mut parser = Parser { tokens, pos: 0 };
+    let mut parser = Parser {
+        tokens,
+        pos: 0,
+        depth: 0,
+        peak: 0,
+        depth_exceeded: false,
+    };
     let node = parser.parse_bp(0)?;
     parser.expect_end()?;
+    if height_exceeds(&node, MAX_NESTING_DEPTH) {
+        return Err(FeelError(format!(
+            "expression nesting exceeds the maximum depth of {MAX_NESTING_DEPTH}"
+        )));
+    }
     Ok(node)
 }
 
 struct Parser {
     tokens: Vec<Tok>,
     pos: usize,
+    depth: usize,
+    /// Deepest level reached since the current prefix started: the height of
+    /// a just-built prefix subtree, so a postfix / operator chain wrapping it
+    /// counts from the subtree's real height, not its starting level (#2301).
+    peak: usize,
+    depth_exceeded: bool,
 }
 
 const BP_UNARY: u8 = 11;
@@ -54,7 +149,7 @@ impl Parser {
     fn next(&mut self) -> Option<Tok> {
         let tok = self.tokens.get(self.pos).cloned();
         if tok.is_some() {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
         }
         tok
     }
@@ -65,7 +160,7 @@ impl Parser {
         } else {
             Err(FeelError(format!(
                 "trailing tokens after expression: {:?}",
-                &self.tokens[self.pos..]
+                self.tokens.get(self.pos..).unwrap_or_default()
             )))
         }
     }
@@ -79,7 +174,7 @@ impl Parser {
 
     fn eat_keyword(&mut self, kw: &str) -> bool {
         if matches!(self.peek(), Some(Tok::Ident(s)) if s == kw) {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             true
         } else {
             false
@@ -94,14 +189,42 @@ impl Parser {
         }
     }
 
+    /// Counts one more level of AST nesting, failing past
+    /// [`MAX_NESTING_DEPTH`].
+    fn descend(&mut self) -> Result<(), FeelError> {
+        self.depth = self.depth.saturating_add(1);
+        self.peak = self.peak.max(self.depth);
+        if self.depth > MAX_NESTING_DEPTH {
+            self.depth_exceeded = true;
+            return Err(FeelError(format!(
+                "expression nesting exceeds the maximum depth of {MAX_NESTING_DEPTH}"
+            )));
+        }
+        Ok(())
+    }
+
     /// Parses an expression with binding power >= `min_bp`.
     fn parse_bp(&mut self, min_bp: u8) -> Result<Node, FeelError> {
+        let saved = self.depth;
+        let result = self.parse_bp_inner(min_bp);
+        self.depth = saved;
+        result
+    }
+
+    fn parse_bp_inner(&mut self, min_bp: u8) -> Result<Node, FeelError> {
+        self.descend()?;
+        let outer_peak = self.peak;
+        self.peak = self.depth;
         let mut lhs = self.parse_prefix()?;
+        // Continue the operator chain from the prefix subtree's full height.
+        self.depth = self.depth.max(self.peak);
+        self.peak = self.peak.max(outer_peak);
 
         loop {
             // Range operator `a..b` (low precedence, inclusive both ends).
             if min_bp <= RANGE_LBP && self.peek() == Some(&Tok::DotDot) {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
+                self.descend()?;
                 let end = self.parse_bp(RANGE_RBP)?;
                 lhs = Node::Range(RangeNode {
                     start_inclusive: true,
@@ -117,7 +240,8 @@ impl Parser {
                 if let Some(Tok::Ident(k)) = self.peek() {
                     match k.as_str() {
                         "between" => {
-                            self.pos += 1;
+                            self.pos = self.pos.saturating_add(1);
+                            self.descend()?;
                             let low = self.parse_bp(RANGE_RBP)?;
                             self.expect_keyword("and")?;
                             let high = self.parse_bp(RANGE_RBP)?;
@@ -125,13 +249,15 @@ impl Parser {
                             continue;
                         }
                         "in" => {
-                            self.pos += 1;
+                            self.pos = self.pos.saturating_add(1);
+                            self.descend()?;
                             let rhs = self.parse_in_rhs()?;
                             lhs = Node::In(Box::new(lhs), Box::new(rhs));
                             continue;
                         }
                         "instance" => {
-                            self.pos += 1;
+                            self.pos = self.pos.saturating_add(1);
+                            self.descend()?;
                             self.expect_keyword("of")?;
                             let ty = self.read_type_name()?;
                             lhs = Node::InstanceOf(Box::new(lhs), ty);
@@ -146,7 +272,8 @@ impl Parser {
                 if lbp < min_bp {
                     break;
                 }
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
+                self.descend()?;
                 let rhs = self.parse_bp(rbp)?;
                 lhs = Node::Bin(op, Box::new(lhs), Box::new(rhs));
                 continue;
@@ -184,13 +311,16 @@ impl Parser {
             Tok::Ident(name) => self.parse_ident(name)?,
             other => return Err(FeelError(format!("unexpected token {other:?}"))),
         };
+        // A parenthesised / bracketed prefix may already be deep: start the
+        // postfix chain from its height so `((x).a…a).a…a` is counted fully.
+        self.depth = self.depth.max(self.peak);
         self.parse_postfix(node)
     }
 
     /// `[` already consumed: either a list literal or a closed interval `[a..b]`.
     fn parse_bracket(&mut self) -> Result<Node, FeelError> {
         if self.peek() == Some(&Tok::RBracket) {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             return Ok(Node::List(Vec::new()));
         }
         let first = self.parse_bp(0)?;
@@ -205,7 +335,7 @@ impl Parser {
         }
         let mut items = vec![first];
         while self.peek() == Some(&Tok::Comma) {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             items.push(self.parse_bp(0)?);
         }
         self.expect(Tok::RBracket)?;
@@ -237,7 +367,7 @@ impl Parser {
                             }
                             k.push(' ');
                             k.push_str(n);
-                            self.pos += 1;
+                            self.pos = self.pos.saturating_add(1);
                         }
                         k
                     }
@@ -250,7 +380,7 @@ impl Parser {
                 let value = self.parse_bp(0)?;
                 entries.push((key, value));
                 if self.peek() == Some(&Tok::Comma) {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     continue;
                 }
                 break;
@@ -306,7 +436,7 @@ impl Parser {
                                 params.push(p);
                                 // Optional `: type` annotation — consume and ignore.
                                 if self.peek() == Some(&Tok::Colon) {
-                                    self.pos += 1;
+                                    self.pos = self.pos.saturating_add(1);
                                     self.read_type_name()?;
                                 }
                             }
@@ -317,7 +447,7 @@ impl Parser {
                             }
                         }
                         if self.peek() == Some(&Tok::Comma) {
-                            self.pos += 1;
+                            self.pos = self.pos.saturating_add(1);
                             continue;
                         }
                         break;
@@ -325,7 +455,7 @@ impl Parser {
                 }
                 self.expect(Tok::RParen)?;
                 let body = self.parse_bp(0)?;
-                Ok(Node::FuncDef(params, Box::new(body)))
+                Ok(Node::FuncDef(params, std::rc::Rc::new(body)))
             }
             _ => {
                 // A (possibly multi-word) variable or function name.
@@ -335,7 +465,7 @@ impl Parser {
                         Some(Tok::Ident(n)) if !is_keyword(n) => {
                             full.push(' ');
                             full.push_str(n);
-                            self.pos += 1;
+                            self.pos = self.pos.saturating_add(1);
                         }
                         // Allow keywords (`and`, `of`, …) inside a multi-word
                         // builtin name (e.g. `date and time`, `day of week`)
@@ -345,7 +475,7 @@ impl Parser {
                         {
                             full.push(' ');
                             full.push_str(n);
-                            self.pos += 1;
+                            self.pos = self.pos.saturating_add(1);
                         }
                         _ => break,
                     }
@@ -371,7 +501,7 @@ impl Parser {
             let source = self.parse_bp(0)?;
             clauses.push((name, source));
             if self.peek() == Some(&Tok::Comma) {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 continue;
             }
             break;
@@ -392,22 +522,22 @@ impl Parser {
         };
         match self.peek() {
             Some(Tok::Lt) => {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 let v = self.parse_bp(CMP_LBP)?;
                 Ok(make_range(None, false, Some(Box::new(v)), false))
             }
             Some(Tok::Le) => {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 let v = self.parse_bp(CMP_LBP)?;
                 Ok(make_range(None, false, Some(Box::new(v)), true))
             }
             Some(Tok::Gt) => {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 let v = self.parse_bp(CMP_LBP)?;
                 Ok(make_range(Some(Box::new(v)), false, None, false))
             }
             Some(Tok::Ge) => {
-                self.pos += 1;
+                self.pos = self.pos.saturating_add(1);
                 let v = self.parse_bp(CMP_LBP)?;
                 Ok(make_range(Some(Box::new(v)), true, None, false))
             }
@@ -422,16 +552,16 @@ impl Parser {
             other => return Err(FeelError(format!("expected a type name, got {other:?}"))),
         };
         let extend = |p: &mut Parser, words: &[&str]| -> bool {
-            if p.tokens.len() < p.pos + words.len() {
+            if p.tokens.len() < p.pos.saturating_add(words.len()) {
                 return false;
             }
             for (i, w) in words.iter().enumerate() {
-                match p.tokens.get(p.pos + i) {
+                match p.tokens.get(p.pos.saturating_add(i)) {
                     Some(Tok::Ident(s)) if s == w => {}
                     _ => return false,
                 }
             }
-            p.pos += words.len();
+            p.pos = p.pos.saturating_add(words.len());
             true
         };
         let name = match first.as_str() {
@@ -448,37 +578,54 @@ impl Parser {
     }
 
     fn parse_postfix(&mut self, mut node: Node) -> Result<Node, FeelError> {
+        let saved = self.depth;
+        let result = self.parse_postfix_chain(&mut node);
+        self.depth = saved;
+        result.map(|()| node)
+    }
+
+    fn parse_postfix_chain(&mut self, node: &mut Node) -> Result<(), FeelError> {
         loop {
+            if matches!(
+                self.peek(),
+                Some(Tok::Dot) | Some(Tok::LBracket) | Some(Tok::LParen)
+            ) {
+                self.descend()?;
+            }
             match self.peek() {
                 Some(Tok::Dot) => {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     match self.next() {
                         Some(Tok::Ident(name)) => {
-                            node = Node::Member(Box::new(node), name);
+                            *node =
+                                Node::Member(Box::new(std::mem::replace(node, Node::Null)), name);
                         }
                         _ => return Err(FeelError("expected a name after '.'".to_string())),
                     }
                 }
                 Some(Tok::LBracket) => {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     let inner = self.parse_bp(0)?;
                     self.expect(Tok::RBracket)?;
-                    node = Node::Index(Box::new(node), Box::new(inner));
+                    *node = Node::Index(
+                        Box::new(std::mem::replace(node, Node::Null)),
+                        Box::new(inner),
+                    );
                 }
                 Some(Tok::LParen) => {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     let args = self.parse_call_args()?;
-                    node = Node::Call(Box::new(node), args);
+                    *node = Node::Call(Box::new(std::mem::replace(node, Node::Null)), args);
                 }
                 _ => break,
             }
         }
-        Ok(node)
+        Ok(())
     }
 
     fn parse_call_args(&mut self) -> Result<CallArgs, FeelError> {
         if self.peek() == Some(&Tok::RParen) {
-            self.pos += 1;
+            self.pos = self.pos.saturating_add(1);
             return Ok(CallArgs::Positional(Vec::new()));
         }
         // Named args when the first argument looks like `name: …` (the name may
@@ -488,7 +635,7 @@ impl Parser {
             let mut saw_ident = false;
             while matches!(self.tokens.get(k), Some(Tok::Ident(s)) if !is_keyword(s)) {
                 saw_ident = true;
-                k += 1;
+                k = k.saturating_add(1);
             }
             saw_ident && self.tokens.get(k) == Some(&Tok::Colon)
         };
@@ -509,13 +656,13 @@ impl Parser {
                     }
                     name.push(' ');
                     name.push_str(n);
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                 }
                 self.expect(Tok::Colon)?;
                 let value = self.parse_bp(0)?;
                 args.push((name, value));
                 if self.peek() == Some(&Tok::Comma) {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     continue;
                 }
                 break;
@@ -527,7 +674,7 @@ impl Parser {
             loop {
                 args.push(self.parse_bp(0)?);
                 if self.peek() == Some(&Tok::Comma) {
-                    self.pos += 1;
+                    self.pos = self.pos.saturating_add(1);
                     continue;
                 }
                 break;
