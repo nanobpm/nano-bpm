@@ -542,6 +542,15 @@ impl Engine {
                         process_definition_key: resolved_key,
                     });
                 }
+                // A definition fenced by an in-flight deletion admits no new
+                // instance on this partition (#2279): retryable.
+                if resource_deletion::creation_fenced(
+                    self.state.deletion_fenced_resources.contains(&resolved_key),
+                ) {
+                    return Err(EngineError::ResourceDeletionInProgress {
+                        resource_key: resolved_key,
+                    });
+                }
                 // A by-key request may carry an empty `process_id`; use the
                 // resolved definition's id so the event and indices are coherent.
                 let process_id = process.definition.id.clone();
@@ -2984,6 +2993,13 @@ impl Engine {
                                 process_definition_key: p.key,
                             });
                         }
+                        if resource_deletion::creation_fenced(
+                            self.state.deletion_fenced_resources.contains(&p.key),
+                        ) {
+                            return Err(EngineError::ResourceDeletionInProgress {
+                                resource_key: p.key,
+                            });
+                        }
                         vec![(p.key, p.definition.clone())]
                     }
                     None => self
@@ -3000,6 +3016,37 @@ impl Engine {
                         .map(|p| (p.key, p.definition.clone()))
                         .collect(),
                 };
+                // A definition fenced by an in-flight deletion (#2279) whose
+                // condition holds must not be silently skipped: if the
+                // deletion is later rejected and the fence released, that
+                // start would be lost. Refuse the whole evaluation retryably,
+                // before minting anything, exactly as the scoped form does.
+                for (definition_key, definition) in &candidates {
+                    if resource_deletion::creation_fenced(
+                        self.state
+                            .deletion_fenced_resources
+                            .contains(definition_key),
+                    ) && definition.elements.values().any(|e| {
+                        e.parent.is_none()
+                            && matches!(&e.kind, ElementKind::ConditionalStartEvent { condition }
+                                if conditional_start_holds(condition, &variables))
+                    }) {
+                        return Err(EngineError::ResourceDeletionInProgress {
+                            resource_key: *definition_key,
+                        });
+                    }
+                }
+                // Every fenced candidate passed the pre-check, so none of its
+                // conditions held. Drop them rather than evaluate them a
+                // second time, so the start loop can never mint on a fenced
+                // definition whatever the condition reads (#2279 review).
+                candidates.retain(|(definition_key, _)| {
+                    !resource_deletion::creation_fenced(
+                        self.state
+                            .deletion_fenced_resources
+                            .contains(definition_key),
+                    )
+                });
                 candidates.sort_by(|a, b| a.1.id.cmp(&b.1.id));
                 for (definition_key, definition) in candidates {
                     let mut starts: Vec<(&ElementId, &String)> = definition
@@ -3018,7 +3065,7 @@ impl Engine {
                         // A condition that errors or is non-boolean is simply
                         // not satisfied — the same wait-until reading the
                         // conditional catch event applies.
-                        if !matches!(crate::feel::eval_bool(condition, &variables), Ok(true)) {
+                        if !conditional_start_holds(condition, &variables) {
                             continue;
                         }
                         self.start_instance(
@@ -3771,6 +3818,52 @@ impl Engine {
                 }
             }
 
+            Command::FenceResourceDeletion {
+                resource_key,
+                release,
+            } => {
+                // Gather (#2279): the tombstone, the held fence and the live
+                // instances of the definition resident on this partition at
+                // this log position.
+                let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
+                let fenced = self.state.deletion_fenced_resources.contains(&resource_key);
+                if release {
+                    if resource_deletion::release_emits(fenced) {
+                        self.emit(
+                            &mut log,
+                            Event::ResourceDeletionFenceChanged {
+                                partition: self.partition_id,
+                                resource_key,
+                                fenced: false,
+                            },
+                        );
+                    }
+                } else {
+                    let live = self.state.live_instances_of_definition(resource_key);
+                    // Decide: the pure kernel.
+                    match resource_deletion::fence_step(tombstoned, fenced, live) {
+                        resource_deletion::FenceStep::RejectLiveInstances => {
+                            return Err(EngineError::ResourceHasLiveInstances {
+                                resource_key,
+                                live_instances: live,
+                            });
+                        }
+                        resource_deletion::FenceStep::Fence => {
+                            self.emit(
+                                &mut log,
+                                Event::ResourceDeletionFenceChanged {
+                                    partition: self.partition_id,
+                                    resource_key,
+                                    fenced: true,
+                                },
+                            );
+                        }
+                        resource_deletion::FenceStep::AlreadyFenced
+                        | resource_deletion::FenceStep::AlreadyDeleted => {}
+                    }
+                }
+            }
+
             Command::DeleteResource {
                 resource_key,
                 distributed: None,
@@ -3925,6 +4018,18 @@ impl Engine {
                         process_definition_key: target_process_definition_key,
                     })?;
                 let target_process_id = target.definition.id.clone();
+                // A migration lands a live instance on the target exactly like a
+                // create does, so a target fenced by an in-flight deletion
+                // refuses it retryably (#2279).
+                if resource_deletion::creation_fenced(
+                    self.state
+                        .deletion_fenced_resources
+                        .contains(&target_process_definition_key),
+                ) {
+                    return Err(EngineError::ResourceDeletionInProgress {
+                        resource_key: target_process_definition_key,
+                    });
+                }
 
                 // The instance's current definition is the source of truth for its
                 // active elements' types (only the latest version is retained).
@@ -4710,8 +4815,19 @@ impl Engine {
                             .state
                             .suspended_process_definitions
                             .contains(&target_key),
+                        target_fenced: self.state.deletion_fenced_resources.contains(&target_key),
                     },
                 );
+                // A start held back by an in-flight deletion (#2279): reject
+                // retryably, like a not-yet-installed target, so the delivery
+                // is NOT recorded and the sender re-delivers once the deletion
+                // has resolved (suppressed when it completed, started when it
+                // was rejected).
+                if step == resource_deletion::DispatchedStartStep::DeletionInProgress {
+                    return Err(EngineError::ResourceDeletionInProgress {
+                        resource_key: target_key,
+                    });
+                }
                 // A definition this partition has never installed (no
                 // surviving version, no deletion tombstone) is not final: the
                 // deployment may simply not have reached this partition yet.
@@ -6967,4 +7083,12 @@ pub(super) fn unsupported_migration_reason(
 /// true when no backoff is pending or its instant has been reached.
 pub(super) fn job_backoff_elapsed(job: &state::Job, now: u64) -> bool {
     job.retry_backoff_until.is_none_or(|until| until <= now)
+}
+
+/// Whether a root-level conditional start condition holds (#932). A condition
+/// that errors or is non-boolean is simply not satisfied — the same
+/// wait-until reading the conditional catch event applies. The single
+/// evaluation site for both the fence pre-check (#2279) and the start loop.
+fn conditional_start_holds(condition: &str, variables: &BTreeMap<String, Value>) -> bool {
+    matches!(crate::feel::eval_bool(condition, variables), Ok(true))
 }

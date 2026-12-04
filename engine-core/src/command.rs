@@ -150,6 +150,23 @@ pub enum Command {
         #[cfg_attr(feature = "serde", serde(default))]
         distributed: Option<crate::engine::resource_deletion::DeletedResourceKind>,
     },
+    /// The cross-partition start fence of a resource deletion (#2279),
+    /// proposed through the own Raft log of every partition other than the
+    /// deployment partition BEFORE the deciding `DeleteResource`. With
+    /// `release: false` it counts the definition's live instances resident on
+    /// this partition at this log position: any live instance rejects it with
+    /// [`crate::EngineError::ResourceHasLiveInstances`]; otherwise it emits
+    /// [`Event::ResourceDeletionFenceChanged`] `fenced: true`, after which no
+    /// new instance of the definition is created on this partition
+    /// ([`crate::EngineError::ResourceDeletionInProgress`], retryable) until
+    /// the deletion's copy tombstones it or the fence is released. With
+    /// `release: true` (the deletion was rejected) it lifts the fence. Both
+    /// directions are idempotent, and a tombstoned partition emits nothing.
+    FenceResourceDeletion {
+        resource_key: Key,
+        #[cfg_attr(feature = "serde", serde(default))]
+        release: bool,
+    },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
     /// [`crate::EngineError::ClusterVariableAlreadyExists`] when one already
@@ -1387,6 +1404,7 @@ impl Command {
                     distributed: Some(_),
                     ..
                 }
+                | Command::FenceResourceDeletion { .. }
         ) || self.routed_delivery_key().is_some()
     }
 
@@ -1461,6 +1479,13 @@ impl Command {
                         crate::engine::resource_deletion::DeletedResourceKind::Resource => "resource",
                     });
                 }
+            }
+            Command::FenceResourceDeletion {
+                resource_key,
+                release,
+            } => {
+                h.key(*resource_key);
+                h.str(if *release { "release" } else { "fence" });
             }
             Command::CreateClusterVariable {
                 tenant_id, name, ..
@@ -1723,6 +1748,7 @@ impl Command {
             Command::DeleteDecisionInstance { .. } => "delete_decision_instance",
             Command::DeleteProcessInstanceHistory { .. } => "delete_process_instance_history",
             Command::DeleteResource { .. } => "delete_resource",
+            Command::FenceResourceDeletion { .. } => "fence_resource_deletion",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",

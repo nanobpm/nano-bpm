@@ -9722,7 +9722,11 @@ fn project_event(
         | Event::VariablesLostQuarantined { .. }
         // Engine-internal orphan-stamp supersede signal (#1587 review): no
         // projection — the re-proposed quarantine raises its own incident.
-        | Event::OrphanStampSuperseded { .. } => {}
+        | Event::OrphanStampSuperseded { .. }
+        // Engine-internal cross-partition deletion fence (#2279): transient
+        // per-partition state; the deletion itself projects via
+        // `ResourceDeleted`.
+        | Event::ResourceDeletionFenceChanged { .. } => {}
     }
     Ok(delta)
 }

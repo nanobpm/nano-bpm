@@ -34,6 +34,11 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::ProcessDeployed { .. }
         | Event::ProcessDefinitionSuspensionChanged { .. } => process::apply_process(state, event),
         Event::ResourceDeleted { .. } => resource::apply_resource_deleted(state, event),
+        Event::ResourceDeletionFenceChanged {
+            resource_key,
+            fenced,
+            ..
+        } => resource::apply_resource_deletion_fence(state, *resource_key, *fenced),
         Event::DecisionRequirementsDeployed { .. }
         | Event::DecisionDeployed { .. }
         | Event::FormDeployed { .. }

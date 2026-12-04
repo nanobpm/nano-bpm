@@ -160,6 +160,7 @@ impl Engine {
             | Command::DeleteDecisionInstance { .. }
             | Command::DeleteProcessInstanceHistory { .. }
             | Command::DeleteResource { .. }
+            | Command::FenceResourceDeletion { .. }
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }

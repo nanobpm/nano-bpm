@@ -933,3 +933,294 @@ fn pinned_message_start_resolves_legacy_snapshot_definition() {
     assert!(result.is_ok(), "{result:?}");
     assert!(engine.state.routed_deliveries.contains(84));
 }
+
+fn fence(engine: &mut Engine, key: Key, release: bool) -> Result<Vec<Event>, EngineError> {
+    engine.apply_command(Command::FenceResourceDeletion {
+        resource_key: key,
+        release,
+    })
+}
+
+/// #2279: the cross-partition start fence is decided at the partition's own
+/// log position. A live instance created before it rejects the fence (and
+/// installs nothing), so there is no window between the live check and the
+/// fence; once installed, a `CreateInstance` ordered after it is refused
+/// retryably, until the fence is released.
+#[test]
+fn fence_rejects_live_instances_and_refuses_creation_until_released() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let pi = instance_key(&create(&mut engine, Some(v1)).unwrap());
+    assert_eq!(
+        fence(&mut engine, v1, false).unwrap_err(),
+        EngineError::ResourceHasLiveInstances {
+            resource_key: v1,
+            live_instances: 1
+        }
+    );
+    assert!(engine.state().deletion_fenced_resources.is_empty());
+    engine
+        .apply_command(Command::CancelInstance {
+            instance_key: pi,
+            terminate_suspended: false,
+        })
+        .unwrap();
+
+    assert!(!engine.resource_deletion_fence_ever_used());
+    let events = fence(&mut engine, v1, false).unwrap();
+    assert!(engine.resource_deletion_fence_ever_used());
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ResourceDeletionFenceChanged { resource_key, fenced: true, .. } if *resource_key == v1
+    )));
+    // Idempotent: a retried fence emits nothing.
+    assert!(fence(&mut engine, v1, false).unwrap().is_empty());
+
+    for key in [Some(v1), None] {
+        let err = create(&mut engine, key).unwrap_err();
+        assert_eq!(
+            err,
+            EngineError::ResourceDeletionInProgress { resource_key: v1 }
+        );
+        let p = err.problem();
+        assert_eq!(p.status, 503);
+        assert!(p.retryable);
+        assert!(!err.is_environmental());
+    }
+
+    let events = fence(&mut engine, v1, true).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::ResourceDeletionFenceChanged { fenced: false, .. })));
+    assert!(fence(&mut engine, v1, true).unwrap().is_empty());
+    // The latch is one-way: a lifted fence keeps it set.
+    assert!(engine.resource_deletion_fence_ever_used());
+    create(&mut engine, Some(v1)).unwrap();
+}
+
+/// #2279: the deletion's per-partition copy completes the fence (the
+/// tombstone takes over), and a fence after the tombstone is a no-op.
+#[test]
+fn deletion_copy_clears_the_fence_and_a_late_fence_is_a_no_op() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    fence(&mut engine, v1, false).unwrap();
+    engine
+        .apply_command(Command::DeleteResource {
+            resource_key: v1,
+            distributed: Some(DeletedResourceKind::Process),
+        })
+        .unwrap();
+    assert!(engine.state().deletion_fenced_resources.is_empty());
+    assert!(fence(&mut engine, v1, false).unwrap().is_empty());
+    assert!(engine.state().deletion_fenced_resources.is_empty());
+}
+
+/// #2279: a routed start that reaches a fenced partition is rejected
+/// retryably and records no delivery, so the sender re-delivers it once the
+/// deletion resolves: here the deletion is rejected and the fence released,
+/// so the re-delivery starts the instance.
+#[test]
+fn dispatched_start_on_a_fenced_partition_is_retryable_not_lost() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    fence(&mut engine, v1, false).unwrap();
+    let dispatch = Command::DispatchStartInstance {
+        process_id: "orders".into(),
+        start_element_id: "start".into(),
+        variables: Default::default(),
+        tags: Vec::new(),
+        business_id: None,
+        message_start: None,
+        delivery_key: 83,
+        source_definition_key: v1,
+    };
+    let err = engine.apply_command(dispatch.clone()).unwrap_err();
+    assert_eq!(
+        err,
+        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+    );
+    assert!(err.problem().retryable);
+    fence(&mut engine, v1, true).unwrap();
+    let events = engine.apply_command(dispatch).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceCreated { .. })));
+}
+
+/// #2279: the fence record routes by its explicit partition (its resource
+/// key was minted on the deployment partition) and never advances the key
+/// allocator.
+#[test]
+fn fence_record_routes_by_its_partition_and_mints_nothing() {
+    let event = Event::ResourceDeletionFenceChanged {
+        partition: 3,
+        resource_key: crate::state::compose_key(0, 7),
+        fenced: true,
+    };
+    assert_eq!(event.owning_partition(), 3);
+    assert!(!event.is_deployment());
+    let mut next = 5;
+    event.advance_allocator(3, &mut next);
+    event.advance_allocator(0, &mut next);
+    assert_eq!(next, 5);
+}
+
+/// #2279: a call activity on a fenced partition must not spawn a child of the
+/// fenced definition. The spawn raises a recoverable incident instead; once
+/// the fence is released, resolving the incident re-drives the spawn.
+#[test]
+fn call_activity_child_of_a_fenced_definition_is_held_back() {
+    let mut engine = Engine::new();
+    let callee = deploy(&mut engine, orders("a"));
+    let parent = ProcessBuilder::new("parent")
+        .start_event("start")
+        .call_activity("call", "orders")
+        .end_event("end")
+        .connect("start", "call")
+        .connect("call", "end")
+        .build()
+        .unwrap();
+    let parent_key = deploy(&mut engine, parent);
+    fence(&mut engine, callee, false).unwrap();
+    let events = create(&mut engine, Some(parent_key)).unwrap();
+    assert!(
+        !events.iter().any(|e| matches!(
+            e,
+            Event::ProcessInstanceCreated { process_definition_key, .. } if *process_definition_key == callee
+        )),
+        "{events:?}"
+    );
+    let incident_key = events
+        .iter()
+        .find_map(|e| match e {
+            Event::IncidentRaised { incident_key, .. } => Some(*incident_key),
+            _ => None,
+        })
+        .expect("fenced callee raises an incident");
+    fence(&mut engine, callee, true).unwrap();
+    let events = engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Event::ProcessInstanceCreated { process_definition_key, .. } if *process_definition_key == callee
+    )));
+}
+
+/// #2279: a migration is a second way for a live instance to land on a
+/// definition. Once the fence is installed, a migration into the fenced
+/// definition is refused retryably and emits nothing, so the deletion's
+/// live-instance check cannot be bypassed after the fence was acknowledged.
+#[test]
+fn migration_into_a_fenced_definition_is_refused() {
+    let mut engine = Engine::new();
+    let v1 = deploy(&mut engine, orders("a"));
+    let pi = create(&mut engine, Some(v1))
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .unwrap();
+    let v2 = deploy(&mut engine, orders("b"));
+    fence(&mut engine, v2, false).unwrap();
+    let migrate = Command::MigrateInstance {
+        instance_key: pi,
+        target_process_definition_key: v2,
+        mapping_instructions: vec![("work".to_string(), "work".to_string())],
+    };
+    let err = engine.apply_command(migrate.clone()).unwrap_err();
+    assert_eq!(
+        err,
+        EngineError::ResourceDeletionInProgress { resource_key: v2 }
+    );
+    assert!(err.problem().retryable);
+    fence(&mut engine, v2, true).unwrap();
+    engine.apply_command(migrate).unwrap();
+}
+
+/// #2279: an unscoped conditional evaluation whose condition holds for a
+/// fenced definition is refused retryably rather than silently skipping it,
+/// so the start is not lost when the deletion is rejected and the fence
+/// released. A fenced definition whose condition does not hold does not
+/// block the evaluation.
+#[test]
+fn unscoped_conditional_evaluation_on_a_fenced_definition_is_retryable_not_lost() {
+    let mut engine = Engine::new();
+    let def = ProcessBuilder::new("big-order")
+        .conditional_start_event("cs", "=amount > 100")
+        .end_event("end")
+        .connect("cs", "end")
+        .build()
+        .unwrap();
+    let v1 = deploy(&mut engine, def);
+    fence(&mut engine, v1, false).unwrap();
+    let evaluate = |engine: &mut Engine, amount: i64| {
+        engine.apply_command(Command::EvaluateConditionalStartEvents {
+            variables: vars(&[("amount", Value::Int(amount))]),
+            process_definition_key: None,
+        })
+    };
+    assert!(evaluate(&mut engine, 1).unwrap().is_empty());
+    let err = evaluate(&mut engine, 500).unwrap_err();
+    assert_eq!(
+        err,
+        EngineError::ResourceDeletionInProgress { resource_key: v1 }
+    );
+    assert!(err.problem().retryable);
+    fence(&mut engine, v1, true).unwrap();
+    let events = evaluate(&mut engine, 500).unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceCreated { .. })));
+}
+
+/// #2279 review: the unscoped pre-check and the start loop must not evaluate
+/// a fenced definition's condition twice. A nondeterministic condition
+/// (`random number()`) could be false in the pre-check and true in the loop,
+/// minting an instance on a fenced definition. Every evaluation must either
+/// be refused or start nothing on the fenced definition.
+#[test]
+fn unscoped_evaluation_never_starts_a_fenced_definition_on_reevaluation() {
+    let mut engine = Engine::new();
+    let def = ProcessBuilder::new("coin")
+        .conditional_start_event("cs", "=random number() < 0.5")
+        .end_event("end")
+        .connect("cs", "end")
+        .build()
+        .unwrap();
+    let v1 = deploy(&mut engine, def);
+    fence(&mut engine, v1, false).unwrap();
+    let mut refused = 0;
+    for i in 0..64 {
+        // Advance the key allocator so each evaluation gets a fresh
+        // random-number stream seed.
+        deploy(&mut engine, orders(&format!("pad{i}")));
+        match engine.apply_command(Command::EvaluateConditionalStartEvents {
+            variables: vars(&[]),
+            process_definition_key: None,
+        }) {
+            Ok(events) => assert!(
+                !events.iter().any(|e| matches!(
+                    e,
+                    Event::ProcessInstanceCreated { process_definition_key, .. }
+                        if *process_definition_key == v1
+                )),
+                "an instance was minted on a fenced definition"
+            ),
+            Err(err) => {
+                assert_eq!(
+                    err,
+                    EngineError::ResourceDeletionInProgress { resource_key: v1 }
+                );
+                refused += 1;
+            }
+        }
+    }
+    assert!(
+        refused > 0 && refused < 64,
+        "condition must vary: {refused}"
+    );
+}

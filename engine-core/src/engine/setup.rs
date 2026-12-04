@@ -332,6 +332,15 @@ impl Engine {
         !self.state.deleted_resources.is_empty()
     }
 
+    /// Whether this partition has EVER applied a cross-partition deletion
+    /// fence record (#2279). One-way (the latch is never cleared, even after
+    /// the fence is lifted or completed) and survives snapshot recovery, so
+    /// the server re-derives the `resource-deletion-fence-v1` peer
+    /// requirement after a restart while its log may still carry the record.
+    pub fn resource_deletion_fence_ever_used(&self) -> bool {
+        self.state.resource_deletion_fence_used
+    }
+
     /// Whether this partition has EVER buffered a message (#1874). One-way:
     /// the buffer sequence cursor is never reset (an expired message leaves
     /// its slot behind) and survives snapshot recovery, so the retained

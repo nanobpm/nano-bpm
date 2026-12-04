@@ -3008,6 +3008,20 @@ pub struct State {
     /// snapshots deserialize with none deleted.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deleted_resources: BTreeMap<Key, crate::engine::resource_deletion::DeletedResourceKind>,
+    /// Resource keys held by a cross-partition deletion fence on this
+    /// partition (#2279): no new instance of them is created here until the
+    /// deletion tombstones them or the fence is released. Maintained by
+    /// `ResourceDeletionFenceChanged` (and cleared by `ResourceDeleted`).
+    /// Per-partition, never part of the deployment seed. `serde(default)` so
+    /// older snapshots deserialize with none fenced.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub deletion_fenced_resources: BTreeSet<Key>,
+    /// One-way latch (#2279): this partition has applied a
+    /// `ResourceDeletionFenceChanged` record. See
+    /// `Engine::resource_deletion_fence_ever_used`. `serde(default)` so older
+    /// snapshots deserialize unlatched.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub resource_deletion_fence_used: bool,
     /// The versions `ResourceDeleted` removed (#1954), kept so the deployment
     /// seed can still hand a freshly built replica every definition its
     /// partition's log may reference. Deployments reach partitions other than

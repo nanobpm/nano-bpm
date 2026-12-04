@@ -472,6 +472,20 @@ pub enum Event {
         kind: crate::engine::resource_deletion::DeletedResourceKind,
     },
 
+    /// The cross-partition start fence of a resource deletion (#2279) was
+    /// installed (`fenced: true`) or lifted (`fenced: false`) on `partition`
+    /// at this log position. While it is held no new instance of the
+    /// definition `resource_key` is created on that partition. Per-partition
+    /// state, never a deployment record: it is journaled and replayed only on
+    /// `partition` (routed by the explicit field, since `resource_key` was
+    /// minted on the deployment partition). `ResourceDeleted` drops it too.
+    /// Additive, replay-safe new variant.
+    ResourceDeletionFenceChanged {
+        partition: u64,
+        resource_key: Key,
+        fenced: bool,
+    },
+
     /// A cluster variable was created (#1657; Zeebe `ClusterVariableIntent.CREATED`)
     /// — or, for a distributed fan-out copy, upserted (an existing variable keeps
     /// its id). `tenant_id` `None` is the global scope. Partition-agnostic
@@ -2850,6 +2864,7 @@ impl Event {
             | Event::StartInstanceDispatched { .. }
             | Event::ProcessDefinitionSuspensionChanged { .. }
             | Event::ResourceDeleted { .. }
+            | Event::ResourceDeletionFenceChanged { .. }
             | Event::MessageStartLockAcquired { .. }
             | Event::MessageStartDeferred { .. }
             | Event::MessageStartDeferredRemoved { .. }
@@ -3061,7 +3076,9 @@ impl Event {
             | Event::MessageCorrelationSettled { partition, .. }
             | Event::RemoteBufferedDeliveryActivated { partition }
             | Event::EventGatewayRuntimeActivated { partition }
-            | Event::MessageCorrelationAckV2Activated { partition } => *partition,
+            | Event::MessageCorrelationAckV2Activated { partition }
+            // #2279: names a FOREIGN (deployment-partition) resource key.
+            | Event::ResourceDeletionFenceChanged { partition, .. } => *partition,
             // A message key is a PUBLICATION identity shared by every partition
             // the publish fans out to (#1434): it may have been minted on another
             // partition, so it never identifies the record's owner. Route by the
