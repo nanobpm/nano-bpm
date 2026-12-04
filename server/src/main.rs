@@ -21890,15 +21890,12 @@ impl ServerImpl {
             .await?
             .into_iter()
             .collect();
-        Ok(dedupe_selected_descendants(selected, |key| {
-            self.store
-                .try_parent_process_instance_key_any(key)
-                .ok()
-                .flatten()
-        })
-        .into_iter()
-        .map(BatchItem::process_instance)
-        .collect())
+        // Each node already dropped descendants of its own selected
+        // ancestors (`ended_definition_instance_keys`), peers included.
+        Ok(selected
+            .into_iter()
+            .map(BatchItem::process_instance)
+            .collect())
     }
 
     /// The per-item step of every `DELETE_PROCESS_INSTANCE` batch (#1948,
@@ -75449,15 +75446,18 @@ fn history_state_body(state: ProcessInstanceState) -> serde_json::Value {
     serde_json::json!({ "state": state.as_str(), "ended": history_state_ended(state) })
 }
 
-/// Drops every key in `selected` that has an ancestor (via `parent_of`) also in
-/// `selected` (#1948): deleting an instance's history deletes its call-activity
-/// descendants, so enqueuing both would make the descendant's item fail with a
-/// 404 once its ancestor's deletion projected. Order of `selected` is kept.
 /// The keys of the ENDED (COMPLETED or TERMINATED) instances of
 /// `process_definition_keys` in `rows` — the live store plus terminal archive
 /// enumeration — sorted (#2281). A failed enumeration is an error, never a
 /// fallback to the live store alone: that would silently leave archived
 /// history behind while the batch reports completed.
+///
+/// Descendants covered by a selected ancestor are dropped
+/// ([`dedupe_selected_descendants`]) using the parent links in `rows`
+/// themselves: a call-activity child runs in its parent's engine, so both
+/// rows live on the same node and every node dedupes its OWN selection —
+/// including a peer answering `ListDefinitionInstances { ended: true }`,
+/// whose parent rows the coordinator's store does not hold (#2281).
 fn ended_definition_instance_keys<E: std::fmt::Display>(
     rows: Result<Vec<readstore::ProcessInstanceRow>, E>,
     process_definition_keys: &[u64],
@@ -75465,6 +75465,10 @@ fn ended_definition_instance_keys<E: std::fmt::Display>(
     let rows = rows.map_err(|e| format!("history enumeration failed (archive unreadable): {e}"))?;
     let keys: std::collections::BTreeSet<String> =
         process_definition_keys.iter().map(u64::to_string).collect();
+    let parents: std::collections::HashMap<u64, u64> = rows
+        .iter()
+        .filter_map(|i| i.parent_process_instance_key.map(|p| (i.key, p)))
+        .collect();
     let mut out: Vec<u64> = rows
         .into_iter()
         .filter(|i| {
@@ -75478,9 +75482,15 @@ fn ended_definition_instance_keys<E: std::fmt::Display>(
         .collect();
     out.sort_unstable();
     out.dedup();
-    Ok(out)
+    Ok(dedupe_selected_descendants(out, |key| {
+        parents.get(&key).copied()
+    }))
 }
 
+/// Drops every key in `selected` that has an ancestor (via `parent_of`) also in
+/// `selected` (#1948): deleting an instance's history deletes its call-activity
+/// descendants, so enqueuing both would make the descendant's item fail with a
+/// 404 once its ancestor's deletion projected. Order of `selected` is kept.
 fn dedupe_selected_descendants(
     selected: Vec<u64>,
     parent_of: impl Fn(u64) -> Option<u64>,
@@ -75750,6 +75760,31 @@ mod process_instance_deletion_tests {
             history_row(4, "7", ProcessInstanceState::Suspended),
         ]);
         assert_eq!(ended_definition_instance_keys(rows, &[7]), Ok(vec![1, 5]));
+    }
+
+    /// #2281 review: each node dedupes its own selection from the parent
+    /// links in its enumeration, so a peer's listing never returns a child
+    /// whose ended ancestor it also returns (the coordinator cannot see the
+    /// peer's parent rows), while a child of an unselected parent is kept.
+    #[test]
+    fn ended_history_selection_drops_descendants_of_selected_ancestors() {
+        let mut child = history_row(2, "7", ProcessInstanceState::Completed);
+        child.parent_process_instance_key = Some(1);
+        let mut grandchild = history_row(3, "9", ProcessInstanceState::Completed);
+        grandchild.parent_process_instance_key = Some(2);
+        let mut great = history_row(4, "7", ProcessInstanceState::Completed);
+        great.parent_process_instance_key = Some(3);
+        let mut orphan = history_row(6, "7", ProcessInstanceState::Completed);
+        orphan.parent_process_instance_key = Some(5);
+        let rows: Result<_, &str> = Ok(vec![
+            history_row(1, "7", ProcessInstanceState::Completed),
+            child,
+            grandchild,
+            great,
+            history_row(5, "9", ProcessInstanceState::Active),
+            orphan,
+        ]);
+        assert_eq!(ended_definition_instance_keys(rows, &[7]), Ok(vec![1, 6]));
     }
 
     /// #1948 review: an ended instance that retention pruned into the
