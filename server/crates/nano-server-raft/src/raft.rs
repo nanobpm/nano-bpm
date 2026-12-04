@@ -210,6 +210,8 @@ struct ReplicatedCommandWireOut<'a> {
     message_correlation_ack_v2: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     start_dispatch_ack: bool,
+    #[serde(skip_serializing_if = "is_base_cluster_version")]
+    cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
     entry_version: u32,
 }
@@ -239,6 +241,7 @@ impl Serialize for ReplicatedCommand {
             event_gateway_runtime: self.event_gateway_runtime,
             message_correlation_ack_v2: self.message_correlation_ack_v2,
             start_dispatch_ack: self.start_dispatch_ack,
+            cluster_version: cluster_version_for(self.start_dispatch_ack),
             entry_version: self.entry_version,
         }
         .serialize(serializer)
@@ -317,8 +320,52 @@ const REMOTE_BUFFERED_DELIVERY_FIELD_BYTES: u64 = 32;
 const EVENT_GATEWAY_RUNTIME_FIELD_BYTES: u64 = 29;
 /// Serialized size of `,"message_correlation_ack_v2":true` (#2037).
 const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
-/// Serialized size of `,"start_dispatch_ack":true` (#2404).
-const START_DISPATCH_ACK_FIELD_BYTES: u64 = 26;
+/// Serialized size of `,"start_dispatch_ack":true,"cluster_version":1`
+/// (#2404): the latch flag plus the cluster version it implies.
+const START_DISPATCH_ACK_FIELD_BYTES: u64 = 46;
+
+/// The cluster version of the pre-#2404 protocol: no one-way upgrade latch
+/// that this field fences has been committed. Absent on the wire.
+pub const CLUSTER_VERSION_BASE: u32 = 0;
+/// The cluster version of an entry applied under the committed
+/// `start-dispatch-ack-v1` transition (#2404).
+pub const CLUSTER_VERSION_START_DISPATCH_ACK: u32 = 1;
+/// The newest committed cluster version this build can apply (#2404).
+///
+/// Once a cluster-version transition commits, rolling back to an older binary
+/// is a downgrade, which nano-bpm does not support: the upgrade boundary is
+/// one-way. This build therefore fails closed on an entry stamped with a
+/// higher version instead of silently ignoring the unknown latch flag(s) it
+/// implies; because Raft log entries are decoded when a node reloads its log,
+/// such a node refuses to start with [`cluster_version_error`]'s message.
+/// A future one-way latch bumps this and [`cluster_version_for`] together.
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_START_DISPATCH_ACK;
+
+fn is_base_cluster_version(version: &u32) -> bool {
+    *version == CLUSTER_VERSION_BASE
+}
+
+/// The cluster version an entry with these one-way latch flags is stamped
+/// with (#2404): the single derivation used when encoding an entry and when
+/// validating a decoded one, so the stamp cannot drift from the flags.
+pub fn cluster_version_for(start_dispatch_ack: bool) -> u32 {
+    if start_dispatch_ack {
+        CLUSTER_VERSION_START_DISPATCH_ACK
+    } else {
+        CLUSTER_VERSION_BASE
+    }
+}
+
+/// The fail-closed decode error for a committed cluster version this build
+/// does not support (#2404).
+pub fn cluster_version_error(found: u32) -> String {
+    format!(
+        "replicated entry carries committed cluster version {found}, but this binary supports \
+         at most {SUPPORTED_CLUSTER_VERSION}: the cluster has been upgraded past this release \
+         and downgrading is not supported; start a binary at least as new as the one that \
+         committed the transition"
+    )
+}
 
 impl ReplicatedCommand {
     /// Approximate serialized size of the whole replicated item — the command
@@ -459,6 +506,9 @@ struct ReplicatedCommandWire {
     message_correlation_ack_v2: bool,
     #[serde(default)]
     start_dispatch_ack: bool,
+    /// Committed cluster version (#2404); absent decodes as the base version.
+    #[serde(default)]
+    cluster_version: u32,
     #[serde(default = "legacy_entry_version")]
     entry_version: u32,
 }
@@ -514,6 +564,12 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 ));
             }
         };
+        // #2404: a cluster version past this build means the cluster was
+        // upgraded beyond it; refuse (downgrade unsupported) rather than
+        // ignore the latch flags this build does not know.
+        if wire.cluster_version > SUPPORTED_CLUSTER_VERSION {
+            return Err(cluster_version_error(wire.cluster_version));
+        }
         let nested_reference = legacy_command.nested_reference;
         let command = legacy_command.command;
         let expected = entry_version_for(&command);
@@ -7177,6 +7233,41 @@ mod tests {
                 "must fail closed: {line}"
             );
         }
+    }
+
+    /// #2404: an entry enabling the `start-dispatch-ack-v1` latch is stamped
+    /// with its committed cluster version; an entry stamped with a version
+    /// past this build (a cluster upgraded beyond it, then rolled back) fails
+    /// closed with the downgrade error instead of being applied with its
+    /// unknown latch flags ignored. Decoding happens when a node reloads its
+    /// log, so such a node refuses to start.
+    #[test]
+    fn committed_cluster_version_past_this_build_fails_closed() {
+        let mut enabled = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        enabled.start_dispatch_ack = true;
+        let json = serde_json::to_string(&enabled).unwrap();
+        assert!(json.contains(r#""cluster_version":1"#), "{json}");
+        assert!(enabled.approx_bytes() >= json.len() as u64);
+        let decoded: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert!(decoded.start_dispatch_ack);
+
+        let plain = ReplicatedCommand::new(Command::cancel_instance(42), 10);
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("cluster_version")
+        );
+
+        let future = r#"{"command":{"ResolveIncident":{"incident_key":7}},"now":1,"start_dispatch_ack":true,"cluster_version":2,"some_future_latch":true}"#;
+        let err = serde_json::from_str::<ReplicatedCommand>(future)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("committed cluster version 2")
+                && err.contains("downgrading is not supported"),
+            "{err}"
+        );
     }
 
     /// #2370: every entry this build proposes carries its command under the

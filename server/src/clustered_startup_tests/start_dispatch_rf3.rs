@@ -62,7 +62,11 @@ async fn boot(
         None,
         vec![starter_process()],
         None,
-        legacy_node2,
+        if legacy_node2 {
+            Node2Binary::Featureless
+        } else {
+            Node2Binary::Current
+        },
     )
     .await;
     await_agreed_leaders(&[&n0, &n1, &n2]).await;
