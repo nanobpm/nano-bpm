@@ -52,6 +52,30 @@ pub fn apply(state: &mut State, event: &Event) {
         // A pure journal-order marker (#2114): the child instance and its
         // variables are materialised by the later `ProcessInstanceCreated`.
         Event::CalledProcessSeeded { .. } => {}
+        // Staged install records (#2387): buffered, not applied, until the
+        // unit's commit batch publishes them as ordinary deployment events.
+        Event::DeploymentInstallStaged { records, unit, seq } => {
+            state.staged_deployment_install_unit = *unit;
+            state.staged_deployment_install_ever_used = true;
+            state.staged_deployment_install_seq = *seq;
+            for record in records {
+                state.staged_deployment_install_bytes = state
+                    .staged_deployment_install_bytes
+                    .saturating_add(record.install_record_frame_bytes());
+            }
+            state
+                .staged_deployment_install
+                .extend(records.iter().cloned());
+        }
+        Event::DeploymentInstallStagingActivated { .. } => {
+            state.staged_deployment_install_ever_used = true;
+        }
+        Event::DeploymentInstallStagingCleared {} => {
+            state.staged_deployment_install.clear();
+            state.staged_deployment_install_unit = 0;
+            state.staged_deployment_install_seq = 0;
+            state.staged_deployment_install_bytes = 0;
+        }
         Event::ProcessInstanceCreated { .. }
         | Event::VariablesUpdated { .. }
         | Event::ScopedVariablesUpdated { .. }

@@ -840,7 +840,23 @@ pub enum Command {
     /// its revision). A late, OLDER deployment therefore installs in log order
     /// without regressing a newer one. Never rejected, so it can never wedge
     /// replay.
-    InstallDeployment { events: Vec<crate::event::Event> },
+    ///
+    /// `stage` (#2387) lets an install unit too large for one command publish
+    /// atomically: `Begin`/`Continue` batches stage their records (journaled
+    /// as [`crate::Event::DeploymentInstallStaged`], invisible to
+    /// resolution) and the `Commit` batch publishes every staged record and
+    /// its own in order. The staging buffer is itself log-derived state, so
+    /// the outcome is still identical on every replica at every index.
+    /// Additive: absent decodes as [`crate::InstallStage::Publish`] (the
+    /// pre-#2387 behaviour) and is omitted when `Publish`.
+    InstallDeployment {
+        events: Vec<crate::event::Event>,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::InstallStage::is_publish")
+        )]
+        stage: crate::InstallStage,
+    },
     /// Migrate a running process instance to a target process definition
     /// (Zeebe process-instance migration). Each active element instance whose
     /// element id appears as a `source_element_id` in `mapping_instructions` is
@@ -1118,6 +1134,15 @@ pub enum Command {
     /// a no-op — lenience can never be cleared, so no replica can strand a
     /// leader-local activation its peers never saw.
     SetLenientCompletion { lenient: bool },
+    /// Record on the DEPLOYMENT partition (0) that this cluster has crossed
+    /// the staged-deployment-install upgrade boundary (#2387). Proposed by
+    /// partition 0's leader the first time it stages an install unit, so the
+    /// sticky `staged-deployment-install-v1` requirement is Raft-committed and
+    /// every replica of partition 0 (including a leader that hosts no target
+    /// partition) recovers it identically after a restart. ONE-WAY and
+    /// idempotent: emits [`crate::Event::DeploymentInstallStagingActivated`]
+    /// only while the latch is unset. Additive brand-new variant.
+    ActivateDeploymentInstallStaging {},
     /// Replay lost completion steps (#2087): the stranded-completion safety
     /// net. The partition leader builds it with
     /// [`crate::Engine::stranded_completion_command`] at startup and
@@ -1650,7 +1675,26 @@ impl Command {
                 h.key(*process_definition_key);
                 h.str(if *suspended { "1" } else { "0" });
             }
-            Command::InstallDeployment { events } => {
+            Command::InstallDeployment { events, stage } => {
+                // #2387: only hashed when staged, so a pre-#2387 command
+                // keeps its identity.
+                match stage {
+                    crate::InstallStage::Publish => {}
+                    crate::InstallStage::Begin { unit } => {
+                        h.str("stage:begin");
+                        h.key(*unit);
+                    }
+                    crate::InstallStage::Continue { unit, seq } => {
+                        h.str("stage:continue");
+                        h.key(*unit);
+                        h.key(*seq);
+                    }
+                    crate::InstallStage::Commit { unit, seq } => {
+                        h.str("stage:commit");
+                        h.key(*unit);
+                        h.key(*seq);
+                    }
+                }
                 for event in events {
                     h.key(event.max_key());
                 }
@@ -1661,6 +1705,7 @@ impl Command {
             | Command::QuarantineOffheapOrphan { instance_key, .. }
             | Command::QuarantineColdOrphan { instance_key } => h.key(*instance_key),
             Command::SetLenientCompletion { lenient } => h.str(if *lenient { "1" } else { "0" }),
+            Command::ActivateDeploymentInstallStaging {} => {}
             Command::RecoverStrandedCompletions {
                 instance_keys,
                 call_releases,
@@ -1797,6 +1842,7 @@ impl Command {
             Command::QuarantineOffheapOrphan { .. } => "quarantine_offheap_orphan",
             Command::QuarantineColdOrphan { .. } => "quarantine_cold_orphan",
             Command::SetLenientCompletion { .. } => "set_lenient_completion",
+            Command::ActivateDeploymentInstallStaging {} => "activate_deployment_install_staging",
             Command::RecoverStrandedCompletions { .. } => "recover_stranded_completions",
         }
     }
@@ -1896,18 +1942,9 @@ impl Command {
             }
             // A deployment install carries whole definitions (#2284): count
             // their verbatim sources so the batcher's byte budget sees them.
-            Command::InstallDeployment { events } => events
+            Command::InstallDeployment { events, .. } => events
                 .iter()
-                .map(|event| match event {
-                    crate::event::Event::ProcessDeployed { process, .. } => {
-                        process.xml.len() as u64
-                    }
-                    crate::event::Event::FormDeployed { schema, .. } => schema.len() as u64,
-                    crate::event::Event::GenericResourceDeployed { content, .. } => {
-                        content.len() as u64
-                    }
-                    _ => 64,
-                })
+                .map(crate::event::Event::install_record_approx_bytes)
                 .sum(),
             // Cluster-variable writes carry an arbitrary value and metadata map
             // (#1657 review): count them so the Raft batcher's byte budget sees

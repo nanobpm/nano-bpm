@@ -874,7 +874,17 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // definition suspension records) as an idempotent, never-rejected install.
     let late_install = g.engine.state().definition_suspension_seed();
     g.push(Command::InstallDeployment {
+        events: late_install.clone(),
+        stage: nanobpmn_engine_core::InstallStage::Publish,
+    });
+    // #2387: an over-limit unit stages its batches and publishes on commit.
+    g.push(Command::InstallDeployment {
         events: late_install,
+        stage: nanobpmn_engine_core::InstallStage::Begin { unit: 1 },
+    });
+    g.push(Command::InstallDeployment {
+        events: Vec::new(),
+        stage: nanobpmn_engine_core::InstallStage::Commit { unit: 1, seq: 1 },
     });
     let to_cancel = g.push(create(
         "messaging",
@@ -1279,6 +1289,9 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "tenant_id": null, "name": "region", "distributed": false
     }}));
     g.push(Command::SetLenientCompletion { lenient: true });
+    // #2387: the staged-install upgrade latch (one-way, idempotent).
+    g.push(Command::ActivateDeploymentInstallStaging {});
+    g.push(Command::ActivateDeploymentInstallStaging {});
     g.push(create("order", vars(&[("amount", Value::Int(42))])));
     // #1954: deploy a throwaway generic resource and delete it (the
     // live-instance rejection is covered by the engine unit tests).

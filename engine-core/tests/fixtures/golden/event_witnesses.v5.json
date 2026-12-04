@@ -287,6 +287,11 @@
     }
   },
   {
+    "DeploymentInstallStagingActivated": {
+      "partition": 0
+    }
+  },
+  {
     "MessageCorrelationSettled": {
       "delivery_key": 26,
       "partition": 1,
