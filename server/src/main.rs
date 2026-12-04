@@ -5836,6 +5836,26 @@ fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State)
 /// before the remaining partitions are handed to the detached retry loop.
 const RESOURCE_DELETION_INLINE_ATTEMPTS: u32 = 5;
 
+/// Bounds one local resource-deletion copy proposal (#2279 review): an
+/// attempt that does not settle within `limit` (e.g. a leader that lost
+/// quorum) is a retryable 503 with an unknown outcome, never an unbounded wait.
+async fn bounded_deletion_copy<F>(
+    p: u64,
+    limit: std::time::Duration,
+    attempt: F,
+) -> Result<(), (u16, String)>
+where
+    F: std::future::Future<Output = Result<(), (u16, String)>>,
+{
+    match tokio::time::timeout(limit, attempt).await {
+        Ok(outcome) => outcome,
+        Err(_) => Err((
+            503,
+            format!("partition {p} resource-deletion proposal exceeded {limit:?}; retry"),
+        )),
+    }
+}
+
 /// One idempotent per-partition step of a resource deletion, proposed on
 /// every partition other than the deployment partition through its own log
 /// (#1954, #2279).
@@ -22161,21 +22181,28 @@ impl ServerImpl {
         copy: ResourceDeletionCopy,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
-        match copy {
-            ResourceDeletionCopy::Delete(kind) => {
-                self.apply_resource_deletion_local(p, resource_key, kind, operation_reference)
+        let attempt = async {
+            match copy {
+                ResourceDeletionCopy::Delete(kind) => {
+                    self.apply_resource_deletion_local(p, resource_key, kind, operation_reference)
+                        .await
+                }
+                ResourceDeletionCopy::Fence | ResourceDeletionCopy::ReleaseFence => {
+                    self.apply_resource_deletion_fence_local(
+                        p,
+                        resource_key,
+                        copy.releases_fence(),
+                        operation_reference,
+                    )
                     .await
+                }
             }
-            ResourceDeletionCopy::Fence | ResourceDeletionCopy::ReleaseFence => {
-                self.apply_resource_deletion_fence_local(
-                    p,
-                    resource_key,
-                    copy.releases_fence(),
-                    operation_reference,
-                )
-                .await
-            }
-        }
+        };
+        // The peer path is bounded by the fast-forward deadline; bound the
+        // local proposal identically (#2279 review), so a partition that lost
+        // quorum yields a retryable 503 — the fence is then released and the
+        // deletion fails — instead of parking the request indefinitely.
+        bounded_deletion_copy(p, write_forward_timeout(), attempt).await
     }
 
     async fn apply_resource_deletion_copy_peer(
@@ -75227,6 +75254,23 @@ mod resource_deletion_tests {
             )
             .await
             .expect("handler returns a response")
+    }
+
+    #[tokio::test]
+    async fn bounded_deletion_copy_times_out_a_stalled_local_proposal() {
+        let stalled = std::future::pending::<Result<(), (u16, String)>>();
+        let err = bounded_deletion_copy(3, std::time::Duration::from_millis(20), stalled)
+            .await
+            .expect_err("a stalled proposal must not wait forever");
+        assert_eq!(err.0, 503);
+        assert!(deletion_copy_tries_next_candidate(err.0));
+        assert_eq!(
+            bounded_deletion_copy(3, std::time::Duration::from_secs(5), async {
+                Err((409, "live".to_string()))
+            })
+            .await,
+            Err((409, "live".to_string()))
+        );
     }
 
     /// #2279: the cluster-wide live check must not depend on the read model,
