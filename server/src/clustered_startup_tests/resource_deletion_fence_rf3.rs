@@ -106,6 +106,7 @@ fn decide(definition: Key) -> Command {
         resource_key: definition,
         distributed: None,
         attempt: 0,
+        delete_history: false,
     }
 }
 

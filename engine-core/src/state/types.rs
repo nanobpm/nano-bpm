@@ -3000,6 +3000,56 @@ pub struct State {
     /// (#2186).
     #[cfg_attr(feature = "serde", serde(default))]
     pub process_definition_suspension_revisions: BTreeMap<Key, u64>,
+    /// Deployment records staged by an install unit too large for one
+    /// replicated command (#2387), in seed order: invisible to definition
+    /// resolution until the unit's `Commit` batch publishes them. Maintained
+    /// by `DeploymentInstallStaged` / `DeploymentInstallStagingCleared`.
+    /// `serde(default)` so older snapshots deserialize with nothing staged;
+    /// omitted when empty so a snapshot without a unit in flight keeps its
+    /// pre-#2387 encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub staged_deployment_install: Vec<crate::event::Event>,
+    /// The unit id the staging buffer holds records of (#2387; `0` when
+    /// empty): a `Continue`/`Commit` batch of any other unit stages and
+    /// publishes nothing. Omitted when `0`, like the buffer.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
+    )]
+    pub staged_deployment_install_unit: u64,
+    /// Whether this partition has EVER staged a deployment install unit
+    /// (#2387). One-way and snapshot-persisted, so the
+    /// `staged-deployment-install-v1` peer requirement (and the leader's
+    /// staged-install latch) survives a process restart after the buffer has
+    /// drained. Omitted when `false` so an unused partition keeps its
+    /// pre-#2387 snapshot encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub staged_deployment_install_ever_used: bool,
+    /// The last batch position staged into the buffer (#2387; `0` after a
+    /// `Begin` or when empty): only position `seq + 1` of the staged unit is
+    /// accepted next. Omitted when `0`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
+    )]
+    pub staged_deployment_install_seq: u64,
+    /// The staged records' total atomic-frame footprint (#2387, summed
+    /// [`crate::Event::install_record_frame_bytes`]; `0` when empty): a
+    /// staged batch that would push it past
+    /// [`crate::engine::install_stage::MAX_STAGED_INSTALL_BYTES`] is
+    /// refused, since the `Commit` re-emits the whole unit into one frame.
+    /// Omitted when `0`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "crate::state::types::is_zero_u64")
+    )]
+    pub staged_deployment_install_bytes: u64,
     /// Tombstones of deleted resources (#1954): resource key → the kind
     /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
     /// ignored, so an out-of-order durable copy or a re-seed can never
@@ -3008,6 +3058,15 @@ pub struct State {
     /// snapshots deserialize with none deleted.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deleted_resources: BTreeMap<Key, crate::engine::resource_deletion::DeletedResourceKind>,
+    /// Deleted process definitions whose deletion was requested with
+    /// `deleteHistory: true` (#2280): the durable history-cleanup intent,
+    /// recorded by the same `ResourceDeleted` record that tombstones them, so
+    /// it can never be lost between the deletion and the scheduling of its
+    /// cleanup batch. A retried deletion of such a key re-drives the cleanup
+    /// instead of answering 404. `serde(default)` so older snapshots
+    /// deserialize with none recorded.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub history_cleanup_intents: BTreeSet<Key>,
     /// Resource keys held by a cross-partition deletion fence on this
     /// partition (#2279): no new instance of them is created here until the
     /// deletion tombstones them or the fence is released. Maintained by
@@ -4895,17 +4954,25 @@ impl State {
             .count()
     }
 
+    /// Whether the deletion of `resource_key` recorded a durable
+    /// `deleteHistory` cleanup intent (#2280).
+    pub fn has_history_cleanup_intent(&self, resource_key: Key) -> bool {
+        self.history_cleanup_intents.contains(&resource_key)
+    }
+
     /// The deployment-seed records of every deleted resource (#1954): one
     /// `ResourceDeleted` per tombstone, so a seeded replica that already holds
     /// a deleted version drops it, and never re-installs it from the seed's
     /// own deploy records (which no longer carry it). Empty when nothing was
     /// ever deleted, which keeps such a seed decodable by old-binary peers.
+    /// Each record carries its durable `deleteHistory` intent (#2280).
     pub fn resource_deletion_seed(&self) -> Vec<crate::event::Event> {
         self.deleted_resources
             .iter()
             .map(|(key, kind)| crate::event::Event::ResourceDeleted {
                 resource_key: *key,
                 kind: *kind,
+                delete_history: self.history_cleanup_intents.contains(key),
             })
             .collect()
     }
@@ -5790,4 +5857,10 @@ mod pending_call_release_index_tests {
         assert!(state.pending_call_releases.is_empty());
         assert!(state.pending_call_releases_by_parent.is_empty());
     }
+}
+
+/// serde `skip_serializing_if` helper for a `u64` that defaults to `0`.
+#[cfg(feature = "serde")]
+pub(crate) fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
 }

@@ -1148,13 +1148,15 @@ impl PeerLink {
     pub async fn install_deployment_into_partition(
         &self,
         events: Vec<nanobpmn_engine_core::Event>,
+        stage: nanobpmn_engine_core::InstallStage,
         partition: u64,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::InstallDeploymentIntoPartition {
             corr,
-            version: nano_falcon_protocol::INSTALL_INTO_PARTITION_VERSION,
+            version: nano_falcon_protocol::install_into_partition_version_for(stage),
             partition,
             events,
+            stage,
         })
         .await
     }
@@ -1838,6 +1840,27 @@ impl PeerSet {
             }
         }
         true
+    }
+
+    /// Fault injection (tests only): cache a detached link to `node_id` that
+    /// advertises exactly `features` on its handshake, modelling a peer on a
+    /// given binary version without dialing it. Its sockets are closed
+    /// channels, so any request on it fails. Production code never calls this.
+    pub async fn seed_link_with_features(&self, node_id: u32, features: &[&str]) {
+        let (out_app, _) = mpsc::channel::<Message>(1);
+        let (out_raft, _) = mpsc::channel::<Message>(1);
+        let link = PeerLink {
+            out_app,
+            pending_app: Arc::new(Mutex::new(HashMap::new())),
+            out_raft,
+            pending_raft: Arc::new(Mutex::new(HashMap::new())),
+            next_corr: Arc::new(AtomicU64::new(1)),
+            app_connected: Arc::new(AtomicBool::new(true)),
+            raft_connected: Arc::new(AtomicBool::new(true)),
+            app_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
+            remote_features: Arc::new(features.iter().map(|f| f.to_string()).collect()),
+        };
+        self.links.lock().await.insert(node_id, link);
     }
 
     /// Fault injection (tests only): mark `node_id` unreachable, dropping any

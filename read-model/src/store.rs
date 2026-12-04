@@ -9340,7 +9340,9 @@ fn project_event(
             )?;
         }
 
-        Event::ResourceDeleted { resource_key, kind } => {
+        Event::ResourceDeleted {
+            resource_key, kind, ..
+        } => {
             project_resource_deleted(tx, *resource_key, *kind)?;
         }
 
@@ -9689,6 +9691,12 @@ fn project_event(
         // A call-activity child's inline seed marker (#2114): the child and
         // its variables are projected from its `ProcessInstanceCreated`.
         | Event::CalledProcessSeeded { .. }
+        // Staged install records (#2387) are invisible until their unit's
+        // commit batch journals them as ordinary deployment records, which
+        // project then.
+        | Event::DeploymentInstallStaged { .. }
+        | Event::DeploymentInstallStagingCleared {}
+        | Event::DeploymentInstallStagingActivated { .. }
         // Engine-internal routed-delivery dedup / close-tombstone ledger
         // (#1497): no read-model projection.
         | Event::RoutedDeliveryRecorded { .. }
@@ -11038,7 +11046,11 @@ mod definition_xml_tests {
         assert!(store.process_definition_by_key(42).is_some());
         assert!(store.form_by_key(50).is_some());
         assert!(store.resource_by_key(60).is_some());
-        let deleted = |resource_key, kind| Event::ResourceDeleted { resource_key, kind };
+        let deleted = |resource_key, kind| Event::ResourceDeleted {
+            resource_key,
+            kind,
+            delete_history: false,
+        };
         store
             .export(&[
                 &deleted(42, K::Process),
@@ -11114,7 +11126,11 @@ mod definition_xml_tests {
         let seed = [&process, &suspension, &drg, &decision, &form, &resource];
         // Guard the defect class: the seed covers every deploy-record kind.
         assert!(seed.iter().all(|e| e.is_deployment()));
-        let deleted = |resource_key, kind| Event::ResourceDeleted { resource_key, kind };
+        let deleted = |resource_key, kind| Event::ResourceDeleted {
+            resource_key,
+            kind,
+            delete_history: false,
+        };
         let deletions = [
             deleted(42, K::Process),
             deleted(70, K::DecisionRequirements),
@@ -11172,6 +11188,7 @@ mod definition_xml_tests {
         let deletion = Event::ResourceDeleted {
             resource_key: 42,
             kind: K::Process,
+            delete_history: false,
         };
         store.export(&[&process, &deletion]).unwrap();
         assert!(store.process_definition_by_key(42).is_none());
@@ -11199,6 +11216,7 @@ mod definition_xml_tests {
         let deletion = Event::ResourceDeleted {
             resource_key: 42,
             kind: K::Process,
+            delete_history: false,
         };
         {
             // A legacy store that already projected deploy -> deletion: its
@@ -11286,6 +11304,7 @@ mod definition_xml_tests {
         engine.install_deployment(&[Event::ResourceDeleted {
             resource_key: key,
             kind: K::Process,
+            delete_history: false,
         }]);
         assert!(engine.state().deleted_resources.contains_key(&key));
         let store = ReadStore::open(None).unwrap();
@@ -11336,6 +11355,7 @@ mod definition_xml_tests {
         let deleted = |key| Event::ResourceDeleted {
             resource_key: key,
             kind: K::DecisionRequirements,
+            delete_history: false,
         };
         store.export(&[&deleted(20)]).unwrap();
         let drgs = store.decision_requirements();
@@ -11396,6 +11416,7 @@ mod definition_xml_tests {
                 &Event::ResourceDeleted {
                     resource_key: 20,
                     kind: K::DecisionRequirements,
+                    delete_history: false,
                 },
             ])
             .unwrap();
@@ -11702,6 +11723,7 @@ mod definition_xml_tests {
                 resource_key: def_key,
                 distributed: None,
                 attempt: 0,
+                delete_history: false,
             })
             .unwrap();
         assert!(engine.state().processes.is_empty());
@@ -11757,6 +11779,7 @@ mod definition_xml_tests {
                     resource_key: k,
                     distributed: None,
                     attempt: 0,
+                    delete_history: false,
                 })
                 .unwrap();
             store.export(&evs.iter().collect::<Vec<_>>()).unwrap();
@@ -13231,6 +13254,7 @@ mod definition_xml_tests {
             &Event::ResourceDeleted {
                 resource_key: 20,
                 kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+                delete_history: false,
             },
             3,
             2_000,

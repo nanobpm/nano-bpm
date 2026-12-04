@@ -65,6 +65,7 @@ impl Engine {
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
             remote_backlog_scan_pending: false,
+            defer_gate_follow_ons: false,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),
@@ -324,6 +325,26 @@ impl Engine {
         !self.state.cluster_variables.is_unused()
     }
 
+    /// Whether this partition holds a staged, not-yet-committed deployment
+    /// install unit (#2387). Its snapshot then carries the staging buffer,
+    /// which a pre-staging binary would silently drop (and so could never
+    /// apply the pending `Commit` identically), so the retained state depends
+    /// on `staged-deployment-install-v1`. The peer-side requirement this
+    /// feeds is sticky once recorded.
+    pub fn deployment_install_staging_pending(&self) -> bool {
+        !self.state.staged_deployment_install.is_empty()
+            || self.state.staged_deployment_install_unit != 0
+    }
+
+    /// Whether this partition has EVER staged a deployment install unit
+    /// (#2387). One-way and snapshot-persisted: it stays `true` after the
+    /// unit commits and across restarts, so a recovered leader keeps the
+    /// `staged-deployment-install-v1` requirement (and keeps staging
+    /// oversized installs) even while a peer is unreachable.
+    pub fn deployment_install_staging_ever_used(&self) -> bool {
+        self.state.staged_deployment_install_ever_used || self.deployment_install_staging_pending()
+    }
+
     /// Whether this partition has EVER applied a resource deletion (#1954).
     /// One-way: tombstones are never dropped and survive snapshot recovery,
     /// and a deployment seed then carries `ResourceDeleted` records, so the
@@ -339,6 +360,14 @@ impl Engine {
     /// requirement after a restart while its log may still carry the record.
     pub fn resource_deletion_fence_ever_used(&self) -> bool {
         self.state.resource_deletion_fence_used
+    }
+
+    /// Whether this partition has EVER recorded a `deleteHistory` cleanup
+    /// intent on a resource deletion (#2280). One-way (the intent set is
+    /// sticky) and survives snapshot recovery, so the server re-derives the
+    /// `resource-deletion-history-intent-v1` peer requirement after a restart.
+    pub fn resource_deletion_history_intent_ever_used(&self) -> bool {
+        !self.state.history_cleanup_intents.is_empty()
     }
 
     /// Whether this partition has EVER buffered a message (#1874). One-way:
@@ -450,6 +479,7 @@ impl Engine {
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
             remote_backlog_scan_pending: false,
+            defer_gate_follow_ons: false,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),

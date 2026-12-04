@@ -126,6 +126,7 @@ pub use engine::resource_deletion::{remote_fence_repair, DeletedResourceKind, Re
 pub use engine::EngineSnapshot;
 pub use engine::SNAPSHOT_FORMAT_VERSION;
 mod lease;
+pub use engine::install_stage::{InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES};
 pub use engine::{adhoc_inner_instance_id, ADHOC_INNER_INSTANCE_ID_POSTFIX};
 pub use engine::{
     check_business_id, message_already_exists_deadline, message_already_exists_key,

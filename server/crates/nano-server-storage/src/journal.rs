@@ -7117,6 +7117,7 @@ mod tests {
             resource_key,
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
             attempt: 0,
+            delete_history: false,
         };
         let (events, original) = journal.apply_command_at(copy.clone(), 1).unwrap();
         assert!(!events.is_empty(), "the first copy really deletes");
@@ -8826,6 +8827,7 @@ mod tests {
             resource_key: definition,
             distributed: None,
             attempt: 0,
+            delete_history: false,
         };
         let hot_err = hot.apply_synced(delete()).unwrap_err();
         let cold_err = cold.apply_synced(delete()).unwrap_err();
@@ -8915,6 +8917,7 @@ mod tests {
                 resource_key: definition,
                 distributed: None,
                 attempt: 0,
+                delete_history: false,
             },
             &snapshot
         ));
@@ -8944,6 +8947,7 @@ mod tests {
                 resource_key: definition,
                 distributed: None,
                 attempt: 0,
+                delete_history: false,
             })
             .unwrap_err();
         assert!(
@@ -8982,6 +8986,7 @@ mod tests {
             resource_key: definition,
             distributed: None,
             attempt: 0,
+            delete_history: false,
         };
         let err = journal.apply_synced(delete()).unwrap_err();
         assert!(
@@ -9024,6 +9029,7 @@ mod tests {
             resource_key: definition,
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
             attempt: 0,
+            delete_history: false,
         });
         assert!(
             !matches!(result, Err(EngineError::InstanceUnavailable { .. })),

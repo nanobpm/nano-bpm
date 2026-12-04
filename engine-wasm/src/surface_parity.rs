@@ -292,6 +292,12 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         Command::SetLenientCompletion { .. } => Surface::NotSurfaced {
             reason: "host-internal cluster replication command proposed by the partition leader, not a public worker/JS API",
         },
+        // Proposed by a clustered host's deployment-partition leader (#2387)
+        // to latch the staged-install upgrade boundary; a single in-browser
+        // engine never stages installs across partitions.
+        Command::ActivateDeploymentInstallStaging {} => Surface::NotSurfaced {
+            reason: "host-internal cluster upgrade latch proposed by the deployment-partition leader, not a public worker/JS API",
+        },
     }
 }
 

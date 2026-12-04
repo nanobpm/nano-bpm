@@ -37,6 +37,7 @@ fn delete_attempt(engine: &mut Engine, key: Key, attempt: u64) -> Result<Vec<Eve
         resource_key: key,
         distributed: None,
         attempt,
+        delete_history: false,
     })
 }
 
@@ -89,7 +90,8 @@ fn deleting_the_latest_version_re_points_latest_at_the_previous_one() {
         events,
         vec![Event::ResourceDeleted {
             resource_key: v2,
-            kind: DeletedResourceKind::Process
+            kind: DeletedResourceKind::Process,
+            delete_history: false,
         }]
     );
     assert!(engine.state().process_by_key(v2).is_none());
@@ -207,6 +209,7 @@ fn deletion_never_advances_the_key_allocator() {
     let deleted = Event::ResourceDeleted {
         resource_key: key + 1_000,
         kind: DeletedResourceKind::Form,
+        delete_history: false,
     };
     assert!(deleted.is_non_minting_deletion());
     assert!(deleted.is_deployment());
@@ -236,7 +239,8 @@ fn deleting_forms_resources_and_drgs_re_points_latest() {
         delete(&mut engine, f2).unwrap(),
         vec![Event::ResourceDeleted {
             resource_key: f2,
-            kind: DeletedResourceKind::Form
+            kind: DeletedResourceKind::Form,
+            delete_history: false,
         }]
     );
     assert_eq!(engine.state().forms["f"].key, f1);
@@ -272,7 +276,8 @@ fn deleting_forms_resources_and_drgs_re_points_latest() {
         delete(&mut engine, drg).unwrap(),
         vec![Event::ResourceDeleted {
             resource_key: drg,
-            kind: DeletedResourceKind::DecisionRequirements
+            kind: DeletedResourceKind::DecisionRequirements,
+            delete_history: false,
         }]
     );
     assert!(engine.state().decision_requirements.is_empty());
@@ -295,12 +300,14 @@ fn distributed_copy_applies_in_log_order_and_is_idempotent() {
         resource_key: v1,
         distributed: Some(DeletedResourceKind::Process),
         attempt: 0,
+        delete_history: false,
     };
     assert_eq!(
         engine.apply_command(copy()).unwrap(),
         vec![Event::ResourceDeleted {
             resource_key: v1,
-            kind: DeletedResourceKind::Process
+            kind: DeletedResourceKind::Process,
+            delete_history: false,
         }]
     );
     assert!(engine.state().process_by_key(v1).is_none());
@@ -314,6 +321,7 @@ fn distributed_copy_applies_in_log_order_and_is_idempotent() {
         resource_key: 777,
         distributed: Some(DeletedResourceKind::Form),
         attempt: 0,
+        delete_history: false,
     };
     assert_eq!(engine.apply_command(copy_form).unwrap().len(), 1);
     assert!(engine.state().deleted_resources.contains_key(&777));
@@ -378,6 +386,7 @@ fn deletion_archive_is_independent_of_deploy_and_delete_delivery_order() {
         .map(|(resource_key, kind)| Event::ResourceDeleted {
             resource_key: *resource_key,
             kind: *kind,
+            delete_history: false,
         })
         .collect();
 
@@ -539,6 +548,7 @@ fn suspension_after_deletion_is_ignored_in_every_delivery_order() {
     let deleted = Event::ResourceDeleted {
         resource_key: key,
         kind: DeletedResourceKind::Process,
+        delete_history: false,
     };
     let mut suspend_first = Engine::new();
     crate::state::apply(&mut suspend_first.state, &suspend);
@@ -587,6 +597,7 @@ fn deferred_message_start_pinned_to_a_deleted_version_is_dropped() {
         &Event::ResourceDeleted {
             resource_key: v2,
             kind: DeletedResourceKind::Process,
+            delete_history: false,
         },
     );
     let mut log = Vec::new();
@@ -1163,6 +1174,7 @@ fn deletion_copy_clears_the_fence_and_a_late_fence_is_a_no_op() {
             resource_key: v1,
             distributed: Some(DeletedResourceKind::Process),
             attempt: 0,
+            delete_history: false,
         })
         .unwrap();
     assert!(engine.state().deletion_fenced_resources.is_empty());
@@ -1426,4 +1438,104 @@ fn begin_deletion_of_unknown_key_is_rejected_without_fence_state() {
     );
     assert_eq!(engine.state().deletion_fence_released_attempt(999_999), 0);
     assert!(engine.state().deletion_fence_held_attempt(999_999).is_none());
+}
+
+/// #2280: a `deleteHistory` deletion records its cleanup intent durably on
+/// the `ResourceDeleted` record itself, so the intent is in partition state
+/// the moment the deletion is, survives a re-seed, and a plain deletion
+/// records none.
+#[test]
+fn delete_history_intent_is_recorded_with_the_deletion() {
+    let mut engine = Engine::new();
+    let def = deploy(&mut engine, orders("a"));
+    let events = engine
+        .apply_command(Command::DeleteResource {
+            resource_key: def,
+            distributed: None,
+            attempt: 0,
+            delete_history: true,
+        })
+        .unwrap();
+    assert_eq!(
+        events,
+        vec![Event::ResourceDeleted {
+            resource_key: def,
+            kind: DeletedResourceKind::Process,
+            delete_history: true,
+        }]
+    );
+    assert!(engine.state().has_history_cleanup_intent(def));
+    // The deployment seed carries the intent, so a seeded replica has it too.
+    assert!(engine
+        .state()
+        .resource_deletion_seed()
+        .contains(&Event::ResourceDeleted {
+            resource_key: def,
+            kind: DeletedResourceKind::Process,
+            delete_history: true,
+        }));
+    let mut seeded = Engine::new();
+    seeded.install_deployment(&engine.state().resource_deletion_seed());
+    assert!(seeded.state().has_history_cleanup_intent(def));
+
+    let mut plain = Engine::new();
+    let def2 = deploy(&mut plain, orders("a"));
+    delete(&mut plain, def2).unwrap();
+    assert!(!plain.state().has_history_cleanup_intent(def2));
+}
+
+/// #2280: the intent is only meaningful for a process definition; a form or
+/// a re-applied record without the flag never records or clears it.
+#[test]
+fn delete_history_intent_is_process_only_and_sticky() {
+    let mut state = crate::state::State::default();
+    crate::state::apply(
+        &mut state,
+        &Event::ResourceDeleted {
+            resource_key: 7,
+            kind: DeletedResourceKind::Form,
+            delete_history: true,
+        },
+    );
+    assert!(!state.has_history_cleanup_intent(7));
+    for delete_history in [true, false] {
+        crate::state::apply(
+            &mut state,
+            &Event::ResourceDeleted {
+                resource_key: 9,
+                kind: DeletedResourceKind::Process,
+                delete_history,
+            },
+        );
+    }
+    assert!(state.has_history_cleanup_intent(9));
+}
+
+/// #2280: the additive field is replay-compatible — an older record without
+/// it decodes with no intent, and a record without the intent serializes
+/// exactly as before.
+#[cfg(feature = "serde")]
+#[test]
+fn resource_deleted_without_intent_keeps_the_legacy_wire_shape() {
+    let legacy = r#"{"ResourceDeleted":{"resource_key":5,"kind":"Process"}}"#;
+    let decoded: Event = serde_json::from_str(legacy).unwrap();
+    assert_eq!(
+        decoded,
+        Event::ResourceDeleted {
+            resource_key: 5,
+            kind: DeletedResourceKind::Process,
+            delete_history: false,
+        }
+    );
+    assert_eq!(serde_json::to_string(&decoded).unwrap(), legacy);
+    let cmd: Command =
+        serde_json::from_str(r#"{"DeleteResource":{"resource_key":5,"distributed":null}}"#)
+            .unwrap();
+    assert!(matches!(
+        cmd,
+        Command::DeleteResource {
+            delete_history: false,
+            ..
+        }
+    ));
 }
