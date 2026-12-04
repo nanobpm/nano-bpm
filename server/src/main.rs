@@ -2871,6 +2871,22 @@ mod cluster_variable_tests {
         );
     }
 
+    /// #2279 review: deleting from node 0 (outside partition 1's replica set
+    /// [1, 2, 3]) while follower 1 (the static owner) is reachable and node 2
+    /// leads — the fence must move past follower 1's 503 to node 2, and stop
+    /// on a definitive 409.
+    #[test]
+    fn deletion_copy_moves_past_a_follower_owner_to_the_leader() {
+        use super::InstallRoute::Peer;
+        let candidates = super::install_route_candidates(0, None, &[1, 2, 3]);
+        assert_eq!(candidates.first(), Some(&Peer(1)));
+        assert!(candidates.contains(&Peer(2)));
+        assert!(super::deletion_copy_tries_next_candidate(503));
+        assert!(super::deletion_copy_tries_next_candidate(500));
+        assert!(!super::deletion_copy_tries_next_candidate(409));
+        assert!(!super::deletion_copy_tries_next_candidate(404));
+    }
+
     /// #2241 legacy-state regression: a pre-#2229 partition-0 replica
     /// directory on a non-owner is moved aside (kept, never deleted) so the
     /// member boots empty and installs the owner's state; the owner, a marked
@@ -8235,6 +8251,15 @@ enum InstallRoute {
     Local,
     /// Forward to this peer, which proposes if it leads the partition.
     Peer(u32),
+}
+
+/// Whether a per-partition resource-deletion copy that failed with `status`
+/// on one replica candidate should be retried on the next (#2279 review): a
+/// non-leader (503) or any server-side failure moves on, but a definitive
+/// client rejection (e.g. the 409 fence on live instances) is the leader's
+/// answer and must not be masked by a later candidate's 503.
+fn deletion_copy_tries_next_candidate(status: u16) -> bool {
+    !(400..500).contains(&status)
 }
 
 /// The ordered targets to try for an install into a partition whose replica
@@ -22054,24 +22079,113 @@ impl ServerImpl {
         copy: ResourceDeletionCopy,
         operation_reference: Option<i64>,
     ) -> Result<(), (u16, String)> {
-        let key = nanobpmn_engine_core::compose_key(p, 0);
-        let Some(node) = self.route_by_leader(key) else {
-            return match copy {
-                ResourceDeletionCopy::Delete(kind) => {
-                    self.apply_resource_deletion_local(p, resource_key, kind, operation_reference)
-                        .await
-                }
-                ResourceDeletionCopy::Fence | ResourceDeletionCopy::ReleaseFence => {
-                    self.apply_resource_deletion_fence_local(
+        if !self.raft_replicated() {
+            let key = nanobpmn_engine_core::compose_key(p, 0);
+            return match self.route_by_leader(key) {
+                None => {
+                    self.apply_resource_deletion_copy_local(
                         p,
                         resource_key,
-                        copy.releases_fence(),
+                        copy,
+                        operation_reference,
+                    )
+                    .await
+                }
+                Some(node) => {
+                    self.apply_resource_deletion_copy_peer(
+                        node,
+                        p,
+                        resource_key,
+                        copy,
                         operation_reference,
                     )
                     .await
                 }
             };
-        };
+        }
+        // Under Raft, try every replica candidate as the deployment install
+        // does (#2279 review): the static owner may be a reachable follower
+        // that answers 503, while a peer outside this node's view leads `p`.
+        let mut last = (503, format!("no replica of partition {p} to reach"));
+        for target in self.partition_route_candidates(p) {
+            let outcome = match target {
+                InstallRoute::Local => {
+                    self.apply_resource_deletion_copy_local(
+                        p,
+                        resource_key,
+                        copy,
+                        operation_reference,
+                    )
+                    .await
+                }
+                InstallRoute::Peer(node) => {
+                    self.apply_resource_deletion_copy_peer(
+                        node,
+                        p,
+                        resource_key,
+                        copy,
+                        operation_reference,
+                    )
+                    .await
+                }
+            };
+            match outcome {
+                Ok(()) => return Ok(()),
+                // A definitive rejection (e.g. a 409 fence on live instances)
+                // came from the leader; do not mask it with a later 503.
+                Err(e) if !deletion_copy_tries_next_candidate(e.0) => return Err(e),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    /// The ordered leader candidates for partition `p` (#2284, #2279):
+    /// [`install_route_candidates`] over this node's view of `p`.
+    fn partition_route_candidates(&self, p: u64) -> Vec<InstallRoute> {
+        let topology = self.engine.topology();
+        let hosted_leader = self.raft.get(p).map(|part| {
+            part.raft
+                .metrics()
+                .borrow()
+                .current_leader
+                .and_then(|l| u32::try_from(l).ok())
+        });
+        install_route_candidates(topology.node_id, hosted_leader, &topology.replicas_of(p))
+    }
+
+    async fn apply_resource_deletion_copy_local(
+        &self,
+        p: u64,
+        resource_key: Key,
+        copy: ResourceDeletionCopy,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
+        match copy {
+            ResourceDeletionCopy::Delete(kind) => {
+                self.apply_resource_deletion_local(p, resource_key, kind, operation_reference)
+                    .await
+            }
+            ResourceDeletionCopy::Fence | ResourceDeletionCopy::ReleaseFence => {
+                self.apply_resource_deletion_fence_local(
+                    p,
+                    resource_key,
+                    copy.releases_fence(),
+                    operation_reference,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn apply_resource_deletion_copy_peer(
+        &self,
+        node: u32,
+        p: u64,
+        resource_key: Key,
+        copy: ResourceDeletionCopy,
+        operation_reference: Option<i64>,
+    ) -> Result<(), (u16, String)> {
         let link = self.peer_link(node).await?;
         let sent = match copy {
             ResourceDeletionCopy::Delete(kind) => {
@@ -27066,16 +27180,7 @@ impl ServerImpl {
         p: u64,
         events: Vec<Event>,
     ) -> Result<(), (u16, String)> {
-        let topology = self.engine.topology();
-        let me = topology.node_id;
-        let hosted_leader = self.raft.get(p).map(|part| {
-            part.raft
-                .metrics()
-                .borrow()
-                .current_leader
-                .and_then(|l| u32::try_from(l).ok())
-        });
-        let candidates = install_route_candidates(me, hosted_leader, &topology.replicas_of(p));
+        let candidates = self.partition_route_candidates(p);
         let mut last = (503, format!("no replica of partition {p} to install into"));
         for target in candidates {
             let outcome = match target {
