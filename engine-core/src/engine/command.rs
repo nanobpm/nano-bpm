@@ -3036,6 +3036,17 @@ impl Engine {
                         });
                     }
                 }
+                // Every fenced candidate passed the pre-check, so none of its
+                // conditions held. Drop them rather than evaluate them a
+                // second time, so the start loop can never mint on a fenced
+                // definition whatever the condition reads (#2279 review).
+                candidates.retain(|(definition_key, _)| {
+                    !resource_deletion::creation_fenced(
+                        self.state
+                            .deletion_fenced_resources
+                            .contains(definition_key),
+                    )
+                });
                 candidates.sort_by(|a, b| a.1.id.cmp(&b.1.id));
                 for (definition_key, definition) in candidates {
                     let mut starts: Vec<(&ElementId, &String)> = definition

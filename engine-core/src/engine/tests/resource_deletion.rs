@@ -1176,3 +1176,51 @@ fn unscoped_conditional_evaluation_on_a_fenced_definition_is_retryable_not_lost(
         .iter()
         .any(|e| matches!(e, Event::ProcessInstanceCreated { .. })));
 }
+
+/// #2279 review: the unscoped pre-check and the start loop must not evaluate
+/// a fenced definition's condition twice. A nondeterministic condition
+/// (`random number()`) could be false in the pre-check and true in the loop,
+/// minting an instance on a fenced definition. Every evaluation must either
+/// be refused or start nothing on the fenced definition.
+#[test]
+fn unscoped_evaluation_never_starts_a_fenced_definition_on_reevaluation() {
+    let mut engine = Engine::new();
+    let def = ProcessBuilder::new("coin")
+        .conditional_start_event("cs", "=random number() < 0.5")
+        .end_event("end")
+        .connect("cs", "end")
+        .build()
+        .unwrap();
+    let v1 = deploy(&mut engine, def);
+    fence(&mut engine, v1, false).unwrap();
+    let mut refused = 0;
+    for i in 0..64 {
+        // Advance the key allocator so each evaluation gets a fresh
+        // random-number stream seed.
+        deploy(&mut engine, orders(&format!("pad{i}")));
+        match engine.apply_command(Command::EvaluateConditionalStartEvents {
+            variables: vars(&[]),
+            process_definition_key: None,
+        }) {
+            Ok(events) => assert!(
+                !events.iter().any(|e| matches!(
+                    e,
+                    Event::ProcessInstanceCreated { process_definition_key, .. }
+                        if *process_definition_key == v1
+                )),
+                "an instance was minted on a fenced definition"
+            ),
+            Err(err) => {
+                assert_eq!(
+                    err,
+                    EngineError::ResourceDeletionInProgress { resource_key: v1 }
+                );
+                refused += 1;
+            }
+        }
+    }
+    assert!(
+        refused > 0 && refused < 64,
+        "condition must vary: {refused}"
+    );
+}
