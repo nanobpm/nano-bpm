@@ -136,13 +136,19 @@ const POINTER = /\baws s3 (?:cp|sync|mv)\b|nanobpmn-binary\.json/;
 
 /** A YAML key spelled plain, double- or single-quoted, with optional space before `:` (#2462). */
 const YAML_KEY = (src) => `(?:${src}|"${src}"|'${src}')[ \\t]*:`;
+/**
+ * A double-quoted mapping key containing an escape (`"\\u0069f": always()` decodes to `if:`).
+ * The guard matches raw key text, so such keys are rejected rather than decoded (#2462).
+ */
+export const ESCAPED_KEY = /^[ \t]*(?:-[ \t]+)?"[^"\n]*\\[^\n]*?"[ \t]*:/m;
 /** Matches a step-level key, whether it opens the step (`- key:`) or follows it. */
 const STEP_KEY = (key) => new RegExp(`^(?: {6}- | {8})${YAML_KEY(`(?:${key.source})`)}`, 'm');
 /** Source of a job-level (4-space) key matcher, any YAML spelling. */
 const JOB_KEY = (key) => `^ {4}${YAML_KEY(key)}`;
 /** A step-level key's value ('' when absent), folding block-scalar continuation lines (indent > 8). */
 function stepKeyValue(step, key) {
-  const m = new RegExp(`^(?: {6}- | {8})${YAML_KEY(key)}([^\\n]*(?:\\n {9,}[^\\n]*)*)`, 'm').exec(step);
+  // Blank lines inside a block scalar are part of it, so they must not end the value (#2462).
+  const m = new RegExp(`^(?: {6}- | {8})${YAML_KEY(key)}([^\\n]*(?:\\n(?:[ \\t]*(?=\\n|$)| {9,}[^\\n]*))*)`, 'm').exec(step);
   return m ? m[1].replace(/\s+/g, ' ') : '';
 }
 
@@ -269,6 +275,7 @@ export function jobNeeds(job) {
  */
 export function jobGateViolations(jobs, name) {
   const why = [];
+  for (const j of jobs) if (ESCAPED_KEY.test(j.text)) why.push(`job ${j.name} uses an escaped YAML key this guard cannot decode`);
   const byName = new Map(jobs.map((j) => [j.name, j.text]));
   const seen = new Set();
   const walk = (n) => {
@@ -295,6 +302,7 @@ export function jobGateViolations(jobs, name) {
 /** Why a workflow breaks rules 1-4 (empty when it is clean). */
 export function binaryViolations(text) {
   const why = [];
+  if (ESCAPED_KEY.test(text)) why.push('uses an escaped YAML key this guard cannot decode (spell keys plainly)');
   const { preamble, jobs } = splitJobs(text);
   for (const { name, text: job } of jobs.length ? jobs : [{ name: '(top level)', text }]) {
     const perms = effectivePermissions(preamble, job);
@@ -668,6 +676,18 @@ test('keepsSuccessGate: YAML encodings it cannot decode fail closed (#2462)', ()
   for (const cond of ['"always\\u0028\\u0029"', '*publish_gate'])
     assert.match(jobGateViolations(jobs(cond), 'publish').join('\n'), /may only use `success\(\)`/, cond);
   assert.deepEqual(jobGateViolations(jobs('"success()"'), 'publish'), []);
+});
+
+test('escaped YAML keys and blank lines in step conditions fail closed (#2462)', () => {
+  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  for (const key of ['"\\u0069f"', '"continue-on-error\\x20"', '"\\x6eeeds"']) {
+    assert.match(binaryViolations(GOOD.replace(pub, `${pub}\n        ${key}: always()`)).join('\n'), /escaped YAML key/, key);
+    const jobs = [{ name: 'publish', text: `    ${key}: always()\n    steps: []\n` }];
+    assert.match(jobGateViolations(jobs, 'publish').join('\n'), /escaped YAML key/, key);
+  }
+  const blank = `${pub}\n        if: >-\n          github.ref_type == 'tag'\n\n          || always()`;
+  assert.match(binaryViolations(GOOD.replace(pub, blank)).join('\n'), /may only use `success\(\)`/);
+  assert.deepEqual(binaryViolations(GOOD), []);
 });
 
 test('binaryViolations: build legs must not inherit workflow-level contents: write', () => {
