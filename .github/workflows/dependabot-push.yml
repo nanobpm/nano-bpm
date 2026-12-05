@@ -6,6 +6,11 @@
 # only records that Dependabot pushed; dependabot-auto-queue.yml's `rerun-ci`
 # job follows it via `workflow_run` (which runs with secrets, in the base
 # context) and does the privileged reopen. No checkout, no PR code, no token.
+#
+# The PR number and pushed head SHA travel as an artifact: for a
+# `pull_request_target` run, `workflow_run.head_sha`/`head_branch` name the
+# BASE commit (main), not the Dependabot head, so the follower cannot derive
+# the PR from them.
 
 name: Dependabot push
 
@@ -24,4 +29,17 @@ jobs:
       github.actor == 'dependabot[bot]'
     runs-on: ubuntu-24.04
     steps:
-      - run: echo "Dependabot pushed ${{ github.event.pull_request.head.sha }}"
+      - name: Record PR number and pushed head SHA
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p signal
+          printf '%s\n' "$PR_NUMBER" > signal/pr-number
+          printf '%s\n' "$HEAD_SHA" > signal/head-sha
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: dependabot-push-signal
+          path: signal/
+          retention-days: 1

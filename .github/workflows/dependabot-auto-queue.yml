@@ -117,10 +117,21 @@ jobs:
       github.event_name == 'workflow_run' &&
       github.event.workflow_run.name == 'Dependabot push' &&
       github.event.workflow_run.event == 'pull_request_target' &&
-      github.event.workflow_run.conclusion == 'success' &&
-      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
     steps:
+      # workflow_run.head_sha/head_branch name main for a pull_request_target
+      # run, so the PR number and pushed SHA come from the signal artifact.
+      - name: Fetch push signal
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: dependabot-push-signal
+          path: signal
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
       - name: Mint App token
         id: app-token
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
@@ -131,13 +142,18 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
-          # Only open Dependabot PRs whose head is still the pushed SHA.
-          prs=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" \
-            --jq '.[] | select(.state == "open" and .user.login == "dependabot[bot]" and .head.sha == env.HEAD_SHA) | .number')
-          for pr in $prs; do
-            gh pr close "$pr" -R "$REPO"
-            gh pr reopen "$pr" -R "$REPO"
-          done
+          pr=$(tr -d '[:space:]' < signal/pr-number)
+          sha=$(tr -d '[:space:]' < signal/head-sha)
+          [[ "$pr" =~ ^[1-9][0-9]{0,9}$ ]] || { echo "bad PR number"; exit 1; }
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "bad head SHA"; exit 1; }
+          # Only an open Dependabot PR whose head is still the pushed SHA.
+          ok=$(PUSHED_SHA="$sha" gh api "repos/$REPO/pulls/$pr" \
+            --jq '.state == "open" and .user.login == "dependabot[bot]" and .head.sha == env.PUSHED_SHA')
+          if [ "$ok" != "true" ]; then
+            echo "PR #$pr is closed, not Dependabot's, or moved past $sha; skipping"
+            exit 0
+          fi
+          gh pr close "$pr" -R "$REPO"
+          gh pr reopen "$pr" -R "$REPO"

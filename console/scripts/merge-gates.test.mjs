@@ -168,7 +168,15 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
   for (const job of Object.values(push.jobs)) {
     assert.match(job.if, /pull_request\.user\.login == 'dependabot\[bot\]'/);
     assert.match(job.if, /github\.actor == 'dependabot\[bot\]'/);
-    for (const step of job.steps) assert.equal(step.uses, undefined);
+    // Only the signal artifact upload; no checkout, no token-bearing action.
+    for (const step of job.steps)
+      if (step.uses !== undefined)
+        assert.match(step.uses, /^actions\/upload-artifact@[0-9a-f]{40}\b/);
+    const upload = job.steps.find((s) => s.uses);
+    assert.equal(upload?.with?.name, "dependabot-push-signal");
+    const rec = job.steps.map((s) => JSON.stringify(s.env ?? {})).join();
+    assert.match(rec, /github\.event\.pull_request\.number/);
+    assert.match(rec, /github\.event\.pull_request\.head\.sha/);
   }
   // Serialize per PR branch, not per triggering SHA (duplicate queue race).
   assert.match(queue_group(wf), /workflow_run\.head_branch/);
@@ -181,9 +189,18 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
   );
   assert.match(rerun.if, /workflow_run\.name == 'Dependabot push'/);
   assert.match(rerun.if, /workflow_run\.event == 'pull_request_target'/);
+  // For a pull_request_target run, workflow_run.head_sha/head_branch name
+  // main, not the Dependabot head: the PR must come from the signal artifact.
+  assert.ok(!JSON.stringify(rerun).includes("workflow_run.head_sha"));
+  assert.ok(!JSON.stringify(rerun).includes("workflow_run.head_branch"));
+  const dl = rerun.steps.find((s) =>
+    String(s.uses ?? "").startsWith("actions/download-artifact@"),
+  );
+  assert.equal(dl?.with?.name, "dependabot-push-signal");
+  assert.match(String(dl?.with?.["run-id"]), /workflow_run\.id/);
   assert.match(
-    rerun.if,
-    /startsWith\(github\.event\.workflow_run\.head_branch, 'dependabot\/'\)/,
+    rerun.steps.map((s) => s.run ?? "").join("\n"),
+    /\.head\.sha == env\.PUSHED_SHA/,
   );
   assert.match(
     rerun.steps.map((s) => s.run ?? "").join("\n"),
