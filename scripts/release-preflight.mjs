@@ -137,7 +137,7 @@ function wholeContextUse(line, implicitBody = false) {
 
 /** A mapping value that opens a block scalar (`key: |`, `key: >-`, `- run: |2`). */
 // The key may be plain (`run:`) or quoted (`"run":`, `'run':`) — same YAML key.
-const BLOCK_SCALAR_RE = /^\s*(?:-\s+)?(?:"[^"]*"|'[^']*'|[^\s#'"][^:]*):\s*[|>][-+0-9]*\s*$/;
+const BLOCK_SCALAR_RE = /^\s*(?:-\s+)?(?:"[^"]*"|'[^']*'|[^\s#'"][^:]*):\s*(?:[&!]\S*\s+)*[|>][-+0-9]*\s*$/;
 
 const indentOf = (line) => line.match(/^ */)[0].length;
 
@@ -322,7 +322,8 @@ export function workflowCredentials(yml) {
     // line indented deeper than its key: YAML folds those into one implicit
     // expression the per-line scan cannot read — fail closed.
     const plainIf = !inBlock[i] && line.match(/^(\s*(?:-\s+)?)(["']?)if\2\s*:\s*([^\s|>"'].*)?$/i);
-    if (plainIf && plainIf[3]) {
+    // An empty-valued `if:` whose scalar starts on the next line counts too.
+    if (plainIf) {
       let k = i + 1;
       while (k < lines.length && (lines[k].trim() === "" || /^\s*#/.test(lines[k]))) k++;
       if (k < lines.length && indentOf(lines[k]) > plainIf[1].length) {

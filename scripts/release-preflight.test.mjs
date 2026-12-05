@@ -421,3 +421,19 @@ test("multi-line plain if: condition is unresolvable (fails closed)", () => {
   const ok = workflowCredentials("jobs:\n  a:\n    if: github.ref == 'x'\n    runs-on: x\n");
   assert.deepEqual(ok.unresolvable, []);
 });
+
+test("anchored/tagged block scalar body is scanned, not comment-stripped", () => {
+  const yml = "jobs:\n  a:\n    steps:\n      - run: &rs |\n          echo \"p # ${{ secrets.REQUIRED }}\"\n      - run: !!str >-\n          echo \"p # ${{ vars.V2 }}\"\n";
+  const r = workflowCredentials(yml);
+  const names = r.refs.map((x) => x.name);
+  assert.ok(names.includes("REQUIRED") && names.includes("V2"), JSON.stringify(r));
+  const code = codeLines(yml).join("\n");
+  assert.ok(code.includes("secrets.REQUIRED") && code.includes("vars.V2"), code);
+});
+
+test("empty-valued if: continued on the next line is unresolvable", () => {
+  const job = workflowCredentials("jobs:\n  a:\n    if:\n      contains(toJSON(vars), 'X')\n    runs-on: x\n");
+  assert.ok(job.unresolvable.some((u) => u.reason === "multi-line plain if: scalar"), JSON.stringify(job));
+  const step = workflowCredentials("jobs:\n  a:\n    steps:\n      - if:\n          contains(toJSON(secrets), 'X')\n        run: echo\n");
+  assert.ok(step.unresolvable.some((u) => u.reason === "multi-line plain if: scalar"), JSON.stringify(step));
+});
