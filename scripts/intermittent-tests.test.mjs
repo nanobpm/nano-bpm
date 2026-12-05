@@ -400,6 +400,27 @@ test("node spec reporter: nested failures keep their `suite > leaf` identity (sa
   );
 });
 
+test("node spec reporter: each concatenated report resolves its own suite ancestry", () => {
+  const report = (suite, file) => [
+    `\u25b6 ${suite}`,
+    "  \u2716 leaf (1.5ms)",
+    `\u2716 ${suite} (2.0ms)`,
+    "\u2716 failing tests:",
+    "",
+    `test at ${file}:2:3`,
+    "\u2716 leaf (1.5ms)",
+    "  AssertionError [ERR_ASSERTION]: boom",
+  ];
+  const one = report("A", "scripts/a.test.mjs").map((l) => P + l).join("\n");
+  const two = report("B", "scripts/b.test.mjs").map((l) => P + l).join("\n");
+  assert.deepEqual(parseLog(two).map((t) => t.name), ["B > leaf"]);
+  // The second report's identity is the same whether or not another job failed first.
+  assert.deepEqual(
+    parseLog(one + "\n" + two).map((t) => t.name),
+    ["A > leaf", "B > leaf"],
+  );
+});
+
 test("classify: Rust stem and module ties do not cross crates", () => {
   const t = parseNextestLog("FAIL [ 1.0s] nanobpmn-engine-core::memory engine::group_owned_reads_each_owner_a_constant_number_of_times")[0];
   assert.equal(classify(t, ["server/crates/nano-server-storage/src/memory.rs"]).intermittent, true);

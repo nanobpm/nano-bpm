@@ -240,24 +240,42 @@ export function parseNodeSpecLog(log, { repoRoot } = {}) {
   // The closing section names only the leaf, so recover each failure's suite
   // ancestry from the indented tree above it (`▶ suite` / `  ✖ leaf (1.2ms)`),
   // keyed by the exact `leaf (duration)` text, to match the TAP/JUnit identity.
-  const ancestry = new Map();
+  // `runLogs` concatenates every failed job, so a log may hold several
+  // reports: each `failing tests:` section resolves against the tree printed
+  // since the previous section only (ancestry and stack reset per report).
+  let ancestry = new Map();
   const stack = [];
-  const end = lines.findIndex((l) => /^\s*\u2716 failing tests:\s*$/.test(l));
-  for (const l of end < 0 ? lines : lines.slice(0, end)) {
+  const header = /^\s*\u2716 failing tests:\s*$/;
+  const testAt = /^\s*test at (.+?):\d+:\d+\s*$/;
+  let inSummary = false;
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (header.test(l)) {
+      inSummary = true;
+      continue;
+    }
+    const at = l.match(testAt);
+    if (at) {
+      const n = (lines[i + 1] ?? "").match(/^\s*\u2716 ((.*?)(?: \([\d.]+m?s\))?)\s*$/);
+      if (!n) continue;
+      i++;
+      if (!inSummary) continue;
+      const name = [...(ancestry.get(n[1]) ?? []), n[2]].join(" > ");
+      if (!out.has(name)) out.set(name, { name, framework: "node", file: relativeTestFile(at[1], repoRoot) });
+      continue;
+    }
     const m = l.match(/^(\s*)([\u25b6\u2716]) (.*?)\s*$/);
     if (!m) continue;
+    if (inSummary) {
+      // A tree line after a summary starts the next concatenated report.
+      inSummary = false;
+      ancestry = new Map();
+      stack.length = 0;
+    }
     const depth = Math.floor(m[1].length / 2);
     stack.length = depth;
     if (m[2] === "\u25b6") stack[depth] = m[3].replace(/ \([\d.]+m?s\)$/, "");
     else if (!ancestry.has(m[3])) ancestry.set(m[3], stack.slice(0, depth));
-  }
-  for (let i = 0; i < lines.length; i++) {
-    const at = lines[i].match(/^\s*test at (.+?):\d+:\d+\s*$/);
-    if (!at) continue;
-    const n = (lines[i + 1] ?? "").match(/^\s*\u2716 ((.*?)(?: \([\d.]+m?s\))?)\s*$/);
-    if (!n) continue;
-    const name = [...(ancestry.get(n[1]) ?? []), n[2]].join(" > ");
-    if (!out.has(name)) out.set(name, { name, framework: "node", file: relativeTestFile(at[1], repoRoot) });
   }
   return [...out.values()];
 }
