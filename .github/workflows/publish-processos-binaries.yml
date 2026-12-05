@@ -243,9 +243,15 @@ jobs:
         run: |
           set -euo pipefail
           ls -l dist
+          # The release body is DERIVED (#2520): docs/releases/<tag>.md (the
+          # hand-written notes) plus the ledger's UPGRADE BOUNDARY lines, with
+          # the verification note appended. Nothing is pasted by hand.
+          verify_note="ProcessOS binaries for $GITHUB_REF_NAME. Verify with SHA256SUMS or \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --source-ref refs/tags/$GITHUB_REF_NAME --signer-workflow $GITHUB_REPOSITORY/.github/workflows/publish-processos-binaries.yml\`."
+          notes="$(node scripts/release-notes.mjs body "$GITHUB_REF_NAME")"
+          notes="$(printf '%s\n\n---\n\n%s\n' "$notes" "$verify_note")"
           scripts/publish-release-assets.sh "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" dist \
             "$GITHUB_REF_NAME" \
-            "ProcessOS binaries for $GITHUB_REF_NAME. Verify with SHA256SUMS or \`gh attestation verify <file> --repo $GITHUB_REPOSITORY --source-ref refs/tags/$GITHUB_REF_NAME --signer-workflow $GITHUB_REPOSITORY/.github/workflows/publish-processos-binaries.yml\`."
+            "$notes"
 
       # Verify the release as users download it: published (never a draft),
       # exact SHA256SUMS set, checksums and pinned provenance (#2288). Nothing
