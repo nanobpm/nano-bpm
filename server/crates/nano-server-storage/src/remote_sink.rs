@@ -432,7 +432,7 @@ async fn deliver_batch(
 /// The exporter HTTP client: redirects disabled so the batch and the
 /// [`EXPORTER_SECRET_HEADER`] can never be forwarded to another origin.
 fn build_exporter_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder()
+    nano_tls::reqwest_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .build()
 }

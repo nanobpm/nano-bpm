@@ -1066,7 +1066,7 @@ fn eval_variables(
 /// `CorrelateMessage`). A non-2xx or transport error is a transient
 /// [`TriggerError::Apply`], so the row is retried.
 async fn perform_over_gateway(base_url: &str, call: &EngineCall) -> Result<(), TriggerError> {
-    let client = reqwest::Client::new();
+    let client = nano_tls::reqwest_client();
     let (url, payload) = match call {
         EngineCall::Start { process, variables } => (
             format!("{base_url}/v2/process-instances"),
