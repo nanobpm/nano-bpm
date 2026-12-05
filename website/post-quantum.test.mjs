@@ -1,0 +1,42 @@
+// Guards the homepage's "Post-quantum encrypted" callout against claiming
+// more than the Nano server ships. The README section it links to is the
+// single source of truth: the anchor must resolve, and every setting the
+// callout names must be documented there. Until the post-quantum TLS change
+// (#2451) is on main, this test fails, so the claim cannot go live early.
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { fileURLToPath } from "node:url";
+
+import { buildSite } from "./test-build.mjs";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const readme = readFileSync(join(here, "..", "README.md"), "utf8");
+
+// GitHub's heading-anchor slug: lowercase, drop punctuation, spaces -> hyphens.
+function slug(heading) {
+  return heading.trim().toLowerCase().replace(/[^\p{L}\p{N} _-]/gu, "").replace(/ /g, "-");
+}
+
+test("the post-quantum callout links to a README section that exists", () => {
+  const html = buildSite()("index.html");
+  const callout = html.match(/<p class="pq-callout"[\s\S]*?<\/p>/);
+  assert.ok(callout, "the homepage renders the post-quantum callout");
+  const link = callout[0].match(/href="https:\/\/github\.com\/nanobpm\/nano-bpm#([^"]+)"/);
+  assert.ok(link, "the callout links to the nano-bpm README");
+  const anchors = [...readme.matchAll(/^#{1,6} (.+)$/gm)].map((m) => slug(m[1]));
+  assert.ok(anchors.includes(link[1]), `README has a heading for #${link[1]}`);
+});
+
+test("every setting the callout names is documented in the README", () => {
+  const html = buildSite()("index.html");
+  const callout = html.match(/<p class="pq-callout"[\s\S]*?<\/p>/)[0];
+  const vars = [...callout.matchAll(/<code>([A-Z0-9_]+)=([a-z]+)<\/code>/g)];
+  assert.ok(vars.length > 0, "the callout names its policy setting");
+  for (const [, name, value] of vars) {
+    assert.ok(readme.includes(name), `README documents ${name}`);
+    assert.ok(new RegExp(`${name}=[^\\n]*\\b${value}\\b`).test(readme), `README documents ${name}=${value}`);
+  }
+  assert.ok(readme.includes("X25519MLKEM768"), "README names the hybrid group the callout claims");
+});
