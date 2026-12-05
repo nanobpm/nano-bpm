@@ -8,10 +8,12 @@
 // `startupFailures` and fails when any are found, so a silently rejected
 // workflow surfaces within a day.
 //
-// Usage: node scripts/workflow-startup-guard.mjs runs.json
-//   runs.json: an array of workflow-run objects (GitHub REST `workflow_runs`).
+// Usage: GH_TOKEN=... REPO=owner/name node scripts/workflow-startup-guard.mjs SINCE_ISO
+//
+// Runs are paged newest-first WITHOUT a `created` search filter: GitHub caps
+// filtered workflow-run searches at 1,000 results, which this repo exceeds in
+// under a day, so a filtered query would silently drop part of the window.
 
-import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 /** Runs GitHub rejected at startup, deduplicated to one line per workflow. */
@@ -27,8 +29,41 @@ export function startupFailures(runs) {
   return [...byPath.values()].sort((a, b) => a.workflow.localeCompare(b.workflow));
 }
 
+/**
+ * Collects runs created at or after `since` by paging newest-first until a
+ * page reaches past `since` or runs out. `fetchPage(n)` returns page n's
+ * `workflow_runs` array (1-based). No result cap: it stops on age, not count.
+ */
+export async function collectRecentRuns(fetchPage, since) {
+  const cutoff = Date.parse(since);
+  if (Number.isNaN(cutoff)) throw new Error(`invalid since: ${since}`);
+  const out = [];
+  for (let page = 1; ; page++) {
+    const runs = await fetchPage(page);
+    if (!Array.isArray(runs) || runs.length === 0) return out;
+    let reachedCutoff = false;
+    for (const r of runs) {
+      const t = Date.parse(r?.created_at);
+      if (Number.isNaN(t) || t >= cutoff) out.push(r);
+      else reachedCutoff = true;
+    }
+    if (reachedCutoff) return out;
+  }
+}
+
+async function fetchRunsPage(repo, token, page) {
+  const res = await fetch(
+    `https://api.github.com/repos/${repo}/actions/runs?per_page=100&page=${page}`,
+    { headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" } },
+  );
+  if (!res.ok) throw new Error(`GET runs page ${page}: HTTP ${res.status}`);
+  return (await res.json()).workflow_runs;
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const runs = JSON.parse(readFileSync(process.argv[2], "utf8"));
+  const { REPO, GH_TOKEN } = process.env;
+  if (!REPO || !GH_TOKEN) throw new Error("REPO and GH_TOKEN must be set");
+  const runs = await collectRecentRuns((p) => fetchRunsPage(REPO, GH_TOKEN, p), process.argv[2]);
   const bad = startupFailures(runs);
   for (const b of bad)
     console.log(`::error::${b.workflow} (${b.event}): ${b.count} startup_failure run(s), e.g. ${b.url}`);

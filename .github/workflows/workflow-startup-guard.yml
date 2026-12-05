@@ -31,6 +31,5 @@ jobs:
         run: |
           set -euo pipefail
           since=$(date -u -d '26 hours ago' +%Y-%m-%dT%H:%M:%SZ)
-          gh api --paginate "repos/$REPO/actions/runs?created=>=$since&per_page=100" \
-            --jq '.workflow_runs[]' | jq -s . > runs.json
-          node scripts/workflow-startup-guard.mjs runs.json
+          # Unfiltered newest-first paging (a `created` filter caps at 1,000).
+          node scripts/workflow-startup-guard.mjs "$since"
