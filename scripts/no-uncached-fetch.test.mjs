@@ -135,18 +135,26 @@ export function uncachedMavenJobs(text) {
     body.flatMap((l, i) => (re.test(l) && i >= from && i < to ? [stepAt(body, i)] : []));
   // restore-keys must carry at least one non-empty prefix: an empty inline value
   // or an empty block scalar is no fallback at all.
+  // A key is non-empty once a trailing ` #` comment, a `- ` list marker and
+  // surrounding quotes are removed.
+  const keyText = (t) =>
+    t
+      .replace(/(^|\s)#.*$/, '')
+      .trim()
+      .replace(/^-\s*/, '')
+      .replace(/^["']|["']$/g, '')
+      .trim();
   const hasFallback = (step) =>
     step.some((l, i) => {
       const m = l.match(/^(\s*)restore-keys:\s*(.*?)\s*$/);
       if (!m) return false;
-      const v = m[2].replace(/^["']|["']$/g, '').trim();
+      const v = keyText(m[2]);
       if (v && !/^[|>][-+]?\d*$/.test(v)) return true;
-      if (!/^[|>]/.test(v) && v !== '') return false;
       for (let j = i + 1; j < step.length; j++) {
         const n = step[j].match(/^(\s*)(\S.*)?$/);
-        if (!n[2]) continue;
+        if (!n[2] || /^#/.test(n[2])) continue;
         if (n[1].length <= m[1].length) return false;
-        return true;
+        if (keyText(n[2])) return true;
       }
       return false;
     });
@@ -239,9 +247,10 @@ test('uncachedMavenJobs requires a fallback-restored, failure-saved ~/.m2 per Ma
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('a', good)}${job('b', setupJava)}`), ['b']);
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('c', restore(false) + '@@' + save('always()'))}`), ['c'], 'no restore-keys');
   const emptyKeys = (v) => `      - uses: actions/cache/restore@v4\n        with:\n          path: ~/.m2/repository\n          key: m2-x\n          restore-keys: ${v}\n`;
-  for (const v of ['', '""', "''", '|', '>-'])
+  for (const v of ['', '""', "''", '|', '>-', '# todo', '"" # todo', '\n            - ""', '\n            - # none', '|\n            # none'])
     assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('s', emptyKeys(v) + '@@' + save('success()', 'm2-x') + save('failure()'))}`), ['s'], `empty restore-keys ${JSON.stringify(v)}`);
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('t', emptyKeys('|\n            m2-') + '@@' + save('success()', 'm2-x') + save('failure()'))}`), [], 'block-scalar restore-keys');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('u', emptyKeys('\n            - m2- # prefix') + '@@' + save('success()', 'm2-x') + save('failure()'))}`), [], 'list restore-keys with comment');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('d', restore(true) + '@@' + save('success()', 'm2-x'))}`), ['d'], 'no save on failure');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('g', restore(true) + '@@' + save('always()', 'm2-x'))}`), ['g'], 'failed run may occupy the exact key');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('h', restore(true) + '@@' + save('failure()', 'm2-x'))}`), ['h'], 'failure save under the exact key');
