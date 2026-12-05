@@ -5062,11 +5062,15 @@ impl Engine {
                     crate::partition_of(delivery_key) == self.partition_id,
                 ) {
                     // The watermark the target may reject late copies below
-                    // (#2501), as of this acknowledgement.
+                    // (#2501), as of this acknowledgement. The keys are
+                    // ordered and the kernel excludes only the acknowledged
+                    // key, so the two smallest suffice: this bounds the work
+                    // per receipt instead of scanning the whole pending set.
                     let pending: Vec<Key> = self
                         .state
                         .pending_start_dispatches
                         .keys()
+                        .take(2)
                         .copied()
                         .collect();
                     let low_watermark = start_dispatch_dedup::low_watermark(

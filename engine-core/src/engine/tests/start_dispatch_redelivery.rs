@@ -847,3 +847,55 @@ fn protocol_model_refines_the_engine() {
     walk(Model::new(), &mut Vec::new(), 7, &mut runs);
     assert!(runs > 10_000, "explored {runs} sequences");
 }
+
+/// #2501 (review r4809046499): after the settled entry is evicted, the
+/// persisted per-sender watermark is the only guard against a second start.
+/// It must survive a target restart: partition-journal replay and a JSON
+/// snapshot round-trip both restore it, so a late copy is answered with a
+/// receipt but mints no second instance.
+#[test]
+fn late_copy_after_settlement_and_eviction_is_rejected_across_target_restart() {
+    let (mut sender, mut target, _, mut tlog, dispatch) = dispatched_with_target_log();
+    let delivered = target.apply_command(routed(&dispatch)).unwrap();
+    let receipt = delivered
+        .iter()
+        .find(|e| matches!(e, Event::StartInstanceDispatchDelivered { .. }))
+        .unwrap()
+        .clone();
+    tlog.extend(delivered);
+    let ack = sender.apply_command(routed(&receipt)).unwrap();
+    tlog.extend(target.apply_command(settle(&ack[0])).unwrap());
+    assert_eq!(instances(&target), 1);
+    let key = delivery_key_of(&dispatch);
+
+    let check = |mut restored: Engine, how: &str| {
+        restored.set_num_partitions(2);
+        restored.state.routed_deliveries.set_cap(0);
+        assert!(
+            !restored.state.routed_deliveries.contains(key),
+            "{how}: entry not evicted"
+        );
+        let late = restored.apply_command(routed(&dispatch)).unwrap();
+        assert!(
+            late.iter().any(|e| matches!(
+                e,
+                Event::StartInstanceDispatchDelivered { delivery_key: k, .. } if *k == key
+            )),
+            "{how}: late copy not answered with a receipt: {late:?}"
+        );
+        assert_eq!(
+            instances(&restored),
+            1,
+            "{how}: late duplicate minted: {late:?}"
+        );
+    };
+    check(Engine::replay_partition(1, tlog), "replay");
+    #[cfg(feature = "serde")]
+    {
+        let json = serde_json::to_string(&target.snapshot()).unwrap();
+        check(
+            Engine::from_snapshot(serde_json::from_str(&json).unwrap()),
+            "snapshot",
+        );
+    }
+}
