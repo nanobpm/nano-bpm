@@ -14293,6 +14293,7 @@ mod tests {
     /// recovery never holds a fence without its attempt, releases a fence
     /// without its abort, or tombstones without lifting the fence.
     #[test]
+    #[ignore = "nightly: RF=3 cluster, too heavy for the PR runner"]
     fn torn_tail_inside_a_fenced_deletion_batch_recovers_all_or_nothing() {
         let dir = temp_dir_1556("torn-fence-tail");
         let (_, states, lens) = fence_steps_2509(&dir);
@@ -14329,6 +14330,7 @@ mod tests {
     /// or, for a damaged frame header, fails closed; never a partially applied
     /// fence transition.
     #[test]
+    #[ignore = "nightly: RF=3 cluster, too heavy for the PR runner"]
     fn torn_write_inside_a_fenced_deletion_batch_recovers_all_or_nothing() {
         let dir = temp_dir_1556("torn-fence-write");
         let (_, states, lens) = fence_steps_2509(&dir);

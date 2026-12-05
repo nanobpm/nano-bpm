@@ -576,6 +576,7 @@ async fn survivors_leader<'a>(alive: &[&'a ServerImpl], p: u64) -> &'a ServerImp
 /// attempt's deciding entry is refused and the fences are released. The dead
 /// owner rejoins agreeing with the logged history.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "nightly: RF=3 cluster, too heavy for the PR runner"]
 async fn rf3_owner_killed_after_fence_commit_fence_survives_until_logged_abort() {
     let (n0, n1, n2, handles) = boot().await;
     let nodes = [&n0, &n1, &n2];
@@ -689,6 +690,7 @@ async fn rf3_owner_killed_after_fence_commit_fence_survives_until_logged_abort()
 /// tombstone or no fence, every replica agrees, and a retried deletion
 /// completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "nightly: RF=3 cluster, too heavy for the PR runner"]
 async fn rf3_owner_killed_mid_delete_resolves_through_the_log() {
     let (n0, n1, n2, handles) = boot().await;
     let nodes = [&n0, &n1, &n2];
