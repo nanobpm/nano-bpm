@@ -1,7 +1,7 @@
 // Tests for the intermittent-test watcher (#2528): log/JUnit parsing, the
 // classification, and the idempotent issue upsert.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
@@ -184,4 +184,39 @@ test("the watcher workflow is reusable by reference and runs on this repo's fail
   assert.match(wf, /issues: write/);
   assert.match(wf, /scripts\/intermittent-tests\.mjs run/);
   assert.ok(wf.includes(LABEL) || wf.includes("intermittent-tests.mjs"));
+});
+
+// Drift guard: every workflow in this repo that runs a test runner must be in
+// the watcher's `workflow_run.workflows` list, or explicitly excluded below.
+const UNWATCHED_TEST_WORKFLOWS = new Map([
+  // Release pipelines run tests as a publish gate on a tag; a red release is
+  // looked at by a human, it is not hidden by a later push.
+  ["release-ai-assert-npm", "release gate"],
+  ["release-engine-testkit-npm", "release gate"],
+  ["release-nano-app-schema-npm", "release gate"],
+  ["release-nano-bernd-jvm", "release gate"],
+  ["release-nano-bernd-npm", "release gate"],
+]);
+
+test("every test-running workflow is watched (or explicitly excluded)", () => {
+  const dir = join(root, ".github/workflows");
+  const wf = readFileSync(join(dir, "intermittent-test-watcher.yml"), "utf8");
+  const block = wf.match(/^\s+workflow_run:\n(?:\s*#.*\n)*\s+workflows:\n((?:\s+- .+\n)+)/m);
+  assert.ok(block, "watcher must list workflow_run.workflows");
+  const watched = new Set(block[1].split("\n").map((l) => l.replace(/^\s+- /, "").trim()).filter(Boolean));
+  const runner = /^[^#\n]*\b(cargo nextest|nextest run|cargo test|node --test|npm test|npm run test|vitest|mvn )/m;
+  const missing = [];
+  for (const f of readdirSync(dir).filter((n) => /\.ya?ml$/.test(n)).sort()) {
+    if (f === "intermittent-test-watcher.yml") continue;
+    const src = readFileSync(join(dir, f), "utf8");
+    if (!runner.test(src)) continue;
+    const name = src.match(/^name:\s*(.+?)\s*$/m)?.[1].replace(/^["']|["']$/g, "");
+    assert.ok(name, `${f} has no top-level name:`);
+    if (!watched.has(name) && !UNWATCHED_TEST_WORKFLOWS.has(name)) missing.push(`${f} (${name})`);
+  }
+  assert.deepEqual(missing, [], "add these to intermittent-test-watcher.yml workflow_run.workflows or to UNWATCHED_TEST_WORKFLOWS");
+  for (const name of watched) {
+    const exists = readdirSync(dir).some((f) => new RegExp(`^name:\\s*["']?${name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}["']?\\s*$`, "m").test(readFileSync(join(dir, f), "utf8")));
+    assert.ok(exists, `watched workflow "${name}" does not exist`);
+  }
 });

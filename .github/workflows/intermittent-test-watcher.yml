@@ -47,7 +47,9 @@ on:
         type: string
         default: main
   workflow_run:
-    # This repository's test-running workflows.
+    # This repository's test-running workflows. Guarded against drift by
+    # scripts/intermittent-tests.test.mjs (every workflow that runs a test
+    # runner must be listed here or explicitly excluded there).
     workflows:
       - CI
       - Kani (engine-core proofs, nightly)
@@ -55,6 +57,7 @@ on:
       - Parity (differential fuzz, nightly)
       - Parity (live Camunda 8, daily)
       - Parity (mutation, nightly)
+      - RF=3 cluster tests (nightly)
       - Upgrade harness (mixed-binary capability latches, nightly)
       - Zeebe conformance (exporter traces vs ZeebeTokenFlow.tla, nightly)
       - Zeebe fuzz (generative differential, nightly)
