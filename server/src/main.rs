@@ -22530,6 +22530,35 @@ impl ServerImpl {
         attempt: u64,
         operation_reference: Option<i64>,
     ) -> bool {
+        if !self
+            .commit_resource_deletion_abort(resource_key, attempt, operation_reference)
+            .await
+        {
+            return false;
+        }
+        // The abort is committed on partition 0, so no deciding entry of this
+        // attempt can follow. It queued, in the same entry, the release every
+        // other partition is owed; when the deletion won instead, its decision
+        // queued the copies. Deliver ONLY through the durability-gated outbox
+        // drain (#2447 review): a direct re-drive here does not hold
+        // `deploy_pipeline`, so it could read a newer deletion's tombstone
+        // from partition 0's state before that decision is durable and
+        // persist remote copies partition 0 then loses on restart. Whatever is
+        // not acknowledged stays queued and the recovery tick keeps draining it.
+        self.drain_resource_deletion_release_outbox().await;
+        true
+    }
+
+    /// Logs the abort of `attempt` on partition 0 without delivering the
+    /// queued releases (#2447 review): batch callers commit every abort and
+    /// then drain the outbox once, so N orphaned attempts against an
+    /// unreachable target cost one drain, not N+1.
+    async fn commit_resource_deletion_abort(
+        &self,
+        resource_key: Key,
+        attempt: u64,
+        operation_reference: Option<i64>,
+    ) -> bool {
         let abort = Command::FenceResourceDeletion {
             resource_key,
             release: true,
@@ -22548,16 +22577,6 @@ impl ServerImpl {
             );
             return false;
         }
-        // The abort is committed on partition 0, so no deciding entry of this
-        // attempt can follow. It queued, in the same entry, the release every
-        // other partition is owed; when the deletion won instead, its decision
-        // queued the copies. Deliver ONLY through the durability-gated outbox
-        // drain (#2447 review): a direct re-drive here does not hold
-        // `deploy_pipeline`, so it could read a newer deletion's tombstone
-        // from partition 0's state before that decision is durable and
-        // persist remote copies partition 0 then loses on restart. Whatever is
-        // not acknowledged stays queued and the recovery tick keeps draining it.
-        self.drain_resource_deletion_release_outbox().await;
         true
     }
 
@@ -22615,7 +22634,7 @@ impl ServerImpl {
                 "aborting an orphaned resource deletion attempt on the deployment partition"
             );
             if self
-                .try_abort_resource_deletion(resource_key, attempt, None)
+                .commit_resource_deletion_abort(resource_key, attempt, None)
                 .await
             {
                 aborted += 1;
