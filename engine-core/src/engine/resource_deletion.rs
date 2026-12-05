@@ -121,6 +121,33 @@ pub fn deletion_step(kind: Option<DeletedResourceKind>, live_instances: usize) -
     }
 }
 
+/// Whether an applied `ResourceDeleted` record of `kind` records the durable
+/// `deleteHistory` cleanup intent (#2280, #2306): only a deletion that asked
+/// for it, of a kind with deletable history. The single canonical predicate
+/// the `ResourceDeleted` applier calls.
+pub const fn records_cleanup_intent(kind: DeletedResourceKind, delete_history: bool) -> bool {
+    delete_history && kind.has_deletable_history()
+}
+
+/// Whether a `DeleteResource` command (deciding copy) ends with the durable
+/// cleanup intent recorded: the deletion is committed ([`deletion_step`] is
+/// `Delete`, so the `ResourceDeleted` record is emitted) and the record
+/// carries an intent ([`records_cleanup_intent`]). A rejected deletion (not
+/// found, or a process definition with live instances) never records one.
+/// The composition the engine performs across the command handler and the
+/// applier, stated once for the proof and the tests.
+#[cfg(any(test, kani))]
+pub fn deletion_records_cleanup_intent(
+    kind: Option<DeletedResourceKind>,
+    live_instances: usize,
+    delete_history: bool,
+) -> bool {
+    match (deletion_step(kind, live_instances), kind) {
+        (DeletionStep::Delete, Some(k)) => records_cleanup_intent(k, delete_history),
+        _ => false,
+    }
+}
+
 /// The successor of the latest-by-id index after one version is deleted:
 /// the index (into `versions`) of the highest remaining version, skipping the
 /// `deleted` index; `None` when no other version remains. Ties keep the first
