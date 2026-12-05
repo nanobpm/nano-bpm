@@ -9,7 +9,8 @@
 //
 // Usage: node scripts/dependabot-auto-queue.mjs <pr.json>
 //   <pr.json> is `gh pr view N --json author,baseRefName,isDraft,mergeable,
-//   headRefOid,statusCheckRollup,comments`. Prints `queue` or `skip: <reason>`
+//   headRefOid,statusCheckRollup,comments`; env QUEUE_BOT is the App slug
+//   that posts queue comments. Prints `queue` or `skip: <reason>`
 //   on stdout and always exits 0 on a well-formed input.
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -46,7 +47,9 @@ function checkState(entry) {
 const PASSING = new Set(["success", "skipped", "neutral"]);
 
 /** Pure decision: returns { queue: boolean, reason: string }. */
-export function decide(pr, requiredChecks) {
+// `queueBot` is the login of the App that posts the queue comment; only its
+// markers count, so nobody else can suppress the auto-queue by posting one.
+export function decide(pr, requiredChecks, queueBot) {
   const skip = (reason) => ({ queue: false, reason });
   if (pr.author?.login !== DEPENDABOT && pr.author?.login !== "app/dependabot")
     return skip(`author ${pr.author?.login} is not ${DEPENDABOT}`);
@@ -54,7 +57,11 @@ export function decide(pr, requiredChecks) {
   if (pr.isDraft) return skip("draft");
   if (pr.mergeable !== "MERGEABLE") return skip(`mergeable=${pr.mergeable}`);
   const marker = markerFor(pr.headRefOid);
-  if ((pr.comments ?? []).some((c) => String(c.body ?? "").includes(marker)))
+  if (!queueBot) throw new Error("queueBot (the queueing App's login) is required");
+  const bot = String(queueBot).replace(/^app\//, "").replace(/\[bot\]$/, "");
+  const byBot = (login) =>
+    String(login ?? "").replace(/^app\//, "").replace(/\[bot\]$/, "") === bot;
+  if ((pr.comments ?? []).some((c) => byBot(c.author?.login) && String(c.body ?? "").includes(marker)))
     return skip(`already queued for ${pr.headRefOid}`);
 
   const checks = (pr.statusCheckRollup ?? []).map(checkState);
@@ -82,6 +89,6 @@ export function queueComment(sha) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const pr = JSON.parse(readFileSync(process.argv[2], "utf8"));
   const agents = readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8");
-  const { queue, reason } = decide(pr, readRequiredChecks(agents));
+  const { queue, reason } = decide(pr, readRequiredChecks(agents), process.env.QUEUE_BOT);
   console.log(queue ? "queue" : `skip: ${reason}`);
 }

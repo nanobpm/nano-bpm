@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { decide, markerFor, queueComment, readRequiredChecks } from "./dependabot-auto-queue.mjs";
 
+const BOT = "nano-release";
+
 const required = readRequiredChecks(
   readFileSync(new URL("../AGENTS.md", import.meta.url), "utf8"),
 );
@@ -20,13 +22,13 @@ const green = () => ({
 });
 
 test("queues a green Dependabot PR", () => {
-  assert.deepEqual(decide(green(), required).queue, true);
+  assert.deepEqual(decide(green(), required, BOT).queue, true);
 });
 
 test("skipped required checks are accepted", () => {
   const pr = green();
   pr.statusCheckRollup[0].conclusion = "SKIPPED";
-  assert.equal(decide(pr, required).queue, true);
+  assert.equal(decide(pr, required, BOT).queue, true);
 });
 
 for (const [label, mutate] of [
@@ -45,19 +47,19 @@ for (const [label, mutate] of [
     __typename: "CheckRun", name: "audit", status: "COMPLETED", conclusion: "FAILURE" })],
   ["pending status context", (pr) => pr.statusCheckRollup.push({
     __typename: "StatusContext", context: "ext", state: "PENDING" })],
-  ["already queued for this head", (pr) => pr.comments.push({ body: queueComment(SHA) })],
+  ["already queued for this head", (pr) => pr.comments.push({ author: { login: BOT }, body: queueComment(SHA) })],
 ]) {
   test(`does not queue: ${label}`, () => {
     const pr = green();
     mutate(pr);
-    assert.equal(decide(pr, required).queue, false);
+    assert.equal(decide(pr, required, BOT).queue, false);
   });
 }
 
 test("a queue comment for an older head does not block a new head", () => {
   const pr = green();
-  pr.comments.push({ body: queueComment("old") });
-  assert.equal(decide(pr, required).queue, true);
+  pr.comments.push({ author: { login: BOT }, body: queueComment("old") });
+  assert.equal(decide(pr, required, BOT).queue, true);
 });
 
 test("the queue comment starts with the Mergify command and carries the marker", () => {
@@ -68,4 +70,22 @@ test("the queue comment starts with the Mergify command and carries the marker",
 
 test("an empty required-check list is rejected by the protocol", () => {
   assert.ok(required.length > 0);
+});
+
+test("a marker posted by someone other than the queue App is ignored", () => {
+  const pr = green();
+  pr.comments.push({ author: { login: "mallory" }, body: queueComment(SHA) });
+  assert.equal(decide(pr, required, BOT).queue, true);
+});
+
+test("the App login matches in app/ and [bot] spellings", () => {
+  for (const login of [`app/${BOT}`, `${BOT}[bot]`]) {
+    const pr = green();
+    pr.comments.push({ author: { login }, body: queueComment(SHA) });
+    assert.equal(decide(pr, required, BOT).queue, false);
+  }
+});
+
+test("decide fails closed without the queue App login", () => {
+  assert.throws(() => decide(green(), required));
 });

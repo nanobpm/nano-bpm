@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readdirSync, readFileSync } from "node:fs";
 import { test } from "node:test";
 import yaml from "js-yaml";
 import {
@@ -136,10 +136,18 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
       "utf8",
     ),
   );
-  assert.deepEqual(wf.on.workflow_run, {
-    workflows: [config.workflow.name],
-    types: ["completed"],
-  });
+  // Derived: every workflow that runs on pull_request must re-trigger the
+  // queue evaluation, or one finishing after CI leaves the PR unqueued.
+  const wfDir = new URL("../../.github/workflows/", import.meta.url);
+  const prWorkflows = readdirSync(wfDir)
+    .filter((f) => /\.ya?ml$/.test(f))
+    .map((f) => yaml.load(readFileSync(new URL(f, wfDir), "utf8")))
+    .filter((w) => w?.on && typeof w.on === "object" && "pull_request" in w.on)
+    .map((w) => w.name)
+    .sort();
+  assert.ok(prWorkflows.includes(config.workflow.name));
+  assert.deepEqual([...wf.on.workflow_run.workflows].sort(), prWorkflows);
+  assert.deepEqual(wf.on.workflow_run.types, ["completed"]);
   assert.deepEqual(wf.on.pull_request_target, {
     types: ["synchronize"],
     branches: ["main"],

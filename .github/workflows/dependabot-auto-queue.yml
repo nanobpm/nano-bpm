@@ -6,7 +6,7 @@
 # unqueued. Following https://docs.mergify.com/workflow/move-to-github-actions
 # the automation now lives here, in two jobs:
 #
-# 1. `queue` (on CI completion): queues a Dependabot PR by posting
+# 1. `queue` (on CI / Dependency audit completion): queues a Dependabot PR by posting
 #    `@mergifyio queue` once it is green. The decision is
 #    scripts/dependabot-auto-queue.mjs: author dependabot[bot], base main, not
 #    draft, mergeable, no failing or pending check, and every required check
@@ -34,7 +34,22 @@ name: Dependabot auto-queue
 
 on:
   workflow_run:
-    workflows: [CI]
+    # Every workflow with a pull_request trigger (path-filtered ones included:
+    # a Dependabot bump can touch their paths). decide() skips while any check
+    # is pending, so each must re-trigger the evaluation when it finishes; the
+    # per-SHA marker prevents a second queue comment. merge-gates.test.mjs
+    # derives this list from .github/workflows and fails on drift.
+    workflows:
+      - CI
+      - Dependency audit
+      - Kani (engine-core proofs, nightly)
+      - Parity (bounded-exhaustive, nightly)
+      - Parity (differential fuzz, nightly)
+      - Parity (live Camunda 8, daily)
+      - Parity (mutation, nightly)
+      - Upgrade harness (mixed-binary capability latches, nightly)
+      - Zeebe conformance (exporter traces vs ZeebeTokenFlow.tla, nightly)
+      - Zeebe fuzz (generative differential, nightly)
     types: [completed]
   pull_request_target:
     types: [synchronize]
@@ -74,6 +89,7 @@ jobs:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          QUEUE_BOT: ${{ steps.app-token.outputs.app-slug }}
         run: |
           set -euo pipefail
           prs=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" --jq '.[] | select(.state == "open") | .number')
