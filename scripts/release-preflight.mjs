@@ -99,15 +99,17 @@ function scanLine(line) {
  * any context token inside `${{ }}` not followed by `.name` exposes names that
  * cannot be derived statically. Covers every function, with any whitespace.
  */
-function wholeContextUse(line) {
+function wholeContextUse(line, implicitBody = false) {
   const exprs = [...line.matchAll(/\$\{\{([\s\S]*?)(?:\}\}|$)/g)].map((m) => m[1]);
+  // A line of a block-scalar `if:` body is itself (part of) an implicit expression.
+  if (implicitBody && !line.includes("${{")) exprs.push(line);
   // An `if:` without `${{ }}` is still an expression (implicit condition).
   const cond = line.match(/^\s*(?:-\s+)?(["']?)if\1\s*:\s*(.*)$/i);
   if (cond && !cond[2].includes("${{")) {
     let v = cond[2].trim();
-    // A block-scalar condition (`if: >-`) continues on later lines this
-    // line-based scan cannot see: fail closed.
-    if (/^[|>]/.test(v)) return true;
+    // A block-scalar condition (`if: >-` / `if: |`): its body lines are
+    // checked as implicit expressions by the caller (`implicitBody`).
+    if (/^[|>]/.test(v)) return false;
     // A quoted YAML scalar wraps the expression; unwrap it.
     if (/^".*"$/.test(v)) v = v.slice(1, -1);
     else if (/^'.*'$/.test(v)) v = v.slice(1, -1).replace(/''/g, "'");
@@ -262,9 +264,11 @@ export function workflowCredentials(yml) {
   }
   // Pass 2: collect references.
   const refs = [];
+  let inIfBody = false; // inside the body of a block-scalar `if:` condition
   for (let i = 0; i < lines.length; i++) {
     const line = inBlock[i] ? lines[i] : stripComment(lines[i]);
-    if (/\b(vars|secrets)\s*\[/i.test(line) || wholeContextUse(line) ||
+    if (!inBlock[i]) inIfBody = /^\s*(?:-\s+)?(["']?)if\1\s*:\s*[|>]/i.test(line);
+    if (/\b(vars|secrets)\s*\[/i.test(line) || wholeContextUse(line, inBlock[i] && inIfBody) ||
       // Object filters (`secrets.*`) expose names that cannot be derived statically.
       /(?<![\w.-])(vars|secrets)\s*\.\s*\*/i.test(line)) {
       unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "dynamic vars/secrets lookup" });

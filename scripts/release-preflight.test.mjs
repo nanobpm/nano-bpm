@@ -334,7 +334,7 @@ test("whole-context use in implicit if: conditions fails closed (job and step)",
     const step = workflowCredentials(`jobs:\n  a:\n    steps:\n      - if: ${c}\n        run: echo\n`);
     assert.ok(step.unresolvable.some((u) => /dynamic vars\/secrets/.test(u.reason)), `step ${c}`);
   }
-  // A block-scalar condition continues on lines the scan cannot see: fail closed.
+  // A block-scalar condition's body is an implicit expression: whole-context use fails closed.
   for (const h of [">-", "|"]) {
     const job = workflowCredentials(`jobs:\n  a:\n    if: ${h}\n      toJSON(vars) != '{}'\n    runs-on: x\n`);
     assert.ok(job.unresolvable.length > 0, `job ${h}`);
@@ -343,4 +343,17 @@ test("whole-context use in implicit if: conditions fails closed (job and step)",
   }
   const ok = workflowCredentials("jobs:\n  a:\n    if: vars.X == 'secrets'\n    steps:\n      - if: github.ref == 'vars'\n        run: echo\n");
   assert.equal(ok.unresolvable.length, 0);
+});
+
+test("block-scalar job-level if: is pre-environment like a single-line one", () => {
+  for (const h of ["|", ">-"]) {
+    for (const body of ["vars.GATE == 'on'", "${{ vars.GATE == 'on' }}"]) {
+      const r = workflowCredentials(`jobs:\n  a:\n    environment: prod\n    if: ${h}\n      ${body}\n    steps:\n      - run: echo \${{ secrets.S }}\n`);
+      assert.equal(r.unresolvable.length, 0, `${h} ${body}`);
+      const gate = r.refs.find((x) => x.name === "GATE");
+      assert.ok(gate, `${h} ${body}`);
+      assert.equal(gate.environment, null, `${h} ${body}: only repo/org names satisfy a job-level if`);
+      assert.equal(r.refs.find((x) => x.name === "S").environment, "prod");
+    }
+  }
 });
