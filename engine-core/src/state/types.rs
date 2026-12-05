@@ -4930,6 +4930,19 @@ impl State {
         self.history_cleanup_intents.contains(&resource_key)
     }
 
+    /// The tombstoned kind of `resource_key` when its deletion recorded a
+    /// durable `deleteHistory` cleanup intent (#2280, #2306), so a retry
+    /// re-drives the cleanup for the kind that was actually deleted.
+    pub fn history_cleanup_intent_kind(
+        &self,
+        resource_key: Key,
+    ) -> Option<crate::engine::resource_deletion::DeletedResourceKind> {
+        if !self.history_cleanup_intents.contains(&resource_key) {
+            return None;
+        }
+        self.deleted_resources.get(&resource_key).copied()
+    }
+
     /// The deployment-seed records of every deleted resource (#1954): one
     /// `ResourceDeleted` per tombstone, so a seeded replica that already holds
     /// a deleted version drops it, and never re-installs it from the seed's
