@@ -96,6 +96,17 @@ const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
 /// `awaitCompletion` wait tasks (#2302). Overridable via
 /// `NANOBPMN_FALCON_MAX_AWAITS`.
 const DEFAULT_MAX_AWAITS: usize = 1024;
+/// Env override of [`DEFAULT_SUBMISSION_WINDOW`] (documented in
+/// `docs/falcon.asyncapi.yaml`'s `x-nano-limits`, pinned by `asyncapi_spec_guard`).
+const ENV_SUBMISSION_WINDOW: &str = "NANOBPMN_STREAM_SUBMISSION_WINDOW";
+/// Env override of [`LIVENESS_TIMEOUT_MS`].
+const ENV_LIVENESS_MS: &str = "NANOBPMN_STREAM_LIVENESS_MS";
+/// Env override of [`DEFAULT_MAX_CONNECTIONS`].
+const ENV_MAX_CONNECTIONS: &str = "NANOBPMN_FALCON_MAX_CONNECTIONS";
+/// Env override of [`DEFAULT_MAX_SUBSCRIPTIONS`].
+const ENV_MAX_SUBSCRIPTIONS: &str = "NANOBPMN_FALCON_MAX_SUBSCRIPTIONS";
+/// Env override of [`DEFAULT_MAX_AWAITS`].
+const ENV_MAX_AWAITS: &str = "NANOBPMN_FALCON_MAX_AWAITS";
 
 /// Resource limits applied to one Falcon channel (#2302).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,15 +125,9 @@ impl FalconLimits {
     /// Limits for the public client channel, read from the environment.
     fn client_from_env() -> Self {
         Self {
-            max_connections: usize_from_env(
-                "NANOBPMN_FALCON_MAX_CONNECTIONS",
-                DEFAULT_MAX_CONNECTIONS,
-            ),
-            max_subscriptions: usize_from_env(
-                "NANOBPMN_FALCON_MAX_SUBSCRIPTIONS",
-                DEFAULT_MAX_SUBSCRIPTIONS,
-            ),
-            max_awaits: usize_from_env("NANOBPMN_FALCON_MAX_AWAITS", DEFAULT_MAX_AWAITS),
+            max_connections: usize_from_env(ENV_MAX_CONNECTIONS, DEFAULT_MAX_CONNECTIONS),
+            max_subscriptions: usize_from_env(ENV_MAX_SUBSCRIPTIONS, DEFAULT_MAX_SUBSCRIPTIONS),
+            max_awaits: usize_from_env(ENV_MAX_AWAITS, DEFAULT_MAX_AWAITS),
             enforce_submission_window: true,
         }
     }
@@ -779,7 +784,7 @@ pub fn plan_cluster_channel(
 }
 
 fn submission_window_from_env() -> i64 {
-    std::env::var("NANOBPMN_STREAM_SUBMISSION_WINDOW")
+    std::env::var(ENV_SUBMISSION_WINDOW)
         .ok()
         .and_then(|v| v.parse::<i64>().ok())
         .filter(|&n| n > 0)
@@ -789,7 +794,7 @@ fn submission_window_from_env() -> i64 {
 /// Phantom-connection liveness deadline in millis, overridable via
 /// `NANOBPMN_STREAM_LIVENESS_MS` (chiefly for tests that need a fast reap).
 fn liveness_timeout_ms() -> u64 {
-    std::env::var("NANOBPMN_STREAM_LIVENESS_MS")
+    std::env::var(ENV_LIVENESS_MS)
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
@@ -3069,12 +3074,12 @@ pub fn spawn_dispatcher(server: ServerImpl, registry: Arc<Registry>) {
             if pressure != last_pressure {
                 let frame = if pressure {
                     ServerFrame::Pressure {
-                        level: "red".to_string(),
+                        level: PressureLevel::Red,
                         retry_after_ms: Some(DISPATCH_TICK_MS),
                     }
                 } else {
                     ServerFrame::Pressure {
-                        level: "green".to_string(),
+                        level: PressureLevel::Green,
                         retry_after_ms: None,
                     }
                 };
@@ -4951,7 +4956,7 @@ mod asyncapi_spec_guard {
             },
             ServerFrame::SubmissionCredits { n: 1 },
             ServerFrame::Pressure {
-                level: "ok".into(),
+                level: nano_falcon_protocol::PressureLevel::Green,
                 retry_after_ms: None,
             },
             ServerFrame::WorkerAdvice {
@@ -5000,6 +5005,555 @@ mod asyncapi_spec_guard {
                 .to_string();
             assert_eq!(got, t, "client type {t:?} round-trips to a different tag");
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Field-level drift guard (#2536): every documented message is compared,
+    // field by field, with the JSON Schema DERIVED from the Rust frame types
+    // (`nano_falcon_protocol::{client,server}_frame_schema`) — names, types,
+    // signedness/format, optionality (required + nullable) and enum values.
+    // Adding a field to a public frame fails the build until it is documented.
+    // ------------------------------------------------------------------
+
+    use std::collections::BTreeMap;
+
+    use serde_json::Value;
+
+    /// The normalised shape of one field, comparable across the spec's
+    /// OpenAPI-flavoured schema and the derived JSON Schema.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    struct Shape {
+        /// JSON types without `null`; empty = any value.
+        types: BTreeSet<String>,
+        nullable: bool,
+        format: Option<String>,
+        /// `minimum: 0` — the wire value is unsigned.
+        unsigned: bool,
+        /// Allowed string values (`enum` / `const`), if restricted.
+        values: Option<BTreeSet<String>>,
+        items: Option<Box<Shape>>,
+    }
+
+    fn spec_json() -> Value {
+        serde_yaml::from_str(SPEC).expect("falcon.asyncapi.yaml parses")
+    }
+
+    fn resolve<'a>(root: &'a Value, reference: &str) -> &'a Value {
+        let path = reference.strip_prefix('#').expect("local $ref");
+        root.pointer(path)
+            .unwrap_or_else(|| panic!("dangling $ref {reference}"))
+    }
+
+    fn shape(root: &Value, schema: &Value) -> Shape {
+        if let Some(r) = schema.get("$ref").and_then(Value::as_str) {
+            let mut s = shape(root, resolve(root, r));
+            s.nullable |= schema.get("nullable").and_then(Value::as_bool) == Some(true);
+            return s;
+        }
+        // Derived unions: `Option<T>` renders as `anyOf: [T, null]`, a unit-only
+        // enum as `oneOf` of string `const`s, a tagged enum as `oneOf` objects.
+        if let Some(members) = schema
+            .get("anyOf")
+            .or(schema.get("oneOf"))
+            .and_then(Value::as_array)
+        {
+            let nullable = members
+                .iter()
+                .any(|m| m.get("type").and_then(Value::as_str) == Some("null"));
+            let rest: Vec<Shape> = members
+                .iter()
+                .filter(|m| m.get("type").and_then(Value::as_str) != Some("null"))
+                .map(|m| shape(root, m))
+                .collect();
+            let mut s = match rest.as_slice() {
+                [one] => one.clone(),
+                many if many.iter().all(|m| m.values.is_some()) => Shape {
+                    types: BTreeSet::from(["string".to_string()]),
+                    nullable: false,
+                    format: None,
+                    unsigned: false,
+                    values: Some(
+                        many.iter()
+                            .flat_map(|m| m.values.clone().unwrap_or_default())
+                            .collect(),
+                    ),
+                    items: None,
+                },
+                // A tagged object union: an opaque nested object for this guard.
+                _ => Shape {
+                    types: BTreeSet::new(),
+                    nullable: false,
+                    format: None,
+                    unsigned: false,
+                    values: None,
+                    items: None,
+                },
+            };
+            s.nullable |= nullable;
+            return s;
+        }
+        let mut types = BTreeSet::new();
+        let mut nullable = schema.get("nullable").and_then(Value::as_bool) == Some(true);
+        match schema.get("type") {
+            Some(Value::String(t)) => {
+                types.insert(t.clone());
+            }
+            Some(Value::Array(ts)) => {
+                for t in ts.iter().filter_map(Value::as_str) {
+                    if t == "null" {
+                        nullable = true;
+                    } else {
+                        types.insert(t.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+        let values = match (schema.get("enum"), schema.get("const")) {
+            (Some(Value::Array(vs)), _) => Some(
+                vs.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect(),
+            ),
+            (_, Some(Value::String(c))) => Some(BTreeSet::from([c.clone()])),
+            _ => None,
+        };
+        if values.is_some() && types.is_empty() {
+            types.insert("string".into());
+        }
+        Shape {
+            types,
+            nullable,
+            format: schema
+                .get("format")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            unsigned: schema.get("minimum").and_then(Value::as_f64) == Some(0.0),
+            values,
+            items: schema.get("items").map(|i| Box::new(shape(root, i))),
+        }
+    }
+
+    /// One message's fields and required set.
+    #[derive(Debug)]
+    struct Message {
+        fields: BTreeMap<String, Shape>,
+        required: BTreeSet<String>,
+        /// `additionalProperties: false` declared (serde ignores unknown fields,
+        /// so the spec must not claim the server rejects them).
+        closed: bool,
+    }
+
+    fn message(root: &Value, schema: &Value) -> Message {
+        let schema = match schema.get("$ref").and_then(Value::as_str) {
+            Some(r) => resolve(root, r),
+            None => schema,
+        };
+        let fields = schema["properties"]
+            .as_object()
+            .map(|p| p.iter().map(|(k, v)| (k.clone(), shape(root, v))).collect())
+            .unwrap_or_default();
+        let required = schema["required"]
+            .as_array()
+            .map(|r| {
+                r.iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        Message {
+            fields,
+            required,
+            closed: schema.get("additionalProperties") == Some(&Value::Bool(false)),
+        }
+    }
+
+    /// `type` tag → derived message, from a frame enum's derived schema.
+    fn derived(root: &Value) -> BTreeMap<String, Message> {
+        root["oneOf"]
+            .as_array()
+            .expect("tagged frame enum derives a oneOf")
+            .iter()
+            .map(|variant| {
+                let m = message(root, variant);
+                let tag = m.fields["type"]
+                    .values
+                    .as_ref()
+                    .and_then(|v| v.iter().next().cloned())
+                    .expect("variant carries a const `type` tag");
+                (tag, m)
+            })
+            .collect()
+    }
+
+    /// `type` tag → documented message, for one AsyncAPI operation.
+    fn documented(spec: &Value, operation: &str) -> BTreeMap<String, Message> {
+        spec["operations"][operation]["messages"]
+            .as_array()
+            .unwrap_or_else(|| panic!("operation {operation} lists its messages"))
+            .iter()
+            .map(|m| {
+                let channel_msg = resolve(spec, m["$ref"].as_str().expect("message $ref"));
+                let component =
+                    resolve(spec, channel_msg["$ref"].as_str().expect("component $ref"));
+                let msg = message(spec, &component["payload"]);
+                let tag = msg.fields["type"]
+                    .values
+                    .as_ref()
+                    .and_then(|v| v.iter().next().cloned())
+                    .expect("documented message has a const `type`");
+                (tag, msg)
+            })
+            .collect()
+    }
+
+    /// Every field-level difference between the documented and derived message.
+    fn diff(tag: &str, doc: &Message, code: &Message, out: &mut Vec<String>) {
+        if doc.closed {
+            out.push(format!(
+                "{tag}: `additionalProperties: false` is wrong — the server ignores unknown fields"
+            ));
+        }
+        for name in code.fields.keys().filter(|k| !doc.fields.contains_key(*k)) {
+            out.push(format!(
+                "{tag}.{name}: in the Rust frame but not documented"
+            ));
+        }
+        for name in doc.fields.keys().filter(|k| !code.fields.contains_key(*k)) {
+            out.push(format!(
+                "{tag}.{name}: documented but not in the Rust frame"
+            ));
+        }
+        if doc.required != code.required {
+            out.push(format!(
+                "{tag}: required {:?} documented, {:?} in the Rust frame",
+                doc.required, code.required
+            ));
+        }
+        for (name, c) in &code.fields {
+            let Some(d) = doc.fields.get(name) else {
+                continue;
+            };
+            compare(&format!("{tag}.{name}"), d, c, out);
+        }
+    }
+
+    fn compare(at: &str, d: &Shape, c: &Shape, out: &mut Vec<String>) {
+        // A derived "any value" field (opaque JSON, `null` included) constrains
+        // nothing further.
+        if c.types.is_empty() {
+            return;
+        }
+        if d.nullable != c.nullable {
+            out.push(format!(
+                "{at}: nullable {} documented, {} in code",
+                d.nullable, c.nullable
+            ));
+        }
+        if d.types != c.types {
+            out.push(format!(
+                "{at}: type {:?} documented, {:?} in code",
+                d.types, c.types
+            ));
+        }
+        if d.format != c.format {
+            out.push(format!(
+                "{at}: format {:?} documented, {:?} in code",
+                d.format, c.format
+            ));
+        }
+        if d.unsigned != c.unsigned {
+            out.push(format!(
+                "{at}: unsigned (minimum: 0) {} documented, {} in code",
+                d.unsigned, c.unsigned
+            ));
+        }
+        if d.values != c.values {
+            out.push(format!(
+                "{at}: values {:?} documented, {:?} in code",
+                d.values, c.values
+            ));
+        }
+        match (&d.items, &c.items) {
+            (Some(di), Some(ci)) => compare(&format!("{at}[]"), di, ci, out),
+            (None, None) => {}
+            _ => out.push(format!(
+                "{at}: array items documented differently from code"
+            )),
+        }
+    }
+
+    fn drift(operation: &str, code_root: &Value, public: &[&str]) -> Vec<String> {
+        let spec = spec_json();
+        let doc = documented(&spec, operation);
+        let code = derived(code_root);
+        let mut out = Vec::new();
+        for &tag in public {
+            match (doc.get(tag), code.get(tag)) {
+                (Some(d), Some(c)) => diff(tag, d, c, &mut out),
+                (None, _) => out.push(format!("{tag}: not documented under {operation}")),
+                (_, None) => out.push(format!("{tag}: not a variant of the Rust frame enum")),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn client_frames_match_the_derived_schema_field_by_field() {
+        let drift = drift(
+            "sendCommand",
+            &nano_falcon_protocol::client_frame_schema(),
+            PUBLIC_CLIENT,
+        );
+        assert!(
+            drift.is_empty(),
+            "docs/falcon.asyncapi.yaml drifted from ClientFrame:\n  {}",
+            drift.join("\n  ")
+        );
+    }
+
+    #[test]
+    fn server_frames_match_the_derived_schema_field_by_field() {
+        let drift = drift(
+            "receiveEvent",
+            &nano_falcon_protocol::server_frame_schema(),
+            PUBLIC_SERVER,
+        );
+        assert!(
+            drift.is_empty(),
+            "docs/falcon.asyncapi.yaml drifted from ServerFrame:\n  {}",
+            drift.join("\n  ")
+        );
+    }
+
+    /// `is_public` (the trust-boundary allowlist) and the documented client
+    /// frames are the same set, derived from the enum's own schema.
+    #[test]
+    fn public_client_allowlist_matches_is_public() {
+        let code = derived(&nano_falcon_protocol::client_frame_schema());
+        for tag in code.keys() {
+            let documented = PUBLIC_CLIENT.contains(&tag.as_str());
+            let mut frame = json!({"type": tag});
+            // Fill every required field with a placeholder of its type so the
+            // frame decodes; `is_public` only looks at the variant.
+            for req in &code[tag].required {
+                let s = &code[tag].fields[req];
+                if req == "type" {
+                    continue;
+                }
+                frame[req] = match s.types.iter().next().map(String::as_str) {
+                    Some("integer") => json!(1),
+                    Some("boolean") => json!(false),
+                    Some("array") => json!([]),
+                    Some("object") => json!({}),
+                    Some("string") => match &s.values {
+                        Some(v) => json!(v.iter().next()),
+                        None => json!("1"),
+                    },
+                    _ => Value::Null,
+                };
+            }
+            let Ok(decoded) = serde_json::from_value::<ClientFrame>(frame.clone()) else {
+                // Opaque engine payloads (events, commands) cannot be synthesised
+                // from the schema; those are all cluster-only frames.
+                assert!(
+                    !documented,
+                    "documented client frame {tag} does not decode from {frame}"
+                );
+                continue;
+            };
+            assert_eq!(
+                decoded.is_public(),
+                documented,
+                "ClientFrame::is_public and PUBLIC_CLIENT disagree on {tag:?}"
+            );
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Connection-level constants (#2536): each value the spec documents in
+    // `x-nano-limits` is pinned to the Rust constant, so a changed default or
+    // renamed env var fails here until the spec changes too.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn documented_limits_match_the_rust_constants() {
+        let spec = spec_json();
+        let limits = &spec["channels"]["falcon"]["x-nano-limits"];
+        let default = |k: &str| {
+            limits[k]["default"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("x-nano-limits.{k}.default missing"))
+        };
+        let env = |k: &str| {
+            limits[k]["env"]
+                .as_str()
+                .unwrap_or_else(|| panic!("x-nano-limits.{k}.env missing"))
+                .to_string()
+        };
+        assert_eq!(
+            default("submissionWindow"),
+            super::DEFAULT_SUBMISSION_WINDOW as u64
+        );
+        assert_eq!(env("submissionWindow"), super::ENV_SUBMISSION_WINDOW);
+        assert_eq!(default("heartbeatMs"), super::HEARTBEAT_MS);
+        assert_eq!(default("livenessTimeoutMs"), super::LIVENESS_TIMEOUT_MS);
+        assert_eq!(env("livenessTimeoutMs"), super::ENV_LIVENESS_MS);
+        assert_eq!(
+            default("maxConnections"),
+            super::DEFAULT_MAX_CONNECTIONS as u64
+        );
+        assert_eq!(env("maxConnections"), super::ENV_MAX_CONNECTIONS);
+        assert_eq!(
+            default("maxSubscriptions"),
+            super::DEFAULT_MAX_SUBSCRIPTIONS as u64
+        );
+        assert_eq!(env("maxSubscriptions"), super::ENV_MAX_SUBSCRIPTIONS);
+        assert_eq!(default("maxAwaits"), super::DEFAULT_MAX_AWAITS as u64);
+        assert_eq!(env("maxAwaits"), super::ENV_MAX_AWAITS);
+        assert_eq!(default("defaultJobLockMs"), super::DEFAULT_JOB_LOCK_MS);
+        assert_eq!(env("apiToken"), nano_server_net::remote_auth::API_TOKEN_ENV);
+        // The welcome frame really advertises the documented defaults.
+        match super::welcome_frame(super::DEFAULT_SUBMISSION_WINDOW) {
+            ServerFrame::Welcome {
+                submission_credits,
+                heartbeat_ms,
+            } => {
+                assert_eq!(submission_credits as u64, default("submissionWindow"));
+                assert_eq!(heartbeat_ms, default("heartbeatMs"));
+            }
+            other => panic!("welcome_frame built {other:?}"),
+        }
+        // Prose mentions of the defaults stay in step with the pinned values.
+        for (k, v) in [
+            ("maxConnections", default("maxConnections")),
+            ("livenessTimeoutMs", default("livenessTimeoutMs")),
+        ] {
+            assert!(
+                SPEC.contains(&v.to_string()),
+                "{k} default {v} not mentioned in the spec"
+            );
+        }
+    }
+
+    #[test]
+    fn security_scheme_is_bearer_on_the_falcon_operations() {
+        let spec = spec_json();
+        let scheme = &spec["components"]["securitySchemes"]["bearerToken"];
+        assert_eq!(scheme["type"], "http");
+        assert_eq!(scheme["scheme"], "bearer");
+        for op in ["sendCommand", "receiveEvent"] {
+            assert!(
+                spec["operations"][op]["security"].is_array(),
+                "operation {op} must declare the bearer security requirement"
+            );
+        }
+        assert!(
+            spec["channels"]["falcon"]["bindings"]["ws"]["query"]["properties"]["worker"]
+                .is_object(),
+            "the `?worker=` query parameter must be documented as a ws binding"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // TypeScript client (#2536): `clients/node-stream/src/frames.ts` mirrors
+    // the same derived schema — every field name, its optionality, and the
+    // values of enum-typed fields.
+    // ------------------------------------------------------------------
+
+    const FRAMES_TS: &str = include_str!("../../clients/node-stream/src/frames.ts");
+
+    /// `type` tag → (field → (optional, type text)) for every `export interface`.
+    fn ts_frames() -> BTreeMap<String, BTreeMap<String, (bool, String)>> {
+        let mut out: BTreeMap<String, BTreeMap<String, (bool, String)>> = BTreeMap::new();
+        let mut current: Option<BTreeMap<String, (bool, String)>> = None;
+        for line in FRAMES_TS.lines() {
+            if line.starts_with("export interface ") {
+                current = Some(BTreeMap::new());
+                continue;
+            }
+            if line.starts_with('}') {
+                if let Some(fields) = current.take()
+                    && let Some((_, ty)) = fields.get("type")
+                {
+                    let tag = ty.trim_matches(|c| c == '\'' || c == ';').to_string();
+                    out.entry(tag).or_default().extend(fields);
+                }
+                continue;
+            }
+            // Top-level members are indented exactly two spaces.
+            let Some(member) = line.strip_prefix("  ") else {
+                continue;
+            };
+            if member.starts_with([' ', '/', '*']) {
+                continue;
+            }
+            let Some((name, ty)) = member.split_once(':') else {
+                continue;
+            };
+            if let Some(fields) = current.as_mut() {
+                let optional = name.ends_with('?');
+                fields.insert(
+                    name.trim_end_matches('?').trim().to_string(),
+                    (optional, ty.trim().trim_end_matches(';').to_string()),
+                );
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn typescript_frames_match_the_derived_schema() {
+        let ts = ts_frames();
+        let mut drift = Vec::new();
+        for (root, public) in [
+            (nano_falcon_protocol::client_frame_schema(), PUBLIC_CLIENT),
+            (nano_falcon_protocol::server_frame_schema(), PUBLIC_SERVER),
+        ] {
+            let code = derived(&root);
+            for &tag in public {
+                let c = &code[tag];
+                let Some(t) = ts.get(tag) else {
+                    drift.push(format!("{tag}: no TypeScript interface"));
+                    continue;
+                };
+                for (name, shape) in &c.fields {
+                    let Some((optional, ty)) = t.get(name) else {
+                        drift.push(format!("{tag}.{name}: missing from frames.ts"));
+                        continue;
+                    };
+                    let required = c.required.contains(name);
+                    if *optional == required {
+                        drift.push(format!(
+                            "{tag}.{name}: optional={optional} in frames.ts, required={required} in Rust"
+                        ));
+                    }
+                    if name != "type" {
+                        for v in shape.values.iter().flatten() {
+                            if !ty.contains(&format!("'{v}'"))
+                                && !FRAMES_TS.contains(&format!("'{v}'"))
+                            {
+                                drift.push(format!(
+                                    "{tag}.{name}: value {v:?} missing from frames.ts"
+                                ));
+                            }
+                        }
+                    }
+                }
+                for name in t.keys().filter(|k| !c.fields.contains_key(*k)) {
+                    drift.push(format!(
+                        "{tag}.{name}: in frames.ts but not in the Rust frame"
+                    ));
+                }
+            }
+        }
+        assert!(
+            drift.is_empty(),
+            "frames.ts drifted from the Rust frames:\n  {}",
+            drift.join("\n  ")
+        );
     }
 
     #[test]

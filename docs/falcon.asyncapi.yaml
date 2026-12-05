@@ -20,8 +20,65 @@ info:
     hand-maintained companion to the OpenAPI REST spec under `spec/`: the
     Falcon protocol is a WebSocket endpoint and cannot be modeled by OpenAPI, so
     it is not part of code generation. It mirrors the Rust `ClientFrame` /
-    `ServerFrame` enums in `server/src/falcon.rs` and the design notes in
-    `docs/falcon-design.md`.
+    `ServerFrame` enums in `server/crates/nano-falcon-protocol/src/lib.rs` and
+    the design notes in `docs/falcon-design.md`. A CI guard
+    (`asyncapi_spec_guard` in `server/src/falcon.rs`) compares every message
+    below, field by field, with the JSON Schema derived from those enums
+    (names, types, signedness, optionality and enum values) and pins the
+    connection limits in `x-nano-limits` to the Rust constants. Unknown fields
+    in a client frame are ignored, not rejected.
+
+
+    **Authentication.** A loopback peer connecting directly needs no
+    credentials. Any other peer — a non-loopback address, or a loopback
+    connection that arrives through a proxy (forwarding headers), with a
+    foreign `Origin` or with a foreign `Host` — must send
+    `Authorization: Bearer <token>` on the WebSocket upgrade request, where the
+    token is the value configured in `NANOBPM_API_TOKEN`. Without it the
+    upgrade is refused with HTTP `401` and `WWW-Authenticate: Bearer`.
+
+
+    **Upgrade responses.** `101` (switched protocols) on success; `401` as
+    above; `503` when the gateway already holds the maximum number of open
+    `/falcon` connections (`NANOBPMN_FALCON_MAX_CONNECTIONS`, default 4096) —
+    retry later.
+
+
+    **Per-connection limits.** At most 256 distinct job-type subscriptions
+    (`NANOBPMN_FALCON_MAX_SUBSCRIPTIONS`) and 1024 in-flight awaits
+    (`awaitInstance` plus `createInstance` with `awaitCompletion`;
+    `NANOBPMN_FALCON_MAX_AWAITS`). A `subscribe` past the cap is refused with
+    an uncorrelated (`corr: 0`) `429` `commandResult` whose body is
+    `{"error": ..., "jobType": ...}`; an await past the cap gets a `429` for its
+    `corr`. A `createInstance` sent without a held submission credit is
+    refused with a `429` for its `corr` (submission window exhausted).
+
+
+    **Liveness.** The server sends `heartbeat` every `welcome.heartbeatMs`
+    (15000 ms). A connection from which no frame of any kind (the client's own
+    `heartbeat` included) has arrived for three heartbeat intervals — 45000 ms,
+    `NANOBPMN_STREAM_LIVENESS_MS` — is reaped and closed. Clients should send
+    `heartbeat` at least every `heartbeatMs` on an otherwise idle socket.
+
+
+    **Binary frames** are ignored. Only text frames carry the protocol.
+
+
+    **Uncorrelated errors (`corr: 0`).** A text frame that does not decode as a
+    client frame (unknown `type`, missing or wrongly typed field — for example
+    a negative `subscribe.timeout`) is answered with `commandResult`
+    `{corr: 0, status: 400, body: "malformed frame: ..."}`; an intra-cluster
+    frame type sent on `/falcon` with `{corr: 0, status: 403, body: "frame
+    type not permitted on the client channel"}`. In both cases the frame is
+    dropped and the connection stays open.
+
+
+    **`commandResult.status` codes** follow HTTP semantics: `200` success,
+    `400` invalid request (bad field value, conflicting lease tokens,
+    malformed frame), `403` frame type not permitted, `404` unknown key
+    (job, instance, definition), `409` conflict (stale lease, state
+    conflict), `429` a limit or the submission window was exceeded. A `5xx`
+    may appear for an unexpected server-side failure.
 
 
     **This document describes only the public client channel served at
@@ -43,9 +100,13 @@ servers:
     pathname: /falcon
     protocol: ws
     description: >
-      Default local gateway. Use `wss` behind TLS termination. The submission
-      window advertised in `welcome.submissionCredits` is configurable via the
+      Default local gateway. Use `wss` behind TLS termination. Loopback peers
+      need no credentials; every other peer must authenticate with the bearer
+      token (see `bearerToken`). The submission window advertised in
+      `welcome.submissionCredits` is configurable via the
       `NANOBPMN_STREAM_SUBMISSION_WINDOW` environment variable (default 256).
+    security:
+      - $ref: '#/components/securitySchemes/bearerToken'
 
 channels:
   falcon:
@@ -54,6 +115,49 @@ channels:
     description: >
       The single WebSocket channel. The server sends a `welcome` frame once on
       connect, then both peers exchange frames asynchronously until close.
+    bindings:
+      ws:
+        method: GET
+        query:
+          type: object
+          properties:
+            worker:
+              type: string
+              description: >
+                Default worker name for this connection, recorded on job
+                activations whose `subscribe` omits `worker`.
+    x-nano-limits:
+      # Machine-readable connection constants. Each `default`/`env` pair is
+      # pinned to the Rust constant by `asyncapi_spec_guard`.
+      submissionWindow:
+        default: 256
+        env: NANOBPMN_STREAM_SUBMISSION_WINDOW
+        description: Initial per-connection submission window (`welcome.submissionCredits`).
+      heartbeatMs:
+        default: 15000
+        description: Server heartbeat cadence (`welcome.heartbeatMs`).
+      livenessTimeoutMs:
+        default: 45000
+        env: NANOBPMN_STREAM_LIVENESS_MS
+        description: Silence after which a connection is reaped (3 × heartbeatMs).
+      maxConnections:
+        default: 4096
+        env: NANOBPMN_FALCON_MAX_CONNECTIONS
+        description: Open `/falcon` connections per gateway; beyond it the upgrade gets 503.
+      maxSubscriptions:
+        default: 256
+        env: NANOBPMN_FALCON_MAX_SUBSCRIPTIONS
+        description: Distinct job-type subscriptions per connection; beyond it 429 (corr 0).
+      maxAwaits:
+        default: 1024
+        env: NANOBPMN_FALCON_MAX_AWAITS
+        description: In-flight awaits per connection; beyond it 429 for the corr.
+      defaultJobLockMs:
+        default: 60000
+        description: Job lock applied when `subscribe.timeout` is omitted, null or 0.
+      apiToken:
+        env: NANOBPM_API_TOKEN
+        description: Bearer token required from non-loopback peers on the upgrade.
     messages:
       # client -> server
       subscribe:
@@ -95,6 +199,8 @@ operations:
     action: send
     channel:
       $ref: '#/channels/falcon'
+    security:
+      - $ref: '#/components/securitySchemes/bearerToken'
     title: Client frames (client → server)
     description: >
       Frames the client writes to the socket. `subscribe`/`jobCredits` drive the
@@ -116,6 +222,8 @@ operations:
     action: receive
     channel:
       $ref: '#/channels/falcon'
+    security:
+      - $ref: '#/components/securitySchemes/bearerToken'
     title: Server frames (server → client)
     description: >
       Frames the server writes to the socket. `welcome` arrives once on connect.
@@ -136,6 +244,16 @@ operations:
       - $ref: '#/channels/falcon/messages/serverHeartbeat'
 
 components:
+  securitySchemes:
+    bearerToken:
+      type: http
+      scheme: bearer
+      description: >
+        `Authorization: Bearer <NANOBPM_API_TOKEN>` on the WebSocket upgrade
+        request. Required from every peer except a direct loopback connection
+        (no forwarding headers, same-host `Origin` and `Host`). A missing or
+        wrong token is refused with HTTP `401` and `WWW-Authenticate: Bearer`.
+
   messages:
     # ---------------------------------------------------------------- client
     Subscribe:
@@ -238,6 +356,11 @@ components:
       name: commandResult
       title: Command result
       summary: Ack/result for a create/complete/fail/throwError/await, correlated by corr.
+      description: >
+        Normally answers the client frame carrying the same `corr`. The server
+        also sends uncorrelated results with `corr: 0`: `400` for a frame that
+        does not decode, `403` for a frame type not permitted on `/falcon`, and
+        `429` for a `subscribe` past the per-connection subscription cap.
       payload:
         $ref: '#/components/schemas/CommandResult'
     InstanceCompleted:
@@ -280,7 +403,6 @@ components:
     Subscribe:
       type: object
       required: [type, jobType]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -288,6 +410,12 @@ components:
         jobType:
           type: string
           description: The BPMN job type to receive.
+        withLease:
+          type: boolean
+          default: false
+          description: >
+            Activate pushed jobs under a lease: each pushed `job` then carries a
+            `jobLeaseToken`, which `completeJob`/`failJob`/`throwError` must echo.
         jobCredits:
           type: integer
           format: int64
@@ -301,23 +429,27 @@ components:
           nullable: true
         timeout:
           type: integer
-          format: int64
+          format: uint64
+          minimum: 0
           nullable: true
           description: >-
             Job activation lock (in milliseconds) applied to every job pushed to
-            this subscription. A null or non-positive value is treated as unset
-            and the server applies a 60000 ms default — a zero lock would make
-            each leased job instantly re-activatable and cause duplicate
-            delivery before the worker completes it.
+            this subscription. Omitted, null or 0 means unset and the server
+            applies a 60000 ms default — a zero lock would make each leased job
+            instantly re-activatable and cause duplicate delivery before the
+            worker completes it. The field is unsigned: a negative value does not
+            decode, so the whole frame is rejected with a `corr: 0` `400`
+            `commandResult`.
         worker:
           type: string
           nullable: true
-          description: Worker name recorded on activation.
+          description: >
+            Worker name recorded on activation. Falls back to the connection's
+            `?worker=` query parameter.
 
     JobCredits:
       type: object
       required: [type, jobType, n]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -332,7 +464,6 @@ components:
     CreateInstance:
       type: object
       required: [type, corr]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -374,7 +505,6 @@ components:
     CompleteJob:
       type: object
       required: [type, corr, jobKey]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -414,11 +544,26 @@ components:
           type: object
           additionalProperties: true
           nullable: true
+        adhocResult:
+          type: object
+          additionalProperties: true
+          nullable: true
+          description: >
+            Camunda `JobResult` for an ad-hoc sub-process (agentic) job: the
+            activities to activate and the completion flags. Same shape as the
+            REST `JobResultAdHocSubProcess`. Omit for ordinary jobs.
+        taskResult:
+          type: object
+          additionalProperties: true
+          nullable: true
+          description: >
+            Camunda `JobResult` for a user-task-listener job: a denial and/or
+            corrections. Same shape as the REST `JobResultUserTask`. Omit for
+            ordinary jobs.
 
     FailJob:
       type: object
       required: [type, corr, jobKey]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -448,11 +593,17 @@ components:
         errorMessage:
           type: string
           nullable: true
+        retryBackOff:
+          type: integer
+          format: int64
+          nullable: true
+          description: >
+            Back-off in milliseconds before the failed job (with retries left)
+            becomes activatable again. Omit for an immediate retry.
 
     ThrowError:
       type: object
       required: [type, corr, jobKey, errorCode]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -480,11 +631,17 @@ components:
         errorMessage:
           type: string
           nullable: true
+        variables:
+          type: object
+          additionalProperties: true
+          nullable: true
+          description: >
+            Variables set at the local scope of the catching error event
+            (Camunda `JobErrorRequest.variables`).
 
     AwaitInstance:
       type: object
       required: [type, corr, processInstanceKey]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -507,7 +664,6 @@ components:
     Welcome:
       type: object
       required: [type, submissionCredits, heartbeatMs]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -518,13 +674,13 @@ components:
           description: Initial create-side submission window for this connection.
         heartbeatMs:
           type: integer
-          format: int64
+          format: uint64
+          minimum: 0
           description: Server heartbeat cadence in milliseconds.
 
     Job:
       type: object
       required: [type, job]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -532,12 +688,27 @@ components:
         job:
           type: object
           additionalProperties: true
-          description: An activated job, same shape as REST `ActivatedJobResult`.
+          description: >
+            An activated job, same shape as REST `ActivatedJobResult`. For a
+            `withLease` subscription `jobLeaseToken` carries the lease token
+            the settling command must echo, and `deadline` is when the lock
+            (`subscribe.timeout`) expires; without a lease `jobLeaseToken` is
+            null.
+          properties:
+            jobKey:
+              $ref: '#/components/schemas/Key'
+            deadline:
+              type: integer
+              format: int64
+              description: Lock expiry, epoch milliseconds.
+            jobLeaseToken:
+              type: string
+              nullable: true
+              description: Lease token of this activation (null without `withLease`).
 
     CommandResult:
       type: object
       required: [type, corr, status]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -546,17 +717,21 @@ components:
           $ref: '#/components/schemas/Corr'
         status:
           type: integer
-          description: HTTP-equivalent status code for the command (e.g. 200, 404).
+          format: uint16
+          minimum: 0
+          description: >
+            HTTP-equivalent status code: 200 success, 400 invalid request or
+            malformed frame, 403 frame type not permitted, 404 unknown key, 409
+            conflict, 429 limit or submission window exceeded (a 5xx may appear
+            for an unexpected server failure).
         body:
           description: >
             Result payload (e.g. the create result with `processInstanceKey`) or
             an error body. Omitted when there is no body.
-          nullable: true
 
     InstanceCompleted:
       type: object
       required: [type, corr, processInstanceKey, processCompleted, variables]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -575,7 +750,6 @@ components:
     SubmissionCredits:
       type: object
       required: [type, n]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -588,24 +762,26 @@ components:
     Pressure:
       type: object
       required: [type, level]
-      additionalProperties: false
       properties:
         type:
           type: string
           const: pressure
         level:
           type: string
-          description: Coarse pressure level (e.g. "ok", "high").
+          enum: [red, green]
+          description: >
+            `red`: create admission is blocked — back off new `createInstance`
+            frames for `retryAfterMs`. `green`: pressure cleared.
         retryAfterMs:
           type: integer
-          format: int64
+          format: uint64
+          minimum: 0
           nullable: true
           description: Suggested backoff before resubmitting, if applicable.
 
     WorkerAdvice:
       type: object
       required: [type, recommendedConcurrency]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -621,7 +797,6 @@ components:
     Heartbeat:
       type: object
       required: [type]
-      additionalProperties: false
       properties:
         type:
           type: string
@@ -630,7 +805,7 @@ components:
     # ---------------------------------------------------------------- shared
     Corr:
       type: integer
-      format: int64
+      format: uint64
       minimum: 0
       description: >
         Client-chosen correlation id. The server echoes it on the matching
