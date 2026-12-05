@@ -2039,8 +2039,12 @@ impl Journal {
     /// multi-partition host re-derives the replication on restart from the
     /// deployment partition's log (which is the single durable record of the
     /// deployment). See [`Engine::install_deployment`].
-    pub fn install_deployment(&mut self, events: &[Event]) {
+    ///
+    /// Refused on a fenced journal (#2447): the partition is out of service.
+    pub fn install_deployment(&mut self, events: &[Event]) -> Result<(), EngineError> {
+        self.admit_write()?;
         self.engine.install_deployment(events);
+        Ok(())
     }
 
     /// Installs a deployment seed onto a freshly rebuilt engine, keeping every
@@ -2050,8 +2054,12 @@ impl Journal {
     /// definitions journaled under a different partition are not in `p`'s own
     /// replay, so without this the rebuilt partition's creates fail with
     /// `ProcessNotFound`. See [`Engine::install_deployment_if_newer`].
-    pub fn install_deployment_if_newer(&mut self, events: &[Event]) {
+    ///
+    /// Refused on a fenced journal (#2447): the partition is out of service.
+    pub fn install_deployment_if_newer(&mut self, events: &[Event]) -> Result<(), EngineError> {
+        self.admit_write()?;
         self.engine.install_deployment_if_newer(events);
+        Ok(())
     }
 
     /// The authoritative lean-snapshot variable store wired onto this journal,
@@ -2074,7 +2082,11 @@ impl Journal {
     /// agnostic), so a single durable copy reconstructs the definition on all of
     /// this node's partitions. Returns a [`Commit`] the caller awaits before
     /// acknowledging the install.
-    pub fn install_deployment_durable(&mut self, events: &[Event]) -> Commit {
+    ///
+    /// A fenced journal refuses the install BEFORE touching the engine, and a
+    /// write that fences it fails the install (#2447 review): either way the
+    /// caller must not acknowledge it.
+    pub fn install_deployment_durable(&mut self, events: &[Event]) -> Result<Commit, EngineError> {
         self.install_deployment_durable_ref(events, None)
     }
 
@@ -2086,7 +2098,8 @@ impl Journal {
         &mut self,
         events: &[Event],
         operation_reference: Option<i64>,
-    ) -> Commit {
+    ) -> Result<Commit, EngineError> {
+        self.admit_write()?;
         self.engine.install_deployment(events);
         let deployed: Vec<Event> = events
             .iter()
@@ -4044,18 +4057,27 @@ impl Journal {
     /// refcount bump rather than a deep copy of the (up to 50 KB) payloads — the
     /// single command thread never clones them. Empty batches and in-memory
     /// journals are already durable, so they return a ready commit.
-    fn persist(&mut self, events: &Arc<Vec<Event>>) -> Commit {
+    fn persist(&mut self, events: &Arc<Vec<Event>>) -> Result<Commit, EngineError> {
         self.persist_with(events, None)
     }
 
-    /// Fails a command whose own write just fenced the journal (a refused
-    /// oversized batch, #2447 review) as an apply ERROR, not a `Failed` commit:
-    /// callers that only `wait()` on the commit (which resolves either way)
-    /// would otherwise report success and run routing side effects for events
-    /// that were never journaled. Same retryable error as the entry fence.
-    fn fail_if_fenced(&self) -> Result<(), EngineError> {
+    /// THE fenced-write choke point (#2447): every engine mutation on this
+    /// journal — a command apply, a timer tick, a deployment install, a lease
+    /// recovery, an incident — is admitted here first, and every durable write
+    /// passes it again inside [`persist_with`](Self::persist_with). Once the
+    /// journal is fenced (an aborted Raft entry, #1405, or a refused non-Raft
+    /// batch) its live state is ahead of the durable log, so the partition is
+    /// OUT OF SERVICE: nothing may mutate it or report a write durable until it
+    /// is rebuilt from disk. The refusal is a typed, retryable
+    /// [`EngineError::PartitionFenced`] (503 on every surface), and the
+    /// `#[must_use]` `Result` makes the compiler flag any caller that would
+    /// drop it and act as if the mutation happened.
+    #[must_use = "a fenced journal refused the mutation; the caller must not act as if it happened"]
+    fn admit_write(&self) -> Result<(), EngineError> {
         if self.fenced {
-            return Err(EngineError::InstanceUnavailable { instance_key: 0 });
+            return Err(EngineError::PartitionFenced {
+                partition: self.partition_id,
+            });
         }
         Ok(())
     }
@@ -4066,14 +4088,12 @@ impl Journal {
         &mut self,
         events: &Arc<Vec<Event>>,
         operation_reference: Option<i64>,
-    ) -> Commit {
-        if self.fenced {
-            // A fenced journal (#1405, or a refused batch below) holds live
-            // state the log never saw: no further write may report durable.
-            return Commit::failed();
-        }
+    ) -> Result<Commit, EngineError> {
+        // A fenced journal (#1405, or a refused batch below) holds live state
+        // the log never saw: no further write may report durable.
+        self.admit_write()?;
         if events.is_empty() {
-            return Commit::ready();
+            return Ok(Commit::ready());
         }
 
         // Build (and atomically frame) the durable bytes BEFORE exporting: an
@@ -4118,7 +4138,7 @@ impl Journal {
                         // outbox drainer can never report the refused batch
                         // durable (#2447 review).
                         self.fenced = true;
-                        return Commit::failed();
+                        return self.admit_write().map(|()| Commit::failed());
                     }
                 }
             } else {
@@ -4149,13 +4169,13 @@ impl Journal {
             // No writer: trivially durable only for a journal that never
             // persisted (in-memory); a durable journal whose writer is gone
             // must not report the write it never enqueued as durable (#1582).
-            return if self.durable {
+            return Ok(if self.durable {
                 Commit::failed()
             } else {
                 Commit::ready()
-            };
+            });
         };
-        self.send_write(bytes, events, shared_backed)
+        Ok(self.send_write(bytes, events, shared_backed))
     }
 
     /// Serializes `events` to the journal's newline-terminated record format
@@ -4270,11 +4290,9 @@ impl Journal {
         operation_reference: Option<i64>,
         terminal_deadlines: &BTreeMap<Key, u64>,
     ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
-        if self.fenced {
-            // Environmental + retryable: a peer (or this replica once rebuilt
-            // from its journal) applies the command; this one must not (#1405).
-            return Err(EngineError::InstanceUnavailable { instance_key: 0 });
-        }
+        // Environmental + retryable: a peer (or this replica once rebuilt
+        // from its journal) applies the command; this one must not (#1405).
+        self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
         // Commands whose eventless success restates an earlier write: a job
         // settlement replay (#1181), or a deduplicated routed redelivery
@@ -4364,9 +4382,12 @@ impl Journal {
         let commit = if events.is_empty() && settles_job {
             self.barrier()
         } else {
-            self.persist_with(&events, operation_reference)
+            // A write refused here fences the journal and fails the command
+            // as an apply ERROR, not a `Failed` commit (#2447 review): callers
+            // that only `wait()` would otherwise report success and route
+            // events that were never journaled.
+            self.persist_with(&events, operation_reference)?
         };
-        self.fail_if_fenced()?;
         self.maybe_spill();
         Ok((events, commit))
     }
@@ -4424,6 +4445,7 @@ impl Journal {
             // the entry exactly as `persist` would forward it.
             let _ = refs;
             self.persist(&events)
+                .map_err(|e| io::Error::other(e.to_string()))?
         };
         self.engine.set_raft_applied(index, raft_state);
         self.maybe_spill();
@@ -4540,13 +4562,10 @@ impl Journal {
         &mut self,
         command: Command,
     ) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
-        if self.fenced {
-            return Err(EngineError::InstanceUnavailable { instance_key: 0 });
-        }
+        self.admit_write()?;
         self.ensure_resident_for_command(&command)?;
         let events = Arc::new(self.engine.apply_command(command)?);
-        let commit = self.persist(&events);
-        self.fail_if_fenced()?;
+        let commit = self.persist(&events)?;
         self.maybe_spill();
         Ok((events, commit))
     }
@@ -4820,7 +4839,7 @@ impl Journal {
         now: u64,
         fetch_variables: Vec<String>,
     ) -> Vec<ActivatedJob> {
-        if self.fenced {
+        if self.admit_write().is_err() {
             // Fenced after an aborted entry (#1405): the resident state holds a
             // non-durable prefix; never hand its jobs to a worker.
             return Vec::new();
@@ -4846,7 +4865,7 @@ impl Journal {
         now: u64,
         with_lease: bool,
     ) -> Vec<Key> {
-        if self.fenced {
+        if self.admit_write().is_err() {
             return Vec::new(); // see `activate_jobs_with_fetch` (#1405)
         }
         self.rehydrate_activation_candidates(job_type, max_jobs);
@@ -5133,10 +5152,12 @@ impl Journal {
     /// events (timers are durable business facts). Mirrors
     /// [`Engine::trigger_timers`]; returns the events produced (empty if none
     /// were due) and their [`Commit`].
-    pub fn trigger_timers(&mut self, now: u64) -> (Arc<Vec<Event>>, Commit) {
-        if self.fenced {
-            return (Arc::new(Vec::new()), Commit::ready());
-        }
+    ///
+    /// A fenced journal refuses the tick ([`EngineError::PartitionFenced`]),
+    /// and so does a tick whose own write fences it (#2447 review): the
+    /// caller must then neither route nor act on the fired events.
+    pub fn trigger_timers(&mut self, now: u64) -> Result<(Arc<Vec<Event>>, Commit), EngineError> {
+        self.admit_write()?;
         // Same preparation as the applied `TriggerTimers` command (#2104
         // review): page in due cold instances, every fired instance's
         // ancestor chain and its whole call-activity tree, so a cascade to a
@@ -5147,11 +5168,11 @@ impl Journal {
             .ensure_resident_for_command(&Command::TriggerTimers { now })
             .is_err()
         {
-            return (Arc::new(Vec::new()), Commit::ready());
+            return Ok((Arc::new(Vec::new()), Commit::ready()));
         }
         let events = Arc::new(self.engine.trigger_timers(now));
-        let commit = self.persist(&events);
-        (events, commit)
+        let commit = self.persist(&events)?;
+        Ok((events, commit))
     }
 
     /// Whether any timer — hot or cold — is due at or before `now`. The Raft
@@ -5278,7 +5299,11 @@ impl Journal {
 
     /// Releases only token-free, volatile activation locks without journaling.
     /// Token-bearing leases must expire through a durable command.
+    /// Nothing on a fenced journal (#2447): the partition is out of service.
     pub fn expire_jobs(&mut self, now: u64) -> Vec<Event> {
+        if self.admit_write().is_err() {
+            return Vec::new();
+        }
         self.engine.expire_jobs_by_durability(now, false)
     }
 
@@ -5407,7 +5432,8 @@ impl Journal {
         // the engine would refuse it anyway, and rehydrating first would churn
         // a cold instance in and out on every digest tick until the longest
         // lease in the digest expires.
-        if deadline <= now {
+        // A fenced journal (#2447) is out of service: restore nothing.
+        if deadline <= now || self.admit_write().is_err() {
             return false;
         }
         if let Some(instance) = self
@@ -5612,6 +5638,11 @@ impl Journal {
     fn raise_quarantine_incident(&mut self, key: Key, context: &str) {
         let cold = self.engine.instance(key).is_none()
             && self.cold.as_ref().is_some_and(|c| c.index.contains(key));
+        if let Err(error) = self.admit_write() {
+            // Out of service (#2447): the rebuild from disk re-detects the loss.
+            tracing::error!(instance_key = key, %error, "quarantine incident skipped");
+            return;
+        }
         let command = if cold {
             Command::QuarantineColdOrphan { instance_key: key }
         } else {
@@ -5625,7 +5656,15 @@ impl Journal {
                 // The incident's durability is carried by the writer's ordered
                 // group commit (any later barrier covers it); nothing here waits
                 // on it, so abandon the receipt explicitly (#1855).
-                self.persist(&Arc::new(events)).detach();
+                match self.persist(&Arc::new(events)) {
+                    Ok(commit) => commit.detach(),
+                    Err(error) => {
+                        // The incident's own write fenced the journal: the
+                        // partition is out of service; leave the index as is.
+                        tracing::error!(instance_key = key, %error, "quarantine incident not journaled");
+                        return;
+                    }
+                }
                 if cold && let Some(cold) = self.cold.as_mut() {
                     cold.index.remove(key);
                 }
@@ -5815,7 +5854,7 @@ impl Journal {
     /// may have re-spilled it right after activation (`maybe_spill`), and a
     /// healthy activation must not be withheld for that.
     pub fn resident_activated_job(&mut self, job_key: Key) -> Option<ActivatedJob> {
-        if self.fenced {
+        if self.admit_write().is_err() {
             return None; // see `activate_jobs_with_fetch` (#1405)
         }
         let mut job = self.engine.activated_job(job_key)?;
@@ -6812,9 +6851,11 @@ mod tests {
         // Kill the writer: a real write and a barrier now fail to enqueue, so
         // both must report NOT durable (never hang, never "settled").
         journal.kill_writer();
-        let write_commit = journal.persist(&Arc::new(vec![Event::ProcessInstanceCompleted {
-            instance_key: 1,
-        }]));
+        let write_commit = journal
+            .persist(&Arc::new(vec![Event::ProcessInstanceCompleted {
+                instance_key: 1,
+            }]))
+            .expect("an unfenced journal admits the write");
         assert!(
             !write_commit.wait_durable().await,
             "a write that never reached the writer is not durable"
@@ -7991,7 +8032,7 @@ mod tests {
                 force_mixed_residency(&mut journal, &[idle_key], &cold);
                 let now = 1_000_000;
                 let events = if via_api {
-                    journal.trigger_timers(now).0.to_vec()
+                    journal.trigger_timers(now).unwrap().0.to_vec()
                 } else {
                     journal
                         .apply_synced(Command::TriggerTimers { now })
@@ -14176,7 +14217,7 @@ mod tests {
         // `wait()`s its commit can never report success or run side effects
         // for the never-journaled batch (#2447 review).
         assert!(
-            matches!(result, Err(EngineError::InstanceUnavailable { .. })),
+            matches!(result, Err(EngineError::PartitionFenced { .. })),
             "an oversized batch must fail the command closed"
         );
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -14212,11 +14253,165 @@ mod tests {
             "a fenced journal must reject the timer-driven expiry too"
         );
         assert!(
-            !rt.block_on(j.persist(&Arc::new(Vec::new())).wait_durable()),
-            "an eventless write after a refused batch must not report durable"
+            matches!(
+                j.persist(&Arc::new(Vec::new())),
+                Err(EngineError::PartitionFenced { .. })
+            ),
+            "an eventless write after a refused batch must be refused"
         );
         assert!(rx.try_recv().is_err(), "nothing exported after the fence");
         assert!(!deploy.is_empty());
+        drop(j);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A segmented journal fenced by a refused oversized batch (#2447), with
+    /// `demo` deployed and one instance parked at its service task.
+    fn fenced_segmented_journal(name: &str) -> (Journal, std::path::PathBuf) {
+        let dir = temp_dir_1556(name);
+        let (mut j, _) = Journal::open_segmented(&dir).unwrap();
+        j.apply_command_ref_at(Command::DeployProcess(demo()), 1, None)
+            .unwrap()
+            .1
+            .blocking_wait();
+        j.apply_command_ref_at(Command::create_instance("demo"), 2, None)
+            .unwrap()
+            .1
+            .blocking_wait();
+        crate::seglog::TEST_FRAME_CAP.with(|cap| cap.set(Some(1)));
+        let refused = j.apply_command_ref_at(Command::create_instance("demo"), 3, None);
+        crate::seglog::TEST_FRAME_CAP.with(|cap| cap.set(None));
+        assert!(matches!(refused, Err(EngineError::PartitionFenced { .. })));
+        assert!(j.is_fenced());
+        (j, dir)
+    }
+
+    /// #2447 (human decision A): once fenced, the partition is OUT OF SERVICE
+    /// — EVERY mutation entry point is refused through the one `admit_write`
+    /// choke point with the typed `PartitionFenced`, and none of them touches
+    /// the engine (its full snapshot is unchanged).
+    #[test]
+    fn fenced_journal_refuses_every_mutation_entry_point() {
+        let (mut j, dir) = fenced_segmented_journal("fenced-entry-points");
+        let fingerprint = |j: &Journal| format!("{:?}", j.engine_snapshot());
+        let before = fingerprint(&j);
+        let other = ProcessBuilder::new("other")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let deployed = Journal::in_memory()
+            .apply_synced(Command::DeployProcess(other))
+            .unwrap()
+            .to_vec();
+        let fenced = |r: Result<(), EngineError>, what: &str| {
+            assert!(
+                matches!(r, Err(EngineError::PartitionFenced { .. })),
+                "{what} must be refused as PartitionFenced, got {r:?}"
+            );
+        };
+        fenced(
+            j.apply_command(Command::create_instance("demo"))
+                .map(|_| ()),
+            "apply_command",
+        );
+        fenced(
+            j.apply_command_at(Command::create_instance("demo"), 4)
+                .map(|_| ()),
+            "apply_command_at",
+        );
+        fenced(
+            j.apply_command_stamped_at(
+                Command::ExpireJobsByDurability {
+                    now: 4,
+                    durable: true,
+                },
+                4,
+                None,
+                &BTreeMap::new(),
+            )
+            .map(|_| ()),
+            "apply_command_stamped_at",
+        );
+        fenced(j.trigger_timers(5).map(|_| ()), "trigger_timers");
+        fenced(j.install_deployment(&deployed), "install_deployment");
+        fenced(
+            j.install_deployment_if_newer(&deployed),
+            "install_deployment_if_newer",
+        );
+        fenced(
+            j.install_deployment_durable(&deployed).map(|_| ()),
+            "install_deployment_durable",
+        );
+        fenced(
+            j.install_deployment_durable_ref(&deployed, Some(7))
+                .map(|_| ()),
+            "install_deployment_durable_ref",
+        );
+        assert!(j.expire_jobs(u64::MAX).is_empty(), "expire_jobs");
+        assert!(
+            !j.recover_lease(1, u64::MAX, "w".into(), 5),
+            "recover_lease"
+        );
+        assert!(
+            j.activate_jobs_with_fetch("demo-work", "w", 10, 1_000, 5, Vec::new())
+                .is_empty(),
+            "activate_jobs_with_fetch"
+        );
+        assert!(
+            j.select_activatable_job_keys("demo-work", 10, 5, true)
+                .is_empty(),
+            "select_activatable_job_keys"
+        );
+        assert_eq!(
+            fingerprint(&j),
+            before,
+            "a refused mutation changed the engine"
+        );
+        drop(j);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2447 review: a timer tick whose OWN write exceeds the frame cap fences
+    /// the journal and fails the tick as an error, so the caller never routes
+    /// the fired events (which were never journaled) to other partitions.
+    #[test]
+    fn timer_tick_over_the_frame_cap_fails_the_tick() {
+        let dir = temp_dir_1556("timer-frame-cap");
+        let (mut j, _) = Journal::open_segmented(&dir).unwrap();
+        let def = ProcessBuilder::new("t")
+            .start_event("s")
+            .timer_intermediate_catch_event("wait", 5)
+            .service_task("work", "t-work")
+            .end_event("e")
+            .connect("s", "wait")
+            .connect("wait", "work")
+            .connect("work", "e")
+            .build()
+            .unwrap();
+        j.apply_command_ref_at(Command::DeployProcess(def), 1, None)
+            .unwrap()
+            .1
+            .blocking_wait();
+        j.apply_command_ref_at(Command::create_instance("t"), 2, None)
+            .unwrap()
+            .1
+            .blocking_wait();
+        crate::seglog::TEST_FRAME_CAP.with(|cap| cap.set(Some(1)));
+        let tick = j.trigger_timers(1_000_000);
+        crate::seglog::TEST_FRAME_CAP.with(|cap| cap.set(None));
+        assert!(
+            matches!(tick, Err(EngineError::PartitionFenced { .. })),
+            "a refused timer batch must fail the tick, got {:?}",
+            tick.as_ref().map(|(e, _)| e.len())
+        );
+        assert!(j.is_fenced());
+        // Out of service: the next tick is refused before mutating anything.
+        assert!(matches!(
+            j.trigger_timers(2_000_000),
+            Err(EngineError::PartitionFenced { .. })
+        ));
         drop(j);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14329,7 +14524,7 @@ mod tests {
                     Some(_) => j.install_deployment_durable_ref(&deployed, reference),
                     None => j.install_deployment_durable(&deployed),
                 };
-                c.blocking_wait();
+                c.unwrap().blocking_wait();
                 let records = segment_records_1556(&dir);
                 assert_eq!(records.len(), expected.len());
                 assert_run_refs(&records, 0, &expected, reference);
@@ -14409,6 +14604,7 @@ mod tests {
         // the gap parks on the form-binding incident (no task yet).
         let mut peer = Journal::in_memory();
         peer.install_deployment_durable(&process_events)
+            .unwrap()
             .blocking_wait();
         let created = peer
             .apply_synced(Command::create_instance("staged"))
@@ -14429,6 +14625,7 @@ mod tests {
         // Batch 2 (the form) lands; resolving the incident redrives the
         // activation body, which now resolves the form key.
         peer.install_deployment_durable(&form_events)
+            .unwrap()
             .blocking_wait();
         let incident_key = created
             .iter()

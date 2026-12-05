@@ -1954,14 +1954,15 @@ async fn handle_client_frame(
             events,
             operation_reference,
         } => {
-            server
+            // #2447 review: a fenced or non-durable install is a non-2xx.
+            let (status, body) = match server
                 .install_replicated_deployment(events, operation_reference)
-                .await;
-            conn.send(ServerFrame::CommandResult {
-                corr,
-                status: 200,
-                body: None,
-            });
+                .await
+            {
+                Ok(()) => (200, None),
+                Err((status, detail)) => (status, Some(Value::from(detail))),
+            };
+            conn.send(ServerFrame::CommandResult { corr, status, body });
         }
         ClientFrame::PublishMessage {
             corr,

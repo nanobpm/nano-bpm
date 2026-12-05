@@ -4909,7 +4909,9 @@ impl ServerImpl {
             let replication = deployment_replication_events(&journals[0]);
             if !replication.is_empty() {
                 for journal in journals.iter_mut().skip(1) {
-                    journal.install_deployment(&replication);
+                    if let Err(e) = journal.install_deployment(&replication) {
+                        tracing::error!(error = %e, "deployment install refused: partition fenced (#2447)");
+                    }
                 }
             }
         }
@@ -24332,7 +24334,7 @@ impl ServerImpl {
         &self,
         events: Vec<Event>,
         operation_reference: Option<i64>,
-    ) {
+    ) -> Result<(), (u16, String)> {
         // ONE detached owner task (#1855): the durable receipt is held across
         // the sibling lifecycle/actor awaits and the Raft fan-out, so cancelling
         // the caller mid-install must neither drop a pending `Commit` nor
@@ -24348,7 +24350,7 @@ impl ServerImpl {
                 "ignoring an out-of-log deployment broadcast under Raft (#2284); partition \
                  logs deliver deployments"
             );
-            return;
+            return Ok(());
         }
         let owner = self.clone();
         let task = tokio::spawn(async move {
@@ -24361,14 +24363,28 @@ impl ServerImpl {
                 .await;
             // Under Raft (RF>1) also fan into any follower replica engine actors.
             owner.install_into_raft_replicas(&events).await;
-            if let Some(durable) = durable {
-                durable.wait().await;
+            // #2447 review: the receiver acknowledges only a DURABLE install;
+            // a fenced partition (refused before mutation) or a write that
+            // never became durable is a retryable 503, never a 200.
+            match durable {
+                None => Ok(()),
+                Some(Err(e)) => Err((503, e.to_string())),
+                Some(Ok(commit)) => {
+                    if commit.wait_durable().await {
+                        Ok(())
+                    } else {
+                        Err((503, "the replicated deployment install did not become durable on this node; retry".to_string()))
+                    }
+                }
             }
         });
-        if let Err(e) = task.await
-            && e.is_panic()
-        {
-            std::panic::resume_unwind(e.into_panic());
+        match task.await {
+            Ok(outcome) => outcome,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            Err(e) => Err((
+                503,
+                format!("deployment install task did not complete: {e}"),
+            )),
         }
     }
 
@@ -24392,7 +24408,7 @@ impl ServerImpl {
         events: &Arc<Vec<Event>>,
         operation_reference: Option<i64>,
         skip_p0: bool,
-    ) -> Option<Commit> {
+    ) -> Option<Result<Commit, EngineError>> {
         let handles: Vec<DeepthiHandle> = self
             .engine
             .topology()
@@ -24412,15 +24428,34 @@ impl ServerImpl {
                 })
                 .await
         };
+        // A fenced owner (#2447) refused the durable copy before touching its
+        // engine: install nothing on the siblings either, and report it.
+        let durable = match durable {
+            Ok(commit) => commit,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut refused = None;
         for handle in handles.iter().skip(1) {
             let events = Arc::clone(events);
             // Each sibling install under its own shared guard.
             let _lifecycle = handle.lifecycle_shared().await;
-            handle
+            let installed = handle
                 .with(move |journal| journal.install_deployment(&events))
                 .await;
+            // A fenced sibling is out of service; the others still install,
+            // but the install as a whole is reported refused.
+            if let Err(e) = installed {
+                refused.get_or_insert(e);
+            }
         }
-        Some(durable)
+        match refused {
+            None => Some(Ok(durable)),
+            Some(e) => {
+                // The durable copy is still owed its settlement (#1855).
+                durable.detach();
+                Some(Err(e))
+            }
+        }
     }
 
     /// Forwards a deploy to the partition-0 owner over the Falcon protocol and
@@ -26867,8 +26902,10 @@ impl ServerImpl {
             handle.try_with(move |journal| {
                 journal.replace_engine(rebuilt);
                 journal.set_num_partitions(num_partitions);
-                if !seed.is_empty() {
-                    journal.install_deployment_if_newer(&seed);
+                if !seed.is_empty()
+                    && let Err(e) = journal.install_deployment_if_newer(&seed)
+                {
+                    tracing::error!(error = %e, "deployment install refused: partition fenced (#2447)");
                 }
             }),
         )
@@ -27364,7 +27401,12 @@ impl ServerImpl {
                 .install_into_owned_partitions_durably(events, None, true)
                 .await
             {
-                durable.wait().await;
+                match durable {
+                    Ok(commit) => commit.wait().await,
+                    Err(e) => {
+                        tracing::error!(error = %e, "deployment not installed into owned partitions")
+                    }
+                }
             }
             return;
         }
@@ -27384,9 +27426,12 @@ impl ServerImpl {
             // lands before the read or in the swapped-in engine — never in
             // between, where the swap would silently drop it.
             let _lifecycle = handle.lifecycle_shared().await;
-            handle
+            if let Err(e) = handle
                 .with(move |journal| journal.install_deployment(&events))
-                .await;
+                .await
+            {
+                tracing::error!(error = %e, "deployment install refused: partition fenced (#2447)");
+            }
         }
     }
 
@@ -27651,8 +27696,11 @@ impl ServerImpl {
         // would turn the logged deploy into an idempotent no-op on this replica
         // (no message-start subscription, no timer-start arming) and diverge it
         // from its leader.
-        if !log_deployed && !seed.is_empty() {
-            journal.install_deployment(&seed);
+        if !log_deployed
+            && !seed.is_empty()
+            && let Err(e) = journal.install_deployment(&seed)
+        {
+            tracing::error!(error = %e, "deployment install refused: partition fenced (#2447)");
         }
         let handle = DeepthiHandle::spawn(journal, p, None);
         if log_deployed {
@@ -27751,9 +27799,12 @@ impl ServerImpl {
         if !reseed.is_empty() {
             // The exclusive init guard already excludes every concurrent
             // fan-in and rebuild (#1473).
-            handle
+            if let Err(e) = handle
                 .with(move |journal| journal.install_deployment_if_newer(&reseed))
-                .await;
+                .await
+            {
+                tracing::error!(error = %e, "deployment install refused: partition fenced (#2447)");
+            }
         }
         drop(init_guard);
         Some(handle)
@@ -28576,9 +28627,12 @@ impl ServerImpl {
             // lands before the read or in the swapped-in engine — never in
             // between, where the swap would silently drop it.
             let _lifecycle = handle.lifecycle_shared().await;
-            handle
+            if let Err(e) = handle
                 .with(move |journal| journal.install_deployment(&events))
-                .await;
+                .await
+            {
+                tracing::error!(error = %e, "deployment install refused: partition fenced (#2447)");
+            }
         }
     }
 
@@ -29190,6 +29244,11 @@ impl ServerImpl {
                 event_gateway_runtime_gate(self.engine.topology(), &self.peers).await;
             futures_util::future::join_all(self.engine.all().iter().map(|handle| {
                 handle.with(move |journal| {
+                    // #2447: a fenced journal's partition is OUT OF SERVICE
+                    // until rebuilt from disk — the tick skips it whole.
+                    if journal.is_fenced() {
+                        return (false, Vec::new());
+                    }
                     // Without Raft this journal is the partition's only
                     // replica: reconcile the lenient flag directly (#1661).
                     reconcile_lenient_completion_local(journal, lenient, now);
@@ -29201,7 +29260,17 @@ impl ServerImpl {
                     journal.set_message_correlation_ack_v2(ack_v2);
                     // The cluster-wide #2404 capability gate.
                     journal.set_start_dispatch_ack(start_ack);
-                    let (fired, commit) = journal.trigger_timers(now);
+                    let (fired, commit) = match journal.trigger_timers(now) {
+                        Ok(fired) => fired,
+                        Err(e) => {
+                            // #2447 review: the journal refused the tick (or
+                            // the tick's own write fenced it). Its fired
+                            // events were never journaled, so nothing of this
+                            // tick may be routed or acted on: stop here.
+                            tracing::error!(error = %e, "timer tick refused: partition fenced");
+                            return (false, Vec::new());
+                        }
+                    };
                     // Fire-and-forget tick: nothing reads disk after it and
                     // follow-ups are re-derived from engine state (#1855).
                     commit.detach();
@@ -40146,10 +40215,12 @@ async fn host_legacy_partition_owner(
         let events = source
             .with(|journal| deployment_replication_events(journal))
             .await;
-        if !events.is_empty() {
-            seed_target
+        if !events.is_empty()
+            && let Err(e) = seed_target
                 .with(move |journal| journal.install_deployment_if_newer(&events))
-                .await;
+                .await
+        {
+            tracing::error!(error = %e, "deployment install refused: partition fenced (#2447)");
         }
     }
     // Stamp the marker BEFORE replication is released (fail closed): once the
@@ -40706,7 +40777,10 @@ mod clustered_startup_tests {
             .deploy_partition()
             .with(|journal| deployment_replication_events(journal))
             .await;
-        node1.install_replicated_deployment(events, None).await;
+        node1
+            .install_replicated_deployment(events, None)
+            .await
+            .expect("deployment install");
 
         // Every historical key resolves on EVERY partition the peer owns — the
         // same resolution the deployment partition offers.
@@ -41188,7 +41262,9 @@ mod clustered_startup_tests {
         // the log's deletion copy then removes it; a replica that already
         // holds the tombstone ignores the seeded version.
         let mut fresh = Journal::in_memory_partition(1);
-        fresh.install_deployment(&events);
+        fresh
+            .install_deployment(&events)
+            .expect("deployment install");
         assert!(fresh.engine().state().process_by_key(v2_key).is_some());
         fresh
             .apply_command(Command::DeleteResource {
@@ -41201,7 +41277,9 @@ mod clustered_startup_tests {
             .1
             .blocking_wait();
         assert!(fresh.engine().state().process_by_key(v2_key).is_none());
-        fresh.install_deployment(&events);
+        fresh
+            .install_deployment(&events)
+            .expect("deployment install");
         assert!(
             fresh.engine().state().process_by_key(v2_key).is_none(),
             "the tombstone keeps a re-seed from resurrecting it"
@@ -43088,6 +43166,153 @@ mod clustered_startup_tests {
         );
     }
 
+    /// Fences every journal `node` hosts, as an aborted Raft entry (#1405) or a
+    /// refused non-Raft batch (#2447) leaves it.
+    async fn fence_all_journals(node: &ServerImpl) {
+        for h in node.engine.all() {
+            h.with(|j| {
+                j.begin_raft_entry();
+                j.abort_raft_entry();
+                assert!(j.is_fenced());
+            })
+            .await;
+        }
+    }
+
+    /// Every journal's full engine snapshot, to prove a refusal mutated nothing.
+    async fn engine_fingerprint(node: &ServerImpl) -> Vec<String> {
+        let mut out = Vec::new();
+        for h in node.engine.all() {
+            out.push(h.with(|j| format!("{:?}", j.engine_snapshot())).await);
+        }
+        out
+    }
+
+    /// #2447 (human decision A): a fenced partition is OUT OF SERVICE — the
+    /// local (non-Raft) tick skips it whole: no timer fires, no lease is
+    /// reclaimed, nothing is routed. The same seed unfenced fires (the
+    /// non-vacuity half of `raft_tick_with_empty_registry_journals_nothing`).
+    #[tokio::test]
+    async fn fenced_partition_tick_mutates_nothing() {
+        let node = clustered_node(0);
+        let t0 = 1_000_000;
+        seed_due_timer_and_lease(&node, t0, 10).await;
+        fence_all_journals(&node).await;
+        let before = engine_fingerprint(&node).await;
+        let outcomes = node.clock_tick(TickPath::Local, t0 + 60_000, true).await;
+        assert!(
+            outcomes.iter().all(|(p, r)| !p && r.is_empty()),
+            "a fenced partition's tick must produce and route nothing: {outcomes:?}"
+        );
+        assert_eq!(engine_fingerprint(&node).await, before);
+    }
+
+    /// #2447: a REST create into a fenced partition is a retryable 503 naming
+    /// the fence, and applies nothing.
+    #[tokio::test]
+    async fn fenced_partition_rest_create_is_503_and_mutates_nothing() {
+        let node = ServerImpl::default();
+        fence_all_journals(&node).await;
+        let before = engine_fingerprint(&node).await;
+        let body =
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
+                models::ProcessInstanceCreationInstructionById::new("demo".to_string()),
+            );
+        let resp = node
+            .create_process_instance_impl(&body)
+            .await
+            .expect("create returns a response");
+        match resp {
+            apis::process_instance::CreateProcessInstanceResponse::Status503_TheServiceIsCurrentlyUnavailable(p) => {
+                assert!(format!("{p:?}").contains("fenced"), "503 must name the fence: {p:?}");
+            }
+            other => panic!("a fenced create must be a 503, got {other:?}"),
+        }
+        assert_eq!(engine_fingerprint(&node).await, before);
+    }
+
+    /// #2447 review: a replicated deployment install into a fenced owner
+    /// partition is refused BEFORE any engine (owner or sibling) is touched,
+    /// and reported as a 503 instead of an acknowledged install.
+    #[tokio::test]
+    async fn fenced_owner_refuses_replicated_deployment_install() {
+        let node1 = clustered_node(1);
+        fence_all_journals(&node1).await;
+        let before = engine_fingerprint(&node1).await;
+        let outcome = node1
+            .install_replicated_deployment(demo_deployment_events().await, None)
+            .await;
+        match outcome {
+            Err((503, detail)) => assert!(detail.contains("fenced"), "{detail}"),
+            other => panic!("a fenced install must be refused with 503, got {other:?}"),
+        }
+        assert_eq!(engine_fingerprint(&node1).await, before);
+    }
+
+    /// #2447: a fenced SIBLING partition leaves the install refused (503)
+    /// even though the healthy owner took its durable copy; the fenced
+    /// sibling itself is untouched.
+    #[tokio::test]
+    async fn fenced_sibling_refuses_replicated_deployment_install() {
+        let node1 = clustered_node(1);
+        let sibling = node1.engine.all()[1].clone();
+        sibling
+            .with(|j| {
+                j.begin_raft_entry();
+                j.abort_raft_entry();
+            })
+            .await;
+        let before = sibling.with(|j| format!("{:?}", j.engine_snapshot())).await;
+        let outcome = node1
+            .install_replicated_deployment(demo_deployment_events().await, None)
+            .await;
+        assert!(matches!(outcome, Err((503, _))), "{outcome:?}");
+        assert_eq!(
+            sibling.with(|j| format!("{:?}", j.engine_snapshot())).await,
+            before
+        );
+    }
+
+    /// #2447 review: over the wire, the Falcon `InstallDeployment` receiver
+    /// answers a fenced install with a non-2xx (503 naming the fence) instead
+    /// of the unconditional 200 it used to send.
+    #[tokio::test]
+    async fn falcon_install_deployment_into_fenced_peer_is_503() {
+        let node1 = clustered_node(1);
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(node1.clone(), registry.clone());
+        let app = peer_facing_app(node1.clone(), registry);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let port = listener.local_addr().expect("local addr").port();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec!["http://unused".into(), format!("http://127.0.0.1:{port}")],
+            num_partitions: 4,
+            replication_factor: 1,
+        };
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        let node0 = build_server_in_memory(journals, topology);
+        fence_all_journals(&node1).await;
+        let before = engine_fingerprint(&node1).await;
+        let link = node0.peers.link(1).await.expect("link to the peer");
+        let reply = link
+            .install_deployment(demo_deployment_events().await, None)
+            .await
+            .expect("the peer answers");
+        assert_eq!(reply.status, 503, "{reply:?}");
+        assert!(format!("{:?}", reply.body).contains("fenced"), "{reply:?}");
+        assert_eq!(engine_fingerprint(&node1).await, before);
+    }
+
     /// #2054 red/green: a Raft-mode node ticked mid-bootstrap (EMPTY Raft
     /// registry) through the real tick body with a due timer and an expired
     /// durable lease journals NOTHING: the timer and lease are untouched and
@@ -43240,7 +43465,7 @@ mod clustered_startup_tests {
         // Release the rebuild hold: the install proceeds and the definition
         // lands on every owned partition.
         drop(exclusive);
-        install.await;
+        install.await.expect("deployment install");
         for handle in node1.engine.all() {
             let n = handle.with(|j| j.state().processes.len()).await;
             assert!(
@@ -43346,7 +43571,10 @@ mod clustered_startup_tests {
         // Installing the broadcast deployment makes the peer able to create.
         let events = demo_deployment_events().await;
         assert!(!events.is_empty());
-        node1.install_replicated_deployment(events, None).await;
+        node1
+            .install_replicated_deployment(events, None)
+            .await
+            .expect("deployment install");
 
         let (key, completed) = node1
             .create_for_stream(Some("demo".into()), None, Default::default())
@@ -43481,7 +43709,10 @@ mod clustered_startup_tests {
                 _ => None,
             })
             .expect("the seeded demo deployment");
-        node1.install_replicated_deployment(events, None).await;
+        node1
+            .install_replicated_deployment(events, None)
+            .await
+            .expect("deployment install");
 
         // The call returns once its inline attempts are exhausted; the peer
         // was down for all of them, so only a retry can still reach it.
@@ -45210,7 +45441,8 @@ mod clustered_startup_tests {
             .expect("deploy on the owner");
         node1
             .install_replicated_deployment(events.to_vec(), None)
-            .await;
+            .await
+            .expect("deployment install");
 
         // Serve both nodes' falcon endpoints on their pre-bound ports.
         for (server, listener) in [(node0.clone(), l0), (node1.clone(), l1)] {
@@ -52599,7 +52831,8 @@ mod clustered_startup_tests {
             .expect("deploy on the owner");
         node1
             .install_replicated_deployment(events.to_vec(), None)
-            .await;
+            .await
+            .expect("deployment install");
 
         // Publish many distinctly-keyed messages at the owner; each fires the
         // message-start subscription on partition 0 and dispatches the created
@@ -53930,7 +54163,8 @@ mod clustered_startup_tests {
         // path (mirrors the centralized broadcast) before it can create.
         node1
             .install_replicated_deployment(demo_deployment_events().await, None)
-            .await;
+            .await
+            .expect("deployment install");
         let node1_url = serve_node(&node1).await;
 
         // node 0 is the gateway the client hits; it points at the served node 1.
@@ -58758,10 +58992,12 @@ mod clustered_startup_tests {
             .expect("deploy the DRG on the owner");
         node1
             .install_replicated_deployment(events.to_vec(), None)
-            .await;
+            .await
+            .expect("deployment install");
         node2
             .install_replicated_deployment(events.to_vec(), None)
-            .await;
+            .await
+            .expect("deployment install");
 
         let before = raft_applied_total(&node0);
         let mut variables = std::collections::HashMap::new();

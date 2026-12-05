@@ -4714,7 +4714,7 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             let mut vars0 = std::collections::BTreeMap::new();
             vars0.insert("data".to_string(), Value::Str("p0-payload".to_string()));
@@ -5132,7 +5132,7 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             // Each partition: original report, retry, quarantine, resolve —
             // a legacy resolved loss episode per partition.
@@ -5505,7 +5505,7 @@ mod tests {
 
             // Deploy on partition 0, replicate the definition in-memory to p1.
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             let e0 = j0.apply_synced(Command::create_instance("demo")).unwrap();
             let key0 = e0.iter().find_map(|e| e.instance_key()).unwrap();
@@ -5596,7 +5596,7 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
             let _ = j0.apply_synced(Command::create_instance("demo")).unwrap();
             let _ = j1.apply_synced(Command::create_instance("demo")).unwrap();
 
@@ -5654,7 +5654,7 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             // Pre-snapshot instance on partition 0.
             let e0 = j0.apply_synced(Command::create_instance("demo")).unwrap();
@@ -5736,7 +5736,7 @@ mod tests {
             j1.set_varstore(Arc::clone(&varstore));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             // Create with initial variables, then merge a second batch — all
             // BEFORE the checkpoint (so they live only in the store + control
@@ -5848,7 +5848,7 @@ mod tests {
             j1.set_varstore(Arc::clone(&varstore));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             // One instance per partition, then a lean checkpoint on both so the
             // post-checkpoint spills below are genuinely PENDING (never promoted).
@@ -6005,7 +6005,7 @@ mod tests {
             j0.set_spill(spill, 0);
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
             let mut vars = std::collections::BTreeMap::new();
             vars.insert(
                 "data".to_string(),
@@ -6102,8 +6102,9 @@ mod tests {
             // Durable copy on the first-owned partition (tagged 1, keyed 0);
             // in-memory on the rest. Dropping the writer at block end flushes it.
             j1.install_deployment_durable(&deploy_events)
+                .unwrap()
                 .blocking_wait();
-            j2.install_deployment(&deploy_events);
+            j2.install_deployment(&deploy_events).unwrap();
 
             let e1 = j1.apply_synced(Command::create_instance("demo")).unwrap();
             let inst1 = e1.iter().find_map(|e| e.instance_key()).unwrap();
@@ -6178,6 +6179,7 @@ mod tests {
             j0.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
             j1.set_exporter(tx, Arc::new(AtomicU64::new(0)));
             j1.install_deployment_durable(&deploy_events)
+                .unwrap()
                 .blocking_wait();
             let _ = j1.snapshot_and_rotate().expect("flush via rotate");
         }
@@ -6336,8 +6338,9 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
             j2.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
             j1.install_deployment_durable(&deploy_events)
+                .unwrap()
                 .blocking_wait();
-            j2.install_deployment(&deploy_events);
+            j2.install_deployment(&deploy_events).unwrap();
             let seg = Arc::clone(&recovery.shared);
             let (snap1, covered1) = j1.snapshot_and_rotate().expect("flush via rotate");
             if compact_and_migrate {
@@ -8410,7 +8413,7 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             let e0 = j0.apply_synced(Command::create_instance("demo")).unwrap();
             let key0 = e0.iter().find_map(|e| e.instance_key()).unwrap();
@@ -8489,7 +8492,7 @@ mod tests {
             j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
             let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-            j1.install_deployment(&deploy_events);
+            j1.install_deployment(&deploy_events).unwrap();
 
             let e0 = j0.apply_synced(Command::create_instance("demo")).unwrap();
             let key0 = e0.iter().find_map(|e| e.instance_key()).unwrap();
@@ -9198,7 +9201,7 @@ mod tests {
                 j1.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
 
                 let deploy_events = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
-                j1.install_deployment(&deploy_events);
+                j1.install_deployment(&deploy_events).unwrap();
                 let e0 = j0.apply_synced(Command::create_instance("demo")).unwrap();
                 let key0 = e0.iter().find_map(|e| e.instance_key()).unwrap();
                 let e1 = j1.apply_synced(Command::create_instance("demo")).unwrap();
