@@ -143,3 +143,75 @@ fn ci_workflow_server_gate_is_split_and_aggregated() {
     assert!(text.contains("name: server-tests-build-spec\n          path: build/spec\n          if-no-files-found: error"));
     assert!(test_job.contains("name: server-tests-build-spec\n          path: build/spec\n"));
 }
+
+/// Root cause of the lost `server (clippy + test)` runners (#2425): the runner
+/// was starved while one host ran clippy, then compiled and linked every test
+/// binary, then ran the tests. The test run itself is light (under 1.3 GB used
+/// and under 400 host threads, peer TLS tests included), and since the split
+/// (#2436) no runner has been lost. Two invariants keep it that way:
+///
+/// * server-test never compiles: it installs no Rust toolchain and runs only
+///   the prebuilt archive, so a compile can never again share a host with the
+///   test run;
+/// * server-build, the only phase that still needs gigabytes (rustc and the
+///   linker), runs under the host-resource watchdog with a step timeout below
+///   the ~50 min loss point, so a starved build fails with a named log and an
+///   uploaded monitor trail instead of losing the runner.
+#[test]
+fn ci_workflow_server_compile_never_shares_the_test_host() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../.github/workflows/ci.yml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let job = |name: &str| -> String {
+        text.split(&format!("\n  {name}:\n"))
+            .nth(1)
+            .and_then(|rest| rest.split("\n\n  ").next())
+            .unwrap_or_else(|| panic!("{name} job present"))
+            .to_string()
+    };
+    let test_job = job("server-test");
+    for forbidden in [
+        "rust-toolchain",
+        "rust-cache",
+        "sccache",
+        "cargo build",
+        "cargo nextest archive",
+        "--no-run",
+    ] {
+        assert!(
+            !test_job.contains(forbidden),
+            "server-test must not compile ({forbidden:?} found, #2425)"
+        );
+    }
+    assert!(test_job.contains("cargo nextest run --archive-file"));
+
+    let build_job = job("server-build");
+    let step = build_job
+        .split("      - name: Build the test archive\n")
+        .nth(1)
+        .and_then(|rest| rest.split("\n      - ").next())
+        .expect("Build the test archive step present");
+    assert!(
+        step.contains("ci-resource-monitor.sh 30 \"$RUNNER_TEMP/resource-monitor.log\" &"),
+        "build monitor missing (#2425)"
+    );
+    assert!(
+        step.contains("node ../scripts/ci-resource-watchdog.mjs -- cargo nextest archive"),
+        "the archive build must run under the host-resource watchdog (#2425)"
+    );
+    let minutes: u32 = step
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("timeout-minutes:"))
+        .expect("build step timeout-minutes")
+        .trim()
+        .parse()
+        .unwrap();
+    assert!(
+        minutes < 50,
+        "build step timeout must stay below 50 min, got {minutes}"
+    );
+    assert!(
+        build_job.contains("name: server-build-resource-monitor")
+            && build_job.contains("if: always()"),
+        "build monitor log must be uploaded as an artifact (#2425)"
+    );
+}
