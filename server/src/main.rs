@@ -22548,15 +22548,15 @@ impl ServerImpl {
             );
             return false;
         }
-        // The abort is committed on partition 0, so every partition-0 entry
-        // ordered before it is applied here: the tombstone, if present, is
-        // final, and otherwise no deciding entry of this attempt can follow.
-        // The committed abort queued, in the same entry, the release every
-        // other partition is owed (or, when the deletion won, its copies):
-        // deliver them now; whatever is not acknowledged stays queued and the
-        // recovery tick keeps draining it.
-        self.redrive_resource_deletion(resource_key, operation_reference)
-            .await;
+        // The abort is committed on partition 0, so no deciding entry of this
+        // attempt can follow. It queued, in the same entry, the release every
+        // other partition is owed; when the deletion won instead, its decision
+        // queued the copies. Deliver ONLY through the durability-gated outbox
+        // drain (#2447 review): a direct re-drive here does not hold
+        // `deploy_pipeline`, so it could read a newer deletion's tombstone
+        // from partition 0's state before that decision is durable and
+        // persist remote copies partition 0 then loses on restart. Whatever is
+        // not acknowledged stays queued and the recovery tick keeps draining it.
         self.drain_resource_deletion_release_outbox().await;
         true
     }
