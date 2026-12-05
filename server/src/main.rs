@@ -4211,6 +4211,16 @@ pub struct ServerImpl {
     /// an identical retry (which emits no events) cannot return success while a
     /// cancelled predecessor's fan-out of the same definition is still running.
     deploy_pipeline: Arc<tokio::sync::Mutex<()>>,
+    /// When each owed resource-deletion fence release was first seen durably
+    /// committed in partition 0's outbox (#2486), for the release-delay
+    /// metric. Leader-local and advisory only: it never gates delivery.
+    release_owed_since: Arc<std::sync::Mutex<ReleaseDelayTracker>>,
+    /// Serializes whole release-outbox drain passes (#2486 review): the
+    /// retry loop and the abort/recovery callers each snapshot the outbox
+    /// and feed it to [`ReleaseDelayTracker::observe`], so overlapping passes
+    /// could apply an older snapshot after a newer one. Independent of
+    /// `deploy_pipeline`, so a saturated pipeline never holds a release back.
+    release_drain: Arc<tokio::sync::Mutex<()>>,
     /// The partition-0 leader term whose release watermarks were last swept
     /// to partitions this node does not host (#2447 review).
     /// The deployment-log reconciler's state (#2284).
@@ -5274,6 +5284,8 @@ impl ServerImpl {
             jobs_available: Arc::new(tokio::sync::Notify::new()),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
             deploy_pipeline: Arc::new(tokio::sync::Mutex::new(())),
+            release_owed_since: Arc::new(std::sync::Mutex::new(ReleaseDelayTracker::default())),
+            release_drain: Arc::new(tokio::sync::Mutex::new(())),
             deployment_log_reconcile: Arc::new(DeploymentLogReconcile::default()),
             deploy_owners: Arc::new(tokio::sync::Semaphore::new(deploy_owner_cap_from_env())),
             instances_changed: Arc::new(tokio::sync::Notify::new()),
@@ -5895,6 +5907,68 @@ impl ResourceDeletionCopy {
             ResourceDeletionCopy::Delete(_) => None,
         }
     }
+}
+
+/// Tracks, per `(resource_key, target partition)`, when a durably committed
+/// fence release was first seen owed in partition 0's outbox (#2486), so the
+/// drain can report how long creation stayed fenced after quorum returned.
+#[derive(Debug, Default)]
+struct ReleaseDelayTracker {
+    since: std::collections::HashMap<(Key, u64), std::time::Instant>,
+}
+
+impl ReleaseDelayTracker {
+    /// Records the records owed in this pass: new ones start their clock now,
+    /// and records no longer owed (acknowledged elsewhere, e.g. by a previous
+    /// leader) are forgotten. Returns the age of the oldest owed record.
+    fn observe(&mut self, owed: &[(Key, u64)], now: std::time::Instant) -> std::time::Duration {
+        let owed_set: std::collections::HashSet<&(Key, u64)> = owed.iter().collect();
+        self.since.retain(|k, _| owed_set.contains(k));
+        let mut oldest = std::time::Duration::ZERO;
+        for k in owed {
+            let first = *self.since.entry(*k).or_insert(now);
+            oldest = oldest.max(now.saturating_duration_since(first));
+        }
+        oldest
+    }
+
+    /// This node stopped draining (lost partition-0 leadership): forget
+    /// every first-seen instant, so a later leadership term restarts the
+    /// clocks instead of counting the time away as owed time.
+    fn reset(&mut self) {
+        self.since.clear();
+    }
+
+    /// Age of the oldest record still tracked as owed (zero when none):
+    /// republished after a pass's acks so acknowledging the final release
+    /// clears the gauge (#2486 review).
+    fn oldest(&self, now: std::time::Instant) -> std::time::Duration {
+        let mut oldest = std::time::Duration::ZERO;
+        for first in self.since.values() {
+            oldest = oldest.max(now.saturating_duration_since(*first));
+        }
+        oldest
+    }
+
+    /// The record was acknowledged: returns how long it was owed.
+    fn acked(&mut self, key: (Key, u64), now: std::time::Instant) -> Option<std::time::Duration> {
+        self.since
+            .remove(&key)
+            .map(|first| now.saturating_duration_since(first))
+    }
+}
+
+/// Whether `events` (from applying an `AckResourceDeletionRelease`) confirm
+/// the queued release for `(resource_key, target)` was acknowledged and
+/// removed. A late or superseded ack emits nothing (#2486 review).
+fn release_ack_confirmed(events: &[Event], resource_key: Key, target: u64) -> bool {
+    events.iter().any(|e| {
+        matches!(
+            e,
+            Event::ResourceDeletionReleaseAcked { resource_key: k, target: t, .. }
+                if *k == resource_key && *t == target
+        )
+    })
 }
 
 /// Pause between passes of the detached resource-deletion retry loop.
@@ -22868,10 +22942,26 @@ impl ServerImpl {
     /// proposal per tick and is retried on the next one until it is back.
     /// Returns the number of records acknowledged.
     async fn drain_resource_deletion_release_outbox(&self) -> usize {
-        if !self.leads_deployment_partition() {
-            return 0;
-        }
-        let Some(handle) = self.engine_handle_for(0) else {
+        // One pass at a time, so tracker observations stay in snapshot order.
+        let _pass = self.release_drain.lock().await;
+        self.drain_resource_deletion_release_outbox_pass().await
+    }
+
+    async fn drain_resource_deletion_release_outbox_pass(&self) -> usize {
+        let handle = if self.leads_deployment_partition() {
+            self.engine_handle_for(0)
+        } else {
+            None
+        };
+        let Some(handle) = handle else {
+            // Not draining here (not partition 0's leader): the owed-age
+            // gauge and clocks belong to the leader, so clear them rather
+            // than leave a frozen "release stuck" signal on an ex-leader.
+            self.release_owed_since
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reset();
+            metrics::set_resource_deletion_release_oldest_owed(std::time::Duration::ZERO);
             return 0;
         };
         type Owed = (
@@ -22910,7 +23000,15 @@ impl ServerImpl {
             return 0;
         };
         let owed: Vec<Owed> = match barrier {
-            None => return 0,
+            None => {
+                // Nothing owed: the outbox is drained.
+                self.release_owed_since
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .observe(&[], std::time::Instant::now());
+                metrics::set_resource_deletion_release_oldest_owed(std::time::Duration::ZERO);
+                return 0;
+            }
             Some(barrier) => {
                 let durable =
                     tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
@@ -22922,6 +23020,13 @@ impl ServerImpl {
                 owed
             }
         };
+        let keys: Vec<(Key, u64)> = owed.iter().map(|(k, t, _, _)| (*k, *t)).collect();
+        let oldest = self
+            .release_owed_since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .observe(&keys, std::time::Instant::now());
+        metrics::set_resource_deletion_release_oldest_owed(oldest);
         let mut down: Vec<u64> = Vec::new();
         let mut acked = 0;
         for (resource_key, target, entry, kind) in owed {
@@ -22961,7 +23066,23 @@ impl ServerImpl {
                 tombstone: entry.tombstone,
             };
             match self.apply_on_deploy_partition(ack, None).await {
-                Ok(_) => acked += 1,
+                Ok(events) => {
+                    acked += 1;
+                    // Retire the clock only when the ack removed the queued
+                    // entry (#2486 review): a watermark advanced during
+                    // delivery makes this ack a no-op, and a release is
+                    // still owed.
+                    if release_ack_confirmed(&events, resource_key, target) {
+                        let delay = self
+                            .release_owed_since
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .acked((resource_key, target), std::time::Instant::now());
+                        if let Some(delay) = delay {
+                            metrics::record_resource_deletion_release_delay(delay);
+                        }
+                    }
+                }
                 Err((status, detail)) => {
                     tracing::warn!(
                         resource_key,
@@ -22973,6 +23094,16 @@ impl ServerImpl {
                     break;
                 }
             }
+        }
+        if acked > 0 {
+            // The acks above may have retired the last owed record: republish
+            // so the gauge never reports a release this pass delivered.
+            let oldest = self
+                .release_owed_since
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .oldest(std::time::Instant::now());
+            metrics::set_resource_deletion_release_oldest_owed(oldest);
         }
         acked
     }
@@ -28574,17 +28705,57 @@ impl ServerImpl {
     /// too, so an attempt a crash left open must still be aborted.
     fn spawn_deployment_log_reconciler(&self) {
         let reconcile_logs = raft_enabled() && self.engine.partition_count() >= 2;
+        self.spawn_background_reconcilers(DEPLOYMENT_LOG_RECONCILE_INTERVAL, reconcile_logs);
+    }
+
+    /// Spawns the reconcile tick loop and, independently, the committed
+    /// fence-release retry loop (#2486 review), so a reconcile pass waiting
+    /// on the deploy pipeline can never hold back a retry after a target
+    /// recovers. The single production registration; tests drive it directly.
+    fn spawn_background_reconcilers(
+        &self,
+        interval: std::time::Duration,
+        reconcile_logs: bool,
+    ) -> [tokio::task::JoinHandle<()>; 2] {
+        let server = self.clone();
+        let tick = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                server.reconciler_tick(reconcile_logs).await;
+            }
+        });
+        [tick, self.spawn_release_retry_loop(interval)]
+    }
+
+    /// The independent committed-fence-release retry loop (#2486): drains the
+    /// release outbox every `interval`, never awaiting the deploy pipeline or
+    /// a reconcile pass. Factored out so tests drive the real loop.
+    fn spawn_release_retry_loop(
+        &self,
+        interval: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
         let server = self.clone();
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(DEPLOYMENT_LOG_RECONCILE_INTERVAL).await;
-                if reconcile_logs {
-                    server.reconcile_deployment_logs().await;
-                }
-                // #2447: abort deletion attempts an owner left open.
-                server.reconcile_resource_deletion_attempts().await;
+                tokio::time::sleep(interval).await;
+                server.drain_resource_deletion_release_outbox().await;
             }
-        });
+        })
+    }
+
+    /// One pass of the background reconciler: the deployment-log reconcile
+    /// (which may await the deploy pipeline) and deletion-attempt recovery.
+    /// Committed fence releases are NOT delivered here (#2486): they run on
+    /// an independent loop gated on partition 0's durability barrier alone,
+    /// so neither a saturated pipeline nor a reconcile blocked on it can keep
+    /// creation fenced after quorum returns. That drain also clears the
+    /// leader-local owed-age gauge and clocks on a non-leader.
+    async fn reconciler_tick(&self, reconcile_logs: bool) {
+        if reconcile_logs {
+            self.reconcile_deployment_logs().await;
+        }
+        // #2447: abort deletion attempts an owner left open.
+        self.reconcile_resource_deletion_attempts().await;
     }
 
     /// This node's legacy deployment-copy journal, as `(partition, handle)`
@@ -41979,6 +42150,15 @@ mod clustered_startup_tests {
             .await
     }
 
+    /// Whether partition 0's release outbox still owes any record.
+    async fn release_owed(server: &ServerImpl) -> bool {
+        server
+            .engine_handle_for(0)
+            .expect("partition hosted")
+            .with(|journal| !journal.engine().state().deletion_release_outbox.is_empty())
+            .await
+    }
+
     fn single_node(num_partitions: u64) -> cluster::Topology {
         cluster::Topology {
             node_id: 0,
@@ -42098,6 +42278,153 @@ mod clustered_startup_tests {
         assert_eq!(fenced_on(&server, 1, k88).await, Some(1), "in flight: kept");
         // Drained: a repeat pass delivers and acknowledges nothing.
         assert_eq!(server.drain_resource_deletion_release_outbox().await, 0);
+    }
+
+    /// #2486: under a saturated deploy pipeline (a deployment or deletion
+    /// always in flight, so the recovery pass never gets the pipeline), a
+    /// committed release must still be delivered: the reconciler tick drains
+    /// the outbox first, and the fence lifts within one bounded pass.
+    #[tokio::test]
+    async fn committed_release_lifts_within_a_bound_under_a_saturated_pipeline() {
+        let server = build_server_in_memory(
+            vec![
+                Journal::in_memory_partition(0),
+                Journal::in_memory_partition(1),
+            ],
+            single_node(2),
+        );
+        let mut log = Vec::new();
+        let k = deploy_logged(&server, "contended", &mut log).await;
+        apply_logged(
+            &server,
+            0,
+            Command::BeginResourceDeletion { resource_key: k },
+            &mut log,
+        )
+        .await;
+        apply_on_partition(
+            &server,
+            1,
+            Command::FenceResourceDeletion {
+                resource_key: k,
+                release: false,
+                attempt: 1,
+            },
+        )
+        .await;
+        apply_logged(
+            &server,
+            0,
+            Command::FenceResourceDeletion {
+                resource_key: k,
+                release: true,
+                attempt: 1,
+            },
+            &mut log,
+        )
+        .await;
+        assert_eq!(fenced_on(&server, 1, k).await, Some(1));
+
+        // Saturate the pipeline, and park a reconcile pass on it: the
+        // release retry must not wait behind either.
+        let busy = server.deploy_pipeline.clone().lock_owned().await;
+        // Drive the production registration (no direct drain or retry-loop
+        // call), so dropping the retry loop from it, or re-coupling it to the
+        // reconcile tick, turns this red.
+        let loops = server.spawn_background_reconcilers(std::time::Duration::from_millis(10), true);
+        let lifted = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            // Wait for the acknowledgement too, not just the lifted fence:
+            // aborting a pass between delivery and its ack would leave the
+            // record owed and make the final assertion scheduling-dependent.
+            while fenced_on(&server, 1, k).await.is_some() || release_owed(&server).await {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        for l in &loops {
+            l.abort();
+        }
+        assert!(
+            lifted.is_ok(),
+            "a committed release must not wait for a free deploy pipeline"
+        );
+        assert!(
+            server.deploy_pipeline.try_lock().is_err(),
+            "the fence lifted while the pipeline stayed held"
+        );
+        assert_eq!(server.drain_resource_deletion_release_outbox().await, 0);
+        drop(busy);
+    }
+
+    /// #2486 review: drain passes are serialized, so a pass started while
+    /// another is in flight waits for it instead of interleaving its outbox
+    /// snapshot (and tracker observation) with the other's.
+    #[tokio::test]
+    async fn release_drain_passes_are_serialized() {
+        let server = build_server_in_memory(
+            vec![
+                Journal::in_memory_partition(0),
+                Journal::in_memory_partition(1),
+            ],
+            single_node(2),
+        );
+        let in_flight = server.release_drain.clone().lock_owned().await;
+        let second = {
+            let server = server.clone();
+            tokio::spawn(async move { server.drain_resource_deletion_release_outbox().await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!second.is_finished(), "overlapping pass must wait");
+        drop(in_flight);
+        let done = tokio::time::timeout(std::time::Duration::from_secs(5), second).await;
+        assert!(matches!(done, Ok(Ok(0))));
+    }
+
+    /// #2486 review: only an ack that emitted `ResourceDeletionReleaseAcked`
+    /// for this exact record retires its delay clock; a no-op ack (the
+    /// watermark advanced during delivery) or another record's ack does not.
+    #[test]
+    fn release_ack_confirmation_requires_the_matching_event() {
+        let acked = |k, t| Event::ResourceDeletionReleaseAcked {
+            partition: 0,
+            resource_key: k,
+            target: t,
+            through: 1,
+            tombstone: false,
+        };
+        assert!(release_ack_confirmed(&[acked(7, 1)], 7, 1));
+        assert!(!release_ack_confirmed(&[], 7, 1), "no-op ack");
+        assert!(!release_ack_confirmed(&[acked(7, 2)], 7, 1), "other target");
+        assert!(
+            !release_ack_confirmed(&[acked(8, 1)], 7, 1),
+            "other resource"
+        );
+    }
+
+    /// #2486: the release-delay tracker starts a record's clock when it is
+    /// first seen owed, keeps it across passes, reports the oldest owed age,
+    /// forgets records acknowledged elsewhere and reports the delay on ack.
+    #[test]
+    fn release_delay_tracker_measures_owed_time() {
+        let t0 = std::time::Instant::now();
+        let s = std::time::Duration::from_secs;
+        let mut tracker = ReleaseDelayTracker::default();
+        assert_eq!(tracker.observe(&[(7, 1)], t0), s(0));
+        assert_eq!(tracker.observe(&[(7, 1), (8, 2)], t0 + s(3)), s(3));
+        assert_eq!(tracker.oldest(t0 + s(4)), s(4));
+        assert_eq!(tracker.acked((7, 1), t0 + s(4)), Some(s(4)));
+        assert_eq!(tracker.oldest(t0 + s(4)), s(1), "only (8, 2) left");
+        assert_eq!(tracker.acked((7, 1), t0 + s(5)), None, "acked once");
+        // (8, 2) acknowledged by another leader: forgotten.
+        assert_eq!(tracker.observe(&[], t0 + s(6)), s(0));
+        assert_eq!(tracker.acked((8, 2), t0 + s(7)), None);
+        // Leadership lost and regained: the time away is not owed time.
+        assert_eq!(tracker.observe(&[(9, 1)], t0 + s(8)), s(0));
+        tracker.reset();
+        assert_eq!(tracker.observe(&[(9, 1)], t0 + s(100)), s(0));
+        assert_eq!(tracker.acked((9, 1), t0 + s(101)), Some(s(1)));
+        // The final ack leaves nothing owed: the gauge republishes zero.
+        assert_eq!(tracker.oldest(t0 + s(101)), s(0));
     }
 
     /// #2447 review regression: the journal applies an entry to engine
