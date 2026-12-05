@@ -100,8 +100,15 @@ jobs:
           set -euo pipefail
           prs=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" --jq '.[] | select(.state == "open") | .number')
           for pr in $prs; do
-            gh pr view "$pr" -R "$REPO" \
-              --json author,baseRefName,isDraft,mergeable,headRefOid,statusCheckRollup,comments > pr.json
+            # GitHub computes `mergeable` lazily and reports UNKNOWN until it has.
+            # Nothing re-triggers this job after the last check completes, so a
+            # skip on UNKNOWN would leave a green PR unqueued: poll (bounded).
+            for attempt in 1 2 3 4 5 6; do
+              gh pr view "$pr" -R "$REPO" \
+                --json author,baseRefName,isDraft,mergeable,headRefOid,statusCheckRollup,comments > pr.json
+              [ "$(jq -r .mergeable pr.json)" != "UNKNOWN" ] && break
+              sleep 10
+            done
             decision=$(node scripts/dependabot-auto-queue.mjs pr.json)
             echo "PR #$pr: $decision"
             if [ "$decision" = "queue" ]; then

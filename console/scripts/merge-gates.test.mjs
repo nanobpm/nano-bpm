@@ -213,6 +213,13 @@ test("Dependabot auto-queue workflow triggers and conditions (#2483)", () => {
     String(s.uses ?? "").startsWith("actions/checkout"),
   ))
     assert.equal(step.with?.ref, "main", "queue job must only check out main");
+  // mergeable is lazily computed (UNKNOWN); nothing re-triggers after the last
+  // check, so the queue step must poll past UNKNOWN rather than skip once.
+  assert.match(
+    queue.steps.map((s) => s.run ?? "").join("\n"),
+    /!= "UNKNOWN"/,
+    "queue job must poll while mergeable is UNKNOWN",
+  );
   // Both jobs need an App token: GITHUB_TOKEN-caused events start no workflow.
   for (const job of [queue, rerun])
     assert.ok(
