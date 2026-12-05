@@ -68,7 +68,7 @@ jobs:
     name: Generate REST layer + build console
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Fail fast if the pushed tag and the gateway crate version disagree. The
       # tag is the source of truth for the stamped binary (NANOBPM_VERSION in
@@ -273,7 +273,7 @@ jobs:
             os: windows-2022
             asset: nanobpm-gateway-rest-server-win32-x64.exe
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Restore generated/, generated-console/, server/src/stub_impls.rs,
       # server/src/response_contract_schema.json and console/dist into the
@@ -425,7 +425,7 @@ jobs:
         with:
           app-id: ${{ vars.RELEASE_APP_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # The PR branches from (and targets) main, not the tag. The App token
         # is persisted for the push so the branch triggers CI.
         with:
@@ -538,7 +538,7 @@ jobs:
       actions: read        # list this run's build legs (verify-release-artifacts.sh)
       attestations: write  # store the build-provenance attestation (this repo)
     steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # Only a main-reachable release tag may publish (#1830).
       - uses: ./.github/actions/assert-release-ref
