@@ -470,6 +470,11 @@ jobs:
         # trigger drifts from the train table. Lives in this REQUIRED job so a
         # regression in the release tooling blocks the merge.
         run: node --test scripts/release-tags.test.mjs
+      - name: Gateway release body is derived from docs/releases (#2520)
+        # scripts/release-notes.mjs renders the v* release body from
+        # docs/releases/v<version>.md plus the ledger's UPGRADE BOUNDARY lines;
+        # its tests pin the render, the boundary-line wording and the guard.
+        run: node --test scripts/release-notes.test.mjs
       - name: Allowlist introduced_in is derived, not guessed (#1801)
         # Every divergence-allowlist entry's introduced_in must be the NEXT
         # gateway release (derived from the latest v* tag + the pending
