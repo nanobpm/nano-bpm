@@ -260,6 +260,16 @@
       "issue": "#2118",
       "upgrade": "upgrade-boundary",
       "rationale": "upgrade-boundary: Raft members re-execute committed commands (ADR 0066, Rolling upgrade, option C), and a previous-release member cannot decode CallReleaseOutputsRetained (nor the companion CallReleaseStarted, or the stranded-completion repair command), so a mixed-version cluster would journal different events for the same command. There is no capability gate or latch: the release requires an all-nodes-same-version (quiesced) upgrade with no rolling upgrade across it."
+    },
+    {
+      "scenario": "keyed-start-dispatch",
+      "expected": {
+        "remint_keys": true
+      },
+      "introduced_in": "v0.16.0",
+      "issue": "#2404",
+      "upgrade": "feature-gated",
+      "rationale": "feature-gated: the acknowledgement protocol (StartInstanceDispatchDelivered receipts, pinned dedup entries, retained pending dispatches) runs only past the replicated start-dispatch-ack-v1 latch, which the leader enables through the Raft log once every member advertises the capability, so this pre-latch corpus journals the previous release's events for every command head and the previous release both decode (the acknowledgement commands are undecodable there and excluded). Only the keys differ: the scenario runs after the ratified key-shifting scenarios (message-start-lock, call-release-output-retained), so its keys are re-minted."
     }
   ]
 }

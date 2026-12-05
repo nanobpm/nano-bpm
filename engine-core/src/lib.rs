@@ -124,7 +124,10 @@ pub use command::{OrphanIncidentStamp, OrphanKind};
 pub use engine::resource_deletion::DeletedResourceKind;
 #[cfg(feature = "serde")]
 pub use engine::EngineSnapshot;
-pub use engine::SNAPSHOT_FORMAT_VERSION;
+pub use engine::{
+    snapshot_format_version, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION,
+    SNAPSHOT_FORMAT_VERSION,
+};
 mod lease;
 pub use engine::install_stage::{InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES};
 pub use engine::{adhoc_inner_instance_id, ADHOC_INNER_INSTANCE_ID_POSTFIX};

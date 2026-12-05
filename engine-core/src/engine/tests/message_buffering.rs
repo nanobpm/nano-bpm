@@ -3016,6 +3016,7 @@ fn a_duplicate_acknowledgement_does_not_rewrite_resume_state() {
                 recipient_partition: 0,
                 subscription_key: Some(subscription_key),
                 close_tombstone: false,
+                awaiting_ack: false,
             },
         );
     };
