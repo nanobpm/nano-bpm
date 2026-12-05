@@ -308,6 +308,13 @@ test("drainRuns: oldest first, skips trigger/unwatched workflows, reprocesses re
   assert.match(logs[0], /run 1 failed: compare unavailable/);
 });
 
+test("run: a drained run that throws only warns; it never fails the watcher", () => {
+  const src = readFileSync(join(root, "scripts/intermittent-tests.mjs"), "utf8");
+  const drain = src.slice(src.indexOf("if (o.drainDays)"), src.indexOf("if (o.drainDays)") + 1500);
+  assert.doesNotMatch(drain, /throw new Error\(`drain/);
+  assert.match(drain, /::warning::drain/);
+});
+
 test("planUpsert: reprocessing a partially recorded run fills only the missing test", () => {
   const run = { url: "https://github.com/o/r/actions/runs/3", branch: "b", sha: "s", event: "push", date: "d" };
   const a = { name: "A", framework: "node", file: null };
@@ -345,7 +352,9 @@ test("parseJunit: Playwright journey failures carry their spec file; CI emits an
   const xml = `<testsuites><testsuite name="journeys/a.spec.ts"><testcase name="does it" classname="journeys/a.spec.ts"><failure message="x"/></testcase></testsuite></testsuites>`;
   const [t] = parseJunit(xml);
   assert.deepEqual(t, { name: "journeys/a.spec.ts > does it", framework: "junit", file: "journeys/a.spec.ts" });
-  assert.equal(classify(t, ["console/e2e/journeys/a.spec.ts"]).intermittent, false);
+  assert.match(classify(t, ["console/e2e/journeys/a.spec.ts"]).reason, /touches the test file console\/e2e\/journeys\/a\.spec\.ts/);
+  const generic = parseJunit(xml.replace(/journeys\/a\.spec\.ts/g, "journeys/index.spec.ts"))[0];
+  assert.match(classify(generic, ["console/e2e/journeys/index.spec.ts"]).reason, /touches the test file/);
   const cfg = readFileSync(join(root, "console/playwright.config.ts"), "utf8");
   assert.match(cfg, /"junit"/);
   const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");

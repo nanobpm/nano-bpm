@@ -338,7 +338,8 @@ export function classify(t, changedFiles) {
     });
   for (const f of changedFiles) {
     if (isRoot(f)) return { intermittent: false, reason: `change touches ${f}, the crate root of an inline test module` };
-    if (t.file && f === t.file) return { intermittent: false, reason: `change touches the test file ${f}` };
+    // Playwright names the spec relative to its testDir, so match a path suffix.
+    if (t.file && (f === t.file || f.endsWith(`/${t.file}`))) return { intermittent: false, reason: `change touches the test file ${f}` };
     const s = stem(f).replace(/-/g, "_");
     for (const x of stems) {
       if (s === x.replace(/-/g, "_")) return { intermittent: false, reason: `change touches ${f}, tied to the test` };
@@ -528,7 +529,8 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
  * one issue write may have failed mid-run, and planUpsert is a no-op for every
  * test whose issue already lists the run. One run that
  * throws (expired logs, unfetchable compare) is logged and skipped so it cannot
- * wedge the rest; the ids that failed are returned for a non-zero exit.
+ * wedge the rest; the ids that failed are returned and only warned about: a
+ * drained run never fails the watcher (only the triggering run is fatal).
  */
 export function drainRuns({ runs, triggerId, workflows, process, log = console.error }) {
   const failed = [];
@@ -598,7 +600,10 @@ function main(argv) {
       );
       runs.sort((a, b) => b.databaseId - a.databaseId);
       const failed = drainRuns({ runs, triggerId: o.runId, workflows, process: (id) => processRun(o.repo, id, { dryRun: o.dryRun, issues }) });
-      if (failed.length) throw new Error(`drain: ${failed.length} run(s) failed: ${failed.join(", ")}`);
+      // Drained runs are best effort: a run that can never be processed
+      // (expired logs, unfetchable compare) would otherwise fail every watcher
+      // run for the whole window. Only the triggering run is fatal.
+      if (failed.length) console.error(`::warning::drain: ${failed.length} run(s) could not be processed: ${failed.join(", ")}`);
     }
   } else if (o.cmd === "backfill") {
     if (!o.since) throw new Error("--since YYYY-MM-DD is required");
