@@ -144,16 +144,20 @@ export function workflowCredentials(yml) {
   let job = null;
   let jobIndent = null;
   let propIndent = null; // indent of the current job's own properties
-  // Lines of a job-level `if:` are evaluated BEFORE the job's environment is
-  // entered, so environment-level names cannot satisfy them.
+  // Only these job properties are evaluated AFTER the job enters its
+  // environment. Every other job-level key (`if`, `runs-on`, `strategy`,
+  // `concurrency`, `name`, `timeout-minutes`, `container`, `services`, ...)
+  // is evaluated before it, so environment-level names cannot satisfy them.
+  // Fail closed: an unlisted key is treated as pre-environment.
+  const POST_ENV_KEYS = new Set(["steps", "env", "defaults", "outputs", "environment"]);
   const preRun = new Array(lines.length).fill(false);
-  let inJobIf = false;
+  let inPreEnvKey = false;
   const inBlock = blockBodyMask(lines);
   for (let i = 0; i < lines.length; i++) {
     if (inBlock[i]) {
       // Inside a block scalar body: its text is never YAML structure.
       jobOfLine[i] = job;
-      preRun[i] = inJobIf;
+      preRun[i] = inPreEnvKey;
       continue;
     }
     const line = stripComment(lines[i]);
@@ -162,7 +166,7 @@ export function workflowCredentials(yml) {
       continue;
     }
     const ind = indentOf(line);
-    if (inJobIf && (propIndent === null || ind <= propIndent)) inJobIf = false;
+    if (inPreEnvKey && (propIndent === null || ind <= propIndent)) inPreEnvKey = false;
     if (ind === 0) {
       inJobs = /^jobs:\s*$/.test(line);
       job = null;
@@ -175,7 +179,10 @@ export function workflowCredentials(yml) {
         propIndent = null;
       } else if (job && ind > jobIndent) {
         if (propIndent === null) propIndent = ind;
-        if (ind === propIndent && /^\s*if:/.test(line)) inJobIf = true;
+        if (ind === propIndent) {
+          const k = line.match(/^\s*([A-Za-z0-9_-]+)\s*:/);
+          inPreEnvKey = !(k && POST_ENV_KEYS.has(k[1]));
+        }
         const m = line.match(/^(\s*)environment:\s*(.*)$/);
         if (m && m[1].length === propIndent && !envOfJob.has(job)) {
           // Only the job-level key: nested `env:`/`with:`/step mappings are deeper.
@@ -209,7 +216,7 @@ export function workflowCredentials(yml) {
       }
     }
     jobOfLine[i] = job;
-    preRun[i] = inJobIf;
+    preRun[i] = inPreEnvKey;
   }
   // Pass 2: collect references.
   const refs = [];

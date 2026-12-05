@@ -189,8 +189,8 @@ test("a nested env/with `environment:` key does not become the job environment",
           environment: staging
     environment: production
     runs-on: ubuntu-latest
-    steps2:
-      - run: echo \${{ secrets.PROD_KEY }}
+    outputs:
+      k: \${{ secrets.PROD_KEY }}
 `;
   const { refs, unresolvable } = workflowCredentials(yml);
   assert.deepEqual(unresolvable, []);
@@ -239,4 +239,32 @@ test("job-level if: needs repo/org names, not environment-only ones", () => {
     env: new Map([["production", { vars: new Set(["GATED", "IN_ENV", "STEP_GATE"]), secrets: new Set() }]]),
   };
   assert.deepEqual(missingCredentials(required, available).map((m) => m.name), ["GATED"]);
+});
+
+test("every pre-environment job key (runs-on, strategy, concurrency, ...) needs repo/org names", () => {
+  const yml = [
+    "jobs:",
+    "  p:",
+    "    environment: production",
+    "    runs-on: ${{ vars.RUNNER }}",
+    "    strategy:",
+    "      matrix:",
+    "        x: ${{ fromJSON(vars.M) }}",
+    "    concurrency: ${{ vars.GROUP }}",
+    "    timeout-minutes: ${{ fromJSON(vars.TMO) }}",
+    "    container:",
+    "      image: ${{ vars.IMG }}",
+    "    env:",
+    "      A: ${{ vars.ENV_OK }}",
+    "    outputs:",
+    "      o: ${{ secrets.OUT_OK }}",
+    "    steps:",
+    "      - run: echo ${{ vars.STEP_OK }}",
+    "",
+  ].join("\n");
+  const env = Object.fromEntries(workflowCredentials(yml).refs.map((r) => [r.name, r.environment]));
+  assert.deepEqual(env, {
+    RUNNER: null, M: null, GROUP: null, TMO: null, IMG: null,
+    ENV_OK: "production", OUT_OK: "production", STEP_OK: "production",
+  });
 });
