@@ -158,7 +158,7 @@ const ciFiles = () =>
     .filter((p) => /\.(ya?ml|sh)$/.test(p))
     .map((p) => relative(root, p));
 
-test('unretriedFetch flags t curl/wget and accepts retried ones', () => {
+test('unretriedFetch flags bare curl/wget and accepts retried ones', () => {
   assert.deepEqual(unretriedFetch('run: curl -fsSL https://x -o y'), ['line 1']);
   assert.deepEqual(unretriedFetch('curl -fsSL --retry 5 https://x'), ['line 1'], '--retry alone does not retry a 403');
   assert.deepEqual(unretriedFetch('curl -fsSL --retry 5 --retry-all-errors https://x'), []);
