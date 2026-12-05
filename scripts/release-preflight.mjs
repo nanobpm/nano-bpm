@@ -60,6 +60,19 @@ function valueStart(line, i) {
 }
 
 export function stripComment(line) {
+  return scanLine(line).text;
+}
+
+/**
+ * True when `line` leaves a quoted scalar open: YAML lets '…' / "…" span lines,
+ * and the per-line scan cannot follow a reference into the continuation (whose
+ * `#` would wrongly read as a comment), so such a line is unresolvable.
+ */
+export function opensMultilineQuote(line) {
+  return scanLine(line).open;
+}
+
+function scanLine(line) {
   let q = null;
   for (let i = 0; i < line.length; i++) {
     const c = line[i];
@@ -74,10 +87,10 @@ export function stripComment(line) {
     } else if ((c === "'" || c === '"') && valueStart(line, i)) {
       q = c;
     } else if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
-      return line.slice(0, i).replace(/\s+$/, "");
+      return { text: line.slice(0, i).replace(/\s+$/, ""), open: false };
     }
   }
-  return line;
+  return { text: line, open: q !== null };
 }
 
 /** A mapping value that opens a block scalar (`key: |`, `key: >-`, `- run: |2`). */
@@ -131,11 +144,16 @@ export function workflowCredentials(yml) {
   let job = null;
   let jobIndent = null;
   let propIndent = null; // indent of the current job's own properties
+  // Lines of a job-level `if:` are evaluated BEFORE the job's environment is
+  // entered, so environment-level names cannot satisfy them.
+  const preRun = new Array(lines.length).fill(false);
+  let inJobIf = false;
   const inBlock = blockBodyMask(lines);
   for (let i = 0; i < lines.length; i++) {
     if (inBlock[i]) {
       // Inside a block scalar body: its text is never YAML structure.
       jobOfLine[i] = job;
+      preRun[i] = inJobIf;
       continue;
     }
     const line = stripComment(lines[i]);
@@ -144,6 +162,7 @@ export function workflowCredentials(yml) {
       continue;
     }
     const ind = indentOf(line);
+    if (inJobIf && (propIndent === null || ind <= propIndent)) inJobIf = false;
     if (ind === 0) {
       inJobs = /^jobs:\s*$/.test(line);
       job = null;
@@ -156,6 +175,7 @@ export function workflowCredentials(yml) {
         propIndent = null;
       } else if (job && ind > jobIndent) {
         if (propIndent === null) propIndent = ind;
+        if (ind === propIndent && /^\s*if:/.test(line)) inJobIf = true;
         const m = line.match(/^(\s*)environment:\s*(.*)$/);
         if (m && m[1].length === propIndent && !envOfJob.has(job)) {
           // Only the job-level key: nested `env:`/`with:`/step mappings are deeper.
@@ -189,6 +209,7 @@ export function workflowCredentials(yml) {
       }
     }
     jobOfLine[i] = job;
+    preRun[i] = inJobIf;
   }
   // Pass 2: collect references.
   const refs = [];
@@ -208,15 +229,20 @@ export function workflowCredentials(yml) {
     }
     // A reference the workflow deliberately tolerates being unset (it guards
     // on it) opts out with a trailing `# release-preflight: optional` marker.
+    if (!inBlock[i] && opensMultilineQuote(lines[i])) {
+      unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "multi-line quoted scalar" });
+    }
     if (OPTIONAL_MARKER.test(lines[i])) continue;
     // Contexts and credential names are case-insensitive in GitHub Actions
     // (names are stored upper-case): normalise both so `SECRETS.key` matches.
-    for (const m of line.matchAll(/(?<![\w.-])(vars|secrets)\.([A-Za-z_][A-Za-z0-9_]*)/gi)) {
+    for (const m of line.matchAll(/(?<![\w.-])(vars|secrets)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)/gi)) {
       const kind = m[1].toLowerCase();
       const name = m[2].toUpperCase();
       if (kind === "secrets" && BUILTIN_SECRETS.has(name)) continue;
       const j = jobOfLine[i];
-      refs.push({ kind, name, job: j, environment: j ? (envOfJob.get(j) ?? null) : null, line: i + 1 });
+      // A job-level `if:` runs before the environment: repo/org names only.
+      const environment = j && !preRun[i] ? (envOfJob.get(j) ?? null) : null;
+      refs.push({ kind, name, job: j, environment, line: i + 1 });
     }
   }
   return { refs, unresolvable };

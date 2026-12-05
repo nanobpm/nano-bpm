@@ -56,7 +56,7 @@ test("derives refs with their job's environment, skipping comments, builtins and
     "secrets.PROD_KEY@prod",
     "secrets.REPO_SECRET@-",
     "vars.CLIENT_ID@gateway-release",
-    "vars.GATED@gateway-release",
+    "vars.GATED@-",
     "vars.TOP_VAR@-",
   ]);
 });
@@ -100,10 +100,10 @@ test("missingCredentials: env, repo and org scopes satisfy; another env does not
   const required = requiredCredentials({ "w.yml": WF });
   const S = (...n) => new Set(n);
   const available = {
-    repo: { vars: S("TOP_VAR"), secrets: S("REPO_SECRET") },
+    repo: { vars: S("TOP_VAR", "GATED"), secrets: S("REPO_SECRET") },
     org: { vars: S(), secrets: S("PROD_KEY") },
     env: new Map([
-      ["gateway-release", { vars: S("GATED"), secrets: S("KEY") }],
+      ["gateway-release", { vars: S(), secrets: S("KEY") }],
       ["other", { vars: S("CLIENT_ID"), secrets: S() }],
     ]),
   };
@@ -157,7 +157,7 @@ test("every release workflow's credentials are statically derivable", () => {
     for (let i = 0; i < raws.length; i++) {
       if (/#\s*release-preflight:\s*optional\b/.test(raws[i])) continue;
       const code = codes[i];
-      raw += [...code.matchAll(/(?<![\w.-])(vars|secrets)\.(?!GITHUB_TOKEN\b)[A-Za-z_]/gi)].length;
+      raw += [...code.matchAll(/(?<![\w.-])(vars|secrets)\s*\.\s*(?!GITHUB_TOKEN\b)[A-Za-z_]/gi)].length;
     }
     assert.equal(refs.length, raw, `${file}: a vars./secrets. reference escaped the derivation`);
   }
@@ -210,4 +210,33 @@ test("a # inside a block-scalar body does not hide a reference", () => {
   const names = workflowCredentials(yml).refs.map((r) => `${r.kind}.${r.name}@${r.environment}`);
   assert.deepEqual(names, ["secrets.REQUIRED@production", "vars.IN_SHELL_COMMENT@production"]);
   assert.match(codeLines(yml)[5], /secrets\.REQUIRED/);
+});
+
+test("multi-line quoted scalar is unresolvable (fails closed)", () => {
+  const yml = 'jobs:\n  a:\n    env:\n      T: "prefix\n        # ${{ secrets.REQUIRED }}"\n';
+  const { unresolvable } = workflowCredentials(yml);
+  assert.ok(unresolvable.some((u) => u.reason === "multi-line quoted scalar"));
+  const single = "jobs:\n  a:\n    env:\n      T: 'it''s'\n";
+  assert.deepEqual(workflowCredentials(single).unresolvable, []);
+});
+
+test("whitespace around the dereference dot is still a reference", () => {
+  const yml = "jobs:\n  a:\n    env:\n      K: ${{ secrets . PLUGIN_KEY }}\n      V: ${{ vars .X }}\n";
+  const names = workflowCredentials(yml).refs.map((r) => `${r.kind}.${r.name}`);
+  assert.deepEqual(names, ["secrets.PLUGIN_KEY", "vars.X"]);
+});
+
+test("job-level if: needs repo/org names, not environment-only ones", () => {
+  const yml =
+    "jobs:\n  p:\n    if: vars.GATED != ''\n    environment: production\n    steps:\n      - run: echo ${{ vars.IN_ENV }}\n        if: vars.STEP_GATE\n";
+  const { refs } = workflowCredentials(yml);
+  const env = Object.fromEntries(refs.map((r) => [r.name, r.environment]));
+  assert.deepEqual(env, { GATED: null, IN_ENV: "production", STEP_GATE: "production" });
+  const required = requiredCredentials({ "w.yml": yml });
+  const available = {
+    repo: { vars: new Set(), secrets: new Set() },
+    org: { vars: new Set(), secrets: new Set() },
+    env: new Map([["production", { vars: new Set(["GATED", "IN_ENV", "STEP_GATE"]), secrets: new Set() }]]),
+  };
+  assert.deepEqual(missingCredentials(required, available).map((m) => m.name), ["GATED"]);
 });
