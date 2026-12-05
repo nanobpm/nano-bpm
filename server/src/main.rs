@@ -21932,7 +21932,8 @@ impl ServerImpl {
     /// (#2281): this node's [`Self::local_definition_history_keys`] unioned
     /// with every peer's `ListDefinitionInstances { ended: true }` answer. Any
     /// peer that is unreachable, does not advertise
-    /// `FEATURE_DEFINITION_HISTORY_LISTING`, or cannot enumerate completely
+    /// `FEATURE_FENCED_DEFINITION_HISTORY_LISTING` (#2472: an older peer's
+    /// unfenced listing could miss committed history), or cannot enumerate completely
     /// fails the whole collection (503) — never a partial batch.
     async fn cluster_definition_history_keys(
         &self,
@@ -21951,14 +21952,14 @@ impl ServerImpl {
                     format!("history collection: peer {node} unreachable: {m}"),
                 )
             })?;
-            if !link
-                .supports(nano_falcon_protocol::cluster_join::FEATURE_DEFINITION_HISTORY_LISTING)
-            {
+            if !link.supports(
+                nano_falcon_protocol::cluster_join::FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
+            ) {
                 return Err((
                     503,
                     format!(
-                        "deleteHistory unavailable: peer {node} cannot list its history yet \
-                         (rolling upgrade in progress)"
+                        "deleteHistory unavailable: peer {node} cannot list its history behind \
+                         a Raft fence yet (rolling upgrade in progress)"
                     ),
                 ));
             }
@@ -68319,6 +68320,24 @@ mod subscription_placement_tests {
             .await
             .expect_err("an unconfirmed Raft owner must fail the listing");
         assert_eq!(err.0, 503, "{err:?}");
+    }
+
+    /// #2472: a peer that still runs the unfenced `definition-history-listing-v1`
+    /// listing (a rolling upgrade from #2470) fails the collection closed, even
+    /// though it answers the listing: its 200 may omit committed history.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn delete_history_collection_rejects_a_peer_with_an_unfenced_listing() {
+        let (n0, n1) = two_node_cluster().await;
+        n1.withheld_cluster_features
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(nano_falcon_protocol::cluster_join::FEATURE_FENCED_DEFINITION_HISTORY_LISTING);
+        let err = n0
+            .cluster_definition_history_keys(7)
+            .await
+            .expect_err("an unfenced peer listing must fail the collection");
+        assert_eq!(err.0, 503, "{err:?}");
+        assert!(err.1.contains("Raft fence"), "{err:?}");
     }
 
     /// #2281: a peer that cannot answer the history listing fails the

@@ -189,6 +189,15 @@ pub const FEATURE_RESOURCE_DELETION_HISTORY_INTENT: &str = "resource-deletion-hi
 /// reports completed while a peer's history remains.
 pub const FEATURE_DEFINITION_HISTORY_LISTING: &str = "definition-history-listing-v1";
 
+/// Raft-fenced history listing for `deleteHistory` (#2472): this binary's
+/// `ListDefinitionInstances { ended: true }` answer first proves every
+/// partition it owns is applied through a leader-confirmed Raft position, so
+/// a lagging owner answers 503 instead of an incomplete 200. A
+/// `deleteHistory` collection requires this from every peer: a peer that only
+/// advertises [`FEATURE_DEFINITION_HISTORY_LISTING`] (an unfenced, older
+/// listing) fails the collection closed during a rolling upgrade.
+pub const FEATURE_FENCED_DEFINITION_HISTORY_LISTING: &str = "definition-history-listing-v2-fenced";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -212,6 +221,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_RESOURCE_DELETION_FENCE,
     FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
     FEATURE_DEFINITION_HISTORY_LISTING,
+    FEATURE_FENCED_DEFINITION_HISTORY_LISTING,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
