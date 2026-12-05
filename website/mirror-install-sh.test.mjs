@@ -61,3 +61,21 @@ test("--bump rewrites the pin to the fetched checksum", () => {
   assert.equal(r.status, 0, r.stderr);
   assert.match(readFileSync(join(d, "pin"), "utf8"), new RegExp(`^sha256=${hex(BODY)}$`, "m"));
 });
+
+// Defect class: GNU-only `sed -i` in a tracked shell script. On macOS (BSD
+// sed) `sed -i -e …` takes `-e` as the backup suffix and fails, so the script
+// works in CI (Linux) and breaks on a maintainer's Mac. Write to a temp file
+// and `mv` it instead.
+test("no tracked shell script uses GNU-only `sed -i`", () => {
+  const ls = spawnSync("git", ["ls-files", "*.sh", "**/*.sh"], { cwd: join(here, ".."), encoding: "utf8" });
+  assert.equal(ls.status, 0, ls.stderr);
+  const offenders = [];
+  for (const f of ls.stdout.split("\n").filter(Boolean)) {
+    const lines = readFileSync(join(here, "..", f), "utf8").split("\n");
+    lines.forEach((l, i) => {
+      if (/^\s*#/.test(l)) return;
+      if (/\bsed\s+(-[a-zA-Z]*i\b|--in-place)/.test(l)) offenders.push(`${f}:${i + 1}: ${l.trim()}`);
+    });
+  }
+  assert.deepEqual(offenders, [], `use a temp file + mv instead:\n${offenders.join("\n")}`);
+});
