@@ -75634,7 +75634,7 @@ mod no_direct_engine_apply_guard {
     /// it was written for.
     const ALLOWED: &[&str] = &[
         // The canonical Raft-aware funnels themselves.
-        "ServerImpl::apply_partition_command_ref",
+        "ServerImpl::apply_partition_command_inner",
         // #1661: reconciles the lenient-completion flag on a journal that is its
         // partition's ONLY replica — called solely on a single node (boot) and
         // from the non-Raft tick branch; the Raft path proposes the same command
