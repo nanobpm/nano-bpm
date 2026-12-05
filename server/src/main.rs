@@ -5915,7 +5915,8 @@ impl ReleaseDelayTracker {
     /// and records no longer owed (acknowledged elsewhere, e.g. by a previous
     /// leader) are forgotten. Returns the age of the oldest owed record.
     fn observe(&mut self, owed: &[(Key, u64)], now: std::time::Instant) -> std::time::Duration {
-        self.since.retain(|k, _| owed.contains(k));
+        let owed_set: std::collections::HashSet<&(Key, u64)> = owed.iter().collect();
+        self.since.retain(|k, _| owed_set.contains(k));
         let mut oldest = std::time::Duration::ZERO;
         for k in owed {
             let first = *self.since.entry(*k).or_insert(now);
@@ -5937,6 +5938,19 @@ impl ReleaseDelayTracker {
             .remove(&key)
             .map(|first| now.saturating_duration_since(first))
     }
+}
+
+/// Whether `events` (from applying an `AckResourceDeletionRelease`) confirm
+/// the queued release for `(resource_key, target)` was acknowledged and
+/// removed. A late or superseded ack emits nothing (#2486 review).
+fn release_ack_confirmed(events: &[Event], resource_key: Key, target: u64) -> bool {
+    events.iter().any(|e| {
+        matches!(
+            e,
+            Event::ResourceDeletionReleaseAcked { resource_key: k, target: t, .. }
+                if *k == resource_key && *t == target
+        )
+    })
 }
 
 /// Pause between passes of the detached resource-deletion retry loop.
@@ -22790,12 +22804,6 @@ impl ServerImpl {
         if !self.leads_deployment_partition() {
             return 0;
         }
-        // Committed releases are delivered first and regardless of the
-        // deploy pipeline (#2486): the drain is gated on partition 0's
-        // durability barrier, not on the pipeline, so a saturated pipeline
-        // (a stream of deployments or deletions) must not keep creation
-        // fenced after quorum returns.
-        self.drain_resource_deletion_release_outbox().await;
         let Ok(_serial) = self.deploy_pipeline.clone().try_lock_owned() else {
             // A deletion (or deployment) is in flight: it settles its own
             // attempt; the next tick re-checks.
@@ -23034,15 +23042,21 @@ impl ServerImpl {
                 tombstone: entry.tombstone,
             };
             match self.apply_on_deploy_partition(ack, None).await {
-                Ok(_) => {
+                Ok(events) => {
                     acked += 1;
-                    let delay = self
-                        .release_owed_since
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .acked((resource_key, target), std::time::Instant::now());
-                    if let Some(delay) = delay {
-                        metrics::record_resource_deletion_release_delay(delay);
+                    // Retire the clock only when the ack removed the queued
+                    // entry (#2486 review): a watermark advanced during
+                    // delivery makes this ack a no-op, and a release is
+                    // still owed.
+                    if release_ack_confirmed(&events, resource_key, target) {
+                        let delay = self
+                            .release_owed_since
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .acked((resource_key, target), std::time::Instant::now());
+                        if let Some(delay) = delay {
+                            metrics::record_resource_deletion_release_delay(delay);
+                        }
                     }
                 }
                 Err((status, detail)) => {
@@ -28661,13 +28675,25 @@ impl ServerImpl {
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(DEPLOYMENT_LOG_RECONCILE_INTERVAL).await;
-                if reconcile_logs {
-                    server.reconcile_deployment_logs().await;
-                }
-                // #2447: abort deletion attempts an owner left open.
-                server.reconcile_resource_deletion_attempts().await;
+                server.reconciler_tick(reconcile_logs).await;
             }
         });
+    }
+
+    /// One pass of the background reconciler. Committed fence releases are
+    /// delivered first, before anything that may wait on the deploy pipeline
+    /// (the deployment-log reconcile awaits it; attempt recovery needs it
+    /// free) and before any leadership guard (#2486): the drain is gated on
+    /// partition 0's durability barrier alone, so a saturated pipeline must
+    /// not keep creation fenced after quorum returns, and on a non-leader
+    /// the drain clears the leader-local owed-age gauge and clocks.
+    async fn reconciler_tick(&self, reconcile_logs: bool) {
+        self.drain_resource_deletion_release_outbox().await;
+        if reconcile_logs {
+            self.reconcile_deployment_logs().await;
+        }
+        // #2447: abort deletion attempts an owner left open.
+        self.reconcile_resource_deletion_attempts().await;
     }
 
     /// This node's legacy deployment-copy journal, as `(partition, handle)`
@@ -42232,7 +42258,7 @@ mod clustered_startup_tests {
         let _busy = server.deploy_pipeline.clone().lock_owned().await;
         tokio::time::timeout(
             std::time::Duration::from_secs(5),
-            server.reconcile_resource_deletion_attempts(),
+            server.reconciler_tick(true),
         )
         .await
         .expect("one reconcile pass is bounded");
@@ -42242,6 +42268,27 @@ mod clustered_startup_tests {
             "a committed release must not wait for a free deploy pipeline"
         );
         assert_eq!(server.drain_resource_deletion_release_outbox().await, 0);
+    }
+
+    /// #2486 review: only an ack that emitted `ResourceDeletionReleaseAcked`
+    /// for this exact record retires its delay clock; a no-op ack (the
+    /// watermark advanced during delivery) or another record's ack does not.
+    #[test]
+    fn release_ack_confirmation_requires_the_matching_event() {
+        let acked = |k, t| Event::ResourceDeletionReleaseAcked {
+            partition: 0,
+            resource_key: k,
+            target: t,
+            through: 1,
+            tombstone: false,
+        };
+        assert!(release_ack_confirmed(&[acked(7, 1)], 7, 1));
+        assert!(!release_ack_confirmed(&[], 7, 1), "no-op ack");
+        assert!(!release_ack_confirmed(&[acked(7, 2)], 7, 1), "other target");
+        assert!(
+            !release_ack_confirmed(&[acked(8, 1)], 7, 1),
+            "other resource"
+        );
     }
 
     /// #2486: the release-delay tracker starts a record's clock when it is
