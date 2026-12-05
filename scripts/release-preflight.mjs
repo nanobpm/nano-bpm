@@ -146,7 +146,9 @@ export function blockBodyMask(lines) {
       blockIndent = null;
     }
     const line = stripComment(lines[i]);
-    if (BLOCK_SCALAR_RE.test(line)) blockIndent = indentOf(line);
+    // The block belongs to the mapping KEY, so measure the key's column: for
+    // `- run: |` that is after the dash, so a sibling `if:` ends the block.
+    if (BLOCK_SCALAR_RE.test(line)) blockIndent = line.match(/^\s*(?:-\s+)?/)[0].length;
   }
   return mask;
 }
@@ -212,6 +214,10 @@ export function workflowCredentials(yml) {
     if (inPreEnvKey && (propIndent === null || ind <= propIndent)) inPreEnvKey = false;
     if (ind === 0) {
       inJobs = /^(["']?)jobs\1:\s*$/.test(line);
+      // `jobs: &anchor` / `jobs: *alias` / inline: structure we do not parse — fail closed.
+      if (!inJobs && /^(["']?)jobs\1\s*:\s*\S/.test(line)) {
+        unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "unsupported jobs: header (anchor/alias/inline)" });
+      }
       job = null;
       jobIndent = null;
     } else if (inJobs) {
@@ -220,6 +226,10 @@ export function workflowCredentials(yml) {
         const m = line.match(/^\s*(["']?)([A-Za-z0-9_-]+)\1:\s*$/);
         job = m ? m[2] : null;
         propIndent = null;
+        // `publish: &anchor` / `other: *alias` / inline mapping: not parsed — fail closed.
+        if (!m && /^\s*(["']?)[A-Za-z0-9_-]+\1\s*:\s*\S/.test(line)) {
+          unresolvable.push({ line: i + 1, text: lines[i].trim(), reason: "unsupported job header (anchor/alias/inline)" });
+        }
       } else if (job && ind > jobIndent) {
         if (propIndent === null) propIndent = ind;
         if (ind === propIndent) {

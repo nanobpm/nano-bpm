@@ -15,6 +15,7 @@ import {
   readReleaseWorkflows,
   stripComment,
   codeLines,
+  blockBodyMask,
 } from "./release-preflight.mjs";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -355,5 +356,22 @@ test("block-scalar job-level if: is pre-environment like a single-line one", () 
       assert.equal(gate.environment, null, `${h} ${body}: only repo/org names satisfy a job-level if`);
       assert.equal(r.refs.find((x) => x.name === "S").environment, "prod");
     }
+  }
+});
+
+test("a sibling folded if: after `- run: |` is a condition, not run-body text", () => {
+  const r = workflowCredentials("jobs:\n  a:\n    steps:\n      - run: |\n          echo hi\n        if: >-\n          contains(toJSON(vars), 'RELEASE_ENABLED')\n");
+  assert.ok(r.unresolvable.length > 0);
+  const m = blockBodyMask("      - run: |\n          echo hi\n        if: x\n".split("\n"));
+  assert.deepEqual(m.slice(0, 3), [false, true, false]);
+});
+
+test("anchored job and jobs headers are rejected explicitly", () => {
+  for (const yml of [
+    "jobs:\n  publish: &release_job\n    environment: ${{ inputs.env }}\n    steps:\n      - run: echo ${{ secrets.S }}\n",
+    "jobs: &release_jobs\n  publish:\n    environment: ${{ inputs.env }}\n    steps:\n      - run: echo ${{ secrets.S }}\n",
+    "jobs:\n  other: *release_job\n",
+  ]) {
+    assert.ok(workflowCredentials(yml).unresolvable.length > 0, yml);
   }
 });
