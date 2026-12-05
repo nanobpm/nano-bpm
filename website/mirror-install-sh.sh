@@ -20,7 +20,8 @@ if [ "${1:-}" = "--bump" ]; then
   new="${2:?usage: --bump <40-hex commit sha>}"
   printf '%s' "$new" | grep -Eq '^[0-9a-f]{40}$' || { echo "error: --bump needs a full 40-hex commit sha" >&2; exit 2; }
   tmp=$(mktemp); fetch "$new" "$tmp"; s=$(sum "$tmp"); rm -f "$tmp"
-  sed -i -e "s/^commit=.*/commit=$new/" -e "s/^sha256=.*/sha256=$s/" "$pin"
+  # Portable in-place edit: GNU `sed -i` takes the next arg as BSD sed's backup suffix on macOS.
+  sed -e "s/^commit=.*/commit=$new/" -e "s/^sha256=.*/sha256=$s/" "$pin" > "$pin.tmp" && mv "$pin.tmp" "$pin"
   echo "pinned install.sh to $new (sha256 $s)"; exit 0
 fi
 
