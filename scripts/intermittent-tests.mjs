@@ -560,11 +560,11 @@ export function watchedWorkflows(yml) {
 
 /**
  * The workflows a drain covers: the watch file's list (this repository), else
- * an explicit newline/comma-separated list (a caller's `watched-workflows`),
+ * an explicit newline-separated list (names may contain commas) (a caller's `watched-workflows`),
  * else only the triggering workflow. The trigger is always included.
  */
 export function drainWorkflows({ trigger, watchFile, list }) {
-  const ws = watchFile ? watchedWorkflows(watchFile) : String(list ?? "").split(/[\n,]/).map((x) => x.trim()).filter(Boolean);
+  const ws = watchFile ? watchedWorkflows(watchFile) : String(list ?? "").split("\n").map((x) => x.trim()).filter(Boolean);
   return ws.includes(trigger) ? ws : [trigger, ...ws];
 }
 

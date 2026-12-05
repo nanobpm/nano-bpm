@@ -360,3 +360,10 @@ test("parseJunit: Playwright journey failures carry their spec file; CI emits an
   const ci = readFileSync(join(root, ".github/workflows/ci.yml"), "utf8");
   assert.match(ci, /name: junit-journeys/);
 });
+
+test("drainWorkflows: caller list splits on newlines only, so names with commas survive", () => {
+  assert.deepEqual(
+    drainWorkflows({ trigger: "CI", list: "Kani (engine-core proofs, nightly)\r\nCI\n" }),
+    ["Kani (engine-core proofs, nightly)", "CI"],
+  );
+});
