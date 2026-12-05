@@ -556,3 +556,196 @@ async fn rf3_fence_survives_leader_failover_until_its_release() {
     assert_replicas_agree(nodes).await;
     shutdown(nodes, handles).await;
 }
+
+/// Waits until the deployment-partition leader agreed by `alive` is known and
+/// returns it.
+async fn survivors_leader<'a>(alive: &[&'a ServerImpl], p: u64) -> &'a ServerImpl {
+    await_agreed_leaders(alive).await;
+    let l = leader_view(alive[0], p).expect("agreed leader");
+    alive
+        .iter()
+        .copied()
+        .find(|n| node_id(n) as u64 == l)
+        .expect("leader is a survivor")
+}
+
+/// #2509: the owner (partition 0's leader) dies AFTER the attempt and every
+/// fence committed, before deciding. The survivors re-elect; every fence
+/// survives the failover (creation is refused at any log time: no lapse)
+/// until partition 0's new leader logs the attempt's ABORT, after which the
+/// attempt's deciding entry is refused and the fences are released. The dead
+/// owner rejoins agreeing with the logged history.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_owner_killed_after_fence_commit_fence_survives_until_logged_abort() {
+    let (n0, n1, n2, handles) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    let held = definition_key(&n0, "fence-held").await;
+    let pipelines = hold_pipelines(nodes).await;
+    let owner = leader_node(nodes, 0);
+    assert!(propose_at(owner, 0, begin(held), 1).await.is_none());
+    let attempt = held_attempt(owner, 0, held).await.expect("attempt opened");
+    for p in 1..3u64 {
+        assert!(
+            propose_at(leader_node(nodes, p), p, fence(held, attempt), 1)
+                .await
+                .is_none()
+        );
+    }
+    applied_barrier(&nodes).await;
+
+    // Kill the owner mid-delete: the fences are committed, the decision is not.
+    let dead = node_id(owner) as usize;
+    cut(nodes, dead).await;
+    let alive: Vec<&ServerImpl> = (0..3).filter(|i| *i != dead).map(|i| nodes[i]).collect();
+    await_agreed_leaders(&alive).await;
+    for p in 0..3u64 {
+        for n in &alive {
+            assert_eq!(
+                held_attempt(n, p, held).await,
+                Some(attempt),
+                "the fence survives the failover: node {} p{p}: {}",
+                node_id(n),
+                fence_view(n, p).await
+            );
+        }
+    }
+    for p in 1..3u64 {
+        let leader = survivors_leader(&alive, p).await;
+        let refused = propose_at(leader, p, create(held), FAR_FUTURE).await;
+        assert!(
+            matches!(&refused, Some((503, d)) if d.contains("delet")),
+            "no lapse after failover on p{p}: {refused:?}"
+        );
+    }
+
+    // Only the logged abort lifts it: the new partition-0 leader's recovery
+    // pass (also on the background tick in production) logs it.
+    drop(pipelines);
+    let mut settled = false;
+    for _ in 0..200 {
+        let p0 = survivors_leader(&alive, 0).await;
+        p0.reconcile_resource_deletion_attempts().await;
+        if held_attempt(p0, 0, held).await.is_none() {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(settled, "the new leader aborts the orphaned attempt");
+    for p in 0..3u64 {
+        for n in &alive {
+            let mut lifted = false;
+            for _ in 0..1500 {
+                if held_attempt(n, p, held).await.is_none() {
+                    lifted = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(
+                lifted,
+                "node {} p{p}: {}",
+                node_id(n),
+                fence_view(n, p).await
+            );
+        }
+    }
+    // The lift on partition 0 was the attempt's abort: its deciding entry is
+    // refused now, and no tombstone was written.
+    let p0 = survivors_leader(&alive, 0).await;
+    let decide_attempt = Command::DeleteResource {
+        resource_key: held,
+        distributed: None,
+        attempt,
+        delete_history: false,
+    };
+    assert!(
+        propose_at(p0, 0, decide_attempt, FAR_FUTURE)
+            .await
+            .is_some(),
+        "an aborted attempt never decides: {}",
+        fence_view(p0, 0).await
+    );
+    for p in 0..3u64 {
+        assert!(
+            !fence_view(p0, p)
+                .await
+                .contains(&format!("{held}: Process")),
+            "nothing was deleted: {}",
+            fence_view(p0, p).await
+        );
+    }
+
+    rejoin(nodes, dead).await;
+    await_agreed_leaders(&nodes).await;
+    await_unfenced(nodes, held).await;
+    assert_replicas_agree(nodes).await;
+    shutdown(nodes, handles).await;
+}
+
+/// #2509: the owner is killed WHILE a real deletion runs (at whatever step it
+/// has reached). Whatever committed, the cluster resolves the attempt through
+/// the log only: once the owner rejoins, every replica either holds the
+/// tombstone or no fence, every replica agrees, and a retried deletion
+/// completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_owner_killed_mid_delete_resolves_through_the_log() {
+    let (n0, n1, n2, handles) = boot().await;
+    let nodes = [&n0, &n1, &n2];
+    let fast = definition_key(&n0, "fence-fast").await;
+    let owner = leader_node(nodes, 0);
+    let dead = node_id(owner) as usize;
+    let running = {
+        let owner = owner.clone();
+        tokio::spawn(async move { owner.delete_resource_local(fast, None, false).await })
+    };
+    // Let the deletion get under way, then kill its owner.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    cut(nodes, dead).await;
+    let answered = tokio::time::timeout(REPLY_BOUND * 2, running)
+        .await
+        .expect("the cut owner answers in bounded time")
+        .expect("deletion task");
+    let alive: Vec<&ServerImpl> = (0..3).filter(|i| *i != dead).map(|i| nodes[i]).collect();
+    await_agreed_leaders(&alive).await;
+
+    rejoin(nodes, dead).await;
+    await_agreed_leaders(&nodes).await;
+    if answered.is_err() {
+        // Not known to be decided: retry until the tombstone is logged (the
+        // cut may have landed after the decision committed).
+        let mut tombstoned = false;
+        for _ in 0..60 {
+            let p0 = leader_node(nodes, 0);
+            if fence_view(p0, 0)
+                .await
+                .contains(&format!("{fast}: Process"))
+                || p0.delete_resource_local(fast, None, false).await.is_ok()
+            {
+                tombstoned = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert!(tombstoned, "the deletion completes after the owner rejoins");
+    }
+    // Every replica of every partition: the tombstone and no fence.
+    for p in 0..3u64 {
+        for n in nodes {
+            let mut done = false;
+            for _ in 0..1500 {
+                let v = fence_view(n, p).await;
+                if held_attempt(n, p, fast).await.is_none()
+                    && v.contains(&format!("{fast}: Process"))
+                {
+                    done = true;
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert!(done, "node {} p{p}: {}", node_id(n), fence_view(n, p).await);
+        }
+    }
+    assert_replicas_agree(nodes).await;
+    shutdown(nodes, handles).await;
+}

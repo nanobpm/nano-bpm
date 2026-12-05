@@ -14197,6 +14197,151 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #2509: the deletion-fence state a recovered journal holds — the fence,
+    /// its attempt, the released high-water mark and the tombstones.
+    fn fence_state_2509(j: &Journal) -> String {
+        let s = j.engine().state();
+        format!(
+            "fenced={:?} attempts={:?} released={:?} deleted={:?}",
+            s.deletion_fenced_resources,
+            s.deletion_fence_attempt,
+            s.deletion_fence_released,
+            s.deleted_resources
+        )
+    }
+
+    /// #2509: replays the deletion-attempt lifecycle on the deployment
+    /// partition (begin -> abort -> begin -> decide) through a non-Raft
+    /// segmented journal, writing every step as its own durable batch.
+    /// Returns the step commands, built against the deployed definition.
+    fn fence_steps_2509(dir: &std::path::Path) -> (Vec<Command>, Vec<String>, Vec<u64>) {
+        let (mut j, _) = Journal::open_segmented(dir).unwrap();
+        let (deployed, c) = j
+            .apply_command_ref_at(Command::DeployProcess(demo()), 1, None)
+            .unwrap();
+        c.blocking_wait();
+        let key = deployed
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .expect("deployed a definition");
+        let active = dir.join(crate::seglog::ACTIVE_NAME);
+        let len = || std::fs::metadata(&active).unwrap().len();
+        let mut states = vec![fence_state_2509(&j)];
+        let mut lens = vec![len()];
+        let mut steps = Vec::new();
+        let mut attempt = 0;
+        for (i, step) in ["begin", "abort", "begin", "decide"].iter().enumerate() {
+            let command = match *step {
+                "begin" => Command::BeginResourceDeletion { resource_key: key },
+                "abort" => Command::FenceResourceDeletion {
+                    resource_key: key,
+                    release: true,
+                    attempt,
+                },
+                _ => Command::DeleteResource {
+                    resource_key: key,
+                    distributed: None,
+                    attempt,
+                    delete_history: false,
+                },
+            };
+            let (events, c) = j
+                .apply_command_ref_at(command.clone(), 2 + i as u64, None)
+                .unwrap();
+            c.blocking_wait();
+            assert!(!events.is_empty(), "step {step} emitted nothing");
+            if *step == "begin" {
+                attempt = j
+                    .engine()
+                    .state()
+                    .deletion_fence_held_attempt(key)
+                    .expect("attempt opened");
+            }
+            steps.push(command);
+            states.push(fence_state_2509(&j));
+            lens.push(len());
+        }
+        assert!(
+            states.last().unwrap().contains(": Process"),
+            "the lifecycle ends tombstoned: {}",
+            states.last().unwrap()
+        );
+        (steps, states, lens)
+    }
+
+    /// #2509: a fenced deletion batch torn ANYWHERE inside its frame (a torn
+    /// tail at every byte cut) recovers to exactly the state before that
+    /// batch — never a prefix of it — and the whole frame recovers to the
+    /// state after it. Covered for every step of the attempt lifecycle, so
+    /// recovery never holds a fence without its attempt, releases a fence
+    /// without its abort, or tombstones without lifting the fence.
+    #[test]
+    fn torn_tail_inside_a_fenced_deletion_batch_recovers_all_or_nothing() {
+        let dir = temp_dir_1556("torn-fence-tail");
+        let (_, states, lens) = fence_steps_2509(&dir);
+        let active = dir.join(crate::seglog::ACTIVE_NAME);
+        let full = std::fs::read(&active).unwrap();
+        let scratch = temp_dir_1556("torn-fence-tail-scratch");
+        for step in 1..lens.len() {
+            let (start, end) = (lens[step - 1] as usize, lens[step] as usize);
+            assert!(end > start + 1, "step {step} wrote a frame");
+            for cut in start..=end {
+                let _ = std::fs::remove_dir_all(&scratch);
+                std::fs::create_dir_all(&scratch).unwrap();
+                std::fs::write(scratch.join(crate::seglog::ACTIVE_NAME), &full[..cut]).unwrap();
+                let (j, _) = Journal::open_segmented(&scratch).unwrap();
+                let want = if cut == end {
+                    &states[step]
+                } else {
+                    &states[step - 1]
+                };
+                assert_eq!(
+                    &fence_state_2509(&j),
+                    want,
+                    "step {step}, cut at {cut} of [{start}, {end}]"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #2509: a torn WRITE inside the last fenced deletion batch (bytes of the
+    /// frame overwritten, the length intact) is detected and the frame is
+    /// dropped whole: recovery lands on the state before that batch, never a
+    /// partially applied fence transition.
+    #[test]
+    fn torn_write_inside_a_fenced_deletion_batch_recovers_all_or_nothing() {
+        let dir = temp_dir_1556("torn-fence-write");
+        let (_, states, lens) = fence_steps_2509(&dir);
+        let active = dir.join(crate::seglog::ACTIVE_NAME);
+        let full = std::fs::read(&active).unwrap();
+        let scratch = temp_dir_1556("torn-fence-write-scratch");
+        let step = lens.len() - 1;
+        let (start, end) = (lens[step - 1] as usize, lens[step] as usize);
+        for at in start..end {
+            let mut torn = full.clone();
+            torn[at] ^= 0xFF;
+            let _ = std::fs::remove_dir_all(&scratch);
+            std::fs::create_dir_all(&scratch).unwrap();
+            std::fs::write(scratch.join(crate::seglog::ACTIVE_NAME), &torn).unwrap();
+            let (j, _) = Journal::open_segmented(&scratch).unwrap();
+            assert_eq!(
+                &fence_state_2509(&j),
+                &states[step - 1],
+                "byte {at} of [{start}, {end}] torn"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&scratch);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #2447 review: an oversized non-Raft batch is refused (fail closed) and
     /// must NOT be projected into the read model — framing happens before the
     /// non-shared exporter send, mirroring `commit_raft_entry`.
