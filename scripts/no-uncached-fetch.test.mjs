@@ -87,6 +87,30 @@ export function unpinnedCargoTool(text) {
 }
 
 /**
+ * Which job outcomes a save step's `if:` runs on. Fail closed: only a conjunction
+ * (`&&`) of status checks `success()`, `failure()`, `always()`, `!cancelled()`
+ * and other non-status terms is understood; a missing status check is GitHub's
+ * implicit `success()`, and conjoined status checks intersect
+ * (`success() && always()` runs on success only). `||`, a negated status check
+ * other than `!cancelled()`, or any other status function covers nothing.
+ */
+export function saveCoverage(step) {
+  const ifLine = step.find((l) => /^\s*(-\s*)?if:/.test(l));
+  const cond = ifLine ? ifLine.replace(/^\s*(-\s*)?if:\s*/, '').replace(/^\$\{\{\s*|\s*\}\}\s*$/g, '').trim() : '';
+  const none = { success: false, failure: false };
+  if (/\|\|/.test(cond)) return none;
+  let cov = { success: true, failure: true };
+  let status = false;
+  for (const t of cond === '' ? [] : cond.split('&&').map((x) => x.trim())) {
+    if (/^!\s*cancelled\(\)$/.test(t) || /^always\(\)$/.test(t)) status = true;
+    else if (/^success\(\)$/.test(t)) { status = true; cov = { ...cov, failure: false }; }
+    else if (/^failure\(\)$/.test(t)) { status = true; cov = { ...cov, success: false }; }
+    else if (/\b(success|failure|always|cancelled)\s*\(/.test(t)) return none;
+  }
+  return status ? cov : { success: true, failure: false };
+}
+
+/**
  * Jobs that run mvn without a warm-able ~/.m2 cache (#2506): an
  * actions/cache/restore of ~/.m2/repository with `restore-keys`, and an
  * actions/cache/save of it that also runs on failure (`always()`/`failure()`).
@@ -113,11 +137,12 @@ export function uncachedMavenJobs(text) {
       const restored = steps(body, /uses:\s*actions\/cache\/restore@/).some(
         (s) => m2(s) && s.some((l) => /^\s*restore-keys:/.test(l)),
       );
-      const onFailure = steps(body, /uses:\s*actions\/cache\/save@/).filter(
-        (s) => m2(s) && s.some((l) => /^\s*(-\s*)?if:.*\b(always|failure)\(\)/.test(l)),
-      );
+      const saves = steps(body, /uses:\s*actions\/cache\/save@/).filter(m2);
       const unique = (s) => s.some((l) => /^\s*key:.*\bgithub\.run_id\b/.test(l));
-      return !(restored && onFailure.length > 0 && onFailure.every(unique));
+      const covers = saves.map(saveCoverage);
+      const onSuccess = covers.some((c) => c.success);
+      const onFailure = saves.filter((_, k) => covers[k].failure);
+      return !(restored && onSuccess && onFailure.length > 0 && onFailure.every(unique));
     })
     .map(({ name }) => name);
 }
@@ -133,7 +158,7 @@ const ciFiles = () =>
     .filter((p) => /\.(ya?ml|sh)$/.test(p))
     .map((p) => relative(root, p));
 
-test('unretriedFetch flags bare curl/wget and accepts retried ones', () => {
+test('unretriedFetch flags t curl/wget and accepts retried ones', () => {
   assert.deepEqual(unretriedFetch('run: curl -fsSL https://x -o y'), ['line 1']);
   assert.deepEqual(unretriedFetch('curl -fsSL --retry 5 https://x'), ['line 1'], '--retry alone does not retry a 403');
   assert.deepEqual(unretriedFetch('curl -fsSL --retry 5 --retry-all-errors https://x'), []);
@@ -191,6 +216,12 @@ test('uncachedMavenJobs requires a fallback-restored, failure-saved ~/.m2 per Ma
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('h', restore(true) + save('failure()', 'm2-x'))}`), ['h'], 'failure save under the exact key');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('i', restore(true) + save('always()'))}`), [], 'always() save under a run-unique key');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('e', restore(true))}`), ['e'], 'no save');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('j', restore(true) + save('failure()'))}`), ['j'], 'failure-only save: a successful cold run discards its downloads');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('k', restore(true) + save('success()', 'm2-x') + save('success() && always()'))}`), ['k'], 'success() && always() runs on success only');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('l', restore(true) + save('success()', 'm2-x') + save('failure() || always()'))}`), ['l'], '|| is not understood: fail closed');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('m', restore(true) + save('success()', 'm2-x') + save('!failure()'))}`), ['m'], 'negated status check: fail closed');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('n', restore(true) + save("steps.m2.outputs.cache-hit != 'true'", 'm2-x') + save("failure() && steps.m2.outputs.cache-hit != 'true'"))}`), [], 'no status check is implicit success()');
+  assert.deepEqual(uncachedMavenJobs(`jobs:\n${job('o', restore(true) + save('!cancelled()'))}`), [], '!cancelled() covers both under a run-unique key');
   assert.deepEqual(uncachedMavenJobs(`jobs:\n  f:\n    steps:\n      - run: npm test\n`), [], 'non-Maven job');
 });
 
