@@ -47,6 +47,18 @@ export const RELEASE_WORKFLOW_RE = /^(release|publish)-.*\.ya?ml$/;
  * quoted scalar. A `#` inside '…' or "…" is content (it must not hide a
  * reference that follows it on the same line).
  */
+/**
+ * In YAML a quote opens a quoted scalar only at the START of a value: the first
+ * non-space character of the line, or right after `key: `, `- `, `[`, `{` or
+ * `,`. Inside a plain scalar (`run: echo don't`) a quote is literal content.
+ */
+function valueStart(line, i) {
+  const before = line.slice(0, i).replace(/\s+$/, "");
+  if (before === "") return true;
+  if (i > 0 && !/\s/.test(line[i - 1]) && !/[[{,]$/.test(before)) return false;
+  return /(?:^|\s)-$|:$|[[{,]$/.test(before);
+}
+
 export function stripComment(line) {
   let q = null;
   for (let i = 0; i < line.length; i++) {
@@ -59,7 +71,7 @@ export function stripComment(line) {
     } else if (q === '"') {
       if (c === "\\") i++;
       else if (c === '"') q = null;
-    } else if (c === "'" || c === '"') {
+    } else if ((c === "'" || c === '"') && valueStart(line, i)) {
       q = c;
     } else if (c === "#" && (i === 0 || /\s/.test(line[i - 1]))) {
       return line.slice(0, i).replace(/\s+$/, "");

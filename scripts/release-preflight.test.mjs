@@ -148,3 +148,11 @@ test("release-tags runs the pre-flight before tagging", () => {
   assert.ok(pre > 0, "release-tags.mjs must call preflight()");
   assert.ok(pre < src.indexOf('git("tag", p.tag, head)'), "pre-flight must run before any tag is created");
 });
+
+test("stripComment: an apostrophe in a plain scalar does not open a quote", () => {
+  assert.equal(stripComment("run: echo don't # ${{ secrets.OLD }}"), "run: echo don't");
+  assert.equal(stripComment('    - run: echo say "hi # x'), '    - run: echo say "hi');
+  assert.equal(stripComment("run: 'a # b' # c"), "run: 'a # b'");
+  assert.equal(stripComment("- 'x # y'"), "- 'x # y'");
+  assert.equal(stripComment('key: "v # w"'), 'key: "v # w"');
+});
